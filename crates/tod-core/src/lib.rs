@@ -2,4 +2,5 @@
 //! through ports. Every value here is built by a pure constructor from values the caller passes in.
 
 pub mod port_error;
+pub mod ports;
 pub mod records;
