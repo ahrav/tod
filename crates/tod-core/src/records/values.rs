@@ -56,31 +56,6 @@ impl Budget {
     }
 }
 
-/// The version of a record's form. The first version is 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SchemaVersion(u32);
-
-impl SchemaVersion {
-    /// Version 1, the form every record starts with.
-    pub const FIRST: Self = Self(1);
-
-    /// Version `version`, or `None` for 0, which comes before the first version.
-    #[must_use]
-    pub const fn new(version: u32) -> Option<Self> {
-        if version == 0 {
-            None
-        } else {
-            Some(Self(version))
-        }
-    }
-
-    /// The version number.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-}
-
 /// Defines a counter that only rises: each new value is the successor of the last.
 macro_rules! rising_counter {
     ($($(#[$doc:meta])* $name:ident starts at $initial:literal;)+) => {$(
@@ -92,10 +67,13 @@ macro_rules! rising_counter {
             #[doc = concat!("The initial value, ", stringify!($initial), ".")]
             pub const INITIAL: Self = Self($initial);
 
-            /// The value `value`, as a store reads it back.
+            /// The value `value`, as a store reads it back, or `None` below the initial value.
             #[must_use]
-            pub const fn new(value: u64) -> Self {
-                Self(value)
+            pub const fn new(value: u64) -> Option<Self> {
+                match value.checked_sub($initial) {
+                    Some(_) => Some(Self(value)),
+                    None => None,
+                }
             }
 
             /// The value as a number.
@@ -122,10 +100,12 @@ rising_counter! {
     FencingToken starts at 0;
     /// The version of a scope's goal and authority. A revocation stores the scope with the successor.
     GoalVersion starts at 1;
+    /// The version of a record's form. Every record starts with the initial version.
+    SchemaVersion starts at 1;
 }
 
-/// A place in a source's sequence of deliveries. The source's adapter gives it meaning; the kernel only
-/// orders and stores it.
+/// A place in a source's sequence of deliveries. The source's adapter gives it meaning and numbers its
+/// deliveries from 1; the kernel only orders and stores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position(u64);
 
@@ -133,10 +113,10 @@ impl Position {
     /// The position before the first delivery. It sorts before every other position.
     pub const START: Self = Self(0);
 
-    /// The position `value`, as the source's adapter numbers it.
+    /// The position `value`, as the source's adapter numbers it, or `None` for 0, which only `START` holds.
     #[must_use]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
+    pub const fn new(value: u64) -> Option<Self> {
+        if value == 0 { None } else { Some(Self(value)) }
     }
 
     /// The position as the source's adapter numbers it.
@@ -152,26 +132,39 @@ mod tests {
 
     #[test]
     fn successor_is_greater() {
-        for value in [0, 1, 41, u64::MAX - 1] {
-            let token = FencingToken::new(value);
-            assert!(token.successor().is_some_and(|next| next > token));
-            let version = GoalVersion::new(value);
-            assert!(version.successor().is_some_and(|next| next > version));
+        for value in [1, 41, u64::MAX - 1] {
+            let token = FencingToken::new(value).unwrap();
+            assert_eq!(token.successor().map(FencingToken::get), Some(value + 1));
+            assert!(token.successor() > Some(token));
+            let version = GoalVersion::new(value).unwrap();
+            assert_eq!(version.successor().map(GoalVersion::get), Some(value + 1));
+            assert!(version.successor() > Some(version));
         }
-        assert_eq!(FencingToken::new(u64::MAX).successor(), None);
-        assert_eq!(GoalVersion::new(u64::MAX).successor(), None);
+        assert_eq!(FencingToken::INITIAL.successor(), FencingToken::new(1));
+        assert_eq!(
+            FencingToken::new(u64::MAX).and_then(FencingToken::successor),
+            None
+        );
+        assert_eq!(
+            GoalVersion::new(u64::MAX).and_then(GoalVersion::successor),
+            None
+        );
+    }
+
+    #[test]
+    fn versions_start_at_one() {
+        assert_eq!(GoalVersion::new(0), None);
+        assert_eq!(GoalVersion::new(1), Some(GoalVersion::INITIAL));
+        assert_eq!(SchemaVersion::new(0), None);
+        assert_eq!(SchemaVersion::INITIAL.get(), 1);
+        assert_eq!(FencingToken::new(0), Some(FencingToken::INITIAL));
     }
 
     #[test]
     fn start_position_sorts_first() {
-        assert!(Position::START < Position::new(1));
-        assert!(Position::START <= Position::new(0));
-    }
-
-    #[test]
-    fn schema_version_starts_at_one() {
-        assert_eq!(SchemaVersion::new(0), None);
-        assert_eq!(SchemaVersion::new(1), Some(SchemaVersion::FIRST));
+        assert_eq!(Position::new(0), None);
+        assert!(Some(Position::START) < Position::new(1));
+        assert_eq!(Position::new(u64::MAX).map(Position::get), Some(u64::MAX));
         assert_eq!(Timestamp::from_millis(7).as_millis(), 7);
     }
 }

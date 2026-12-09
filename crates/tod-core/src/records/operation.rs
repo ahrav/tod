@@ -4,6 +4,10 @@ use super::{CompartmentId, DestinationId, EffectKind, Serves};
 
 /// The version of the encoding that the operation id hashes. A change of the encoding takes a new version.
 const ENCODING_VERSION: u8 = 1;
+/// The tag byte of `Serves::Goal` in the encoding.
+const SERVES_GOAL: u8 = 0;
+/// The tag byte of `Serves::Finding`, which the subject id's 16 bytes follow.
+const SERVES_FINDING: u8 = 1;
 
 /// The id of one logical action on a destination: a BLAKE3 digest of the compartment, what the task serves,
 /// the effect kind and the destination. The same action keeps its id across attempts, workers and wordings.
@@ -31,9 +35,9 @@ impl OperationId {
         };
         field(&compartment.scope().to_bytes());
         match serves {
-            Serves::Goal => field(&[0]),
+            Serves::Goal => field(&[SERVES_GOAL]),
             Serves::Finding(subject) => {
-                let mut bytes = [1; 17];
+                let mut bytes = [SERVES_FINDING; 17];
                 bytes[1..].copy_from_slice(&subject.to_bytes());
                 field(&bytes);
             }
@@ -90,5 +94,22 @@ mod tests {
             id(1, Serves::Goal, "ab", "c"),
             id(1, Serves::Goal, "a", "bc")
         );
+    }
+
+    #[test]
+    fn digest_follows_the_recorded_encoding() {
+        // Version 1, then each field as its length in 8 little-endian bytes and its bytes.
+        let scope = ScopeId::mint(Timestamp::from_millis(9), 1).to_bytes();
+        let subject = SubjectId::mint(Timestamp::from_millis(3), 4);
+        let finding = [&[1][..], &subject.to_bytes()].concat();
+        for (serves, tagged) in [(Serves::Goal, vec![0]), (Serves::Finding(subject), finding)] {
+            let mut expected = vec![1];
+            for field in [&scope[..], &tagged, b"comment", b"tracker"] {
+                expected.extend_from_slice(&(field.len() as u64).to_le_bytes());
+                expected.extend_from_slice(field);
+            }
+            let derived = id(1, serves, "comment", "tracker");
+            assert_eq!(derived.as_bytes(), blake3::hash(&expected).as_bytes());
+        }
     }
 }

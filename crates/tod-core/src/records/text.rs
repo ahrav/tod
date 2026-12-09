@@ -10,7 +10,7 @@ pub enum TextError {
     /// The text is longer, in bytes, than its type's `MAX_LEN`.
     TooLong,
     /// A label holds a byte other than a lowercase ASCII letter, a digit, `_`, `-` or `.`.
-    NotLowercase,
+    BadLabelByte,
 }
 
 impl fmt::Display for TextError {
@@ -18,7 +18,7 @@ impl fmt::Display for TextError {
         f.write_str(match self {
             Self::Empty => "the text is empty",
             Self::TooLong => "the text is longer than its bound",
-            Self::NotLowercase => "a label holds a byte outside a-z, 0-9, '_', '-' and '.'",
+            Self::BadLabelByte => "a label holds a byte outside a-z, 0-9, '_', '-' and '.'",
         })
     }
 }
@@ -45,7 +45,7 @@ fn check_label(text: &str) -> Result<(), TextError> {
     if text.bytes().all(allowed) {
         Ok(())
     } else {
-        Err(TextError::NotLowercase)
+        Err(TextError::BadLabelByte)
     }
 }
 
@@ -54,7 +54,7 @@ macro_rules! kind_label {
     ($($(#[$doc:meta])* $name:ident;)+) => {$(
         $(#[$doc])*
         ///
-        /// An open label: any text of 1 to 64 bytes, each a lowercase ASCII letter, a digit, `_`, `-` or `.`.
+        /// An open label: 1 to `MAX_LEN` bytes, each a lowercase ASCII letter, a digit, `_`, `-` or `.`.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
@@ -177,8 +177,8 @@ mod tests {
             EventKind::new(&"a".repeat(EventKind::MAX_LEN + 1)),
             Err(TextError::TooLong)
         );
-        assert_eq!(EventKind::new("Completion"), Err(TextError::NotLowercase));
-        assert_eq!(EventKind::new("two words"), Err(TextError::NotLowercase));
+        assert_eq!(EventKind::new("Completion"), Err(TextError::BadLabelByte));
+        assert_eq!(EventKind::new("two words"), Err(TextError::BadLabelByte));
         let longest = "a".repeat(EventKind::MAX_LEN);
         assert_eq!(
             EventKind::new(&longest).map(|k| k.as_str().len()),
@@ -199,6 +199,8 @@ mod tests {
             Statement::new(&longest).map(|s| s.as_str().len()),
             Ok(Statement::MAX_LEN)
         );
+        let over = "\u{e9}".repeat(Statement::MAX_LEN / 2 + 1);
+        assert_eq!(Statement::new(&over), Err(TextError::TooLong));
         assert_ne!(Statement::new("Caf\u{e9}"), Statement::new("Cafe\u{301}"));
     }
 }

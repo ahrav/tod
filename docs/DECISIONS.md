@@ -69,22 +69,25 @@ gives the 16 bytes most significant first, so byte order equals id order. `Compa
 scope that bounds it.
 
 The small value types hold a private number and are ordered where a later ticket compares them: `Timestamp`
-(milliseconds since the epoch), `Cost` (billionths of a dollar), `Budget` (a cap in `Cost`), `SchemaVersion`
-(from 1; 0 is refused), `FencingToken` (from 0, before the first grant) and `GoalVersion` (from 1), and
-`Position` (opaque to the kernel, with `Position::START` below every other value). `FencingToken` and
-`GoalVersion` share one definition, and their `successor` returns `None` at the largest value instead of wrapping,
-so a successor is always greater.
+(milliseconds since the epoch), `Cost` (billionths of a dollar), `Budget` (a cap in `Cost`), the three counters
+`FencingToken` (from 0, before the first grant), `GoalVersion` (from 1) and `SchemaVersion` (from 1), and
+`Position` (opaque to the kernel). The counters share one definition: `INITIAL` is the first value, `new`
+refuses a value below it, and `successor` returns `None` at the largest value instead of wrapping, so a
+successor is always greater. `Position::START` stands before the first delivery and alone holds 0, and
+`Position::new` refuses 0, so an adapter numbers its deliveries from 1 and no delivery can equal the start.
 
 ### Labels are short lowercase names; text types are opaque bounded text
 
 The five kind labels (`EventKind`, `TraceKind`, `SubjectKind`, `LinkKind`, `EffectKind`) are open sets behind one
 definition in `crates/tod-core/src/records/text.rs`. `Kind::new(text)` accepts 1 to 64 bytes, each a lowercase
 ASCII letter, a digit, `_`, `-` or `.`, and refuses anything else with `TextError::Empty`, `TooLong` or
-`NotLowercase`. Keeping labels to ASCII makes the lowercase rule exact and leaves no two spellings of one label.
+`BadLabelByte`. Keeping labels to ASCII makes the lowercase rule exact and leaves no two spellings of one label.
 64 bytes holds a dotted name such as `ci.build_failed` with room to spare.
 
 The bounded text types stand behind a second definition. Each is opaque UTF-8 text of 1 to `MAX_LEN` bytes,
-compared byte for byte with no normalization; `new` refuses empty text and text over the bound. Empty text is
+compared byte for byte with no normalization; `new` refuses empty text and text over the bound. A
+`DestinationId` or a `SourceId` is therefore matched by its exact bytes: `tracker` and `Tracker` are two
+destinations with two operation ids, and an adapter resolves the exact text it is given. Empty text is
 refused because every one of them names or states something, and an empty name is a defect upstream. The
 bounds, in bytes: 256 for the names and versions (`SourceId`, `DeliveryKey`, `DestinationId`, `ModelVersion`,
 `InstructionVersion`, `CommitId`, `Alias`), which holds any commit hash, model name or path-like key; 1,024 for a

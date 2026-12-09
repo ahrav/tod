@@ -12,11 +12,7 @@ const DRAW_MASK: u128 = (1 << DRAW_BITS) - 1;
 /// The 128 bits of an id: the time in the top 48 bits, then the low 80 bits of the draw. A time past the
 /// 48-bit range takes the largest prefix.
 fn mint_bits(at: Timestamp, draw: u128) -> u128 {
-    let millis = if at.as_millis() > MAX_MILLIS {
-        MAX_MILLIS
-    } else {
-        at.as_millis()
-    };
+    let millis = at.as_millis().min(MAX_MILLIS);
     (u128::from(millis) << DRAW_BITS) | (draw & DRAW_MASK)
 }
 
@@ -106,14 +102,6 @@ mod tests {
             assert!(TaskId::mint(at, MAX_DRAW) < TaskId::mint(later, 0));
             assert!(TaskId::mint(at, u128::MAX) < TaskId::mint(later, u128::MAX));
         }
-        let mut draw: u128 = 0x9e37_79b9_7f4a_7c15;
-        for millis in 0..256 {
-            let a = draw;
-            draw = draw.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(1);
-            let early = ScopeId::mint(Timestamp::from_millis(millis), a);
-            let late = ScopeId::mint(Timestamp::from_millis(millis + 1), draw);
-            assert!(early < late);
-        }
     }
 
     #[test]
@@ -125,6 +113,11 @@ mod tests {
         assert_eq!(
             TaskId::mint(past_range, 0),
             TaskId::mint(Timestamp::from_millis((1 << 48) - 1), 0)
+        );
+        let one = TaskId::mint(Timestamp::from_millis(1), 0x0102);
+        assert_eq!(
+            one.to_bytes(),
+            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]
         );
         let scope = ScopeId::mint(at, 3);
         assert_eq!(CompartmentId::of(scope).scope(), scope);

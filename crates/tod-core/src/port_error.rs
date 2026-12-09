@@ -73,5 +73,10 @@ mod tests {
         let cut = PortError::new(PortErrorKind::Unavailable, &long);
         assert_eq!(cut.detail().len(), PortError::MAX_DETAIL_LEN - 1);
         assert!(long.starts_with(cut.detail()));
+        let whole = "a".repeat(PortError::MAX_DETAIL_LEN);
+        assert_eq!(
+            PortError::new(PortErrorKind::Refused, &whole).detail(),
+            whole
+        );
     }
 }
