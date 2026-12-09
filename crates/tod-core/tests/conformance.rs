@@ -78,6 +78,10 @@ mod conformance {
             store.advance(1 << 32);
             let far = Timestamp::from_millis(1_110 + (1 << 32));
             assert_eq!(peer.now(), Ok(far), "advance moves the clock past 32 bits");
+            store.advance(0);
+            store.set(far);
+            let rule = "advance by 0 and set to the current reading change nothing";
+            assert_eq!(store.now(), Ok(far), "{rule}");
             let edge = InMemoryRecordStore::new();
             edge.set(Timestamp::from_millis(u64::MAX - 1));
             edge.advance(5);
@@ -287,6 +291,11 @@ mod conformance {
                     assert_eq!(heir.commit(put(&subject(draw))), Ok(()), "{rule}");
                 }
                 assert_eq!((heir.commits(), heir.killed()), (3, false), "{rule}");
+                heir.kill_after(3);
+                let rule = "a handle made from a worker handle takes a kill of its own";
+                let refused = heir.commit(put(&subject(19)));
+                assert_eq!(refused, Err(CommitError::Unavailable), "{rule}");
+                assert_eq!((heir.commits(), heir.killed()), (3, true), "{rule}");
             }
 
             {

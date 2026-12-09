@@ -415,11 +415,14 @@ whether a later adapter must keep one is the lead's ruling.
 The two fixtures of a kind set its optional fields together, so a store that changes a field only in a
 combination they leave out passes the suite.
 
-The suite also stores more than 1,000 subjects in each call and reads them through one scan, so a scan that
+The suite asserts every rule twice in one call, the second time with `store` and `other` exchanged, so a rule
+that holds through one handle and fails through the other fails the suite; a caller's two handles need no
+order. Each pass stores more than 1,000 subjects and reads them through one scan, so a scan that
 stops at a page of 1,000 rows or fewer fails it. The count is a choice: it covers pages of 100 and of 1,000
 rows, sizes that paged store interfaces often default to. A store with a larger page passes this check, and its
-adapter's ticket raises the count. Further cases the probe added: a failing check in a transaction of guards
-alone, and as the last entry of a transaction at the bound; two checks on one key, and two fences on one task,
+adapter's ticket raises the count. For every kind, on the row at version 2: a failing check under a stale version and under `Absent`, a passing
+check, two puts on the key and a check beside a put on it, each refused as the rule says. Further cases the
+probe added: a failing check in a transaction of guards alone, and as the last entry of a transaction at the bound; two checks on one key, and two fences on one task,
 that disagree, in both orders; a failing guard or put of one form of expectation ahead of a failing one of the
 other form; versions and tokens that differ only above 32 bits; a put of the record the key
 already holds, which stores the next version; two puts on one key that are not adjacent; a check on a put key
@@ -429,7 +432,8 @@ a space, and a key that opens the stored keys read as empty; an unfenced put tha
 holder and the deadline of a live and of a lapsed lease; a fence and a check that commit without a put; exactly
 the bound of guards alone. The suite's versions stay below 8, so it does not
 show how wide a store keeps a version. The core's case adds: a handle made from an armed or a
-killed handle starts unarmed at zero commits; reads past the limit kill nothing; a kill on the store's first
+killed handle starts unarmed at zero commits and takes a kill of its own; `advance` by 0 and `set` to the current
+reading change nothing; reads past the limit kill nothing; a kill on the store's first
 handle fires there and leaves its workers alone; a limit of seven, and limits past 32 bits; one row put 301 times reads version 301; `advance` on a worker handle, through a
 killed handle and past 32 bits moves the one clock; a transaction
 of one guard is not empty; a transaction's accessors keep list order for puts in descending key order and for

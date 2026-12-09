@@ -511,25 +511,28 @@ fn judge(
 /// writes only under keys it mints from `store`'s clock and `run` and leaves its rows in the store, so a caller
 /// passes a fresh `run` for each call and keeps other writers clear of those keys. It runs on one thread.
 /// Every key it mints is unused when the call starts. Its lapsed-lease case tests a deadline in the past on a
-/// store clock above 0. One call stores more than 1,000 subjects and reads them back through one scan.
+/// store clock above 0. It asserts every rule twice, the second time with the two handles exchanged. Each of
+/// the two passes stores more than 1,000 subjects and reads them back through one scan.
 pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
-    let opening = (
-        store.now().expect("now answers"),
-        other.now().expect("now answers"),
-    );
-    let mut mint = Mint::new(opening.0, run);
-    let probed = empty_reads(store, &mut mint);
-    put_under_absent(store, probed);
-    put_under_version(store, &mut mint);
-    check_guards_a_key_it_does_not_write(store, &mut mint);
-    failed_guard_applies_nothing(store, &mut mint);
-    mixed_kinds_land_together(store, &mut mint);
-    fence_passes_the_current_token_only(store, other, &mut mint);
-    unfenced_put_ignores_the_token(store, &mut mint);
-    scan_returns_one_kind_in_key_order(store, &mut mint);
-    two_handles_share_records(store, other, &mut mint);
-    invalid_transaction_is_refused(store, &mut mint);
-    now_never_goes_back(store, other, opening);
+    let mut mint = Mint::new(store.now().expect("now answers"), run);
+    for (store, other) in [(store, other), (other, store)] {
+        let opening = (
+            store.now().expect("now answers"),
+            other.now().expect("now answers"),
+        );
+        let probed = empty_reads(store, &mut mint);
+        put_under_absent(store, probed);
+        put_under_version(store, &mut mint);
+        check_guards_a_key_it_does_not_write(store, &mut mint);
+        failed_guard_applies_nothing(store, &mut mint);
+        mixed_kinds_land_together(store, &mut mint);
+        fence_passes_the_current_token_only(store, other, &mut mint);
+        unfenced_put_ignores_the_token(store, &mut mint);
+        scan_returns_one_kind_in_key_order(store, &mut mint);
+        two_handles_share_records(store, other, &mut mint);
+        invalid_transaction_is_refused(store, &mut mint);
+        now_never_goes_back(store, other, opening);
+    }
 }
 
 struct Mint {
@@ -1387,20 +1390,31 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
     for (record, now) in records.iter().zip(&touched_rows) {
         let kind = record.kind();
+        let conflict = CommitError::Conflict(record.key());
         for stale in [Expect::Version(1), Expect::Absent] {
             let rule = format!("{stale:?} conflicts on a {kind:?} at version 2");
-            refused(
-                store,
-                put(record, stale),
-                CommitError::Conflict(record.key()),
-                &rule,
-            );
+            refused(store, put(record, stale), conflict.clone(), &rule);
+            let check = Transaction::new().check(record.key(), stale);
+            let rule = format!("a check under {stale:?} fails on a {kind:?} at version 2");
+            refused(store, check, conflict.clone(), &rule);
+        }
+        let current = Expect::Version(2);
+        let check = Transaction::new().check(record.key(), current);
+        let rule = format!("a check under Version(2) passes on a {kind:?} at version 2");
+        lands(store, check, &rule);
+        let invalid = [
+            put(now, current).put((*record).clone(), current),
+            put(now, current).check(record.key(), current),
+        ];
+        for transaction in invalid {
+            let rule = format!("two puts, or a check and a put, on one {kind:?} key are invalid");
+            refused(store, transaction, CommitError::Invalid, &rule);
         }
         holds(
             store,
             now,
             2,
-            &format!("a conflict leaves the {kind:?} unchanged"),
+            &format!("a refused commit leaves the {kind:?} unchanged"),
         );
     }
     for now in &touched_rows {
@@ -1422,12 +1436,10 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             }
             for stale in [Expect::Absent, Expect::Version(version - 1)] {
                 let rule = format!("{stale:?} conflicts on a {kind:?} in any state");
-                refused(
-                    store,
-                    put(now, stale),
-                    CommitError::Conflict(now.key()),
-                    &rule,
-                );
+                let conflict = CommitError::Conflict(now.key());
+                refused(store, put(now, stale), conflict.clone(), &rule);
+                let check = Transaction::new().check(now.key(), stale);
+                refused(store, check, conflict, &rule);
             }
             holds(store, &state, version, "a conflict changes nothing");
         }
