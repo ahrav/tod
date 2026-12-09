@@ -64,3 +64,23 @@ impl IntakeFailure {
         &self.reason
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::IntakeFailure;
+    use crate::port_error::{PortError, PortErrorKind};
+    use crate::records::Timestamp;
+
+    #[test]
+    fn intake_failure_keeps_its_time_and_reason() {
+        for (millis, kind, detail) in [
+            (1_700_000_000_123, PortErrorKind::Unavailable, "source busy"),
+            (42, PortErrorKind::OutcomeUnknown, "reply lost"),
+        ] {
+            let failure =
+                IntakeFailure::new(Timestamp::from_millis(millis), PortError::new(kind, detail));
+            assert_eq!(failure.at(), Timestamp::from_millis(millis));
+            assert_eq!(failure.reason(), &PortError::new(kind, detail));
+        }
+    }
+}
