@@ -115,7 +115,10 @@ bounds, in bytes: 256 for the names and versions (`SourceId`, `DeliveryKey`, `De
 `Receipt`, a destination's own reference; 2,048 for a `Locator`, the address of bytes that can be fetched again,
 which holds a long URL; 4,096 for a `Statement`, a claim's text. A longer value is refused. An adapter whose
 native value is refused by a constructor, whether over its bound, empty or outside the label alphabet, maps it
-to a valid value. The mapping keeps distinct native values of one source distinct, a mapped value never equals a
+to a valid value. A delivery that arrives without a key of its own has no native key to map: the intake
+adapter takes its key from a value the source gives that one delivery on every read, or fails the read and
+leaves the position and the acknowledgement where they stand, so two keyless deliveries never share a
+`DeliveryId`. The mapping keeps distinct native values of one source distinct, a mapped value never equals a
 literal value or another mapped one, and the same native value gives the same value on every read, after a
 restart and on every worker, so a repeated delivery reproduces its `DeliveryId`. A destination adapter uses the
 same mapping for delivery and lookup. The adapter never truncates, since a cut would merge distinct deliveries
@@ -173,7 +176,12 @@ gives every action a new id, and a resend under it would bypass the destination'
 This extends the cutover rule in "The operation id hashes four inputs and nothing else". Before admitting a
 request, a writer resolves the four inputs against every encoding version with retained operations. A match
 uses the stored id, including for a confirmed operation. Only an absent action gets an id in the active
-encoding, under a conditional insert. The cutover fences writers that cannot perform this lookup, including
+encoding, and the commit that admits it settles the absence: it puts that id under `Expect::Absent` and
+carries a `Check(key, Absent)` guard on the action's id under every other retained encoding version. Two
+writers with different active encodings, during a forward cutover or a rollback, therefore cannot both admit
+the action. A writer whose commit returns `Conflict` resolves the inputs again and uses the stored id. The
+rule holds on every path that creates an operation, `request_effect` and `commit_step` alike. The cutover
+fences writers that cannot perform this lookup, including
 on rollback. Otherwise a repeat of a confirmed action could reach the destination under a second id.
 
 ### What the other supporting values hold

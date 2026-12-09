@@ -173,5 +173,29 @@ mod tests {
         );
         let cut = PortError::new(PortErrorKind::Unavailable, &multibyte);
         assert_eq!(cut.detail(), format!("{}\u{2026}", "x".repeat(BOUND - 6)));
+        // The 1,021-byte budget ends one byte into `\u{e9}`, two bytes into `\u{20ac}`, or right after `\u{e9}`.
+        for (head, c, tail, kept) in [
+            (BOUND - 4, "\u{e9}", "yyy", "x".repeat(BOUND - 4)),
+            (BOUND - 5, "\u{20ac}", "yyy", "x".repeat(BOUND - 5)),
+            (
+                BOUND - 5,
+                "\u{e9}",
+                "yyyy",
+                format!("{}\u{e9}", "x".repeat(BOUND - 5)),
+            ),
+        ] {
+            let input = format!("{}{c}{tail}", "x".repeat(head));
+            assert_eq!(input.len(), BOUND + 1);
+            let cut = PortError::new(PortErrorKind::Refused, &input);
+            assert_eq!(cut.detail(), format!("{kept}\u{2026}"));
+        }
+        // After the two-byte `ab` prefix, the 1,021-byte budget ends one byte into the 510th `\u{e9}`.
+        let long = format!("ab{}", "\u{e9}".repeat(BOUND));
+        assert_eq!(long.len(), 2 * BOUND + 2);
+        let cut = PortError::new(PortErrorKind::OutcomeUnknown, &long);
+        assert_eq!(
+            cut.detail(),
+            format!("ab{}\u{2026}", "\u{e9}".repeat((BOUND - 6) / 2))
+        );
     }
 }
