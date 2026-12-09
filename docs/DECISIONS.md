@@ -577,6 +577,15 @@ the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a 
 
 ## Invariant tests
 
+### A new gate starts in observe mode
+
+`.config/nextest.toml` sets `default-filter = 'not binary_id(=tod-core::invariants)'` under `[profile.default]`,
+so `cargo nextest run --workspace` reports the cases of the `invariants` test binary as skipped and the local
+gate passes at M0. `cargo test -p tod-core` builds and runs every case, and the campaign's grader reads them that
+way. A new gate starts in observe mode and enforces later: the reference kernel's change removes the line, and
+from then on the default run enforces the cases. The setting needs cargo-nextest 0.9.77 or later; the build host
+runs 0.9.152.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
