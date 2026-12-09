@@ -292,6 +292,31 @@ by its port key, in alphabetical order, each with the one case `in_memory`. It h
 port's case reads alone and the case's full name is `conformance::<port_key>::in_memory`, the prefix the grader
 filters on. A later port ticket adds one line to the first file and one module to the second.
 
+### Port traits are synchronous and object-safe
+
+Every port is `pub trait <Name>: Send + Sync` with `&self` methods, no generic parameter and no associated
+type, so `Arc<dyn <Name>>` holds any adapter and one wiring struct can hold a field for each port. A method
+reads, writes or submits, then returns: work that outlasts a call is submitted under a correlation id, and its
+completion arrives later as an intake event (C9). The core holds no async runtime, so the kernel's verbs stay
+plain functions over plain calls; a real adapter that does I/O blocks the calling thread, or drives its own
+runtime inside the call, behind the same trait. A method returns its value or a `PortError`, the record store's
+commit its `CommitError`; `Clock::now` and `Entropy::next_u128` return their value alone, since a clock reading
+and a random draw have no failure the kernel could act on. No adapter type crosses a port. Each in-memory
+adapter keeps its state behind one `Mutex` of its own and reads through a poisoned lock, starts no thread, holds
+no process-wide state, and iterates a `BTreeMap` or a `Vec` only, so every run of a seed sees one order (C10).
+
+### A blob is keyed by its compartment and its hash
+
+`BlobStore`, in `crates/tod-core/src/ports/blob_store.rs`, has `put(compartment, bytes)`, which returns
+`ContentHash::of(bytes)`, and `get(compartment, hash)`, which returns the bytes or `None`. A blob belongs to the
+compartment it was put in: the same bytes put in two compartments are two blobs, and a hash put in one
+compartment reads as absent from every other, so a read of a payload is bounded by the compartment that the
+read authority checks. A second put of the same bytes in one compartment keeps one blob and returns the same
+hash, so a retried put is harmless. `InMemoryBlobStore` keeps a `BTreeMap` keyed by compartment and hash and
+has no control. Its suite, `conformance(store, run)`, mints two fresh compartments from `run` and asserts the two
+rules of the port with the ways around them: an absent hash before the first put, empty bytes as a blob, a second
+blob that leaves the first, and a blob of the second compartment that the first lacks.
+
 ## Kernel verbs
 
 ## Invariant tests

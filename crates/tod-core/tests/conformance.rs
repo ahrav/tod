@@ -1,4 +1,15 @@
 mod conformance {
+    mod blob_store {
+        use tod_core::ports::blob_store::{InMemoryBlobStore, conformance};
+
+        #[test]
+        fn in_memory() {
+            let store = InMemoryBlobStore::new();
+            conformance(&store, 1);
+            conformance(&store, 2);
+        }
+    }
+
     mod record_store {
         use tod_core::ports::record_store::{
             CommitError, Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
