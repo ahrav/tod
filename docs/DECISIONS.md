@@ -223,6 +223,14 @@ the library.
 | `cost_per_accepted_report` | usd, lower | decision 12 of the specification; `BUDGETS` in `crates/tod/src/lib.rs` holds it |
 
 A budget is an estimate from the build plan, so every reading of these targets is a budget and is reported as
-one. The ticket that builds a measure's path names the budget it replaces and makes a measurement that is no
-worse than that budget an acceptance line. A budget only tightens: a change may raise a higher-is-better budget
-or lower a lower-is-better one, and no entry here moves a budget the other way.
+one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
+than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would
+loosen one is a new entry here that names this one.
+
+### No entry loosens a budget
+
+This entry replaces the last sentence of "Bench targets print budgets, and a budget only tightens", which let a
+new entry loosen a budget. A budget only tightens: a change may raise a higher-is-better budget or lower a
+lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
+each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
+measurement above a budget goes to the campaign's lead.
