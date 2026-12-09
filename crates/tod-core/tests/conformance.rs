@@ -48,6 +48,7 @@ mod conformance {
             store.set(start);
             conformance(&store, &store.worker(), 1);
             conformance(&store, &store.worker(), 1 | 1 << 63);
+            conformance(&store, &store.worker(), 2);
             assert_eq!(
                 store.now(),
                 Ok(start),
@@ -115,15 +116,41 @@ mod conformance {
                     "a transaction with puts is not empty"
                 );
                 assert!(Transaction::new().is_empty(), "a new transaction is empty");
+                let guards = [
+                    Transaction::new().check(second.key(), Expect::Absent),
+                    Transaction::new().fence(missing, FencingToken::INITIAL),
+                ];
+                for transaction in guards {
+                    let rule = "a transaction of one guard is not empty";
+                    assert_eq!(
+                        (transaction.len(), transaction.is_empty()),
+                        (1, false),
+                        "{rule}"
+                    );
+                }
                 assert!(!transaction.is_valid(), "a check on a put key is invalid");
                 let row = Versioned::new(first.clone(), 3);
                 assert_eq!(row.version(), 3, "a row reads its version");
                 assert_eq!(row.into_record(), first, "a row gives back its record");
-                assert_eq!(
-                    CommitError::Invalid.to_string(),
-                    "invalid transaction",
-                    "a commit error displays its kind"
-                );
+                let shown = [
+                    (CommitError::Invalid, "invalid transaction".to_owned()),
+                    (
+                        CommitError::Unavailable,
+                        "record store unavailable".to_owned(),
+                    ),
+                    (
+                        CommitError::Conflict(first.key()),
+                        format!("conflict on {:?}", first.key()),
+                    ),
+                    (
+                        CommitError::Fenced(missing),
+                        format!("fenced on {missing:?}"),
+                    ),
+                ];
+                for (failure, text) in shown {
+                    let rule = "a commit error displays its kind and what it names";
+                    assert_eq!(failure.to_string(), text, "{rule}");
+                }
             }
 
             {
@@ -148,6 +175,16 @@ mod conformance {
                     !text.contains("finding"),
                     "a handle's Debug shows no record"
                 );
+                let shown = [
+                    (text, "InMemoryRecordStore { handle: 0, .. }"),
+                    (
+                        format!("{worker:?}"),
+                        "InMemoryRecordStore { handle: 1, .. }",
+                    ),
+                ];
+                for (text, expected) in shown {
+                    assert_eq!(text, expected, "a handle's Debug names its type and handle");
+                }
                 let rows: Vec<Versioned> = landed
                     .iter()
                     .map(|record| Versioned::new(record.clone(), 1))
@@ -228,6 +265,13 @@ mod conformance {
                     );
                 }
                 assert_eq!(worker.commits(), 2, "a refused commit is not counted");
+                let heir = worker.worker();
+                let rule = "a handle made from a killed handle starts unarmed at zero commits";
+                assert_eq!((heir.commits(), heir.killed()), (0, false), "{rule}");
+                for draw in 16..19 {
+                    assert_eq!(heir.commit(put(&subject(draw))), Ok(()), "{rule}");
+                }
+                assert_eq!((heir.commits(), heir.killed()), (3, false), "{rule}");
             }
 
             {
@@ -314,6 +358,18 @@ mod conformance {
                 }
                 late.kill_after(1);
                 assert!(!late.killed(), "arming alone kills nothing");
+                let reads = (
+                    late.get(&held.key()).map(|row| row.is_some()),
+                    late.scan(RecordKind::Subject).map(|rows| rows.is_empty()),
+                    late.now().is_ok(),
+                );
+                let rule = "reads past the limit answer and kill nothing";
+                assert_eq!(reads, (Ok(true), Ok(false), true), "{rule}");
+                assert!(!late.killed(), "{rule}");
+                let heir = late.worker();
+                let rule = "a handle made from an armed handle is unarmed";
+                assert_eq!(heir.commit(put(&subject(40))), Ok(()), "{rule}");
+                assert_eq!((heir.commits(), heir.killed()), (1, false), "{rule}");
                 let before = rows();
                 assert_eq!(
                     late.commit(put(&subject(35))),

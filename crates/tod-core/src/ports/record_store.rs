@@ -10,10 +10,11 @@ use crate::records::{
     Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
     ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
     EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion, InstructionVersion,
-    IntakeFailure, Key, Link, LinkId, LinkKind, ModelVersion, Note, NoteId, Operation, OperationId,
-    OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
-    TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation,
+    OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId,
+    Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
+    TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState,
+    WorkerId,
 };
 
 /// The most guards and puts that one transaction holds, counted together.
@@ -510,7 +511,7 @@ fn judge(
 /// writes only under keys it mints from `store`'s clock and `run` and leaves its rows in the store, so a caller
 /// passes a fresh `run` for each call and keeps other writers clear of those keys. It runs on one thread.
 /// Every key it mints is unused when the call starts. Its lapsed-lease case tests a deadline in the past on a
-/// store clock above 0.
+/// store clock above 0. One call stores more than 1,000 subjects and reads them back through one scan.
 pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
     let opening = (
         store.now().expect("now answers"),
@@ -558,34 +559,53 @@ impl Mint {
     }
 
     fn text(&mut self) -> String {
-        format!("conformance-{:x}-{:x}", self.at.as_millis(), self.draw())
+        format!(
+            "Conformance \u{c9}-{:x}-{:x}",
+            self.at.as_millis(),
+            self.draw()
+        )
     }
 
     fn label<T>(text: &str, make: impl FnOnce(&str) -> Result<T, TextError>) -> T {
         make(text).expect("a valid text")
     }
 
+    fn evidence(&mut self) -> Vec<EvidenceRef> {
+        let (event, trace) = (
+            EventId::mint(self.at, self.draw()).expect("a store time inside the id range"),
+            TraceId::mint(self.at, self.draw()).expect("a store time inside the id range"),
+        );
+        vec![
+            EvidenceRef::Event(event),
+            EvidenceRef::Trace(trace),
+            EvidenceRef::Blob(ContentHash::of(b"evidence")),
+        ]
+    }
+
     /// The `full` fixture uses non-default values so round-trip checks can detect fields that revert to
-    /// constructor defaults.
+    /// constructor defaults. Values at `u64::MAX` expose truncation to 32 bits and clamping to `i64::MAX`.
+    /// Lists of two or more entries expose a dropped entry. Texts with upper case, a space and `É` expose
+    /// case folding and a narrower character set.
     fn record(&mut self, kind: RecordKind, full: bool) -> Record {
         let (at, scope, compartment) = (self.at, self.scope, self.compartment);
+        let largest = Cost::from_billionths(u64::MAX);
         match kind {
             RecordKind::Scope => {
                 let mut record = self.fresh_scope();
                 if full {
                     record.parent = Some(scope);
-                    record.goal_version = GoalVersion::new(2).expect("a valid version");
+                    record.goal_version = GoalVersion::new(u64::MAX).expect("a valid version");
                     let destination = Self::label("scope-destination", DestinationId::new);
                     let authority = Authority::empty().with_read(compartment);
                     record.authority = authority.with_publish(destination);
-                    record.budget = Budget::capped_at(Cost::from_billionths(9));
+                    record.budget = Budget::capped_at(largest);
                 }
                 Record::Scope(record)
             }
             RecordKind::Event => {
                 let mut event = self.event();
                 if full {
-                    event.subjects = vec![self.subject().id];
+                    event.subjects = vec![self.subject().id, self.subject().id];
                     event.status = EventStatus::Handled;
                     event.task = Some(self.task().id);
                     event.correlation_id = Some(
@@ -606,6 +626,7 @@ impl Mint {
                     let deadline = Timestamp::from_millis(at.as_millis().saturating_add(9));
                     task.lease_expires_at = Some(deadline);
                     task.state = TaskState::Running;
+                    task.fencing_token = token(u64::MAX);
                 }
                 Record::Task(task)
             }
@@ -617,7 +638,7 @@ impl Mint {
                 let mut wait = Wait::new(id, task, trigger, at, cancel, scope, compartment, at);
                 if full {
                     wait.state = WaitState::Completed;
-                    wait.deadline = Timestamp::from_millis(at.as_millis().saturating_add(9));
+                    wait.deadline = Timestamp::from_millis(u64::MAX);
                 }
                 Record::Wait(wait)
             }
@@ -630,7 +651,7 @@ impl Mint {
                 let mut operation =
                     Operation::new(id, task, hash, destination, scope, compartment, at);
                 if full {
-                    operation.receipt = Some(Self::label("receipt", Receipt::new));
+                    operation.receipt = Some(Self::label("Receipt \u{c9}", Receipt::new));
                     operation.state = OperationState::Confirmed;
                 }
                 Record::Operation(operation)
@@ -656,16 +677,22 @@ impl Mint {
                     at,
                 );
                 if full {
-                    entry.model_version = Some(Self::label("model", ModelVersion::new));
-                    let instructions = Self::label("instructions", InstructionVersion::new);
+                    entry.model_version = Some(Self::label("Model \u{c9}", ModelVersion::new));
+                    let instructions = Self::label("Instructions \u{c9}", InstructionVersion::new);
                     entry.instruction_version = Some(instructions);
+                    entry.cost = largest;
+                    entry.payload_ref = PayloadRef::Fetchable {
+                        locator: Self::label("Locator \u{c9}", Locator::new),
+                        hash: ContentHash::of(b"fetchable"),
+                    };
                 }
                 Record::TraceEntry(entry)
             }
             RecordKind::Subject => {
                 let mut subject = self.subject();
                 if full {
-                    subject.aliases = vec![Self::label("alias", Alias::new)];
+                    let aliases = ["Alias \u{c9}", "alias"];
+                    subject.aliases = aliases.map(|alias| Self::label(alias, Alias::new)).to_vec();
                 }
                 Record::Subject(subject)
             }
@@ -677,8 +704,8 @@ impl Mint {
                 let mut link = Link::new(id, from, to, link_kind, origin, scope, compartment, at);
                 if full {
                     link.origin = Origin::Owner;
-                    link.evidence = vec![EvidenceRef::Blob(ContentHash::of(b"evidence"))];
-                    link.checked_commit = Some(Self::label("commit", CommitId::new));
+                    link.evidence = self.evidence();
+                    link.checked_commit = Some(Self::label("Commit \u{c9}", CommitId::new));
                 }
                 Record::Link(link)
             }
@@ -687,14 +714,18 @@ impl Mint {
                     ClaimId::mint(at, self.draw()).expect("a store time inside the id range"),
                     self.subject().id,
                 );
-                let statement = Self::label("conformance", Statement::new);
+                let text = if full {
+                    let head = "Statement \u{c9} ";
+                    format!("{head}{}", "s".repeat(Statement::MAX_LEN - head.len()))
+                } else {
+                    "conformance".to_owned()
+                };
+                let statement = Self::label(&text, Statement::new);
                 let run = RunId::mint(at, self.draw()).expect("a store time inside the id range");
                 let mut claim =
                     Claim::new(id, subject, statement, run, full, scope, compartment, at);
                 if full {
-                    claim.evidence = vec![EvidenceRef::Trace(
-                        TraceId::mint(at, self.draw()).expect("a store time inside the id range"),
-                    )];
+                    claim.evidence = self.evidence();
                     claim.state = ClaimState::Verified;
                 }
                 Record::Claim(claim)
@@ -703,11 +734,11 @@ impl Mint {
                 let source = SourceId::new(&self.text()).expect("a valid source");
                 let mut cursor = SourceCursor::new(source, 1, scope, compartment, at);
                 if full {
-                    cursor.position = Position::new(7).expect("a valid position");
+                    cursor.position = Position::new(u64::MAX).expect("a valid position");
                     cursor.checked_at = Some(at);
                     let failure = PortError::new(PortErrorKind::Refused, "conformance");
                     cursor.last_failure = Some(IntakeFailure::new(at, failure));
-                    cursor.stale_after_ms = 9;
+                    cursor.stale_after_ms = u64::MAX;
                 }
                 Record::SourceCursor(cursor)
             }
@@ -716,8 +747,9 @@ impl Mint {
                 let mut note =
                     Note::new(id, ContentHash::of(b"conformance"), scope, compartment, at);
                 if full {
-                    note.subjects = vec![self.subject().id];
-                    note.sources = vec![Key::Task(self.task().id)];
+                    note.subjects = vec![self.subject().id, self.subject().id];
+                    let sources = RecordKind::ALL.map(|kind| self.record(kind, false).key());
+                    note.sources = sources.to_vec();
                 }
                 Record::Note(note)
             }
@@ -762,24 +794,70 @@ impl Mint {
     }
 }
 
-/// `touched` preserves the record key while changing only `created_at`.
+/// `touched` preserves the record key while changing `created_at` and `schema_version`.
 fn touched(record: &Record) -> Record {
     let mut record = record.clone();
-    let created_at = match &mut record {
-        Record::Scope(record) => &mut record.created_at,
-        Record::Event(record) => &mut record.created_at,
-        Record::Task(record) => &mut record.created_at,
-        Record::Wait(record) => &mut record.created_at,
-        Record::Operation(record) => &mut record.created_at,
-        Record::TraceEntry(record) => &mut record.created_at,
-        Record::Subject(record) => &mut record.created_at,
-        Record::Link(record) => &mut record.created_at,
-        Record::Claim(record) => &mut record.created_at,
-        Record::SourceCursor(record) => &mut record.created_at,
-        Record::Note(record) => &mut record.created_at,
+    let (created_at, schema_version) = match &mut record {
+        Record::Scope(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Event(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Task(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Wait(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Operation(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::TraceEntry(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Subject(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Link(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Claim(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::SourceCursor(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Note(record) => (&mut record.created_at, &mut record.schema_version),
     };
     *created_at = Timestamp::from_millis(created_at.as_millis().wrapping_add(1));
+    *schema_version = schema_version.successor().expect("a later schema version");
     record
+}
+
+fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
+    match record.clone() {
+        Record::Task(task) => [TaskState::Waiting, TaskState::Done, TaskState::Cancelled]
+            .map(|state| {
+                Record::Task(Task {
+                    state,
+                    ..task.clone()
+                })
+            })
+            .to_vec(),
+        Record::Wait(wait) => [WaitState::TimedOut, WaitState::Cancelled]
+            .map(|state| {
+                Record::Wait(Wait {
+                    state,
+                    ..wait.clone()
+                })
+            })
+            .to_vec(),
+        Record::Operation(operation) => {
+            let states = [
+                OperationState::Dispatched,
+                OperationState::Failed,
+                OperationState::Unknown,
+            ];
+            states
+                .map(|state| {
+                    Record::Operation(Operation {
+                        state,
+                        ..operation.clone()
+                    })
+                })
+                .to_vec()
+        }
+        Record::Claim(claim) => vec![Record::Claim(Claim {
+            state: ClaimState::Disputed,
+            ..claim
+        })],
+        Record::Link(link) => vec![Record::Link(Link {
+            origin: Origin::Agent,
+            ..link
+        })],
+        _ => Vec::new(),
+    }
 }
 
 fn with_alias(subject: &Subject, alias: &str) -> Record {
@@ -978,6 +1056,9 @@ fn check_guards_a_key_it_does_not_write(store: &dyn RecordStore, mint: &mut Mint
             &rule,
         );
         absent(store, &refusal, "a failed check stops the put");
+        let alone = Transaction::new().check(checked.key(), failing);
+        let rule = format!("a check alone under {failing:?} fails on version 1");
+        refused(store, alone, CommitError::Conflict(checked.key()), &rule);
     }
     let (missing, refusal) = (Record::Task(mint.task()), Record::Task(mint.task()));
     let transaction = put(&refusal, Expect::Absent).check(missing.key(), Expect::Version(0));
@@ -1210,6 +1291,17 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             &format!("a conflict leaves the {kind:?} unchanged"),
         );
     }
+    for now in &touched_rows {
+        let (kind, mut version) = (now.kind(), 2);
+        for state in states_the_fixtures_leave_out(now) {
+            let rule = format!("a {kind:?} lands in a state its fixtures leave out");
+            lands(store, put(&state, Expect::Version(version)), &rule);
+            version += 1;
+            let rule = format!("a {kind:?} keeps the state it was put in");
+            holds(store, &state, version, &rule);
+            scans(store, &state, version, &rule);
+        }
+    }
     let (task, subject) = mint.twins();
     assert_eq!(
         task.id.to_bytes(),
@@ -1218,6 +1310,9 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     );
     let (task, subject) = (Record::Task(task), Record::Subject(subject));
     put_new(store, &task);
+    let rule = "a subject key is empty beside a task of the same id bits";
+    absent(store, &subject, rule);
+    scans_none(store, &subject, rule);
     put_new(store, &subject);
     holds(
         store,
@@ -1572,6 +1667,10 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
         put_all([&check_on_put])
             .check(held.key(), Expect::Absent)
             .check(check_on_put.key(), Expect::Absent),
+        put_all([&check_on_put])
+            .check(check_on_put.key(), Expect::Absent)
+            .check(held.key(), Expect::Version(1)),
+        put_all(mixed.iter().chain([&duplicate, &check_on_put, &twin])),
         put_each([&held, &held_again], Expect::Version(1)),
         put(&held, Expect::Version(1)).put(held_again.clone(), Expect::Absent),
         put(&held_again, Expect::Version(1)).check(held.key(), Expect::Version(1)),
@@ -1592,8 +1691,18 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
     assert_eq!(transaction.len(), TRANSACTION_BOUND, "exactly the bound");
     let rule = "exactly the bound of guards and puts lands, a fence and a repeated check included";
     lands(store, transaction, rule);
-    for record in &full {
+    const LARGEST_PAGE: usize = 1_000;
+    let mut many = full;
+    while many.len() <= LARGEST_PAGE {
+        let batch = subjects(TRANSACTION_BOUND);
+        lands(store, put_all(&batch), "the bound of puts alone lands");
+        many.extend(batch);
+    }
+    let rows = scan(store, RecordKind::Subject);
+    for record in &many {
         holds(store, record, 1, "the bound's puts landed");
+        let rule = "a scan returns every row of its kind, past a page of 1,000 rows";
+        assert!(rows.contains(&Versioned::new(record.clone(), 1)), "{rule}");
     }
 }
 

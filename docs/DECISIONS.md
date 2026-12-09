@@ -394,6 +394,29 @@ The in-memory kill has three states: unarmed, armed with a limit, and fired. `ki
 unchanged, so a crashed handle stays refused. Before the kill fires, a later `kill_after` replaces the limit,
 which counts the handle's applied commits since it was made; an empty or guard-only commit counts as one.
 
+### The suite's fixtures hold what a lossy store would change
+
+This entry adds to "The record store's contract after review". A planted-defect probe of the suite found that a
+store could pass it while it changed a stored value the fixtures never held: a number above `i64::MAX` or above
+32 bits, a list entry past the first, a text with upper case or a character outside ASCII, a text at its
+length bound, an enum variant neither fixture used, a schema version other than the initial one. A persistent
+adapter stores numbers in signed columns, lists in child rows and enums as codes, so each of these is a defect
+it can have, and the suite is what such an adapter proves itself with. The fixture with its fields set now holds
+`u64::MAX` in each counter, cost, position and deadline, two entries or more in each list, free texts with upper
+case, a space and `É`, a statement at its length bound, all three evidence variants, a fetchable payload, and one
+note source of every key kind. After the changed puts under `Version(1)`, which now also raise the schema
+version, each task, wait, operation, claim and link is put once more in every state or origin that its two
+fixtures leave out, and read back through get and scan.
+
+The suite also stores more than 1,000 subjects in each call and reads them through one scan, so a scan that
+stops at a page of 1,000 rows or fewer fails it. The count is a choice: it covers pages of 100 and of 1,000
+rows, sizes that paged store interfaces often default to. A store with a larger page passes this check, and its
+adapter's ticket raises the count. Further cases the probe added: a failing check in a transaction of guards alone; two puts on one key that are not
+adjacent; a check on a put key ahead of another guard; a subject key read as empty beside a task of the same id
+bits. The core's case adds: a handle made from an armed or a killed handle starts unarmed at zero commits; reads
+past the limit kill nothing; a transaction of one guard is not empty; the text of each commit error and of a
+handle's `Debug`; a third call of the suite whose `run` differs from the first in a low bit.
+
 ## Kernel verbs
 
 ## Invariant tests
