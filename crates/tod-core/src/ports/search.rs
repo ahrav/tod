@@ -52,10 +52,9 @@ impl Search for InMemorySearch {
 pub fn conformance(search: &dyn Search, run: u64) {
     let at = Timestamp::from_millis(0);
     let draw = u128::from(run) << 16;
-    let [home, other] = [1, 2].map(|n| {
-        CompartmentId::of(ScopeId::mint(at, draw | n).expect("time 0 lies inside the id range"))
-    });
-    let key = Key::Subject(SubjectId::mint(at, draw).expect("time 0 lies inside the id range"));
+    let mint = "time 0 lies inside the id range";
+    let [home, other] = [1, 2].map(|n| CompartmentId::of(ScopeId::mint(at, draw | n).expect(mint)));
+    let key = Key::Subject(SubjectId::mint(at, draw).expect(mint));
     let text = format!("conformance text {run:x}");
     assert_eq!(
         search.index(home, key.clone(), &text),
@@ -71,5 +70,10 @@ pub fn conformance(search: &dyn Search, run: u64) {
         search.query(other, &text, 8),
         Ok(Vec::new()),
         "a text indexed in one compartment is not found from another"
+    );
+    assert_eq!(
+        search.query(home, &text, 0),
+        Ok(Vec::new()),
+        "a query gives at most limit keys"
     );
 }

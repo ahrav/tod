@@ -60,12 +60,13 @@ mod conformance {
 
     mod compute {
         use tod_core::ports::compute::{InMemoryCompute, conformance};
+        use tod_core::records::Timestamp;
 
         #[test]
         fn in_memory() {
             let compute = InMemoryCompute::default();
-            conformance(&compute, 1);
-            conformance(&compute, 2);
+            conformance(&compute, Timestamp::from_millis(60_000), 1);
+            conformance(&compute, Timestamp::from_millis(60_000), 2);
         }
     }
 
@@ -314,7 +315,8 @@ mod conformance {
         #[test]
         fn in_memory() {
             let bundles = InMemoryFailureBundles::default();
-            let artifact = Locator::new("artifacts/run-7/trace").expect("a valid locator");
+            let artifacts = ["artifacts/run-7/trace", "artifacts/run-7/log"]
+                .map(|path| Locator::new(path).expect("a valid locator"));
             let bundle = |key: &str, seed: u64| {
                 let (build, invariant) = ("build-7".to_owned(), "i2".to_owned());
                 FailureBundle::new(
@@ -322,7 +324,7 @@ mod conformance {
                     build,
                     seed,
                     invariant,
-                    vec![artifact.clone()],
+                    artifacts.to_vec(),
                 )
             };
             bundles.prepare(bundle("bundle-1", 1));
@@ -614,8 +616,8 @@ mod conformance {
         #[test]
         fn in_memory() {
             let model = InMemoryModelAccess::default();
-            conformance(&model, 1);
-            conformance(&model, 2);
+            conformance(&model, [b"first\0\xff request", b"second request"], 1);
+            conformance(&model, [b"first\0\xff request", b"second request"], 2);
         }
     }
 
@@ -984,57 +986,28 @@ mod conformance {
     }
 
     mod router {
-        use tod_core::ports::router::{InMemoryRouter, Route, Router, conformance};
-        use tod_core::records::{
-            CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind,
-            ScopeId, SourceId, SubjectId, TaskId, Timestamp,
-        };
+        use tod_core::ports::router::{InMemoryRouter, conformance};
 
         #[test]
         fn in_memory() {
-            let router = InMemoryRouter::default();
+            let router = InMemoryRouter;
             conformance(&router, 1);
-            let at = Timestamp::from_millis(5);
-            let mint = "a time inside the id range";
-            let (scope, subject) = (
-                ScopeId::mint(at, 1).expect(mint),
-                SubjectId::mint(at, 2).expect(mint),
-            );
-            let task = TaskId::mint(at, 3).expect(mint);
-            let source = SourceId::new("case").expect("a valid source");
-            let key = DeliveryKey::new("key-1").expect("a valid key");
-            let kind = EventKind::new("case").expect("a valid label");
-            let id = EventId::mint(at, 4).expect(mint);
-            let delivery = DeliveryId::new(source, key);
-            let compartment = CompartmentId::of(scope);
-            let mut event = Event::new(
-                id,
-                delivery,
-                kind,
-                ContentHash::of(b""),
-                scope,
-                compartment,
-                at,
-            );
-            event.subjects.push(subject);
-            router.assign(subject, task);
-            assert_eq!(
-                router.route(&event),
-                Ok(Route::Task(task)),
-                "an assigned subject routes to its task"
-            );
             conformance(&router, 2);
         }
     }
 
     mod runner {
         use tod_core::ports::runner::{InMemoryRunner, conformance};
+        use tod_core::records::{TaskId, Timestamp};
 
         #[test]
         fn in_memory() {
             let runner = InMemoryRunner::default();
-            conformance(&runner, 1);
-            conformance(&runner, 2);
+            let tasks = [1, 2].map(|n| {
+                TaskId::mint(Timestamp::from_millis(5), n).expect("a time inside the id range")
+            });
+            conformance(&runner, tasks, 1);
+            conformance(&runner, tasks, 2);
         }
     }
 
@@ -1044,8 +1017,8 @@ mod conformance {
         #[test]
         fn in_memory() {
             let sandbox = InMemorySandbox::default();
-            conformance(&sandbox, 1);
-            conformance(&sandbox, 2);
+            conformance(&sandbox, [b"first\0\xff request", b"second request"], 1);
+            conformance(&sandbox, [b"first\0\xff request", b"second request"], 2);
         }
     }
 

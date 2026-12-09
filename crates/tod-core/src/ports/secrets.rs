@@ -7,7 +7,8 @@ use std::sync::{Mutex, PoisonError};
 use crate::port_error::PortError;
 use crate::records::ScopeId;
 
-/// A secret's bytes. `Debug` shows no byte of them.
+/// A secret's bytes. `Debug` shows no byte of them. Equality compares the bytes in time that depends on them,
+/// for suites and tests.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Vec<u8>);
 

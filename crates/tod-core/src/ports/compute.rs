@@ -2,7 +2,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use crate::port_error::PortError;
+use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{TaskId, Timestamp};
 
 /// The handle of one provisioned instance.
@@ -38,7 +38,9 @@ impl Compute for InMemoryCompute {
             .provisioned
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *provisioned += 1;
+        *provisioned = provisioned.checked_add(1).ok_or_else(|| {
+            PortError::new(PortErrorKind::Refused, "every instance handle is used")
+        })?;
         Ok(Instance(*provisioned))
     }
 
@@ -47,12 +49,11 @@ impl Compute for InMemoryCompute {
     }
 }
 
-/// The suite panics at the first broken rule. It provisions two instances for a task it mints from `run` and
-/// releases both.
-pub fn conformance(compute: &dyn Compute, run: u64) {
+/// The suite panics at the first broken rule. It provisions two instances, held until `until`, a time the
+/// adapter accepts, for a task it mints from `run`, and releases both.
+pub fn conformance(compute: &dyn Compute, until: Timestamp, run: u64) {
     let at = Timestamp::from_millis(0);
-    let owner = TaskId::mint(at, u128::from(run)).expect("time 0 lies inside the id range");
-    let until = Timestamp::from_millis(60_000);
+    let owner = TaskId::mint(at, u128::from(run) << 16).expect("time 0 lies inside the id range");
     let first = compute.provision(owner, until).expect("provision answers");
     let second = compute.provision(owner, until).expect("provision answers");
     assert_ne!(first, second, "two live instances have distinct handles");

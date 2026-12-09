@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::port_error::PortError;
 use crate::records::CommitId;
 
-/// The key of a change under review in its repository.
+/// The port's own key of a change under review, unique across the repositories the port reads.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChangeKey(String);
 
@@ -47,8 +47,7 @@ impl Change {
 }
 
 pub trait VersionControl: Send + Sync {
-    /// `change` gives the change under review under `key` whole, or `None` for a key the repository does not
-    /// hold.
+    /// `change` gives the change under review under `key` whole, or `None` for a key the port does not hold.
     fn change(&self, key: &ChangeKey) -> Result<Option<Change>, PortError>;
 }
 

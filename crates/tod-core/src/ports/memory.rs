@@ -47,12 +47,13 @@ impl Memory for InMemoryMemory {
 }
 
 /// The suite panics at the first broken rule. It remembers only a claim whose ids and compartments it mints
-/// from `run`, so a caller over a shared memory passes a fresh `run` for each call.
+/// from `run`, so a caller over a shared memory passes a fresh `run` for each call. The claim's scope differs
+/// from the scope that bounds its compartment, as a delegated task's does.
 pub fn conformance(memory: &dyn Memory, run: u64) {
     let at = Timestamp::from_millis(0);
     let draw = u128::from(run) << 16;
     let mint = "time 0 lies inside the id range";
-    let [home, other] = [1, 2].map(|n| ScopeId::mint(at, draw | n).expect(mint));
+    let [home, other, delegated] = [1, 2, 3].map(|n| ScopeId::mint(at, draw | n).expect(mint));
     let [subject, unrelated] = [1, 2].map(|n| SubjectId::mint(at, draw | n).expect(mint));
     let claim = Claim::new(
         ClaimId::mint(at, draw).expect(mint),
@@ -60,7 +61,7 @@ pub fn conformance(memory: &dyn Memory, run: u64) {
         Statement::new(&format!("conformance claim {run:x}")).expect("a valid statement"),
         RunId::mint(at, draw).expect(mint),
         false,
-        home,
+        delegated,
         CompartmentId::of(home),
         at,
     );

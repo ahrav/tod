@@ -1,8 +1,5 @@
 //! `Router` names the task an inbox event belongs to, or says that the event starts a new one.
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
-
 use crate::port_error::PortError;
 use crate::records::{
     CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind, ScopeId,
@@ -17,30 +14,18 @@ pub enum Route {
 }
 
 pub trait Router: Send + Sync {
-    /// `route` answers `Task` with the task that the event's key leads to, and `New` for an event whose key the
-    /// router does not know.
+    /// `route` answers `Task` with the task that a key the router reads from the event leads to, and `New` for
+    /// an event none of whose keys the router knows.
     fn route(&self, event: &Event) -> Result<Route, PortError>;
 }
 
-/// Routes an event by its subjects: to the task assigned to the first of them that has one, else `New`.
+/// Holds no key, so every event routes to `New`.
 #[derive(Debug, Default)]
-pub struct InMemoryRouter {
-    tasks: Mutex<BTreeMap<SubjectId, TaskId>>,
-}
-
-impl InMemoryRouter {
-    /// `assign` routes each later event that names `subject` to `task`, replacing an earlier assignment.
-    pub fn assign(&self, subject: SubjectId, task: TaskId) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        tasks.insert(subject, task);
-    }
-}
+pub struct InMemoryRouter;
 
 impl Router for InMemoryRouter {
-    fn route(&self, event: &Event) -> Result<Route, PortError> {
-        let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        let task = event.subjects.iter().find_map(|subject| tasks.get(subject));
-        Ok(task.map_or(Route::New, |task| Route::Task(*task)))
+    fn route(&self, _event: &Event) -> Result<Route, PortError> {
+        Ok(Route::New)
     }
 }
 
@@ -49,13 +34,14 @@ impl Router for InMemoryRouter {
 pub fn conformance(router: &dyn Router, run: u64) {
     let at = Timestamp::from_millis(0);
     let draw = u128::from(run) << 16;
-    let scope = ScopeId::mint(at, draw).expect("time 0 lies inside the id range");
+    let mint = "time 0 lies inside the id range";
+    let scope = ScopeId::mint(at, draw).expect(mint);
     let delivery = DeliveryId::new(
         SourceId::new("conformance").expect("a valid source"),
         DeliveryKey::new(&format!("router-{run:x}")).expect("a valid key"),
     );
     let mut event = Event::new(
-        EventId::mint(at, draw).expect("time 0 lies inside the id range"),
+        EventId::mint(at, draw).expect(mint),
         delivery,
         EventKind::new("conformance").expect("a valid label"),
         ContentHash::of(b""),
@@ -63,9 +49,7 @@ pub fn conformance(router: &dyn Router, run: u64) {
         CompartmentId::of(scope),
         at,
     );
-    event
-        .subjects
-        .push(SubjectId::mint(at, draw).expect("time 0 lies inside the id range"));
+    event.subjects.push(SubjectId::mint(at, draw).expect(mint));
     for _ in 0..2 {
         assert_eq!(
             router.route(&event),

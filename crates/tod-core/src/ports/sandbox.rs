@@ -4,7 +4,9 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use super::runner::{Submitted, accept, submits_once};
+pub use super::runner::Submitted;
+
+use super::runner::{accept, submits_once};
 use crate::port_error::PortError;
 use crate::records::CorrelationId;
 
@@ -26,11 +28,11 @@ impl Sandbox for InMemorySandbox {
     }
 }
 
-/// The suite panics at the first broken rule. It submits only under correlation ids it mints from `run`, so a
-/// caller over a shared sandbox passes a fresh `run` for each call.
-pub fn conformance(sandbox: &dyn Sandbox, run: u64) {
+/// The suite panics at the first broken rule. `commands` are two distinct commands the sandbox accepts. It submits only under
+/// correlation ids it mints from `run`, so a caller over a shared adapter passes a fresh `run` for each call.
+pub fn conformance(sandbox: &dyn Sandbox, commands: [&[u8]; 2], run: u64) {
     submits_once(
-        &|correlation, command| sandbox.submit(correlation, &[command]),
+        &|correlation, n| sandbox.submit(correlation, commands[n]),
         run,
     );
 }

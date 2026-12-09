@@ -23,9 +23,11 @@ impl TaskEngine for InMemoryTaskEngine {
     fn claim(&self, task: TaskId, worker: WorkerId) -> Result<Option<FencingToken>, PortError> {
         let mut holders = self.holders.lock().unwrap_or_else(PoisonError::into_inner);
         let holder = *holders.entry(task).or_insert(worker);
-        Ok(FencingToken::INITIAL
-            .successor()
-            .filter(|_| holder == worker))
+        if holder == worker {
+            Ok(FencingToken::INITIAL.successor())
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -34,9 +36,9 @@ impl TaskEngine for InMemoryTaskEngine {
 pub fn conformance(engine: &dyn TaskEngine, run: u64) {
     let at = Timestamp::from_millis(0);
     let draw = u128::from(run) << 16;
-    let task = TaskId::mint(at, draw).expect("time 0 lies inside the id range");
-    let [first, second] =
-        [1, 2].map(|n| WorkerId::mint(at, draw | n).expect("time 0 lies inside the id range"));
+    let mint = "time 0 lies inside the id range";
+    let task = TaskId::mint(at, draw).expect(mint);
+    let [first, second] = [1, 2].map(|n| WorkerId::mint(at, draw | n).expect(mint));
     let granted = engine.claim(task, first).expect("claim answers");
     assert!(
         granted.is_some(),

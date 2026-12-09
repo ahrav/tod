@@ -36,15 +36,15 @@ impl WorkQueue for InMemoryWorkQueue {
 /// The suite panics at the first broken rule. `pushed` holds the distinct tasks the caller queued, and the queue
 /// holds no other task: `next` gives each of them once, in any order, and then `None`.
 pub fn conformance(queue: &dyn WorkQueue, pushed: &[TaskId]) {
-    let mut taken = Vec::new();
-    for _ in pushed {
-        taken.push(
+    let mut taken: Vec<TaskId> = pushed
+        .iter()
+        .map(|_| {
             queue
                 .next()
                 .expect("next answers")
-                .expect("a pushed task comes out"),
-        );
-    }
+                .expect("a pushed task comes out")
+        })
+        .collect();
     taken.sort_unstable();
     let mut expected = pushed.to_vec();
     expected.sort_unstable();

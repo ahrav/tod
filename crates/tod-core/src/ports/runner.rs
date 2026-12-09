@@ -46,24 +46,18 @@ pub(crate) fn accept(
     }
 }
 
-/// The suite panics at the first broken rule. It submits only under correlation ids it mints from `run`, so a
-/// caller over a shared runner passes a fresh `run` for each call.
-pub fn conformance(runner: &dyn Runner, run: u64) {
-    submits_once(
-        &|correlation, request| {
-            let task = TaskId::mint(Timestamp::from_millis(0), u128::from(request))
-                .expect("time 0 lies inside the id range");
-            runner.submit(correlation, task)
-        },
-        run,
-    );
+/// The suite panics at the first broken rule. `tasks` are two tasks the runner accepts a run for. It submits only
+/// under correlation ids it mints from `run`, so a caller over a shared runner passes a fresh `run` for each
+/// call.
+pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
+    submits_once(&|correlation, n| runner.submit(correlation, tasks[n]), run);
 }
 
-/// `submits_once` checks the rule of the three submit ports through `submit`, which submits request `1` or `2`
-/// under a correlation id: under each of two ids minted from `run`, the first submission is `New` and a repeat
-/// with the other request is `Duplicate`.
+/// `submits_once` checks the rule of the three submit ports through `submit`, which submits the caller's request
+/// `0` or `1` under a correlation id: under each of two ids minted from `run`, the first submission is `New` and
+/// a repeat with the other request is `Duplicate`.
 pub(crate) fn submits_once(
-    submit: &dyn Fn(CorrelationId, u8) -> Result<Submitted, PortError>,
+    submit: &dyn Fn(CorrelationId, usize) -> Result<Submitted, PortError>,
     run: u64,
 ) {
     for draw in [1, 2] {
@@ -71,12 +65,12 @@ pub(crate) fn submits_once(
             CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
                 .expect("time 0 lies inside the id range");
         assert_eq!(
-            submit(correlation, 1),
+            submit(correlation, 0),
             Ok(Submitted::New),
             "the first submission under a correlation id is new"
         );
         assert_eq!(
-            submit(correlation, 2),
+            submit(correlation, 1),
             Ok(Submitted::Duplicate),
             "a repeat under one correlation id answers Duplicate"
         );
