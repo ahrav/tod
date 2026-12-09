@@ -75,6 +75,27 @@ The small value types hold a private number and are ordered where a later ticket
 `GoalVersion` share one definition, and their `successor` returns `None` at the largest value instead of wrapping,
 so a successor is always greater.
 
+### Labels are short lowercase names; text types are opaque bounded text
+
+The five kind labels (`EventKind`, `TraceKind`, `SubjectKind`, `LinkKind`, `EffectKind`) are open sets behind one
+definition in `crates/tod-core/src/records/text.rs`. `Kind::new(text)` accepts 1 to 64 bytes, each a lowercase
+ASCII letter, a digit, `_`, `-` or `.`, and refuses anything else with `TextError::Empty`, `TooLong` or
+`NotLowercase`. Keeping labels to ASCII makes the lowercase rule exact and leaves no two spellings of one label.
+64 bytes holds a dotted name such as `ci.build_failed` with room to spare.
+
+The bounded text types stand behind a second definition. Each is opaque UTF-8 text of 1 to `MAX_LEN` bytes,
+compared byte for byte with no normalization; `new` refuses empty text and text over the bound. Empty text is
+refused because every one of them names or states something, and an empty name is a defect upstream. The
+bounds, in bytes: 256 for the names and versions (`SourceId`, `DeliveryKey`, `DestinationId`, `ModelVersion`,
+`InstructionVersion`, `CommitId`, `Alias`), which holds any commit hash, model name or path-like key; 1,024 for a
+`Receipt`, a destination's own reference; 2,048 for a `Locator`, the address of bytes that can be fetched again,
+which holds a long URL; 4,096 for a `Statement`, a claim's text. Two types join the ticket's list: `DeliveryKey`, the
+source's own key that `DeliveryId` pairs with its `SourceId`, and `Locator`, the pointer half of `PayloadRef`.
+
+The closed enums `WaitState`, `OperationState`, `ClaimState`, `TaskState`, `EventStatus` and `Origin`, and the
+one-variant `Trigger` (`CompletionEvent`) and `CancelRule` (`WithTask`), stay exhaustive, so a new state fails
+every match that does not handle it.
+
 ## Ports
 
 ## Kernel verbs
