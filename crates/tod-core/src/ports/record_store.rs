@@ -853,6 +853,31 @@ impl Mint {
         subject.id = SubjectId::mint(self.at, draw).expect("a store time inside the id range");
         (task, subject)
     }
+
+    fn siblings(&mut self) -> Vec<Record> {
+        let (at, draw) = (self.at, self.draw());
+        let kinds = RecordKind::ALL.into_iter();
+        kinds
+            .filter_map(|kind| {
+                let mut record = self.record(kind, false);
+                match &mut record {
+                    Record::Scope(record) => record.id = ScopeId::mint(at, draw)?,
+                    Record::Event(record) => record.id = EventId::mint(at, draw)?,
+                    Record::Task(record) => record.id = TaskId::mint(at, draw)?,
+                    Record::Wait(record) => {
+                        record.correlation_id = CorrelationId::mint(at, draw)?;
+                    }
+                    Record::TraceEntry(record) => record.id = TraceId::mint(at, draw)?,
+                    Record::Subject(record) => record.id = SubjectId::mint(at, draw)?,
+                    Record::Link(record) => record.id = LinkId::mint(at, draw)?,
+                    Record::Claim(record) => record.id = ClaimId::mint(at, draw)?,
+                    Record::Note(record) => record.id = NoteId::mint(at, draw)?,
+                    Record::Operation(_) | Record::SourceCursor(_) => return None,
+                }
+                Some(record)
+            })
+            .collect()
+    }
 }
 
 /// `touched` preserves the record key while changing `created_at` and `schema_version`.
@@ -1078,7 +1103,7 @@ fn put_under_version(store: &dyn RecordStore, mint: &mut Mint) {
         4,
         "a put of the record the key holds stores n + 1",
     );
-    for expect in [Expect::Version(0), Expect::Version(1)] {
+    for expect in [0, 1, u64::MAX].map(Expect::Version) {
         let probe = Record::Task(mint.task());
         let transaction = put(&probe, expect).put(held.clone(), Expect::Absent);
         let rule = format!("{expect:?} conflicts on an absent key");
@@ -1147,15 +1172,17 @@ fn check_guards_a_key_it_does_not_write(store: &dyn RecordStore, mint: &mut Mint
         }
     }
     let (missing, refusal) = (Record::Task(mint.task()), Record::Task(mint.task()));
-    let transaction = put(&refusal, Expect::Absent).check(missing.key(), Expect::Version(0));
-    let rule = "a check under Version(0) fails on an absent key";
-    refused(
-        store,
-        transaction,
-        CommitError::Conflict(missing.key()),
-        rule,
-    );
-    absent(store, &refusal, "a failed check stops the put");
+    for expect in [0, 1, u64::MAX].map(Expect::Version) {
+        let transaction = put(&refusal, Expect::Absent).check(missing.key(), expect);
+        let rule = format!("a check under {expect:?} fails on an absent key");
+        refused(
+            store,
+            transaction,
+            CommitError::Conflict(missing.key()),
+            &rule,
+        );
+        absent(store, &refusal, "a failed check stops the put");
+    }
     let renamed = with_alias(&subject, "renamed");
     lands(
         store,
@@ -1308,15 +1335,24 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
             CommitError::Conflict(other_held.key()),
         ),
     ];
-    let passing = (fresh.len()..TRANSACTION_BOUND - 1).fold(put_all(&fresh), |transaction, _| {
-        transaction.check(held_key.clone(), Expect::Version(1))
-    });
-    let last = (
-        "a failing check as the last entry of a transaction at the bound",
-        passing.check(other_held.key(), Expect::Absent),
-        CommitError::Conflict(other_held.key()),
-    );
-    for (label, transaction, failure) in cases.into_iter().chain([last]) {
+    let filled = || {
+        (fresh.len()..TRANSACTION_BOUND - 1).fold(put_all(&fresh), |transaction, _| {
+            transaction.check(held_key.clone(), Expect::Version(1))
+        })
+    };
+    let last = [
+        (
+            "a failing check as the last entry of a transaction at the bound",
+            filled().check(other_held.key(), Expect::Absent),
+            CommitError::Conflict(other_held.key()),
+        ),
+        (
+            "a failing fence as the last entry of a transaction at the bound",
+            filled().fence(missing, initial),
+            CommitError::Fenced(missing),
+        ),
+    ];
+    for (label, transaction, failure) in cases.into_iter().chain(last) {
         let rule =
             format!("{label}: the first failure in guard order, then put order, is the result");
         refused(store, transaction, failure, &rule);
@@ -1329,6 +1365,15 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
             holds(store, record, 1, &rule);
             scans(store, record, 1, &rule);
         }
+    }
+    let batch: Vec<Record> = (1..TRANSACTION_BOUND)
+        .map(|_| Record::Subject(mint.subject()))
+        .collect();
+    let transaction = put_all(&batch).put(held.clone(), Expect::Version(9));
+    let rule = "a failing put as the last entry of a transaction of puts at the bound";
+    refused(store, transaction, CommitError::Conflict(held.key()), rule);
+    for record in &batch {
+        absent(store, record, rule);
     }
 }
 
@@ -1344,6 +1389,15 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
         pairs.push((kind, higher, lower));
     }
     pairs.sort_by_key(|(_, higher, _)| Reverse(higher.key()));
+    let missing = mint.task().id;
+    let transaction = put_all(pairs.iter().map(|(_, higher, _)| higher));
+    let transaction = transaction.fence(missing, FencingToken::INITIAL);
+    let rule = "a failing fence stops the puts of every kind";
+    refused(store, transaction, CommitError::Fenced(missing), rule);
+    for (_, higher, _) in &pairs {
+        absent(store, higher, rule);
+        scans_none(store, higher, rule);
+    }
     let transaction = put_all(pairs.iter().map(|(_, higher, _)| higher));
     lands(
         store,
@@ -1488,6 +1542,26 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     lands(store, put_all([&task, &subject]), rule);
     holds(store, &task, 1, rule);
     holds(store, &subject, 1, rule);
+    for reversed in [false, true] {
+        let mut siblings = mint.siblings();
+        assert_eq!(siblings.len(), 9, "nine kinds are keyed by an id");
+        if reversed {
+            siblings.reverse();
+        }
+        for (index, record) in siblings.iter().enumerate() {
+            for later in &siblings[index..] {
+                let rule = "a key is empty beside rows of other kinds with the same id bits";
+                absent(store, later, rule);
+                scans_none(store, later, rule);
+            }
+            put_new(store, record);
+        }
+        for record in &siblings {
+            let rule = "a row keeps its record beside rows of other kinds with the same id bits";
+            holds(store, record, 1, rule);
+            scans(store, record, 1, rule);
+        }
+    }
 }
 
 fn fence_passes_the_current_token_only(
@@ -1918,6 +1992,12 @@ mod tests {
             "a check needs no later version"
         );
         let below = BTreeMap::from([(held.key(), Versioned::new(held.clone(), u64::MAX - 1))]);
+        let transaction = Transaction::new().check(held.key(), Expect::Version(u64::MAX));
+        assert_eq!(
+            judge(&below, transaction),
+            Err(CommitError::Conflict(held.key())),
+            "the two largest versions stay apart"
+        );
         let transaction = Transaction::new().put(held.clone(), Expect::Version(u64::MAX - 1));
         let reached = vec![(held.key(), Versioned::new(held, u64::MAX))];
         assert_eq!(
