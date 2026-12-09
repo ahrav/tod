@@ -369,6 +369,31 @@ acknowledged delivery that is not returned again, and, with the ways around them
 consumes nothing and an earlier ack that moves nothing back. A failed read needs the in-memory control, so the
 core's case asserts that it changes nothing, with the three controls and an unregistered source.
 
+### The destination is keyed by the operation id
+
+`Destination`, in `crates/tod-core/src/ports/destination.rs`, has `deliver(&Operation, payload)`, which returns
+the write's `Receipt`, and `lookup(&Operation)`, which returns the receipt of the write held under the
+operation's id or `None`. Both key on `Operation.id`, the digest of what the action is and where it goes, so a
+resend after a crash, a lost response or a takeover lands on the same key as the first send: a destination holds
+at most one write for each id, and a second delivery returns the first write's receipt (I2). `lookup` lets a
+successor learn whether a write landed before it sends again, from the operation record alone. `deliver`
+receives the whole record so that an adapter reads the destination's name and the id together.
+
+`InMemoryDestination` serves every `DestinationId`: it keeps the first write for each id with its payload bytes
+and its receipt, and names the `n`-th write it holds `receipt-<n>`, so a receipt depends only on the writes held,
+and never on a clock or on entropy. `lose_next_response()` and `drop_next_request()` each arm one shot that the
+next `deliver` call consumes, both together when both are armed. A lost response keeps the write; a dropped
+request keeps nothing and wins over a lost response armed beside it. Both return the same error, kind
+`OutcomeUnknown` with one detail, so the kernel cannot tell them apart, and `lookup` is never affected.
+`sends(destination)` lists the operation id of every `deliver` call to that destination in call order, lost and
+dropped ones included, and no `lookup`; `writes(destination)` lists the `Write` values it holds, one for each id,
+in the order they landed, each read through `operation()`, `payload()` and `receipt()`. The adapter models no
+failed lookup, definite refusal or double delivery. The suite, `conformance(destination, to, run)`, delivers to
+the caller's destination `to` under ids it derives from `run` and asserts the port's rules: one key delivered
+twice holds one write and one receipt, lookup finds it, an unsent key is absent, and two keys hold two receipts.
+A lost response needs the in-memory control, so the core's case asserts that it still holds the write, with the
+dropped request, both shots at once and the two lists.
+
 ## Kernel verbs
 
 ## Invariant tests

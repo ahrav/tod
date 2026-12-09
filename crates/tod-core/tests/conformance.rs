@@ -58,6 +58,163 @@ mod conformance {
         }
     }
 
+    mod destination {
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::destination::{Destination, InMemoryDestination, conformance};
+        use tod_core::records::{
+            CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, Receipt,
+            ScopeId, Serves, SubjectId, TaskId, Timestamp,
+        };
+
+        #[test]
+        fn in_memory() {
+            let destination = InMemoryDestination::new();
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let mail = DestinationId::new("mail").expect("a valid destination");
+            conformance(&destination, &tracker, 1);
+            conformance(&destination, &mail, 2);
+            assert_eq!(
+                destination.sends(&tracker).len(),
+                3,
+                "sends lists every deliver call, a repeat included"
+            );
+            assert_eq!(
+                destination.writes(&tracker).len(),
+                2,
+                "writes holds one write for each id"
+            );
+            let suite_first = &destination.writes(&tracker)[0];
+            assert_eq!(
+                suite_first.payload(),
+                b"first wording",
+                "the first write for an id is kept"
+            );
+
+            let at = Timestamp::from_millis(9);
+            let scope = ScopeId::mint(at, 9);
+            let compartment = CompartmentId::of(scope);
+            let kind = EffectKind::new("comment").expect("a valid label");
+            let operation = |n: u128, to: &DestinationId| {
+                let serves = Serves::Finding(SubjectId::mint(at, n));
+                let id = OperationId::derive(compartment, serves, &kind, to);
+                let hash = ContentHash::of(b"case");
+                let task = TaskId::mint(at, n);
+                Operation::new(id, task, hash, to.clone(), scope, compartment, at)
+            };
+            let fresh = InMemoryDestination::new();
+            let (lost, dropped, both) = (
+                operation(1, &tracker),
+                operation(2, &tracker),
+                operation(3, &mail),
+            );
+
+            fresh.lose_next_response();
+            assert_eq!(
+                fresh.lookup(&lost),
+                Ok(None),
+                "lookup ignores an armed shot"
+            );
+            let lost_error = fresh
+                .deliver(&lost, b"lost")
+                .expect_err("the response is lost");
+            assert_eq!(
+                lost_error.kind(),
+                PortErrorKind::OutcomeUnknown,
+                "a lost response is an unknown outcome"
+            );
+            let receipt = Receipt::new("receipt-1").expect("a valid receipt");
+            assert_eq!(
+                fresh.lookup(&lost),
+                Ok(Some(receipt.clone())),
+                "a lost response still holds the write"
+            );
+            assert_eq!(
+                fresh.deliver(&lost, b"again"),
+                Ok(receipt.clone()),
+                "the shot was consumed, and the held write answers"
+            );
+
+            fresh.drop_next_request();
+            let dropped_error = fresh
+                .deliver(&dropped, b"dropped")
+                .expect_err("the request is dropped");
+            assert_eq!(
+                dropped_error, lost_error,
+                "a dropped request returns the same error"
+            );
+            assert_eq!(
+                fresh.lookup(&dropped),
+                Ok(None),
+                "a dropped request keeps nothing"
+            );
+            let receipt_2 = Receipt::new("receipt-2").expect("a valid receipt");
+            assert_eq!(
+                fresh.deliver(&dropped, b"resent"),
+                Ok(receipt_2.clone()),
+                "the shot was consumed, and the resend writes"
+            );
+
+            fresh.lose_next_response();
+            fresh.drop_next_request();
+            assert_eq!(
+                fresh.deliver(&both, b"both").map_err(|error| error.kind()),
+                Err(PortErrorKind::OutcomeUnknown),
+                "one call consumes both shots"
+            );
+            assert_eq!(
+                fresh.lookup(&both),
+                Ok(None),
+                "a dropped request wins over a lost response"
+            );
+            let receipt_3 = Receipt::new("receipt-3").expect("a valid receipt");
+            assert_eq!(
+                fresh.deliver(&both, b"both"),
+                Ok(receipt_3.clone()),
+                "no shot is left"
+            );
+
+            assert_eq!(
+                fresh.sends(&tracker),
+                vec![lost.id, lost.id, dropped.id, dropped.id],
+                "sends lists every deliver call to a destination, lost and dropped ones included"
+            );
+            assert_eq!(
+                fresh.sends(&mail),
+                vec![both.id, both.id],
+                "sends keeps destinations apart"
+            );
+            let writes: Vec<_> = fresh
+                .writes(&tracker)
+                .iter()
+                .map(|write| {
+                    (
+                        write.operation(),
+                        write.payload().to_vec(),
+                        write.receipt().clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                writes,
+                vec![
+                    (lost.id, b"lost".to_vec(), receipt),
+                    (dropped.id, b"resent".to_vec(), receipt_2),
+                ],
+                "writes holds the first write for each id, with its payload and receipt"
+            );
+            assert_eq!(
+                fresh.writes(&mail).len(),
+                1,
+                "writes keeps destinations apart"
+            );
+            assert_eq!(
+                fresh.writes(&mail)[0].receipt(),
+                &receipt_3,
+                "receipts count the writes held"
+            );
+        }
+    }
+
     mod entropy {
         use tod_core::ports::entropy::{Entropy, InMemoryEntropy, conformance};
 
