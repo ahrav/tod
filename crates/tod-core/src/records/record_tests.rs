@@ -14,22 +14,22 @@ const fn at(millis: u64) -> Timestamp {
 }
 
 fn common() -> (ScopeId, CompartmentId, Timestamp) {
-    let scope = ScopeId::mint(at(1), 1);
+    let scope = ScopeId::mint(at(1), 1).unwrap();
     (scope, CompartmentId::of(scope), at(100))
 }
 
 fn subject(draw: u128) -> SubjectId {
-    SubjectId::mint(at(2), draw)
+    SubjectId::mint(at(2), draw).unwrap()
 }
 
 fn task_id() -> TaskId {
-    TaskId::mint(at(3), 1)
+    TaskId::mint(at(3), 1).unwrap()
 }
 
 #[test]
 fn scope_builds_empty_and_full() {
     let (_, compartment, created_at) = common();
-    let id = ScopeId::mint(at(1), 7);
+    let id = ScopeId::mint(at(1), 7).unwrap();
     let authority = Authority::empty().with_read(compartment);
     let budget = Budget::capped_at(Cost::from_billionths(5));
     let mut scope = Scope::new(id, authority.clone(), budget, compartment, created_at);
@@ -46,7 +46,7 @@ fn scope_builds_empty_and_full() {
     };
     assert_eq!(scope, expected);
     assert!(scope.is_well_formed());
-    let parent = ScopeId::mint(at(0), 9);
+    let parent = ScopeId::mint(at(0), 9).unwrap();
     scope.parent = Some(parent);
     assert_eq!(
         scope,
@@ -61,7 +61,7 @@ fn scope_builds_empty_and_full() {
 #[test]
 fn scope_check_refuses_a_scope_other_than_its_id() {
     let (other, compartment, created_at) = common();
-    let id = ScopeId::mint(at(1), 7);
+    let id = ScopeId::mint(at(1), 7).unwrap();
     let mut scope = Scope::new(
         id,
         Authority::empty(),
@@ -76,7 +76,7 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
 #[test]
 fn event_builds_empty_and_full() {
     let (scope, compartment, created_at) = common();
-    let id = EventId::mint(at(4), 1);
+    let id = EventId::mint(at(4), 1).unwrap();
     let delivery_id = DeliveryId::new(
         SourceId::new("ci").unwrap(),
         DeliveryKey::new("d-1").unwrap(),
@@ -107,7 +107,7 @@ fn event_builds_empty_and_full() {
         schema_version: SchemaVersion::INITIAL,
     };
     assert_eq!(event, expected);
-    let correlation_id = CorrelationId::mint(at(5), 1);
+    let correlation_id = CorrelationId::mint(at(5), 1).unwrap();
     event.subjects = vec![subject(1), subject(2)];
     event.task = Some(task_id());
     event.correlation_id = Some(correlation_id);
@@ -142,8 +142,8 @@ fn task_builds_empty_and_full() {
     };
     assert_eq!(task, expected);
     assert!(task.is_well_formed());
-    let parent = TaskId::mint(at(3), 2);
-    let holder = WorkerId::mint(at(6), 1);
+    let parent = TaskId::mint(at(3), 2).unwrap();
+    let holder = WorkerId::mint(at(6), 1).unwrap();
     task.parent_task = Some(parent);
     task.lease_holder = Some(holder);
     task.lease_expires_at = Some(at(30_100));
@@ -163,7 +163,7 @@ fn task_builds_empty_and_full() {
 fn task_check_refuses_half_a_lease() {
     let (scope, compartment, created_at) = common();
     let mut task = Task::new(task_id(), Serves::Goal, scope, compartment, created_at);
-    task.lease_holder = Some(WorkerId::mint(at(6), 1));
+    task.lease_holder = Some(WorkerId::mint(at(6), 1).unwrap());
     assert!(!task.is_well_formed(), "a holder without an expiry");
     task.lease_holder = None;
     task.lease_expires_at = Some(at(30_100));
@@ -173,7 +173,7 @@ fn task_check_refuses_half_a_lease() {
 #[test]
 fn wait_builds_with_its_fields_in_place() {
     let (scope, compartment, created_at) = common();
-    let correlation_id = CorrelationId::mint(at(5), 2);
+    let correlation_id = CorrelationId::mint(at(5), 2).unwrap();
     let wait = Wait::new(
         correlation_id,
         task_id(),
@@ -246,8 +246,8 @@ fn operation_builds_empty_and_full() {
 #[test]
 fn trace_entry_builds_empty_and_full() {
     let (scope, compartment, created_at) = common();
-    let id = TraceId::mint(at(7), 1);
-    let run = RunId::mint(at(7), 2);
+    let id = TraceId::mint(at(7), 1).unwrap();
+    let run = RunId::mint(at(7), 2).unwrap();
     let kind = TraceKind::new("model.call").unwrap();
     let payload_ref = PayloadRef::Stored(ContentHash::of(b"trace"));
     let cost = Cost::from_billionths(1_500);
@@ -320,7 +320,7 @@ fn subject_builds_empty_and_full() {
 #[test]
 fn link_builds_empty_and_full() {
     let (scope, compartment, created_at) = common();
-    let id = LinkId::mint(at(8), 1);
+    let id = LinkId::mint(at(8), 1).unwrap();
     let kind = LinkKind::new("caused_by").unwrap();
     let mut link = Link::new(
         id,
@@ -347,7 +347,7 @@ fn link_builds_empty_and_full() {
     };
     assert_eq!(link, expected);
     let evidence = vec![
-        EvidenceRef::Event(EventId::mint(at(4), 2)),
+        EvidenceRef::Event(EventId::mint(at(4), 2).unwrap()),
         EvidenceRef::Blob(ContentHash::of(b"log")),
     ];
     let commit = CommitId::new("4e9cb65").unwrap();
@@ -366,9 +366,9 @@ fn link_builds_empty_and_full() {
 #[test]
 fn claim_builds_empty_and_full() {
     let (scope, compartment, created_at) = common();
-    let id = ClaimId::mint(at(9), 1);
+    let id = ClaimId::mint(at(9), 1).unwrap();
     let statement = Statement::new("The login test fails on retry.").unwrap();
-    let run = RunId::mint(at(7), 3);
+    let run = RunId::mint(at(7), 3).unwrap();
     let mut claim = Claim::new(
         id,
         subject(7),
@@ -404,7 +404,7 @@ fn claim_builds_empty_and_full() {
         created_at,
     );
     assert!(!trusted.untrusted_origin);
-    let evidence = vec![EvidenceRef::Trace(TraceId::mint(at(7), 4))];
+    let evidence = vec![EvidenceRef::Trace(TraceId::mint(at(7), 4).unwrap())];
     claim.evidence = evidence.clone();
     assert_eq!(
         claim,
@@ -451,7 +451,7 @@ fn source_cursor_builds_empty_and_full() {
 #[test]
 fn note_builds_empty_and_full() {
     let (scope, compartment, created_at) = common();
-    let id = NoteId::mint(at(10), 1);
+    let id = NoteId::mint(at(10), 1).unwrap();
     let body = ContentHash::of(b"summary");
     let mut note = Note::new(id, body, scope, compartment, created_at);
     let expected = Note {
@@ -466,8 +466,8 @@ fn note_builds_empty_and_full() {
     };
     assert_eq!(note, expected);
     let sources = vec![
-        Key::Claim(ClaimId::mint(at(9), 2)),
-        Key::Note(NoteId::mint(at(10), 2)),
+        Key::Claim(ClaimId::mint(at(9), 2).unwrap()),
+        Key::Note(NoteId::mint(at(10), 2).unwrap()),
     ];
     note.subjects = vec![subject(8)];
     note.sources = sources.clone();
@@ -490,25 +490,25 @@ fn keys_order_by_kind_then_identity() {
         &EffectKind::new("comment").unwrap(),
         &DestinationId::new("tracker").unwrap(),
     );
-    let late = at(u64::MAX);
+    let late = at((1 << 48) - 1);
     let in_kind_order = vec![
-        Key::Scope(ScopeId::mint(late, u128::MAX)),
-        Key::Event(EventId::mint(late, 0)),
-        Key::Task(TaskId::mint(late, 0)),
-        Key::Wait(CorrelationId::mint(late, 0)),
+        Key::Scope(ScopeId::mint(late, u128::MAX).unwrap()),
+        Key::Event(EventId::mint(late, 0).unwrap()),
+        Key::Task(TaskId::mint(late, 0).unwrap()),
+        Key::Wait(CorrelationId::mint(late, 0).unwrap()),
         Key::Operation(operation),
-        Key::TraceEntry(TraceId::mint(late, 0)),
-        Key::Subject(SubjectId::mint(late, 0)),
-        Key::Link(LinkId::mint(late, 0)),
-        Key::Claim(ClaimId::mint(late, 0)),
+        Key::TraceEntry(TraceId::mint(late, 0).unwrap()),
+        Key::Subject(SubjectId::mint(late, 0).unwrap()),
+        Key::Link(LinkId::mint(late, 0).unwrap()),
+        Key::Claim(ClaimId::mint(late, 0).unwrap()),
         Key::SourceCursor(SourceId::new("zz").unwrap()),
-        Key::Note(NoteId::mint(at(0), 0)),
+        Key::Note(NoteId::mint(at(0), 0).unwrap()),
     ];
     let mut sorted = in_kind_order.clone();
     sorted.reverse();
     sorted.sort();
     assert_eq!(sorted, in_kind_order);
-    assert!(Key::Scope(scope) < Key::Scope(ScopeId::mint(at(2), 0)));
+    assert!(Key::Scope(scope) < Key::Scope(ScopeId::mint(at(2), 0).unwrap()));
     assert!(
         Key::SourceCursor(SourceId::new("a").unwrap())
             < Key::SourceCursor(SourceId::new("b").unwrap())
