@@ -175,8 +175,8 @@ and the derives (`Debug`, `Clone`, `PartialEq`, `Eq`) above the struct line. A f
 name of the workspace, with `bool`, `Option<..>` and `Vec<..>` as the only std types, and no comma, module path or
 alias. The campaign's grader reads the structs by text pattern and seals the name and the type text of every
 field; after the seal a field changes only by a decision panel's ruling, and a record may gain a field only with
-a default that every existing constructor assigns. Because a body holds no comment, the words on the records
-stand in this file and in the specification's decision 2; the struct docs stay short. Every record holds the
+a default that every existing constructor assigns. Because a body holds no comment, the words on a record's fields
+stand in the doc above its derive line, beside this file and the specification's decision 2. Every record holds the
 four common fields `scope`, `compartment`, `created_at` and `schema_version` as its own fields, the `Scope` record
 included. In each struct the record's own fields come first, in the specification's order, and the four common
 fields last. No second `pub struct` of one of the nine names stands anywhere in the core's `src/`, comments
@@ -192,13 +192,15 @@ reconciles an operation without the request that made it (I2, I4). No other fiel
 
 ### Two auxiliary records and `Key`
 
-Two records stand beside the nine, in `crates/tod-core/src/records/auxiliary.rs`, in the same plain form and
-with the four common fields. `SourceCursor` (`source`, `position`, `checked_at`, `last_failure`,
+Two records stand beside the nine, in `crates/tod-core/src/records/auxiliary.rs`, in the same struct layout and
+with the four common fields; `SourceCursor.stale_after_ms` is a `u64`, the one std number the specification gives
+them. `SourceCursor` (`source`, `position`, `checked_at`, `last_failure`,
 `stale_after_ms`) is one record for each source: it registers the source, gives the source's events their scope
 and compartment, and carries the evidence of intake health, the store's time of the last good read, the last
 failed read and the staleness bound in milliseconds. `Note` (`id`, `subjects`, `sources`, `body`) is a derived,
 rebuildable record that lists the records it cites by key and holds the hash of its text; it authorizes nothing
-by itself, and a read of it is checked against every record it cites. The grader does not seal them; the sealed
+by itself, and a read of it is checked against every record it cites and, through each cited note, every record
+that note cites, to the note chain depth; an unresolved source or a chain past the depth denies the read. The grader does not seal them; the sealed
 test file freezes what it uses of them.
 
 `Key`, in `records/key.rs`, has one variant for each of the eleven records, in the order of the nine and then
@@ -237,12 +239,15 @@ come first and `scope`, `compartment` and `created_at` last:
 | `Note` | `id`, `body`, `scope`, `compartment`, `created_at` |
 
 The four constructors over clippy's limit of seven arguments (`Wait`, `TraceEntry`, `Link`, `Claim`) carry
-`#[allow(clippy::too_many_arguments)]`; a parameter struct would add a type for each of them that the sealed
-file would also freeze. A field added later gets a default that every existing constructor assigns, so no
+`#[allow(clippy::too_many_arguments)]`, as the ticket asks, so that all eleven take their fields the same way.
+Of the four, the sealed file calls `Claim::new` alone, and a parameter struct for it would add a type the seal
+would also freeze. A field added later gets a default that every existing constructor assigns, so no
 parameter list changes. The constructors are plain functions, not `const fn`, so such a default may be a value that only a
 runtime call builds, such as a checked label. `Scope::new` builds a root scope; a delegated scope is built by
 the same call and then given its `parent`, the delegator's scope, through the public field. `Claim::new` takes
-`untrusted_origin` as the `bool` the field holds, `true` for a claim drawn from untrusted input.
+`untrusted_origin` as the `bool` the field holds, `true` for a claim drawn from untrusted input. A `Link` reads
+"`from` `kind` `to`": a `caused_by` link from a failure to a change says the failure was caused by the change, and
+`Link::new` takes `from` before `to`.
 
 The two cross-field rules are pure methods, since the fields are public and a caller can break either:
 `Scope::is_well_formed` holds when `scope` equals `id`, and `Task::is_well_formed` when `lease_holder` and

@@ -1,3 +1,9 @@
+//! The records and the values their fields hold.
+//!
+//! The nine day-one records, the two auxiliary records and `Key` have public fields; each record's `new` checks
+//! nothing, and `Scope::is_well_formed` and `Task::is_well_formed` state the two cross-field rules. The
+//! supporting types keep their inner values private and are built through constructors that check them.
+
 mod authority;
 mod auxiliary;
 mod day_one;
