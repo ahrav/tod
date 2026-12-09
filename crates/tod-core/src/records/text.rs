@@ -168,7 +168,11 @@ impl DeliveryId {
 
 #[cfg(test)]
 mod tests {
-    use super::{EventKind, Statement, TextError};
+    use super::{
+        Alias, CommitId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind,
+        InstructionVersion, LinkKind, Locator, ModelVersion, Receipt, SourceId, Statement,
+        SubjectKind, TextError, TraceKind,
+    };
 
     #[test]
     fn label_refuses_empty_long_and_uppercase() {
@@ -177,30 +181,94 @@ mod tests {
             EventKind::new(&"a".repeat(EventKind::MAX_LEN + 1)),
             Err(TextError::TooLong)
         );
-        assert_eq!(EventKind::new("Completion"), Err(TextError::BadLabelByte));
-        assert_eq!(EventKind::new("two words"), Err(TextError::BadLabelByte));
+        for bad in [
+            "Completion",
+            "two words",
+            "caf\u{e9}",
+            "\u{430}bc",
+            "a/b",
+            "a:b",
+            "a\tb",
+        ] {
+            assert_eq!(EventKind::new(bad), Err(TextError::BadLabelByte), "{bad:?}");
+        }
         let longest = "a".repeat(EventKind::MAX_LEN);
         assert_eq!(
             EventKind::new(&longest).map(|k| k.as_str().len()),
             Ok(EventKind::MAX_LEN)
         );
-        assert!(EventKind::new("ci.build_failed-2").is_ok());
+        assert_eq!(
+            EventKind::new("ci.build_failed-2").unwrap().as_str(),
+            "ci.build_failed-2"
+        );
+    }
+
+    #[test]
+    fn each_type_holds_its_recorded_bound() {
+        // The bounds of docs/DECISIONS.md, written out here so a changed bound fails.
+        macro_rules! holds {
+            ($($name:ident = $max:literal),+) => {$(
+                assert_eq!($name::MAX_LEN, $max);
+                assert!($name::new(&"x".repeat($max)).is_ok());
+                assert_eq!($name::new(&"x".repeat($max + 1)), Err(TextError::TooLong));
+            )+};
+        }
+        holds!(
+            EventKind = 64,
+            TraceKind = 64,
+            SubjectKind = 64,
+            LinkKind = 64,
+            EffectKind = 64
+        );
+        holds!(
+            SourceId = 256,
+            DeliveryKey = 256,
+            DestinationId = 256,
+            ModelVersion = 256
+        );
+        holds!(
+            InstructionVersion = 256,
+            CommitId = 256,
+            Alias = 256,
+            Receipt = 1024
+        );
+        holds!(Locator = 2048, Statement = 4096);
     }
 
     #[test]
     fn text_refuses_text_over_its_bound() {
-        assert_eq!(
-            Statement::new(&"x".repeat(Statement::MAX_LEN + 1)),
-            Err(TextError::TooLong)
-        );
         assert_eq!(Statement::new(""), Err(TextError::Empty));
         let longest = "\u{e9}".repeat(Statement::MAX_LEN / 2);
         assert_eq!(
             Statement::new(&longest).map(|s| s.as_str().len()),
             Ok(Statement::MAX_LEN)
         );
-        let over = "\u{e9}".repeat(Statement::MAX_LEN / 2 + 1);
+        let over = format!("{longest}x");
+        assert_eq!(over.len(), Statement::MAX_LEN + 1);
         assert_eq!(Statement::new(&over), Err(TextError::TooLong));
-        assert_ne!(Statement::new("Caf\u{e9}"), Statement::new("Cafe\u{301}"));
+    }
+
+    #[test]
+    fn text_keeps_its_exact_bytes() {
+        for given in [" Tracker ", "Caf\u{e9}", "Cafe\u{301}"] {
+            assert_eq!(Statement::new(given).unwrap().as_str(), given);
+        }
+        let composed = Statement::new("Caf\u{e9}").unwrap();
+        assert_ne!(composed, Statement::new("Cafe\u{301}").unwrap());
+        let tracker = DestinationId::new("tracker").unwrap();
+        assert_ne!(tracker, DestinationId::new("Tracker").unwrap());
+    }
+
+    #[test]
+    fn delivery_id_is_its_source_and_key() {
+        let source = |name| SourceId::new(name).unwrap();
+        let key = |name| DeliveryKey::new(name).unwrap();
+        let delivery = DeliveryId::new(source("ci"), key("run-7"));
+        assert_eq!(
+            (delivery.source(), delivery.key()),
+            (&source("ci"), &key("run-7"))
+        );
+        assert_ne!(delivery, DeliveryId::new(source("mail"), key("run-7")));
+        assert_ne!(delivery, DeliveryId::new(source("ci"), key("run-8")));
     }
 }

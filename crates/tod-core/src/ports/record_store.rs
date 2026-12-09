@@ -541,7 +541,8 @@ struct Mint {
 
 impl Mint {
     fn new(at: Timestamp, run: u64) -> Self {
-        let scope = ScopeId::mint(at, u128::from(run) << 16);
+        let scope =
+            ScopeId::mint(at, u128::from(run) << 16).expect("a store time inside the id range");
         Self {
             at,
             run,
@@ -587,7 +588,10 @@ impl Mint {
                     event.subjects = vec![self.subject().id];
                     event.status = EventStatus::Handled;
                     event.task = Some(self.task().id);
-                    event.correlation_id = Some(CorrelationId::mint(at, self.draw()));
+                    event.correlation_id = Some(
+                        CorrelationId::mint(at, self.draw())
+                            .expect("a store time inside the id range"),
+                    );
                 }
                 Record::Event(event)
             }
@@ -596,7 +600,9 @@ impl Mint {
                 if full {
                     task.serves = Serves::Finding(self.subject().id);
                     task.parent_task = Some(self.task().id);
-                    task.lease_holder = Some(WorkerId::mint(at, self.draw()));
+                    task.lease_holder = Some(
+                        WorkerId::mint(at, self.draw()).expect("a store time inside the id range"),
+                    );
                     let deadline = Timestamp::from_millis(at.as_millis().saturating_add(9));
                     task.lease_expires_at = Some(deadline);
                     task.state = TaskState::Running;
@@ -604,7 +610,8 @@ impl Mint {
                 Record::Task(task)
             }
             RecordKind::Wait => {
-                let id = CorrelationId::mint(at, self.draw());
+                let id =
+                    CorrelationId::mint(at, self.draw()).expect("a store time inside the id range");
                 let (trigger, cancel) = (Trigger::CompletionEvent, CancelRule::WithTask);
                 let task = self.task().id;
                 let mut wait = Wait::new(id, task, trigger, at, cancel, scope, compartment, at);
@@ -629,7 +636,10 @@ impl Mint {
                 Record::Operation(operation)
             }
             RecordKind::TraceEntry => {
-                let (id, run) = (TraceId::mint(at, self.draw()), RunId::mint(at, self.draw()));
+                let (id, run) = (
+                    TraceId::mint(at, self.draw()).expect("a store time inside the id range"),
+                    RunId::mint(at, self.draw()).expect("a store time inside the id range"),
+                );
                 let trace_kind = Self::label("conformance", TraceKind::new);
                 let payload = PayloadRef::Stored(ContentHash::of(b"conformance"));
                 let cost = Cost::from_billionths(7);
@@ -662,7 +672,7 @@ impl Mint {
             RecordKind::Link => {
                 let (from, to) = (self.subject().id, self.subject().id);
                 let link_kind = Self::label("conformance", LinkKind::new);
-                let id = LinkId::mint(at, self.draw());
+                let id = LinkId::mint(at, self.draw()).expect("a store time inside the id range");
                 let origin = Origin::Extractor;
                 let mut link = Link::new(id, from, to, link_kind, origin, scope, compartment, at);
                 if full {
@@ -673,13 +683,18 @@ impl Mint {
                 Record::Link(link)
             }
             RecordKind::Claim => {
-                let (id, subject) = (ClaimId::mint(at, self.draw()), self.subject().id);
+                let (id, subject) = (
+                    ClaimId::mint(at, self.draw()).expect("a store time inside the id range"),
+                    self.subject().id,
+                );
                 let statement = Self::label("conformance", Statement::new);
-                let run = RunId::mint(at, self.draw());
+                let run = RunId::mint(at, self.draw()).expect("a store time inside the id range");
                 let mut claim =
                     Claim::new(id, subject, statement, run, full, scope, compartment, at);
                 if full {
-                    claim.evidence = vec![EvidenceRef::Trace(TraceId::mint(at, self.draw()))];
+                    claim.evidence = vec![EvidenceRef::Trace(
+                        TraceId::mint(at, self.draw()).expect("a store time inside the id range"),
+                    )];
                     claim.state = ClaimState::Verified;
                 }
                 Record::Claim(claim)
@@ -697,7 +712,7 @@ impl Mint {
                 Record::SourceCursor(cursor)
             }
             RecordKind::Note => {
-                let id = NoteId::mint(at, self.draw());
+                let id = NoteId::mint(at, self.draw()).expect("a store time inside the id range");
                 let mut note =
                     Note::new(id, ContentHash::of(b"conformance"), scope, compartment, at);
                 if full {
@@ -710,25 +725,25 @@ impl Mint {
     }
 
     fn fresh_scope(&mut self) -> Scope {
-        let id = ScopeId::mint(self.at, self.draw());
+        let id = ScopeId::mint(self.at, self.draw()).expect("a store time inside the id range");
         let budget = Budget::capped_at(Cost::from_billionths(0));
         let own = CompartmentId::of(id);
         Scope::new(id, Authority::empty(), budget, own, self.at)
     }
 
     fn task(&mut self) -> Task {
-        let id = TaskId::mint(self.at, self.draw());
+        let id = TaskId::mint(self.at, self.draw()).expect("a store time inside the id range");
         Task::new(id, Serves::Goal, self.scope, self.compartment, self.at)
     }
 
     fn subject(&mut self) -> Subject {
-        let id = SubjectId::mint(self.at, self.draw());
+        let id = SubjectId::mint(self.at, self.draw()).expect("a store time inside the id range");
         let kind = SubjectKind::new("finding").expect("a valid label");
         Subject::new(id, kind, self.scope, self.compartment, self.at)
     }
 
     fn event(&mut self) -> Event {
-        let id = EventId::mint(self.at, self.draw());
+        let id = EventId::mint(self.at, self.draw()).expect("a store time inside the id range");
         let source = Self::label("conformance", SourceId::new);
         let key = DeliveryKey::new(&self.text()).expect("a valid key");
         let kind = Self::label("conformance", EventKind::new);
@@ -741,8 +756,8 @@ impl Mint {
     fn twins(&mut self) -> (Task, Subject) {
         let (mut task, mut subject) = (self.task(), self.subject());
         let draw = self.draw();
-        task.id = TaskId::mint(self.at, draw);
-        subject.id = SubjectId::mint(self.at, draw);
+        task.id = TaskId::mint(self.at, draw).expect("a store time inside the id range");
+        subject.id = SubjectId::mint(self.at, draw).expect("a store time inside the id range");
         (task, subject)
     }
 }
@@ -1236,7 +1251,8 @@ fn fence_passes_the_current_token_only(
     mint: &mut Mint,
 ) {
     let mut task = mint.task();
-    task.lease_holder = Some(WorkerId::mint(mint.at, mint.draw()));
+    task.lease_holder =
+        Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
     task.lease_expires_at = Some(Timestamp::from_millis(0));
     task.state = TaskState::Running;
     let id = task.id;
@@ -1315,7 +1331,8 @@ fn fence_passes_the_current_token_only(
 
 fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
     let mut task = mint.task();
-    task.lease_holder = Some(WorkerId::mint(mint.at, mint.draw()));
+    task.lease_holder =
+        Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
     task.lease_expires_at = Some(Timestamp::from_millis(u64::MAX));
     task.state = TaskState::Running;
     put_new(store, &with_token(&task, 6));

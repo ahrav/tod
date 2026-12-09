@@ -80,10 +80,10 @@ mod conformance {
                 "advance saturates at the largest timestamp"
             );
 
-            let scope = ScopeId::mint(later, 1);
+            let scope = ScopeId::mint(later, 1).expect("a time inside the id range");
             let kind = SubjectKind::new("finding").expect("a valid label");
             let plain = |draw: u128| {
-                let id = SubjectId::mint(later, draw);
+                let id = SubjectId::mint(later, draw).expect("a time inside the id range");
                 Subject::new(id, kind.clone(), scope, CompartmentId::of(scope), later)
             };
             let subject = |draw: u128| Record::Subject(plain(draw));
@@ -91,7 +91,7 @@ mod conformance {
 
             {
                 let (first, second) = (subject(1), subject(2));
-                let missing = TaskId::mint(later, 3);
+                let missing = TaskId::mint(later, 3).expect("a time inside the id range");
                 let transaction = put(&first)
                     .check(second.key(), Expect::Absent)
                     .fence(missing, FencingToken::INITIAL)
@@ -236,7 +236,7 @@ mod conformance {
                 let rule = "the observer stores a row";
                 assert_eq!(observer.commit(put(&held)), Ok(()), "{rule}");
                 let never = subject(31);
-                let missing = TaskId::mint(later, 3);
+                let missing = TaskId::mint(later, 3).expect("a time inside the id range");
                 let failing = || {
                     [
                         (put(&held), CommitError::Conflict(held.key())),

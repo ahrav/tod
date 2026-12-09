@@ -2,6 +2,8 @@
 //! adapter and conformance suite. Pure constructors build every record and supporting value from values the
 //! caller passes in.
 
+#![forbid(unsafe_code)]
+
 pub mod port_error;
 pub mod ports;
 pub mod records;
