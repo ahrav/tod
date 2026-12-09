@@ -33,12 +33,12 @@ mod tests {
 
     #[test]
     fn bytes_are_hashed_exactly_as_given() {
-        let bytes = b"Payload \xff\x00";
+        let bytes = b" Payload \xff\x00\n";
         assert_eq!(
             ContentHash::of(bytes).as_bytes(),
             blake3::hash(bytes).as_bytes()
         );
-        assert_eq!(ContentHash::of(b"payload"), ContentHash::of(b"payload"));
         assert_ne!(ContentHash::of(b"payload1"), ContentHash::of(b"payload2"));
+        assert_ne!(ContentHash::of(b"payload"), ContentHash::of(b"payload "));
     }
 }

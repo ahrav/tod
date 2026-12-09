@@ -234,6 +234,7 @@ fn operation_builds_empty_and_full() {
     let destination = DestinationId::new("tracker").unwrap();
     let id = OperationId::derive(
         compartment,
+        task_id(),
         Serves::Goal,
         &EffectKind::new("comment").unwrap(),
         &destination,
@@ -519,6 +520,7 @@ fn keys_order_by_kind_then_identity() {
     let (scope, compartment, _) = common();
     let operation = OperationId::derive(
         compartment,
+        task_id(),
         Serves::Goal,
         &EffectKind::new("comment").unwrap(),
         &DestinationId::new("tracker").unwrap(),
@@ -552,6 +554,7 @@ fn keys_order_by_kind_then_identity() {
     assert!(Key::Scope(second_last) < Key::Scope(last));
     let other_operation = OperationId::derive(
         compartment,
+        task_id(),
         Serves::Goal,
         &EffectKind::new("comment").unwrap(),
         &DestinationId::new("chat").unwrap(),
