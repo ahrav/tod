@@ -131,7 +131,8 @@ existing id, and while the operation is `Intended` it replaces its payload. A ca
 on the same destination names it with a distinct `EffectKind`. `Serves::Goal` carries no scope, as the
 specification fixes it, so the tasks of every scope inside one compartment that serve the goal share one id for
 each kind and destination; a child scope inside its parent's compartment acts on the destination as one with its
-parent. The test `goal_tasks_of_one_compartment_share_an_id` holds that rule, and whether goal actions should be
+parent. `digest_follows_the_recorded_encoding` pins that rule: the `Goal` field is the tag byte 0 alone, and no
+scope id enters the digest beside the compartment's. Whether goal actions should be
 apart per scope is a question for the lead, since it needs a fifth input. A later encoding version lands only
 with a rule that finds the operations stored under version 1 ids, since a new version gives every action a new
 id and a resend under it would bypass the destination's dedupe.

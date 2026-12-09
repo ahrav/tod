@@ -114,17 +114,6 @@ mod tests {
     }
 
     #[test]
-    fn goal_tasks_of_one_compartment_share_an_id() {
-        // The parent and child scopes' tasks both serve the goal in the parent's compartment.
-        let compartment = CompartmentId::of(mint_scope(9, 1));
-        let parent = derive(compartment, Serves::Goal, "comment", "tracker");
-        let child = derive(compartment, Serves::Goal, "comment", "tracker");
-        assert_eq!(parent, child);
-        let other = CompartmentId::of(mint_scope(9, 2));
-        assert_ne!(parent, derive(other, Serves::Goal, "comment", "tracker"));
-    }
-
-    #[test]
     fn inputs_are_kept_apart() {
         assert_ne!(
             id(1, Serves::Goal, "ab", "c"),
