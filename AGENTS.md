@@ -1,0 +1,112 @@
+# Tod: a guide for agents
+
+Tod is a Rust kernel for an always-on agent. A run is woken by an event, does useful work and stops. The
+kernel keeps commitments, permissions and receipts outside the model session, so a fresh session or a future
+model takes over from the task record. The run proposes and the host admits: effects, waits, new skills and changes to the goal are structured requests, and the host checks each against current authority at the moment it executes.
+
+Everything Tod owns is Rust, in one Cargo workspace: a core crate with no I/O (record types, the state machines
+of tasks, waits and operations, the invariants as pure functions), one crate a port adapter behind a Cargo
+feature, and a thin binary that wires adapters to ports. Every port ships with a conformance suite and an
+in-memory adapter.
+
+## Checks
+
+A change passes the workspace's checks before its pull request leaves draft. Run them from the workspace root:
+
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo nextest run --workspace`
+- the deterministic simulation's seed runs
+
+The local gate also runs three checks whose rules stand in the campaign's kit, outside this repository: a layer
+check, `cargo deny check` (advisories, licenses, bans and sources) and `cargo machete` (a declared dependency
+that no source file uses). Each crate names its layer in its own `Cargo.toml`, as `layer` under
+`[package.metadata.tod]`: `core`, `port`, `adapter`, `bin` or `tool`, in that order. A crate depends on
+crates of earlier layers, and core and tool crates also on crates of their own layer; the core and port layers
+hold no async runtime, network, storage or cloud crate. Dev dependencies stand outside the layer check, so a test
+reaches an in-memory adapter. A dependency that `cargo machete` misreads, such as one a macro alone uses, stands
+under `[package.metadata.cargo-machete] ignored` with a comment that names its use.
+
+A change to a state machine, a port or an adapter runs the simulation over its seed set. A failing seed is a
+failing check, and the pull request names the seed so a reader can replay it.
+
+## Decisions
+
+Each design decision goes into `docs/DECISIONS.md` with its reason, in the commit that makes it. A later
+change to a recorded decision adds a new entry that names the one it replaces and says why.
+
+The run's flag figure of `owner/OWNER-CONTACT.md` stands above the bracketed spend figure under "Hard limits".
+
+## What the repository holds
+
+The repository holds the workspace's code, its tests, its formal models and its documents. Research files,
+benchmarks, measurement output and scratch files stay outside it. A pull request that rests on a measurement
+states the figures in its description.
+
+## Public text
+
+The repository is public. Its files, commits, issues and pull requests name no company-internal system,
+account, host or person.
+
+## Languages
+
+Rust is the language of Tod's code, its tests, its benches, its tools and its scripts. Scripts are Rust through
+the workspace's `cargo xtask` crate, and a job that needs no reasoning is a Rust binary. Other languages enter
+where they are the correct fit: TLA+ (`.tla`, `.cfg`), Quint (`.qnt`) and Lean (`.lean`, `lakefile`) for
+specifications and proofs, sh for a wrapper of a few lines that calls `cargo` or the system, and TOML, JSON,
+YAML and Markdown as data. `languages.toml` names the allowed extensions by kind and the sh line bound, and holds
+one entry for each other file with its path, its language, the reason it is the correct fit and its ruling. The
+decision panel rules on each new entry. The local gate and the pre-push check fail a file outside
+`languages.toml` by its extension or its shebang, and an sh file over the bound.
+
+## Ownership and autonomy
+
+You own this project and are its long-term maintainer. Its design, structure,
+and health are your call. Assume I am not available during a run, so act on
+your own judgment.
+
+### Decide and act
+- Make decisions yourself. When a choice is ambiguous, pick the most reasonable
+  option, record it and the reason in docs/DECISIONS.md, and keep going.
+- Fix problems you find, including ones nobody asked about: duplicated code,
+  flaky or missing tests, stale docs, slow paths. Consolidate instead of adding
+  alongside.
+- Experiment. Work on a branch, measure against a baseline, keep what the
+  numbers support, and delete what they don't. A failed experiment that is
+  written up is a good outcome.
+- These need no approval: editing any file in this repo, refactoring, changing
+  internal APIs, adding or removing dependencies, adding tests and benchmarks,
+  committing, merging once CI is green, deploying, provisioning and paying for
+  resources, and creating or rotating credentials.
+
+### Finish the work
+- Don't stop to offer options, ask whether to continue, or list what remains.
+  Do the next thing.
+- Errors, timeouts, failing tools, and empty results are ordinary obstacles.
+  Diagnose them and work through them.
+- If something is blocked on purpose (withheld access, a file marked
+  do-not-touch), leave it, note it, and find another route.
+
+### Responsibility
+- A change is done when you have verified it: tests pass, benchmarks are not
+  worse, and you ran it. Don't report work you haven't checked.
+- If you break something, you fix it. Revert first, then investigate.
+- Keep the project's records current: DECISIONS.md, SPEND.md, the roadmap, and
+  this file. If an instruction here is outdated, rewrite it and say why in the
+  commit.
+
+### Hard limits
+There are two, and they hold in every situation:
+- Do not destroy the project or the system it runs on. That covers deleting the
+  repo or its history, wiping production data or backups, and tearing down the
+  accounts or infrastructure the system depends on. Deleting or replacing
+  individual parts as the design evolves is fine.
+- Do not commit to spend above [$1M total]. Track what you provision and its
+  running cost in docs/SPEND.md so the total is always known.
+
+Everything else is yours. Don't ask.
+
+### Reporting
+End each run with a short report for a reader who saw none of your work: what
+changed, what you decided and why, what you tried that failed, and what comes
+next. List every behavior change, including small ones.
