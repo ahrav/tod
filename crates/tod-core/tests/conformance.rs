@@ -82,43 +82,49 @@ mod conformance {
 
             let scope = ScopeId::mint(later, 1);
             let kind = SubjectKind::new("finding").expect("a valid label");
-            let subject = |draw: u128| {
+            let plain = |draw: u128| {
                 let id = SubjectId::mint(later, draw);
-                let subject =
-                    Subject::new(id, kind.clone(), scope, CompartmentId::of(scope), later);
-                Record::Subject(subject)
+                Subject::new(id, kind.clone(), scope, CompartmentId::of(scope), later)
             };
+            let subject = |draw: u128| Record::Subject(plain(draw));
             let put = |record: &Record| Transaction::new().put(record.clone(), Expect::Absent);
 
-            let (first, second) = (subject(1), subject(2));
-            let missing = TaskId::mint(later, 3);
-            let transaction = put(&first)
-                .check(second.key(), Expect::Absent)
-                .fence(missing, FencingToken::INITIAL)
-                .put(second.clone(), Expect::Version(4));
-            let guards = [
-                Guard::Check(second.key(), Expect::Absent),
-                Guard::Fence(missing, FencingToken::INITIAL),
-            ];
-            assert_eq!(transaction.guards(), guards, "guards keep their order");
-            let puts = transaction.puts();
-            let read: Vec<_> = puts
-                .iter()
-                .map(|put| (put.record(), put.expect()))
-                .collect();
-            let written = [(&first, Expect::Absent), (&second, Expect::Version(4))];
-            assert_eq!(read, written, "puts keep their order and expectations");
-            assert_eq!(puts[1].key(), second.key(), "a put's key is its record's");
-            assert_eq!(transaction.len(), 4, "guards and puts count together");
-            assert!(
-                !transaction.is_empty(),
-                "a transaction with puts is not empty"
-            );
-            assert!(Transaction::new().is_empty(), "a new transaction is empty");
-            assert!(!transaction.is_valid(), "a check on a put key is invalid");
-            let row = Versioned::new(first.clone(), 3);
-            assert_eq!(row.version(), 3, "a row reads its version");
-            assert_eq!(row.into_record(), first, "a row gives back its record");
+            {
+                let (first, second) = (subject(1), subject(2));
+                let missing = TaskId::mint(later, 3);
+                let transaction = put(&first)
+                    .check(second.key(), Expect::Absent)
+                    .fence(missing, FencingToken::INITIAL)
+                    .put(second.clone(), Expect::Version(4));
+                let guards = [
+                    Guard::Check(second.key(), Expect::Absent),
+                    Guard::Fence(missing, FencingToken::INITIAL),
+                ];
+                assert_eq!(transaction.guards(), guards, "guards keep their order");
+                let puts = transaction.puts();
+                let read: Vec<_> = puts
+                    .iter()
+                    .map(|put| (put.record(), put.expect()))
+                    .collect();
+                let written = [(&first, Expect::Absent), (&second, Expect::Version(4))];
+                assert_eq!(read, written, "puts keep their order and expectations");
+                assert_eq!(puts[1].key(), second.key(), "a put's key is its record's");
+                assert_eq!(transaction.len(), 4, "guards and puts count together");
+                assert!(
+                    !transaction.is_empty(),
+                    "a transaction with puts is not empty"
+                );
+                assert!(Transaction::new().is_empty(), "a new transaction is empty");
+                assert!(!transaction.is_valid(), "a check on a put key is invalid");
+                let row = Versioned::new(first.clone(), 3);
+                assert_eq!(row.version(), 3, "a row reads its version");
+                assert_eq!(row.into_record(), first, "a row gives back its record");
+                assert_eq!(
+                    CommitError::Invalid.to_string(),
+                    "invalid transaction",
+                    "a commit error displays its kind"
+                );
+            }
 
             {
                 let observer = InMemoryRecordStore::new();
@@ -134,16 +140,21 @@ mod conformance {
                     (2, false),
                     "two applied commits, one of two puts, count two"
                 );
+                let origin = Ok(Timestamp::from_millis(0));
+                let rule = "commits of records created later leave the store clock alone";
+                assert_eq!(observer.now(), origin, "{rule}");
+                let text = format!("{observer:?}");
+                assert!(
+                    !text.contains("finding"),
+                    "a handle's Debug shows no record"
+                );
                 let rows: Vec<Versioned> = landed
                     .iter()
                     .map(|record| Versioned::new(record.clone(), 1))
                     .collect();
                 let snapshot = observer.scan(RecordKind::Subject).expect("scan answers");
                 assert_eq!(snapshot, rows, "the observer reads every landed row");
-                let mut renamed = match &landed[0] {
-                    Record::Subject(subject) => subject.clone(),
-                    _ => unreachable!("a subject"),
-                };
+                let mut renamed = plain(10);
                 renamed
                     .aliases
                     .push(Alias::new("renamed").expect("a valid alias"));
@@ -175,6 +186,12 @@ mod conformance {
                     Ok(Some(Versioned::new(after.clone(), 1))),
                     "a killed handle reads a later commit of another handle"
                 );
+                let mut after_rows = rows.clone();
+                after_rows.push(Versioned::new(after.clone(), 1));
+                after_rows.sort_by_key(|row| row.record().key());
+                let rule = "a killed handle scans a later commit of another handle";
+                assert_eq!(worker.scan(RecordKind::Subject), Ok(after_rows), "{rule}");
+                assert_eq!(observer.now(), origin, "{rule}");
                 let moved = Timestamp::from_millis(later.as_millis() + 50);
                 observer.set(moved);
                 let rule = "a killed handle reads the clock another handle moved";
@@ -204,13 +221,13 @@ mod conformance {
                         Err(CommitError::Unavailable),
                         "a killed handle refuses every commit for good, a re-armed kill included"
                     );
+                    assert_eq!(
+                        observer.scan(RecordKind::Subject),
+                        Ok(snapshot.clone()),
+                        "a refused commit changes no row"
+                    );
                 }
                 assert_eq!(worker.commits(), 2, "a refused commit is not counted");
-                assert_eq!(
-                    observer.scan(RecordKind::Subject),
-                    Ok(snapshot),
-                    "the refused commits changed no row"
-                );
             }
 
             {
@@ -219,6 +236,7 @@ mod conformance {
                 let rule = "the observer stores a row";
                 assert_eq!(observer.commit(put(&held)), Ok(()), "{rule}");
                 let never = subject(31);
+                let missing = TaskId::mint(later, 3);
                 let failing = || {
                     [
                         (put(&held), CommitError::Conflict(held.key())),
@@ -232,29 +250,32 @@ mod conformance {
                         ),
                     ]
                 };
+                let rows = || observer.scan(RecordKind::Subject).expect("scan answers");
                 let first = observer.worker();
                 first.kill_after(0);
                 assert!(!first.killed(), "arming alone kills nothing");
+                let before = rows();
                 assert_eq!(
                     first.commit(put(&never)),
                     Err(CommitError::Unavailable),
                     "the first is refused"
                 );
+                assert_eq!(rows(), before, "the refused commit changed no row");
                 assert_eq!(
                     (first.commits(), first.killed()),
                     (0, true),
                     "nothing applied, the kill refused"
                 );
-                let rule = "the refused commit applied nothing";
-                assert_eq!(observer.get(&never.key()), Ok(None), "{rule}");
                 for (transaction, _) in failing() {
                     let doomed = observer.worker();
                     doomed.kill_after(0);
+                    let before = rows();
                     assert_eq!(
                         doomed.commit(transaction),
                         Err(CommitError::Unavailable),
                         "the kill is judged before the transaction"
                     );
+                    assert_eq!(rows(), before, "the refused commit changed no row");
                     assert_eq!(
                         (doomed.commits(), doomed.killed()),
                         (0, true),
@@ -278,18 +299,14 @@ mod conformance {
                 let rule = "the first applied commit lands";
                 assert_eq!(counted.commit(put(&never)), Ok(()), "{rule}");
                 assert_eq!(counted.commits(), 1, "an applied commit counts");
-                let snapshot = observer.scan(RecordKind::Subject).expect("scan answers");
+                let before = rows();
                 assert_eq!(
                     counted.commit(put(&subject(32))),
                     Err(CommitError::Unavailable),
                     "the second is refused"
                 );
                 assert!(counted.killed(), "the kill refused a commit");
-                assert_eq!(
-                    observer.scan(RecordKind::Subject),
-                    Ok(snapshot),
-                    "the refused commit changed no row"
-                );
+                assert_eq!(rows(), before, "the refused commit changed no row");
                 let late = observer.worker();
                 for draw in [33, 34] {
                     let rule = "a commit before the kill lands";
@@ -297,19 +314,51 @@ mod conformance {
                 }
                 late.kill_after(1);
                 assert!(!late.killed(), "arming alone kills nothing");
-                let refused = subject(35);
+                let before = rows();
                 assert_eq!(
-                    late.commit(put(&refused)),
+                    late.commit(put(&subject(35))),
                     Err(CommitError::Unavailable),
                     "a limit below the applied count refuses the next commit"
                 );
+                assert_eq!(rows(), before, "the refused commit changed no row");
                 assert_eq!(
                     (late.commits(), late.killed()),
                     (2, true),
                     "the earlier commits count toward the limit"
                 );
-                let rule = "the refused commit applied nothing";
-                assert_eq!(observer.get(&refused.key()), Ok(None), "{rule}");
+                let quiet = observer.worker();
+                quiet.kill_after(2);
+                let rule = "an empty commit counts";
+                assert_eq!(quiet.commit(Transaction::new()), Ok(()), "{rule}");
+                assert_eq!(quiet.commits(), 1, "{rule}");
+                let guard = Transaction::new().check(held.key(), Expect::Version(1));
+                let rule = "a guard-only commit counts";
+                assert_eq!(quiet.commit(guard), Ok(()), "{rule}");
+                assert_eq!(quiet.commits(), 2, "{rule}");
+                let before = rows();
+                assert_eq!(
+                    quiet.commit(put(&subject(36))),
+                    Err(CommitError::Unavailable),
+                    "commits without puts spend the limit"
+                );
+                assert_eq!(rows(), before, "the refused commit changed no row");
+                let rearmed = observer.worker();
+                rearmed.kill_after(0);
+                rearmed.kill_after(1);
+                let rule = "a limit replaced before the kill fires holds";
+                assert_eq!(rearmed.commit(put(&subject(37))), Ok(()), "{rule}");
+                rearmed.kill_after(2);
+                assert!(
+                    !rearmed.killed(),
+                    "a reached limit replaced before a refusal kills nothing"
+                );
+                assert_eq!(rearmed.commit(put(&subject(38))), Ok(()), "{rule}");
+                assert_eq!(
+                    rearmed.commit(put(&subject(39))),
+                    Err(CommitError::Unavailable),
+                    "the replaced limit counts every applied commit of the handle"
+                );
+                assert_eq!((rearmed.commits(), rearmed.killed()), (2, true), "{rule}");
             }
         }
     }
