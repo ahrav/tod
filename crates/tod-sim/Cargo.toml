@@ -1,0 +1,9 @@
+[package]
+name = "tod-sim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Tod's deterministic simulation rig."
+
+[package.metadata.tod]
+layer = "tool"

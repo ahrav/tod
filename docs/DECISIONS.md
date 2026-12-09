@@ -13,6 +13,32 @@ aarch64 build host's toolchain image carries, as `rustc -vV` reports it (release
 `aarch64-unknown-linux-gnu`), and it builds edition 2024 with resolver 3. A pinned release gives every gate run,
 grader run and bench run the same compiler and the same lints; a move to a newer release is a new entry here.
 
+### Four crates, each with its layer
+
+The root is a virtual workspace with `members = ["crates/*"]`, resolver 3 and edition 2024, and `Cargo.lock` is
+committed. It holds four crates and no more, each with `publish = false` and its layer as `layer` under
+`[package.metadata.tod]`:
+
+| Crate | Layer | Holds |
+|---|---|---|
+| `crates/tod-core` | `core` | record types, supporting types, port traits with their in-memory adapters and conformance suites, the invariants as pure functions |
+| `crates/tod-kernel` | `core` | the kernel verbs over the core's ports |
+| `crates/tod-sim` | `tool` | the deterministic simulation rig |
+| `crates/tod` | `bin` | the `tod` binary and the bench targets of the six measures |
+
+The grader and the measures find each role by its directory name, so exactly one directory name contains `core`,
+one `kernel` and one `sim`. The kernel sits in the `core` layer because it does no I/O of its own: it reaches
+time, randomness and storage through the core's ports, and the `core` layer is a peer layer, so the kernel may
+depend on the core. A real adapter gets a crate of its own in the `adapter` layer when it is built. The three
+libraries start with no dependency, since `cargo machete` fails a declared dependency that no source file uses.
+
+### No license yet (OQ1)
+
+The repository carries no license file and no `license` field, and every crate sets `publish = false`. This is
+the working assumption held for the repository's owner, who chooses the license before a crate is published or
+an outside contribution is accepted. `publish = false` also keeps the workspace's own crates out of the
+dependency policy's license check.
+
 ## Records
 
 ## Ports

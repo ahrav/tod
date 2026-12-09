@@ -1,0 +1,9 @@
+[package]
+name = "tod"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Tod's binary, which wires adapters to ports, and the bench targets of the six measures."
+
+[package.metadata.tod]
+layer = "bin"
