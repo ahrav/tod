@@ -188,8 +188,8 @@ impl InMemoryIntake {
 }
 
 fn position_of(nth: usize) -> Position {
-    let nth = u64::try_from(nth).unwrap_or(u64::MAX);
-    Position::new(nth).unwrap_or(Position::START)
+    let nth = u64::try_from(nth).expect("a log length fits in u64");
+    Position::new(nth).expect("a delivery's ordinal is at least 1")
 }
 
 fn count_through(position: Position) -> usize {
@@ -226,108 +226,181 @@ impl Intake for InMemoryIntake {
     }
 }
 
-/// `conformance` pushes arrivals through `push` into a source it names from `run`, so a caller over a shared
+/// `conformance` pushes arrivals through `push` into two sources it names from `run`, so a caller over a shared
 /// adapter passes a fresh `run` for each call. It panics at the first read or acknowledgement that departs from
 /// the rules of [`Intake`].
 pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: u64) {
-    let source = SourceId::new(&format!("conformance-{run:x}")).expect("a valid source");
-    let read =
-        |after: Position, max: usize| intake.read(&source, after, max).expect("read answers");
-    let arrivals = suite_arrivals(run);
+    let name = |suffix: &str| {
+        SourceId::new(&format!("conformance-{run:x}{suffix}")).expect("a valid source")
+    };
+    let (source, peer) = (name(""), name("-peer"));
+    let read = |source: &SourceId, after: Position, max: usize| {
+        let batch = intake.read(source, after, max).expect("read answers");
+        assert!(
+            batch.arrivals().len() <= max,
+            "a read returns at most max deliveries"
+        );
+        batch
+    };
+    let drain = |after: Position, max: usize| {
+        let (mut taken, mut at) = (Vec::new(), after);
+        for _ in 0..8 {
+            let batch = read(&source, at, max);
+            if batch.arrivals().is_empty() {
+                return (taken, batch.position());
+            }
+            taken.extend_from_slice(batch.arrivals());
+            at = batch.position();
+        }
+        panic!("repeated reads drain a source of five deliveries");
+    };
+    let [a1, a2, a3, a4, a5, sixth] = suite_arrivals(run);
+    let arrivals = [a1, a2, a3, a4, a5];
+    let n = arrivals.len();
     for arrival in &arrivals {
         push(&source, arrival.clone());
     }
+    let lone = Arrival::new(
+        arrivals[0].key().clone(),
+        arrivals[0].kind().clone(),
+        Vec::new(),
+        format!("conformance peer payload {run:x}").into_bytes(),
+    );
+    push(&peer, lone.clone());
 
-    let all = read(Position::START, arrivals.len() + 1);
+    let mut at = Position::START;
+    let positions: [Position; 5] = std::array::from_fn(|nth| {
+        let batch = read(&source, at, 1);
+        assert_eq!(
+            batch.arrivals(),
+            [arrivals[nth].clone()],
+            "a read of one returns the next delivery in push order"
+        );
+        assert!(
+            batch.position() > at,
+            "positions rise in push order, after the start"
+        );
+        at = batch.position();
+        at
+    });
+    let [p1, p2, p3, p4, last] = positions;
     assert_eq!(
-        all.arrivals(),
-        &arrivals[..],
-        "a read returns every delivery in push order"
+        drain(Position::START, n + 1),
+        (arrivals.to_vec(), last),
+        "reads return every delivery in push order and reach the last"
     );
     assert_eq!(
-        read(Position::START, arrivals.len() + 1),
-        all,
+        read(&source, Position::START, n + 1),
+        read(&source, Position::START, n + 1),
         "a read consumes nothing"
     );
-    let reached: Vec<Position> = (1..=arrivals.len())
-        .map(|max| read(Position::START, max))
-        .map(|batch| {
-            assert_eq!(
-                batch.arrivals(),
-                &arrivals[..batch.arrivals().len()],
-                "a read returns at most max deliveries, the earliest first"
-            );
-            batch.position()
-        })
-        .collect();
-    let [p1, p2, p3, p4, last] = reached[..] else {
-        panic!("a read returns at most max deliveries");
-    };
-    assert!(
-        Position::START < p1 && p1 < p2 && p2 < p3 && p3 < p4 && p4 < last,
-        "positions rise in push order, after the start"
-    );
-    assert_eq!(all.position(), last, "a read reaches its last delivery");
-    assert_eq!(
-        read(p2, arrivals.len()).arrivals(),
-        &arrivals[2..],
-        "a read returns the deliveries after a position, in order"
-    );
-
-    for (after, max) in [(last, arrivals.len()), (p2, 0)] {
+    for max in 1..=n {
+        let batch = read(&source, Position::START, max);
+        let taken = batch.arrivals().len();
+        assert!(taken > 0, "a read returns a delivery while one is pending");
         assert_eq!(
-            read(after, max),
-            Batch::new(Vec::new(), after),
-            "an empty read keeps the position"
+            (batch.arrivals(), batch.position()),
+            (&arrivals[..taken], positions[taken - 1]),
+            "a bounded read returns the earliest deliveries and reaches the last it returns"
         );
     }
+    let next = read(&source, p2, 1);
+    assert_eq!(
+        (next.arrivals(), next.position()),
+        (&arrivals[2..3], p3),
+        "a read after a position returns the next delivery and reaches it"
+    );
+    assert_eq!(
+        drain(p2, n),
+        (arrivals[2..].to_vec(), last),
+        "reads return the deliveries after a position, in order"
+    );
+    for (after, max) in [(last, n), (p2, 0)] {
+        let empty = read(&source, after, max);
+        assert!(
+            empty.arrivals().is_empty(),
+            "a read past the deliveries is empty"
+        );
+        assert_eq!(empty.position(), after, "an empty read keeps the position");
+    }
+    let peer_batch = read(&peer, Position::START, 2);
+    assert_eq!(
+        peer_batch.arrivals(),
+        std::slice::from_ref(&lone),
+        "each source holds its own deliveries"
+    );
 
     intake.ack(&source, p3).expect("ack answers");
     assert_eq!(
-        read(Position::START, arrivals.len()).arrivals(),
-        &arrivals[3..],
+        drain(Position::START, n),
+        (arrivals[3..].to_vec(), last),
         "an acknowledged delivery is not returned again"
+    );
+    let below = read(&source, Position::START, 1);
+    assert_eq!(
+        (below.arrivals(), below.position()),
+        (&arrivals[3..4], p4),
+        "a read below the acknowledgement starts after it"
+    );
+    let held = read(&source, p1, 0);
+    assert!(held.arrivals().is_empty(), "a read of none is empty");
+    assert_eq!(
+        held.position(),
+        p3,
+        "an empty read below the acknowledgement reaches the acknowledged position"
     );
     intake.ack(&source, p3).expect("ack answers");
     intake.ack(&source, p1).expect("ack answers");
     assert_eq!(
-        read(p2, arrivals.len()).arrivals(),
-        &arrivals[3..],
+        drain(p2, n),
+        (arrivals[3..].to_vec(), last),
         "a repeated or earlier ack keeps the acknowledged position"
     );
+    let beyond = read(&source, p4, 1);
     assert_eq!(
-        read(p4, arrivals.len()).arrivals(),
-        &arrivals[4..],
+        (beyond.arrivals(), beyond.position()),
+        (&arrivals[4..], last),
         "a read starts after the greater of its position and the acknowledgement"
     );
-
-    push(&source, arrivals[1].clone());
-    let repeat = read(last, arrivals.len());
     assert_eq!(
-        repeat.arrivals(),
-        [arrivals[1].clone()],
-        "a second push of one key is a second delivery"
+        read(&peer, Position::START, 2),
+        peer_batch,
+        "an acknowledgement of one source leaves another"
+    );
+
+    push(&source, sixth.clone());
+    let later = read(&source, last, n);
+    assert_eq!(
+        later.arrivals(),
+        [sixth],
+        "a later push is read after the earlier ones"
     );
     assert!(
-        repeat.position() > last,
+        later.position() > last,
         "a later push takes a later position"
     );
-    intake.ack(&source, repeat.position()).expect("ack answers");
+    intake.ack(&source, later.position()).expect("ack answers");
+    let drained = read(&source, Position::START, n);
+    assert!(
+        drained.arrivals().is_empty(),
+        "an acknowledged source reads empty"
+    );
     assert_eq!(
-        read(Position::START, arrivals.len()),
-        Batch::new(Vec::new(), repeat.position()),
+        drained.position(),
+        later.position(),
         "an empty read after the acknowledgement reaches the acknowledged position"
     );
 }
 
-fn suite_arrivals(run: u64) -> [Arrival; 5] {
+fn suite_arrivals(run: u64) -> [Arrival; 6] {
     let at = Timestamp::from_millis(0);
     let draw = |n: u16| (u128::from(run) << 16) | u128::from(n);
     let kind = EventKind::new("conformance").expect("a valid label");
-    [1, 2, 3, 4, 5].map(|n: u16| {
+    [3, 1, 5, 2, 4, 6].map(|n: u16| {
         let key = DeliveryKey::new(&format!("conformance-{run:x}-{n}")).expect("a valid key");
-        let payload = format!("conformance payload {run:x} {n}").into_bytes();
-        if n == 3 {
+        let mut payload = format!("conformance payload {run:x} {n}").into_bytes();
+        if n == 5 {
+            payload.extend_from_slice(b"\0\xff\xfe\r\n");
             let subjects = vec![SubjectId::mint(at, draw(1)), SubjectId::mint(at, draw(2))];
             Arrival::new(key, kind.clone(), subjects, payload)
                 .with_correlation_id(CorrelationId::mint(at, draw(3)))

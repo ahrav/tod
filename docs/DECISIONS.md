@@ -121,8 +121,9 @@ and read by `can_read` and `can_publish`. `IntakeFailure` holds the store's time
 
 ### One port error, in its own module
 
-`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`, because every port returns it, the
-record store's reads included, so it precedes every port. It holds a `PortErrorKind` (`Unavailable`, `Refused`,
+`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`, because every fallible port method
+returns it, the record store's reads included, so it precedes every port. The record store's commit returns its
+`CommitError` instead, and `Clock::now` and `Entropy::next_u128` return their value alone. It holds a `PortErrorKind` (`Unavailable`, `Refused`,
 `OutcomeUnknown`, marked `#[non_exhaustive]` so an adapter's new kind is an addition) and a detail for a person
 to read. `PortError::new` cuts a detail longer than 1,024 bytes at the last character boundary within the bound,
 so the failure an intake cursor stores stays bounded and the constructor never fails.
@@ -304,6 +305,9 @@ commit its `CommitError`; `Clock::now` and `Entropy::next_u128` return their val
 and a random draw have no failure the kernel could act on. No adapter type crosses a port. Each in-memory
 adapter keeps its state behind one `Mutex` of its own and reads through a poisoned lock, starts no thread, holds
 no process-wide state, and iterates a `BTreeMap` or a `Vec` only, so every run of a seed sees one order (C10).
+An in-memory adapter states an internal invariant, such as a generated receipt within its bound or a delivery's
+ordinal of at least 1, with `expect`, so a broken invariant stops the test at its cause and no adapter reports a
+failure kind it does not model.
 
 ### A blob is keyed by its compartment and its hash
 
@@ -330,9 +334,12 @@ too, so a test that wants a worker's clock behind the store's sets the store's c
 `InMemoryEntropy::new(seed)` is SplitMix64 written in the core: about ten lines, with published outputs to pin
 it, and a stream fixed by its 64-bit seed, so a seed replays every id a run mints. A draw is two outputs, the
 first as the high 64 bits. It serves tests and the simulation and is not a cryptographic generator. The entropy
-suite, `conformance(first, second)`, takes two adapters built from one seed and asserts that they give one
-sequence of 64 draws, with no draw repeated; the core's case also pins the published outputs for seed 0 and
-shows two seeds giving two sequences.
+suite, `conformance(entropy)`, takes one adapter and asserts only what any source of draws meets: 64 successive
+draws are not all one value. Replay from a seed is a rule of a seeded adapter, which an adapter without a seed
+cannot meet, so the core's case asserts the rule of decision 5, one seed gives one sequence, on
+`InMemoryEntropy` for seeds 0, 1, 63 and `u64::MAX`, each from two fresh adapters, with the 64 draws of each
+sequence distinct. The case also pins the published outputs for seed 0, shows two seeds giving two sequences, and
+shows seeds that differ only in bit 32, 48 or 63 giving different sequences.
 
 ### The intake is a pull port with a position and an acknowledgement
 
@@ -346,13 +353,18 @@ lets a burst arrive while the service is stopped (I5). How a pushed source hands
 left to a later package (OQ3), and this port adds nothing for it.
 
 `read` returns up to `max` deliveries after the greater of `after` and the acknowledged position, in push order,
-and consumes nothing, so a repeated read returns the same batch. A `Batch` holds the read's `Arrival` values in
-push order and the position the read reached: the last arrival's, or the position the read started after when it
-returned none, so an empty read keeps the position. The kernel acknowledges through that one position, so a
-batch carries no position for each arrival. An adapter crate builds its batch with `Batch::new(arrivals,
-position)`, and a reader takes `arrivals()` and `position()`. `ack` is idempotent and moves the
-acknowledged position only forward; an ack past the last delivery is accepted too, so the kernel acknowledges
-only positions a read returned. An `Arrival` carries the source's delivery key, a kind, subjects, the raw
+and consumes nothing, so a repeated read returns the same batch. A batch may hold fewer than `max` deliveries, as a
+source that pages its answers does, but it holds at least one when `max` is above zero and a delivery stands past
+that start, so only an empty batch shows the source drained and the kernel reads until one comes back empty. A
+`Batch` holds the read's `Arrival` values in push order and the position the read reached: the last arrival's, or
+the position the read started after when it returned none, so an empty read keeps the position. The kernel
+acknowledges through that one position, so a batch carries no position for each arrival. An adapter crate builds
+its batch with `Batch::new(arrivals, position)`, and a reader takes `arrivals()` and `position()`. `Batch::new` takes the position as given: the
+adapter that builds the batch owns the position rule, and the public suite checks it, since a constructor without
+a position for each arrival could not. `ack` is idempotent and moves the acknowledged position only forward. The
+caller acknowledges only a position that a read of the same source returned, after it has committed the
+deliveries through it: a `Position` names no source, so the port cannot check either condition. An `Arrival`
+carries the source's delivery key, a kind, subjects, the raw
 payload bytes and, where the source knows them, a correlation id and a task; it is built by `Arrival::new(key,
 kind, subjects, payload)` with `with_correlation_id` and `with_task`, and read through accessors, so the sealed
 test file builds one without a struct literal. The kernel stores the payload by its hash and never parses it.
@@ -364,14 +376,23 @@ under half of 64.
 reads as an empty log at `Position::START`, and `acked` returns the start for it, since the kernel registers a
 source by a store commit of its cursor. `push(source, arrival)` appends a delivery and returns its position,
 numbered from 1; a repeat is a second push under the same key and a second delivery. `fail_next_reads(source,
-n)` makes the next `n` reads of that source fail as `Unavailable` and change nothing. `acked(source)` gives the
+n)` makes the next `n` reads of that source fail as `Unavailable` and change nothing; each call sets the count,
+replacing one still armed, and `n` of 0 disarms the source. `acked(source)` gives the
 highest acknowledged position and `delivered_through(source, position)` the delivery keys at or before a
-position, in push order. The adapter models no failed acknowledgement. The suite, `conformance(intake, push,
-run)`, pushes five arrivals and a repeat through the caller's `push` into a source it names from `run`, and
-asserts the four rules of the port: reads after a position in order, an empty read that keeps the position, an
-acknowledged delivery that is not returned again, and, with the ways around them, the bound `max`, a read that
-consumes nothing and an earlier ack that moves nothing back. A failed read needs the in-memory control, so the
-core's case asserts that it changes nothing, with the three controls and an unregistered source.
+position, in push order. The adapter models no failed acknowledgement. It keeps an ack past a source's last
+delivery as given, so `acked` reports it and the pushes it reaches are never read: a kernel that acknowledges a
+position no read returned then fails the I1 cases, which read `acked` and `delivered_through`, where a clamp would
+hide it. The suite, `conformance(intake, push, run)`, pushes five arrivals, whose keys run out of push order, and
+a sixth with a fresh key through the caller's `push` into a source it names from `run`, and one arrival under the
+first arrival's key into a second source. It learns each position by a read of one delivery, so it fixes no
+numbering of positions, and collects longer reads by reading until an empty batch. It asserts three of the four
+rules of the port: reads after a position in order, an empty read that keeps the position, an acknowledged
+delivery that is not returned again, and, with the ways around them, the bound `max`, a read that consumes
+nothing, an earlier ack that moves nothing back, bounded reads after a position and below the acknowledgement that
+leave deliveries unread, and a second source whose deliveries and acknowledgement stay its own. The fourth rule,
+a failed read that changes nothing, needs the in-memory control, so the core's case asserts it, with the three
+controls, an unregistered source, an ack past the last delivery, a re-armed failure count, and a key pushed again
+while pending and after its acknowledgement.
 
 ### The destination is keyed by the operation id
 
@@ -381,7 +402,12 @@ operation's id or `None`. Both key on `Operation.id`, the digest of what the act
 resend after a crash, a lost response or a takeover lands on the same key as the first send: a destination holds
 at most one write for each id, and a second delivery returns the first write's receipt (I2). `lookup` lets a
 successor learn whether a write landed before it sends again, from the operation record alone. `deliver`
-receives the whole record so that an adapter reads the destination's name and the id together.
+receives the whole record so that an adapter reads the destination's name and the id together. The caller
+supplies an `operation.id` that `OperationId::derive` built for `operation.destination`, and the `payload` that
+`operation.payload_hash` names; `Operation::new` takes the id and the destination apart and checks neither
+pairing, and the in-memory adapter reads no hash. The one-write rule binds `deliver` calls for one id that
+overlap, too. A `deliver` that returns `OutcomeUnknown` may or may not have left a write; `lookup` tells which,
+and an operation stored `Unknown` takes no further send (decision 8 of the specification).
 
 `InMemoryDestination` serves every `DestinationId`: it keeps the first write for each id with its payload bytes
 and its receipt, and names the `n`-th write it holds `receipt-<n>`, so a receipt depends only on the writes held,
@@ -392,12 +418,19 @@ request keeps nothing and wins over a lost response armed beside it. Both return
 `sends(destination)` lists the operation id of every `deliver` call to that destination in call order, lost and
 dropped ones included, and no `lookup`; `writes(destination)` lists the `Write` values it holds, one for each id,
 in the order they landed, each read through `operation_id()`, `payload()` and `receipt()`. The adapter models no
-failed lookup, definite refusal or double delivery. The suite, `conformance(destination, to, run)`, delivers to
-the caller's destination `to` under ids it derives from `run`, each operation carrying the hash of the bytes it
-delivers, and asserts the port's rules: one key delivered twice holds one write and one receipt, lookup finds
-it, an unsent key is absent, and two keys hold two receipts. A lost response needs the in-memory control, so the
-core's case asserts that it still holds the write, with the dropped request, both shots at once, a shot on an id
-that already holds a write, `lookup` with a shot armed, and the two lists.
+failed lookup, definite refusal or double delivery. The suite, `conformance(destination, to, payloads, observe,
+run)`, delivers the caller's two distinct payloads to the caller's destination `to`, valid there, under ids it
+derives from `run`: three ids of one task that differ by effect kind, each operation in state `Dispatched` and
+carrying the hash of the bytes it delivers, and a retry of the first id under another task and the second
+payload. `observe` reads the payloads the destination itself holds for an id, outside the trait, so the suite
+sees a second write that a receipt alone would hide. It asserts the port's rules: one key delivered twice holds
+one write, the first payload, and one receipt; lookup finds it, from any record with its id, before the retry
+and in state `Unknown`; an unsent key is absent, another key of the same task included; and a second key holds
+its own write and leaves the first. Two writes may carry equal receipts, so the suite compares no receipts across
+ids. It runs its calls in sequence and proves nothing about overlapping ones. A lost response needs the in-memory
+control, so the core's case asserts that it still holds the write, with the dropped request, both shots at once,
+a shot on an id that already holds a write, a redelivery with other bytes, `lookup` with a shot armed, the held
+writes right after each faulted call, the numbered receipts, and the two lists.
 
 ### Six ports are called at M0 and thirteen are provisional
 

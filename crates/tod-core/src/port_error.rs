@@ -1,5 +1,3 @@
-//! The error value that every port method returns, apart from the record store's commit.
-
 use std::fmt;
 
 /// The kind of a port's failure.

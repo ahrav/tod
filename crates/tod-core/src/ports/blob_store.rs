@@ -67,7 +67,8 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
     let get = |compartment: CompartmentId, hash: &ContentHash| {
         store.get(compartment, hash).expect("get answers")
     };
-    let bytes = format!("conformance blob {run:x}").into_bytes();
+    let mut bytes = format!("conformance blob {run:x}").into_bytes();
+    bytes.extend_from_slice(b"\0\xff\xfe\r\n");
     let hash = ContentHash::of(&bytes);
 
     assert_eq!(get(home, &hash), None, "a fresh compartment holds nothing");
@@ -87,11 +88,21 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
 
     let empty = ContentHash::of(b"");
     assert_eq!(
+        get(home, &empty),
+        None,
+        "empty bytes are absent before their put"
+    );
+    assert_eq!(
         store.put(home, b""),
         Ok(empty),
         "empty bytes are a blob too"
     );
     assert_eq!(get(home, &empty), Some(Vec::new()), "empty bytes read back");
+    assert_eq!(
+        get(other, &empty),
+        None,
+        "empty bytes put in one compartment are absent from another"
+    );
     assert_eq!(
         get(home, &hash),
         Some(bytes.clone()),
