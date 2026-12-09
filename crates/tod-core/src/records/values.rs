@@ -56,7 +56,6 @@ impl Budget {
     }
 }
 
-/// Defines a counter that only rises: each new value is the successor of the last.
 macro_rules! rising_counter {
     ($($(#[$doc:meta])* $name:ident starts at $initial:literal;)+) => {$(
         $(#[$doc])*
@@ -70,6 +69,8 @@ macro_rules! rising_counter {
             /// The value `value`, as a store reads it back, or `None` below the initial value.
             #[must_use]
             pub const fn new(value: u64) -> Option<Self> {
+                // `checked_sub` tests `value >= $initial` for every start; when `$initial` is 0, subtraction
+                // succeeds for every `u64`.
                 match value.checked_sub($initial) {
                     Some(_) => Some(Self(value)),
                     None => None,
@@ -97,6 +98,8 @@ macro_rules! rising_counter {
 rising_counter! {
     /// The token of a lease. Each grant raises it, and a commit made under a lease carries it, so a commit under
     /// an older token is refused. The initial value stands before the first grant.
+    ///
+    /// `FencingToken::new` returns `Some` for every `u64`.
     FencingToken starts at 0;
     /// The version of a scope's goal and authority. A revocation stores the scope with the successor.
     GoalVersion starts at 1;
@@ -114,6 +117,7 @@ impl Position {
     pub const START: Self = Self(0);
 
     /// The position `value`, as the source's adapter numbers it, or `None` for 0, which only `START` holds.
+    /// Decode a stored 0 as `START`.
     #[must_use]
     pub const fn new(value: u64) -> Option<Self> {
         if value == 0 { None } else { Some(Self(value)) }
@@ -128,7 +132,7 @@ impl Position {
 
 #[cfg(test)]
 mod tests {
-    use super::{FencingToken, GoalVersion, Position, SchemaVersion, Timestamp};
+    use super::{Budget, Cost, FencingToken, GoalVersion, Position, SchemaVersion, Timestamp};
 
     #[test]
     fn successor_is_greater() {
@@ -141,14 +145,12 @@ mod tests {
             assert!(version.successor() > Some(version));
         }
         assert_eq!(FencingToken::INITIAL.successor(), FencingToken::new(1));
-        assert_eq!(
-            FencingToken::new(u64::MAX).and_then(FencingToken::successor),
-            None
-        );
-        assert_eq!(
-            GoalVersion::new(u64::MAX).and_then(GoalVersion::successor),
-            None
-        );
+        let token = FencingToken::new(u64::MAX).unwrap();
+        assert_eq!((token.get(), token.successor()), (u64::MAX, None));
+        let version = GoalVersion::new(u64::MAX).unwrap();
+        assert_eq!((version.get(), version.successor()), (u64::MAX, None));
+        let schema = SchemaVersion::new(u64::MAX).unwrap();
+        assert_eq!((schema.get(), schema.successor()), (u64::MAX, None));
     }
 
     #[test]
@@ -162,9 +164,27 @@ mod tests {
 
     #[test]
     fn start_position_sorts_first() {
+        let at = |value| Position::new(value).unwrap();
         assert_eq!(Position::new(0), None);
-        assert!(Some(Position::START) < Position::new(1));
-        assert_eq!(Position::new(u64::MAX).map(Position::get), Some(u64::MAX));
+        assert!(Position::START < at(1));
+        assert_eq!(at(1).get(), 1);
+        assert!(at(1) < at(2));
+        assert!(at(u64::MAX - 1) < at(u64::MAX));
+        assert_eq!(at(u64::MAX).get(), u64::MAX);
+    }
+
+    #[test]
+    fn plain_values_read_back() {
         assert_eq!(Timestamp::from_millis(7).as_millis(), 7);
+        assert_eq!(
+            Cost::from_billionths(5_000_000_001).billionths(),
+            5_000_000_001
+        );
+        let cap = Cost::from_billionths(37);
+        assert_eq!(Budget::capped_at(cap).cap(), cap);
+        assert_ne!(
+            Budget::capped_at(cap),
+            Budget::capped_at(Cost::from_billionths(38))
+        );
     }
 }

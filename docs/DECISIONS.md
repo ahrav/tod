@@ -49,7 +49,8 @@ crates.
 content hash and the operation id one published, fast and well-tested digest; writing BLAKE3 in the workspace would
 take far more than a hundred lines. `cargo tree -p tod-core -e normal,build` counts 7 crates under it on the aarch64
 host (`arrayvec`, `cfg-if`, `constant_time_eq`, and the build dependencies `cc`, `find-msvc-tools`, `shlex`,
-`rustversion`), and 9 across every target (`cpufeatures` and `libc` join on others). Each is licensed
+`rustversion`), and 8 on the x86 and x86_64 targets, where `cpufeatures` joins. The lock graph across every target
+counts 9: it also holds `libc`, which no target selects on this path. Each is licensed
 MIT, Apache-2.0 or CC0-1.0 among its choices (`blake3` itself is CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH
 LLVM-exception), and `cargo deny check` under the campaign's policy reports advisories, bans, licenses and
 sources ok. With default features off the crate builds without `std`; on aarch64 its build script compiles
@@ -63,25 +64,34 @@ The eleven minted ids (`ScopeId`, `EventId`, `TaskId`, `RunId`, `TraceId`, `Subj
 keep them apart. Each holds a `u128`: milliseconds since the Unix epoch in the top 48 bits, then the low 80 bits
 of a random draw. `Id::mint(at, draw)` takes the time reading and the draw as values, so the `Clock` and `Entropy`
 ports feed it and the core reads neither itself. Ids of different milliseconds sort by time, since the time is
-the more significant part; inside one millisecond the order is the draw's. A time past the 48-bit range (after
-the year 10889) takes the largest prefix rather than wrapping, so the order never runs backwards. `to_bytes`
-gives the 16 bytes most significant first, so byte order equals id order. `CompartmentId` holds the id of the
-scope that bounds it.
+the more significant part; inside one millisecond the order is the draw's. The time is the minting caller's
+reading, so id order is the order of those readings; a record's stored times, such as `created_at`, come from
+the store's clock. `mint` returns `Option`: a time past the 48-bit range (after the year 10889) has no prefix
+that keeps the order, so it gives `None` and every id that exists sorts by its time. `to_bytes` gives the 16
+bytes most significant first, so byte order equals id order. `CompartmentId` holds the id of the scope that
+bounds it.
+
+### Small values: time, money, counters and positions
 
 The small value types hold a private number and are ordered where a later ticket compares them: `Timestamp`
 (milliseconds since the epoch), `Cost` (billionths of a dollar), `Budget` (a cap in `Cost`), the three counters
 `FencingToken` (from 0, before the first grant), `GoalVersion` (from 1) and `SchemaVersion` (from 1), and
 `Position` (opaque to the kernel). The counters share one definition: `INITIAL` is the first value, `new`
 refuses a value below it, and `successor` returns `None` at the largest value instead of wrapping, so a
-successor is always greater. `Position::START` stands before the first delivery and alone holds 0, and
-`Position::new` refuses 0, so an adapter numbers its deliveries from 1 and no delivery can equal the start.
+successor is always greater. `FencingToken::new` therefore accepts every value; the shared `Option` keeps one
+definition for the three. The type keeps no history: a stored counter rises because the writers that the
+specification names (claim and cancel for the token, revocation for the goal version) store the successor
+under the version they read. `Position::START` stands before the first delivery and alone holds 0, and
+`Position::new` refuses 0, so an adapter numbers its deliveries from 1 and no delivery can equal the start; a
+store that reads back the number 0 decodes it as `START`.
 
 ### Labels are short lowercase names; text types are opaque bounded text
 
 The five kind labels (`EventKind`, `TraceKind`, `SubjectKind`, `LinkKind`, `EffectKind`) are open sets behind one
 definition in `crates/tod-core/src/records/text.rs`. `Kind::new(text)` accepts 1 to 64 bytes, each a lowercase
 ASCII letter, a digit, `_`, `-` or `.`, and refuses anything else with `TextError::Empty`, `TooLong` or
-`BadLabelByte`. Keeping labels to ASCII makes the lowercase rule exact and leaves no two spellings of one label.
+`BadLabelByte`. Keeping labels to ASCII makes the lowercase rule exact, with no case or Unicode variants of one
+label. Labels compare byte for byte, so `add-comment` and `add_comment` are two labels with two operation ids.
 64 bytes holds a dotted name such as `ci.build_failed` with room to spare.
 
 The bounded text types stand behind a second definition. Each is opaque UTF-8 text of 1 to `MAX_LEN` bytes,
@@ -90,10 +100,16 @@ compared byte for byte with no normalization; `new` refuses empty text and text 
 destinations with two operation ids, and an adapter resolves the exact text it is given. Empty text is
 refused because every one of them names or states something, and an empty name is a defect upstream. The
 bounds, in bytes: 256 for the names and versions (`SourceId`, `DeliveryKey`, `DestinationId`, `ModelVersion`,
-`InstructionVersion`, `CommitId`, `Alias`), which holds any commit hash, model name or path-like key; 1,024 for a
+`InstructionVersion`, `CommitId`, `Alias`), which holds a commit hash, a model name or a short key; 1,024 for a
 `Receipt`, a destination's own reference; 2,048 for a `Locator`, the address of bytes that can be fetched again,
-which holds a long URL; 4,096 for a `Statement`, a claim's text. Two types join the ticket's list: `DeliveryKey`, the
-source's own key that `DeliveryId` pairs with its `SourceId`, and `Locator`, the pointer half of `PayloadRef`.
+which holds a long URL; 4,096 for a `Statement`, a claim's text. A longer value is refused. An adapter whose
+native key or reference can exceed its bound maps it to a value within the bound, keeps distinct native values
+distinct and uses the same mapping for delivery and lookup; it never truncates, since a cut would merge distinct
+deliveries under `DeliveryId` dedupe. The mapping is the adapter ticket's to choose. Two types join the ticket's
+list: `DeliveryKey`, the source's own key that `DeliveryId` pairs with its `SourceId`, and `Locator`, the pointer
+half of `PayloadRef`.
+
+### The state enums stay closed
 
 The closed enums `WaitState`, `OperationState`, `ClaimState`, `TaskState`, `EventStatus` and `Origin`, and the
 one-variant `Trigger` (`CompletionEvent`) and `CancelRule` (`WithTask`), stay exhaustive, so a new state fails
@@ -110,22 +126,45 @@ kind's text and the destination's text. The length prefixes keep the inputs apar
 these. The payload, the worker, the run, the attempt, the clock and every random draw are never inputs, so one
 logical action keeps one id across attempts, replacement workers and new wordings (I2).
 
+Requests with equal inputs are one operation for as long as its record stands: a second request returns the
+existing id, and while the operation is `Intended` it replaces its payload. A caller that means a second action
+on the same destination names it with a distinct `EffectKind`. `Serves::Goal` carries no scope, as the
+specification fixes it, so the tasks of every scope inside one compartment that serve the goal share one id for
+each kind and destination; a child scope inside its parent's compartment acts on the destination as one with its
+parent. `digest_follows_the_recorded_encoding` pins that rule: the `Goal` field is the tag byte 0 alone, and no
+scope id enters the digest beside the compartment's. Whether goal actions should be
+apart per scope is a question for the lead, since it needs a fifth input. A later encoding version lands only
+with a rule that finds the operations stored under version 1 ids, since a new version gives every action a new
+id and a resend under it would bypass the destination's dedupe.
+
 ### What the other supporting values hold
 
 `Serves` is `Goal` or `Finding(SubjectId)`. `EvidenceRef` is an `Event`, a `Trace` entry or a `Blob` by hash.
 `PayloadRef` is `Stored(ContentHash)`, a blob of the blob store, or `Fetchable { locator, hash }`, bytes held
 elsewhere with the hash that a fetch is checked against. `Authority` holds a read set of compartments and a
 publish set of destinations as ordered sets, built from `Authority::empty()` by `with_read` and `with_publish`
-and read by `can_read` and `can_publish`. `IntakeFailure` holds the store's time of a failed read and the
-`PortError` the read returned.
+and read by `can_read` and `can_publish`. Ordered sets make equality independent of the order and repetition of
+grants, and their sorted order lets `Authority` derive `Hash`. A task's effective authority is the intersection
+of these values from its scope to the root, which the kernel's read and dispatch compute (decision 8).
+`IntakeFailure` holds the store's time of a failed read and the whole `PortError` the read returned, as the
+ticket states, so the stored failure keeps its kind and its bounded detail. The stored code of each kind, and a
+reader's handling of a code it does not know, belong to the first adapter that writes bytes.
 
 ### One port error, in its own module
 
 `PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`, because every port returns it, the
-record store's reads included, so it precedes every port. It holds a `PortErrorKind` (`Unavailable`, `Refused`,
-`OutcomeUnknown`, marked `#[non_exhaustive]` so an adapter's new kind is an addition) and a detail for a person
-to read. `PortError::new` cuts a detail longer than 1,024 bytes at the last character boundary within the bound,
-so the failure an intake cursor stores stays bounded and the constructor never fails.
+record store's reads included, so it precedes every port. It holds a `PortErrorKind` and a detail for a person
+to read. Each kind is defined by the call's effect: `Unavailable`, the call took no effect because the port was
+not reached or declined it on a condition that can pass, such as a rate limit; `Refused`, the port rejected the
+call definitively and it took no effect; `OutcomeUnknown`, the call may or may not have taken effect, as after a
+lost response, a dropped request or a response that fails validation. The kind is `#[non_exhaustive]`, so the
+core can add a kind without breaking a match in another crate. A caller outside the core treats a kind it does
+not know as `OutcomeUnknown` on a call that writes, which keeps an unknown kind out of `Failed` (I2), and as a
+failed read on a read. `PortError::new` keeps a detail of up to 1,024 bytes whole and cuts a longer one at a
+character boundary, ending it with `\u{2026}` within the bound, so the failure an intake cursor stores stays
+bounded, a reader sees the cut, and the constructor never fails. `Display` writes the kind as a phrase
+(`unavailable`, `refused`, `outcome unknown`), then `": "` and the detail where the detail is not empty, with the
+detail's control characters escaped; `detail()` returns the detail as kept.
 
 ### The nine records keep one plain form, frozen at the seal
 
