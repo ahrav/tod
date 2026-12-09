@@ -55,6 +55,26 @@ LLVM-exception), and `cargo deny check` under the campaign's policy reports advi
 sources ok. With default features off the crate builds without `std`; on aarch64 its build script compiles
 NEON C code, so the build host needs a C compiler, which the first green gate run on the host shows (OQ4).
 
+### Ids are 48 bits of time and 80 random bits, minted by a pure function
+
+The eleven minted ids (`ScopeId`, `EventId`, `TaskId`, `RunId`, `TraceId`, `SubjectId`, `LinkId`, `ClaimId`,
+`CorrelationId`, `WorkerId`, `NoteId`) are distinct types written once, by one `macro_rules!` definition in
+`crates/tod-core/src/records/ids.rs`, since a record field's type text is a bare type name and an alias would not
+keep them apart. Each holds a `u128`: milliseconds since the Unix epoch in the top 48 bits, then the low 80 bits
+of a random draw. `Id::mint(at, draw)` takes the time reading and the draw as values, so the `Clock` and `Entropy`
+ports feed it and the core reads neither itself. Ids of different milliseconds sort by time, since the time is
+the more significant part; inside one millisecond the order is the draw's. A time past the 48-bit range (after
+the year 10889) takes the largest prefix rather than wrapping, so the order never runs backwards. `to_bytes`
+gives the 16 bytes most significant first, so byte order equals id order. `CompartmentId` holds the id of the
+scope that bounds it.
+
+The small value types hold a private number and are ordered where a later ticket compares them: `Timestamp`
+(milliseconds since the epoch), `Cost` (billionths of a dollar), `Budget` (a cap in `Cost`), `SchemaVersion`
+(from 1; 0 is refused), `FencingToken` (from 0, before the first grant) and `GoalVersion` (from 1), and
+`Position` (opaque to the kernel, with `Position::START` below every other value). `FencingToken` and
+`GoalVersion` share one definition, and their `successor` returns `None` at the largest value instead of wrapping,
+so a successor is always greater.
+
 ## Ports
 
 ## Kernel verbs
