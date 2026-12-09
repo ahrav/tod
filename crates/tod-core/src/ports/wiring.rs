@@ -146,7 +146,9 @@ mod tests {
         let at = ports.clock.now();
         assert_eq!(at, Timestamp::from_millis(0), "a fresh worker's clock");
         (0..1024)
-            .map(|_| TaskId::mint(at, ports.entropy.next_u128()))
+            .map(|_| {
+                TaskId::mint(at, ports.entropy.next_u128()).expect("a time inside the 48-bit range")
+            })
             .collect()
     }
 
@@ -218,7 +220,7 @@ mod tests {
         let first = InMemoryEntropy::new(seed);
         let ahead =
             InMemoryEntropy::new(seed.wrapping_add(steps.wrapping_mul(SPLIT_MIX_INCREMENT)));
-        first.next_u128();
+        let _first_draw = first.next_u128();
         assert_eq!(first.next_u128(), ahead.next_u128());
     }
 
@@ -228,9 +230,15 @@ mod tests {
         let worker = first.worker();
         let (first_ports, worker_ports) = (first.ports(), worker.ports());
         let at = Timestamp::from_millis(1);
-        let scope = ScopeId::mint(at, 1);
+        let scope = ScopeId::mint(at, 1).expect("a time inside the 48-bit range");
         let compartment = CompartmentId::of(scope);
-        let task = Task::new(TaskId::mint(at, 2), Serves::Goal, scope, compartment, at);
+        let task = Task::new(
+            TaskId::mint(at, 2).expect("a time inside the 48-bit range"),
+            Serves::Goal,
+            scope,
+            compartment,
+            at,
+        );
         let put = Transaction::new().put(Record::Task(task.clone()), Expect::Absent);
         assert_eq!(first_ports.record_store.commit(put), Ok(()));
         let read = worker_ports.record_store.get(&Key::Task(task.id)).unwrap();
@@ -260,7 +268,7 @@ mod tests {
         let payload = b"body";
         let operation = Operation::new(
             id,
-            TaskId::mint(at, 3),
+            TaskId::mint(at, 3).expect("a time inside the 48-bit range"),
             ContentHash::of(payload),
             to.clone(),
             scope,

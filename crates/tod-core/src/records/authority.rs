@@ -54,16 +54,36 @@ mod tests {
     use super::Authority;
     use crate::records::{CompartmentId, DestinationId, ScopeId, Timestamp};
 
+    fn compartment(draw: u128) -> CompartmentId {
+        CompartmentId::of(ScopeId::mint(Timestamp::from_millis(1), draw).unwrap())
+    }
+
+    fn destination(name: &str) -> DestinationId {
+        DestinationId::new(name).unwrap()
+    }
+
     #[test]
     fn builders_grant_exactly_what_they_add() {
-        let kept = CompartmentId::of(ScopeId::mint(Timestamp::from_millis(1), 1));
-        let other = CompartmentId::of(ScopeId::mint(Timestamp::from_millis(1), 2));
-        let tracker = DestinationId::new("tracker").unwrap();
+        let (first, second, never) = (compartment(1), compartment(2), compartment(3));
+        let (tracker, mail) = (destination("tracker"), destination("mail"));
         let empty = Authority::empty();
-        assert!(!empty.can_read(kept) && !empty.can_publish(&tracker));
-        let granted = empty.with_read(kept).with_publish(tracker.clone());
-        assert!(granted.can_read(kept) && !granted.can_read(other));
-        assert!(granted.can_publish(&tracker));
-        assert!(!granted.can_publish(&DestinationId::new("mail").unwrap()));
+        assert!(!empty.can_read(first) && !empty.can_publish(&tracker));
+        let granted = empty
+            .with_publish(tracker.clone())
+            .with_read(first)
+            .with_publish(mail.clone())
+            .with_read(second);
+        assert!(granted.can_read(first) && granted.can_read(second) && !granted.can_read(never));
+        assert!(granted.can_publish(&tracker) && granted.can_publish(&mail));
+        assert!(!granted.can_publish(&destination("Tracker")));
+        assert!(!granted.can_publish(&destination("pager")));
+        let reordered = Authority::empty()
+            .with_read(second)
+            .with_read(first)
+            .with_read(second)
+            .with_publish(mail.clone())
+            .with_publish(tracker.clone())
+            .with_publish(mail);
+        assert_eq!(granted, reordered);
     }
 }

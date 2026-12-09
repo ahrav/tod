@@ -100,7 +100,10 @@ mod tests {
             intake: held.intake,
             destination: held.destination,
         };
-        Kernel::new(wired, WorkerId::mint(at, 1))
+        Kernel::new(
+            wired,
+            WorkerId::mint(at, 1).expect("a time inside the 48-bit range"),
+        )
     }
 
     #[test]
@@ -108,7 +111,11 @@ mod tests {
         let ports = InMemoryPorts::new(0);
         let at = Timestamp::from_millis(1);
         let kernel = kernel_over(&ports, at);
-        let lease = Lease::new(TaskId::mint(at, 2), FencingToken::INITIAL, at);
+        let lease = Lease::new(
+            TaskId::mint(at, 2).expect("a time inside the 48-bit range"),
+            FencingToken::INITIAL,
+            at,
+        );
         let tool = ToolRequest::new(b"tool input".to_vec());
         assert_eq!(kernel.run_tool(&lease, tool), Err(KernelError::NotBuilt));
         let question = Question::new(Statement::new("which build?").unwrap());
@@ -132,14 +139,14 @@ mod tests {
             vec![1],
         );
         ports.intake().push(&source, arrival);
-        let task = TaskId::mint(at, 2);
+        let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
         let lease = Lease::new(task, FencingToken::INITIAL, at);
-        let correlation = CorrelationId::mint(at, 3);
-        let event = EventId::mint(at, 4);
+        let correlation = CorrelationId::mint(at, 3).expect("a time inside the 48-bit range");
+        let event = EventId::mint(at, 4).expect("a time inside the 48-bit range");
         let destination = DestinationId::new("tracker").unwrap();
         let kind = EffectKind::new("comment").unwrap();
         let operation = OperationId::derive(
-            CompartmentId::of(ScopeId::mint(at, 5)),
+            CompartmentId::of(ScopeId::mint(at, 5).expect("a time inside the 48-bit range")),
             Serves::Goal,
             &kind,
             &destination,
