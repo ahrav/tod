@@ -1,0 +1,39 @@
+# The languages of Tod's repository. `python3 -B public/languages.py check DIR` of the campaign kit reads this
+# file in the local gate and in the pre-push check. A file passes where its extension or its name stands under a
+# kind, where its shebang names an interpreter a kind lists, and, for an sh file, where it holds at most
+# sh_max_lines lines. Rust is the language of the code, the tests, the benches, the tools and the scripts, the
+# scripts through the workspace's `cargo xtask` crate.
+#
+# A file in another language stands as one [[entry]] with its path, its language, the reason it is the correct
+# fit, and its ruling: the settles value `lang:<path>` of the decided line in which the decision panel passed it.
+# An entry with a ruling passes its file whole.
+
+sh_max_lines = 20
+
+[kinds.rust]
+extensions = [".rs"]
+shebangs = ["cargo"]
+
+[kinds.tla]
+extensions = [".tla", ".cfg"]
+
+[kinds.quint]
+extensions = [".qnt"]
+
+[kinds.lean]
+extensions = [".lean"]
+names = ["lakefile", "lean-toolchain"]
+
+[kinds.sh]
+extensions = [".sh"]
+shebangs = ["sh", "bash"]
+
+[kinds.data]
+extensions = [".toml", ".json", ".jsonl", ".yaml", ".yml", ".md", ".txt", ".lock", ".csv", ".svg", ".png"]
+names = ["LICENSE", "LICENSE-APACHE", "LICENSE-MIT", "CODEOWNERS", ".gitignore", ".gitattributes", "rust-toolchain"]
+
+# [[entry]]
+# path = "<path from the repository's root>"
+# language = "<language>"
+# reason = "<why this language is the correct fit for this file>"
+# ruling = "lang:<path from the repository's root>"
