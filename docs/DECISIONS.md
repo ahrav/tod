@@ -426,7 +426,8 @@ as the rule says. A failing fence, a failing check and an invalid shape each sto
 of every kind. Two events of one delivery id keep their own rows: the store holds no uniqueness beyond the key. Nine records, one of each kind that an id keys, share their id
 bits and land one by one, in key order and in reverse, each key read as empty until its own put. Further cases the
 probe added: a failing check in a transaction of guards alone; a failing check, fence and put as the last entry of a
-transaction at the bound; a put and a check under `Version(u64::MAX)` on an absent key; two checks on one key, and two fences on one task,
+transaction at the bound; a put and a check under `Version(u64::MAX)` on an absent key; a failing put behind a passing check and a
+passing fence; a wrong token refused on the first task a call stores; two checks on one key, and two fences on one task,
 that disagree, in both orders; a failing guard or put of one form of expectation ahead of a failing one of the
 other form; versions and tokens that differ only above 32 bits; a put of the record the key
 already holds, which stores the next version; two puts on one key that are not adjacent; a check on a put key

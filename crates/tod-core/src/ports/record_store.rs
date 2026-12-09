@@ -1071,6 +1071,9 @@ fn put_under_absent(store: &dyn RecordStore, first: Task) {
         "Absent conflicts on a held key",
     );
     holds(store, &task, 1, "a conflict changes nothing");
+    let fence = Transaction::new().fence(first.id, token(4));
+    let rule = "the fence refuses a wrong token on the first task the suite stores";
+    refused(store, fence, CommitError::Fenced(first.id), rule);
 }
 
 fn put_under_version(store: &dyn RecordStore, mint: &mut Mint) {
@@ -1319,6 +1322,14 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
                 .fence(held_task.id, token(5))
                 .put(changed.clone(), Expect::Version(2)),
             CommitError::Fenced(held_task.id),
+        ),
+        (
+            "a passing check and a passing fence before a failing put",
+            put_all(&fresh)
+                .check(other_key.clone(), Expect::Version(1))
+                .fence(held_task.id, initial)
+                .put(held.clone(), Expect::Version(9)),
+            CommitError::Conflict(held_key.clone()),
         ),
         (
             "a passing update before a failing put",
