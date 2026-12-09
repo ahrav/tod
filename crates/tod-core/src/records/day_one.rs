@@ -80,8 +80,8 @@ pub struct Task {
 /// A wait: a task's registered expectation of a completion event.
 ///
 /// `correlation_id` identifies the wait and is the value a completion event carries. `task` is the waiting
-/// task. `deadline` is the store's time at which the wait times out. `cancel_rule` says when the wait is
-/// cancelled.
+/// task. `deadline` is the earliest store time at which a timeout may settle the wait while it is still open; a
+/// wait that completed before the deadline stays completed. `cancel_rule` says when the wait is cancelled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wait {
     pub correlation_id: CorrelationId,

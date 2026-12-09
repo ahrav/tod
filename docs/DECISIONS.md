@@ -207,9 +207,11 @@ test file freezes what it uses of them.
 the two, and each variant holds the record's identity: its id, a `Wait`'s correlation id, and a
 `SourceCursor`'s source, since a source has one cursor. `Key` derives `Ord`, so keys order by record kind in the
 order of the variants and then by identity, a total order the store's scans follow. It carries no
-`#[non_exhaustive]`, so a new record kind fails every match that does not handle it. A new record kind takes a new
-variant at the end, so the order of the existing kinds stays as it is. It stands here because
-`Note.sources` names it; `Record` and `RecordKind` come with the record store.
+`#[non_exhaustive]`. When a new record kind is added, the compiler flags each match on `Key` that lists the
+variants and has no catch-all arm; a match with a catch-all arm takes the new kind silently, so the core's own
+matches on `Key` list the variants and use no catch-all arm. A new record kind takes a new variant at the end,
+so the order of the existing kinds stays as it is. It stands here because `Note.sources` names it; `Record` and
+`RecordKind` come with the record store.
 
 ### What a record's constructor takes
 
