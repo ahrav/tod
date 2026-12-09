@@ -1,5 +1,6 @@
-//! Tod's core: the record types and their supporting values, with time, randomness and storage reached only
-//! through ports. Every value here is built by a pure constructor from values the caller passes in.
+//! Tod's core: the record types and their supporting values, and the ports through which the kernel reaches
+//! time, randomness and storage. Pure constructors build every record and supporting value from values the
+//! caller passes in.
 
 pub mod port_error;
 pub mod ports;
