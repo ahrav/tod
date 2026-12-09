@@ -690,8 +690,9 @@ impl Mint {
                 } else {
                     Self::label("conformance", DestinationId::new)
                 };
-                let id = OperationId::derive(compartment, serves, &effect, &destination);
-                let (task, hash) = (self.task().id, ContentHash::of(b"conformance"));
+                let task = self.task().id;
+                let id = OperationId::derive(compartment, task, serves, &effect, &destination);
+                let hash = ContentHash::of(b"conformance");
                 let mut operation =
                     Operation::new(id, task, hash, destination, scope, compartment, at);
                 if full {
