@@ -173,16 +173,21 @@ gives every action a new id, and a resend under it would bypass the destination'
 
 ### Admission reuses stored operation ids across encoding versions
 
-This extends the cutover rule in "The operation id hashes four inputs and nothing else". Before admitting a
-request, a writer resolves the four inputs against every encoding version with retained operations. A match
-uses the stored id, including for a confirmed operation. Only an absent action gets an id in the active
-encoding, and the commit that admits it settles the absence: it puts that id under `Expect::Absent` and
-carries a `Check(key, Absent)` guard on the action's id under every other retained encoding version. Two
-writers with different active encodings, during a forward cutover or a rollback, therefore cannot both admit
-the action. A writer whose commit returns `Conflict` resolves the inputs again and uses the stored id. The
-rule holds on every path that creates an operation, `request_effect` and `commit_step` alike. The cutover
-fences writers that cannot perform this lookup, including
-on rollback. Otherwise a repeat of a confirmed action could reach the destination under a second id.
+This extends the cutover rule in "The operation id hashes four inputs and nothing else". A writer's guard set is
+every encoding version that a writer that is not fenced can admit under, whether or not that version holds an
+operation yet. A version joins the guard set of every writer that is not fenced before any writer makes it active,
+and it stays in every guard set while a writer that admits under it can run, so a guard set never shrinks on a
+rollback. A writer whose guard set lacks a version is fenced before that version becomes active, so a commit built
+from a lookup taken before the activation fails its fence. Before admitting a request, a writer resolves the inputs
+against every version of its guard set and every encoding version with retained operations. A match uses the
+stored id, including for a confirmed operation. Only an absent action gets an id in the writer's active encoding,
+and the commit that admits it settles the absence: it puts that id under `Expect::Absent` and carries a
+`Check(key, Absent)` guard on the action's id under every other version of its guard set. Two writers with
+different active encodings, during a forward cutover or a rollback, therefore cannot both admit the action: each
+commit checks the key that the other puts, so the later of the two returns `Conflict`. A writer whose commit
+returns `Conflict` resolves the inputs again and uses the stored id. The rule holds on every path that creates an
+operation, `request_effect` and `commit_step` alike. The cutover fences writers that cannot perform this lookup,
+including on rollback. Otherwise a repeat of a confirmed action could reach the destination under a second id.
 
 ### A goal-serving task's operation id takes the task's id
 
