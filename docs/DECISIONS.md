@@ -96,6 +96,34 @@ The closed enums `WaitState`, `OperationState`, `ClaimState`, `TaskState`, `Even
 one-variant `Trigger` (`CompletionEvent`) and `CancelRule` (`WithTask`), stay exhaustive, so a new state fails
 every match that does not handle it.
 
+### The operation id hashes four inputs and nothing else
+
+`OperationId::derive(compartment, serves, kind, destination)` in `crates/tod-core/src/records/operation.rs` is the
+BLAKE3 digest of an encoding that starts with a version byte (1) and then holds each of the four inputs as its
+length in 8 little-endian bytes followed by its bytes: the compartment as its scope id's 16 bytes, the task's
+`serves` value as a tag byte (0 for `Goal`, 1 for `Finding`, followed by the subject id's 16 bytes), the effect
+kind's text and the destination's text. The length prefixes keep the inputs apart, so `("ab", "c")` and
+`("a", "bc")` give different ids, and the version byte lets a later encoding take new ids without colliding with
+these. The payload, the worker, the run, the attempt, the clock and every random draw are never inputs, so one
+logical action keeps one id across attempts, replacement workers and new wordings (I2).
+
+### What the other supporting values hold
+
+`Serves` is `Goal` or `Finding(SubjectId)`. `EvidenceRef` is an `Event`, a `Trace` entry or a `Blob` by hash.
+`PayloadRef` is `Stored(ContentHash)`, a blob of the blob store, or `Fetchable { locator, hash }`, bytes held
+elsewhere with the hash that a fetch is checked against. `Authority` holds a read set of compartments and a
+publish set of destinations as ordered sets, built from `Authority::empty()` by `with_read` and `with_publish`
+and read by `can_read` and `can_publish`. `IntakeFailure` holds the store's time of a failed read and the
+`PortError` the read returned.
+
+### One port error, in its own module
+
+`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`, because every port returns it, the
+record store's reads included, so it precedes every port. It holds a `PortErrorKind` (`Unavailable`, `Refused`,
+`OutcomeUnknown`, marked `#[non_exhaustive]` so an adapter's new kind is an addition) and a detail for a person
+to read. `PortError::new` cuts a detail longer than 1,024 bytes at the last character boundary within the bound,
+so the failure an intake cursor stores stays bounded and the constructor never fails.
+
 ## Ports
 
 ## Kernel verbs

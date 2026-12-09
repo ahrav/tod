@@ -1,0 +1,94 @@
+//! The operation id, derived from what the action is and where it goes.
+
+use super::{CompartmentId, DestinationId, EffectKind, Serves};
+
+/// The version of the encoding that the operation id hashes. A change of the encoding takes a new version.
+const ENCODING_VERSION: u8 = 1;
+
+/// The id of one logical action on a destination: a BLAKE3 digest of the compartment, what the task serves,
+/// the effect kind and the destination. The same action keeps its id across attempts, workers and wordings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperationId([u8; 32]);
+
+impl OperationId {
+    /// The id of the action of kind `kind` on `destination`, for a task in `compartment` that serves `serves`.
+    ///
+    /// The digest covers the encoding version, then each input as its length in 8 little-endian bytes and its
+    /// bytes, so no two different inputs share an encoding. The payload, the worker, the run, the attempt, the
+    /// time and every random draw stay out.
+    #[must_use]
+    pub fn derive(
+        compartment: CompartmentId,
+        serves: Serves,
+        kind: &EffectKind,
+        destination: &DestinationId,
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&[ENCODING_VERSION]);
+        let mut field = |bytes: &[u8]| {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        field(&compartment.scope().to_bytes());
+        match serves {
+            Serves::Goal => field(&[0]),
+            Serves::Finding(subject) => {
+                let mut bytes = [1; 17];
+                bytes[1..].copy_from_slice(&subject.to_bytes());
+                field(&bytes);
+            }
+        }
+        field(kind.as_str().as_bytes());
+        field(destination.as_str().as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    /// The digest's 32 bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OperationId;
+    use crate::records::{
+        CompartmentId, DestinationId, EffectKind, ScopeId, Serves, SubjectId, Timestamp,
+    };
+
+    fn id(scope: u128, serves: Serves, kind: &str, destination: &str) -> OperationId {
+        let compartment = CompartmentId::of(ScopeId::mint(Timestamp::from_millis(9), scope));
+        OperationId::derive(
+            compartment,
+            serves,
+            &EffectKind::new(kind).unwrap(),
+            &DestinationId::new(destination).unwrap(),
+        )
+    }
+
+    #[test]
+    fn equal_for_equal_inputs_and_apart_for_any_change() {
+        let finding = Serves::Finding(SubjectId::mint(Timestamp::from_millis(3), 4));
+        let other_finding = Serves::Finding(SubjectId::mint(Timestamp::from_millis(3), 5));
+        let base = id(1, finding, "comment", "tracker");
+        assert_eq!(base, id(1, finding, "comment", "tracker"));
+        for changed in [
+            id(2, finding, "comment", "tracker"),
+            id(1, other_finding, "comment", "tracker"),
+            id(1, Serves::Goal, "comment", "tracker"),
+            id(1, finding, "label", "tracker"),
+            id(1, finding, "comment", "mail"),
+        ] {
+            assert_ne!(base, changed);
+        }
+    }
+
+    #[test]
+    fn inputs_are_kept_apart() {
+        assert_ne!(
+            id(1, Serves::Goal, "ab", "c"),
+            id(1, Serves::Goal, "a", "bc")
+        );
+    }
+}
