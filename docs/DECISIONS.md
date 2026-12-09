@@ -151,6 +151,24 @@ claim (I6); `Event.task`, the binding of an event to its task (I1); `Event.corre
 a completion that arrived before it registered (I3); and `Operation.destination`, from which a successor
 reconciles an operation without the request that made it (I2, I4). No other field is added.
 
+### Two auxiliary records and `Key`
+
+Two records stand beside the nine, in `crates/tod-core/src/records/auxiliary.rs`, in the same plain form and
+with the four common fields. `SourceCursor` (`source`, `position`, `checked_at`, `last_failure`,
+`stale_after_ms`) is one record for each source: it registers the source, gives the source's events their scope
+and compartment, and carries the evidence of intake health, the store's time of the last good read, the last
+failed read and the staleness bound in milliseconds. `Note` (`id`, `subjects`, `sources`, `body`) is a derived,
+rebuildable record that lists the records it cites by key and holds the hash of its text; it authorizes nothing
+by itself, and a read of it is checked against every record it cites. The grader does not seal them; the sealed
+test file freezes what it uses of them.
+
+`Key`, in `records/key.rs`, has one variant for each of the eleven records, in the order of the nine and then
+the two, and each variant holds the record's identity: its id, a `Wait`'s correlation id, and a
+`SourceCursor`'s source, since a source has one cursor. `Key` derives `Ord`, so keys order by record kind in the
+order of the variants and then by identity, a total order the store's scans follow. It carries no
+`#[non_exhaustive]`, so a new record kind fails every match that does not handle it. It stands here because
+`Note.sources` names it; `Record` and `RecordKind` come with the record store.
+
 ## Ports
 
 ## Kernel verbs
