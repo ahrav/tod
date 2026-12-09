@@ -269,12 +269,9 @@ mod conformance {
                 (0..64).map(|_| entropy.next_u128()).collect::<Vec<_>>()
             };
             for seed in [0, 1, 63, u64::MAX] {
-                conformance(&InMemoryEntropy::new(seed));
-                assert_eq!(draws(seed), draws(seed), "one seed gives one sequence");
-                let mut distinct = draws(seed);
-                distinct.sort_unstable();
-                distinct.dedup();
-                assert_eq!(distinct.len(), 64, "the draws of one sequence differ");
+                let (entropy, again) = (InMemoryEntropy::new(seed), InMemoryEntropy::new(seed));
+                conformance(&entropy, Some(&again));
+                conformance(&InMemoryEntropy::new(seed), None);
             }
             let zero = InMemoryEntropy::new(0);
             assert_eq!(

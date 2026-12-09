@@ -43,7 +43,16 @@ impl Entropy for InMemoryEntropy {
     }
 }
 
-pub fn conformance(entropy: &dyn Entropy) {
+/// With `same_seed`, an adapter built from the seed of `entropy`, `conformance` also asserts that both give one
+/// sequence; callers pass `None` for unseeded adapters.
+pub fn conformance(entropy: &dyn Entropy, same_seed: Option<&dyn Entropy>) {
     let draws: Vec<u128> = (0..64).map(|_| entropy.next_u128()).collect();
-    assert!(draws.iter().any(|draw| *draw != draws[0]), "the draws vary");
+    let mut distinct = draws.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 64, "the draws of one sequence differ");
+    if let Some(second) = same_seed {
+        let again: Vec<u128> = (0..64).map(|_| second.next_u128()).collect();
+        assert_eq!(draws, again, "one seed gives one sequence");
+    }
 }

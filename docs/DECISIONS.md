@@ -334,12 +334,14 @@ too, so a test that wants a worker's clock behind the store's sets the store's c
 `InMemoryEntropy::new(seed)` is SplitMix64 written in the core: about ten lines, with published outputs to pin
 it, and a stream fixed by its 64-bit seed, so a seed replays every id a run mints. A draw is two outputs, the
 first as the high 64 bits. It serves tests and the simulation and is not a cryptographic generator. The entropy
-suite, `conformance(entropy)`, takes one adapter and asserts only what any source of draws meets: 64 successive
-draws are not all one value. Replay from a seed is a rule of a seeded adapter, which an adapter without a seed
-cannot meet, so the core's case asserts the rule of decision 5, one seed gives one sequence, on
-`InMemoryEntropy` for seeds 0, 1, 63 and `u64::MAX`, each from two fresh adapters, with the 64 draws of each
-sequence distinct. The case also pins the published outputs for seed 0, shows two seeds giving two sequences, and
-shows seeds that differ only in bit 32, 48 or 63 giving different sequences.
+suite, `conformance(entropy, same_seed)`, by the lead's ruling of 2026-12-09 on decision 5, takes the adapter
+under test and, as an option, a second adapter built from the same seed. "One seed gives one sequence" is a rule
+of a seeded adapter: with the second adapter the suite asserts that both give one sequence of 64 draws, and with
+`None` it leaves that rule out, so an adapter that draws from the operating system runs the same suite. The rule
+that 64 draws of one stream are pairwise distinct holds for every adapter. The core's case passes the second
+adapter for seeds 0, 1, 63 and `u64::MAX` and runs each once with `None`; it also pins the published outputs
+for seed 0, shows two seeds giving two sequences, and shows seeds that differ only in bit 32, 48 or 63 giving
+different sequences.
 
 ### The intake is a pull port with a position and an acknowledgement
 
