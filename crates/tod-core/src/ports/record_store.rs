@@ -296,12 +296,21 @@ impl std::error::Error for CommitError {}
 #[derive(Debug, Default)]
 pub struct InMemoryRecordStore {
     state: Arc<Mutex<State>>,
+    handle: usize,
 }
 
 #[derive(Debug)]
 struct State {
     rows: BTreeMap<Key, Versioned>,
     clock: Timestamp,
+    handles: Vec<Handle>,
+}
+
+#[derive(Debug, Default)]
+struct Handle {
+    commits: u64,
+    kill_after: Option<u64>,
+    killed: bool,
 }
 
 impl Default for State {
@@ -309,6 +318,7 @@ impl Default for State {
         Self {
             rows: BTreeMap::new(),
             clock: Timestamp::from_millis(0),
+            handles: vec![Handle::default()],
         }
     }
 }
@@ -318,6 +328,36 @@ impl InMemoryRecordStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A further handle over the same rows and clock, with its own commit counter and kill control.
+    #[must_use]
+    pub fn worker(&self) -> Self {
+        let mut state = self.lock();
+        state.handles.push(Handle::default());
+        Self {
+            state: Arc::clone(&self.state),
+            handle: state.handles.len() - 1,
+        }
+    }
+
+    /// Once this handle has applied `commits` commits, it refuses each later commit with
+    /// [`CommitError::Unavailable`] and leaves the rows unchanged. Reads and other handles keep working. The
+    /// kill models a process crash at a commit boundary.
+    pub fn kill_after(&self, commits: u64) {
+        self.lock().handles[self.handle].kill_after = Some(commits);
+    }
+
+    /// This handle counts only commits that return `Ok(())`.
+    #[must_use]
+    pub fn commits(&self) -> u64 {
+        self.lock().handles[self.handle].commits
+    }
+
+    /// `true` once the kill has refused a commit of this handle.
+    #[must_use]
+    pub fn killed(&self) -> bool {
+        self.lock().handles[self.handle].killed
     }
 
     /// Moves the store clock forward by `millis`, saturating at the largest timestamp.
@@ -354,12 +394,21 @@ impl RecordStore for InMemoryRecordStore {
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let mut state = self.lock();
+        let handle = &mut state.handles[self.handle];
+        if handle
+            .kill_after
+            .is_some_and(|limit| handle.commits >= limit)
+        {
+            handle.killed = true;
+            return Err(CommitError::Unavailable);
+        }
         let versions = judge(&state.rows, &transaction)?;
         for (put, version) in transaction.puts.into_iter().zip(versions) {
             state
                 .rows
                 .insert(put.key(), Versioned::new(put.record, version));
         }
+        state.handles[self.handle].commits += 1;
         Ok(())
     }
 }
