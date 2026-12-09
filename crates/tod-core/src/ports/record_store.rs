@@ -1207,6 +1207,27 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
             CommitError::Conflict(other_key.clone()),
         ),
         (
+            "a failing put under Absent before a failing put under Version",
+            put_all(&fresh)
+                .put(held.clone(), Expect::Absent)
+                .put(other_held.clone(), Expect::Version(9)),
+            CommitError::Conflict(held_key.clone()),
+        ),
+        (
+            "a failing fence before a failing check under Version",
+            put_all(&fresh)
+                .fence(missing, initial)
+                .check(held_key.clone(), Expect::Version(2)),
+            CommitError::Fenced(missing),
+        ),
+        (
+            "a failing check under Absent before a failing check under Version",
+            put_all(&fresh)
+                .check(held_key.clone(), Expect::Absent)
+                .check(other_key.clone(), Expect::Version(9)),
+            CommitError::Conflict(held_key.clone()),
+        ),
+        (
             "a failing check before a failing put listed first",
             put(&held, Expect::Version(5)).check(fresh[0].key(), Expect::Version(1)),
             CommitError::Conflict(fresh[0].key()),

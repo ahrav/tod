@@ -94,15 +94,17 @@ mod conformance {
             let put = |record: &Record| Transaction::new().put(record.clone(), Expect::Absent);
 
             {
-                let (first, second) = (subject(1), subject(2));
+                let (first, second) = (subject(2), subject(1));
                 let missing = TaskId::mint(later, 3).expect("a time inside the id range");
                 let transaction = put(&first)
                     .check(second.key(), Expect::Absent)
                     .fence(missing, FencingToken::INITIAL)
+                    .check(second.key(), Expect::Version(4))
                     .put(second.clone(), Expect::Version(4));
                 let guards = [
                     Guard::Check(second.key(), Expect::Absent),
                     Guard::Fence(missing, FencingToken::INITIAL),
+                    Guard::Check(second.key(), Expect::Version(4)),
                 ];
                 assert_eq!(transaction.guards(), guards, "guards keep their order");
                 let puts = transaction.puts();
@@ -113,7 +115,7 @@ mod conformance {
                 let written = [(&first, Expect::Absent), (&second, Expect::Version(4))];
                 assert_eq!(read, written, "puts keep their order and expectations");
                 assert_eq!(puts[1].key(), second.key(), "a put's key is its record's");
-                assert_eq!(transaction.len(), 4, "guards and puts count together");
+                assert_eq!(transaction.len(), 5, "guards and puts count together");
                 assert!(
                     !transaction.is_empty(),
                     "a transaction with puts is not empty"
