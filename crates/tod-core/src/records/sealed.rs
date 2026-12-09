@@ -143,3 +143,253 @@ pub struct Claim {
     pub created_at: Timestamp,
     pub schema_version: SchemaVersion,
 }
+
+impl Scope {
+    #[must_use]
+    pub const fn new(
+        id: ScopeId,
+        authority: Authority,
+        budget: Budget,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            parent: None,
+            goal_version: GoalVersion::INITIAL,
+            authority,
+            budget,
+            scope: id,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        self.scope == self.id
+    }
+}
+
+impl Event {
+    #[must_use]
+    pub const fn new(
+        id: EventId,
+        delivery_id: DeliveryId,
+        kind: EventKind,
+        payload_hash: ContentHash,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            delivery_id,
+            subjects: Vec::new(),
+            kind,
+            payload_hash,
+            status: EventStatus::Pending,
+            task: None,
+            correlation_id: None,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Task {
+    #[must_use]
+    pub const fn new(
+        id: TaskId,
+        serves: Serves,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            parent_task: None,
+            serves,
+            lease_holder: None,
+            fencing_token: FencingToken::INITIAL,
+            state: TaskState::Pending,
+            lease_expires_at: None,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_well_formed(&self) -> bool {
+        self.lease_holder.is_some() == self.lease_expires_at.is_some()
+    }
+}
+
+impl Wait {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn new(
+        correlation_id: CorrelationId,
+        task: TaskId,
+        trigger: Trigger,
+        deadline: Timestamp,
+        cancel_rule: CancelRule,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            correlation_id,
+            task,
+            trigger,
+            deadline,
+            cancel_rule,
+            state: WaitState::Open,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Operation {
+    #[must_use]
+    pub const fn new(
+        id: OperationId,
+        task: TaskId,
+        payload_hash: ContentHash,
+        destination: DestinationId,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            task,
+            payload_hash,
+            receipt: None,
+            state: OperationState::Intended,
+            destination,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl TraceEntry {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn new(
+        id: TraceId,
+        task: TaskId,
+        run: RunId,
+        kind: TraceKind,
+        payload_ref: PayloadRef,
+        cost: Cost,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            task,
+            run,
+            kind,
+            model_version: None,
+            instruction_version: None,
+            payload_ref,
+            cost,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Subject {
+    #[must_use]
+    pub const fn new(
+        id: SubjectId,
+        kind: SubjectKind,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            aliases: Vec::new(),
+            kind,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Link {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn new(
+        id: LinkId,
+        from: SubjectId,
+        to: SubjectId,
+        kind: LinkKind,
+        origin: Origin,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            from,
+            to,
+            kind,
+            origin,
+            evidence: Vec::new(),
+            checked_commit: None,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Claim {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn new(
+        id: ClaimId,
+        subject: SubjectId,
+        statement: Statement,
+        origin_run: RunId,
+        untrusted_origin: bool,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            subject,
+            statement,
+            origin_run,
+            evidence: Vec::new(),
+            untrusted_origin,
+            state: ClaimState::Claimed,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}

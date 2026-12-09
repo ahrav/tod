@@ -7,6 +7,8 @@ mod hash;
 mod ids;
 mod key;
 mod operation;
+#[cfg(test)]
+mod record_tests;
 mod refs;
 mod sealed;
 mod states;

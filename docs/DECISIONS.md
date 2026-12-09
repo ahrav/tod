@@ -169,6 +169,42 @@ order of the variants and then by identity, a total order the store's scans foll
 `#[non_exhaustive]`, so a new record kind fails every match that does not handle it. It stands here because
 `Note.sources` names it; `Record` and `RecordKind` come with the record store.
 
+### What a record's constructor takes
+
+Each of the eleven records has `new`, which sets `schema_version` to `SchemaVersion::INITIAL` itself and takes
+every other field except these: a field of type `Option<..>` or `Vec<..>` starts empty; a state or status field
+starts at its first value (`TaskState::Pending`, `WaitState::Open`, `OperationState::Intended`,
+`ClaimState::Claimed`, `EventStatus::Pending`); `fencing_token` starts at `FencingToken::INITIAL` and
+`goal_version` at `GoalVersion::INITIAL`; a scope's own `scope` is its `id`; and a source cursor's `position` is
+`Position::START`. A caller sets those fields through the public fields. Decision 3 of the specification says a
+constructor takes the record's required fields; this rule makes "required" exact, because the seal freezes the
+parameter lists that the sealed test file calls (`Scope`, `SourceCursor`, `Subject`, `Claim`, `Note` and `Task`)
+and later tickets build against them. The parameters follow the struct's field order, so the record's own fields
+come first and `scope`, `compartment` and `created_at` last:
+
+| Record | `new` takes |
+|---|---|
+| `Scope` | `id`, `authority`, `budget`, `compartment`, `created_at` |
+| `Event` | `id`, `delivery_id`, `kind`, `payload_hash`, `scope`, `compartment`, `created_at` |
+| `Task` | `id`, `serves`, `scope`, `compartment`, `created_at` |
+| `Wait` | `correlation_id`, `task`, `trigger`, `deadline`, `cancel_rule`, `scope`, `compartment`, `created_at` |
+| `Operation` | `id`, `task`, `payload_hash`, `destination`, `scope`, `compartment`, `created_at` |
+| `TraceEntry` | `id`, `task`, `run`, `kind`, `payload_ref`, `cost`, `scope`, `compartment`, `created_at` |
+| `Subject` | `id`, `kind`, `scope`, `compartment`, `created_at` |
+| `Link` | `id`, `from`, `to`, `kind`, `origin`, `scope`, `compartment`, `created_at` |
+| `Claim` | `id`, `subject`, `statement`, `origin_run`, `untrusted_origin`, `scope`, `compartment`, `created_at` |
+| `SourceCursor` | `source`, `stale_after_ms`, `scope`, `compartment`, `created_at` |
+| `Note` | `id`, `body`, `scope`, `compartment`, `created_at` |
+
+The four constructors over clippy's limit of seven arguments (`Wait`, `TraceEntry`, `Link`, `Claim`) carry
+`#[allow(clippy::too_many_arguments)]`; a parameter struct would add a type for each of them that the sealed
+file would also freeze. A field added later gets a default that every existing constructor assigns, so no
+parameter list changes.
+
+The two cross-field rules are pure methods, since the fields are public and a caller can break either:
+`Scope::is_well_formed` holds when `scope` equals `id`, and `Task::is_well_formed` when `lease_holder` and
+`lease_expires_at` are both set or both empty. A constructor's output passes both.
+
 ## Ports
 
 ## Kernel verbs
