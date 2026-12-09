@@ -4,6 +4,7 @@ use crate::records::Timestamp;
 
 pub trait Clock: Send + Sync {
     /// Successive `now` calls return nondecreasing timestamps.
+    #[must_use]
     fn now(&self) -> Timestamp;
 }
 

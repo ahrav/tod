@@ -9,11 +9,9 @@ const DRAW_BITS: u32 = 128 - TIME_BITS;
 const MAX_MILLIS: u64 = (1 << TIME_BITS) - 1;
 const DRAW_MASK: u128 = (1 << DRAW_BITS) - 1;
 
-/// The 128 bits of an id: the time in the top 48 bits, then the low 80 bits of the draw. A time past the
-/// 48-bit range takes the largest prefix.
-fn mint_bits(at: Timestamp, draw: u128) -> u128 {
-    let millis = at.as_millis().min(MAX_MILLIS);
-    (u128::from(millis) << DRAW_BITS) | (draw & DRAW_MASK)
+fn mint_bits(at: Timestamp, draw: u128) -> Option<u128> {
+    let millis = at.as_millis();
+    (millis <= MAX_MILLIS).then(|| (u128::from(millis) << DRAW_BITS) | (draw & DRAW_MASK))
 }
 
 /// Defines the minted id types: one definition, one distinct type for each name.
@@ -22,16 +20,17 @@ macro_rules! minted_id {
         $(#[$doc])*
         ///
         /// 128 bits: 48 bits of milliseconds since the Unix epoch, then 80 random bits. Ids minted at different
-        /// milliseconds sort by time; inside one millisecond the order is arbitrary.
+        /// milliseconds sort by time; inside one millisecond the order is arbitrary. The id encodes the
+        /// timestamp the caller passes to `mint`.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(u128);
 
         impl $name {
-            /// Mints an id from a time reading and a random draw, both passed in as values. Only the draw's low
-            /// 80 bits are used; a time past the 48-bit range takes the largest time prefix.
+            /// `mint` uses the low 80 bits of `draw` and returns `None` when `at.as_millis()` exceeds
+            /// 2^48 - 1.
             #[must_use]
-            pub fn mint(at: Timestamp, draw: u128) -> Self {
-                Self(mint_bits(at, draw))
+            pub fn mint(at: Timestamp, draw: u128) -> Option<Self> {
+                mint_bits(at, draw).map(Self)
             }
 
             /// The id's 16 bytes, most significant first, so the order of the bytes is the order of the ids.
@@ -92,34 +91,42 @@ mod tests {
     use crate::records::Timestamp;
 
     const MAX_DRAW: u128 = (1 << 80) - 1;
+    const LAST_MILLI: u64 = (1 << 48) - 1;
+
+    fn task(millis: u64, draw: u128) -> TaskId {
+        TaskId::mint(Timestamp::from_millis(millis), draw).unwrap()
+    }
 
     #[test]
     fn earlier_millisecond_sorts_first_for_any_draw() {
-        // The order is the time first, then the draw, so the extremes of the draw decide every case.
-        for millis in [0, 1, 1_700_000_000_000, (1 << 48) - 2] {
-            let at = Timestamp::from_millis(millis);
-            let later = Timestamp::from_millis(millis + 1);
-            assert!(TaskId::mint(at, MAX_DRAW) < TaskId::mint(later, 0));
-            assert!(TaskId::mint(at, u128::MAX) < TaskId::mint(later, u128::MAX));
+        // At adjacent milliseconds, the earlier id's largest draw against the later id's smallest bounds every
+        // pair of draws.
+        for millis in [0, 1, (1 << 32) - 1, 1_700_000_000_000, LAST_MILLI - 1] {
+            assert!(task(millis, MAX_DRAW) < task(millis + 1, 0));
+            assert!(task(millis, u128::MAX) < task(millis + 1, u128::MAX));
+        }
+    }
+
+    #[test]
+    fn a_time_past_the_range_has_no_id() {
+        assert!(TaskId::mint(Timestamp::from_millis(LAST_MILLI), MAX_DRAW).is_some());
+        for millis in [1 << 48, u64::MAX] {
+            assert_eq!(TaskId::mint(Timestamp::from_millis(millis), 0), None);
         }
     }
 
     #[test]
     fn mint_keeps_time_and_draw_apart() {
-        let at = Timestamp::from_millis(5);
-        assert_eq!(TaskId::mint(at, 1 << 80), TaskId::mint(at, 0));
-        assert_ne!(TaskId::mint(at, 1), TaskId::mint(at, 2));
-        let past_range = Timestamp::from_millis(u64::MAX);
+        // The time is even, so a draw bit 80 that escaped the mask would change the time's last byte.
+        let garbage = 0xffff_ffff_ffff << 80;
+        assert_eq!(task(4, garbage | 1), task(4, 1));
+        assert_ne!(task(5, 1), task(5, 2));
+        let id = task(0x0102_0304_0506, garbage | 0x0708_090a_0b0c_0d0e_0f10);
         assert_eq!(
-            TaskId::mint(past_range, 0),
-            TaskId::mint(Timestamp::from_millis((1 << 48) - 1), 0)
+            id.to_bytes(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
-        let one = TaskId::mint(Timestamp::from_millis(1), 0x0102);
-        assert_eq!(
-            one.to_bytes(),
-            [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]
-        );
-        let scope = ScopeId::mint(at, 3);
+        let scope = ScopeId::mint(Timestamp::from_millis(5), 3).unwrap();
         assert_eq!(CompartmentId::of(scope).scope(), scope);
     }
 }
