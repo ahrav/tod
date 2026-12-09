@@ -433,7 +433,8 @@ holder and the deadline of a live and of a lapsed lease; a fence and a check tha
 the bound of guards alone. The suite's versions stay below 8, so it does not
 show how wide a store keeps a version. The core's case adds: a handle made from an armed or a
 killed handle starts unarmed at zero commits and takes a kill of its own; `advance` by 0 and `set` to the current
-reading change nothing; reads past the limit kill nothing; a kill on the store's first
+reading change nothing; the suite runs at a clock reading above 32 bits, so a store that keeps a time in 32 bits
+fails; a failing check on a handle's first commit; reads past the limit kill nothing; a kill on the store's first
 handle fires there and leaves its workers alone; a limit of seven, and limits past 32 bits; one row put 301 times reads version 301; `advance` on a worker handle, through a
 killed handle and past 32 bits moves the one clock; a transaction
 of one guard is not empty; a transaction's accessors keep list order for puts in descending key order and for

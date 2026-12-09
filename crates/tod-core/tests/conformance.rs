@@ -44,7 +44,8 @@ mod conformance {
             for kind in RecordKind::ALL {
                 assert_eq!(store.scan(kind), Ok(Vec::new()), "a new store scans empty");
             }
-            let start = Timestamp::from_millis(1_000);
+            let at = |after: u64| Timestamp::from_millis(1_800_000_000_123 + after);
+            let start = at(0);
             store.set(start);
             conformance(&store, &store.worker(), 1);
             conformance(&store, &store.worker(), 1 | 1 << 63);
@@ -57,7 +58,7 @@ mod conformance {
 
             let peer = store.worker();
             store.advance(5);
-            let advanced = Timestamp::from_millis(1_005);
+            let advanced = at(5);
             assert_eq!(
                 peer.now(),
                 Ok(advanced),
@@ -69,14 +70,14 @@ mod conformance {
                 Ok(advanced),
                 "set to an earlier time changes nothing"
             );
-            let later = Timestamp::from_millis(1_105);
+            let later = at(105);
             peer.set(later);
             assert_eq!(store.now(), Ok(later), "every handle reads one clock");
             peer.advance(5);
             let rule = "advance on any handle moves the one clock";
-            assert_eq!(store.now(), Ok(Timestamp::from_millis(1_110)), "{rule}");
+            assert_eq!(store.now(), Ok(at(110)), "{rule}");
             store.advance(1 << 32);
-            let far = Timestamp::from_millis(1_110 + (1 << 32));
+            let far = at(110 + (1 << 32));
             assert_eq!(peer.now(), Ok(far), "advance moves the clock past 32 bits");
             store.advance(0);
             store.set(far);
@@ -308,6 +309,10 @@ mod conformance {
                 let failing = || {
                     [
                         (put(&held), CommitError::Conflict(held.key())),
+                        (
+                            Transaction::new().check(held.key(), Expect::Absent),
+                            CommitError::Conflict(held.key()),
+                        ),
                         (
                             Transaction::new().fence(missing, FencingToken::INITIAL),
                             CommitError::Fenced(missing),
