@@ -183,6 +183,8 @@ pub enum HealthState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntakeOutcome {
     pub stored: Vec<EventId>,
+    /// For each `intake` call, the events it stored plus `duplicates` equal the deliveries the call consumed: a
+    /// repeat of a key inside one read counts as a duplicate, as a repeat of a stored key does.
     pub duplicates: usize,
     pub position: Position,
 }
