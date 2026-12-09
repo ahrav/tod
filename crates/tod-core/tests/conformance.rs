@@ -72,6 +72,9 @@ mod conformance {
             let later = Timestamp::from_millis(1_105);
             peer.set(later);
             assert_eq!(store.now(), Ok(later), "every handle reads one clock");
+            peer.advance(5);
+            let rule = "advance on any handle moves the one clock";
+            assert_eq!(store.now(), Ok(Timestamp::from_millis(1_110)), "{rule}");
             let edge = InMemoryRecordStore::new();
             edge.set(Timestamp::from_millis(u64::MAX - 1));
             edge.advance(5);
@@ -415,6 +418,24 @@ mod conformance {
                     "the replaced limit counts every applied commit of the handle"
                 );
                 assert_eq!((rearmed.commits(), rearmed.killed()), (2, true), "{rule}");
+            }
+
+            {
+                let first = InMemoryRecordStore::new();
+                let peer = first.worker();
+                first.kill_after(1);
+                let rule = "a kill on a store's first handle fires on that handle";
+                assert_eq!(first.commit(put(&subject(50))), Ok(()), "{rule}");
+                let refused = first.commit(put(&subject(51)));
+                assert_eq!(refused, Err(CommitError::Unavailable), "{rule}");
+                assert_eq!((first.commits(), first.killed()), (1, true), "{rule}");
+                let rule = "a kill on a store's first handle leaves its workers alone";
+                for draw in [52, 53] {
+                    assert_eq!(peer.commit(put(&subject(draw))), Ok(()), "{rule}");
+                }
+                assert_eq!((peer.commits(), peer.killed()), (2, false), "{rule}");
+                let rows = first.scan(RecordKind::Subject).expect("scan answers");
+                assert_eq!(rows.len(), 3, "the refused commit changed no row");
             }
         }
     }
