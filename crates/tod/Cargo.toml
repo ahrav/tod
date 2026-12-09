@@ -7,3 +7,27 @@ description = "Tod's binary, which wires adapters to ports, and the bench target
 
 [package.metadata.tod]
 layer = "bin"
+
+[[bench]]
+name = "burst_intake"
+harness = false
+
+[[bench]]
+name = "oldest_pending_age"
+harness = false
+
+[[bench]]
+name = "recovery_throughput"
+harness = false
+
+[[bench]]
+name = "bytes_per_event"
+harness = false
+
+[[bench]]
+name = "hot_bytes"
+harness = false
+
+[[bench]]
+name = "cost_per_accepted_report"
+harness = false

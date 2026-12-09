@@ -48,3 +48,24 @@ dependency policy's license check.
 ## Invariant tests
 
 ## Measures
+
+### Bench targets print budgets, and a budget only tightens
+
+The package `tod` holds one bench target for each of the six measures, named by the measure and declared with
+`harness = false`. Each target's `main` prints one line, `tod-measure {"measure": "<name>", "value": <number>}`,
+whose value comes from the budget table `Measure::budget` in the package's library target; a bench target
+cannot reach a module of the binary, so the table stands in the library.
+
+| Measure | Unit, better | Budget |
+|---|---|---|
+| `burst_intake` | events/s, higher | 32 |
+| `recovery_throughput` | items/s, higher | 32 |
+| `oldest_pending_age` | s, lower | 60 |
+| `bytes_per_event` | bytes, lower | 4096 |
+| `hot_bytes` | bytes, lower | 409,600,000 |
+| `cost_per_accepted_report` | dollars, lower | the build plan's figure |
+
+A budget is an estimate from the build plan, so every reading of these targets is a budget and is reported as
+one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
+than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would
+loosen one is a new entry here that names this one.
