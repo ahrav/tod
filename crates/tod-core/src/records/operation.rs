@@ -64,17 +64,19 @@ mod tests {
         CompartmentId, DestinationId, EffectKind, ScopeId, Serves, SubjectId, Timestamp,
     };
 
-    /// `DESTINATION` occupies 8 UTF-8 bytes, so its byte length differs from both its character count (7) and
-    /// the byte length of `"comment"` (7).
-    const DESTINATION: &str = "Track\u{e9}r";
+    /// A destination of exactly 256 bytes (`DestinationId::MAX_LEN`), so its length prefix needs a second byte.
+    /// It holds 255 characters, mixed case and a space at each end.
+    fn long_destination() -> String {
+        format!(" Track\u{e9}r{} ", "x".repeat(246))
+    }
 
     fn mint_scope(millis: u64, draw: u128) -> ScopeId {
         ScopeId::mint(Timestamp::from_millis(millis), draw).unwrap()
     }
 
-    fn id(scope: u128, serves: Serves, kind: &str, destination: &str) -> OperationId {
+    fn id(scope_draw: u128, serves: Serves, kind: &str, destination: &str) -> OperationId {
         derive(
-            CompartmentId::of(mint_scope(9, scope)),
+            CompartmentId::of(mint_scope(9, scope_draw)),
             serves,
             kind,
             destination,
@@ -139,12 +141,18 @@ mod tests {
             (Serves::Goal, &[0][..]),
             (Serves::Finding(subject), &finding),
         ] {
+            let destination = long_destination();
+            assert_eq!((destination.len(), destination.chars().count()), (256, 255));
             let mut expected = vec![1];
-            for field in [&scope_bytes[..], tagged, b"comment", DESTINATION.as_bytes()] {
+            for field in [&scope_bytes[..], tagged, b"comment", destination.as_bytes()] {
                 expected.extend_from_slice(&(field.len() as u64).to_le_bytes());
                 expected.extend_from_slice(field);
             }
-            let derived = derive(CompartmentId::of(scope), serves, "comment", DESTINATION);
+            assert_eq!(
+                expected[expected.len() - 264..][..8],
+                [0, 1, 0, 0, 0, 0, 0, 0]
+            );
+            let derived = derive(CompartmentId::of(scope), serves, "comment", &destination);
             assert_eq!(derived.as_bytes(), blake3::hash(&expected).as_bytes());
         }
     }

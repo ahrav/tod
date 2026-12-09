@@ -68,6 +68,10 @@ mod tests {
         let (tracker, mail) = (destination("tracker"), destination("mail"));
         let empty = Authority::empty();
         assert!(!empty.can_read(first) && !empty.can_publish(&tracker));
+        let read_only = Authority::empty().with_read(first);
+        assert!(read_only.can_read(first) && !read_only.can_publish(&tracker));
+        let publish_only = Authority::empty().with_publish(tracker.clone());
+        assert!(publish_only.can_publish(&tracker) && !publish_only.can_read(first));
         let granted = empty
             .with_publish(tracker.clone())
             .with_read(first)

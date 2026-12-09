@@ -66,7 +66,7 @@ of a random draw. `Id::mint(at, draw)` takes the time reading and the draw as va
 ports feed it and the core reads neither itself. Ids of different milliseconds sort by time, since the time is
 the more significant part; inside one millisecond the order is the draw's. The time is the minting caller's
 reading, so id order is the order of those readings; a record's stored times, such as `created_at`, come from
-the store's clock. `mint` returns `Option`: a time past the 48-bit range (after the year 10889) has no prefix
+the store's clock. `mint` returns `Option`: a time of 2^48 ms or later (from August of the year 10889) has no prefix
 that keeps the order, so it gives `None` and every id that exists sorts by its time. `to_bytes` gives the 16
 bytes most significant first, so byte order equals id order. `CompartmentId` holds the id of the scope that
 bounds it.
@@ -75,7 +75,7 @@ bounds it.
 
 The small value types hold a private number and are ordered where a later ticket compares them: `Timestamp`
 (milliseconds since the epoch), `Cost` (billionths of a dollar), `Budget` (a cap in `Cost`), the three counters
-`FencingToken` (from 0, before the first grant), `GoalVersion` (from 1) and `SchemaVersion` (from 1), and
+`FencingToken` (from 0), `GoalVersion` (from 1) and `SchemaVersion` (from 1), and
 `Position` (opaque to the kernel). The counters share one definition: `INITIAL` is the first value, `new`
 refuses a value below it, and `successor` returns `None` at the largest value instead of wrapping, so a
 successor is always greater. `FencingToken::new` therefore accepts every value; the shared `Option` keeps one
@@ -92,7 +92,8 @@ definition in `crates/tod-core/src/records/text.rs`. `Kind::new(text)` accepts 1
 ASCII letter, a digit, `_`, `-` or `.`, and refuses anything else with `TextError::Empty`, `TooLong` or
 `BadLabelByte`. Keeping labels to ASCII makes the lowercase rule exact, with no case or Unicode variants of one
 label. Labels compare byte for byte, so `add-comment` and `add_comment` are two labels with two operation ids.
-64 bytes holds a dotted name such as `ci.build_failed` with room to spare.
+64 bytes holds a dotted name such as `ci.build_failed` with room to spare. A source's native kind that fails the
+label rule is the source adapter's to map to a label; the adapter never drops the delivery for it.
 
 The bounded text types stand behind a second definition. Each is opaque UTF-8 text of 1 to `MAX_LEN` bytes,
 compared byte for byte with no normalization; `new` refuses empty text and text over the bound. A
@@ -103,9 +104,13 @@ bounds, in bytes: 256 for the names and versions (`SourceId`, `DeliveryKey`, `De
 `InstructionVersion`, `CommitId`, `Alias`), which holds a commit hash, a model name or a short key; 1,024 for a
 `Receipt`, a destination's own reference; 2,048 for a `Locator`, the address of bytes that can be fetched again,
 which holds a long URL; 4,096 for a `Statement`, a claim's text. A longer value is refused. An adapter whose
-native key or reference can exceed its bound maps it to a value within the bound, keeps distinct native values
-distinct and uses the same mapping for delivery and lookup; it never truncates, since a cut would merge distinct
-deliveries under `DeliveryId` dedupe. The mapping is the adapter ticket's to choose. Two types join the ticket's
+native value is refused by a constructor, whether over its bound, empty or outside the label alphabet, maps it
+to a valid value. The mapping keeps distinct native values of one source distinct, a mapped value never equals a
+literal value or another mapped one, and the same native value gives the same value on every read, after a
+restart and on every worker, so a repeated delivery reproduces its `DeliveryId`. A destination adapter uses the
+same mapping for delivery and lookup. The adapter never truncates, since a cut would merge distinct deliveries
+under `DeliveryId` dedupe. An intake adapter that cannot represent a delivery fails the read: it never skips the
+delivery or reports a position past it. The mapping itself is the adapter ticket's to choose. Two types join the ticket's
 list: `DeliveryKey`, the source's own key that `DeliveryId` pairs with its `SourceId`, and `Locator`, the pointer
 half of `PayloadRef`.
 
@@ -113,7 +118,10 @@ half of `PayloadRef`.
 
 The closed enums `WaitState`, `OperationState`, `ClaimState`, `TaskState`, `EventStatus` and `Origin`, and the
 one-variant `Trigger` (`CompletionEvent`) and `CancelRule` (`WithTask`), stay exhaustive, so a new state fails
-every match that does not handle it.
+every match that does not handle it. `OperationState::Failed` stands for a definitive refusal of the write with
+no effect; a decline on a condition that can pass is `Unavailable` and stays out of it, and an outcome that is
+not established is `Unknown`. A `TaskState::Running` task's lease ends at `lease_expires_at`, judged by the
+record store's clock, and a claim can take the task again after that.
 
 ### The operation id hashes four inputs and nothing else
 
@@ -127,15 +135,19 @@ these. The payload, the worker, the run, the attempt, the clock and every random
 logical action keeps one id across attempts, replacement workers and new wordings (I2).
 
 Requests with equal inputs are one operation for as long as its record stands: a second request returns the
-existing id, and while the operation is `Intended` it replaces its payload. A caller that means a second action
+existing id, and while the operation is `Intended` a later request replaces its task, its scope and its payload in
+one put under the version it read; from the dispatch mark on the three are fixed. A caller that means a second action
 on the same destination names it with a distinct `EffectKind`. `Serves::Goal` carries no scope, as the
 specification fixes it, so the tasks of every scope inside one compartment that serve the goal share one id for
-each kind and destination; a child scope inside its parent's compartment acts on the destination as one with its
-parent. `digest_follows_the_recorded_encoding` pins that rule: the `Goal` field is the tag byte 0 alone, and no
+each kind and destination; a child scope inside its parent's compartment shares one operation record and one
+destination key with its parent, and dispatch still checks the authority of the task that the operation names.
+`digest_follows_the_recorded_encoding` pins the derivation half of that rule: the `Goal` field is the tag byte 0 alone, and no
 scope id enters the digest beside the compartment's. Whether goal actions should be
 apart per scope is a question for the lead, since it needs a fifth input. A later encoding version lands only
-with a rule that finds the operations stored under version 1 ids, since a new version gives every action a new
-id and a resend under it would bypass the destination's dedupe.
+with a cutover that keeps one id for each logical action: every existing operation keeps its stored id for
+dispatch, lookup and delivery, and writers of the old version are drained or fenced before a writer of the new
+one admits a new id, so neither concurrent first requests nor a rollback give one action two ids. A new version
+gives every action a new id, and a resend under it would bypass the destination's dedupe.
 
 ### What the other supporting values hold
 
@@ -152,19 +164,35 @@ reader's handling of a code it does not know, belong to the first adapter that w
 
 ### One port error, in its own module
 
-`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`, because every port returns it, the
-record store's reads included, so it precedes every port. It holds a `PortErrorKind` and a detail for a person
-to read. Each kind is defined by the call's effect: `Unavailable`, the call took no effect because the port was
-not reached or declined it on a condition that can pass, such as a rate limit; `Refused`, the port rejected the
-call definitively and it took no effect; `OutcomeUnknown`, the call may or may not have taken effect, as after a
-lost response, a dropped request or a response that fails validation. The kind is `#[non_exhaustive]`, so the
-core can add a kind without breaking a match in another crate. A caller outside the core treats a kind it does
-not know as `OutcomeUnknown` on a call that writes, which keeps an unknown kind out of `Failed` (I2), and as a
-failed read on a read. `PortError::new` keeps a detail of up to 1,024 bytes whole and cuts a longer one at a
-character boundary, ending it with `\u{2026}` within the bound, so the failure an intake cursor stores stays
-bounded, a reader sees the cut, and the constructor never fails. `Display` writes the kind as a phrase
-(`unavailable`, `refused`, `outcome unknown`), then `": "` and the detail where the detail is not empty, with the
-detail's control characters escaped; `detail()` returns the detail as kept.
+`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`. Every port method returns it except
+the record store's commit, whose result the record store ticket defines; the record store's reads return it,
+so it precedes every port. It holds a `PortErrorKind` and a detail for a person to read. Each kind is defined
+by what the adapter knows of the call's effect: `Unavailable`, the adapter knows the call took no effect,
+because the port was not reached or declined it on a condition that can pass, such as a rate limit; `Refused`,
+the adapter knows the call took no effect, because the port rejected it definitively; `OutcomeUnknown`, the
+request may have left and no valid answer came back, as after a lost response, a dropped request, a timeout or
+reset after sending, or a response that fails validation. On a read, `OutcomeUnknown` is a failed read. The
+kind is `#[non_exhaustive]`, so the core can add a kind without breaking a match in another crate. A caller
+outside the core that acts on a failed call treats a kind it does not know as `OutcomeUnknown` on a call that
+writes, which keeps an unknown kind out of `Failed` (I2), and as a failed read on a read; a test that expects
+one exact kind may still fail on any other.
+
+`PortError::new` keeps a detail of up to 1,024 bytes whole and cuts a longer one at a character boundary,
+ending it with `\u{2026}` within the bound, so the failure an intake cursor stores stays bounded, a reader sees
+the cut, and the constructor never fails. The mark is a hint for a person: a complete detail can end with the
+same character, and the two forms are not told apart. `Display` writes the kind as a phrase (`unavailable`,
+`refused`, `outcome unknown`), then `": "` and the detail where the detail is not empty, with control
+characters, the backslash, the Unicode line and paragraph separators and the bidirectional formatting
+characters written as escapes, so a line feed and a literal backslash and `n` display apart; `detail()`
+returns the detail as kept, unescaped. The escaping covers `Display` alone and can make its output longer than
+1,024 bytes.
+
+### The core forbids unsafe code
+
+`crates/tod-core/src/lib.rs` carries `#![forbid(unsafe_code)]`. The core holds pure value types and functions,
+so no part of it needs `unsafe`, and the attribute keeps it that way. It covers the code compiled as part of
+`tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks. `tod-kernel`, the other
+crate of the core layer, takes the same attribute with its first code.
 
 ## Ports
 

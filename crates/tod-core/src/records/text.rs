@@ -189,14 +189,11 @@ mod tests {
             "a/b",
             "a:b",
             "a\tb",
+            " ab",
+            "ab ",
         ] {
             assert_eq!(EventKind::new(bad), Err(TextError::BadLabelByte), "{bad:?}");
         }
-        let longest = "a".repeat(EventKind::MAX_LEN);
-        assert_eq!(
-            EventKind::new(&longest).map(|k| k.as_str().len()),
-            Ok(EventKind::MAX_LEN)
-        );
         assert_eq!(
             EventKind::new("ci.build_failed-2").unwrap().as_str(),
             "ci.build_failed-2"
@@ -209,7 +206,8 @@ mod tests {
         macro_rules! holds {
             ($($name:ident = $max:literal),+) => {$(
                 assert_eq!($name::MAX_LEN, $max);
-                assert!($name::new(&"x".repeat($max)).is_ok());
+                let longest = "x".repeat($max);
+                assert_eq!($name::new(&longest).unwrap().as_str(), longest);
                 assert_eq!($name::new(&"x".repeat($max + 1)), Err(TextError::TooLong));
             )+};
         }
@@ -260,15 +258,36 @@ mod tests {
     }
 
     #[test]
+    fn text_error_names_its_refusal() {
+        assert_eq!(TextError::Empty.to_string(), "the text is empty");
+        assert_eq!(
+            TextError::TooLong.to_string(),
+            "the text is longer than its bound"
+        );
+        assert_eq!(
+            TextError::BadLabelByte.to_string(),
+            "a label holds a byte outside a-z, 0-9, '_', '-' and '.'"
+        );
+    }
+
+    #[test]
     fn delivery_id_is_its_source_and_key() {
         let source = |name| SourceId::new(name).unwrap();
         let key = |name| DeliveryKey::new(name).unwrap();
-        let delivery = DeliveryId::new(source("ci"), key("run-7"));
-        assert_eq!(
-            (delivery.source(), delivery.key()),
-            (&source("ci"), &key("run-7"))
-        );
-        assert_ne!(delivery, DeliveryId::new(source("mail"), key("run-7")));
-        assert_ne!(delivery, DeliveryId::new(source("ci"), key("run-8")));
+        let mut seen = std::collections::BTreeSet::new();
+        for (from, named, new) in [
+            ("ci", "run-7", true),
+            ("ci", "run-7", false),
+            ("mail", "run-7", true),
+            ("ci", "run-8", true),
+        ] {
+            let delivery = DeliveryId::new(source(from), key(named));
+            assert_eq!(
+                (delivery.source().as_str(), delivery.key().as_str()),
+                (from, named)
+            );
+            assert_eq!(seen.insert(delivery), new, "{from} {named}");
+        }
+        assert_eq!(seen.len(), 3);
     }
 }
