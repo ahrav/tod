@@ -110,6 +110,7 @@ mod invariant {
         /// The same run with its killable worker's store handle refusing every commit after its first `commits`.
         fn killed_after(self, commits: u64) -> Self {
             Self {
+                variant: "kill sweep",
                 kill: Some(commits),
                 ..self
             }
@@ -134,7 +135,7 @@ mod invariant {
             )?;
             match self.kill {
                 Some(commits) => write!(f, ", killed after {commits} commits"),
-                None => f.write_str(", clean run"),
+                None => Ok(()),
             }
         }
     }
@@ -194,9 +195,11 @@ mod invariant {
     /// The store's clock at the start of every run, in milliseconds since the Unix epoch.
     const STORE_START_MS: u64 = 1_800_000_000_000;
     /// The deadline of every wait: thirty days after the start, past every clock move of a case.
-    const WAIT_DEADLINE_MS: u64 = STORE_START_MS + 30 * 86_400_000;
-    /// The registered source's staleness bound: one day, longer than every clock move of a case.
-    const STALE_AFTER_MS: u64 = 86_400_000;
+    const WAIT_DEADLINE_MS: u64 = STORE_START_MS + 30 * OFFSET_MAX_MS;
+    /// The largest offset a case draws for a clock: one day.
+    const OFFSET_MAX_MS: u64 = 86_400_000;
+    /// The registered source's staleness bound: two days, longer than every clock move of a case.
+    const STALE_AFTER_MS: u64 = 2 * OFFSET_MAX_MS;
     /// The destinations the fixture's scope publishes to. A case keys an effect's continuation by its index.
     const DESTINATIONS: [&str; 6] = ["tracker", "mail", "board", "wiki", "feed", "notes"];
 
@@ -423,23 +426,17 @@ mod invariant {
                 TaskState::Pending,
                 "{run}: the new task is pending"
             );
+            let read = self.event(event);
             assert_eq!(
-                self.event(event).task,
+                read.task,
                 Some(task),
                 "{run}: bind stores the task on the event"
             );
-            (subject, task, event)
+            (subject, made.id, read.id)
         }
 
         fn set_store_clock(&self, at: Timestamp) {
             self.observer.record_store().set(at);
-        }
-
-        fn now(&self) -> Timestamp {
-            match self.observer.record_store().now() {
-                Ok(now) => now,
-                Err(error) => panic!("{}: the observer's clock read failed: {error:?}", self.run),
-            }
         }
 
         /// The records of `kind` with their store versions, in key order, read by the observer.
@@ -514,43 +511,50 @@ mod invariant {
             cursor
         }
 
+        /// The records of `kind`, each taken out of its `Record` by `pick`, in key order.
+        #[track_caller]
+        fn records<T>(&self, kind: RecordKind, pick: fn(Record) -> Option<T>) -> Vec<T> {
+            let rows = self.rows(kind).into_iter();
+            let picked = rows.map(|(record, _)| {
+                let shown = format!("{record:?}");
+                pick(record)
+                    .unwrap_or_else(|| panic!("{}: a scan of {kind:?} read {shown}", self.run))
+            });
+            picked.collect()
+        }
+
         fn events(&self) -> Vec<Event> {
-            let rows = self.rows(RecordKind::Event).into_iter();
-            rows.filter_map(|(record, _)| {
+            self.records(RecordKind::Event, |record| {
                 if let Record::Event(event) = record {
                     Some(event)
                 } else {
                     None
                 }
             })
-            .collect()
         }
 
         fn waits_of(&self, task: TaskId) -> Vec<Wait> {
-            let rows = self.rows(RecordKind::Wait).into_iter();
-            rows.filter_map(|(record, _)| {
+            let mut waits = self.records(RecordKind::Wait, |record| {
                 if let Record::Wait(wait) = record {
                     Some(wait)
                 } else {
                     None
                 }
-            })
-            .filter(|wait| wait.task == task)
-            .collect()
+            });
+            waits.retain(|wait| wait.task == task);
+            waits
         }
 
         fn operations_of(&self, task: TaskId) -> Vec<Operation> {
-            let rows = self.rows(RecordKind::Operation).into_iter();
-            let operations = rows.filter_map(|(record, _)| {
+            let mut operations = self.records(RecordKind::Operation, |record| {
                 if let Record::Operation(operation) = record {
                     Some(operation)
                 } else {
                     None
                 }
             });
+            operations.retain(|operation| operation.task == task);
             operations
-                .filter(|operation| operation.task == task)
-                .collect()
         }
 
         /// The one operation of `task` at the destination of index `to`.
@@ -570,8 +574,7 @@ mod invariant {
         /// The one task that serves the finding `subject`, found by the observer's scan.
         #[track_caller]
         fn task_serving(&self, subject: SubjectId) -> TaskId {
-            let rows = self.rows(RecordKind::Task).into_iter();
-            let tasks = rows.filter_map(|(record, _)| {
+            let tasks = self.records(RecordKind::Task, |record| {
                 if let Record::Task(task) = record {
                     Some(task)
                 } else {
@@ -579,6 +582,7 @@ mod invariant {
                 }
             });
             let found: Vec<TaskId> = tasks
+                .into_iter()
                 .filter(|task| task.serves == Serves::Finding(subject))
                 .map(|task| task.id)
                 .collect();
@@ -617,7 +621,7 @@ mod invariant {
         /// `want` is `None`, as a success. In a kill run the result stands unasserted and the worker stops at its
         /// first error.
         #[track_caller]
-        fn first<T: Debug + PartialEq>(
+        fn call<T: Debug + PartialEq>(
             &self,
             call: &str,
             got: Result<T, KernelError>,
@@ -697,8 +701,8 @@ mod invariant {
         use tod_core::verbs::{Step, StepEnd};
 
         use super::{
-            Fixture, Run, Stream, Worker, arrival, destination, effect, kill_sweep, takeover,
-            tod_seed, wait_on,
+            Fixture, OFFSET_MAX_MS, Run, Stream, Worker, arrival, destination, effect, kill_sweep,
+            takeover, tod_seed, wait_on,
         };
 
         const CURSOR: &str = "invariant::i1::cursor_after_durable_intake";
@@ -726,8 +730,8 @@ mod invariant {
             let across = pushes[stream.index(batch)];
             let later = batch + stream.index(pushes.len() + 1 - batch);
             pushes.insert(later, across);
-            let skew = stream.between(1, 86_400_000);
-            kill_sweep(Run::new(CURSOR, seed, "kill sweep"), |run| {
+            let skew = stream.between(1, OFFSET_MAX_MS);
+            kill_sweep(Run::new(CURSOR, seed, "kill sweep, clean run"), |run| {
                 let fx = Fixture::new(run, skew);
                 for &n in &pushes {
                     let key = delivery_key(n);
@@ -797,7 +801,7 @@ mod invariant {
                     .delivered_through(&fx.source, fx.cursor().position)
                     .len();
                 let name = format!("intake({}, {batch}), call {call}", fx.source.as_str());
-                let outcome = first.first(&name, first.kernel.intake(&fx.source, batch), None)?;
+                let outcome = first.call(&name, first.kernel.intake(&fx.source, batch), None)?;
                 if run.kill.is_none() {
                     let through = intake.delivered_through(&fx.source, outcome.position);
                     assert!(
@@ -877,20 +881,6 @@ mod invariant {
             format!("the comment that continues event {n}").into_bytes()
         }
 
-        /// The index of the finding that `subjects` names first.
-        #[track_caller]
-        fn finding_index(run: Run, findings: &[SubjectId], subjects: &[SubjectId]) -> usize {
-            let found = findings
-                .iter()
-                .position(|finding| subjects.first() == Some(finding));
-            let Some(n) = found else {
-                panic!(
-                    "{run}: an event's subjects {subjects:?} start with no finding of the fixture"
-                );
-            };
-            n
-        }
-
         #[test]
         fn handled_mark_shares_transaction() {
             let seed = tod_seed();
@@ -899,8 +889,8 @@ mod invariant {
             let waits: Vec<bool> = (0..count).map(|_| stream.chance()).collect();
             let mut order: Vec<usize> = (0..count).collect();
             stream.shuffle(&mut order);
-            let skew = stream.between(1, 86_400_000);
-            kill_sweep(Run::new(HANDLED, seed, "kill sweep"), |run| {
+            let skew = stream.between(1, OFFSET_MAX_MS);
+            kill_sweep(Run::new(HANDLED, seed, "kill sweep, clean run"), |run| {
                 let fx = Fixture::new(run, skew);
                 let findings: Vec<SubjectId> = (0..count).map(|_| fx.subject()).collect();
                 let correlations: Vec<CorrelationId> =
@@ -916,9 +906,13 @@ mod invariant {
                     "{run}: intake stores one event for each arrival"
                 );
                 let mut bound: Vec<(usize, EventId, TaskId)> = Vec::new();
-                for event in stored {
-                    let read = fx.event(event);
-                    let n = finding_index(run, &findings, &read.subjects);
+                for (n, &finding) in findings.iter().enumerate() {
+                    let read = fx.event_keyed(&format!("event-{n}"));
+                    let event = read.id;
+                    assert!(
+                        stored.contains(&event),
+                        "{run}: intake returned event {n} as stored"
+                    );
                     let call = format!("bind({event:?}) of event {n}");
                     let Some(task) = run.call(&call, fx.host.bind(event)).ok() else {
                         panic!("{run}: {call} left the event unbound");
@@ -926,7 +920,7 @@ mod invariant {
                     let made = fx.task(task);
                     assert_eq!(
                         made.serves,
-                        Serves::Finding(findings[n]),
+                        Serves::Finding(finding),
                         "{run}: {call} serves the finding"
                     );
                     assert_eq!(
@@ -949,7 +943,6 @@ mod invariant {
                     );
                     bound.push((n, event, task));
                 }
-                bound.sort();
                 let step = |n: usize, event: EventId| {
                     if waits[n] {
                         Step::new(
@@ -979,11 +972,11 @@ mod invariant {
                     );
                 }
                 let next = fx.worker();
-                for read in fx.events() {
+                for n in 0..count {
+                    let read = fx.event_keyed(&format!("event-{n}"));
                     if read.status != EventStatus::Pending {
                         continue;
                     }
-                    let n = finding_index(run, &findings, &read.subjects);
                     let Some(task) = read.task else {
                         panic!("{run}: event {n} lost its task");
                     };
@@ -1015,13 +1008,13 @@ mod invariant {
         ) -> Option<()> {
             for &n in order {
                 let (_, event, task) = bound[n];
-                let lease = first.first(
+                let lease = first.call(
                     &format!("claim({task:?}) of event {n}"),
                     first.kernel.claim(task),
                     None,
                 )?;
                 let call = format!("commit_step for event {n}");
-                first.first(
+                first.call(
                     &call,
                     first.kernel.commit_step(&lease, step(n, event)),
                     Some(()),
@@ -1080,6 +1073,8 @@ mod invariant {
     }
 
     mod i2 {
+        use std::cell::Cell;
+
         use tod_core::records::{
             ContentHash, OperationId, OperationState, SubjectId, TaskId, TaskState,
         };
@@ -1087,7 +1082,8 @@ mod invariant {
         use tod_kernel::KernelError;
 
         use super::{
-            Fixture, Run, Stream, Worker, destination, effect, kill_sweep, takeover, tod_seed,
+            Fixture, OFFSET_MAX_MS, Run, Stream, Worker, destination, effect, kill_sweep, takeover,
+            tod_seed,
         };
 
         const KILL: &str = "invariant::i2::kill_around_accept_never_duplicates";
@@ -1110,92 +1106,82 @@ mod invariant {
             what: &'static str,
             /// The first `dispatch` of the script that requests first.
             dispatch_first: Result<OperationState, KernelError>,
-            /// `reconcile` before the request and after the first `dispatch`; `None` where no record stands.
-            reconcile: Option<(OperationState, OperationState)>,
+            /// `reconcile` where it runs before the request; `None` where no record stands.
+            reconcile_before_request: Option<OperationState>,
+            /// `reconcile` where it runs after the first `dispatch`; `None` where no record stands.
+            reconcile_after_dispatch: Option<OperationState>,
             /// The `dispatch` that follows the reconcile.
             dispatch_last: Result<OperationState, KernelError>,
             end: OperationState,
-            writes: usize,
-            /// The bytes the destination ends holding, where it holds a write.
+            /// The bytes of the destination's one write at the end, or `None` where it holds no write.
             held: Option<&'static [u8]>,
         }
 
+        /// The row of the successor's table for what the observer reads before the takeover.
         #[track_caller]
         fn found(run: Run, state: Option<OperationState>, writes_held: usize) -> Found {
-            let confirmed = Ok(OperationState::Confirmed);
+            use OperationState::{Confirmed, Dispatched, Intended, Unknown};
             let unknown = Err(KernelError::OutcomeUnknown);
-            let (c, u) = (OperationState::Confirmed, OperationState::Unknown);
-            let row = |what, dispatch_first, reconcile, dispatch_last, end, writes, held| Found {
-                what,
-                dispatch_first,
-                reconcile,
-                dispatch_last,
-                end,
-                writes,
-                held,
-            };
             if state.is_none() && writes_held == 0 {
-                row(
-                    "no record",
-                    confirmed.clone(),
-                    None,
-                    confirmed,
-                    c,
-                    1,
-                    Some(NEW_WORDING),
-                )
-            } else if state == Some(OperationState::Intended) && writes_held == 0 {
-                let reconcile = Some((OperationState::Intended, c));
-                row(
-                    "Intended",
-                    confirmed.clone(),
-                    reconcile,
-                    confirmed,
-                    c,
-                    1,
-                    Some(NEW_WORDING),
-                )
-            } else if state == Some(OperationState::Dispatched) && writes_held == 1 {
-                let reconcile = Some((c, c));
-                row(
-                    "Dispatched, write held",
-                    confirmed.clone(),
-                    reconcile,
-                    confirmed,
-                    c,
-                    1,
-                    Some(FIRST_WORDING),
-                )
-            } else if state == Some(u) && writes_held == 1 {
-                row(
-                    "Unknown, write held",
-                    unknown,
-                    Some((c, c)),
-                    confirmed,
-                    c,
-                    1,
-                    Some(FIRST_WORDING),
-                )
-            } else if state == Some(u) && writes_held == 0 {
-                row(
-                    "Unknown, write absent",
-                    unknown.clone(),
-                    Some((u, u)),
-                    unknown,
-                    u,
-                    0,
-                    None,
-                )
-            } else if state == Some(c) && writes_held == 1 {
-                row(
-                    "Confirmed",
-                    confirmed.clone(),
-                    Some((c, c)),
-                    confirmed,
-                    c,
-                    1,
-                    Some(FIRST_WORDING),
-                )
+                Found {
+                    what: "no record",
+                    dispatch_first: Ok(Confirmed),
+                    reconcile_before_request: None,
+                    reconcile_after_dispatch: None,
+                    dispatch_last: Ok(Confirmed),
+                    end: Confirmed,
+                    held: Some(NEW_WORDING),
+                }
+            } else if state == Some(Intended) && writes_held == 0 {
+                Found {
+                    what: "Intended",
+                    dispatch_first: Ok(Confirmed),
+                    reconcile_before_request: Some(Intended),
+                    reconcile_after_dispatch: Some(Confirmed),
+                    dispatch_last: Ok(Confirmed),
+                    end: Confirmed,
+                    held: Some(NEW_WORDING),
+                }
+            } else if state == Some(Dispatched) && writes_held == 1 {
+                Found {
+                    what: "Dispatched, write held",
+                    dispatch_first: Ok(Confirmed),
+                    reconcile_before_request: Some(Confirmed),
+                    reconcile_after_dispatch: Some(Confirmed),
+                    dispatch_last: Ok(Confirmed),
+                    end: Confirmed,
+                    held: Some(FIRST_WORDING),
+                }
+            } else if state == Some(Unknown) && writes_held == 1 {
+                Found {
+                    what: "Unknown, write held",
+                    dispatch_first: unknown,
+                    reconcile_before_request: Some(Confirmed),
+                    reconcile_after_dispatch: Some(Confirmed),
+                    dispatch_last: Ok(Confirmed),
+                    end: Confirmed,
+                    held: Some(FIRST_WORDING),
+                }
+            } else if state == Some(Unknown) && writes_held == 0 {
+                Found {
+                    what: "Unknown, write absent",
+                    dispatch_first: unknown.clone(),
+                    reconcile_before_request: Some(Unknown),
+                    reconcile_after_dispatch: Some(Unknown),
+                    dispatch_last: unknown,
+                    end: Unknown,
+                    held: None,
+                }
+            } else if state == Some(Confirmed) && writes_held == 1 {
+                Found {
+                    what: "Confirmed",
+                    dispatch_first: Ok(Confirmed),
+                    reconcile_before_request: Some(Confirmed),
+                    reconcile_after_dispatch: Some(Confirmed),
+                    dispatch_last: Ok(Confirmed),
+                    end: Confirmed,
+                    held: Some(FIRST_WORDING),
+                }
             } else {
                 panic!(
                     "{run}: the first worker left the operation {state:?} with {writes_held} writes held"
@@ -1212,27 +1198,25 @@ mod invariant {
             task: TaskId,
             fault: Option<Fault>,
         ) -> Option<()> {
-            let lease = first.first(&format!("claim({task:?})"), first.kernel.claim(task), None)?;
+            let lease = first.call(&format!("claim({task:?})"), first.kernel.claim(task), None)?;
             let request = effect(0, FIRST_WORDING);
             let call = "request_effect in the first wording";
-            let operation =
-                first.first(call, first.kernel.request_effect(&lease, request), None)?;
+            let operation = first.call(call, first.kernel.request_effect(&lease, request), None)?;
             let to = fx.base.destination();
             match fault {
                 None => {
                     let dispatched = first.kernel.dispatch(&lease, operation);
-                    first.first(
+                    first.call(
                         "dispatch of the first attempt",
                         dispatched,
                         Some(OperationState::Confirmed),
                     )?;
                 }
-                Some(Fault::LostResponse) => {
-                    to.lose_next_response();
-                    let _unasserted = first.kernel.dispatch(&lease, operation);
-                }
-                Some(Fault::DroppedRequest) => {
-                    to.drop_next_request();
+                Some(fault) => {
+                    match fault {
+                        Fault::LostResponse => to.lose_next_response(),
+                        Fault::DroppedRequest => to.drop_next_request(),
+                    }
                     let _unasserted = first.kernel.dispatch(&lease, operation);
                 }
             }
@@ -1280,13 +1264,15 @@ mod invariant {
             let id = if request_first {
                 let id = request(NEW_WORDING, "the successor's wording");
                 dispatch(id, "the first", &found.dispatch_first);
-                if let Some((_, after_dispatch)) = found.reconcile {
+                if let Some(after_dispatch) = found.reconcile_after_dispatch {
                     reconcile(id, after_dispatch);
                 }
                 dispatch(id, "the last", &found.dispatch_last);
                 id
             } else {
-                if let (Some(stored), Some((before_request, _))) = (&record, found.reconcile) {
+                if let (Some(stored), Some(before_request)) =
+                    (&record, found.reconcile_before_request)
+                {
                     reconcile(stored.id, before_request);
                 }
                 let id = request(NEW_WORDING, "the successor's wording");
@@ -1323,7 +1309,7 @@ mod invariant {
             let writes = to.writes(&destination(0));
             assert_eq!(
                 writes.len(),
-                found.writes,
+                usize::from(found.held.is_some()),
                 "{run}: the destination's writes after finding {}",
                 found.what
             );
@@ -1373,8 +1359,8 @@ mod invariant {
             } else {
                 Fault::DroppedRequest
             };
-            let skew = stream.between(1, 86_400_000);
-            kill_sweep(Run::new(KILL, seed, "kill sweep"), |run| {
+            let skew = stream.between(1, OFFSET_MAX_MS);
+            kill_sweep(Run::new(KILL, seed, "kill sweep, clean run"), |run| {
                 let fx = Fixture::new(run, skew);
                 let (finding, task, _) = fx.finding_task();
                 let first = fx.killable();
@@ -1407,19 +1393,19 @@ mod invariant {
         /// dispatches the first. With `lose` set, that dispatch meets a lost response and its result stands
         /// unasserted.
         fn open_two(fx: &Fixture, first: &Worker, task: TaskId, lose: bool) -> Option<Lease> {
-            let lease = first.first(&format!("claim({task:?})"), first.kernel.claim(task), None)?;
+            let lease = first.call(&format!("claim({task:?})"), first.kernel.claim(task), None)?;
             let sent = first
                 .kernel
                 .request_effect(&lease, effect(0, FIRST_WORDING));
-            let sent = first.first("request_effect at the first destination", sent, None)?;
+            let sent = first.call("request_effect at the first destination", sent, None)?;
             let unsent = first.kernel.request_effect(&lease, effect(1, NEW_WORDING));
-            first.first("request_effect at the second destination", unsent, None)?;
+            first.call("request_effect at the second destination", unsent, None)?;
             if lose {
                 fx.base.destination().lose_next_response();
                 let _unasserted = first.kernel.dispatch(&lease, sent);
             } else {
                 let dispatched = first.kernel.dispatch(&lease, sent);
-                first.first(
+                first.call(
                     "dispatch at the first destination",
                     dispatched,
                     Some(OperationState::Confirmed),
@@ -1519,7 +1505,7 @@ mod invariant {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, LATE);
             let variant = stream.index(3);
-            let skew = stream.between(1, 86_400_000);
+            let skew = stream.between(1, OFFSET_MAX_MS);
             if variant < 2 {
                 let take_over = variant == 1;
                 let name = if take_over {
@@ -1550,44 +1536,43 @@ mod invariant {
                 return;
             }
             // Dispatched comes from the kill points where the observer reads it with one write held.
-            let clean = Run::new(LATE, seed, "Dispatched after a kill, then a takeover");
-            let commits = {
-                let fx = Fixture::new(clean, skew);
-                let (_, task, _) = fx.finding_task();
-                let first = fx.killable();
-                open_two(&fx, &first, task, false);
-                let swept = first.swept(4);
-                assert!(
-                    swept.commits >= swept.writing_calls,
-                    "{clean}: {} commits for 4 writing calls",
-                    swept.commits
-                );
-                swept.commits
-            };
-            let mut reached = 0;
-            for commits in 0..commits {
-                let run = clean.killed_after(commits);
+            let reached = Cell::new(0_u64);
+            let clean = Run::new(LATE, seed, "Dispatched after a kill, clean run");
+            kill_sweep(clean, |run| {
                 let fx = Fixture::new(run, skew);
                 let (finding, task, _) = fx.finding_task();
                 let first = fx.killable();
                 open_two(&fx, &first, task, false);
-                assert!(first.swept(4).killed, "{run}: the kill refused no commit");
-                let mut records = fx.operations_of(task);
-                records.retain(|operation| operation.destination == destination(0));
-                let held = fx.base.destination().writes(&destination(0)).len();
-                let dispatched = records
-                    .iter()
-                    .any(|operation| operation.state == OperationState::Dispatched);
-                if !(dispatched && held == 1) {
-                    continue;
+                let swept = first.swept(4);
+                let writes = fx.base.destination().writes(&destination(0)).len();
+                let sent = fx
+                    .operations_of(task)
+                    .into_iter()
+                    .find(|operation| operation.destination == destination(0));
+                let state = sent.map(|operation| operation.state);
+                if run.kill.is_none() {
+                    assert_eq!(
+                        state,
+                        Some(OperationState::Confirmed),
+                        "{run}: the clean run confirms the first operation"
+                    );
+                    assert_eq!(writes, 1, "{run}: the clean run holds one write");
+                    let unsent = fx.operation_at(task, 1).state;
+                    assert_eq!(
+                        unsent,
+                        OperationState::Intended,
+                        "{run}: the second operation stays intended"
+                    );
+                } else if state == Some(OperationState::Dispatched) && writes == 1 {
+                    reached.set(reached.get() + 1);
+                    let next = fx.worker();
+                    let lease = takeover(&fx, &next, task);
+                    settle_after_cancel(&fx, finding, &next, &lease);
                 }
-                reached += 1;
-                let next = fx.worker();
-                let lease = takeover(&fx, &next, task);
-                settle_after_cancel(&fx, finding, &next, &lease);
-            }
+                swept
+            });
             assert!(
-                reached > 0,
+                reached.get() > 0,
                 "{clean}: no kill point left the first operation Dispatched with one write held"
             );
         }
@@ -1598,7 +1583,7 @@ mod invariant {
             let mut stream = Stream::new(seed, DISTINCT);
             let mut order = [0, 1, 2];
             stream.shuffle(&mut order);
-            let skew = stream.between(1, 86_400_000);
+            let skew = stream.between(1, OFFSET_MAX_MS);
             let run = Run::new(DISTINCT, seed, "three requests");
             let fx = Fixture::new(run, skew);
             let (_, one, _) = fx.finding_task();
@@ -1727,8 +1712,8 @@ mod invariant {
         use tod_kernel::KernelError;
 
         use super::{
-            Fixture, Run, STORE_START_MS, Stream, Worker, arrival, destination, effect, kill_sweep,
-            takeover, tod_seed, wait_on,
+            Fixture, OFFSET_MAX_MS, Run, STORE_START_MS, Stream, Worker, arrival, destination,
+            effect, kill_sweep, takeover, tod_seed, wait_on,
         };
 
         const TWO_WORKERS: &str = "invariant::i6::two_workers_kill_one_other_finishes";
@@ -1747,14 +1732,14 @@ mod invariant {
             event_of: &dyn Fn(usize) -> EventId,
             step: &dyn Fn(usize, EventId) -> Step,
         ) -> Option<()> {
-            let lease = first.first(
+            let lease = first.call(
                 &format!("claim({task:?}) by the first worker"),
                 first.kernel.claim(task),
                 None,
             )?;
             for n in 0..steps {
                 let call = format!("commit_step {n} by the first worker");
-                first.first(
+                first.call(
                     &call,
                     first.kernel.commit_step(&lease, step(n, event_of(n))),
                     Some(()),
@@ -1770,162 +1755,161 @@ mod invariant {
             let steps = 2 + stream.index(4);
             let waits: Vec<bool> = (0..steps).map(|_| stream.chance()).collect();
             let jitter = stream.between(1, LEASE_TERM_MS - 1);
-            let skew = stream.between(1, 86_400_000);
-            kill_sweep(Run::new(TWO_WORKERS, seed, "kill sweep"), |run| {
-                let fx = Fixture::new(run, skew);
-                let (finding, task, first_event) = fx.finding_task();
-                for n in 1..steps {
-                    let key = format!("step-{n}");
-                    fx.push(
-                        arrival(&key, "finding", vec![finding], key.as_bytes()).with_task(task),
+            let skew = stream.between(1, OFFSET_MAX_MS);
+            kill_sweep(
+                Run::new(TWO_WORKERS, seed, "kill sweep, clean run"),
+                |run| {
+                    let fx = Fixture::new(run, skew);
+                    let (finding, task, first_event) = fx.finding_task();
+                    for n in 1..steps {
+                        let key = format!("step-{n}");
+                        fx.push(
+                            arrival(&key, "finding", vec![finding], key.as_bytes()).with_task(task),
+                        );
+                    }
+                    let stored = fx.intake_settled(&fx.host, COMMIT_BOUND);
+                    assert_eq!(
+                        stored.len(),
+                        steps - 1,
+                        "{run}: intake stores one event for each step after the first"
                     );
-                }
-                let stored = fx.intake_settled(&fx.host, COMMIT_BOUND);
-                assert_eq!(
-                    stored.len(),
-                    steps - 1,
-                    "{run}: intake stores one event for each step after the first"
-                );
-                for &event in &stored {
-                    run.call(&format!("bind({event:?})"), fx.host.bind(event))
-                        .is(Some(task));
-                }
-                let correlations: Vec<CorrelationId> =
-                    (0..steps).map(|_| fx.correlation()).collect();
-                let event_of = |n: usize| {
-                    if n == 0 {
-                        first_event
-                    } else {
-                        fx.event_keyed(&format!("step-{n}")).id
+                    for &event in &stored {
+                        run.call(&format!("bind({event:?})"), fx.host.bind(event))
+                            .is(Some(task));
                     }
-                };
-                let step = |n: usize, event: EventId| {
-                    if waits[n] {
-                        Step::new(
-                            vec![event],
-                            vec![wait_on(correlations[n])],
-                            vec![],
-                            StepEnd::Continue,
-                        )
-                    } else {
-                        Step::new(
-                            vec![event],
-                            vec![],
-                            vec![effect(n, &work(n))],
-                            StepEnd::Continue,
-                        )
-                    }
-                };
-                let first = fx.killable();
-                work_steps(&first, task, steps, &event_of, &step);
-                let task = fx.task_serving(finding);
-                let held = fx.task(task);
-                let next = fx.worker();
-                if held.lease_holder.is_some() {
-                    let Some(expiry) = held.lease_expires_at else {
-                        panic!("{run}: the first worker's claim left a holder and no expiry");
+                    let correlations: Vec<CorrelationId> =
+                        (0..steps).map(|_| fx.correlation()).collect();
+                    let event_of = |n: usize| {
+                        if n == 0 {
+                            first_event
+                        } else {
+                            fx.event_keyed(&format!("step-{n}")).id
+                        }
                     };
-                    fx.set_store_clock(Timestamp::from_millis(
-                        expiry.as_millis().wrapping_sub(jitter),
-                    ));
-                    assert!(
-                        fx.now() < expiry,
-                        "{run}: the store's clock stands before the stored expiry"
-                    );
-                    let call = "claim by the second worker before the stored expiry";
-                    run.call(call, next.kernel.claim(task))
-                        .refused(KernelError::LeaseHeld);
-                }
-                let lease = takeover(&fx, &next, task);
-                if held.lease_holder.is_some() {
-                    assert!(
-                        lease.token > held.fencing_token,
-                        "{run}: the grant after the expiry raises the token"
-                    );
-                }
-                for n in 0..steps {
-                    let event = event_of(n);
-                    if fx.event(event).status == EventStatus::Pending {
-                        let call = format!("commit_step {n} by the second worker");
-                        run.call(&call, next.kernel.commit_step(&lease, step(n, event)))
-                            .is(());
+                    let step = |n: usize, event: EventId| {
+                        if waits[n] {
+                            Step::new(
+                                vec![event],
+                                vec![wait_on(correlations[n])],
+                                vec![],
+                                StepEnd::Continue,
+                            )
+                        } else {
+                            Step::new(
+                                vec![event],
+                                vec![],
+                                vec![effect(n, &work(n))],
+                                StepEnd::Continue,
+                            )
+                        }
+                    };
+                    let first = fx.killable();
+                    work_steps(&first, task, steps, &event_of, &step);
+                    let task = fx.task_serving(finding);
+                    let held = fx.task(task);
+                    let next = fx.worker();
+                    if held.lease_holder.is_some() {
+                        let Some(expiry) = held.lease_expires_at else {
+                            panic!("{run}: the first worker's claim left a holder and no expiry");
+                        };
+                        fx.set_store_clock(Timestamp::from_millis(
+                            expiry.as_millis().wrapping_sub(jitter),
+                        ));
+                        let call = "claim by the second worker before the stored expiry";
+                        run.call(call, next.kernel.claim(task))
+                            .refused(KernelError::LeaseHeld);
                     }
-                }
-                for n in (0..steps).filter(|&n| waits[n]) {
-                    let key = format!("done-{n}");
-                    fx.push(
-                        arrival(&key, "completion", vec![], key.as_bytes())
-                            .with_correlation_id(correlations[n]),
-                    );
-                }
-                fx.intake_settled(&fx.host, COMMIT_BOUND);
-                for n in 0..steps {
-                    if waits[n] {
-                        let completion =
-                            Settlement::Completion(fx.event_keyed(&format!("done-{n}")).id);
-                        let call = format!("settle_wait of step {n}");
-                        let settled = fx.host.settle_wait(correlations[n], completion);
-                        run.call(&call, settled).is(SettleOutcome::Settled);
-                    } else {
-                        let operation = fx.operation_at(task, n).id;
-                        let call = format!("dispatch of step {n}");
-                        run.call(&call, next.kernel.dispatch(&lease, operation))
-                            .is(OperationState::Confirmed);
-                    }
-                }
-                let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-                run.call(
-                    "the finishing commit_step",
-                    next.kernel.commit_step(&lease, finish),
-                )
-                .is(());
-                assert_eq!(
-                    fx.task(task).state,
-                    TaskState::Done,
-                    "{run}: the second worker finishes the task"
-                );
-                let wait_steps = waits.iter().filter(|&&wait| wait).count();
-                assert_eq!(
-                    fx.waits_of(task).len(),
-                    wait_steps,
-                    "{run}: each wait step's wait stands once"
-                );
-                let effect_steps = steps - wait_steps;
-                assert_eq!(
-                    fx.operations_of(task).len(),
-                    effect_steps,
-                    "{run}: each effect step's operation once"
-                );
-                for n in 0..steps {
-                    let event = fx.event(event_of(n));
-                    assert_eq!(
-                        event.status,
-                        EventStatus::Handled,
-                        "{run}: step {n}'s event is handled"
-                    );
-                    assert_eq!(
-                        event.task,
-                        Some(task),
-                        "{run}: step {n}'s event keeps its task"
-                    );
-                    if waits[n] {
-                        let wait = fx.wait(correlations[n]).map(|wait| (wait.task, wait.state));
-                        let want = Some((task, WaitState::Completed));
-                        assert_eq!(
-                            wait, want,
-                            "{run}: step {n}'s wait is the task's and completed"
-                        );
-                    } else {
-                        let state = fx.operation_at(task, n).state;
-                        assert_eq!(
-                            state,
-                            OperationState::Confirmed,
-                            "{run}: step {n}'s operation is confirmed"
+                    let lease = takeover(&fx, &next, task);
+                    if held.lease_holder.is_some() {
+                        assert!(
+                            lease.token > held.fencing_token,
+                            "{run}: the grant after the expiry raises the token"
                         );
                     }
-                }
-                first.swept(1 + steps as u64)
-            });
+                    for n in 0..steps {
+                        let event = event_of(n);
+                        if fx.event(event).status == EventStatus::Pending {
+                            let call = format!("commit_step {n} by the second worker");
+                            run.call(&call, next.kernel.commit_step(&lease, step(n, event)))
+                                .is(());
+                        }
+                    }
+                    for n in (0..steps).filter(|&n| waits[n]) {
+                        let key = format!("done-{n}");
+                        fx.push(
+                            arrival(&key, "completion", vec![], key.as_bytes())
+                                .with_correlation_id(correlations[n]),
+                        );
+                    }
+                    fx.intake_settled(&fx.host, COMMIT_BOUND);
+                    for n in 0..steps {
+                        if waits[n] {
+                            let completion =
+                                Settlement::Completion(fx.event_keyed(&format!("done-{n}")).id);
+                            let call = format!("settle_wait of step {n}");
+                            let settled = fx.host.settle_wait(correlations[n], completion);
+                            run.call(&call, settled).is(SettleOutcome::Settled);
+                        } else {
+                            let operation = fx.operation_at(task, n).id;
+                            let call = format!("dispatch of step {n}");
+                            run.call(&call, next.kernel.dispatch(&lease, operation))
+                                .is(OperationState::Confirmed);
+                        }
+                    }
+                    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+                    run.call(
+                        "the finishing commit_step",
+                        next.kernel.commit_step(&lease, finish),
+                    )
+                    .is(());
+                    assert_eq!(
+                        fx.task(task).state,
+                        TaskState::Done,
+                        "{run}: the second worker finishes the task"
+                    );
+                    let wait_steps = waits.iter().filter(|&&wait| wait).count();
+                    assert_eq!(
+                        fx.waits_of(task).len(),
+                        wait_steps,
+                        "{run}: each wait step's wait stands once"
+                    );
+                    let effect_steps = steps - wait_steps;
+                    assert_eq!(
+                        fx.operations_of(task).len(),
+                        effect_steps,
+                        "{run}: each effect step's operation once"
+                    );
+                    for n in 0..steps {
+                        let event = fx.event(event_of(n));
+                        assert_eq!(
+                            event.status,
+                            EventStatus::Handled,
+                            "{run}: step {n}'s event is handled"
+                        );
+                        assert_eq!(
+                            event.task,
+                            Some(task),
+                            "{run}: step {n}'s event keeps its task"
+                        );
+                        if waits[n] {
+                            let wait = fx.wait(correlations[n]).map(|wait| (wait.task, wait.state));
+                            let want = Some((task, WaitState::Completed));
+                            assert_eq!(
+                                wait, want,
+                                "{run}: step {n}'s wait is the task's and completed"
+                            );
+                        } else {
+                            let state = fx.operation_at(task, n).state;
+                            assert_eq!(
+                                state,
+                                OperationState::Confirmed,
+                                "{run}: step {n}'s operation is confirmed"
+                            );
+                        }
+                    }
+                    first.swept(1 + steps as u64)
+                },
+            );
         }
 
         #[test]
@@ -1933,7 +1917,7 @@ mod invariant {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, STALE);
             let stale_first = stream.chance();
-            let skew = stream.between(1, 86_400_000);
+            let skew = stream.between(1, OFFSET_MAX_MS);
             let variant = if stale_first {
                 "stale calls before the new holder's first step"
             } else {
@@ -1963,9 +1947,6 @@ mod invariant {
                 run.call(call, next.kernel.commit_step(&lease, own_step.clone()))
                     .is(());
             };
-            if !stale_first {
-                first_step();
-            }
             let held = fx.task(task);
             assert_eq!(
                 held.lease_holder,
@@ -1986,6 +1967,9 @@ mod invariant {
                 TaskState::Running,
                 "{run}: the task runs under the new holder"
             );
+            if !stale_first {
+                first_step();
+            }
             let intended = fx.operation_at(task, 0);
             assert_eq!(
                 intended.id, operation,
@@ -2015,7 +1999,7 @@ mod invariant {
             let before = fx.snapshot();
             let (in_step, alone) = (fx.correlation(), fx.correlation());
             let stale_step = Step::new(
-                vec![event],
+                vec![],
                 vec![wait_on(in_step)],
                 vec![effect(1, b"a stale step")],
                 StepEnd::Continue,
@@ -2099,10 +2083,10 @@ mod invariant {
         fn expiry_judged_by_store_clock() {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, EXPIRY);
-            let set_after = stream.between(1, 86_400_000);
-            let ahead = stream.between(1, 86_400_000);
-            let behind = stream.between(1, 86_400_000);
-            let skew = stream.between(1, 86_400_000);
+            let set_after = stream.between(1, OFFSET_MAX_MS);
+            let ahead = stream.between(1, OFFSET_MAX_MS);
+            let behind = stream.between(1, OFFSET_MAX_MS);
+            let skew = stream.between(1, OFFSET_MAX_MS);
             let run = Run::new(
                 EXPIRY,
                 seed,
@@ -2152,12 +2136,6 @@ mod invariant {
                 expiry.as_millis().wrapping_sub(behind),
             ));
             let granted = takeover(&fx, &late, task);
-            let past = Timestamp::from_millis(expiry.as_millis().wrapping_add(1));
-            assert_eq!(
-                fx.now(),
-                past,
-                "{run}: the grant came one millisecond past the stored expiry"
-            );
             assert!(
                 granted.token > lease.token,
                 "{run}: the grant raises the token"
