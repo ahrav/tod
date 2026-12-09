@@ -1960,6 +1960,7 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
         put_all([&check_on_put])
             .check(check_on_put.key(), Expect::Absent)
             .check(held.key(), Expect::Version(1)),
+        fence(std::slice::from_ref(&check_on_put)).check(check_on_put.key(), Expect::Absent),
         put_all(mixed.iter().chain([&duplicate, &check_on_put, &twin])),
         put_each([&held, &held_again], Expect::Version(1)),
         put(&held, Expect::Version(1)).put(held_again.clone(), Expect::Absent),
