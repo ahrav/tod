@@ -605,7 +605,8 @@ impl Mint {
     /// Lists that repeat an entry out of sorted order expose a dropped entry, a changed order and a set.
     /// Texts at their length bound expose a cut text: those of 256 bytes hold ASCII alone, so they also
     /// hold 256 characters. Upper case and `É` expose case folding and a narrower character set. A space at
-    /// each end and a line break expose trimming and a text cut at a control character.
+    /// each end, a line break and, in the statement, a NUL expose trimming and a text cut at a control
+    /// character.
     fn record(&mut self, kind: RecordKind, full: bool) -> Record {
         let at = self.at;
         let (scope, compartment) = if full {
@@ -770,7 +771,7 @@ impl Mint {
                     self.subject().id,
                 );
                 let statement = if full {
-                    Self::long(" Statement \u{c9}\n ", Statement::MAX_LEN, Statement::new)
+                    Self::long(" Statement \u{c9}\n\0 ", Statement::MAX_LEN, Statement::new)
                 } else {
                     Self::label("conformance", Statement::new)
                 };

@@ -410,8 +410,9 @@ payload; one note source of every key kind; a scope of its own and a compartment
 the changed puts under `Version(1)`, which now also raise the schema version, each task, wait, operation, claim
 and link is put once more in every state or origin that its two fixtures leave out, and read back through get
 and scan, and a stale put conflicts in each; in each task state a fence on the task's token passes and one on
-the token beside it is refused. No fixture text holds a NUL character, so a store that cuts a text there passes;
-whether a later adapter must keep one is the lead's ruling.
+the token beside it is refused. The statement also holds a NUL character. By the lead's ruling an adapter keeps a record's bytes whole: the
+bounded text types accept a NUL, so a record with one is a valid record, and an adapter over a store that
+refuses NUL in a text column stores the text as bytes.
 The two fixtures of a kind set its optional fields together, so a store that changes a field only in a
 combination they leave out passes the suite.
 
