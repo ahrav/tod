@@ -219,8 +219,8 @@ stores comes from it. `get` returns the record under a key with its store versio
 records of one kind in key order. The three reads return their value or a `PortError`, since a real store's read
 can fail; `commit` returns its own result, `CommitError`, with `Conflict(key)`, `Fenced(task)`, `Invalid` and
 `Unavailable`, marked `#[non_exhaustive]`. Records cross the port as `Record`, one variant for each of the nine
-records and the two auxiliary ones, and `RecordKind` names the eleven kinds in `Key`'s order; both stay
-exhaustive. The store version rides in `Versioned`, read by `record()` and `version()`, so the sealed structs
+records and the two auxiliary ones, and `RecordKind` names the eleven kinds in `Key`'s order, listed in
+`RecordKind::ALL`; both stay exhaustive. The store version rides in `Versioned`, read by `record()` and `version()`, so the sealed structs
 carry no store field.
 
 A `Transaction` is built from `Transaction::new()` by `check(key, expect)`, `fence(task, token)` and
@@ -229,7 +229,8 @@ its key from its record. One commit judges every guard and put against the state
 transaction is `Invalid`; then the guards in list order, then each put's expectation in list order; the first
 failure is the result and nothing applies. `Expect::Absent` holds for an empty key and `Expect::Version(n)` for a
 key at version `n`; a `Fence` holds when the task exists and its `fencing_token` equals the token. A put under
-`Absent` stores version 1 and under `Version(n)` version `n + 1`. `Transaction::is_valid` refuses more than
+`Absent` stores version 1 and under `Version(n)` version `n + 1`; `Expect::next` gives that version, and a put
+under `Version(u64::MAX)` conflicts, so a version always rises. `Transaction::is_valid` refuses more than
 `TRANSACTION_BOUND` (64) guards and puts together, two puts on one key and a check on a key the same transaction
 puts, and an adapter calls it rather than restating the rule. Validity is judged first because an invalid
 transaction has no meaning to judge, which makes the result of every transaction one value.
@@ -251,7 +252,8 @@ counter. `kill_after(n)` lets that handle's first `n` applied commits land and r
 what the crashed worker left. `commits()` counts only the commits the handle applied, so a conflicting, fenced,
 invalid or refused commit does not move it, and a clean run's count is the set of kill points a sweep walks.
 `killed()` turns true once the kill has refused a commit, so a case can tell a run the kill reached from one that
-ended first. The kill is judged before the transaction, as a crash before the commit is sent. The handles'
+ended first. Once killed, a handle refuses every commit, also after a later `kill_after` with a higher limit,
+because a crashed process does not come back. The kill is judged before the transaction, as a crash before the commit is sent. The handles'
 counters stand in the same lock as the rows, so a commit and its count change together. What the control leaves
 out: a torn write, a commit that applies and reports `Unavailable`, and a failed read.
 
@@ -259,8 +261,9 @@ out: a torn write, a commit that applies and reports `Unavailable`, and a failed
 
 The record store's suite is the public function `conformance(store, other, run)` in
 `crates/tod-core/src/ports/record_store.rs`. It takes the adapter as `&dyn RecordStore`, a second handle over the
-same records as `other`, and a `run` value from which, with the store's clock, it mints every key it writes, so it
-writes only under its own keys and reads a store that holds other records. It asserts the twelve rules of the port
+same records as `other`, and a `run` value (`u64`) from which, with the store's clock, it mints every key it writes:
+each id's 80 random bits hold `run` and a 16-bit counter, so two calls with different `run` values never share a
+key, and the suite reads a store that holds other records. It asserts the twelve rules of the port
 that its own methods can set up: empty reads; a put under `Absent`; a put under `Version`; a check guards a key
 it does not write; a failed guard applies nothing; mixed kinds land together; the fence passes the current token
 only; an unfenced put ignores the token; a scan returns one kind in key order; two handles share records; an
@@ -272,7 +275,8 @@ tests, with a fresh `run` value each call. The later port tickets follow the sam
 
 The suite panics at the first broken rule, with a message that names it, because it runs inside a test. It reads
 every value through the port and compares it with a value it wrote, and it asserts no detail of one adapter: a
-scan's other rows are held only to their kind and their key order.
+scan's other rows are held only to their kind and their key order. It writes one record of every kind, built by
+an exhaustive match on `RecordKind`, so a new kind fails to build until the suite writes it.
 
 ### The two list files keep one form
 

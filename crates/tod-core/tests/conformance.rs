@@ -12,8 +12,7 @@ mod conformance {
         #[test]
         fn in_memory() {
             let store = InMemoryRecordStore::new();
-            let kinds = [RecordKind::Scope, RecordKind::Task, RecordKind::Note];
-            for kind in kinds {
+            for kind in RecordKind::ALL {
                 assert_eq!(store.scan(kind), Ok(Vec::new()), "a new store scans empty");
             }
             store.set(Timestamp::from_millis(1_000));
@@ -102,12 +101,31 @@ mod conformance {
                 Ok(()),
                 "a second handle still commits"
             );
-            assert!(!observer.killed(), "the kill stays on its handle");
+            for draw in 20..23 {
+                assert_eq!(
+                    observer.commit(put(&subject(draw))),
+                    Ok(()),
+                    "a second handle commits past the killed handle's limit"
+                );
+            }
             assert_eq!(
-                worker.commit(put(&subject(14))),
-                Err(CommitError::Unavailable),
-                "refused for good"
+                (observer.commits(), observer.killed()),
+                (4, false),
+                "the kill stays on its handle"
             );
+            worker.kill_after(10);
+            let refusals = [
+                put(&subject(14)),
+                put(&after),
+                put(&refused).put(refused.clone(), Expect::Absent),
+            ];
+            for transaction in refusals {
+                assert_eq!(
+                    worker.commit(transaction),
+                    Err(CommitError::Unavailable),
+                    "a killed handle refuses every commit for good, a re-armed kill included"
+                );
+            }
             assert_eq!(worker.commits(), 2, "a refused commit is not counted");
 
             let first = observer.worker();
