@@ -35,7 +35,13 @@ impl Kernel {
     pub fn reconcile(&self, operation: OperationId) -> Result<OperationState, KernelError> {
         Err(KernelError::NotBuilt)
     }
+}
 
+#[expect(
+    unused_variables,
+    reason = "ask_person stays NotBuilt through the reference kernel and reads no parameter"
+)]
+impl Kernel {
     pub fn ask_person(
         &self,
         lease: &Lease,

@@ -461,19 +461,26 @@ of modules, so the wiring is named by its path and no port file changes.
   adapters with their controls. The store clock moves by the store's `advance` and `set`, each worker's clock by
   its own, so a test moves the store's clock apart from every worker's clock.
 - `Kernel { ports, worker }`, built by `Kernel::new(ports, worker)`, holds the ports of one worker and its
-  `WorkerId` and nothing else, so a handle has no place to keep a grant, a lease or a cursor between calls, and
-  two workers share the store and nothing else (I4, I6).
+  `WorkerId` and nothing else, so a handle has no place to keep a grant, a lease or a cursor between calls: each
+  verb reads authority from the store inside the call (I4, I6). Each worker has its own store handle, clock and
+  entropy stream; the record rows, the store clock, the blob store, the intake and the destination, with their
+  fault controls, are shared across the family.
 
 A worker's entropy stream is a function of the seed and the ordinal of its `worker()` call: the `n`-th call on
 any value built from one `new` (the first worker is ordinal 0) seeds SplitMix64 with `seed + n * S` modulo
 2^64, where `S` is SplitMix64's increment `g` times 2^32. The `j`-th state of stream `n` is then
 `seed + g * (n * 2^32 + j)`; `g` is odd, so multiplying by it is a bijection modulo 2^64, and two streams never
-share a state while each takes fewer than 2^32 steps (2^31 draws) and fewer than 2^32 workers exist. SplitMix64's
+share a state while each takes fewer than 2^32 steps (2^31 draws) and fewer than 2^32 calls of `worker()` have
+been made on the family, dropped workers counted. Past either bound two streams can meet; neither is checked,
+since reaching one takes 2^31 draws on one worker or 2^32 store handles. SplitMix64's
 output is a bijection of its state, and a minted id keeps the low 80 bits of a draw, the draw's second output
 whole among them, so two workers that mint in one millisecond mint different ids within those bounds, for
 certain. The wiring names the increment as `SPLIT_MIX_INCREMENT`, a copy of the one `InMemoryEntropy` adds, and a
-unit test ties the two: a seed two increments ahead gives the second draw of the first seed. The ordinals are counted on the shared
-family, so one seed and one order of `worker()` calls replay every worker's ids.
+unit test ties the two: a seed two increments ahead gives the second draw of the first seed. A second test pins
+the seed formula with the stride written out, for seeds 7 and `u64::MAX`, a worker's worker among them. The
+ordinals are counted on the shared family, so one seed and one order of `worker()` calls give every worker the
+same stream of draws; the same ids also need the same clock reading at each mint and the same order of draws,
+so a driver that replays ids makes its `worker()` calls from one thread in one order.
 
 ## Kernel verbs
 
@@ -504,17 +511,22 @@ changes by these directory names:
 The run-side verbs, the ones a model session's run calls, are `read`, `commit_step`, `run_tool`,
 `request_effect`, `register_wait` and `ask_person`; the other nine are the host's, which the host calls on an
 event, a deadline or a receipt. The run-side verbs other than `read` take the lease, and every commit they make
-carries its token; the host's verbs take none, so a receipt, a reconcile, a settlement, intake, `bind` and a
-cancel land whoever holds the task. A verb takes a lease by reference and a request by value, and a kernel
+carries its token. Of the host's verbs only `dispatch` takes a lease: it refuses a cancelled task first, then
+fences its dispatch mark, so a stale token returns `LeaseLost` before any destination call. The other eight take
+none, so a receipt, a reconcile, a settlement, intake, `bind`, a claim and a cancel land whoever holds the task. A verb takes a lease by reference and a request by value, and a kernel
 handle keeps nothing between calls. `read` returns the record without its store version, because the gate
 admits a record and the version is the store's concern.
 
-At M0 every body returns `KernelError::NotBuilt` and writes nothing; a unit test of `tod-kernel` calls all
-fifteen on the in-memory ports and finds the store empty, no commit counted and no send. The bodies read neither
-field of `Kernel` nor any parameter, so the struct carries `#[expect(dead_code)]` and each module's `impl` block
-`#[expect(unused_variables)]`, each with its reason. An `expect` warns once its lint no longer fires, so the
-reference kernel removes each one as its bodies read the fields and the parameters.
-`tod-kernel` depends on `tod-core` alone, and no file under `crates/tod-core/src/` names the kernel (C2).
+At M0 every body returns `KernelError::NotBuilt` and writes nothing. One unit test of `tod-kernel` calls
+`run_tool` and `ask_person`, which stay `NotBuilt` through the reference kernel, on fresh in-memory ports and
+finds the store empty with no commit counted (A6); a second calls the other thirteen, with one arrival pushed
+first, and finds the store empty, no commit counted, no send, the source unacknowledged and the arrival still
+readable. The reference kernel edits or retires the second as its bodies land. The bodies read neither field of
+`Kernel` nor any parameter, so the struct carries `#[expect(dead_code)]` and each module's `impl` block
+`#[expect(unused_variables)]`, each with its reason; `run_tool` and `ask_person` stand in `impl` blocks of their
+own, so the expectation of each other block lapses once the reference kernel's bodies read its parameters. An
+`expect` warns once its lint no longer fires, so the reference kernel removes each one as it lapses.
+`tod-kernel` depends on `tod-core` alone, and no file under `crates/tod-core/src/` names `tod_kernel` (C2).
 
 ### Six asserted refusals and `NotBuilt`
 
@@ -527,29 +539,52 @@ store that is unavailable, as additions. `KernelError` implements `Display` and 
 `NotBuilt` satisfies no assertion of the sealed file, which asserts exact refusals, so every case fails by an
 assertion at M0.
 
+Once built, each asserted refusal comes from these verbs, by decision 8 of the specification; the reference
+kernel may add variants of its own:
+
+- `NotBuilt`: every verb at M0; `run_tool` and `ask_person` through the reference kernel.
+- `Denied(Read)`: `read`, for a record whose compartment, or a cited source's, the actor's effective authority
+  lacks, for a chain past `NOTE_CHAIN_DEPTH` and for an input the gate cannot resolve. `Denied(Publish)`:
+  `dispatch`, when the publish set of the task's effective authority lacks the destination.
+- `LeaseLost`: `commit_step`, `register_wait`, `request_effect` and `dispatch`, from the store's `Fenced` result
+  alone.
+- `LeaseHeld`: `claim`, from a read that shows another worker's live lease; a lost claim race is read again.
+- `TaskCancelled`: `dispatch` on a cancelled task, before the fence is consulted.
+- `OutcomeUnknown`: `dispatch` on an operation already `Unknown`, which writes nothing and sends nothing. What
+  the call that first meets an unknown outcome returns is the reference kernel's choice; it stores `Unknown`.
+- `SourceUnreadable`: `intake`, when a read of the source fails; chunks committed earlier in the call stay.
+
 ### `bind` returns an optional task id
 
-The table of decision 8 gives `bind` a task id, and the text under it has an event that stays unbound: an event
-with a correlation id and no registered wait stays `Pending` and starts no task. `Option<TaskId>` states both:
-`Some` for the task the event is bound to, `None` for an event that stays unbound.
+The table of decision 8 gives `bind` a task id, and the text under it has an event that stays unbound. `bind`
+returns the task the event names; otherwise the task of the registered wait that carries the event's correlation
+id; otherwise, for an event with no correlation id, a new task. An event with a correlation id and no registered
+wait stays `Pending` and starts no task. `Option<TaskId>` states both: `Some` for the task the event is bound to,
+`None` for an event that stays unbound.
 
 ### The verbs' types are plain values in `tod_core::verbs`
 
 The request and outcome types stand in `crates/tod-core/src/verbs.rs`, declared in the crate root, since the
 kernel and every later crate build them and the sealed file reads them. Each is a plain struct or enum with
-public fields, as the records are; each struct has `new`, which takes every field in field order, `Lease`
-included, so the sealed file builds a value without a struct literal, and a field added later gets a default
-that `new` assigns. All derive `Debug`, `Clone`, `PartialEq` and `Eq`. `HealthState` and `SettleOutcome` carry
-`#[non_exhaustive]`; the others stay exhaustive.
+public fields, as the records are; each struct has `new`, `Lease` included, so the sealed file builds a value
+without a struct literal, and a field added later gets a default that `new` assigns. `new` takes every field in
+field order, except `IntakeHealth::new`, which takes `state`, `position` and `pending` and starts
+`checked_at`, `last_failure` and `oldest_pending_at` empty, as a record's constructor starts an `Option` field,
+so the producer sets those three by name and no two `Option<Timestamp>` arguments stand side by side. The
+constructors are plain functions, not `const fn`, as the records' are, so a later default may be a value that
+only a runtime call builds. All derive `Debug`, `Clone`, `PartialEq` and `Eq`. `HealthState` and `SettleOutcome`
+carry `#[non_exhaustive]`; the others stay exhaustive. The types carry no `schema_version`: `SchemaVersion`
+versions a stored record's form, and these values are call arguments and results that no store holds, as an
+`Arrival` is.
 
 | Type | Fields or variants |
 |---|---|
 | `Lease` | `task: TaskId`, `token: FencingToken`, `expires_at: Timestamp` |
 | `Step` | `handled: Vec<EventId>`, `waits: Vec<WaitRequest>`, `effects: Vec<EffectRequest>`, `then: StepEnd` |
 | `StepEnd` | `Continue`, `Park` (into `Waiting`), `Finish` (as `Done`) |
-| `WaitRequest` | `correlation_id`, `trigger`, `deadline: Timestamp`, `cancel_rule`, the `Wait` record's fields beyond the task |
+| `WaitRequest` | `correlation_id`, `trigger`, `deadline: Timestamp`, `cancel_rule`: the `Wait` fields the run supplies, without `task`, `state` and the common fields |
 | `Settlement` | `Completion(EventId)`, `Timeout` |
-| `SettleOutcome` | `Settled`, `AlreadySettled(WaitState)` with the stored state, `NotRegistered` |
+| `SettleOutcome` | `Settled`, `AlreadySettled(WaitState)` with the stored state, never `Open`, `NotRegistered` |
 | `ToolRequest` | `input: Vec<u8>` |
 | `EffectRequest` | `kind: EffectKind`, `destination: DestinationId`, `payload: Vec<u8>` |
 | `Question` | `text: Statement` |
@@ -558,20 +593,29 @@ that `new` assigns. All derive `Debug`, `Clone`, `PartialEq` and `Eq`. `HealthSt
 | `IntakeOutcome` | `stored: Vec<EventId>`, `duplicates: usize`, `position: Position` |
 
 `IntakeHealth` carries the five values of evidence of decision 8: the stored position, the store time of the last
-good check, the last failed read, the count of the source's pending events and the oldest `created_at` among them.
-`IntakeOutcome` lists the events one call stored, counts the deliveries it found already stored and gives the
-position its last commit stored. The two counts are `usize`, as `max`, the length of `stored` and the bounds are,
+good check, the last failed read, the count of the source's pending events and the oldest stored `created_at`
+among them. Its state is judged in this order: `Stale` when the store's clock is more than the cursor's
+`stale_after_ms` past the last good check, or past the cursor's `created_at` before any check; else `Unreadable`
+when a failure is stored; else `Busy` with pending events; else `Quiet`. Whether a failed attempt also counts as a
+sign of life, so a long outage reads `Unreadable`, is package 8's to fix. A `WaitRequest`'s `deadline` is a time
+of the store's clock, which judges the timeout; no time of a worker's `Clock` is stored.
+`IntakeOutcome` lists the events one call stored, counts in `duplicates` every delivery the call skipped as a
+repeat of an earlier delivery, in the same chunk or already committed, and gives the position its last commit
+stored. The two counts are `usize`, as `max`, the length of `stored` and the two count bounds are,
 so a case compares them with no conversion. `commit_step` returns `()`, as decision 8's table gives it: the ids of
 the waits and operations a step creates are read through the store, scanned by task. `Settlement` is the second
 input of `settle_wait`, a completion event or the deadline; the timeout is judged by the store's clock, so it
-carries no time. A `ToolRequest` carries the tool call as bytes in the runner's own encoding, as an arrival carries
-its payload, and a `Question` its text as a `Statement`, the core's bounded text of 4,096 bytes; both verbs stay
+carries no time. A `ToolRequest` carries the tool call as opaque bytes, as an arrival carries its payload; the
+package that builds `run_tool` and the `Runner` port fixes their encoding. A `Question` carries its text as a
+`Statement`, the core's bounded text of 4,096 bytes; both verbs stay
 `NotBuilt` through the reference kernel, and a later package that builds them adds the fields it needs with
 defaults.
 
 The module also holds two of the four bounds of decision 6, each a public constant the sealed file reads:
-`LEASE_TERM_MS` (30,000, the lease term in milliseconds of the store's clock) and `NOTE_CHAIN_DEPTH` (8, the
-citations a read follows from the note it reads). The other two stand with their ports, `TRANSACTION_BOUND` in
+`LEASE_TERM_MS` (30,000, the lease term in milliseconds of the store's clock) and `NOTE_CHAIN_DEPTH` (8, the most
+citations a read follows along any one chain from the note it reads; the read checks every source it reaches and
+denies a read that meets a longer chain). A unit test pins both values. The other two stand with their ports,
+`TRANSACTION_BOUND` in
 the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a count of milliseconds, as
 `SourceCursor.stale_after_ms` is, because every stored time is a `Timestamp` in milliseconds.
 

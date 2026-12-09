@@ -31,7 +31,13 @@ impl Kernel {
     pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
         Err(KernelError::NotBuilt)
     }
+}
 
+#[expect(
+    unused_variables,
+    reason = "run_tool stays NotBuilt through the reference kernel and reads no parameter"
+)]
+impl Kernel {
     pub fn run_tool(
         &self,
         lease: &Lease,

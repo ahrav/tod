@@ -1,7 +1,5 @@
 //! The kernel verbs take and return these types; `LEASE_TERM_MS` and `NOTE_CHAIN_DEPTH` bound a claim and a read.
-//!
-//! Each struct's `new` takes every field in field order, so a caller builds a value without a struct literal and
-//! a field added later gets a default that `new` assigns.
+//! Lease expiry and wait deadlines use the record store's clock.
 
 use crate::records::{
     CancelRule, CorrelationId, DestinationId, EffectKind, EventId, FencingToken, IntakeFailure,
@@ -11,7 +9,7 @@ use crate::records::{
 /// The length of a lease, in milliseconds of the record store's clock.
 pub const LEASE_TERM_MS: u64 = 30_000;
 
-/// The number of citations a read of a note follows from that note.
+/// `NOTE_CHAIN_DEPTH` limits citations per path from the requested note.
 pub const NOTE_CHAIN_DEPTH: usize = 8;
 
 /// The lease a claim grants on `task`, under fencing token `token`, until store time `expires_at`.
@@ -24,7 +22,7 @@ pub struct Lease {
 
 impl Lease {
     #[must_use]
-    pub const fn new(task: TaskId, token: FencingToken, expires_at: Timestamp) -> Self {
+    pub fn new(task: TaskId, token: FencingToken, expires_at: Timestamp) -> Self {
         Self {
             task,
             token,
@@ -43,7 +41,7 @@ pub struct Step {
 
 impl Step {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         handled: Vec<EventId>,
         waits: Vec<WaitRequest>,
         effects: Vec<EffectRequest>,
@@ -65,7 +63,8 @@ pub enum StepEnd {
     Finish,
 }
 
-/// A wait on the event that carries `correlation_id`; `deadline` specifies when the wait times out.
+/// `correlation_id` identifies the awaited event. The wait can time out once `RecordStore::now` reaches
+/// `deadline`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitRequest {
     pub correlation_id: CorrelationId,
@@ -76,7 +75,7 @@ pub struct WaitRequest {
 
 impl WaitRequest {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         correlation_id: CorrelationId,
         trigger: Trigger,
         deadline: Timestamp,
@@ -91,15 +90,13 @@ impl WaitRequest {
     }
 }
 
-/// `Timeout` denotes the expiry of the wait's deadline.
+/// `Timeout` can settle a wait when `RecordStore::now` reaches the wait's deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settlement {
     Completion(EventId),
     Timeout,
 }
 
-/// `Settled`: this call settled the wait. `AlreadySettled`: an earlier settlement stands, and the wait holds
-/// the returned state. A correlation id lookup miss yields `NotRegistered`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SettleOutcome {
@@ -115,7 +112,7 @@ pub struct ToolRequest {
 
 impl ToolRequest {
     #[must_use]
-    pub const fn new(input: Vec<u8>) -> Self {
+    pub fn new(input: Vec<u8>) -> Self {
         Self { input }
     }
 }
@@ -129,7 +126,7 @@ pub struct EffectRequest {
 
 impl EffectRequest {
     #[must_use]
-    pub const fn new(kind: EffectKind, destination: DestinationId, payload: Vec<u8>) -> Self {
+    pub fn new(kind: EffectKind, destination: DestinationId, payload: Vec<u8>) -> Self {
         Self {
             kind,
             destination,
@@ -145,7 +142,7 @@ pub struct Question {
 
 impl Question {
     #[must_use]
-    pub const fn new(text: Statement) -> Self {
+    pub fn new(text: Statement) -> Self {
         Self { text }
     }
 }
@@ -162,21 +159,14 @@ pub struct IntakeHealth {
 
 impl IntakeHealth {
     #[must_use]
-    pub const fn new(
-        state: HealthState,
-        position: Position,
-        checked_at: Option<Timestamp>,
-        last_failure: Option<IntakeFailure>,
-        pending: usize,
-        oldest_pending_at: Option<Timestamp>,
-    ) -> Self {
+    pub fn new(state: HealthState, position: Position, pending: usize) -> Self {
         Self {
             state,
             position,
-            checked_at,
-            last_failure,
+            checked_at: None,
+            last_failure: None,
             pending,
-            oldest_pending_at,
+            oldest_pending_at: None,
         }
     }
 }
@@ -199,11 +189,43 @@ pub struct IntakeOutcome {
 
 impl IntakeOutcome {
     #[must_use]
-    pub const fn new(stored: Vec<EventId>, duplicates: usize, position: Position) -> Self {
+    pub fn new(stored: Vec<EventId>, duplicates: usize, position: Position) -> Self {
         Self {
             stored,
             duplicates,
             position,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HealthState, IntakeHealth, LEASE_TERM_MS, NOTE_CHAIN_DEPTH};
+    use crate::records::Position;
+
+    #[test]
+    fn the_bounds_hold_the_specified_values() {
+        assert_eq!(
+            LEASE_TERM_MS, 30_000,
+            "30 seconds in store-clock milliseconds"
+        );
+        assert_eq!(NOTE_CHAIN_DEPTH, 8, "8 citations along one chain");
+    }
+
+    #[test]
+    fn intake_health_starts_without_optional_evidence() {
+        let health = IntakeHealth::new(HealthState::Busy, Position::START, 2);
+        assert_eq!(
+            (health.state, health.position, health.pending),
+            (HealthState::Busy, Position::START, 2)
+        );
+        assert_eq!(
+            (
+                health.checked_at,
+                health.last_failure,
+                health.oldest_pending_at
+            ),
+            (None, None, None)
+        );
     }
 }
