@@ -577,6 +577,50 @@ the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a 
 
 ## Invariant tests
 
+### One sealed file tests against the contract alone
+
+`crates/tod-core/tests/invariants.rs` holds every invariant case, each named under `invariant::i1::` to
+`invariant::i6::`, and it is the one file of the workspace that matches `crates/*/tests/invariants*.rs` or
+`tests/invariants*.rs`. The campaign seals its digest, and the next milestone needs it to pass as sealed, so it
+states the contract and nothing beyond it. It names a closed list: `InMemoryPorts` and its controls, `Kernel` and
+its verbs, the record store's `Key`, `Record`, `RecordKind`, `Transaction` and `Expect`, the constructors of the
+records it may build (scopes, source cursors, subjects, arrivals), the `Authority` builders, the request and
+outcome types, the four bound constants and six refusals of `KernelError`. It builds no event, wait, operation or
+task; tasks come from `intake` and `bind`. It writes no struct literal of a workspace type, reads no `.0`,
+matches no `#[non_exhaustive]` enum and reads the other enums by `==`, `matches!` or a partial match, so a field,
+a variant or a port method added later leaves it compiling.
+
+Every assertion on stored state reads through an observer store handle that the run leaves alive, the
+destination's `writes`, `sends` and `lookup`, the intake's `acked` and `delivered_through`, and the blob store's
+`get`; expected values are written in the file. Each verb result is asserted where the call is made, through one
+helper, `Call`, whose message names the case, the seed, the run and the call, and a refusal is asserted by its
+exact variant, so `NotBuilt` meets no assertion and every case fails at its first verb call at M0. `intake` is
+judged against what each call consumed, read through `delivered_through`: one stored event for each delivery key
+the call consumed that no earlier event holds, and every other delivery it consumed counted as a duplicate.
+
+`tod-core` takes `tod-kernel` as a dev-dependency, a dev-dependency cycle that cargo permits, and only files
+under `crates/tod-core/tests/` name `tod_kernel`.
+
+### The seed and the kill sweep
+
+`TOD_SEED` is a decimal unsigned 64-bit value, 0 when unset; a set value that does not parse fails every case.
+Each case draws its whole schedule, before its first run, from SplitMix64 started at the seed XOR the FNV-1a hash
+of a label written in the case, with wrapping arithmetic, so a failure replays from the seed and the case name
+alone and a case gives the same result under any filter. No schedule decision reads the entropy port, a minted id
+or a clock. Each run builds fresh in-memory ports from the seed; fixture writes and setup verbs go through the
+first handle and a kernel over it, which the run keeps alive.
+
+A kill case runs once clean to count the commits `n` of its killable worker, then once for each kill point `k` in
+`0..n`, for every seed: the seed varies the workload and leaves the kill points whole. The clean run asserts every
+verb result, its end state and at least one commit for each writing verb call. In a kill run the killable
+worker's store handle refuses every commit after its first `k`; the worker stops at its first error, its results
+stand unasserted, and the sweep asserts that the kill refused a commit. The case then chooses its branch from
+what the observer reads and hands a fresh worker with a fresh kernel only ids the observer read. A kill run's end
+state is compared by fixture keys with values written in the file. Every takeover goes through one helper: where
+the task has a holder, the store's clock moves one millisecond past the stored expiry, and the successor claims.
+The sweep covers every commit boundary the store's kill models, and choosing the branch by observation keeps the
+file independent of how many commits a kernel makes.
+
 ### A new gate starts in observe mode
 
 `.config/nextest.toml` sets `default-filter = 'not binary_id(=tod-core::invariants)'` under `[profile.default]`,

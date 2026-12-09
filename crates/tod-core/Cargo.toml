@@ -10,3 +10,6 @@ layer = "core"
 
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
+
+[dev-dependencies]
+tod-kernel = { path = "../tod-kernel" }
