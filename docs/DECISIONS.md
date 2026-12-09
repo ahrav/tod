@@ -441,6 +441,38 @@ commits, changes under review and reviews; of build, seed, invariant and artifac
 A provisional port joins the wiring when a verb first calls it. This entry names all nineteen, so the ticket that
 adds the thirteen adds their files and cases and no entry.
 
+### The wiring is three types
+
+The wiring stands in `crates/tod-core/src/ports/wiring.rs`, named as `tod_core::ports::wiring`, and the kernel's
+handle in `tod-kernel`; `ports/mod.rs` gains the line `pub mod wiring;` in its alphabetical place and stays a list
+of modules, so the wiring is named by its path and no port file changes.
+
+- `Ports` is a plain struct with one public `Arc<dyn Trait>` field for each of the six called ports, named by the
+  port key (`record_store`, `blob_store`, `clock`, `entropy`, `intake`, `destination`). It derives `Clone` and is
+  not `#[non_exhaustive]`, so a crate outside the core, such as the simulation rig, builds a `Ports` value from
+  six trait objects of its own, each wrapping an adapter. A provisional port takes a field when a verb first
+  calls it.
+- `InMemoryPorts::new(seed)` builds the six in-memory adapters of a first worker over one fresh store: a
+  store, a blob store, an intake and a destination that its workers share, and the worker's own clock, reading
+  0, and the entropy stream of `seed`. `worker()` builds a further worker over the same rows, store clock, blob
+  store, intake and destination, with a further store handle (`InMemoryRecordStore::worker`, so its own commit
+  counter and kill control), a clock of its own reading 0 and an entropy stream of its own. `ports()` hands out
+  the worker's `Ports`, and `record_store()`, `clock()`, `intake()` and `destination()` give the concrete
+  adapters with their controls. The store clock moves by the store's `advance` and `set`, each worker's clock by
+  its own, so a test moves the store's clock apart from every worker's clock.
+- `Kernel { ports, worker }`, built by `Kernel::new(ports, worker)`, holds the ports of one worker and its
+  `WorkerId` and nothing else, so a handle has no place to keep a grant, a lease or a cursor between calls, and
+  two workers share the store and nothing else (I4, I6).
+
+A worker's entropy stream is a function of the seed and the ordinal of its `worker()` call: the `n`-th call on
+any value built from one `new` (the first worker is ordinal 0) seeds SplitMix64 with `seed + n * S` modulo
+2^64, where `S` is SplitMix64's increment `g` times 2^32. The `j`-th state of stream `n` is then
+`seed + g * (n * 2^32 + j)`; `g` is odd, so multiplying by it is a bijection modulo 2^64, and two streams never
+share a state while each takes fewer than 2^32 steps (2^31 draws) and fewer than 2^32 workers exist. SplitMix64's
+output is a bijection of its state, and a minted id keeps the low 64 bits of a draw, so two workers that mint in
+one millisecond mint different ids within those bounds, for certain. The ordinals are counted on the shared
+family, so one seed and one order of `worker()` calls replay every worker's ids.
+
 ## Kernel verbs
 
 ## Invariant tests
