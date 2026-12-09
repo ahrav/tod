@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::PortError;
 use crate::records::{
-    Claim, Event, FencingToken, Key, Link, Note, Operation, Scope, SourceCursor, Subject, Task,
-    TaskId, Timestamp, TraceEntry, Wait,
+    Authority, Budget, Claim, CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, Event,
+    EventId, EventKind, FencingToken, Key, Link, Note, Operation, Scope, ScopeId, Serves,
+    SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task, TaskId, Timestamp, TraceEntry,
+    Wait,
 };
 
 /// The most guards and puts that one transaction holds, counted together.
@@ -445,4 +447,599 @@ fn judge(
         versions.push(put.expect.next());
     }
     Ok(versions)
+}
+
+/// `other` is a second handle over the same records as `store`. The suite panics at the first broken rule. It
+/// writes only under keys it mints from `store`'s clock and `run`, so a caller over a shared store passes a
+/// fresh `run` for each call.
+pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u128) {
+    let mut mint = Mint::new(store, run);
+    empty_reads(store, &mut mint);
+    put_under_absent(store, &mut mint);
+    put_under_version(store, &mut mint);
+    check_guards_a_key_it_does_not_write(store, &mut mint);
+    failed_guard_applies_nothing(store, &mut mint);
+    mixed_kinds_land_together(store, &mut mint);
+    fence_passes_the_current_token_only(store, &mut mint);
+    unfenced_put_ignores_the_token(store, &mut mint);
+    scan_returns_one_kind_in_key_order(store, &mut mint);
+    two_handles_share_records(store, other, &mut mint);
+    invalid_transaction_is_refused(store, &mut mint);
+    now_never_goes_back(store, other);
+}
+
+const KINDS: [RecordKind; 11] = [
+    RecordKind::Scope,
+    RecordKind::Event,
+    RecordKind::Task,
+    RecordKind::Wait,
+    RecordKind::Operation,
+    RecordKind::TraceEntry,
+    RecordKind::Subject,
+    RecordKind::Link,
+    RecordKind::Claim,
+    RecordKind::SourceCursor,
+    RecordKind::Note,
+];
+
+struct Mint {
+    at: Timestamp,
+    run: u128,
+    draws: u128,
+    scope: ScopeId,
+}
+
+impl Mint {
+    fn new(store: &dyn RecordStore, run: u128) -> Self {
+        let at = store.now().expect("now answers");
+        let scope = ScopeId::mint(at, run << 32);
+        Self {
+            at,
+            run,
+            draws: 0,
+            scope,
+        }
+    }
+
+    fn draw(&mut self) -> u128 {
+        self.draws += 1;
+        (self.run << 32) | self.draws
+    }
+
+    fn scope(&mut self) -> Scope {
+        let id = ScopeId::mint(self.at, self.draw());
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        Scope::new(
+            id,
+            Authority::empty(),
+            budget,
+            CompartmentId::of(id),
+            self.at,
+        )
+    }
+
+    fn task(&mut self) -> Task {
+        let id = TaskId::mint(self.at, self.draw());
+        Task::new(
+            id,
+            Serves::Goal,
+            self.scope,
+            CompartmentId::of(self.scope),
+            self.at,
+        )
+    }
+
+    fn subject(&mut self) -> Subject {
+        let id = SubjectId::mint(self.at, self.draw());
+        let kind = SubjectKind::new("finding").expect("a valid label");
+        Subject::new(id, kind, self.scope, CompartmentId::of(self.scope), self.at)
+    }
+
+    fn event(&mut self) -> Event {
+        let id = EventId::mint(self.at, self.draw());
+        let source = SourceId::new("conformance").expect("a valid source");
+        let key = DeliveryKey::new(&format!("{id:?}")).expect("a valid key");
+        let kind = EventKind::new("conformance").expect("a valid label");
+        let compartment = CompartmentId::of(self.scope);
+        let payload = ContentHash::of(b"conformance");
+        let delivery = DeliveryId::new(source, key);
+        Event::new(
+            id,
+            delivery,
+            kind,
+            payload,
+            self.scope,
+            compartment,
+            self.at,
+        )
+    }
+}
+
+fn get(store: &dyn RecordStore, key: &Key) -> Option<Versioned> {
+    store.get(key).expect("get answers")
+}
+
+fn scan(store: &dyn RecordStore, kind: RecordKind) -> Vec<Versioned> {
+    store.scan(kind).expect("scan answers")
+}
+
+fn stored(record: &Record, version: u64) -> Option<Versioned> {
+    Some(Versioned::new(record.clone(), version))
+}
+
+fn put_new(store: &dyn RecordStore, record: &Record) {
+    let transaction = Transaction::new().put(record.clone(), Expect::Absent);
+    assert_eq!(
+        store.commit(transaction),
+        Ok(()),
+        "a put under Absent lands"
+    );
+}
+
+fn token(value: u64) -> FencingToken {
+    FencingToken::new(value).expect("a valid token")
+}
+
+fn empty_reads(store: &dyn RecordStore, mint: &mut Mint) {
+    let key = Record::Task(mint.task()).key();
+    assert_eq!(
+        get(store, &key),
+        None,
+        "empty reads: a minted key holds nothing"
+    );
+    for kind in KINDS {
+        let rows = scan(store, kind);
+        assert!(
+            rows.iter().all(|row| row.record().key() != key),
+            "empty reads: no scan returns a minted key"
+        );
+    }
+}
+
+fn put_under_absent(store: &dyn RecordStore, mint: &mut Mint) {
+    let task = Record::Task(mint.task());
+    put_new(store, &task);
+    assert_eq!(
+        get(store, &task.key()),
+        stored(&task, 1),
+        "Absent stores version 1"
+    );
+    let mut again = task.clone();
+    if let Record::Task(record) = &mut again {
+        record.fencing_token = token(4);
+    }
+    let transaction = Transaction::new().put(again, Expect::Absent);
+    assert_eq!(
+        store.commit(transaction),
+        Err(CommitError::Conflict(task.key())),
+        "Absent conflicts on a held key"
+    );
+    assert_eq!(
+        get(store, &task.key()),
+        stored(&task, 1),
+        "a conflict changes nothing"
+    );
+}
+
+fn put_under_version(store: &dyn RecordStore, mint: &mut Mint) {
+    let first = mint.task();
+    let key = Record::Task(first.clone()).key();
+    put_new(store, &Record::Task(first.clone()));
+    let mut second = first.clone();
+    second.fencing_token = token(1);
+    let second = Record::Task(second);
+    let transaction = Transaction::new().put(second.clone(), Expect::Version(1));
+    assert_eq!(
+        store.commit(transaction),
+        Ok(()),
+        "Version(1) lands on version 1"
+    );
+    assert_eq!(
+        get(store, &key),
+        stored(&second, 2),
+        "Version(n) stores n + 1"
+    );
+    for stale in [Expect::Version(1), Expect::Version(3), Expect::Absent] {
+        let transaction = Transaction::new().put(Record::Task(first.clone()), stale);
+        assert_eq!(
+            store.commit(transaction),
+            Err(CommitError::Conflict(key.clone())),
+            "{stale:?} conflicts on version 2"
+        );
+    }
+    assert_eq!(
+        get(store, &key),
+        stored(&second, 2),
+        "a conflict changes nothing"
+    );
+    let absent = Record::Task(mint.task());
+    let transaction = Transaction::new().put(absent.clone(), Expect::Version(1));
+    assert_eq!(
+        store.commit(transaction),
+        Err(CommitError::Conflict(absent.key())),
+        "Version(n) conflicts on an absent key"
+    );
+    assert_eq!(get(store, &absent.key()), None, "a conflict writes nothing");
+}
+
+fn check_guards_a_key_it_does_not_write(store: &dyn RecordStore, mint: &mut Mint) {
+    let checked = Record::Subject(mint.subject());
+    put_new(store, &checked);
+    let written = Record::Task(mint.task());
+    let transaction = Transaction::new()
+        .check(checked.key(), Expect::Version(1))
+        .check(Record::Task(mint.task()).key(), Expect::Absent)
+        .put(written.clone(), Expect::Absent);
+    assert_eq!(
+        store.commit(transaction),
+        Ok(()),
+        "passing checks let the put land"
+    );
+    assert_eq!(
+        get(store, &written.key()),
+        stored(&written, 1),
+        "the put landed"
+    );
+    assert_eq!(
+        get(store, &checked.key()),
+        stored(&checked, 1),
+        "a check writes nothing"
+    );
+    for failing in [Expect::Version(2), Expect::Absent] {
+        let refused = Record::Task(mint.task());
+        let transaction = Transaction::new()
+            .check(checked.key(), failing)
+            .put(refused.clone(), Expect::Absent);
+        assert_eq!(
+            store.commit(transaction),
+            Err(CommitError::Conflict(checked.key())),
+            "a check under {failing:?} fails on version 1"
+        );
+        assert_eq!(
+            get(store, &refused.key()),
+            None,
+            "a failed check stops the put"
+        );
+    }
+}
+
+fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
+    let held = Record::Task(mint.task());
+    put_new(store, &held);
+    let missing = mint.task().id;
+    let fresh = [Record::Subject(mint.subject()), Record::Task(mint.task())];
+    let with_puts = |transaction: Transaction| {
+        fresh.iter().fold(transaction, |transaction, record| {
+            transaction.put(record.clone(), Expect::Absent)
+        })
+    };
+    let cases = [
+        (
+            with_puts(Transaction::new()).check(held.key(), Expect::Version(2)),
+            CommitError::Conflict(held.key()),
+        ),
+        (
+            with_puts(Transaction::new()).put(held.clone(), Expect::Version(2)),
+            CommitError::Conflict(held.key()),
+        ),
+        (
+            with_puts(Transaction::new())
+                .fence(missing, FencingToken::INITIAL)
+                .check(held.key(), Expect::Absent),
+            CommitError::Fenced(missing),
+        ),
+        (
+            Transaction::new()
+                .put(held.clone(), Expect::Version(5))
+                .check(fresh[0].key(), Expect::Version(1)),
+            CommitError::Conflict(fresh[0].key()),
+        ),
+    ];
+    for (transaction, failure) in cases {
+        assert_eq!(
+            store.commit(transaction),
+            Err(failure.clone()),
+            "the first failure in guard order, then put order, is the result"
+        );
+        for record in &fresh {
+            assert_eq!(
+                get(store, &record.key()),
+                None,
+                "{failure:?} applies nothing"
+            );
+        }
+        assert_eq!(
+            get(store, &held.key()),
+            stored(&held, 1),
+            "{failure:?} applies nothing"
+        );
+    }
+}
+
+fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
+    let records = [
+        Record::Scope(mint.scope()),
+        Record::Event(mint.event()),
+        Record::Task(mint.task()),
+        Record::Subject(mint.subject()),
+    ];
+    let transaction = records
+        .iter()
+        .fold(Transaction::new(), |transaction, record| {
+            transaction.put(record.clone(), Expect::Absent)
+        });
+    assert_eq!(
+        store.commit(transaction),
+        Ok(()),
+        "puts of four kinds land together"
+    );
+    for record in &records {
+        assert_eq!(
+            get(store, &record.key()),
+            stored(record, 1),
+            "each kind landed"
+        );
+    }
+}
+
+fn fence_passes_the_current_token_only(store: &dyn RecordStore, mint: &mut Mint) {
+    let mut task = mint.task();
+    task.fencing_token = token(2);
+    let id = task.id;
+    put_new(store, &Record::Task(task.clone()));
+    let mut raised = task.clone();
+    raised.fencing_token = token(3);
+    let raised = Record::Task(raised);
+    for stale in [FencingToken::INITIAL, token(1), token(3)] {
+        let refused = Record::Subject(mint.subject());
+        let transaction = Transaction::new()
+            .fence(id, stale)
+            .put(refused.clone(), Expect::Absent);
+        assert_eq!(
+            store.commit(transaction),
+            Err(CommitError::Fenced(id)),
+            "the fence refuses token {stale:?} against token 2"
+        );
+        assert_eq!(
+            get(store, &refused.key()),
+            None,
+            "a failed fence applies nothing"
+        );
+    }
+    let absent = mint.task().id;
+    let transaction = Transaction::new().fence(absent, FencingToken::INITIAL);
+    assert_eq!(
+        store.commit(transaction),
+        Err(CommitError::Fenced(absent)),
+        "the fence refuses an absent task"
+    );
+    let written = Record::Subject(mint.subject());
+    let transaction = Transaction::new()
+        .fence(id, token(2))
+        .put(written.clone(), Expect::Absent)
+        .put(raised.clone(), Expect::Version(1));
+    assert_eq!(
+        store.commit(transaction),
+        Ok(()),
+        "the fence passes the current token"
+    );
+    assert_eq!(
+        get(store, &written.key()),
+        stored(&written, 1),
+        "the fenced put landed"
+    );
+    assert_eq!(
+        get(store, &raised.key()),
+        stored(&raised, 2),
+        "the token rose"
+    );
+    let transaction = Transaction::new().fence(id, token(2));
+    assert_eq!(
+        store.commit(transaction),
+        Err(CommitError::Fenced(id)),
+        "the fence judges the token stored before the commit"
+    );
+}
+
+fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
+    let mut task = mint.task();
+    task.fencing_token = token(6);
+    let task = Record::Task(task);
+    put_new(store, &task);
+    let mut lowered = task.clone();
+    if let Record::Task(record) = &mut lowered {
+        record.fencing_token = token(1);
+    }
+    let beside = Record::Subject(mint.subject());
+    let transaction = Transaction::new()
+        .put(lowered.clone(), Expect::Version(1))
+        .put(beside.clone(), Expect::Absent);
+    assert_eq!(
+        store.commit(transaction),
+        Ok(()),
+        "an unfenced put ignores the token"
+    );
+    assert_eq!(
+        get(store, &lowered.key()),
+        stored(&lowered, 2),
+        "the put landed"
+    );
+    assert_eq!(
+        get(store, &beside.key()),
+        stored(&beside, 1),
+        "the put landed"
+    );
+}
+
+fn scan_returns_one_kind_in_key_order(store: &dyn RecordStore, mint: &mut Mint) {
+    let mut subjects: Vec<Record> = (0..4).map(|_| Record::Subject(mint.subject())).collect();
+    subjects.reverse();
+    let task = Record::Task(mint.task());
+    let transaction = subjects
+        .iter()
+        .chain([&task])
+        .fold(Transaction::new(), |transaction, record| {
+            transaction.put(record.clone(), Expect::Absent)
+        });
+    assert_eq!(store.commit(transaction), Ok(()), "the scan's records land");
+    subjects.sort_by_key(Record::key);
+    let rows = scan(store, RecordKind::Subject);
+    assert!(
+        rows.iter()
+            .all(|row| row.record().kind() == RecordKind::Subject),
+        "a scan returns its kind only"
+    );
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0].record().key() < pair[1].record().key()),
+        "a scan returns rows in key order"
+    );
+    let own: Vec<Versioned> = rows
+        .into_iter()
+        .filter(|row| {
+            subjects
+                .iter()
+                .any(|record| record.key() == row.record().key())
+        })
+        .collect();
+    let expected: Vec<Versioned> = subjects
+        .iter()
+        .map(|record| Versioned::new(record.clone(), 1))
+        .collect();
+    assert_eq!(own, expected, "a scan returns every record of its kind");
+    let tasks = scan(store, RecordKind::Task);
+    assert!(
+        tasks.contains(&Versioned::new(task.clone(), 1)),
+        "the task scan holds the task"
+    );
+}
+
+fn two_handles_share_records(store: &dyn RecordStore, other: &dyn RecordStore, mint: &mut Mint) {
+    let first = Record::Task(mint.task());
+    put_new(store, &first);
+    assert_eq!(
+        get(other, &first.key()),
+        stored(&first, 1),
+        "the other handle reads it"
+    );
+    let second = Record::Subject(mint.subject());
+    put_new(other, &second);
+    assert_eq!(
+        get(store, &second.key()),
+        stored(&second, 1),
+        "the first handle reads it"
+    );
+    let transaction = Transaction::new().put(first.clone(), Expect::Absent);
+    assert_eq!(
+        other.commit(transaction),
+        Err(CommitError::Conflict(first.key())),
+        "the other handle conflicts on the first handle's write"
+    );
+    let transaction = Transaction::new().put(first.clone(), Expect::Version(1));
+    assert_eq!(
+        other.commit(transaction),
+        Ok(()),
+        "the other handle writes under the version"
+    );
+    assert_eq!(
+        get(store, &first.key()),
+        stored(&first, 2),
+        "the first handle reads version 2"
+    );
+    let other_rows = scan(other, RecordKind::Subject);
+    assert!(
+        other_rows.contains(&Versioned::new(second, 1)),
+        "the other handle scans the same records"
+    );
+}
+
+fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
+    let held = Record::Subject(mint.subject());
+    put_new(store, &held);
+    let puts = |count: usize, mint: &mut Mint| -> Vec<Record> {
+        (0..count)
+            .map(|_| Record::Subject(mint.subject()))
+            .collect()
+    };
+    let build = |guards: usize, records: &[Record]| {
+        let transaction = (0..guards).fold(Transaction::new(), |transaction, _| {
+            transaction.check(held.key(), Expect::Version(1))
+        });
+        records.iter().fold(transaction, |transaction, record| {
+            transaction.put(record.clone(), Expect::Absent)
+        })
+    };
+    let over = [
+        puts(TRANSACTION_BOUND + 1, mint),
+        puts(TRANSACTION_BOUND / 2, mint),
+    ];
+    let over_guards = [0, TRANSACTION_BOUND / 2 + 1];
+    for (records, guards) in over.iter().zip(over_guards) {
+        assert_eq!(
+            store.commit(build(guards, records)),
+            Err(CommitError::Invalid),
+            "more than the bound of guards and puts is invalid"
+        );
+        for record in records {
+            assert_eq!(
+                get(store, &record.key()),
+                None,
+                "an invalid transaction applies nothing"
+            );
+        }
+    }
+    let duplicate = Record::Subject(mint.subject());
+    let check_on_put = Record::Subject(mint.subject());
+    let invalid = [
+        Transaction::new()
+            .put(duplicate.clone(), Expect::Absent)
+            .put(duplicate.clone(), Expect::Absent),
+        Transaction::new()
+            .check(check_on_put.key(), Expect::Absent)
+            .put(check_on_put.clone(), Expect::Absent),
+        Transaction::new()
+            .check(held.key(), Expect::Absent)
+            .put(duplicate.clone(), Expect::Absent)
+            .put(duplicate.clone(), Expect::Absent),
+    ];
+    for transaction in invalid {
+        assert_eq!(
+            store.commit(transaction),
+            Err(CommitError::Invalid),
+            "two puts on one key, or a check on a put key, are invalid before any guard"
+        );
+    }
+    assert_eq!(
+        get(store, &duplicate.key()),
+        None,
+        "an invalid transaction applies nothing"
+    );
+    assert_eq!(
+        get(store, &check_on_put.key()),
+        None,
+        "an invalid transaction applies nothing"
+    );
+    let full = puts(TRANSACTION_BOUND - 1, mint);
+    assert_eq!(
+        store.commit(build(1, &full)),
+        Ok(()),
+        "exactly the bound of guards and puts lands"
+    );
+    for record in &full {
+        assert_eq!(
+            get(store, &record.key()),
+            stored(record, 1),
+            "the bound's puts landed"
+        );
+    }
+}
+
+fn now_never_goes_back(store: &dyn RecordStore, other: &dyn RecordStore) {
+    let first = store.now().expect("now answers");
+    let second = store.now().expect("now answers");
+    let third = other.now().expect("now answers");
+    let fourth = store.now().expect("now answers");
+    assert!(first <= second, "now never goes back");
+    assert!(second <= third, "now never goes back across handles");
+    assert!(third <= fourth, "now never goes back across handles");
 }
