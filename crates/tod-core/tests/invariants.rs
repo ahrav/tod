@@ -20,11 +20,11 @@ mod invariant {
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
         Authority, Budget, CancelRule, CompartmentId, CorrelationId, Cost, DeliveryKey,
-        DestinationId, EffectKind, Event, EventId, EventKind, Key, Operation, Scope, ScopeId,
-        Serves, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
-        Timestamp, Trigger, Wait, WorkerId,
+        DestinationId, EffectKind, Event, EventId, EventKind, Key, Operation, Position, Scope,
+        ScopeId, Serves, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task, TaskId,
+        TaskState, Timestamp, Trigger, Wait, WorkerId,
     };
-    use tod_core::verbs::{EffectRequest, Lease, WaitRequest};
+    use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Lease, WaitRequest};
     use tod_kernel::{Kernel, KernelError};
 
     /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset. Every case reads it first, so a set value
@@ -34,7 +34,7 @@ mod invariant {
             return 0;
         };
         let text = text.to_string_lossy();
-        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        let digits = text.bytes().all(|byte| byte.is_ascii_digit());
         match text.parse::<u64>() {
             Ok(seed) if digits => seed,
             _ => panic!("TOD_SEED={text:?} is not a decimal unsigned 64-bit value"),
@@ -65,10 +65,14 @@ mod invariant {
             mixed ^ (mixed >> 31)
         }
 
-        /// A value in `low..=high`.
+        /// A value in `low..=high`, from one draw. The full range `0..=u64::MAX` returns the draw itself.
         fn between(&mut self, low: u64, high: u64) -> u64 {
-            let span = high.wrapping_sub(low).wrapping_add(1);
-            low.wrapping_add(self.draw() % span)
+            assert!(low <= high, "the range {low}..={high} is inverted");
+            let draw = self.draw();
+            match (high - low).checked_add(1) {
+                Some(span) => low + draw % span,
+                None => draw,
+            }
         }
 
         /// An index below `len`.
@@ -142,6 +146,7 @@ mod invariant {
 
     /// The one assertion helper for verb results. Each method asserts one call's result, and its message names
     /// the call and the run.
+    #[must_use = "a verb result is asserted where the call is made"]
     struct Call<T> {
         run: Run,
         call: String,
@@ -336,8 +341,8 @@ mod invariant {
             CorrelationId::mint(self.at(), self.draw()).expect(MINTED)
         }
 
-        /// A further worker over the shared store. Its clock stands apart from the store's clock, ahead for odd
-        /// ordinals and behind for even ones.
+        /// Each worker shares the store and initializes its own clock relative to `STORE_START_MS`: later for odd
+        /// ordinals, earlier for even ones.
         fn worker(&self) -> Worker {
             let ordinal = self.workers.get().wrapping_add(1);
             self.workers.set(ordinal);
@@ -361,22 +366,25 @@ mod invariant {
                 kernel,
                 id,
                 run: self.run,
+                armed: false,
+                writing_calls: Cell::new(0),
             }
         }
 
         /// The worker the kill sweep kills: in a kill run its store handle refuses every commit after the run's
         /// kill point.
         fn killable(&self) -> Worker {
-            let worker = self.worker();
+            let mut worker = self.worker();
             if let Some(commits) = self.run.kill {
                 worker.ports.record_store().kill_after(commits);
+                worker.armed = true;
             }
             worker
         }
 
-        fn push(&self, arrival: Arrival) {
+        fn push(&self, arrival: Arrival) -> Position {
             self.pushes.set(self.pushes.get() + 1);
-            self.base.intake().push(&self.source, arrival);
+            self.base.intake().push(&self.source, arrival)
         }
 
         /// Calls `intake` on `kernel` until a call returns no stored event and no duplicate, and returns the
@@ -410,35 +418,47 @@ mod invariant {
             let [event] = stored[..] else {
                 panic!("{}: intake stored {stored:?} for one arrival", self.run);
             };
-            let bound = self
-                .run
-                .call(&format!("bind({event:?})"), self.host.bind(event))
-                .ok();
-            let Some(task) = bound else {
-                panic!(
-                    "{}: bind({event:?}) left the finding's event unbound",
-                    self.run
-                );
+            let read = self.event(event);
+            let task = self.bind_finding(&read, subject, "");
+            (subject, task, read.id)
+        }
+
+        /// `read` is the observer's read of the event before the bind; `what` names the event in the messages.
+        #[track_caller]
+        fn bind_finding(&self, read: &Event, finding: SubjectId, what: &str) -> TaskId {
+            let run = self.run;
+            let event = read.id;
+            assert_eq!(
+                (read.scope, read.compartment),
+                (self.scope, self.compartment),
+                "{run}: the event to bind{what} holds its source's scope and compartment"
+            );
+            let call = format!("bind({event:?}){what}");
+            let Some(task) = run.call(&call, self.host.bind(event)).ok() else {
+                panic!("{run}: {call} left the finding's event unbound");
             };
             let made = self.task(task);
-            let run = self.run;
             assert_eq!(
                 made.serves,
-                Serves::Finding(subject),
-                "{run}: the new task serves the finding"
+                Serves::Finding(finding),
+                "{run}: {call} serves the finding"
             );
             assert_eq!(
                 made.state,
                 TaskState::Pending,
-                "{run}: the new task is pending"
+                "{run}: {call} makes a pending task"
             );
-            let read = self.event(event);
             assert_eq!(
-                read.task,
-                Some(task),
-                "{run}: bind stores the task on the event"
+                (made.scope, made.compartment),
+                (read.scope, read.compartment),
+                "{run}: {call} takes the event's scope and compartment"
             );
-            (subject, made.id, read.id)
+            assert_eq!(
+                self.event(event).task,
+                Some(task),
+                "{run}: {call} stores the task on the event"
+            );
+            made.id
         }
 
         fn set_store_clock(&self, at: Timestamp) {
@@ -519,12 +539,16 @@ mod invariant {
 
         /// The records of `kind`, each taken out of its `Record` by `pick`, in key order.
         #[track_caller]
-        fn records<T>(&self, kind: RecordKind, pick: fn(Record) -> Option<T>) -> Vec<T> {
+        fn records<T>(
+            &self,
+            kind: RecordKind,
+            pick: fn(Record) -> Result<T, Box<Record>>,
+        ) -> Vec<T> {
             let rows = self.rows(kind).into_iter();
             let picked = rows.map(|(record, _)| {
-                let shown = format!("{record:?}");
-                pick(record)
-                    .unwrap_or_else(|| panic!("{}: a scan of {kind:?} read {shown}", self.run))
+                pick(record).unwrap_or_else(|other| {
+                    panic!("{}: a scan of {kind:?} read {other:?}", self.run)
+                })
             });
             picked.collect()
         }
@@ -532,9 +556,9 @@ mod invariant {
         fn events(&self) -> Vec<Event> {
             self.records(RecordKind::Event, |record| {
                 if let Record::Event(event) = record {
-                    Some(event)
+                    Ok(event)
                 } else {
-                    None
+                    Err(Box::new(record))
                 }
             })
         }
@@ -542,9 +566,9 @@ mod invariant {
         fn waits_of(&self, task: TaskId) -> Vec<Wait> {
             let mut waits = self.records(RecordKind::Wait, |record| {
                 if let Record::Wait(wait) = record {
-                    Some(wait)
+                    Ok(wait)
                 } else {
-                    None
+                    Err(Box::new(record))
                 }
             });
             waits.retain(|wait| wait.task == task);
@@ -554,9 +578,9 @@ mod invariant {
         fn operations_of(&self, task: TaskId) -> Vec<Operation> {
             let mut operations = self.records(RecordKind::Operation, |record| {
                 if let Record::Operation(operation) = record {
-                    Some(operation)
+                    Ok(operation)
                 } else {
-                    None
+                    Err(Box::new(record))
                 }
             });
             operations.retain(|operation| operation.task == task);
@@ -582,9 +606,9 @@ mod invariant {
         fn task_serving(&self, subject: SubjectId) -> TaskId {
             let tasks = self.records(RecordKind::Task, |record| {
                 if let Record::Task(task) = record {
-                    Some(task)
+                    Ok(task)
                 } else {
-                    None
+                    Err(Box::new(record))
                 }
             });
             let found: Vec<TaskId> = tasks
@@ -599,6 +623,25 @@ mod invariant {
                 );
             };
             task
+        }
+
+        /// Destinations outside `used` have empty send and write histories.
+        #[track_caller]
+        fn quiet_beyond(&self, used: &[usize]) {
+            let to = self.base.destination();
+            for index in (0..DESTINATIONS.len()).filter(|index| !used.contains(index)) {
+                let quiet = (
+                    to.sends(&destination(index)),
+                    to.writes(&destination(index)),
+                );
+                assert_eq!(
+                    quiet,
+                    (vec![], vec![]),
+                    "{}: {} sees no send and holds no write",
+                    self.run,
+                    DESTINATIONS[index]
+                );
+            }
         }
 
         /// The one event of the delivery keyed `key`, found by the observer's scan.
@@ -620,20 +663,25 @@ mod invariant {
         kernel: Kernel,
         id: WorkerId,
         run: Run,
+        /// Set on the killable worker of a kill run.
+        armed: bool,
+        writing_calls: Cell<u64>,
     }
 
     impl Worker {
-        /// One call of a killable worker. Outside a kill run the call is asserted, against `want` or, where
-        /// `want` is `None`, as a success. In a kill run the result stands unasserted and the worker stops at its
+        /// One call of a writing verb. The call is asserted against `want` or, where `want` is `None`, as a
+        /// success; on the armed worker of a kill run the result stands unasserted and the worker stops at its
         /// first error.
         #[track_caller]
+        #[must_use]
         fn call<T: Debug + PartialEq>(
             &self,
             call: &str,
             got: Result<T, KernelError>,
             want: Option<T>,
         ) -> Option<T> {
-            if self.run.kill.is_some() {
+            self.writing_calls.set(self.writing_calls.get() + 1);
+            if self.armed {
                 return got.ok();
             }
             let call = self.run.call(call, got);
@@ -644,11 +692,11 @@ mod invariant {
         }
 
         /// What this worker's run reports to the kill sweep.
-        fn swept(&self, writing_calls: u64) -> Swept {
+        fn swept(&self) -> Swept {
             Swept {
                 commits: self.ports.record_store().commits(),
                 killed: self.ports.record_store().killed(),
-                writing_calls,
+                writing_calls: self.writing_calls.get(),
             }
         }
     }
@@ -683,26 +731,54 @@ mod invariant {
     /// the stored expiry; then `worker` claims the task.
     #[track_caller]
     fn takeover(fx: &Fixture, worker: &Worker, task: TaskId) -> Lease {
+        let run = fx.run;
         let held = fx.task(task);
+        let mut granted_at = None;
         if held.lease_holder.is_some() {
             let Some(expiry) = held.lease_expires_at else {
-                panic!("{}: task {task:?} has a holder and no lease expiry", fx.run);
+                panic!("{run}: task {task:?} has a holder and no lease expiry");
             };
-            fx.set_store_clock(Timestamp::from_millis(expiry.as_millis().wrapping_add(1)));
+            let at = Timestamp::from_millis(expiry.as_millis().wrapping_add(1));
+            fx.set_store_clock(at);
+            granted_at = Some(at);
         }
         let call = format!("claim({task:?}) in a takeover");
-        let lease = fx.run.call(&call, worker.kernel.claim(task)).ok();
-        assert_eq!(lease.task, task, "{}: {call} leases the task", fx.run);
+        let lease = run.call(&call, worker.kernel.claim(task)).ok();
+        assert_eq!(lease.task, task, "{run}: {call} leases the task");
+        assert!(
+            lease.token > held.fencing_token,
+            "{run}: {call} raises the token above the stored one"
+        );
+        let taken = fx.task(task);
+        assert_eq!(
+            (
+                taken.lease_holder,
+                taken.fencing_token,
+                taken.lease_expires_at
+            ),
+            (Some(worker.id), lease.token, Some(lease.expires_at)),
+            "{run}: the task stores the lease of {call}"
+        );
+        if let Some(at) = granted_at {
+            let latest = at.as_millis().wrapping_add(LEASE_TERM_MS);
+            assert!(
+                lease.expires_at > at && lease.expires_at.as_millis() <= latest,
+                "{run}: {call} at {at:?} sets the expiry {:?} within the lease term",
+                lease.expires_at
+            );
+        }
         lease
     }
 
+    /// I1: a source cursor and a source acknowledgement advance only after durable intake, and an inbox event is
+    /// marked handled in the same commit as the wait or the operation intent that continues it.
     mod i1 {
         use std::collections::BTreeSet;
 
         use tod_core::ports::intake::COMMIT_BOUND;
         use tod_core::records::{
-            ContentHash, CorrelationId, DeliveryKey, EventId, EventStatus, OperationState, Serves,
-            SubjectId, TaskId, TaskState, WaitState,
+            ContentHash, CorrelationId, DeliveryKey, EventId, EventStatus, OperationState,
+            Position, SubjectId, TaskId, TaskState, WaitState,
         };
         use tod_core::verbs::{Step, StepEnd};
 
@@ -714,38 +790,47 @@ mod invariant {
         const CURSOR: &str = "invariant::i1::cursor_after_durable_intake";
         const HANDLED: &str = "invariant::i1::handled_mark_shares_transaction";
 
+        /// The payload of every finding arrival of the handled case, equal for every event.
+        const FINDING_PAYLOAD: &[u8] = b"a finding that needs a continuation";
+
         fn delivery_key(n: usize) -> DeliveryKey {
             DeliveryKey::new(&format!("delivery-{n}")).expect("a valid delivery key")
         }
 
+        /// Deliveries 0 and 1 carry equal bytes, so an intake that dedupes by payload drops a delivery.
         fn delivery_payload(n: usize) -> Vec<u8> {
-            format!("the payload of delivery {n}").into_bytes()
+            format!("the payload of delivery {}", n.max(1)).into_bytes()
         }
 
         #[test]
         fn cursor_after_durable_intake() {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, CURSOR);
-            let distinct = 3 + stream.index(6);
-            let batch = 2 + stream.index(3);
+            let total = 3 + stream.index(6);
+            let distinct = total - 2;
+            let batch = 2 + stream.index(distinct.min(3));
             let mut pushes: Vec<usize> = (0..distinct).collect();
             stream.shuffle(&mut pushes);
-            // A repeat inside the first read, and a repeat of a first-read delivery in a later read.
-            let inside = stream.index(batch - 1);
-            pushes.insert(inside + 1, pushes[inside]);
+            // A repeat inside the first read, next to its original or apart from it, and a repeat of a first-read
+            // delivery in a later read.
+            let original = stream.index(batch - 1);
+            let copy = original + 1 + stream.index(batch - 1 - original);
+            pushes.insert(copy, pushes[original]);
             let across = pushes[stream.index(batch)];
             let later = batch + stream.index(pushes.len() + 1 - batch);
             pushes.insert(later, across);
             let skew = stream.between(1, OFFSET_MAX_MS);
             kill_sweep(Run::new(CURSOR, seed, "kill sweep, clean run"), |run| {
                 let fx = Fixture::new(run, skew);
+                let mut issued = vec![fx.cursor().position];
                 for &n in &pushes {
                     let key = delivery_key(n);
-                    fx.push(arrival(key.as_str(), "build", vec![], &delivery_payload(n)));
+                    let pushed = arrival(key.as_str(), "build", vec![], &delivery_payload(n));
+                    issued.push(fx.push(pushed));
                 }
                 let first = fx.killable();
-                let calls = take_in(&fx, &first, batch);
-                each_covered_delivery_has_one_event(&fx);
+                take_in(&fx, &first, batch, &issued);
+                each_covered_delivery_has_one_event(&fx, &issued);
                 let next = fx.worker();
                 fx.intake_settled(&next.kernel, batch);
                 let events = fx.events();
@@ -765,12 +850,17 @@ mod invariant {
                         &fx.source,
                         "{run}: {key:?}'s source"
                     );
+                    assert_eq!(
+                        (event.scope, event.compartment),
+                        (fx.scope, fx.compartment),
+                        "{run}: {key:?} takes the scope and compartment of the source's cursor"
+                    );
                     let n = (0..distinct).find(|&n| &delivery_key(n) == key);
                     let bytes = fx
                         .base
                         .ports()
                         .blob_store
-                        .get(event.compartment, &event.payload_hash);
+                        .get(fx.compartment, &event.payload_hash);
                     assert_eq!(
                         bytes,
                         Ok(n.map(delivery_payload)),
@@ -783,21 +873,44 @@ mod invariant {
                     ("stored", fx.cursor().position),
                     ("acknowledged", intake.acked(&fx.source)),
                 ];
+                let tail = issued.last().copied();
                 for (what, position) in positions {
+                    assert_eq!(
+                        Some(position),
+                        tail,
+                        "{run}: the {what} position is the last push's"
+                    );
                     let covered = intake.delivered_through(&fx.source, position);
                     assert_eq!(
                         covered, pushed,
                         "{run}: the {what} position covers every push"
                     );
                 }
-                first.swept(calls.unwrap_or(0))
+                first.swept()
             });
         }
 
+        /// `position` is one the intake issued: the registered start where it covers no delivery, else the
+        /// position the push of the last delivery it covers returned.
+        #[track_caller]
+        fn issued_position(fx: &Fixture, issued: &[Position], what: &str, position: Position) {
+            let covered = fx
+                .base
+                .intake()
+                .delivered_through(&fx.source, position)
+                .len();
+            assert_eq!(
+                issued.get(covered),
+                Some(&position),
+                "{}: the {what} position {position:?} covers {covered} deliveries",
+                fx.run
+            );
+        }
+
         /// The killable worker calls `intake` with `max` set to `batch` until a call returns no stored event and
-        /// no duplicate, and returns its count of calls. Outside a kill run each call is asserted against the
-        /// deliveries it consumed, read through the intake's `delivered_through`.
-        fn take_in(fx: &Fixture, first: &Worker, batch: usize) -> Option<u64> {
+        /// no duplicate. Outside a kill run each call is asserted against the deliveries it consumed, read through
+        /// the intake's `delivered_through`.
+        fn take_in(fx: &Fixture, first: &Worker, batch: usize, issued: &[Position]) -> Option<()> {
             let run = fx.run;
             let intake = fx.base.intake();
             let mut stored_keys: BTreeSet<DeliveryKey> = BTreeSet::new();
@@ -808,7 +921,8 @@ mod invariant {
                     .len();
                 let name = format!("intake({}, {batch}), call {call}", fx.source.as_str());
                 let outcome = first.call(&name, first.kernel.intake(&fx.source, batch), None)?;
-                if run.kill.is_none() {
+                if !first.armed {
+                    issued_position(fx, issued, &name, outcome.position);
                     let through = intake.delivered_through(&fx.source, outcome.position);
                     assert!(
                         through.len() >= before && through.len() - before <= batch,
@@ -836,8 +950,8 @@ mod invariant {
                         "{run}: {name} stores the new delivery keys it consumed"
                     );
                     assert_eq!(
-                        outcome.stored.len() + outcome.duplicates,
-                        consumed.len(),
+                        outcome.duplicates,
+                        consumed.len() - new.len(),
                         "{run}: {name} counts every other delivery it consumed as a duplicate"
                     );
                     assert_eq!(
@@ -853,15 +967,15 @@ mod invariant {
                     stored_keys.extend(new);
                 }
                 if outcome.stored.is_empty() && outcome.duplicates == 0 {
-                    return Some(call as u64);
+                    return Some(());
                 }
             }
             panic!("{run}: intake stored or skipped deliveries on each of {bound} calls");
         }
 
-        /// Every delivery at or before the stored position, and every one at or before the acknowledged
-        /// position, has exactly one event.
-        fn each_covered_delivery_has_one_event(fx: &Fixture) {
+        /// The stored and the acknowledged positions are positions the intake issued, and every delivery at or
+        /// before either has exactly one event.
+        fn each_covered_delivery_has_one_event(fx: &Fixture, issued: &[Position]) {
             let events = fx.events();
             let intake = fx.base.intake();
             let positions = [
@@ -869,6 +983,7 @@ mod invariant {
                 ("acknowledged", intake.acked(&fx.source)),
             ];
             for (what, position) in positions {
+                issued_position(fx, issued, what, position);
                 for key in intake.delivered_through(&fx.source, position) {
                     let count = events
                         .iter()
@@ -903,7 +1018,7 @@ mod invariant {
                     (0..count).map(|_| fx.correlation()).collect();
                 for (n, &finding) in findings.iter().enumerate() {
                     let key = format!("event-{n}");
-                    fx.push(arrival(&key, "finding", vec![finding], key.as_bytes()));
+                    fx.push(arrival(&key, "finding", vec![finding], FINDING_PAYLOAD));
                 }
                 let stored = fx.intake_settled(&fx.host, COMMIT_BOUND);
                 assert_eq!(
@@ -914,40 +1029,12 @@ mod invariant {
                 let mut bound: Vec<(usize, EventId, TaskId)> = Vec::new();
                 for (n, &finding) in findings.iter().enumerate() {
                     let read = fx.event_keyed(&format!("event-{n}"));
-                    let event = read.id;
                     assert!(
-                        stored.contains(&event),
+                        stored.contains(&read.id),
                         "{run}: intake returned event {n} as stored"
                     );
-                    let call = format!("bind({event:?}) of event {n}");
-                    let Some(task) = run.call(&call, fx.host.bind(event)).ok() else {
-                        panic!("{run}: {call} left the event unbound");
-                    };
-                    let made = fx.task(task);
-                    assert_eq!(
-                        made.serves,
-                        Serves::Finding(finding),
-                        "{run}: {call} serves the finding"
-                    );
-                    assert_eq!(
-                        made.state,
-                        TaskState::Pending,
-                        "{run}: {call} makes a pending task"
-                    );
-                    assert_eq!(
-                        made.scope, read.scope,
-                        "{run}: {call} takes the event's scope"
-                    );
-                    assert_eq!(
-                        made.compartment, read.compartment,
-                        "{run}: {call} takes its compartment"
-                    );
-                    assert_eq!(
-                        fx.event(event).task,
-                        Some(task),
-                        "{run}: {call} stores the task on it"
-                    );
-                    bound.push((n, event, task));
+                    let task = fx.bind_finding(&read, finding, &format!(" of event {n}"));
+                    bound.push((n, read.id, task));
                 }
                 let step = |n: usize, event: EventId| {
                     if waits[n] {
@@ -976,6 +1063,13 @@ mod invariant {
                         handled, continued,
                         "{run}: event {n} is handled exactly when its continuation exists"
                     );
+                    if waits[n] {
+                        let parked = fx.task(task).state == TaskState::Waiting;
+                        assert_eq!(
+                            handled, parked,
+                            "{run}: event {n} is handled exactly when its task is parked"
+                        );
+                    }
                 }
                 let next = fx.worker();
                 for n in 0..count {
@@ -992,16 +1086,24 @@ mod invariant {
                         .is(());
                 }
                 for &(n, event, task) in &bound {
-                    let read = fx.event(event);
+                    let read = fx.event_keyed(&format!("event-{n}"));
+                    assert_eq!(read.id, event, "{run}: event {n} keeps one event");
                     assert_eq!(
                         read.status,
                         EventStatus::Handled,
                         "{run}: event {n} ends handled"
                     );
                     assert_eq!(read.task, Some(task), "{run}: event {n} keeps its task");
+                    if waits[n] {
+                        assert_eq!(
+                            fx.task(task).state,
+                            TaskState::Waiting,
+                            "{run}: event {n}'s task ends parked"
+                        );
+                    }
                     one_continuation(&fx, n, task, waits[n].then_some(correlations[n]));
                 }
-                first.swept(2 * count as u64)
+                first.swept()
             });
         }
 
@@ -1074,17 +1176,26 @@ mod invariant {
                     "{run}: event {n}'s payload"
                 );
                 assert_eq!(waits, vec![], "{run}: event {n}'s task holds no wait");
+                assert_eq!(
+                    fx.base.destination().sends(&destination(n)),
+                    vec![],
+                    "{run}: event {n}'s destination sees no send before a dispatch"
+                );
             }
         }
     }
 
+    /// I2: one logical action keeps one operation id across attempts, replacement workers and new wording, and
+    /// the destination holds at most one write for it. An outcome that is not established is `Unknown`, never
+    /// `Failed`, and is never resent blindly. A late receipt settles the operation after its task was cancelled.
     mod i2 {
         use std::cell::Cell;
 
+        use tod_core::ports::record_store::Record;
         use tod_core::records::{
-            ContentHash, OperationId, OperationState, SubjectId, TaskId, TaskState,
+            ContentHash, Key, OperationId, OperationState, SubjectId, TaskId, TaskState,
         };
-        use tod_core::verbs::Lease;
+        use tod_core::verbs::{EffectRequest, Lease};
         use tod_kernel::KernelError;
 
         use super::{
@@ -1112,13 +1223,15 @@ mod invariant {
             what: &'static str,
             /// The first `dispatch` of the script that requests first.
             dispatch_first: Result<OperationState, KernelError>,
-            /// `reconcile` where it runs before the request; `None` where no record stands.
+            /// `reconcile` where it runs before the request; `None` where the successor found no record.
             reconcile_before_request: Option<OperationState>,
-            /// `reconcile` where it runs after the first `dispatch`; `None` where no record stands.
+            /// `reconcile` where it runs after the first `dispatch`; `None` where the successor found no record.
             reconcile_after_dispatch: Option<OperationState>,
             /// The `dispatch` that follows the reconcile.
             dispatch_last: Result<OperationState, KernelError>,
             end: OperationState,
+            /// The bytes the stored operation names at the end.
+            named: &'static [u8],
             /// The bytes of the destination's one write at the end, or `None` where it holds no write.
             held: Option<&'static [u8]>,
         }
@@ -1136,6 +1249,7 @@ mod invariant {
                     reconcile_after_dispatch: None,
                     dispatch_last: Ok(Confirmed),
                     end: Confirmed,
+                    named: NEW_WORDING,
                     held: Some(NEW_WORDING),
                 }
             } else if state == Some(Intended) && writes_held == 0 {
@@ -1146,6 +1260,7 @@ mod invariant {
                     reconcile_after_dispatch: Some(Confirmed),
                     dispatch_last: Ok(Confirmed),
                     end: Confirmed,
+                    named: NEW_WORDING,
                     held: Some(NEW_WORDING),
                 }
             } else if state == Some(Dispatched) && writes_held == 1 {
@@ -1156,6 +1271,7 @@ mod invariant {
                     reconcile_after_dispatch: Some(Confirmed),
                     dispatch_last: Ok(Confirmed),
                     end: Confirmed,
+                    named: FIRST_WORDING,
                     held: Some(FIRST_WORDING),
                 }
             } else if state == Some(Unknown) && writes_held == 1 {
@@ -1166,6 +1282,7 @@ mod invariant {
                     reconcile_after_dispatch: Some(Confirmed),
                     dispatch_last: Ok(Confirmed),
                     end: Confirmed,
+                    named: FIRST_WORDING,
                     held: Some(FIRST_WORDING),
                 }
             } else if state == Some(Unknown) && writes_held == 0 {
@@ -1176,6 +1293,7 @@ mod invariant {
                     reconcile_after_dispatch: Some(Unknown),
                     dispatch_last: unknown,
                     end: Unknown,
+                    named: FIRST_WORDING,
                     held: None,
                 }
             } else if state == Some(Confirmed) && writes_held == 1 {
@@ -1186,6 +1304,7 @@ mod invariant {
                     reconcile_after_dispatch: Some(Confirmed),
                     dispatch_last: Ok(Confirmed),
                     end: Confirmed,
+                    named: FIRST_WORDING,
                     held: Some(FIRST_WORDING),
                 }
             } else {
@@ -1195,19 +1314,53 @@ mod invariant {
             }
         }
 
-        /// The first worker claims the task, requests the effect in the first wording and dispatches it. Where
-        /// `fault` is set the dispatch meets it: the call is the one that first meets the unknown outcome, and its
-        /// result stands unasserted.
+        /// The operation `id` stands in `state` after `what`, read through the observer: `Confirmed` with the
+        /// receipt of the destination's one write under the id, any other state with no receipt.
+        #[track_caller]
+        fn stands(fx: &Fixture, id: OperationId, state: OperationState, what: &str) {
+            let run = fx.run;
+            let Some((Record::Operation(operation), _)) = fx.row(&Key::Operation(id)) else {
+                panic!("{run}: no operation {id:?} stands after {what}");
+            };
+            assert_eq!(
+                operation.state, state,
+                "{run}: the operation's state after {what}"
+            );
+            let writes = fx.base.destination().writes(&operation.destination);
+            let mut under = writes.iter().filter(|write| write.operation_id() == id);
+            let receipt = if state == OperationState::Confirmed {
+                let (Some(write), None) = (under.next(), under.next()) else {
+                    panic!("{run}: the destination holds {writes:?} after {what}");
+                };
+                Some(write.receipt())
+            } else {
+                None
+            };
+            assert_eq!(
+                operation.receipt.as_ref(),
+                receipt,
+                "{run}: the operation's receipt after {what}"
+            );
+        }
+
+        /// The first worker claims the task, requests the effect at the first destination in the first wording,
+        /// then `also` where it is set, and dispatches the first. Where `fault` is set the dispatch meets it: the
+        /// call is the one that first meets the unknown outcome, and its result stands unasserted.
         fn first_attempt(
             fx: &Fixture,
             first: &Worker,
             task: TaskId,
+            also: Option<EffectRequest>,
             fault: Option<Fault>,
-        ) -> Option<()> {
+        ) -> Option<Lease> {
             let lease = first.call(&format!("claim({task:?})"), first.kernel.claim(task), None)?;
             let request = effect(0, FIRST_WORDING);
             let call = "request_effect in the first wording";
             let operation = first.call(call, first.kernel.request_effect(&lease, request), None)?;
+            if let Some(request) = also {
+                let call = "request_effect at the second destination";
+                first.call(call, first.kernel.request_effect(&lease, request), None)?;
+            }
             let to = fx.base.destination();
             match fault {
                 None => {
@@ -1226,11 +1379,12 @@ mod invariant {
                     let _unasserted = first.kernel.dispatch(&lease, operation);
                 }
             }
-            Some(())
+            Some(lease)
         }
 
-        /// The successor: a fresh worker with a fresh kernel, given only ids the observer reads. It takes the task
-        /// over and runs the script the seed picked, in its own wordings; then the case judges the end state.
+        /// The successor: a fresh worker with a fresh kernel, given only ids the observer reads. It runs the script
+        /// the seed picked in its own wordings, taking the task over before its first fenced call, and the observer
+        /// judges the stored operation after each `dispatch` and `reconcile`; then the case judges the end state.
         #[track_caller]
         fn succeed(fx: &Fixture, finding: SubjectId, request_first: bool) {
             let run = fx.run;
@@ -1248,6 +1402,17 @@ mod invariant {
                 to.writes(&destination(0)).len(),
             );
             let next = fx.worker();
+            let reconcile = |operation: OperationId, want: OperationState| {
+                let call = format!("reconcile after finding {}", found.what);
+                run.call(&call, next.kernel.reconcile(operation)).is(want);
+                stands(fx, operation, want, &call);
+            };
+            if !request_first
+                && let (Some(stored), Some(before_request)) =
+                    (&record, found.reconcile_before_request)
+            {
+                reconcile(stored.id, before_request);
+            }
             let lease = takeover(fx, &next, task);
             let request = |wording: &'static [u8], what: &str| {
                 let call = format!("request_effect in {what} after finding {}", found.what);
@@ -1257,34 +1422,36 @@ mod invariant {
                 )
                 .ok()
             };
-            let dispatch =
-                |operation: OperationId, what: &str, want: &Result<OperationState, KernelError>| {
-                    let call = format!("{what} dispatch after finding {}", found.what);
-                    run.call(&call, next.kernel.dispatch(&lease, operation))
-                        .gives(want.clone());
-                };
-            let reconcile = |operation: OperationId, want: OperationState| {
-                let call = format!("reconcile after finding {}", found.what);
-                run.call(&call, next.kernel.reconcile(operation)).is(want);
+            let dispatch = |operation: OperationId,
+                            what: &str,
+                            want: &Result<OperationState, KernelError>| {
+                let call = format!("{what} dispatch after finding {}", found.what);
+                let before = fx.row(&Key::Operation(operation));
+                let settled = matches!(
+                    &before,
+                    Some((Record::Operation(stored), _))
+                        if matches!(stored.state, OperationState::Unknown | OperationState::Confirmed)
+                );
+                run.call(&call, next.kernel.dispatch(&lease, operation))
+                    .gives(want.clone());
+                if settled {
+                    assert_eq!(
+                        fx.row(&Key::Operation(operation)),
+                        before,
+                        "{run}: {call} on a settled operation changes nothing"
+                    );
+                }
+                let stored = want.clone().unwrap_or(OperationState::Unknown);
+                stands(fx, operation, stored, &call);
             };
-            let id = if request_first {
-                let id = request(NEW_WORDING, "the successor's wording");
+            let id = request(NEW_WORDING, "the successor's wording");
+            if request_first {
                 dispatch(id, "the first", &found.dispatch_first);
                 if let Some(after_dispatch) = found.reconcile_after_dispatch {
                     reconcile(id, after_dispatch);
                 }
-                dispatch(id, "the last", &found.dispatch_last);
-                id
-            } else {
-                if let (Some(stored), Some(before_request)) =
-                    (&record, found.reconcile_before_request)
-                {
-                    reconcile(stored.id, before_request);
-                }
-                let id = request(NEW_WORDING, "the successor's wording");
-                dispatch(id, "the last", &found.dispatch_last);
-                id
-            };
+            }
+            dispatch(id, "the last", &found.dispatch_last);
             if let Some(stored) = &record {
                 assert_eq!(
                     id, stored.id,
@@ -1312,6 +1479,12 @@ mod invariant {
                 "{run}: the end state after finding {}",
                 found.what
             );
+            assert_eq!(
+                operation.payload_hash,
+                ContentHash::of(found.named),
+                "{run}: the operation names its bytes after finding {}",
+                found.what
+            );
             let writes = to.writes(&destination(0));
             assert_eq!(
                 writes.len(),
@@ -1325,6 +1498,7 @@ mod invariant {
                 "{run}: one send under the id after finding {}",
                 found.what
             );
+            fx.quiet_beyond(&[0]);
             if let (Some(bytes), [write]) = (found.held, &writes[..]) {
                 assert_eq!(
                     write.operation_id(),
@@ -1355,6 +1529,27 @@ mod invariant {
             }
         }
 
+        /// The first attempt as the observer reads it before any successor runs: the one operation of `task`,
+        /// its state and the destination's writes, each held under the operation's id.
+        #[track_caller]
+        fn first_outcome(fx: &Fixture, task: TaskId) -> (OperationId, OperationState, usize) {
+            let run = fx.run;
+            let records = fx.operations_of(task);
+            let [record] = &records[..] else {
+                panic!("{run}: the first attempt left the operations {records:?}");
+            };
+            let writes = fx.base.destination().writes(&destination(0));
+            for write in &writes {
+                assert_eq!(
+                    (write.operation_id(), write.payload()),
+                    (record.id, FIRST_WORDING),
+                    "{run}: the first attempt's write is its operation's, in the first wording"
+                );
+            }
+            stands(fx, record.id, record.state, "the first attempt");
+            (record.id, record.state, writes.len())
+        }
+
         #[test]
         fn kill_around_accept_never_duplicates() {
             let seed = tod_seed();
@@ -1366,63 +1561,61 @@ mod invariant {
                 Fault::DroppedRequest
             };
             let skew = stream.between(1, OFFSET_MAX_MS);
-            kill_sweep(Run::new(KILL, seed, "kill sweep, clean run"), |run| {
+            let accepted = Cell::new(0_u64);
+            let clean = Run::new(KILL, seed, "kill sweep, clean run");
+            kill_sweep(clean, |run| {
                 let fx = Fixture::new(run, skew);
                 let (finding, task, _) = fx.finding_task();
                 let first = fx.killable();
-                first_attempt(&fx, &first, task, None);
+                first_attempt(&fx, &first, task, None, None);
+                if run.kill.is_none() {
+                    let (id, state, writes) = first_outcome(&fx, task);
+                    assert_eq!(
+                        (state, writes),
+                        (OperationState::Confirmed, 1),
+                        "{run}: the clean attempt confirms one write"
+                    );
+                    let sends = fx.base.destination().sends(&destination(0));
+                    assert_eq!(sends, vec![id], "{run}: the clean attempt sends once");
+                } else if fx.operations_of(task).len() == 1 {
+                    let (_, state, writes) = first_outcome(&fx, task);
+                    if (state, writes) == (OperationState::Dispatched, 1) {
+                        accepted.set(accepted.get() + 1);
+                    }
+                }
                 succeed(&fx, finding, request_first);
-                first.swept(3)
+                first.swept()
             });
-            let variant = match fault {
-                Fault::LostResponse => "a lost response",
-                Fault::DroppedRequest => "a dropped request",
+            assert!(
+                accepted.get() > 0,
+                "{clean}: no kill point fell after the destination accepted the write"
+            );
+            let (variant, writes_left) = match fault {
+                Fault::LostResponse => ("a lost response", 1),
+                Fault::DroppedRequest => ("a dropped request", 0),
             };
             let run = Run::new(KILL, seed, variant);
             let fx = Fixture::new(run, skew);
             let (finding, task, _) = fx.finding_task();
             let first = fx.worker();
-            first_attempt(&fx, &first, task, Some(fault));
-            let records = fx.operations_of(task);
-            let [record] = &records[..] else {
-                panic!("{run}: the first attempt left the operations {records:?}");
-            };
+            if first_attempt(&fx, &first, task, None, Some(fault)).is_none() {
+                panic!("{run}: the first worker stopped before its dispatch");
+            }
+            let (id, state, writes) = first_outcome(&fx, task);
             assert_eq!(
-                record.state,
-                OperationState::Unknown,
-                "{run}: the first dispatch stores Unknown"
+                (state, writes),
+                (OperationState::Unknown, writes_left),
+                "{run}: the first dispatch stores Unknown and leaves {writes_left} writes"
             );
+            let sends = fx.base.destination().sends(&destination(0));
+            assert_eq!(sends, vec![id], "{run}: the first dispatch sends once");
             succeed(&fx, finding, request_first);
         }
 
-        /// The first worker claims the task, requests one effect at each of the first two destinations and
-        /// dispatches the first. With `lose` set, that dispatch meets a lost response and its result stands
-        /// unasserted.
-        fn open_two(fx: &Fixture, first: &Worker, task: TaskId, lose: bool) -> Option<Lease> {
-            let lease = first.call(&format!("claim({task:?})"), first.kernel.claim(task), None)?;
-            let sent = first
-                .kernel
-                .request_effect(&lease, effect(0, FIRST_WORDING));
-            let sent = first.call("request_effect at the first destination", sent, None)?;
-            let unsent = first.kernel.request_effect(&lease, effect(1, NEW_WORDING));
-            first.call("request_effect at the second destination", unsent, None)?;
-            if lose {
-                fx.base.destination().lose_next_response();
-                let _unasserted = first.kernel.dispatch(&lease, sent);
-            } else {
-                let dispatched = first.kernel.dispatch(&lease, sent);
-                first.call(
-                    "dispatch at the first destination",
-                    dispatched,
-                    Some(OperationState::Confirmed),
-                )?;
-            }
-            Some(lease)
-        }
-
-        /// From the open state: the task is cancelled, the receipt from the destination's lookup moves the first
-        /// operation to `Confirmed`, and `holder`'s dispatch of the second operation, under `lease` from before
-        /// the cancel, is refused with `TaskCancelled` and sends nothing.
+        /// From the open state: the task is cancelled, which leaves both operations as they were and raises the
+        /// token past `lease`; the receipt from the destination's lookup moves the first operation to `Confirmed`;
+        /// and `holder`'s dispatch of the second operation, under `lease` from before the cancel, is refused with
+        /// `TaskCancelled` and sends nothing.
         #[track_caller]
         fn settle_after_cancel(fx: &Fixture, finding: SubjectId, holder: &Worker, lease: &Lease) {
             let run = fx.run;
@@ -1454,12 +1647,29 @@ mod invariant {
                 OperationState::Intended,
                 "{run}: the second operation is intended"
             );
+            let rows = || {
+                [
+                    fx.row(&Key::Operation(sent.id)),
+                    fx.row(&Key::Operation(unsent.id)),
+                ]
+            };
+            let open_rows = rows();
             run.call(&format!("cancel_task({task:?})"), fx.host.cancel_task(task))
                 .is(());
+            let cancelled = fx.task(task);
             assert_eq!(
-                fx.task(task).state,
+                cancelled.state,
                 TaskState::Cancelled,
                 "{run}: the task is cancelled"
+            );
+            assert!(
+                cancelled.fencing_token > lease.token,
+                "{run}: the cancel raises the token past the lease of the last dispatch"
+            );
+            assert_eq!(
+                rows(),
+                open_rows,
+                "{run}: the cancel leaves both operations as they were"
             );
             let looked = fx.base.ports().destination.lookup(&sent);
             let Ok(Some(receipt)) = looked.clone() else {
@@ -1486,6 +1696,7 @@ mod invariant {
                 Some(receipt),
                 "{run}: the operation holds the late receipt"
             );
+            let unsent_row = fx.row(&Key::Operation(unsent.id));
             let call = "dispatch of the second operation after the cancel";
             run.call(call, holder.kernel.dispatch(lease, unsent.id))
                 .refused(KernelError::TaskCancelled);
@@ -1493,6 +1704,11 @@ mod invariant {
                 fx.operation_at(task, 1).state,
                 OperationState::Intended,
                 "{run}: it stays intended"
+            );
+            assert_eq!(
+                fx.row(&Key::Operation(unsent.id)),
+                unsent_row,
+                "{run}: the refused dispatch leaves it unchanged"
             );
             assert_eq!(
                 to.sends(&destination(1)),
@@ -1504,6 +1720,7 @@ mod invariant {
                 vec![sent.id],
                 "{run}: the first destination saw one send"
             );
+            fx.quiet_beyond(&[0, 1]);
         }
 
         #[test]
@@ -1523,7 +1740,9 @@ mod invariant {
                 let fx = Fixture::new(run, skew);
                 let (finding, task, _) = fx.finding_task();
                 let first = fx.worker();
-                let Some(lease) = open_two(&fx, &first, task, true) else {
+                let also = Some(effect(1, NEW_WORDING));
+                let lost = Some(Fault::LostResponse);
+                let Some(lease) = first_attempt(&fx, &first, task, also, lost) else {
                     panic!("{run}: the first worker stopped before its dispatch");
                 };
                 let sent = fx.operation_at(task, 0);
@@ -1548,8 +1767,8 @@ mod invariant {
                 let fx = Fixture::new(run, skew);
                 let (finding, task, _) = fx.finding_task();
                 let first = fx.killable();
-                open_two(&fx, &first, task, false);
-                let swept = first.swept(4);
+                first_attempt(&fx, &first, task, Some(effect(1, NEW_WORDING)), None);
+                let swept = first.swept();
                 let writes = fx.base.destination().writes(&destination(0)).len();
                 let sent = fx
                     .operations_of(task)
@@ -1651,7 +1870,7 @@ mod invariant {
             );
             assert_ne!(
                 ids[1], ids[2],
-                "{run}: a second finding at a second destination takes a third id"
+                "{run}: the second finding at the first destination and the first finding at the second destination take distinct ids"
             );
             let (lease, to, what) = requests[order[0]];
             let call = format!("a repeated request_effect for {what}");
@@ -1705,9 +1924,13 @@ mod invariant {
                 vec![ids[2]],
                 "{run}: the second destination holds one write"
             );
+            fx.quiet_beyond(&[0, 1]);
         }
     }
 
+    /// I6: workers share the record store and nothing else. One holder at a time has the lease, each grant raises
+    /// the fencing token, the store's clock judges expiry, a stale holder's fenced commit applies nothing, and a
+    /// killed worker's task is finished by another with each step's records present once.
     mod i6 {
         use tod_core::ports::intake::COMMIT_BOUND;
         use tod_core::records::{
@@ -1725,6 +1948,9 @@ mod invariant {
         const TWO_WORKERS: &str = "invariant::i6::two_workers_kill_one_other_finishes";
         const STALE: &str = "invariant::i6::stale_fence_refused";
         const EXPIRY: &str = "invariant::i6::expiry_judged_by_store_clock";
+
+        /// The payload of every step arrival after the first, equal for every step.
+        const STEP_PAYLOAD: &[u8] = b"a further step of the finding";
 
         fn work(n: usize) -> Vec<u8> {
             format!("the comment of step {n}").into_bytes()
@@ -1767,11 +1993,17 @@ mod invariant {
                 |run| {
                     let fx = Fixture::new(run, skew);
                     let (finding, task, first_event) = fx.finding_task();
+                    let first_key = fx.event(first_event).delivery_id.key().as_str().to_owned();
+                    let key_of = |n: usize| {
+                        if n == 0 {
+                            first_key.clone()
+                        } else {
+                            format!("step-{n}")
+                        }
+                    };
                     for n in 1..steps {
-                        let key = format!("step-{n}");
-                        fx.push(
-                            arrival(&key, "finding", vec![finding], key.as_bytes()).with_task(task),
-                        );
+                        let pushed = arrival(&key_of(n), "finding", vec![finding], STEP_PAYLOAD);
+                        fx.push(pushed.with_task(task));
                     }
                     let stored = fx.intake_settled(&fx.host, COMMIT_BOUND);
                     assert_eq!(
@@ -1785,13 +2017,7 @@ mod invariant {
                     }
                     let correlations: Vec<CorrelationId> =
                         (0..steps).map(|_| fx.correlation()).collect();
-                    let event_of = |n: usize| {
-                        if n == 0 {
-                            first_event
-                        } else {
-                            fx.event_keyed(&format!("step-{n}")).id
-                        }
-                    };
+                    let event_of = |n: usize| fx.event_keyed(&key_of(n)).id;
                     let step = |n: usize, event: EventId| {
                         if waits[n] {
                             Step::new(
@@ -1809,10 +2035,69 @@ mod invariant {
                             )
                         }
                     };
+                    let unclaimed = fx.row(&Key::Task(task));
+                    let before = fx.task(task);
                     let first = fx.killable();
                     work_steps(&first, task, steps, &event_of, &step);
                     let task = fx.task_serving(finding);
+                    let continued = |n: usize| {
+                        if waits[n] {
+                            fx.wait(correlations[n]).is_some()
+                        } else {
+                            let operations = fx.operations_of(task);
+                            operations
+                                .iter()
+                                .any(|held| held.destination == destination(n))
+                        }
+                    };
+                    let closed = |n: usize, when: &str| {
+                        if waits[n] {
+                            let wait = fx.wait(correlations[n]).map(|wait| (wait.task, wait.state));
+                            let want = Some((task, WaitState::Completed));
+                            assert_eq!(
+                                wait, want,
+                                "{run}: {when}, step {n}'s wait is the task's and completed"
+                            );
+                        } else {
+                            let state = fx.operation_at(task, n).state;
+                            assert_eq!(
+                                state,
+                                OperationState::Confirmed,
+                                "{run}: {when}, step {n}'s operation is confirmed"
+                            );
+                        }
+                    };
+                    for n in 0..steps {
+                        let handled = fx.event(event_of(n)).status == EventStatus::Handled;
+                        assert_eq!(
+                            handled,
+                            continued(n),
+                            "{run}: step {n}'s event is handled exactly when its continuation exists"
+                        );
+                    }
                     let held = fx.task(task);
+                    if held.lease_holder.is_none() {
+                        assert!(
+                            run.kill.is_some(),
+                            "{run}: the first worker holds the task after its steps"
+                        );
+                        assert_eq!(
+                            fx.row(&Key::Task(task)),
+                            unclaimed,
+                            "{run}: an unheld task is as it was before the first claim"
+                        );
+                    } else {
+                        assert_eq!(
+                            held.lease_holder,
+                            Some(first.id),
+                            "{run}: the first worker's claim names it"
+                        );
+                        assert!(
+                            held.lease_expires_at.is_some()
+                                && held.fencing_token > before.fencing_token,
+                            "{run}: the first worker's claim stores an expiry and raises the token"
+                        );
+                    }
                     let next = fx.worker();
                     if held.lease_holder.is_some() {
                         let Some(expiry) = held.lease_expires_at else {
@@ -1821,9 +2106,15 @@ mod invariant {
                         fx.set_store_clock(Timestamp::from_millis(
                             expiry.as_millis().wrapping_sub(jitter),
                         ));
+                        let live = fx.row(&Key::Task(task));
                         let call = "claim by the second worker before the stored expiry";
                         run.call(call, next.kernel.claim(task))
                             .refused(KernelError::LeaseHeld);
+                        assert_eq!(
+                            fx.row(&Key::Task(task)),
+                            live,
+                            "{run}: the refused claim leaves the task as it was"
+                        );
                     }
                     let lease = takeover(&fx, &next, task);
                     if held.lease_holder.is_some() {
@@ -1839,6 +2130,14 @@ mod invariant {
                             run.call(&call, next.kernel.commit_step(&lease, step(n, event)))
                                 .is(());
                         }
+                    }
+                    let to = fx.base.destination();
+                    for n in (0..steps).filter(|&n| !waits[n]) {
+                        assert_eq!(
+                            to.sends(&destination(n)),
+                            vec![],
+                            "{run}: step {n}'s destination sees no send before its dispatch"
+                        );
                     }
                     for n in (0..steps).filter(|&n| waits[n]) {
                         let key = format!("done-{n}");
@@ -1860,7 +2159,15 @@ mod invariant {
                             let call = format!("dispatch of step {n}");
                             run.call(&call, next.kernel.dispatch(&lease, operation))
                                 .is(OperationState::Confirmed);
+                            assert_eq!(
+                                to.sends(&destination(n)),
+                                vec![operation],
+                                "{run}: {call} sends once under the operation's id"
+                            );
                         }
+                    }
+                    for n in 0..steps {
+                        closed(n, "before the finishing step");
                     }
                     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
                     run.call(
@@ -1886,7 +2193,7 @@ mod invariant {
                         "{run}: each effect step's operation once"
                     );
                     for n in 0..steps {
-                        let event = fx.event(event_of(n));
+                        let event = fx.event_keyed(&key_of(n));
                         assert_eq!(
                             event.status,
                             EventStatus::Handled,
@@ -1897,23 +2204,11 @@ mod invariant {
                             Some(task),
                             "{run}: step {n}'s event keeps its task"
                         );
-                        if waits[n] {
-                            let wait = fx.wait(correlations[n]).map(|wait| (wait.task, wait.state));
-                            let want = Some((task, WaitState::Completed));
-                            assert_eq!(
-                                wait, want,
-                                "{run}: step {n}'s wait is the task's and completed"
-                            );
-                        } else {
-                            let state = fx.operation_at(task, n).state;
-                            assert_eq!(
-                                state,
-                                OperationState::Confirmed,
-                                "{run}: step {n}'s operation is confirmed"
-                            );
-                        }
+                        closed(n, "after the finishing step");
                     }
-                    first.swept(1 + steps as u64)
+                    let used: Vec<usize> = (0..steps).filter(|&n| !waits[n]).collect();
+                    fx.quiet_beyond(&used);
+                    first.swept()
                 },
             );
         }
@@ -1932,10 +2227,20 @@ mod invariant {
             let run = Run::new(STALE, seed, variant);
             let fx = Fixture::new(run, skew);
             let (_, task, event) = fx.finding_task();
+            let unclaimed = fx.task(task).fencing_token;
             let first = fx.worker();
             let stale = run
                 .call("claim by the first holder", first.kernel.claim(task))
                 .ok();
+            assert!(
+                stale.token > unclaimed,
+                "{run}: the first grant raises the token"
+            );
+            assert_eq!(
+                fx.task(task).fencing_token,
+                stale.token,
+                "{run}: the task carries the first grant's token"
+            );
             let request = first
                 .kernel
                 .request_effect(&stale, effect(0, b"the first holder's comment"));
@@ -1948,8 +2253,12 @@ mod invariant {
             );
             let own = fx.correlation();
             let own_step = Step::new(vec![event], vec![wait_on(own)], vec![], StepEnd::Continue);
+            // The new holder's lease has expired by the store's clock and no claim has replaced it, so its token
+            // is current and its step commits.
             let first_step = || {
-                let call = "the new holder's first commit_step";
+                let past = lease.expires_at.as_millis().wrapping_add(1);
+                fx.set_store_clock(Timestamp::from_millis(past));
+                let call = "the new holder's first commit_step, past its own expiry";
                 run.call(call, next.kernel.commit_step(&lease, own_step.clone()))
                     .is(());
             };
@@ -2002,6 +2311,26 @@ mod invariant {
                 (!stale_first).then_some(WaitState::Open),
                 "{run}: the new holder's wait"
             );
+            let early = fx.correlation();
+            fx.push(
+                arrival("early", "completion", vec![], b"an early completion")
+                    .with_correlation_id(early),
+            );
+            let stored = fx.intake_settled(&fx.host, COMMIT_BOUND);
+            let [completion] = stored[..] else {
+                panic!("{run}: intake stored {stored:?} for the early completion");
+            };
+            let pending = fx.event(completion);
+            assert_eq!(
+                (pending.status, pending.correlation_id),
+                (EventStatus::Pending, Some(early)),
+                "{run}: the early completion is pending with its correlation id"
+            );
+            assert_eq!(
+                fx.row(&Key::Wait(early)),
+                None,
+                "{run}: no wait awaits the early completion"
+            );
             let before = fx.snapshot();
             let (in_step, alone) = (fx.correlation(), fx.correlation());
             let stale_step = Step::new(
@@ -2017,10 +2346,18 @@ mod invariant {
             let call = "register_wait by the stale holder";
             run.call(call, first.kernel.register_wait(&stale, wait_on(alone)))
                 .refused(refused.clone());
+            let call = "register_wait by the stale holder for the early completion";
+            run.call(call, first.kernel.register_wait(&stale, wait_on(early)))
+                .refused(refused.clone());
             let call = "request_effect by the stale holder";
             let request = first
                 .kernel
                 .request_effect(&stale, effect(2, b"a stale request"));
+            run.call(call, request).refused(refused.clone());
+            let call = "request_effect by the stale holder that rewords its intended operation";
+            let request = first
+                .kernel
+                .request_effect(&stale, effect(0, b"a stale rewording"));
             run.call(call, request).refused(refused.clone());
             let call = "dispatch by the stale holder";
             run.call(call, first.kernel.dispatch(&stale, operation))
@@ -2030,16 +2367,17 @@ mod invariant {
                 before,
                 "{run}: the stale calls change no record and no store version"
             );
-            assert_eq!(
-                fx.row(&Key::Wait(in_step)),
-                None,
-                "{run}: the stale step's wait is absent"
-            );
-            assert_eq!(
-                fx.row(&Key::Wait(alone)),
-                None,
-                "{run}: the stale registration's wait is absent"
-            );
+            for (what, correlation) in [
+                ("the stale step's wait", in_step),
+                ("the stale registration's wait", alone),
+                ("the early completion's wait", early),
+            ] {
+                assert_eq!(
+                    fx.row(&Key::Wait(correlation)),
+                    None,
+                    "{run}: {what} is absent"
+                );
+            }
             let destinations: Vec<_> = fx
                 .operations_of(task)
                 .into_iter()
@@ -2050,13 +2388,7 @@ mod invariant {
                 vec![destination(0)],
                 "{run}: the stale effects' operations are absent"
             );
-            for to in 0..3 {
-                assert_eq!(
-                    fx.base.destination().sends(&destination(to)),
-                    vec![],
-                    "{run}: destination {to} sees no send"
-                );
-            }
+            fx.quiet_beyond(&[]);
             if stale_first {
                 first_step();
             }
@@ -2093,6 +2425,10 @@ mod invariant {
             let ahead = stream.between(1, OFFSET_MAX_MS);
             let behind = stream.between(1, OFFSET_MAX_MS);
             let skew = stream.between(1, OFFSET_MAX_MS);
+            // The first claimant's clock lies more than a lease term from the store time the case sets, so an
+            // expiry stamped from it falls outside the bound the case asserts.
+            let claimant_apart = LEASE_TERM_MS + stream.between(1, OFFSET_MAX_MS);
+            let claimant_ahead = stream.chance();
             let run = Run::new(
                 EXPIRY,
                 seed,
@@ -2102,7 +2438,13 @@ mod invariant {
             let (_, task, _) = fx.finding_task();
             let set = Timestamp::from_millis(STORE_START_MS.wrapping_add(set_after));
             fx.set_store_clock(set);
-            let first = fx.worker();
+            let claimant_clock = if claimant_ahead {
+                set.as_millis().wrapping_add(claimant_apart)
+            } else {
+                set.as_millis().wrapping_sub(claimant_apart)
+            };
+            let first = fx.worker_clocked(Timestamp::from_millis(claimant_clock));
+            let unclaimed = fx.task(task).fencing_token;
             let lease = run
                 .call("claim by the first worker", first.kernel.claim(task))
                 .ok();
@@ -2123,6 +2465,10 @@ mod invariant {
                 held.lease_holder,
                 Some(first.id),
                 "{run}: the first worker holds the task"
+            );
+            assert!(
+                lease.token > unclaimed && held.fencing_token == lease.token,
+                "{run}: the first grant raises the stored token to the lease's"
             );
             let early = fx.worker_clocked(Timestamp::from_millis(
                 expiry.as_millis().wrapping_add(ahead),

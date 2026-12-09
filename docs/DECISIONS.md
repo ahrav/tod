@@ -765,9 +765,10 @@ the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a 
 `tests/invariants*.rs`. The campaign seals its digest, and the next milestone needs it to pass as sealed, so it
 states the contract and nothing beyond it. It names a closed list: `InMemoryPorts` and its controls, `Kernel` and
 its verbs, the record store's `Key`, `Record`, `RecordKind`, `Transaction` and `Expect`, the constructors of the
-records it may build (scopes, source cursors, subjects, arrivals), the `Authority` builders, the request and
-outcome types, the four bound constants and six refusals of `KernelError`. It builds no event, wait, operation or
-task; tasks come from `intake` and `bind`. It writes no struct literal of a workspace type, reads no `.0`,
+records that no verb creates (scopes, source cursors, subjects, claims, notes, delegated tasks and arrivals, as
+decision 3 lists them), the `Authority` builders, the request and outcome types, the four bound constants and six
+refusals of `KernelError`. It builds no event, wait or operation; the cases of I1, I2 and I6 take their tasks from
+`intake` and `bind`. It writes no struct literal of a workspace type, reads no `.0`,
 matches no `#[non_exhaustive]` enum and reads the other enums by `==`, `matches!` or a partial match, so a field,
 a variant or a port method added later leaves it compiling.
 
@@ -775,9 +776,13 @@ Every assertion on stored state reads through an observer store handle that the 
 destination's `writes`, `sends` and `lookup`, the intake's `acked` and `delivered_through`, and the blob store's
 `get`; expected values are written in the file. Each verb result is asserted where the call is made, through one
 helper, `Call`, whose message names the case, the seed, the run and the call, and a refusal is asserted by its
-exact variant, so `NotBuilt` meets no assertion and every case fails at its first verb call at M0. `intake` is
+exact variant, so `NotBuilt` meets no assertion and every case fails at its first verb call at M0. Two results
+stand unasserted: those of the killable worker in a kill run, which stops at its first error, and that of the
+dispatch that first meets an unknown outcome, whose stored `Unknown` the observer asserts instead, since decision
+8 leaves that call's return value to the reference kernel. `intake` is
 judged against what each call consumed, read through `delivered_through`: one stored event for each delivery key
-the call consumed that no earlier event holds, and every other delivery it consumed counted as a duplicate.
+the call consumed that no earlier event holds, and every other delivery it consumed counted as a duplicate, a
+repeat inside the same chunk included, as the entry on the verbs' types defines `duplicates`.
 
 `tod-core` takes `tod-kernel` as a dev-dependency, a dev-dependency cycle that cargo permits, and only files
 under `crates/tod-core/tests/` name `tod_kernel`.
@@ -802,12 +807,35 @@ the task has a holder, the store's clock moves one millisecond past the stored e
 The sweep covers every commit boundary the store's kill models, and choosing the branch by observation keeps the
 file independent of how many commits a kernel makes.
 
+### What the cases check beyond decision 11's rows
+
+The review of the file's first draft named checks a wrong kernel could slip past; each check added reads a rule
+of the specification, so none asks more of a kernel than decision 8 does.
+
+- `cursor_after_durable_intake` draws 3 to 8 deliveries with the repeats counted, keeps one repeat inside the
+  first read at a drawn distance from its original and one across reads, and gives deliveries 0 and 1 equal bytes,
+  so an intake that dedupes by payload drops one. Every stored or acknowledged position is one the intake issued
+  for its prefix, so a cursor past the last push fails.
+- Every takeover asserts that the grant raises the stored token and that the task stores the lease; a takeover
+  after an expiry bounds the new expiry by the store's time and the lease term. I6's statement says each grant
+  raises the token.
+- In `kill_around_accept_never_duplicates` the clean run's successor finds `Confirmed` and expects decision 8's
+  behavior on a confirmed operation: `dispatch` returns `Confirmed` and writes nothing. Every successor repeats
+  its request in a third wording and expects the same id, because one action keeps one id in every row. The
+  observer reads the operation after each `dispatch` and `reconcile`, and a `dispatch` on an `Unknown` or
+  `Confirmed` operation leaves its row and version unchanged. The reconcile-first script reconciles before the
+  takeover, from a worker that holds no lease, since `reconcile` is unfenced.
+- `stale_fence_refused` commits the new holder's first step with the store's clock past that holder's own expiry
+  and no later claim. Decision 8 says `LeaseLost` comes from the store's `Fenced` result alone, so a kernel that
+  refuses a current token on time fails, and an expired holder that no claim replaced still commits.
+
 ### A new gate starts in observe mode
 
 `.config/nextest.toml` sets `default-filter = 'not binary_id(=tod-core::invariants)'` under `[profile.default]`,
-so `cargo nextest run --workspace` reports the cases of the `invariants` test binary as skipped and the local
-gate passes at M0. `cargo test -p tod-core` builds and runs every case, and the campaign's grader reads them that
-way. A new gate starts in observe mode and enforces later: the reference kernel's change removes the line, and
+so `cargo nextest run --workspace` reports the `invariants` test binary as skipped ("1 binary skipped via
+profile.default.default-filter") and the local gate passes at M0. `cargo test -p tod-core` builds and runs every
+case, and the campaign's grader reads them that way; `cargo nextest run --workspace --ignore-default-filter` runs
+them under nextest on demand. A new gate starts in observe mode and enforces later: the reference kernel's change removes the line, and
 from then on the default run enforces the cases. The setting needs cargo-nextest 0.9.77 or later; the build host
 runs 0.9.152.
 
