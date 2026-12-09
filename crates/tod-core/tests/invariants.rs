@@ -203,6 +203,9 @@ mod invariant {
     /// The destinations the fixture's scope publishes to. A case keys an effect's continuation by its index.
     const DESTINATIONS: [&str; 6] = ["tracker", "mail", "board", "wiki", "feed", "notes"];
 
+    /// Every fixture id is minted at the store's start, inside the 48-bit time range of an id.
+    const MINTED: &str = "a fixture id minted inside the id's time range";
+
     /// The draw of the fixture's `n`-th minted id. The high bits mark it as the fixture's.
     fn fixture_draw(n: u64) -> u128 {
         (0xf1c5 << 64) | u128::from(n)
@@ -263,7 +266,7 @@ mod invariant {
             base.clock()
                 .set(Timestamp::from_millis(STORE_START_MS.wrapping_add(skew)));
             let observer = base.worker();
-            let scope = ScopeId::mint(at, fixture_draw(0));
+            let scope = ScopeId::mint(at, fixture_draw(0)).expect(MINTED);
             let compartment = CompartmentId::of(scope);
             let authority = (0..DESTINATIONS.len()).fold(
                 Authority::empty().with_read(compartment),
@@ -284,7 +287,10 @@ mod invariant {
                 Ok(()),
                 "{run}: the fixture registers its scope and source"
             );
-            let host = Kernel::new(base.ports(), WorkerId::mint(at, fixture_draw(1)));
+            let host = Kernel::new(
+                base.ports(),
+                WorkerId::mint(at, fixture_draw(1)).expect(MINTED),
+            );
             Self {
                 run,
                 base,
@@ -312,7 +318,7 @@ mod invariant {
 
         /// A new subject of kind `finding`, committed through the setup handle.
         fn subject(&self) -> SubjectId {
-            let id = SubjectId::mint(self.at(), self.draw());
+            let id = SubjectId::mint(self.at(), self.draw()).expect(MINTED);
             let kind = SubjectKind::new("finding").expect("a valid subject kind");
             let subject = Subject::new(id, kind, self.scope, self.compartment, self.at());
             let put = Transaction::new().put(Record::Subject(subject), Expect::Absent);
@@ -327,7 +333,7 @@ mod invariant {
         }
 
         fn correlation(&self) -> CorrelationId {
-            CorrelationId::mint(self.at(), self.draw())
+            CorrelationId::mint(self.at(), self.draw()).expect(MINTED)
         }
 
         /// A further worker over the shared store. Its clock stands apart from the store's clock, ahead for odd
@@ -348,7 +354,7 @@ mod invariant {
         fn worker_clocked(&self, clock: Timestamp) -> Worker {
             let ports = self.base.worker();
             ports.clock().set(clock);
-            let id = WorkerId::mint(self.at(), self.draw());
+            let id = WorkerId::mint(self.at(), self.draw()).expect(MINTED);
             let kernel = Kernel::new(ports.ports(), id);
             Worker {
                 ports,
