@@ -1,0 +1,42 @@
+use tod_core::records::{CorrelationId, TaskId, WaitState};
+use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, ToolRequest, WaitRequest};
+
+use crate::{Kernel, KernelError};
+
+#[expect(
+    unused_variables,
+    reason = "the refusing bodies read no parameter; the reference kernel's bodies read them"
+)]
+impl Kernel {
+    pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
+        Err(KernelError::NotBuilt)
+    }
+
+    pub fn register_wait(
+        &self,
+        lease: &Lease,
+        wait: WaitRequest,
+    ) -> Result<WaitState, KernelError> {
+        Err(KernelError::NotBuilt)
+    }
+
+    pub fn settle_wait(
+        &self,
+        correlation_id: CorrelationId,
+        settlement: Settlement,
+    ) -> Result<SettleOutcome, KernelError> {
+        Err(KernelError::NotBuilt)
+    }
+
+    pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
+        Err(KernelError::NotBuilt)
+    }
+
+    pub fn run_tool(
+        &self,
+        lease: &Lease,
+        request: ToolRequest,
+    ) -> Result<CorrelationId, KernelError> {
+        Err(KernelError::NotBuilt)
+    }
+}

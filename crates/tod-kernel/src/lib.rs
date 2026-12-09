@@ -1,1 +1,152 @@
+//! Tod's kernel: the verbs over the core's called ports.
 
+use std::fmt;
+
+use tod_core::ports::wiring::Ports;
+use tod_core::records::WorkerId;
+
+mod gate;
+mod intake;
+mod leases;
+mod ledger;
+mod router;
+mod tasks;
+
+#[expect(
+    dead_code,
+    reason = "the refusing verb bodies read neither field; the reference kernel's bodies read both"
+)]
+pub struct Kernel {
+    ports: Ports,
+    worker: WorkerId,
+}
+
+impl Kernel {
+    #[must_use]
+    pub const fn new(ports: Ports, worker: WorkerId) -> Self {
+        Self { ports, worker }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KernelError {
+    NotBuilt,
+    Denied(DenialKind),
+    LeaseLost,
+    LeaseHeld,
+    TaskCancelled,
+    OutcomeUnknown,
+    SourceUnreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DenialKind {
+    Read,
+    Publish,
+}
+
+impl fmt::Display for KernelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotBuilt => f.write_str("the verb is not built"),
+            Self::Denied(DenialKind::Read) => f.write_str("read denied"),
+            Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
+            Self::LeaseLost => f.write_str("the lease is lost"),
+            Self::LeaseHeld => f.write_str("another worker holds the lease"),
+            Self::TaskCancelled => f.write_str("the task is cancelled"),
+            Self::OutcomeUnknown => f.write_str("the outcome of the send is unknown"),
+            Self::SourceUnreadable => f.write_str("the source's read failed"),
+        }
+    }
+}
+
+impl std::error::Error for KernelError {}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use tod_core::ports::wiring::InMemoryPorts;
+    use tod_core::records::{
+        CancelRule, CompartmentId, CorrelationId, DestinationId, EffectKind, EventId, FencingToken,
+        Key, OperationId, Receipt, ScopeId, Serves, SourceId, Statement, TaskId, Timestamp,
+        Trigger, WorkerId,
+    };
+    use tod_core::verbs::{
+        EffectRequest, Lease, Question, Settlement, Step, StepEnd, ToolRequest, WaitRequest,
+    };
+
+    use super::{Kernel, KernelError};
+
+    fn assert_store_empty(store: &dyn RecordStore) {
+        for kind in RecordKind::ALL {
+            assert_eq!(store.scan(kind), Ok(vec![]), "the store holds no {kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_verb_refuses_as_not_built_and_writes_nothing() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(1);
+        let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 1));
+        let task = TaskId::mint(at, 2);
+        let lease = Lease::new(task, FencingToken::INITIAL, at);
+        let source = SourceId::new("ci").unwrap();
+        let correlation = CorrelationId::mint(at, 3);
+        let event = EventId::mint(at, 4);
+        let destination = DestinationId::new("tracker").unwrap();
+        let kind = EffectKind::new("comment").unwrap();
+        let operation = OperationId::derive(
+            CompartmentId::of(ScopeId::mint(at, 5)),
+            Serves::Goal,
+            &kind,
+            &destination,
+        );
+        let wait = WaitRequest::new(
+            correlation,
+            Trigger::CompletionEvent,
+            at,
+            CancelRule::WithTask,
+        );
+        let effect = EffectRequest::new(kind, destination.clone(), b"body".to_vec());
+        let step = Step::new(
+            vec![event],
+            vec![wait.clone()],
+            vec![effect.clone()],
+            StepEnd::Park,
+        );
+        let receipt = Receipt::new("receipt-1").unwrap();
+        let refused = KernelError::NotBuilt;
+        assert_eq!(kernel.intake(&source, 8).unwrap_err(), refused);
+        assert_eq!(kernel.intake_health(&source).unwrap_err(), refused);
+        assert_eq!(kernel.bind(event).unwrap_err(), refused);
+        assert_eq!(kernel.claim(task).unwrap_err(), refused);
+        assert_eq!(kernel.commit_step(&lease, step).unwrap_err(), refused);
+        assert_eq!(kernel.register_wait(&lease, wait).unwrap_err(), refused);
+        let settled = kernel.settle_wait(correlation, Settlement::Completion(event));
+        assert_eq!(settled.unwrap_err(), refused);
+        assert_eq!(
+            kernel
+                .settle_wait(correlation, Settlement::Timeout)
+                .unwrap_err(),
+            refused
+        );
+        assert_eq!(kernel.cancel_task(task).unwrap_err(), refused);
+        assert_eq!(kernel.request_effect(&lease, effect).unwrap_err(), refused);
+        assert_eq!(kernel.dispatch(&lease, operation).unwrap_err(), refused);
+        assert_eq!(
+            kernel.record_receipt(operation, receipt).unwrap_err(),
+            refused
+        );
+        assert_eq!(kernel.reconcile(operation).unwrap_err(), refused);
+        assert_eq!(kernel.read(task, &Key::Task(task)).unwrap_err(), refused);
+        let tool = ToolRequest::new(b"tool input".to_vec());
+        assert_eq!(kernel.run_tool(&lease, tool).unwrap_err(), refused);
+        let question = Question::new(Statement::new("which build?").unwrap());
+        assert_eq!(kernel.ask_person(&lease, question).unwrap_err(), refused);
+        assert_store_empty(ports.record_store());
+        assert_eq!(ports.record_store().commits(), 0);
+        assert_eq!(ports.destination().sends(&destination), vec![]);
+    }
+}

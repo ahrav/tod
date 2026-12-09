@@ -475,6 +475,101 @@ family, so one seed and one order of `worker()` calls replay every worker's ids.
 
 ## Kernel verbs
 
+### Fifteen verbs on one handle, split between the run and the host
+
+`Kernel`, in `crates/tod-kernel/src/lib.rs`, has the fifteen verbs of decision 8 of the specification as methods,
+each returning `Result<T, KernelError>`, in six directory modules, each a `mod.rs`, because the measures select
+changes by these directory names:
+
+| Module | Verb | Takes | Returns |
+|---|---|---|---|
+| `intake/` | `intake` | `&SourceId`, `max: usize` | `IntakeOutcome` |
+| `intake/` | `intake_health` | `&SourceId` | `IntakeHealth` |
+| `router/` | `bind` | `EventId` | `Option<TaskId>` |
+| `leases/` | `claim` | `TaskId` | `Lease` |
+| `tasks/` | `commit_step` | `&Lease`, `Step` | `()` |
+| `tasks/` | `register_wait` | `&Lease`, `WaitRequest` | `WaitState` |
+| `tasks/` | `settle_wait` | `CorrelationId`, `Settlement` | `SettleOutcome` |
+| `tasks/` | `cancel_task` | `TaskId` | `()` |
+| `tasks/` | `run_tool` | `&Lease`, `ToolRequest` | `CorrelationId` |
+| `ledger/` | `request_effect` | `&Lease`, `EffectRequest` | `OperationId` |
+| `ledger/` | `dispatch` | `&Lease`, `OperationId` | `OperationState` |
+| `ledger/` | `record_receipt` | `OperationId`, `Receipt` | `OperationState` |
+| `ledger/` | `reconcile` | `OperationId` | `OperationState` |
+| `ledger/` | `ask_person` | `&Lease`, `Question` | `CorrelationId` |
+| `gate/` | `read` | actor `TaskId`, `&Key` | `Record` |
+
+The run-side verbs, the ones a model session's run calls, are `read`, `commit_step`, `run_tool`,
+`request_effect`, `register_wait` and `ask_person`; the other nine are the host's, which the host calls on an
+event, a deadline or a receipt. The run-side verbs other than `read` take the lease, and every commit they make
+carries its token; the host's verbs take none, so a receipt, a reconcile, a settlement, intake, `bind` and a
+cancel land whoever holds the task. A verb takes a lease by reference and a request by value, and a kernel
+handle keeps nothing between calls. `read` returns the record without its store version, because the gate
+admits a record and the version is the store's concern.
+
+At M0 every body returns `KernelError::NotBuilt` and writes nothing; a unit test of `tod-kernel` calls all
+fifteen on the in-memory ports and finds the store empty, no commit counted and no send. The bodies read neither
+field of `Kernel` nor any parameter, so the struct carries `#[expect(dead_code)]` and each module's `impl` block
+`#[expect(unused_variables)]`, each with its reason. An `expect` warns once its lint no longer fires, so the
+reference kernel removes each one as its bodies read the fields and the parameters.
+`tod-kernel` depends on `tod-core` alone, and no file under `crates/tod-core/src/` names the kernel (C2).
+
+### Six asserted refusals and `NotBuilt`
+
+`KernelError` holds `NotBuilt` and the six variants the sealed invariant file asserts: `Denied(DenialKind)`, with
+`DenialKind::Read` or `Publish`, `LeaseLost`, `LeaseHeld`, `TaskCancelled`, `OutcomeUnknown` and
+`SourceUnreadable`. Each is a unit variant but `Denied`, so the sealed file compares a result with `assert_eq!`
+against the exact variant. Both enums derive `Debug`, `Clone`, `PartialEq` and `Eq` and carry
+`#[non_exhaustive]`, so the reference kernel adds the variants its bodies need for other failures, such as a
+store that is unavailable, as additions. `KernelError` implements `Display` and `std::error::Error`.
+`NotBuilt` satisfies no assertion of the sealed file, which asserts exact refusals, so every case fails by an
+assertion at M0.
+
+### `bind` returns an optional task id
+
+The table of decision 8 gives `bind` a task id, and the text under it has an event that stays unbound: an event
+with a correlation id and no registered wait stays `Pending` and starts no task. `Option<TaskId>` states both:
+`Some` for the task the event is bound to, `None` for an event that stays unbound.
+
+### The verbs' types are plain values in `tod_core::verbs`
+
+The request and outcome types stand in `crates/tod-core/src/verbs.rs`, declared in the crate root, since the
+kernel and every later crate build them and the sealed file reads them. Each is a plain struct or enum with
+public fields, as the records are; each struct has `new`, which takes every field in field order, `Lease`
+included, so the sealed file builds a value without a struct literal, and a field added later gets a default
+that `new` assigns. All derive `Debug`, `Clone`, `PartialEq` and `Eq`. `HealthState` and `SettleOutcome` carry
+`#[non_exhaustive]`; the others stay exhaustive.
+
+| Type | Fields or variants |
+|---|---|
+| `Lease` | `task: TaskId`, `token: FencingToken`, `expires_at: Timestamp` |
+| `Step` | `handled: Vec<EventId>`, `waits: Vec<WaitRequest>`, `effects: Vec<EffectRequest>`, `then: StepEnd` |
+| `StepEnd` | `Continue`, `Park` (into `Waiting`), `Finish` (as `Done`) |
+| `WaitRequest` | `correlation_id`, `trigger`, `deadline: Timestamp`, `cancel_rule`, the `Wait` record's fields beyond the task |
+| `Settlement` | `Completion(EventId)`, `Timeout` |
+| `SettleOutcome` | `Settled`, `AlreadySettled(WaitState)` with the stored state, `NotRegistered` |
+| `ToolRequest` | `input: Vec<u8>` |
+| `EffectRequest` | `kind: EffectKind`, `destination: DestinationId`, `payload: Vec<u8>` |
+| `Question` | `text: Statement` |
+| `IntakeHealth` | `state: HealthState`, `position`, `checked_at`, `last_failure`, `pending: u64`, `oldest_pending_at` |
+| `HealthState` | `Stale`, `Unreadable`, `Busy`, `Quiet` |
+| `IntakeOutcome` | `stored: Vec<EventId>`, `duplicates: u64`, `position: Position` |
+
+`IntakeHealth` carries the five values of evidence of decision 8: the stored position, the store time of the
+last good check, the last failed read, the count of the source's pending events and the oldest `created_at`
+among them. `IntakeOutcome` lists the events one call stored, counts the deliveries it found already stored and
+gives the position its last commit stored. `Settlement` is the second input of `settle_wait`, a completion event
+or the deadline; the timeout is judged by the store's clock, so it carries no time. A `ToolRequest` carries the
+tool call as bytes in the runner's own encoding, as an arrival carries its payload, and a `Question` its text as
+a `Statement`, the core's bounded text of 4,096 bytes; both verbs stay `NotBuilt` through the reference kernel,
+and a later package that builds them adds the fields it needs with defaults.
+
+The module also holds two of the four bounds of decision 6, each a public constant the sealed file reads:
+`LEASE_TERM_MS` (30,000, the lease term in milliseconds of the store's clock) and `NOTE_CHAIN_DEPTH` (8, the
+citations a read follows from the note it reads). The other two stand with their ports, `TRANSACTION_BOUND` in
+the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a count of milliseconds, as
+`SourceCursor.stale_after_ms` is, because every stored time is a `Timestamp` in milliseconds.
+
 ## Invariant tests
 
 ## Measures
