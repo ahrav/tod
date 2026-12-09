@@ -277,7 +277,8 @@ tests, with a fresh `run` value each call. The later port tickets follow the sam
 The suite panics at the first broken rule, with a message that names it, because it runs inside a test. It reads
 every value through the port and compares it with a value it wrote, and it asserts no detail of one adapter: a
 scan's other rows are held only to their kind and their key order. It writes one record of every kind, built by
-an exhaustive match on `RecordKind`, so a new kind fails to build until the suite writes it.
+an exhaustive match on `RecordKind`, so a new kind fails to build until the suite has an arm for it; adding the
+kind to `RecordKind::ALL` is a separate step that the core's case checks.
 
 ### The two list files keep one form
 
@@ -292,6 +293,48 @@ lines when it comes.
 by its port key, in alphabetical order, each with the one case `in_memory`. It holds no shared helper, so each
 port's case reads alone and the case's full name is `conformance::<port_key>::in_memory`, the prefix the grader
 filters on. A later port ticket adds one line to the first file and one module to the second.
+
+### The record store's contract after the first review round
+
+This entry adds to the three entries above; it narrows one sentence of the first and widens the suite of the
+third.
+
+The failure guarantee. `Conflict`, `Fenced` and `Invalid` leave every record unchanged. `Unavailable` says the
+store could not take the commit: the in-memory store applies nothing then, as its kill requires, while a store
+across a network may lose the answer to a commit that applied, so a caller reads the records again before it
+relies on either outcome. This replaces the earlier rustdoc sentence that every failed commit leaves the store
+unchanged, which a real adapter cannot keep. An unavailable store returns `Unavailable` before it judges
+validity; an available one keeps the order of the first entry. A put under `Version(u64::MAX)` conflicts even
+when its key holds that version, so a caller that reads again and retries learns the retry cannot land.
+
+Isolation and the shared view. A commit judges and applies in one atomic step against every other commit, so a
+guard on an absent key or on a task's token still holds when the puts land. A commit that returns `Ok(())` on
+one handle is visible to every later read and commit on every handle of the store, and readings of `now` that
+do not overlap never decrease, across handles too. The suite runs on one thread and so checks no isolation
+between concurrent commits; the ticket of the first persistent adapter adds a test that races two handles on
+its engine.
+
+What a caller of the suite provides. The suite leaves its rows in the store. A fresh `run` keeps two calls
+apart; it reserves nothing against other writers, so a caller runs the suite on a store of its own or keeps
+other writers clear of the keys the suite mints. `other` comes from the adapter's own way of opening a handle.
+The fence case gives its task a lease whose deadline is 0, which has lapsed on a store whose clock reads above
+0. `Versioned::new` takes any version, 0 included, so a test can build the row it expects; a store returns
+only versions its puts stored, each 1 or more.
+
+What the suite now asserts beyond the twelve rules' first form: every scan returns its kind only and each key
+once, in key order; two records of every kind, with their optional fields set, land, read back and take a put
+under `Version(1)`; a task and a subject minted with the same id bits keep their own rows; versions past 2;
+checks against a row that moved on; empty and guard-only transactions; a passing guard before a failing one;
+failures listed against key order; a passing update that a later failure rolls back; a fence on a lapsed lease,
+on a token the same commit puts, on a task the same commit inserts, after an unfenced put, and through the
+second handle; scans across commits and across handles; invalid transactions that also hold failing guards; a
+bound case with a fence; the clock read before the first commit. `RecordKind::ALL` is written by hand beside
+the enum; the core's case compares it with a list of its own and pins the bound at 64, so a new kind fails the
+case until both lists hold it.
+
+The in-memory kill keeps three states (unarmed, armed with a limit, fired), so a fired kill cannot be replaced
+by a later `kill_after`. Before the kill fires, a later `kill_after` replaces the limit, which counts the
+handle's applied commits since it was made.
 
 ### Port traits are synchronous and object-safe
 
