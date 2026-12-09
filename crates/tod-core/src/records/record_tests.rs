@@ -55,7 +55,7 @@ fn scope_builds_empty_and_full() {
     assert_eq!(bare.authority, Authority::empty());
     let parent = ScopeId::mint(at(0), 9).unwrap();
     scope.parent = Some(parent);
-    assert_ne!(scope, expected);
+    assert_eq!(scope.parent, Some(parent));
     assert!(scope.is_well_formed());
 }
 
@@ -129,10 +129,13 @@ fn event_builds_empty_and_full() {
         schema_version: SchemaVersion::INITIAL,
     };
     assert_eq!(event, expected);
+    let correlation_id = CorrelationId::mint(at(5), 1).unwrap();
     event.subjects = vec![subject(1), subject(2)];
     event.task = Some(task_id());
-    event.correlation_id = Some(CorrelationId::mint(at(5), 1).unwrap());
-    assert_ne!(event, expected);
+    event.correlation_id = Some(correlation_id);
+    assert_eq!(event.subjects, [subject(1), subject(2)]);
+    assert_eq!(event.task, Some(task_id()));
+    assert_eq!(event.correlation_id, Some(correlation_id));
 }
 
 #[test]
@@ -155,10 +158,14 @@ fn task_builds_empty_and_full() {
     };
     assert_eq!(task, expected);
     assert!(task.is_well_formed());
-    task.parent_task = Some(TaskId::mint(at(3), 2).unwrap());
-    task.lease_holder = Some(WorkerId::mint(at(6), 1).unwrap());
+    let parent_task = TaskId::mint(at(3), 2).unwrap();
+    let lease_holder = WorkerId::mint(at(6), 1).unwrap();
+    task.parent_task = Some(parent_task);
+    task.lease_holder = Some(lease_holder);
     task.lease_expires_at = Some(at(30_100));
-    assert_ne!(task, expected);
+    assert_eq!(task.parent_task, Some(parent_task));
+    assert_eq!(task.lease_holder, Some(lease_holder));
+    assert_eq!(task.lease_expires_at, Some(at(30_100)));
     assert!(task.is_well_formed());
 }
 
@@ -255,7 +262,7 @@ fn operation_builds_empty_and_full() {
     };
     assert_eq!(operation, expected);
     operation.receipt = Some(Receipt::new("item-42").unwrap());
-    assert_ne!(operation, expected);
+    assert_eq!(operation.receipt, Some(Receipt::new("item-42").unwrap()));
 }
 
 #[test]
@@ -316,7 +323,14 @@ fn trace_entry_builds_empty_and_full() {
     );
     entry.model_version = Some(ModelVersion::new("model-7").unwrap());
     entry.instruction_version = Some(InstructionVersion::new("v3").unwrap());
-    assert_ne!(entry, expected);
+    assert_eq!(
+        entry.model_version,
+        Some(ModelVersion::new("model-7").unwrap())
+    );
+    assert_eq!(
+        entry.instruction_version,
+        Some(InstructionVersion::new("v3").unwrap())
+    );
 }
 
 #[test]
@@ -335,7 +349,7 @@ fn subject_builds_empty_and_full() {
     };
     assert_eq!(record, expected);
     record.aliases = vec![Alias::new("flaky-login-test").unwrap()];
-    assert_ne!(record, expected);
+    assert_eq!(record.aliases, [Alias::new("flaky-login-test").unwrap()]);
 }
 
 #[test]
@@ -384,12 +398,14 @@ fn link_builds_empty_and_full() {
             ..expected.clone()
         }
     );
-    link.evidence = vec![
+    let evidence = vec![
         EvidenceRef::Event(EventId::mint(at(4), 2).unwrap()),
         EvidenceRef::Blob(ContentHash::of(b"log")),
     ];
+    link.evidence = evidence.clone();
     link.checked_commit = Some(CommitId::new("4e9cb65").unwrap());
-    assert_ne!(link, expected);
+    assert_eq!(link.evidence, evidence);
+    assert_eq!(link.checked_commit, Some(CommitId::new("4e9cb65").unwrap()));
 }
 
 #[test]
@@ -439,8 +455,9 @@ fn claim_builds_empty_and_full() {
             ..expected.clone()
         }
     );
-    claim.evidence = vec![EvidenceRef::Trace(TraceId::mint(at(7), 4).unwrap())];
-    assert_ne!(claim, expected);
+    let evidence = vec![EvidenceRef::Trace(TraceId::mint(at(7), 4).unwrap())];
+    claim.evidence = evidence.clone();
+    assert_eq!(claim.evidence, evidence);
 }
 
 #[test]
@@ -460,12 +477,14 @@ fn source_cursor_builds_empty_and_full() {
         schema_version: SchemaVersion::INITIAL,
     };
     assert_eq!(cursor, expected);
-    cursor.checked_at = Some(at(140));
-    cursor.last_failure = Some(IntakeFailure::new(
+    let last_failure = IntakeFailure::new(
         at(150),
         PortError::new(PortErrorKind::Unavailable, "timed out"),
-    ));
-    assert_ne!(cursor, expected);
+    );
+    cursor.checked_at = Some(at(140));
+    cursor.last_failure = Some(last_failure.clone());
+    assert_eq!(cursor.checked_at, Some(at(140)));
+    assert_eq!(cursor.last_failure, Some(last_failure));
 }
 
 #[test]
@@ -485,12 +504,14 @@ fn note_builds_empty_and_full() {
         schema_version: SchemaVersion::INITIAL,
     };
     assert_eq!(note, expected);
-    note.subjects = vec![subject(8)];
-    note.sources = vec![
+    let sources = vec![
         Key::Claim(ClaimId::mint(at(9), 2).unwrap()),
         Key::Note(NoteId::mint(at(10), 2).unwrap()),
     ];
-    assert_ne!(note, expected);
+    note.subjects = vec![subject(8)];
+    note.sources = sources.clone();
+    assert_eq!(note.subjects, [subject(8)]);
+    assert_eq!(note.sources, sources);
 }
 
 #[test]
@@ -516,7 +537,13 @@ fn keys_order_by_kind_then_identity() {
         Key::SourceCursor(SourceId::new("zz").unwrap()),
         Key::Note(NoteId::mint(at(0), 0).unwrap()),
     ];
-    let mut sorted = in_kind_order.clone();
+    for (i, earlier) in in_kind_order.iter().enumerate() {
+        for later in &in_kind_order[i + 1..] {
+            assert!(earlier < later, "{earlier:?} < {later:?}");
+            assert!(later > earlier, "{later:?} > {earlier:?}");
+        }
+    }
+    let mut sorted: Vec<Key> = in_kind_order.iter().rev().cloned().collect();
     sorted.sort();
     assert_eq!(sorted, in_kind_order);
     assert!(Key::Scope(scope) < Key::Scope(ScopeId::mint(at(2), 0).unwrap()));
@@ -604,22 +631,59 @@ const DAY_ONE_FIELDS: [(&str, &str); 9] = [
     ),
 ];
 
+/// The text of every `.rs` file under the core crate's `src/`, each with its path.
+fn core_sources() -> Vec<(std::path::PathBuf, String)> {
+    fn walk(dir: &std::path::Path, found: &mut Vec<(std::path::PathBuf, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                found.push((path, text));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    found
+}
+
 #[test]
 fn nine_records_keep_the_plain_form() {
+    let sources = core_sources();
+    assert!(
+        sources
+            .iter()
+            .any(|(path, _)| path.ends_with("records/record_tests.rs")),
+        "the walk reads this file too"
+    );
     let source = include_str!("day_one.rs");
     let common = "scope: ScopeId; compartment: CompartmentId; created_at: Timestamp; schema_version: SchemaVersion";
     for (name, own) in DAY_ONE_FIELDS {
-        let declaration = format!("pub struct {name}");
-        let declarations = source
-            .match_indices(&declaration)
-            .filter(|(at, _)| {
-                source[at + declaration.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|next| !(next.is_alphanumeric() || next == '_'))
+        // The searched text is joined from its parts at run time, so this file, which the search also reads,
+        // holds no copy of a declaration text and adds no match.
+        let declaration = ["pub", "struct", name].join(" ");
+        let declarations: usize = sources
+            .iter()
+            .map(|(_, text)| {
+                text.match_indices(&declaration)
+                    .filter(|(at, _)| {
+                        text[at + declaration.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|next| !(next.is_alphanumeric() || next == '_'))
+                    })
+                    .count()
             })
-            .count();
-        assert_eq!(declarations, 1, "{name} is declared once");
+            .sum();
+        assert_eq!(
+            declarations, 1,
+            "{name} is declared once in the core's src/"
+        );
         let head = format!("#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
         let start = source.find(&head).expect("derive line above a plain head") + head.len();
         let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
