@@ -1,1 +1,4 @@
+//! Tod's core: the record types and their supporting values, with time, randomness and storage reached only
+//! through ports. Every value here is built by a pure constructor from values the caller passes in.
 
+pub mod records;
