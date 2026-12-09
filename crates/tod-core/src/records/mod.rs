@@ -1,4 +1,4 @@
-//! Record field types. Record field constructors enforce constraints on the values they receive.
+//! Record field types.
 
 mod authority;
 mod hash;

@@ -289,5 +289,9 @@ mod tests {
             assert_eq!(seen.insert(delivery), new, "{from} {named}");
         }
         assert_eq!(seen.len(), 3);
+        let base = DeliveryId::new(source("ci"), key("run-7"));
+        assert_eq!(base, DeliveryId::new(source("ci"), key("run-7")));
+        assert_ne!(base, DeliveryId::new(source("mail"), key("run-7")));
+        assert_ne!(base, DeliveryId::new(source("ci"), key("run-8")));
     }
 }

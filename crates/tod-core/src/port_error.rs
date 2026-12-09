@@ -62,7 +62,8 @@ impl PortError {
         self.kind
     }
 
-    /// The detail as `new` kept it, unescaped.    #[must_use]
+    /// The detail as `new` kept it, unescaped.
+    #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
     }
