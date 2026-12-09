@@ -7,18 +7,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
 
-use crate::{Kernel, KernelError, Plan};
-
-/// What one chunk of an intake call committed.
-enum Chunk {
-    Taken {
-        stored: Vec<EventId>,
-        duplicates: usize,
-        consumed: usize,
-        position: Position,
-    },
-    Failed,
-}
+use crate::{Kernel, KernelError, Plan, unavailable};
 
 impl Kernel {
     /// Takes up to `max` arrivals in chunks of at most `COMMIT_BOUND`. Each chunk is one read after the stored
@@ -29,43 +18,41 @@ impl Kernel {
         let mut remaining = max;
         loop {
             let chunk = remaining.min(COMMIT_BOUND);
-            let Chunk::Taken {
-                stored,
-                duplicates,
-                consumed,
-                position,
-            } = self.attempt(|| self.take_chunk(source, chunk))?
-            else {
-                return Err(KernelError::SourceUnreadable);
+            let taken = match self.attempt(|| self.take_chunk(source, chunk))? {
+                Ok(taken) => taken,
+                Err(failure) => {
+                    self.attempt(|| self.store_failure(source, &failure))?;
+                    return Err(KernelError::SourceUnreadable);
+                }
             };
             self.ports
                 .intake
-                .ack(source, position)
-                .map_err(|_| KernelError::Unavailable)?;
-            outcome.stored.extend(stored);
-            outcome.duplicates += duplicates;
-            outcome.position = position;
-            remaining -= consumed;
+                .ack(source, taken.position)
+                .map_err(unavailable)?;
+            let consumed = taken.stored.len() + taken.duplicates;
+            outcome.stored.extend(taken.stored);
+            outcome.duplicates += taken.duplicates;
+            outcome.position = taken.position;
+            remaining = remaining.saturating_sub(consumed);
             if consumed < chunk || remaining == 0 {
                 return Ok(outcome);
             }
         }
     }
 
-    /// One read of at most `chunk` arrivals and the commit that stores them. A failed read plans the commit
-    /// of the failure alone, which keeps the position.
-    fn take_chunk(&self, source: &SourceId, chunk: usize) -> Result<Plan<Chunk>, KernelError> {
+    /// One read of at most `chunk` arrivals and the commit that stores them, with what the chunk stored. A
+    /// failed read plans no commit and gives the failure with the store's time of the read.
+    fn take_chunk(
+        &self,
+        source: &SourceId,
+        chunk: usize,
+    ) -> Result<Plan<Result<IntakeOutcome, IntakeFailure>>, KernelError> {
         let key = Key::SourceCursor(source.clone());
         let (mut cursor, version) = self.fetch::<SourceCursor>(key)?;
         let now = self.now()?;
         let batch = match self.ports.intake.read(source, cursor.position, chunk) {
             Ok(batch) => batch,
-            Err(reason) => {
-                cursor.last_failure = Some(IntakeFailure::new(now, reason));
-                let put =
-                    Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
-                return Ok(Plan::Commit(put, Chunk::Failed));
-            }
+            Err(reason) => return Ok(Plan::Done(Err(IntakeFailure::new(now, reason)))),
         };
         let mut seen: BTreeSet<_> = self
             .scan::<Event>(RecordKind::Event)?
@@ -84,7 +71,7 @@ impl Kernel {
                 .ports
                 .blob_store
                 .put(cursor.compartment, arrival.payload())
-                .map_err(|_| KernelError::Unavailable)?;
+                .map_err(unavailable)?;
             let id = self.mint(EventId::mint)?;
             let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
             let kind = arrival.kind().clone();
@@ -100,14 +87,22 @@ impl Kernel {
         cursor.checked_at = Some(now);
         cursor.last_failure = None;
         let transaction = transaction.put(Record::SourceCursor(cursor), Expect::Version(version));
-        let consumed = batch.arrivals().len();
-        let taken = Chunk::Taken {
-            stored,
-            duplicates,
-            consumed,
-            position: batch.position(),
-        };
-        Ok(Plan::Commit(transaction, taken))
+        let taken = IntakeOutcome::new(stored, duplicates, batch.position());
+        Ok(Plan::Commit(transaction, Ok(taken)))
+    }
+
+    /// Stores `failure` on the cursor, which keeps its position, so a retry after a conflict reads the source
+    /// no second time.
+    fn store_failure(
+        &self,
+        source: &SourceId,
+        failure: &IntakeFailure,
+    ) -> Result<Plan<()>, KernelError> {
+        let key = Key::SourceCursor(source.clone());
+        let (mut cursor, version) = self.fetch::<SourceCursor>(key)?;
+        cursor.last_failure = Some(failure.clone());
+        let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
+        Ok(Plan::Commit(put, ()))
     }
 
     /// Judged inside the call from the stored cursor, the source's pending events and the store's clock, with

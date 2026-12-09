@@ -11,8 +11,7 @@ impl Kernel {
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
         self.attempt(|| {
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
-            let state = machines::task(held.state, TaskState::Running, false)
-                .map_err(|_| KernelError::IllegalTransition)?;
+            let state = machines::task(held.state, TaskState::Running, false)?;
             let now = self.now()?;
             let live = held.lease_expires_at.is_some_and(|expiry| now <= expiry);
             if live

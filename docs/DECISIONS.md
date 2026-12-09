@@ -811,19 +811,23 @@ largest value). Minting returns `OutOfRange` on `None` and never unwraps.
   nothing. A step, a park and a finish leave the lease fields as they are.
 - **`commit_step`** plans the step's waits first, as `register_wait` does, then the handled events, then the
   effects, as `request_effect` does, then the task's move through `machines::task`. A handled event that is not
-  bound to the lease's task refuses the step with `WrongTask`.
+  bound to the lease's task refuses the step with `WrongTask`. A step starts from `Running`, so a parked or
+  woken task runs again by a claim, the holder's own included, and a step on it before that claim is
+  `IllegalTransition`.
 - **`register_wait`** takes as the early completion the first pending event, in key order, that carries the
   correlation id and is unbound or bound to the task; the registering commit marks it handled and binds it to
   the task.
-- **`settle_wait`** refuses a completion event that carries another correlation id with `NotCorrelated`, binds
-  an unbound completion event to the wait's task, and returns a `Waiting` task to `Pending` in the same commit.
+- **`settle_wait`** refuses a completion event that carries another correlation id with `NotCorrelated` and
+  one bound to another task than the wait's with `WrongTask`, binds an unbound completion event to the wait's
+  task, and returns a `Waiting` task to `Pending` in the same commit.
 - **`cancel_task`** raises the token in its first commit, then cancels the open waits, at most
   `TRANSACTION_BOUND` in each further commit. A cancel of a cancelled task commits only the waits a crash left
   open; a cancel of a `Done` task is `IllegalTransition`.
 - **`intake`** dedupes against the source's stored events, read by one scan for each chunk, and stores each new
   payload in the blob store before the chunk's commit. It acknowledges through the stored position after every
   good check, an empty one included, so an acknowledgement lost to a crash between a commit and its `ack` is
-  made again by the next check. A failure whose own commit fails returns `Unavailable` in place of
+  made again by the next check. A failed read is stored on the cursor by a commit of its own, retried on a
+  conflict without a second read; a failure whose own commit fails returns `Unavailable` in place of
   `SourceUnreadable`.
 - **`request_effect`** derives the operation id from the compartment and the `serves` value of the task's
   stored record, never from the request. The lead's ruling on the operation id of a goal action
@@ -837,13 +841,18 @@ largest value). Minting returns `OutOfRange` on `None` and never unwraps.
   returns `Unavailable`; `Refused` stores `Failed`; `OutcomeUnknown` and every other kind store `Unknown`. The
   outcome commit carries no fence, as a receipt does, because a receipt is a fact of the destination; where it
   meets `Conflict`, the verb reads the operation again and keeps the stored state wherever `machines::operation`
-  refuses the move from it.
+  refuses the move from it. The fence is judged at the mark, and the send follows that commit: a holder that
+  pauses between its mark and its send can still send after a successor's lookup found no write and the
+  successor sent. So "at most one write" rests on the `Destination` contract of one write for each operation
+  id, and one send for each id holds where no holder pauses there; the sealed cases reach no commit inside
+  another running verb, and the simulation rig of the next increment does.
 - **`record_receipt`** returns `Confirmed` unchanged for a repeated receipt and refuses a receipt for an
   `Intended` or `Failed` operation with `IllegalTransition`. **`reconcile`** looks up `Dispatched` and `Unknown`
   operations only.
 - **`read`** denies a key that holds no record, a scope chain that returns to a scope it holds, and a missing
   cited record, all as `Denied(Read)`. It follows citations through notes only; another cited record is a leaf
-  whose compartment it checks.
+  whose compartment it checks. A source admitted once is checked again only where it is reached at a smaller
+  depth, so a read makes at most one store read for each cited key and depth.
 
 ### Three behaviors of the reference kernel's own choice
 

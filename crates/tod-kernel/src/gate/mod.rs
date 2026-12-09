@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::ports::record_store::Record;
 use tod_core::records::{CompartmentId, Key, Note, Scope, ScopeId, Task, TaskId};
@@ -43,29 +43,36 @@ impl Kernel {
             return Err(DENIED);
         }
         if let Record::Note(note) = &record {
-            self.check_cited(note, 1, &readable)?;
+            self.check_cited(note, 1, &readable, &mut BTreeMap::new())?;
         }
         Ok(record)
     }
 
-    /// Checks each source of `note`, which sits `depth` citations from the note that is read.
+    /// Checks each source of `note`, which sits `depth` citations from the note that is read. `checked` holds
+    /// each source admitted so far with the least depth it was reached at; a source reached again no deeper
+    /// reaches nothing new, so each key is read at most once for each depth.
     fn check_cited(
         &self,
         note: &Note,
         depth: usize,
         readable: &impl Fn(CompartmentId) -> bool,
+        checked: &mut BTreeMap<Key, usize>,
     ) -> Result<(), KernelError> {
         for source in &note.sources {
             if depth > NOTE_CHAIN_DEPTH {
                 return Err(DENIED);
+            }
+            if checked.get(source).is_some_and(|&at| at <= depth) {
+                continue;
             }
             let cited = self.get(source)?.ok_or(DENIED)?.into_record();
             if !readable(compartment(&cited)) {
                 return Err(DENIED);
             }
             if let Record::Note(next) = &cited {
-                self.check_cited(next, depth + 1, readable)?;
+                self.check_cited(next, depth + 1, readable, checked)?;
             }
+            checked.insert(source.clone(), depth);
         }
         Ok(())
     }

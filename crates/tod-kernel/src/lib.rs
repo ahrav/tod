@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use tod_core::machines;
 use tod_core::ports::record_store::{CommitError, Record, RecordKind, Transaction, Versioned};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -111,6 +112,17 @@ fn commit_error(error: CommitError) -> KernelError {
     }
 }
 
+impl<S> From<machines::Refused<S>> for KernelError {
+    fn from(_: machines::Refused<S>) -> Self {
+        Self::IllegalTransition
+    }
+}
+
+/// Every failure of a port read, a blob call or an intake or destination call ends the verb the same way.
+fn unavailable<E>(_: E) -> KernelError {
+    KernelError::Unavailable
+}
+
 /// What one attempt of a verb decided: a result that needs no write, or a transaction to commit first.
 enum Plan<T> {
     Done(T),
@@ -144,17 +156,11 @@ fn unpack<T: Stored>(row: Versioned) -> Option<(T, u64)> {
 
 impl Kernel {
     fn now(&self) -> Result<Timestamp, KernelError> {
-        self.ports
-            .record_store
-            .now()
-            .map_err(|_| KernelError::Unavailable)
+        self.ports.record_store.now().map_err(unavailable)
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, KernelError> {
-        self.ports
-            .record_store
-            .get(key)
-            .map_err(|_| KernelError::Unavailable)
+        self.ports.record_store.get(key).map_err(unavailable)
     }
 
     /// The record at `key` with its store version, or `None` when the key holds no record of type `T`.
@@ -167,11 +173,7 @@ impl Kernel {
     }
 
     fn scan<T: Stored>(&self, kind: RecordKind) -> Result<Vec<(T, u64)>, KernelError> {
-        let rows = self
-            .ports
-            .record_store
-            .scan(kind)
-            .map_err(|_| KernelError::Unavailable)?;
+        let rows = self.ports.record_store.scan(kind).map_err(unavailable)?;
         Ok(rows.into_iter().filter_map(unpack).collect())
     }
 

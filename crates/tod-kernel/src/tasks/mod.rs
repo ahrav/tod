@@ -7,6 +7,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest};
 
+use crate::ledger::operation_id;
 use crate::{Kernel, KernelError, Plan};
 
 /// A wait request judged against the store: a registered correlation id keeps its wait, and a new wait comes
@@ -18,10 +19,6 @@ use crate::{Kernel, KernelError, Plan};
 enum WaitPlan {
     Registered(WaitState),
     New(Wait, Option<(Event, u64)>),
-}
-
-fn refused<S>(_: machines::Refused<S>) -> KernelError {
-    KernelError::IllegalTransition
 }
 
 impl Kernel {
@@ -42,10 +39,7 @@ impl Kernel {
                     continue;
                 };
                 if let Some((completed, at)) = completion {
-                    let (mut event, at) = events.remove(&completed.id).unwrap_or((completed, at));
-                    event.status = EventStatus::Handled;
-                    event.task = Some(task.id);
-                    events.insert(event.id, (event, at));
+                    events.insert(completed.id, (completed, at));
                 }
                 opened |= wait.state == WaitState::Open;
                 transaction = transaction.put(Record::Wait(wait), Expect::Absent);
@@ -63,7 +57,14 @@ impl Kernel {
             }
             let mut operations = BTreeMap::new();
             for request in &step.effects {
-                self.plan_effect(&task, request, now, &mut operations)?;
+                let id = operation_id(&task, request);
+                let current = match operations.remove(&id) {
+                    Some(planned) => Some(planned),
+                    None => self.stored_operation(id)?,
+                };
+                if let Some(put) = self.plan_effect(&task, request, now, current)? {
+                    operations.insert(id, put);
+                }
             }
             for (_, (operation, expect)) in operations {
                 transaction = transaction.put(Record::Operation(operation), expect);
@@ -78,7 +79,11 @@ impl Kernel {
             };
             let open_wait =
                 to == TaskState::Waiting && (opened || self.holds_open_wait(task.id)?);
-            task.state = machines::task(task.state, to, open_wait).map_err(refused)?;
+            // A step starts from `Running`: a parked or woken task runs again by a claim.
+            if task.state != TaskState::Running {
+                return Err(KernelError::IllegalTransition);
+            }
+            task.state = machines::task(task.state, to, open_wait)?;
             let transaction = transaction.put(Record::Task(task), Expect::Version(version));
             Ok(Plan::Commit(transaction, ()))
         })
@@ -132,7 +137,7 @@ impl Kernel {
         let completion = self.early_completion(correlation, task.id)?;
         let completion = match completion {
             Some((mut event, at)) => {
-                wait.state = machines::wait(wait.state, WaitState::Completed).map_err(refused)?;
+                wait.state = machines::wait(wait.state, WaitState::Completed)?;
                 event.status = EventStatus::Handled;
                 event.task = Some(task.id);
                 Some((event, at))
@@ -184,9 +189,12 @@ impl Kernel {
                     if event.correlation_id != Some(correlation_id) {
                         return Err(KernelError::NotCorrelated);
                     }
+                    if event.task.is_some_and(|bound| bound != wait.task) {
+                        return Err(KernelError::WrongTask);
+                    }
                     if event.status != EventStatus::Handled || event.task.is_none() {
                         event.status = EventStatus::Handled;
-                        event.task.get_or_insert(wait.task);
+                        event.task = Some(wait.task);
                         transaction = transaction.put(Record::Event(event), Expect::Version(at));
                     }
                     WaitState::Completed
@@ -198,14 +206,13 @@ impl Kernel {
                     WaitState::TimedOut
                 }
             };
-            wait.state = machines::wait(wait.state, to).map_err(refused)?;
+            wait.state = machines::wait(wait.state, to)?;
             let task = wait.task;
             transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
             if let Some((mut held, at)) = self.load::<Task>(&Key::Task(task))?
                 && held.state == TaskState::Waiting
             {
-                held.state =
-                    machines::task(held.state, TaskState::Pending, false).map_err(refused)?;
+                held.state = machines::task(held.state, TaskState::Pending, false)?;
                 transaction = transaction.put(Record::Task(held), Expect::Version(at));
             }
             Ok(Plan::Commit(transaction, SettleOutcome::Settled))
@@ -221,8 +228,7 @@ impl Kernel {
             if held.state == TaskState::Cancelled {
                 return Ok(Plan::Done(()));
             }
-            held.state =
-                machines::task(held.state, TaskState::Cancelled, false).map_err(refused)?;
+            held.state = machines::task(held.state, TaskState::Cancelled, false)?;
             held.fencing_token = held
                 .fencing_token
                 .successor()
@@ -243,7 +249,7 @@ impl Kernel {
             .take(TRANSACTION_BOUND);
         let mut transaction = Transaction::new();
         for (mut wait, version) in open {
-            wait.state = machines::wait(wait.state, WaitState::Cancelled).map_err(refused)?;
+            wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
             transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
         }
         if transaction.is_empty() {

@@ -1,19 +1,25 @@
 //! The kernel verbs over the in-memory ports: early completions and settlements (invariant 3), the read gate
-//! through scope chains and notes (invariant 4), intake health (invariant 5), and a dead store.
+//! and the publish check through scope chains and notes (invariant 4), intake health (invariant 5), steps,
+//! cancels and claims, the outcomes of a send, and a dead store.
 
 use std::cell::Cell;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::destination::{Destination, InMemoryDestination};
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
-use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CancelRule, Claim, ClaimId, CompartmentId, ContentHash, CorrelationId, Cost,
     DeliveryKey, DestinationId, EffectKind, EventId, EventKind, EventStatus, Key, Note, NoteId,
-    Position, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, SubjectId, Task,
-    TaskId, Timestamp, Trigger, WaitState, WorkerId,
+    Operation, OperationId, OperationState, Position, Receipt, RunId, Scope, ScopeId, Serves,
+    SourceCursor, SourceId, Statement, SubjectId, Task, TaskId, TaskState, Timestamp, Trigger,
+    WaitState, WorkerId,
 };
 use tod_core::verbs::{
-    EffectRequest, HealthState, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement, WaitRequest,
+    EffectRequest, HealthState, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement, Step, StepEnd,
+    WaitRequest,
 };
 use tod_kernel::{DenialKind, Kernel, KernelError};
 
@@ -130,6 +136,38 @@ impl Rig {
 
     fn correlation(&self) -> CorrelationId {
         CorrelationId::mint(self.at(), self.draw()).unwrap()
+    }
+
+    fn task(&self, id: TaskId) -> (Task, u64) {
+        let row = self.row(&Key::Task(id));
+        let version = row.version();
+        match row.into_record() {
+            Record::Task(task) => (task, version),
+            other => panic!("{other:?} under a task key"),
+        }
+    }
+
+    fn operation(&self, id: OperationId) -> Operation {
+        match self.row(&Key::Operation(id)).into_record() {
+            Record::Operation(operation) => operation,
+            other => panic!("{other:?} under an operation key"),
+        }
+    }
+
+    fn event_status(&self, id: EventId) -> EventStatus {
+        match self.row(&Key::Event(id)).into_record() {
+            Record::Event(event) => event.status,
+            other => panic!("{other:?} under an event key"),
+        }
+    }
+
+    /// A further worker over the same records, with its own kernel handle.
+    fn other_worker(&self) -> Kernel {
+        let worker = self.ports.worker();
+        Kernel::new(
+            worker.ports(),
+            WorkerId::mint(self.at(), self.draw()).unwrap(),
+        )
     }
 
     fn note(&self, sources: Vec<Key>) -> Key {
@@ -290,6 +328,23 @@ fn a_read_checks_every_scope_to_the_root_and_every_cited_source() {
         rig.kernel.read(actor, &chain(NOTE_CHAIN_DEPTH + 1)),
         Err(DENIED)
     );
+    let direct = Key::Claim(fact);
+    assert_eq!(
+        rig.kernel.read(actor, &direct),
+        Err(DENIED),
+        "the fact itself"
+    );
+    rig.put(Record::Scope(rig.scope_record(root, None, &[root, facts])));
+    assert!(
+        matches!(rig.kernel.read(actor, &direct), Ok(Record::Claim(_))),
+        "a restored grant"
+    );
+    let stranger = TaskId::mint(at, rig.draw()).unwrap();
+    assert_eq!(
+        rig.kernel.read(stranger, &other),
+        Err(DENIED),
+        "an absent actor task"
+    );
     let missing = rig.note(vec![Key::Note(NoteId::mint(at, rig.draw()).unwrap())]);
     assert_eq!(
         rig.kernel.read(actor, &missing),
@@ -379,4 +434,194 @@ fn a_dead_store_ends_each_verb_with_an_error_and_sends_and_acknowledges_nothing(
     assert_eq!(rig.ports.destination().sends(&tracker()), vec![]);
     assert_eq!(dead.cancel_task(lease.task), Err(KernelError::Unavailable));
     assert!(worker.record_store().killed());
+}
+
+#[test]
+fn a_step_marks_only_its_own_events_and_parks_only_on_an_open_wait() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let foreign = rig.take_in(arrival("other"));
+    assert!(
+        rig.kernel
+            .bind(foreign)
+            .unwrap()
+            .is_some_and(|task| task != lease.task)
+    );
+    let (_, version) = rig.task(lease.task);
+    let handled = Step::new(vec![foreign], vec![], vec![], StepEnd::Continue);
+    assert_eq!(
+        rig.kernel.commit_step(&lease, handled),
+        Err(KernelError::WrongTask)
+    );
+    assert_eq!(rig.event_status(foreign), EventStatus::Pending);
+    let parked = Step::new(vec![], vec![], vec![], StepEnd::Park);
+    assert_eq!(
+        rig.kernel.commit_step(&lease, parked),
+        Err(KernelError::IllegalTransition)
+    );
+    // The step's one wait completes from an early event, so it leaves no open wait to park on.
+    let correlation = rig.correlation();
+    let early = rig.take_in(arrival("early").with_correlation_id(correlation));
+    let waits = vec![wait_on(correlation, START + 50)];
+    let parked = Step::new(vec![], waits, vec![], StepEnd::Park);
+    assert_eq!(
+        rig.kernel.commit_step(&lease, parked),
+        Err(KernelError::IllegalTransition)
+    );
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
+    assert_eq!(
+        rig.task(lease.task).1,
+        version,
+        "no refused step changes the task"
+    );
+}
+
+#[test]
+fn a_settlement_wakes_a_parked_task_and_a_cancel_settles_every_open_wait() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let (first, second) = (rig.correlation(), rig.correlation());
+    let waits = vec![wait_on(first, START + 50), wait_on(second, START + 50)];
+    let parked = Step::new(vec![], waits, vec![], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&lease, parked), Ok(()));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Waiting);
+    let done = rig.take_in(arrival("first").with_correlation_id(first));
+    assert_eq!(
+        rig.kernel.bind(done),
+        Ok(Some(lease.task)),
+        "bound through the wait"
+    );
+    let settled = rig.kernel.settle_wait(first, Settlement::Completion(done));
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Pending);
+    let step = Step::new(vec![], vec![], vec![], StepEnd::Continue);
+    let unclaimed = rig.kernel.commit_step(&lease, step);
+    assert_eq!(
+        unclaimed,
+        Err(KernelError::IllegalTransition),
+        "a woken task runs by a claim"
+    );
+    // The lease is live through its expiry by the store's clock and ends one millisecond later.
+    let other = rig.other_worker();
+    rig.ports.record_store().set(lease.expires_at);
+    assert_eq!(other.claim(lease.task), Err(KernelError::LeaseHeld));
+    rig.ports.record_store().advance(1);
+    let taken = other.claim(lease.task).unwrap();
+    assert!(taken.token > lease.token);
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+    assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
+    let (cancelled, version) = rig.task(lease.task);
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert!(
+        cancelled.fencing_token > taken.token,
+        "every lease on the task is stale"
+    );
+    let timeout = rig.kernel.settle_wait(second, Settlement::Timeout);
+    assert_eq!(
+        timeout,
+        Ok(SettleOutcome::AlreadySettled(WaitState::Cancelled))
+    );
+    let wait = rig.row(&Key::Wait(second));
+    assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
+    assert_eq!(
+        (rig.task(lease.task).1, rig.row(&Key::Wait(second))),
+        (version, wait)
+    );
+    assert_eq!(other.claim(lease.task), Err(KernelError::IllegalTransition));
+}
+
+#[test]
+fn publish_is_judged_by_the_current_scopes_before_any_send() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let kind = EffectKind::new("comment").unwrap();
+    let effect = EffectRequest::new(kind, tracker(), b"body".to_vec());
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let mut narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
+    narrowed.authority = Authority::empty().with_read(CompartmentId::of(rig.scope));
+    rig.put(Record::Scope(narrowed));
+    let denied = KernelError::Denied(DenialKind::Publish);
+    assert_eq!(rig.kernel.dispatch(&lease, operation), Err(denied));
+    assert_eq!(rig.operation(operation).state, OperationState::Intended);
+    assert_eq!(rig.ports.destination().sends(&tracker()), vec![]);
+    let other = rig.leased_task("other");
+    assert_eq!(
+        rig.kernel.dispatch(&other, operation),
+        Err(KernelError::WrongTask)
+    );
+    rig.put(Record::Scope(rig.scope_record(
+        rig.scope,
+        None,
+        &[rig.scope],
+    )));
+    let dispatched = rig.kernel.dispatch(&lease, operation);
+    assert_eq!(
+        dispatched,
+        Ok(OperationState::Confirmed),
+        "a restored grant publishes"
+    );
+    assert_eq!(rig.ports.destination().writes(&tracker()).len(), 1);
+}
+
+/// A destination over the in-memory one whose next `deliver` calls fail with the queued kinds, last first,
+/// before they reach it.
+struct Failing {
+    inner: InMemoryDestination,
+    next: Mutex<Vec<PortErrorKind>>,
+}
+
+impl Destination for Failing {
+    fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        let queued = self
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        match queued {
+            Some(kind) => Err(PortError::new(kind, "a queued failure")),
+            None => self.inner.deliver(operation, payload),
+        }
+    }
+
+    fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.inner.lookup(operation)
+    }
+}
+
+#[test]
+fn an_unreached_destination_keeps_the_mark_and_a_refusal_stores_failed() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let failing = Arc::new(Failing {
+        inner: InMemoryDestination::new(),
+        next: Mutex::new(vec![PortErrorKind::Refused, PortErrorKind::Unavailable]),
+    });
+    let mut ports: Ports = rig.ports.ports();
+    ports.destination = failing.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let request = |kind: &str| {
+        let effect = EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), kind.into());
+        kernel.request_effect(&lease, effect).unwrap()
+    };
+    let (comment, label) = (request("comment"), request("label"));
+    assert_eq!(
+        kernel.dispatch(&lease, comment),
+        Err(KernelError::Unavailable)
+    );
+    assert_eq!(rig.operation(comment).state, OperationState::Dispatched);
+    let refused = kernel.dispatch(&lease, label);
+    assert_eq!(refused, Ok(OperationState::Failed));
+    assert_eq!(rig.operation(label).receipt, None);
+    assert_eq!(
+        kernel.dispatch(&lease, comment),
+        Ok(OperationState::Confirmed),
+        "sent again"
+    );
+    assert_eq!(kernel.dispatch(&lease, label), Ok(OperationState::Failed));
+    let writes = failing.inner.writes(&tracker());
+    assert_eq!(writes.len(), 1, "one write, for the confirmed operation");
+    assert_eq!(
+        rig.operation(comment).receipt.as_ref(),
+        Some(writes[0].receipt())
+    );
 }
