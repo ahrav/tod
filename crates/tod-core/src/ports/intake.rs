@@ -401,10 +401,15 @@ fn suite_arrivals(run: u64) -> [Arrival; 6] {
         let mut payload = format!("conformance payload {run:x} {n}").into_bytes();
         if n == 5 {
             payload.extend_from_slice(b"\0\xff\xfe\r\n");
-            let subjects = vec![SubjectId::mint(at, draw(1)), SubjectId::mint(at, draw(2))];
+            let subjects = vec![
+                SubjectId::mint(at, draw(1)).expect("time 0 lies inside the id range"),
+                SubjectId::mint(at, draw(2)).expect("time 0 lies inside the id range"),
+            ];
             Arrival::new(key, kind.clone(), subjects, payload)
-                .with_correlation_id(CorrelationId::mint(at, draw(3)))
-                .with_task(TaskId::mint(at, draw(4)))
+                .with_correlation_id(
+                    CorrelationId::mint(at, draw(3)).expect("time 0 lies inside the id range"),
+                )
+                .with_task(TaskId::mint(at, draw(4)).expect("time 0 lies inside the id range"))
         } else {
             Arrival::new(key, kind.clone(), Vec::new(), payload)
         }

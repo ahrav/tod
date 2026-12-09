@@ -61,7 +61,10 @@ impl BlobStore for InMemoryBlobStore {
 pub fn conformance(store: &dyn BlobStore, run: u64) {
     let compartment = |draw: u16| {
         let draw = (u128::from(run) << 16) | u128::from(draw);
-        CompartmentId::of(ScopeId::mint(Timestamp::from_millis(0), draw))
+        CompartmentId::of(
+            ScopeId::mint(Timestamp::from_millis(0), draw)
+                .expect("time 0 lies inside the id range"),
+        )
     };
     let (home, other) = (compartment(1), compartment(2));
     let get = |compartment: CompartmentId, hash: &ContentHash| {

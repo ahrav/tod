@@ -44,7 +44,8 @@ pub enum ClaimState {
 pub enum TaskState {
     /// Ready to be claimed.
     Pending,
-    /// Held under a lease.
+    /// A claim places the task under a lease until `lease_expires_at`; once the lease has ended the task can
+    /// be claimed again.
     Running,
     /// Parked on an open wait.
     Waiting,
@@ -59,7 +60,7 @@ pub enum TaskState {
 pub enum EventStatus {
     /// Stored and not yet handled.
     Pending,
-    /// Handled by a step that continues it.
+    /// A step continued the event, or the event completed a wait.
     Handled,
 }
 

@@ -1,5 +1,8 @@
-//! The supporting types that the records name in their fields. Each keeps its inner value private and is built
-//! through a constructor that checks it, so a rule on a field lives in the field's type.
+//! The records and the values their fields hold.
+//!
+//! The nine day-one records, the two auxiliary records and `Key` have public fields; each record's `new` checks
+//! nothing, and `Scope::is_well_formed` and `Task::is_well_formed` state the two cross-field rules. The
+//! supporting types keep their inner values private and are built through constructors that check them.
 
 mod authority;
 mod auxiliary;

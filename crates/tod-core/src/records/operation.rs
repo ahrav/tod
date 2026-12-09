@@ -11,6 +11,8 @@ const SERVES_FINDING: u8 = 1;
 
 /// The id of one logical action on a destination: a BLAKE3 digest of the compartment, what the task serves,
 /// the effect kind and the destination. The same action keeps its id across attempts, workers and wordings.
+/// Requests with the same `compartment`, `serves`, `kind` and `destination` identify one operation, so the
+/// tasks of one compartment that serve `Serves::Goal` share one id for each kind and destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OperationId([u8; 32]);
 
@@ -37,7 +39,8 @@ impl OperationId {
         match serves {
             Serves::Goal => field(&[SERVES_GOAL]),
             Serves::Finding(subject) => {
-                let mut bytes = [SERVES_FINDING; 17];
+                let mut bytes = [0; 17];
+                bytes[0] = SERVES_FINDING;
                 bytes[1..].copy_from_slice(&subject.to_bytes());
                 field(&bytes);
             }
@@ -61,8 +64,29 @@ mod tests {
         CompartmentId, DestinationId, EffectKind, ScopeId, Serves, SubjectId, Timestamp,
     };
 
+    /// `DESTINATION` occupies 8 UTF-8 bytes, so its byte length differs from both its character count (7) and
+    /// the byte length of `"comment"` (7).
+    const DESTINATION: &str = "Track\u{e9}r";
+
+    fn mint_scope(millis: u64, draw: u128) -> ScopeId {
+        ScopeId::mint(Timestamp::from_millis(millis), draw).unwrap()
+    }
+
     fn id(scope: u128, serves: Serves, kind: &str, destination: &str) -> OperationId {
-        let compartment = CompartmentId::of(ScopeId::mint(Timestamp::from_millis(9), scope));
+        derive(
+            CompartmentId::of(mint_scope(9, scope)),
+            serves,
+            kind,
+            destination,
+        )
+    }
+
+    fn derive(
+        compartment: CompartmentId,
+        serves: Serves,
+        kind: &str,
+        destination: &str,
+    ) -> OperationId {
         OperationId::derive(
             compartment,
             serves,
@@ -73,16 +97,17 @@ mod tests {
 
     #[test]
     fn equal_for_equal_inputs_and_apart_for_any_change() {
-        let finding = Serves::Finding(SubjectId::mint(Timestamp::from_millis(3), 4));
-        let other_finding = Serves::Finding(SubjectId::mint(Timestamp::from_millis(3), 5));
+        let subject = |draw| SubjectId::mint(Timestamp::from_millis(3), draw).unwrap();
+        let finding = Serves::Finding(subject(4));
         let base = id(1, finding, "comment", "tracker");
         assert_eq!(base, id(1, finding, "comment", "tracker"));
         for changed in [
             id(2, finding, "comment", "tracker"),
-            id(1, other_finding, "comment", "tracker"),
+            id(1, Serves::Finding(subject(5)), "comment", "tracker"),
             id(1, Serves::Goal, "comment", "tracker"),
             id(1, finding, "label", "tracker"),
             id(1, finding, "comment", "mail"),
+            id(1, finding, "comment", "Tracker"),
         ] {
             assert_ne!(base, changed);
         }
@@ -98,17 +123,28 @@ mod tests {
 
     #[test]
     fn digest_follows_the_recorded_encoding() {
-        // Version 1, then each field as its length in 8 little-endian bytes and its bytes.
-        let scope = ScopeId::mint(Timestamp::from_millis(9), 1).to_bytes();
-        let subject = SubjectId::mint(Timestamp::from_millis(3), 4);
-        let finding = [&[1][..], &subject.to_bytes()].concat();
-        for (serves, tagged) in [(Serves::Goal, vec![0]), (Serves::Finding(subject), finding)] {
+        // The test builds the version 1 digest input independently of `OperationId::derive`.
+        let scope = mint_scope(0x0102_0304_0506, 0x0708_090a_0b0c_0d0e_0f10);
+        let scope_bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let subject = SubjectId::mint(
+            Timestamp::from_millis(0xf1f2_f3f4_f5f6),
+            0xf7f8_f9fa_fbfc_fdfe_ff00,
+        )
+        .unwrap();
+        let finding = [
+            1, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+            0xff, 0,
+        ];
+        for (serves, tagged) in [
+            (Serves::Goal, &[0][..]),
+            (Serves::Finding(subject), &finding),
+        ] {
             let mut expected = vec![1];
-            for field in [&scope[..], &tagged, b"comment", b"tracker"] {
+            for field in [&scope_bytes[..], tagged, b"comment", DESTINATION.as_bytes()] {
                 expected.extend_from_slice(&(field.len() as u64).to_le_bytes());
                 expected.extend_from_slice(field);
             }
-            let derived = id(1, serves, "comment", "tracker");
+            let derived = derive(CompartmentId::of(scope), serves, "comment", DESTINATION);
             assert_eq!(derived.as_bytes(), blake3::hash(&expected).as_bytes());
         }
     }

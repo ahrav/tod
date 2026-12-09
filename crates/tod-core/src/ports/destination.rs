@@ -166,9 +166,10 @@ pub fn conformance(
     );
     let at = Timestamp::from_millis(0);
     let draw = |n: u16| (u128::from(run) << 16) | u128::from(n);
-    let scope = ScopeId::mint(at, draw(1));
+    let scope = ScopeId::mint(at, draw(1)).expect("time 0 lies inside the id range");
     let compartment = CompartmentId::of(scope);
-    let serves = Serves::Finding(SubjectId::mint(at, draw(2)));
+    let serves =
+        Serves::Finding(SubjectId::mint(at, draw(2)).expect("time 0 lies inside the id range"));
     let operation = |kind: &str, task: TaskId, payload: &[u8]| {
         let kind = EffectKind::new(kind).expect("a valid label");
         let id = OperationId::derive(compartment, serves, &kind, to);
@@ -177,14 +178,14 @@ pub fn conformance(
         operation.state = OperationState::Dispatched;
         operation
     };
-    let task = TaskId::mint(at, draw(3));
+    let task = TaskId::mint(at, draw(3)).expect("time 0 lies inside the id range");
     let (first, second, unsent) = (
         operation("conformance-first", task, wording),
         operation("conformance-second", task, wording),
         operation("conformance-unsent", task, wording),
     );
     let mut reworded = first.clone();
-    reworded.task = TaskId::mint(at, draw(4));
+    reworded.task = TaskId::mint(at, draw(4)).expect("time 0 lies inside the id range");
     reworded.payload_hash = ContentHash::of(new_wording);
     let mut reconciled = first.clone();
     reconciled.state = OperationState::Unknown;

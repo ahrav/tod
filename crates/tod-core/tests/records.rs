@@ -1,0 +1,146 @@
+//! The checks live in `tests/` because their literals would violate C6 in `src/`. `mod records` puts them
+//! under the filter `records::`.
+
+mod records {
+    use std::path::{Path, PathBuf};
+
+    /// The nine texts of C6: a line of the core's `src/` that holds one, in code, a comment or a doc line,
+    /// fails the check.
+    const FORBIDDEN: [&str; 9] = [
+        "std::net",
+        "std::fs",
+        "std::process",
+        "std::env",
+        "std::thread::sleep",
+        "SystemTime::now",
+        "Instant::now",
+        "thread_rng",
+        "OsRng",
+    ];
+
+    const DAY_ONE_FIELDS: [(&str, &str); 9] = [
+        (
+            "Scope",
+            "id: ScopeId; parent: Option<ScopeId>; goal_version: GoalVersion; authority: Authority; budget: Budget",
+        ),
+        (
+            "Event",
+            "id: EventId; delivery_id: DeliveryId; subjects: Vec<SubjectId>; kind: EventKind; \
+             payload_hash: ContentHash; status: EventStatus; task: Option<TaskId>; \
+             correlation_id: Option<CorrelationId>",
+        ),
+        (
+            "Task",
+            "id: TaskId; parent_task: Option<TaskId>; serves: Serves; lease_holder: Option<WorkerId>; \
+             fencing_token: FencingToken; state: TaskState; lease_expires_at: Option<Timestamp>",
+        ),
+        (
+            "Wait",
+            "correlation_id: CorrelationId; task: TaskId; trigger: Trigger; deadline: Timestamp; \
+             cancel_rule: CancelRule; state: WaitState",
+        ),
+        (
+            "Operation",
+            "id: OperationId; task: TaskId; payload_hash: ContentHash; receipt: Option<Receipt>; \
+             state: OperationState; destination: DestinationId",
+        ),
+        (
+            "TraceEntry",
+            "id: TraceId; task: TaskId; run: RunId; kind: TraceKind; model_version: Option<ModelVersion>; \
+             instruction_version: Option<InstructionVersion>; payload_ref: PayloadRef; cost: Cost",
+        ),
+        (
+            "Subject",
+            "id: SubjectId; aliases: Vec<Alias>; kind: SubjectKind",
+        ),
+        (
+            "Link",
+            "id: LinkId; from: SubjectId; to: SubjectId; kind: LinkKind; origin: Origin; \
+             evidence: Vec<EvidenceRef>; checked_commit: Option<CommitId>",
+        ),
+        (
+            "Claim",
+            "id: ClaimId; subject: SubjectId; statement: Statement; origin_run: RunId; \
+             evidence: Vec<EvidenceRef>; untrusted_origin: bool; state: ClaimState",
+        ),
+    ];
+
+    fn core_sources() -> Vec<(PathBuf, String)> {
+        fn walk(dir: &Path, found: &mut Vec<(PathBuf, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    found.push((path, text));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        found
+    }
+
+    #[test]
+    fn core_source_spells_no_forbidden_text() {
+        let sources = core_sources();
+        assert!(
+            sources
+                .iter()
+                .any(|(path, _)| path.ends_with("records/record_tests.rs")),
+            "the walk reads the test files under src/ too"
+        );
+        for (path, text) in &sources {
+            for (number, line) in text.lines().enumerate() {
+                for forbidden in FORBIDDEN {
+                    assert!(
+                        !line.contains(forbidden),
+                        "{}:{} spells {forbidden}",
+                        path.display(),
+                        number + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nine_records_keep_the_plain_form() {
+        let sources = core_sources();
+        let source = include_str!("../src/records/day_one.rs");
+        let common = "scope: ScopeId; compartment: CompartmentId; created_at: Timestamp; schema_version: SchemaVersion";
+        for (name, own) in DAY_ONE_FIELDS {
+            let declaration = format!("pub struct {name}");
+            let declarations: usize = sources
+                .iter()
+                .map(|(_, text)| {
+                    text.match_indices(&declaration)
+                        .filter(|(at, _)| {
+                            text[at + declaration.len()..]
+                                .chars()
+                                .next()
+                                .is_none_or(|next| !(next.is_alphanumeric() || next == '_'))
+                        })
+                        .count()
+                })
+                .sum();
+            assert_eq!(
+                declarations, 1,
+                "{name} is declared once in the core's src/"
+            );
+            let head = format!("#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
+            let start = source.find(&head).expect("derive line above a plain head") + head.len();
+            let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+            let expected: Vec<String> = own
+                .split("; ")
+                .chain(common.split("; "))
+                .map(|field| format!("    pub {field},"))
+                .collect();
+            assert_eq!(body.lines().collect::<Vec<_>>(), expected, "{name}");
+        }
+    }
+}

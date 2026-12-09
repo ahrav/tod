@@ -27,17 +27,18 @@ mod tests {
 
     #[test]
     fn empty_input_matches_the_published_vector() {
-        let hex: String = ContentHash::of(b"")
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(hex, EMPTY);
+        let digest = blake3::Hash::from_bytes(*ContentHash::of(b"").as_bytes());
+        assert_eq!(digest.to_hex().as_str(), EMPTY);
     }
 
     #[test]
-    fn equal_bytes_give_equal_hashes() {
+    fn bytes_are_hashed_exactly_as_given() {
+        let bytes = b"Payload \xff\x00";
+        assert_eq!(
+            ContentHash::of(bytes).as_bytes(),
+            blake3::hash(bytes).as_bytes()
+        );
         assert_eq!(ContentHash::of(b"payload"), ContentHash::of(b"payload"));
-        assert_ne!(ContentHash::of(b"payload"), ContentHash::of(b"payload "));
+        assert_ne!(ContentHash::of(b"payload1"), ContentHash::of(b"payload2"));
     }
 }
