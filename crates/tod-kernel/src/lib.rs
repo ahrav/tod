@@ -1,9 +1,16 @@
 //! Tod's kernel: the verbs over the core's called ports.
+//!
+//! A verb reads what it needs through the record store, plans one transaction from those reads, and commits
+//! it. A commit that meets `Conflict` means another handle wrote first, so the verb reads again and plans
+//! anew, up to `ATTEMPTS` times. Every other failure of a port ends the verb with an error.
 
 use std::fmt;
 
+use tod_core::ports::record_store::{CommitError, Record, RecordKind, Transaction, Versioned};
 use tod_core::ports::wiring::Ports;
-use tod_core::records::WorkerId;
+use tod_core::records::{
+    Event, Key, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+};
 
 mod gate;
 mod intake;
@@ -12,11 +19,10 @@ mod ledger;
 mod router;
 mod tasks;
 
+/// The plans one verb call commits before it returns `KernelError::Contended`.
+const ATTEMPTS: usize = 8;
+
 #[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "the refusing verb bodies read neither field; the reference kernel's bodies read both"
-)]
 pub struct Kernel {
     ports: Ports,
     worker: WorkerId,
@@ -39,6 +45,26 @@ pub enum KernelError {
     TaskCancelled,
     OutcomeUnknown,
     SourceUnreadable,
+    /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
+    Unavailable,
+    /// The record a call names is absent from the store.
+    NotFound(Key),
+    /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
+    NotDue,
+    /// The state machine of the record refuses the move the call asks for.
+    IllegalTransition,
+    /// The call names an event or an operation that belongs to a task other than the lease's.
+    WrongTask,
+    /// A completion event that carries another correlation id than the wait's.
+    NotCorrelated,
+    /// The blob store holds no bytes for the payload hash an operation names.
+    PayloadMissing,
+    /// The call's commit holds more guards and puts than the transaction bound.
+    TooLarge,
+    /// Other handles changed the records the call read on each of its attempts.
+    Contended,
+    /// A worker's clock reads past the time range of an id, or a fencing token is at its largest value.
+    OutOfRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,25 +85,130 @@ impl fmt::Display for KernelError {
             Self::TaskCancelled => f.write_str("the task is cancelled"),
             Self::OutcomeUnknown => f.write_str("the outcome of the send is unknown"),
             Self::SourceUnreadable => f.write_str("the source's read failed"),
+            Self::Unavailable => f.write_str("a port is unavailable"),
+            Self::NotFound(key) => write!(f, "no record at {key:?}"),
+            Self::NotDue => f.write_str("the wait's deadline is still ahead"),
+            Self::IllegalTransition => f.write_str("the state machine refuses the move"),
+            Self::WrongTask => f.write_str("the record belongs to another task"),
+            Self::NotCorrelated => f.write_str("the event carries another correlation id"),
+            Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
+            Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
+            Self::Contended => f.write_str("the records kept changing under the call"),
+            Self::OutOfRange => f.write_str("a clock or a token is out of range"),
         }
     }
 }
 
 impl std::error::Error for KernelError {}
 
+/// `Fenced` reaches a verb only from a fenced commit, so it means the lease is lost.
+fn commit_error(error: CommitError) -> KernelError {
+    match error {
+        CommitError::Fenced(_) => KernelError::LeaseLost,
+        CommitError::Conflict(_) => KernelError::Contended,
+        CommitError::Invalid => KernelError::TooLarge,
+        _ => KernelError::Unavailable,
+    }
+}
+
+/// What one attempt of a verb decided: a result that needs no write, or a transaction to commit first.
+enum Plan<T> {
+    Done(T),
+    Commit(Transaction, T),
+}
+
+/// A record type that the store returns as one variant of `Record`.
+trait Stored: Sized {
+    fn from_record(record: Record) -> Option<Self>;
+}
+
+macro_rules! stored {
+    ($($name:ident),+) => {$(
+        impl Stored for $name {
+            fn from_record(record: Record) -> Option<Self> {
+                match record {
+                    Record::$name(inner) => Some(inner),
+                    _ => None,
+                }
+            }
+        }
+    )+};
+}
+
+stored!(Scope, Event, Task, Wait, Operation, SourceCursor, Note);
+
+fn unpack<T: Stored>(row: Versioned) -> Option<(T, u64)> {
+    let version = row.version();
+    T::from_record(row.into_record()).map(|record| (record, version))
+}
+
+impl Kernel {
+    fn now(&self) -> Result<Timestamp, KernelError> {
+        self.ports
+            .record_store
+            .now()
+            .map_err(|_| KernelError::Unavailable)
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, KernelError> {
+        self.ports
+            .record_store
+            .get(key)
+            .map_err(|_| KernelError::Unavailable)
+    }
+
+    /// The record at `key` with its store version, or `None` when the key holds no record of type `T`.
+    fn load<T: Stored>(&self, key: &Key) -> Result<Option<(T, u64)>, KernelError> {
+        Ok(self.get(key)?.and_then(unpack))
+    }
+
+    fn fetch<T: Stored>(&self, key: Key) -> Result<(T, u64), KernelError> {
+        self.load(&key)?.ok_or(KernelError::NotFound(key))
+    }
+
+    fn scan<T: Stored>(&self, kind: RecordKind) -> Result<Vec<(T, u64)>, KernelError> {
+        let rows = self
+            .ports
+            .record_store
+            .scan(kind)
+            .map_err(|_| KernelError::Unavailable)?;
+        Ok(rows.into_iter().filter_map(unpack).collect())
+    }
+
+    /// An id minted from this worker's clock and one entropy draw.
+    fn mint<T>(&self, mint: fn(Timestamp, u128) -> Option<T>) -> Result<T, KernelError> {
+        let draw = self.ports.entropy.next_u128();
+        mint(self.ports.clock.now(), draw).ok_or(KernelError::OutOfRange)
+    }
+
+    /// Runs `plan` until its transaction commits or it decides without a write. A `Conflict` starts the next
+    /// attempt from fresh reads; each other commit failure ends the call.
+    fn attempt<T>(
+        &self,
+        mut plan: impl FnMut() -> Result<Plan<T>, KernelError>,
+    ) -> Result<T, KernelError> {
+        for _ in 0..ATTEMPTS {
+            match plan()? {
+                Plan::Done(value) => return Ok(value),
+                Plan::Commit(transaction, value) => {
+                    match self.ports.record_store.commit(transaction) {
+                        Ok(()) => return Ok(value),
+                        Err(CommitError::Conflict(_)) => {}
+                        Err(error) => return Err(commit_error(error)),
+                    }
+                }
+            }
+        }
+        Err(KernelError::Contended)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{RecordKind, RecordStore};
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
-    use tod_core::records::{
-        CancelRule, CompartmentId, CorrelationId, DeliveryKey, DestinationId, EffectKind, EventId,
-        EventKind, FencingToken, Key, OperationId, Position, Receipt, ScopeId, Serves, SourceId,
-        Statement, TaskId, Timestamp, Trigger, WorkerId,
-    };
-    use tod_core::verbs::{
-        EffectRequest, Lease, Question, Settlement, Step, StepEnd, ToolRequest, WaitRequest,
-    };
+    use tod_core::records::{FencingToken, Statement, TaskId, Timestamp, WorkerId};
+    use tod_core::verbs::{Lease, Question, ToolRequest};
 
     use super::{Kernel, KernelError};
 
@@ -124,83 +255,5 @@ mod tests {
             Err(KernelError::NotBuilt)
         );
         assert_store_empty(&ports);
-    }
-
-    #[test]
-    fn every_other_verb_refuses_as_not_built_and_writes_nothing() {
-        let ports = InMemoryPorts::new(0);
-        let at = Timestamp::from_millis(1);
-        let kernel = kernel_over(&ports, at);
-        let source = SourceId::new("ci").unwrap();
-        let arrival = Arrival::new(
-            DeliveryKey::new("d1").unwrap(),
-            EventKind::new("build").unwrap(),
-            vec![],
-            vec![1],
-        );
-        ports.intake().push(&source, arrival);
-        let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
-        let lease = Lease::new(task, FencingToken::INITIAL, at);
-        let correlation = CorrelationId::mint(at, 3).expect("a time inside the 48-bit range");
-        let event = EventId::mint(at, 4).expect("a time inside the 48-bit range");
-        let destination = DestinationId::new("tracker").unwrap();
-        let kind = EffectKind::new("comment").unwrap();
-        let operation = OperationId::derive(
-            CompartmentId::of(ScopeId::mint(at, 5).expect("a time inside the 48-bit range")),
-            Serves::Goal,
-            &kind,
-            &destination,
-        );
-        let wait = WaitRequest::new(
-            correlation,
-            Trigger::CompletionEvent,
-            at,
-            CancelRule::WithTask,
-        );
-        let effect = EffectRequest::new(kind, destination.clone(), b"body".to_vec());
-        let step = Step::new(
-            vec![event],
-            vec![wait.clone()],
-            vec![effect.clone()],
-            StepEnd::Park,
-        );
-        let receipt = Receipt::new("receipt-1").unwrap();
-        let refused = KernelError::NotBuilt;
-        assert_eq!(kernel.intake(&source, 8).unwrap_err(), refused);
-        assert_eq!(kernel.intake_health(&source).unwrap_err(), refused);
-        assert_eq!(kernel.bind(event).unwrap_err(), refused);
-        assert_eq!(kernel.claim(task).unwrap_err(), refused);
-        assert_eq!(kernel.commit_step(&lease, step).unwrap_err(), refused);
-        assert_eq!(kernel.register_wait(&lease, wait).unwrap_err(), refused);
-        let settled = kernel.settle_wait(correlation, Settlement::Completion(event));
-        assert_eq!(settled.unwrap_err(), refused);
-        assert_eq!(
-            kernel
-                .settle_wait(correlation, Settlement::Timeout)
-                .unwrap_err(),
-            refused
-        );
-        assert_eq!(kernel.cancel_task(task).unwrap_err(), refused);
-        assert_eq!(kernel.request_effect(&lease, effect).unwrap_err(), refused);
-        assert_eq!(kernel.dispatch(&lease, operation).unwrap_err(), refused);
-        assert_eq!(
-            kernel.record_receipt(operation, receipt).unwrap_err(),
-            refused
-        );
-        assert_eq!(kernel.reconcile(operation).unwrap_err(), refused);
-        assert_eq!(kernel.read(task, &Key::Task(task)).unwrap_err(), refused);
-        assert_store_empty(&ports);
-        assert_eq!(ports.destination().sends(&destination), vec![]);
-        assert_eq!(
-            ports.intake().acked(&source),
-            Position::START,
-            "the source stays unacknowledged"
-        );
-        let unread = ports
-            .ports()
-            .intake
-            .read(&source, Position::START, 4)
-            .unwrap();
-        assert_eq!(unread.arrivals().len(), 1, "the arrival stays readable");
     }
 }
