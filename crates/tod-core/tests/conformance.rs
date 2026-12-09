@@ -456,6 +456,27 @@ mod conformance {
                 assert_eq!((peer.commits(), peer.killed()), (7, true), "{rule}");
                 let rows = first.scan(RecordKind::Subject).expect("scan answers");
                 assert_eq!(rows.len(), 8, "the refused commits changed no row");
+                let (writer, mut row) = (first.worker(), plain(60));
+                let update = |row: &Subject, expect| {
+                    Transaction::new().put(Record::Subject(row.clone()), expect)
+                };
+                let rule = "a version rises by one at each put, past one byte";
+                assert_eq!(
+                    writer.commit(update(&row, Expect::Absent)),
+                    Ok(()),
+                    "{rule}"
+                );
+                for version in 1..=300 {
+                    row.aliases = vec![Alias::new(&version.to_string()).expect("a valid alias")];
+                    let landed = writer.commit(update(&row, Expect::Version(version)));
+                    assert_eq!(landed, Ok(()), "{rule}");
+                }
+                let stored = Versioned::new(Record::Subject(row.clone()), 301);
+                assert_eq!(
+                    first.get(&stored.record().key()),
+                    Ok(Some(stored)),
+                    "{rule}"
+                );
             }
         }
     }

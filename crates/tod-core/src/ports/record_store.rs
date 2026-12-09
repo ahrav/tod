@@ -575,7 +575,12 @@ impl Mint {
     }
 
     fn long<T>(head: &str, len: usize, make: impl FnOnce(&str) -> Result<T, TextError>) -> T {
-        Self::label(&format!("{head}{}", "x".repeat(len - head.len())), make)
+        let tail = head
+            .chars()
+            .last()
+            .expect("a head of one character or more");
+        let fill = "x".repeat(len - head.len() - tail.len_utf8());
+        Self::label(&format!("{head}{fill}{tail}"), make)
     }
 
     fn evidence(&mut self) -> Vec<EvidenceRef> {
@@ -592,16 +597,19 @@ impl Mint {
     }
 
     /// The `full` fixture uses non-default values so round-trip checks can detect fields that revert to
-    /// constructor defaults. Its compartment belongs to another scope than the record's. Values at `u64::MAX` expose truncation to 32 bits and clamping to `i64::MAX`.
+    /// constructor defaults. Its scope differs from the plain fixture's, and its compartment belongs to a
+    /// third scope. Values at `u64::MAX` expose truncation to 32 bits and clamping to `i64::MAX`.
     /// Lists that repeat an entry out of sorted order expose a dropped entry, a changed order and a set.
     /// Texts at their length bound expose a cut text: those of 256 bytes hold ASCII alone, so they also
-    /// hold 256 characters. Upper case, a space and `É` expose case folding and a narrower character set.
+    /// hold 256 characters. Upper case and `É` expose case folding and a narrower character set. A space at
+    /// each end and a line break expose trimming and a text cut at a control character.
     fn record(&mut self, kind: RecordKind, full: bool) -> Record {
-        let (at, scope) = (self.at, self.scope);
-        let compartment = if full {
-            CompartmentId::of(self.fresh_scope().id)
+        let at = self.at;
+        let (scope, compartment) = if full {
+            let (own, other) = (self.fresh_scope().id, self.fresh_scope().id);
+            (own, CompartmentId::of(other))
         } else {
-            self.compartment
+            (self.scope, self.compartment)
         };
         let largest = Cost::from_billionths(u64::MAX);
         match kind {
@@ -612,7 +620,7 @@ impl Mint {
                     record.parent = Some(scope);
                     record.goal_version = GoalVersion::new(u64::MAX).expect("a valid version");
                     let destination = Self::long(
-                        "Scope Destination ",
+                        " Scope Destination\n ",
                         DestinationId::MAX_LEN,
                         DestinationId::new,
                     );
@@ -625,11 +633,11 @@ impl Mint {
             RecordKind::Event => {
                 let mut event = self.event();
                 if full {
-                    event.compartment = compartment;
+                    (event.scope, event.compartment) = (scope, compartment);
                     let (first, second) = (self.subject().id, self.subject().id);
                     event.subjects = vec![second, first, second];
                     event.kind = Self::long("conformance-", EventKind::MAX_LEN, EventKind::new);
-                    let source = Self::long("Source ", SourceId::MAX_LEN, SourceId::new);
+                    let source = Self::long(" Source\n ", SourceId::MAX_LEN, SourceId::new);
                     let key = Self::long(&self.ascii(), DeliveryKey::MAX_LEN, DeliveryKey::new);
                     event.delivery_id = DeliveryId::new(source, key);
                     event.status = EventStatus::Handled;
@@ -644,7 +652,7 @@ impl Mint {
             RecordKind::Task => {
                 let mut task = self.task();
                 if full {
-                    task.compartment = compartment;
+                    (task.scope, task.compartment) = (scope, compartment);
                     task.serves = Serves::Finding(self.subject().id);
                     task.parent_task = Some(self.task().id);
                     task.lease_holder = Some(
@@ -673,7 +681,7 @@ impl Mint {
                 let serves = Serves::Finding(self.subject().id);
                 let effect = Self::label("conformance", EffectKind::new);
                 let destination = if full {
-                    let head = "Destination ";
+                    let head = " Destination\n ";
                     Self::long(head, DestinationId::MAX_LEN, DestinationId::new)
                 } else {
                     Self::label("conformance", DestinationId::new)
@@ -683,7 +691,7 @@ impl Mint {
                 let mut operation =
                     Operation::new(id, task, hash, destination, scope, compartment, at);
                 if full {
-                    let receipt = Self::long("Receipt \u{c9} ", Receipt::MAX_LEN, Receipt::new);
+                    let receipt = Self::long(" Receipt \u{c9}\n ", Receipt::MAX_LEN, Receipt::new);
                     operation.receipt = Some(receipt);
                     operation.state = OperationState::Confirmed;
                 }
@@ -711,17 +719,17 @@ impl Mint {
                 );
                 if full {
                     entry.kind = Self::long("conformance-", TraceKind::MAX_LEN, TraceKind::new);
-                    let model = Self::long("Model ", ModelVersion::MAX_LEN, ModelVersion::new);
+                    let model = Self::long(" Model\n ", ModelVersion::MAX_LEN, ModelVersion::new);
                     entry.model_version = Some(model);
                     let instructions = Self::long(
-                        "Instructions ",
+                        " Instructions\n ",
                         InstructionVersion::MAX_LEN,
                         InstructionVersion::new,
                     );
                     entry.instruction_version = Some(instructions);
                     entry.cost = largest;
                     entry.payload_ref = PayloadRef::Fetchable {
-                        locator: Self::long("Locator \u{c9} ", Locator::MAX_LEN, Locator::new),
+                        locator: Self::long(" Locator \u{c9}\n ", Locator::MAX_LEN, Locator::new),
                         hash: ContentHash::of(b"fetchable"),
                     };
                 }
@@ -730,10 +738,10 @@ impl Mint {
             RecordKind::Subject => {
                 let mut subject = self.subject();
                 if full {
-                    subject.compartment = compartment;
+                    (subject.scope, subject.compartment) = (scope, compartment);
                     subject.kind = Self::long("finding-", SubjectKind::MAX_LEN, SubjectKind::new);
-                    let short = Self::label("Alias \u{c9}", Alias::new);
-                    let long = Self::long("Alias ", Alias::MAX_LEN, Alias::new);
+                    let short = Self::label(" Alias \u{c9}\n ", Alias::new);
+                    let long = Self::long(" Alias\n ", Alias::MAX_LEN, Alias::new);
                     subject.aliases = vec![short.clone(), long, short];
                 }
                 Record::Subject(subject)
@@ -748,7 +756,7 @@ impl Mint {
                     link.origin = Origin::Owner;
                     link.kind = Self::long("conformance-", LinkKind::MAX_LEN, LinkKind::new);
                     link.evidence = self.evidence();
-                    let commit = Self::long("Commit ", CommitId::MAX_LEN, CommitId::new);
+                    let commit = Self::long(" Commit\n ", CommitId::MAX_LEN, CommitId::new);
                     link.checked_commit = Some(commit);
                 }
                 Record::Link(link)
@@ -759,7 +767,7 @@ impl Mint {
                     self.subject().id,
                 );
                 let statement = if full {
-                    Self::long("Statement \u{c9} ", Statement::MAX_LEN, Statement::new)
+                    Self::long(" Statement \u{c9}\n ", Statement::MAX_LEN, Statement::new)
                 } else {
                     Self::label("conformance", Statement::new)
                 };
@@ -1412,6 +1420,16 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
                 let rule = "the fence refuses a token beside the task's in any state";
                 refused(store, fence, CommitError::Fenced(task.id), rule);
             }
+            for stale in [Expect::Absent, Expect::Version(version - 1)] {
+                let rule = format!("{stale:?} conflicts on a {kind:?} in any state");
+                refused(
+                    store,
+                    put(now, stale),
+                    CommitError::Conflict(now.key()),
+                    &rule,
+                );
+            }
+            holds(store, &state, version, "a conflict changes nothing");
         }
     }
     let (task, subject) = mint.twins();
@@ -1619,7 +1637,7 @@ fn scan_returns_one_kind_in_key_order(store: &dyn RecordStore, mint: &mut Mint) 
     }
     scans(store, &task, 1, "the task scan holds the task");
     let stem = mint.text();
-    let mut cursors: Vec<Record> = ["B", "a", "aa", "b"]
+    let mut cursors: Vec<Record> = ["B", "a", "a ", "aa", "b"]
         .into_iter()
         .map(|suffix| {
             let source = SourceId::new(&format!("{stem}{suffix}")).expect("a valid source");
@@ -1628,7 +1646,8 @@ fn scan_returns_one_kind_in_key_order(store: &dyn RecordStore, mint: &mut Mint) 
         })
         .collect();
     cursors.sort_by_key(|record| Reverse(record.key()));
-    lands(store, put_all(&cursors), "cursors that differ by case land");
+    let rule = "cursors that differ by case, by length and by a space at the end land";
+    lands(store, put_all(&cursors), rule);
     for record in &cursors {
         holds(store, record, 1, "a cursor key keeps its case");
         scans(store, record, 1, "a cursor scan orders keys by their bytes");

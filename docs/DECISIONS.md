@@ -404,12 +404,14 @@ other than the initial one. A persistent adapter stores numbers in signed column
 texts in bounded columns and enums as codes, so each of these is a defect it can have, and the suite is what such
 an adapter proves itself with. The fixture with its fields set now holds `u64::MAX` in each counter, cost,
 position and deadline, and in a cursor's check time, which also exposes a time kept in whole seconds; lists that repeat an entry out of sorted order; every text and label at its length bound,
-the 256-byte ones in ASCII so that they hold 256 characters, the longer ones and the short ones with upper case,
-a space and `É`; all three evidence variants; a fetchable payload; one note source of every key kind; and a
-compartment of another scope than the record's. After
+the 256-byte ones in ASCII so that they hold 256 characters, the longer ones and a short alias with upper case
+and `É`, each free text with a space at both ends and a line break; all three evidence variants; a fetchable
+payload; one note source of every key kind; a scope of its own and a compartment of a third scope. After
 the changed puts under `Version(1)`, which now also raise the schema version, each task, wait, operation, claim
 and link is put once more in every state or origin that its two fixtures leave out, and read back through get
-and scan; in each task state a fence on the task's token passes and one on the token beside it is refused.
+and scan, and a stale put conflicts in each; in each task state a fence on the task's token passes and one on
+the token beside it is refused. No fixture text holds a NUL character, so a store that cuts a text there passes;
+whether a later adapter must keep one is the lead's ruling.
 The two fixtures of a kind set its optional fields together, so a store that changes a field only in a
 combination they leave out passes the suite.
 
@@ -422,10 +424,11 @@ that disagree, in both orders; a failing guard or put of one form of expectation
 other form; versions and tokens that differ only above 32 bits; a put of the record the key
 already holds, which stores the next version; two puts on one key that are not adjacent; a check on a put key
 ahead of another guard; a subject key read as empty beside a task of the same id bits, a subject put beside a
-check on that task, and such a pair landed in one commit; cursor keys of different lengths, and a key that opens
-the stored keys read as empty. The core's case adds: a handle made from an armed or a
+check on that task, and such a pair landed in one commit; cursor keys of different lengths and one that ends in
+a space, and a key that opens the stored keys read as empty. The suite's versions stay below 8, so it does not
+show how wide a store keeps a version. The core's case adds: a handle made from an armed or a
 killed handle starts unarmed at zero commits; reads past the limit kill nothing; a kill on the store's first
-handle fires there and leaves its workers alone; a limit of seven; `advance` on a worker handle, through a
+handle fires there and leaves its workers alone; a limit of seven; one row put 301 times reads version 301; `advance` on a worker handle, through a
 killed handle and past 32 bits moves the one clock; a transaction
 of one guard is not empty; a transaction's accessors keep list order for puts in descending key order and for
 a fence between two checks; `Versioned::new` keeps version 0; the text of each commit error and of a handle's
