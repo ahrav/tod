@@ -106,18 +106,25 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         "the other compartment takes its own blob"
     );
     assert_eq!(
-        get(other, &own_hash),
-        Some(own),
-        "the other compartment reads its own blob"
-    );
-    assert_eq!(
         get(home, &own_hash),
         None,
         "a blob of the other compartment is absent from the first"
     );
     assert_eq!(
-        get(other, &hash),
-        None,
-        "the other compartment still lacks the first blob"
+        store.put(other, &bytes),
+        Ok(hash),
+        "the same bytes put in a second compartment give the same hash"
+    );
+    for compartment in [home, other] {
+        assert_eq!(
+            get(compartment, &hash),
+            Some(bytes.clone()),
+            "the same bytes in two compartments are two blobs, each read back"
+        );
+    }
+    assert_eq!(
+        get(other, &own_hash),
+        Some(own),
+        "the other compartment keeps its own blob"
     );
 }

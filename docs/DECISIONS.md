@@ -315,7 +315,8 @@ read authority checks. A second put of the same bytes in one compartment keeps o
 hash, so a retried put is harmless. `InMemoryBlobStore` keeps a `BTreeMap` keyed by compartment and hash and
 has no control. Its suite, `conformance(store, run)`, mints two fresh compartments from `run` and asserts the two
 rules of the port with the ways around them: an absent hash before the first put, empty bytes as a blob, a second
-blob that leaves the first, and a blob of the second compartment that the first lacks.
+blob that leaves the first, a blob of the second compartment that the first lacks, and the same bytes put in both
+compartments, read back from each.
 
 ### A worker's clock and its entropy are counters the test drives
 
@@ -345,10 +346,13 @@ lets a burst arrive while the service is stopped (I5). How a pushed source hands
 left to a later package (OQ3), and this port adds nothing for it.
 
 `read` returns up to `max` deliveries after the greater of `after` and the acknowledged position, in push order,
-and consumes nothing, so a repeated read returns the same batch. A `Batch` holds its `Delivery` values, each an
-`Arrival` at its `Position`, and the position the read reached: the last delivery's, or the position the read
-started after when it returned none, so an empty read keeps the position. `ack` is idempotent and moves the
-acknowledged position only forward. An `Arrival` carries the source's delivery key, a kind, subjects, the raw
+and consumes nothing, so a repeated read returns the same batch. A `Batch` holds the read's `Arrival` values in
+push order and the position the read reached: the last arrival's, or the position the read started after when it
+returned none, so an empty read keeps the position. The kernel acknowledges through that one position, so a
+batch carries no position for each arrival. An adapter crate builds its batch with `Batch::new(arrivals,
+position)`, and a reader takes `arrivals()` and `position()`. `ack` is idempotent and moves the
+acknowledged position only forward; an ack past the last delivery is accepted too, so the kernel acknowledges
+only positions a read returned. An `Arrival` carries the source's delivery key, a kind, subjects, the raw
 payload bytes and, where the source knows them, a correlation id and a task; it is built by `Arrival::new(key,
 kind, subjects, payload)` with `with_correlation_id` and `with_task`, and read through accessors, so the sealed
 test file builds one without a struct literal. The kernel stores the payload by its hash and never parses it.
@@ -387,17 +391,19 @@ request keeps nothing and wins over a lost response armed beside it. Both return
 `OutcomeUnknown` with one detail, so the kernel cannot tell them apart, and `lookup` is never affected.
 `sends(destination)` lists the operation id of every `deliver` call to that destination in call order, lost and
 dropped ones included, and no `lookup`; `writes(destination)` lists the `Write` values it holds, one for each id,
-in the order they landed, each read through `operation()`, `payload()` and `receipt()`. The adapter models no
+in the order they landed, each read through `operation_id()`, `payload()` and `receipt()`. The adapter models no
 failed lookup, definite refusal or double delivery. The suite, `conformance(destination, to, run)`, delivers to
-the caller's destination `to` under ids it derives from `run` and asserts the port's rules: one key delivered
-twice holds one write and one receipt, lookup finds it, an unsent key is absent, and two keys hold two receipts.
-A lost response needs the in-memory control, so the core's case asserts that it still holds the write, with the
-dropped request, both shots at once and the two lists.
+the caller's destination `to` under ids it derives from `run`, each operation carrying the hash of the bytes it
+delivers, and asserts the port's rules: one key delivered twice holds one write and one receipt, lookup finds
+it, an unsent key is absent, and two keys hold two receipts. A lost response needs the in-memory control, so the
+core's case asserts that it still holds the write, with the dropped request, both shots at once, a shot on an id
+that already holds a write, `lookup` with a shot armed, and the two lists.
 
 ### Six ports are called at M0 and thirteen are provisional
 
-Nineteen ports stand in the core, each in its own file of `crates/tod-core/src/ports/` named by its port key,
-with an in-memory adapter, a public suite and one case `conformance::<port_key>::in_memory`. Six are called at M0,
+The core's ports number nineteen at M0, each in its own file of `crates/tod-core/src/ports/` named by its port
+key, with an in-memory adapter, a public suite and one case `conformance::<port_key>::in_memory`: the six called
+ports stand now, and the thirteen provisional ones come with their own ticket. Six are called at M0,
 because a kernel verb or a sealed invariant case calls them, and the sealed cases fix their contract:
 
 | Port | Key | Methods |

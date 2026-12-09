@@ -78,14 +78,10 @@ mod conformance {
                 3,
                 "sends lists every deliver call, a repeat included"
             );
+            let suite_writes = destination.writes(&tracker);
+            assert_eq!(suite_writes.len(), 2, "writes holds one write for each id");
             assert_eq!(
-                destination.writes(&tracker).len(),
-                2,
-                "writes holds one write for each id"
-            );
-            let suite_first = &destination.writes(&tracker)[0];
-            assert_eq!(
-                suite_first.payload(),
+                suite_writes[0].payload(),
                 b"first wording",
                 "the first write for an id is kept"
             );
@@ -94,18 +90,19 @@ mod conformance {
             let scope = ScopeId::mint(at, 9);
             let compartment = CompartmentId::of(scope);
             let kind = EffectKind::new("comment").expect("a valid label");
-            let operation = |n: u128, to: &DestinationId| {
+            let operation = |n: u128, to: &DestinationId, payload: &[u8]| {
                 let serves = Serves::Finding(SubjectId::mint(at, n));
                 let id = OperationId::derive(compartment, serves, &kind, to);
-                let hash = ContentHash::of(b"case");
+                let hash = ContentHash::of(payload);
                 let task = TaskId::mint(at, n);
                 Operation::new(id, task, hash, to.clone(), scope, compartment, at)
             };
+            let receipt = |n: u8| Receipt::new(&format!("receipt-{n}")).expect("a valid receipt");
             let fresh = InMemoryDestination::new();
             let (lost, dropped, both) = (
-                operation(1, &tracker),
-                operation(2, &tracker),
-                operation(3, &mail),
+                operation(1, &tracker, b"lost"),
+                operation(2, &tracker, b"resent"),
+                operation(3, &mail, b"both"),
             );
 
             fresh.lose_next_response();
@@ -122,21 +119,25 @@ mod conformance {
                 PortErrorKind::OutcomeUnknown,
                 "a lost response is an unknown outcome"
             );
-            let receipt = Receipt::new("receipt-1").expect("a valid receipt");
             assert_eq!(
                 fresh.lookup(&lost),
-                Ok(Some(receipt.clone())),
+                Ok(Some(receipt(1))),
                 "a lost response still holds the write"
             );
             assert_eq!(
-                fresh.deliver(&lost, b"again"),
-                Ok(receipt.clone()),
+                fresh.deliver(&lost, b"lost"),
+                Ok(receipt(1)),
                 "the shot was consumed, and the held write answers"
             );
 
             fresh.drop_next_request();
+            assert_eq!(
+                fresh.lookup(&lost),
+                Ok(Some(receipt(1))),
+                "lookup ignores an armed drop"
+            );
             let dropped_error = fresh
-                .deliver(&dropped, b"dropped")
+                .deliver(&dropped, b"resent")
                 .expect_err("the request is dropped");
             assert_eq!(
                 dropped_error, lost_error,
@@ -147,12 +148,28 @@ mod conformance {
                 Ok(None),
                 "a dropped request keeps nothing"
             );
-            let receipt_2 = Receipt::new("receipt-2").expect("a valid receipt");
             assert_eq!(
                 fresh.deliver(&dropped, b"resent"),
-                Ok(receipt_2.clone()),
+                Ok(receipt(2)),
                 "the shot was consumed, and the resend writes"
             );
+
+            for arm in [
+                InMemoryDestination::lose_next_response,
+                InMemoryDestination::drop_next_request,
+            ] {
+                arm(&fresh);
+                assert_eq!(
+                    fresh.deliver(&lost, b"lost").map_err(|error| error.kind()),
+                    Err(PortErrorKind::OutcomeUnknown),
+                    "a shot fails a delivery to an id that holds a write"
+                );
+                assert_eq!(
+                    fresh.lookup(&lost),
+                    Ok(Some(receipt(1))),
+                    "a shot on a held id keeps its write"
+                );
+            }
 
             fresh.lose_next_response();
             fresh.drop_next_request();
@@ -166,16 +183,15 @@ mod conformance {
                 Ok(None),
                 "a dropped request wins over a lost response"
             );
-            let receipt_3 = Receipt::new("receipt-3").expect("a valid receipt");
             assert_eq!(
                 fresh.deliver(&both, b"both"),
-                Ok(receipt_3.clone()),
+                Ok(receipt(3)),
                 "no shot is left"
             );
 
             assert_eq!(
                 fresh.sends(&tracker),
-                vec![lost.id, lost.id, dropped.id, dropped.id],
+                vec![lost.id, lost.id, dropped.id, dropped.id, lost.id, lost.id],
                 "sends lists every deliver call to a destination, lost and dropped ones included"
             );
             assert_eq!(
@@ -188,7 +204,7 @@ mod conformance {
                 .iter()
                 .map(|write| {
                     (
-                        write.operation(),
+                        write.operation_id(),
                         write.payload().to_vec(),
                         write.receipt().clone(),
                     )
@@ -197,19 +213,16 @@ mod conformance {
             assert_eq!(
                 writes,
                 vec![
-                    (lost.id, b"lost".to_vec(), receipt),
-                    (dropped.id, b"resent".to_vec(), receipt_2),
+                    (lost.id, b"lost".to_vec(), receipt(1)),
+                    (dropped.id, b"resent".to_vec(), receipt(2)),
                 ],
                 "writes holds the first write for each id, with its payload and receipt"
             );
+            let mail_writes = fresh.writes(&mail);
+            assert_eq!(mail_writes.len(), 1, "writes keeps destinations apart");
             assert_eq!(
-                fresh.writes(&mail).len(),
-                1,
-                "writes keeps destinations apart"
-            );
-            assert_eq!(
-                fresh.writes(&mail)[0].receipt(),
-                &receipt_3,
+                mail_writes[0].receipt(),
+                &receipt(3),
                 "receipts count the writes held"
             );
         }
@@ -242,8 +255,12 @@ mod conformance {
 
     mod intake {
         use tod_core::port_error::PortErrorKind;
-        use tod_core::ports::intake::{Arrival, COMMIT_BOUND, InMemoryIntake, Intake, conformance};
-        use tod_core::records::{DeliveryKey, EventKind, Position, SourceId};
+        use tod_core::ports::intake::{
+            Arrival, Batch, COMMIT_BOUND, InMemoryIntake, Intake, conformance,
+        };
+        use tod_core::records::{
+            CorrelationId, DeliveryKey, EventKind, Position, SourceId, SubjectId, TaskId, Timestamp,
+        };
 
         #[test]
         fn in_memory() {
@@ -258,16 +275,12 @@ mod conformance {
             let source = SourceId::new("case").expect("a valid source");
             let position = |n: u64| Position::new(n).expect("a valid position");
             let key = |n: u8| DeliveryKey::new(&format!("key-{n}")).expect("a valid key");
-            let arrival = |n: u8| {
-                let kind = EventKind::new("case").expect("a valid label");
-                Arrival::new(key(n), kind, Vec::new(), vec![n])
-            };
-            let empty = intake
-                .read(&source, Position::START, 4)
-                .expect("read answers");
+            let kind = EventKind::new("case").expect("a valid label");
+            let arrival = |n: u8| Arrival::new(key(n), kind.clone(), Vec::new(), vec![n]);
+            let empty = Batch::new(Vec::new(), Position::START);
             assert_eq!(
-                (empty.deliveries(), empty.position()),
-                (&[][..], Position::START),
+                intake.read(&source, Position::START, 4),
+                Ok(empty.clone()),
                 "a source with no push reads as an empty log at the start"
             );
             assert_eq!(intake.acked(&source), Position::START, "no ack yet");
@@ -277,13 +290,52 @@ mod conformance {
                 "a source with no push has delivered nothing"
             );
 
-            for n in 1..=4 {
+            let at = Timestamp::from_millis(3);
+            let subjects = vec![SubjectId::mint(at, 1), SubjectId::mint(at, 2)];
+            let (correlation, task) = (CorrelationId::mint(at, 3), TaskId::mint(at, 4));
+            let full = Arrival::new(key(1), kind.clone(), subjects.clone(), b"full".to_vec())
+                .with_correlation_id(correlation)
+                .with_task(task);
+            let plain = arrival(2);
+            for read in [&full, &plain] {
+                assert_eq!(read.kind(), &kind, "an arrival keeps its kind");
+            }
+            assert_eq!(
+                (full.key(), full.subjects(), full.payload()),
+                (&key(1), &subjects[..], &b"full"[..]),
+                "an arrival keeps its key, subjects and payload"
+            );
+            assert_eq!(
+                (full.correlation_id(), full.task()),
+                (Some(correlation), Some(task)),
+                "an arrival keeps the correlation id and task the source knows"
+            );
+            assert_eq!(
+                (plain.subjects(), plain.correlation_id(), plain.task()),
+                (&[][..], None, None),
+                "an arrival without them carries none"
+            );
+
+            assert_eq!(
+                intake.push(&source, full.clone()),
+                position(1),
+                "the first push takes 1"
+            );
+            for n in 2..=4 {
                 assert_eq!(
                     intake.push(&source, arrival(n)),
                     position(u64::from(n)),
                     "push numbers the deliveries from 1"
                 );
             }
+            let read = intake
+                .read(&source, Position::START, 1)
+                .expect("read answers");
+            assert_eq!(
+                read,
+                Batch::new(vec![full], position(1)),
+                "a read returns the arrival as pushed"
+            );
             assert_eq!(
                 intake.delivered_through(&source, position(2)),
                 vec![key(1), key(2)],
@@ -310,9 +362,10 @@ mod conformance {
             let before = intake
                 .read(&source, Position::START, 4)
                 .expect("read answers");
+            let past = intake.read(&source, position(3), 4).expect("read answers");
             intake.fail_next_reads(&source, 2);
-            for _ in 0..2 {
-                let failed = intake.read(&source, Position::START, 4);
+            for after in [position(3), position(4)] {
+                let failed = intake.read(&source, after, 4);
                 assert_eq!(
                     failed.map_err(|error| error.kind()),
                     Err(PortErrorKind::Unavailable),
@@ -320,14 +373,19 @@ mod conformance {
                 );
             }
             assert_eq!(
+                intake.acked(&source),
+                position(2),
+                "a failed read keeps the ack"
+            );
+            assert_eq!(
                 intake.read(&source, Position::START, 4),
                 Ok(before),
                 "a failed read changes nothing"
             );
             assert_eq!(
-                intake.acked(&source),
-                position(2),
-                "a failed read keeps the ack"
+                intake.read(&source, position(3), 4),
+                Ok(past),
+                "a failed read past the ack changes nothing"
             );
             assert_eq!(
                 intake.delivered_through(&source, position(4)),
@@ -339,25 +397,22 @@ mod conformance {
             intake.fail_next_reads(&other, 1);
             assert_eq!(
                 intake
+                    .read(&source, Position::START, 4)
+                    .map(|batch| batch.position()),
+                Ok(position(4)),
+                "the failure stays on its source"
+            );
+            assert_eq!(
+                intake
                     .read(&other, Position::START, 4)
                     .map_err(|error| error.kind()),
                 Err(PortErrorKind::Unavailable),
                 "a source with no push fails an armed read"
             );
-            let read = intake
-                .read(&other, Position::START, 4)
-                .expect("read answers");
             assert_eq!(
-                (read.deliveries(), read.position()),
-                (&[][..], Position::START),
+                intake.read(&other, Position::START, 4),
+                Ok(empty),
                 "the failure was one shot and changed nothing"
-            );
-            assert_eq!(
-                intake
-                    .read(&source, Position::START, 4)
-                    .map(|batch| batch.position()),
-                Ok(position(4)),
-                "the failure stays on its source"
             );
         }
     }

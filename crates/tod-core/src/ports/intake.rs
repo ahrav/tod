@@ -15,8 +15,8 @@ pub trait Intake: Send + Sync {
     /// position, in push order, and consumes nothing.
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError>;
 
-    /// `ack` raises the acknowledged position of `source` to `through`. It is idempotent, and a position at or
-    /// before the acknowledged one keeps the acknowledgement.
+    /// `ack` advances the acknowledged position of `source` to `through` when `through` exceeds it. Later reads
+    /// of `source` return only deliveries beyond its acknowledged position.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError>;
 }
 
@@ -93,37 +93,23 @@ impl Arrival {
     }
 }
 
-/// An arrival at its position in the source's sequence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Delivery {
-    position: Position,
-    arrival: Arrival,
-}
-
-impl Delivery {
-    #[must_use]
-    pub const fn position(&self) -> Position {
-        self.position
-    }
-
-    #[must_use]
-    pub const fn arrival(&self) -> &Arrival {
-        &self.arrival
-    }
-}
-
-/// A read's deliveries in push order. `position` is the last delivery's position, or the position the read
-/// started after when it returned none.
+/// A read's arrivals in push order. `position` is the last arrival's position, or the position the read started
+/// after when it returned none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
-    deliveries: Vec<Delivery>,
+    arrivals: Vec<Arrival>,
     position: Position,
 }
 
 impl Batch {
     #[must_use]
-    pub fn deliveries(&self) -> &[Delivery] {
-        &self.deliveries
+    pub const fn new(arrivals: Vec<Arrival>, position: Position) -> Self {
+        Self { arrivals, position }
+    }
+
+    #[must_use]
+    pub fn arrivals(&self) -> &[Arrival] {
+        &self.arrivals
     }
 
     #[must_use]
@@ -214,11 +200,7 @@ impl Intake for InMemoryIntake {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
         let mut sources = self.lock();
         let Some(log) = sources.get_mut(source) else {
-            let batch = Batch {
-                deliveries: Vec::new(),
-                position: after,
-            };
-            return Ok(batch);
+            return Ok(Batch::new(Vec::new(), after));
         };
         if log.failing_reads > 0 {
             log.failing_reads -= 1;
@@ -226,22 +208,14 @@ impl Intake for InMemoryIntake {
             return Err(PortError::new(PortErrorKind::Unavailable, detail));
         }
         let start = after.max(log.acked);
-        let deliveries: Vec<Delivery> = log
-            .arrivals
-            .iter()
-            .enumerate()
-            .skip(count_through(start))
-            .take(max)
-            .map(|(index, arrival)| Delivery {
-                position: position_of(index + 1),
-                arrival: arrival.clone(),
-            })
-            .collect();
-        let position = deliveries.last().map_or(start, Delivery::position);
-        Ok(Batch {
-            deliveries,
-            position,
-        })
+        let skip = count_through(start);
+        let arrivals: Vec<Arrival> = log.arrivals.iter().skip(skip).take(max).cloned().collect();
+        let reached = if arrivals.is_empty() {
+            start
+        } else {
+            position_of(skip + arrivals.len())
+        };
+        Ok(Batch::new(arrivals, reached))
     }
 
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
@@ -265,79 +239,73 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
     }
 
     let all = read(Position::START, arrivals.len() + 1);
-    let read_back: Vec<&Arrival> = all.deliveries().iter().map(Delivery::arrival).collect();
     assert_eq!(
-        read_back,
-        arrivals.iter().collect::<Vec<_>>(),
+        all.arrivals(),
+        &arrivals[..],
         "a read returns every delivery in push order"
-    );
-    let positions: Vec<Position> = all.deliveries().iter().map(Delivery::position).collect();
-    assert!(
-        positions.first() > Some(&Position::START),
-        "a delivery's position follows the start"
-    );
-    assert!(
-        positions.windows(2).all(|pair| pair[0] < pair[1]),
-        "positions rise in push order"
-    );
-    assert_eq!(
-        Some(all.position()),
-        positions.last().copied(),
-        "a read reaches its last delivery"
     );
     assert_eq!(
         read(Position::START, arrivals.len() + 1),
         all,
         "a read consumes nothing"
     );
+    let reached: Vec<Position> = (1..=arrivals.len())
+        .map(|max| read(Position::START, max))
+        .map(|batch| {
+            assert_eq!(
+                batch.arrivals(),
+                &arrivals[..batch.arrivals().len()],
+                "a read returns at most max deliveries, the earliest first"
+            );
+            batch.position()
+        })
+        .collect();
+    let [p1, p2, p3, p4, last] = reached[..] else {
+        panic!("a read returns at most max deliveries");
+    };
+    assert!(
+        Position::START < p1 && p1 < p2 && p2 < p3 && p3 < p4 && p4 < last,
+        "positions rise in push order, after the start"
+    );
+    assert_eq!(all.position(), last, "a read reaches its last delivery");
     assert_eq!(
-        read(positions[1], arrivals.len()).deliveries(),
-        &all.deliveries()[2..],
+        read(p2, arrivals.len()).arrivals(),
+        &arrivals[2..],
         "a read returns the deliveries after a position, in order"
     );
-    let first_two = read(Position::START, 2);
-    assert_eq!(
-        (first_two.deliveries(), first_two.position()),
-        (&all.deliveries()[..2], positions[1]),
-        "a read returns at most max deliveries"
-    );
 
-    let last = positions[positions.len() - 1];
-    for (after, max) in [(last, arrivals.len()), (positions[1], 0)] {
-        let empty = read(after, max);
+    for (after, max) in [(last, arrivals.len()), (p2, 0)] {
         assert_eq!(
-            (empty.deliveries(), empty.position()),
-            (&[][..], after),
+            read(after, max),
+            Batch::new(Vec::new(), after),
             "an empty read keeps the position"
         );
     }
 
-    intake.ack(&source, positions[2]).expect("ack answers");
-    let after_ack = &all.deliveries()[3..];
+    intake.ack(&source, p3).expect("ack answers");
     assert_eq!(
-        read(Position::START, arrivals.len()).deliveries(),
-        after_ack,
+        read(Position::START, arrivals.len()).arrivals(),
+        &arrivals[3..],
         "an acknowledged delivery is not returned again"
     );
-    intake.ack(&source, positions[2]).expect("ack answers");
-    intake.ack(&source, positions[0]).expect("ack answers");
+    intake.ack(&source, p3).expect("ack answers");
+    intake.ack(&source, p1).expect("ack answers");
     assert_eq!(
-        read(positions[1], arrivals.len()).deliveries(),
-        after_ack,
+        read(p2, arrivals.len()).arrivals(),
+        &arrivals[3..],
         "a repeated or earlier ack keeps the acknowledged position"
     );
     assert_eq!(
-        read(positions[3], arrivals.len()).deliveries(),
-        &all.deliveries()[4..],
+        read(p4, arrivals.len()).arrivals(),
+        &arrivals[4..],
         "a read starts after the greater of its position and the acknowledgement"
     );
 
     push(&source, arrivals[1].clone());
     let repeat = read(last, arrivals.len());
-    let repeated: Vec<&Arrival> = repeat.deliveries().iter().map(Delivery::arrival).collect();
     assert_eq!(
-        repeated,
-        [&arrivals[1]],
+        repeat.arrivals(),
+        [arrivals[1].clone()],
         "a second push of one key is a second delivery"
     );
     assert!(
@@ -345,27 +313,27 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         "a later push takes a later position"
     );
     intake.ack(&source, repeat.position()).expect("ack answers");
-    let drained = read(Position::START, arrivals.len());
     assert_eq!(
-        (drained.deliveries(), drained.position()),
-        (&[][..], repeat.position()),
+        read(Position::START, arrivals.len()),
+        Batch::new(Vec::new(), repeat.position()),
         "an empty read after the acknowledgement reaches the acknowledged position"
     );
 }
 
-fn suite_arrivals(run: u64) -> Vec<Arrival> {
+fn suite_arrivals(run: u64) -> [Arrival; 5] {
     let at = Timestamp::from_millis(0);
-    let draw = |n: u128| (u128::from(run) << 16) | n;
+    let draw = |n: u16| (u128::from(run) << 16) | u128::from(n);
     let kind = EventKind::new("conformance").expect("a valid label");
-    let arrival = |n: u8| {
+    [1, 2, 3, 4, 5].map(|n: u16| {
         let key = DeliveryKey::new(&format!("conformance-{run:x}-{n}")).expect("a valid key");
         let payload = format!("conformance payload {run:x} {n}").into_bytes();
-        Arrival::new(key, kind.clone(), Vec::new(), payload)
-    };
-    let mut arrivals: Vec<Arrival> = (1..=5).map(arrival).collect();
-    let subjects = vec![SubjectId::mint(at, draw(1)), SubjectId::mint(at, draw(2))];
-    arrivals[2] = Arrival::new(arrivals[2].key.clone(), kind, subjects, Vec::new())
-        .with_correlation_id(CorrelationId::mint(at, draw(3)))
-        .with_task(TaskId::mint(at, draw(4)));
-    arrivals
+        if n == 3 {
+            let subjects = vec![SubjectId::mint(at, draw(1)), SubjectId::mint(at, draw(2))];
+            Arrival::new(key, kind.clone(), subjects, payload)
+                .with_correlation_id(CorrelationId::mint(at, draw(3)))
+                .with_task(TaskId::mint(at, draw(4)))
+        } else {
+            Arrival::new(key, kind.clone(), Vec::new(), payload)
+        }
+    })
 }

@@ -25,7 +25,7 @@ pub struct Write {
 
 impl Write {
     #[must_use]
-    pub const fn operation(&self) -> OperationId {
+    pub const fn operation_id(&self) -> OperationId {
         self.operation
     }
 
@@ -145,23 +145,30 @@ impl Destination for InMemoryDestination {
 /// mismatch, or unexpected lookup result.
 pub fn conformance(destination: &dyn Destination, to: &DestinationId, run: u64) {
     let at = Timestamp::from_millis(0);
-    let draw = |n: u128| (u128::from(run) << 16) | n;
+    let draw = |n: u16| (u128::from(run) << 16) | u128::from(n);
     let scope = ScopeId::mint(at, draw(1));
     let compartment = CompartmentId::of(scope);
     let kind = EffectKind::new("conformance").expect("a valid label");
-    let operation = |n: u128| {
+    let operation = |n: u16, payload: &[u8]| {
         let serves = Serves::Finding(SubjectId::mint(at, draw(n)));
         let id = OperationId::derive(compartment, serves, &kind, to);
         let task = TaskId::mint(at, draw(n));
-        let hash = ContentHash::of(b"conformance");
+        let hash = ContentHash::of(payload);
         Operation::new(id, task, hash, to.clone(), scope, compartment, at)
     };
     let lookup = |operation: &Operation| destination.lookup(operation).expect("lookup answers");
-    let (first, second, unsent) = (operation(2), operation(3), operation(4));
+    let (wording, new_wording) = (&b"first wording"[..], &b"second wording"[..]);
+    let (first, second, unsent) = (
+        operation(2, wording),
+        operation(3, wording),
+        operation(4, wording),
+    );
+    let mut reworded = first.clone();
+    reworded.payload_hash = ContentHash::of(new_wording);
 
     assert_eq!(lookup(&first), None, "an unsent key is absent");
     let receipt = destination
-        .deliver(&first, b"first wording")
+        .deliver(&first, wording)
         .expect("deliver answers");
     assert_eq!(
         lookup(&first),
@@ -169,7 +176,7 @@ pub fn conformance(destination: &dyn Destination, to: &DestinationId, run: u64) 
         "lookup finds the write"
     );
     assert_eq!(
-        destination.deliver(&first, b"second wording"),
+        destination.deliver(&reworded, new_wording),
         Ok(receipt.clone()),
         "one key delivered twice holds one write and one receipt"
     );
@@ -180,7 +187,7 @@ pub fn conformance(destination: &dyn Destination, to: &DestinationId, run: u64) 
     );
 
     let other = destination
-        .deliver(&second, b"first wording")
+        .deliver(&second, wording)
         .expect("deliver answers");
     assert_ne!(other, receipt, "two keys hold two writes with two receipts");
     assert_eq!(lookup(&second), Some(other), "lookup finds each write");
