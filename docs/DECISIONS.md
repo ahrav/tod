@@ -333,6 +333,42 @@ suite, `conformance(first, second)`, takes two adapters built from one seed and 
 sequence of 64 draws, with no draw repeated; the core's case also pins the published outputs for seed 0 and
 shows two seeds giving two sequences.
 
+### The intake is a pull port with a position and an acknowledgement
+
+`Intake`, in `crates/tod-core/src/ports/intake.rs`, has `read(source, after, max)` and `ack(source, through)`.
+The kernel pulls: it reads a source's deliveries after the position its `SourceCursor` stores, commits the new
+events with the cursor in one store commit, and then acknowledges through the position that commit reached. The
+source keeps every delivery until it is acknowledged, so a crash between the read and the commit loses nothing,
+and a crash between the commit and the acknowledgement only repeats deliveries that the kernel dedupes by
+`DeliveryId` (I1). A source never waits on the kernel and needs no worker to keep its deliveries, which is what
+lets a burst arrive while the service is stopped (I5). How a pushed source hands its bundles to such a log is
+left to a later package (OQ3), and this port adds nothing for it.
+
+`read` returns up to `max` deliveries after the greater of `after` and the acknowledged position, in push order,
+and consumes nothing, so a repeated read returns the same batch. A `Batch` holds its `Delivery` values, each an
+`Arrival` at its `Position`, and the position the read reached: the last delivery's, or the position the read
+started after when it returned none, so an empty read keeps the position. `ack` is idempotent and moves the
+acknowledged position only forward. An `Arrival` carries the source's delivery key, a kind, subjects, the raw
+payload bytes and, where the source knows them, a correlation id and a task; it is built by `Arrival::new(key,
+kind, subjects, payload)` with `with_correlation_id` and `with_task`, and read through accessors, so the sealed
+test file builds one without a struct literal. The kernel stores the payload by its hash and never parses it.
+`COMMIT_BOUND` (30) is the most events one intake commit holds; it is its own constant, apart from the store's
+transaction bound, because a chunk takes one put for each event and one for the cursor, and 30 keeps a chunk
+under half of 64.
+
+`InMemoryIntake` keeps a log for each source. A source needs no registration at the adapter: one with no push
+reads as an empty log at `Position::START`, and `acked` returns the start for it, since the kernel registers a
+source by a store commit of its cursor. `push(source, arrival)` appends a delivery and returns its position,
+numbered from 1; a repeat is a second push under the same key and a second delivery. `fail_next_reads(source,
+n)` makes the next `n` reads of that source fail as `Unavailable` and change nothing. `acked(source)` gives the
+highest acknowledged position and `delivered_through(source, position)` the delivery keys at or before a
+position, in push order. The adapter models no failed acknowledgement. The suite, `conformance(intake, push,
+run)`, pushes five arrivals and a repeat through the caller's `push` into a source it names from `run`, and
+asserts the four rules of the port: reads after a position in order, an empty read that keeps the position, an
+acknowledged delivery that is not returned again, and, with the ways around them, the bound `max`, a read that
+consumes nothing and an earlier ack that moves nothing back. A failed read needs the in-memory control, so the
+core's case asserts that it changes nothing, with the three controls and an unregistered source.
+
 ## Kernel verbs
 
 ## Invariant tests

@@ -83,6 +83,128 @@ mod conformance {
         }
     }
 
+    mod intake {
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::intake::{Arrival, COMMIT_BOUND, InMemoryIntake, Intake, conformance};
+        use tod_core::records::{DeliveryKey, EventKind, Position, SourceId};
+
+        #[test]
+        fn in_memory() {
+            let intake = InMemoryIntake::new();
+            let push = |source: &SourceId, arrival: Arrival| {
+                intake.push(source, arrival);
+            };
+            conformance(&intake, &push, 1);
+            conformance(&intake, &push, 2);
+            assert_eq!(COMMIT_BOUND, 30, "the intake commit bound is 30 events");
+
+            let source = SourceId::new("case").expect("a valid source");
+            let position = |n: u64| Position::new(n).expect("a valid position");
+            let key = |n: u8| DeliveryKey::new(&format!("key-{n}")).expect("a valid key");
+            let arrival = |n: u8| {
+                let kind = EventKind::new("case").expect("a valid label");
+                Arrival::new(key(n), kind, Vec::new(), vec![n])
+            };
+            let empty = intake
+                .read(&source, Position::START, 4)
+                .expect("read answers");
+            assert_eq!(
+                (empty.deliveries(), empty.position()),
+                (&[][..], Position::START),
+                "a source with no push reads as an empty log at the start"
+            );
+            assert_eq!(intake.acked(&source), Position::START, "no ack yet");
+            assert_eq!(
+                intake.delivered_through(&source, position(3)),
+                Vec::new(),
+                "a source with no push has delivered nothing"
+            );
+
+            for n in 1..=4 {
+                assert_eq!(
+                    intake.push(&source, arrival(n)),
+                    position(u64::from(n)),
+                    "push numbers the deliveries from 1"
+                );
+            }
+            assert_eq!(
+                intake.delivered_through(&source, position(2)),
+                vec![key(1), key(2)],
+                "the keys at or before a position, in push order"
+            );
+            assert_eq!(
+                intake.delivered_through(&source, Position::START),
+                Vec::new(),
+                "nothing stands at or before the start"
+            );
+            assert_eq!(
+                intake.delivered_through(&source, position(9)).len(),
+                4,
+                "every key stands before a later position"
+            );
+            intake.ack(&source, position(2)).expect("ack answers");
+            intake.ack(&source, position(1)).expect("ack answers");
+            assert_eq!(
+                intake.acked(&source),
+                position(2),
+                "acked gives the highest acknowledged position"
+            );
+
+            let before = intake
+                .read(&source, Position::START, 4)
+                .expect("read answers");
+            intake.fail_next_reads(&source, 2);
+            for _ in 0..2 {
+                let failed = intake.read(&source, Position::START, 4);
+                assert_eq!(
+                    failed.map_err(|error| error.kind()),
+                    Err(PortErrorKind::Unavailable),
+                    "an armed read fails"
+                );
+            }
+            assert_eq!(
+                intake.read(&source, Position::START, 4),
+                Ok(before),
+                "a failed read changes nothing"
+            );
+            assert_eq!(
+                intake.acked(&source),
+                position(2),
+                "a failed read keeps the ack"
+            );
+            assert_eq!(
+                intake.delivered_through(&source, position(4)),
+                (1..=4).map(key).collect::<Vec<_>>(),
+                "a failed read keeps the log"
+            );
+
+            let other = SourceId::new("other").expect("a valid source");
+            intake.fail_next_reads(&other, 1);
+            assert_eq!(
+                intake
+                    .read(&other, Position::START, 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable),
+                "a source with no push fails an armed read"
+            );
+            let read = intake
+                .read(&other, Position::START, 4)
+                .expect("read answers");
+            assert_eq!(
+                (read.deliveries(), read.position()),
+                (&[][..], Position::START),
+                "the failure was one shot and changed nothing"
+            );
+            assert_eq!(
+                intake
+                    .read(&source, Position::START, 4)
+                    .map(|batch| batch.position()),
+                Ok(position(4)),
+                "the failure stays on its source"
+            );
+        }
+    }
+
     mod record_store {
         use tod_core::ports::record_store::{
             CommitError, Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
