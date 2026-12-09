@@ -3,6 +3,7 @@
 
 mod authority;
 mod auxiliary;
+mod day_one;
 mod hash;
 mod ids;
 mod key;
@@ -10,13 +11,13 @@ mod operation;
 #[cfg(test)]
 mod record_tests;
 mod refs;
-mod sealed;
 mod states;
 mod text;
 mod values;
 
 pub use authority::Authority;
 pub use auxiliary::{Note, SourceCursor};
+pub use day_one::{Claim, Event, Link, Operation, Scope, Subject, Task, TraceEntry, Wait};
 pub use hash::ContentHash;
 pub use ids::{
     ClaimId, CompartmentId, CorrelationId, EventId, LinkId, NoteId, RunId, ScopeId, SubjectId,
@@ -25,7 +26,6 @@ pub use ids::{
 pub use key::Key;
 pub use operation::OperationId;
 pub use refs::{EvidenceRef, IntakeFailure, PayloadRef, Serves};
-pub use sealed::{Claim, Event, Link, Operation, Scope, Subject, Task, TraceEntry, Wait};
 pub use states::{
     CancelRule, ClaimState, EventStatus, OperationState, Origin, TaskState, Trigger, WaitState,
 };

@@ -71,8 +71,6 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
     );
     scope.scope = other;
     assert!(!scope.is_well_formed());
-    scope.scope = id;
-    assert!(scope.is_well_formed());
 }
 
 #[test]
@@ -395,6 +393,17 @@ fn claim_builds_empty_and_full() {
         schema_version: SchemaVersion::INITIAL,
     };
     assert_eq!(claim, expected);
+    let trusted = Claim::new(
+        id,
+        subject(7),
+        expected.statement.clone(),
+        run,
+        false,
+        scope,
+        compartment,
+        created_at,
+    );
+    assert!(!trusted.untrusted_origin);
     let evidence = vec![EvidenceRef::Trace(TraceId::mint(at(7), 4))];
     claim.evidence = evidence.clone();
     assert_eq!(

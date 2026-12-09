@@ -30,7 +30,7 @@ pub struct Note {
 
 impl SourceCursor {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         source: SourceId,
         stale_after_ms: u64,
         scope: ScopeId,
@@ -53,7 +53,7 @@ impl SourceCursor {
 
 impl Note {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: NoteId,
         body: ContentHash,
         scope: ScopeId,

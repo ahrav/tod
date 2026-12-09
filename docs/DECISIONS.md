@@ -130,7 +130,7 @@ so the failure an intake cursor stores stays bounded and the constructor never f
 ### The nine records keep one plain form, frozen at the seal
 
 `Scope`, `Event`, `Task`, `Wait`, `Operation`, `TraceEntry`, `Subject`, `Link` and `Claim` stand once each, in
-`crates/tod-core/src/records/sealed.rs`, in one plain form: `pub struct Name {` on one line with no generic
+`crates/tod-core/src/records/day_one.rs`, in one plain form: `pub struct Name {` on one line with no generic
 parameter and no where clause, each field as `pub name: Type,` on a line of its own, nothing else inside the body,
 and the derives (`Debug`, `Clone`, `PartialEq`, `Eq`) above the struct line. A field's type text is a bare type
 name of the workspace, with `bool`, `Option<..>` and `Vec<..>` as the only std types, and no comma, module path or
@@ -166,7 +166,8 @@ test file freezes what it uses of them.
 the two, and each variant holds the record's identity: its id, a `Wait`'s correlation id, and a
 `SourceCursor`'s source, since a source has one cursor. `Key` derives `Ord`, so keys order by record kind in the
 order of the variants and then by identity, a total order the store's scans follow. It carries no
-`#[non_exhaustive]`, so a new record kind fails every match that does not handle it. It stands here because
+`#[non_exhaustive]`, so a new record kind fails every match that does not handle it. A new record kind takes a new
+variant at the end, so the order of the existing kinds stays as it is. It stands here because
 `Note.sources` names it; `Record` and `RecordKind` come with the record store.
 
 ### What a record's constructor takes
@@ -199,7 +200,10 @@ come first and `scope`, `compartment` and `created_at` last:
 The four constructors over clippy's limit of seven arguments (`Wait`, `TraceEntry`, `Link`, `Claim`) carry
 `#[allow(clippy::too_many_arguments)]`; a parameter struct would add a type for each of them that the sealed
 file would also freeze. A field added later gets a default that every existing constructor assigns, so no
-parameter list changes.
+parameter list changes. The constructors are plain functions, not `const fn`, so such a default may be a value that only a
+runtime call builds, such as a checked label. `Scope::new` builds a root scope; a delegated scope is built by
+the same call and then given its `parent`, the delegator's scope, through the public field. `Claim::new` takes
+`untrusted_origin` as the `bool` the field holds, `true` for a claim drawn from untrusted input.
 
 The two cross-field rules are pure methods, since the fields are public and a caller can break either:
 `Scope::is_well_formed` holds when `scope` equals `id`, and `Task::is_well_formed` when `lease_holder` and

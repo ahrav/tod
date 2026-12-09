@@ -1,4 +1,4 @@
-//! The records.
+//! Each record's `new` sets `schema_version` and initializes `Option` fields to `None` and `Vec` fields to empty.
 
 use super::{
     Alias, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
@@ -145,8 +145,9 @@ pub struct Claim {
 }
 
 impl Scope {
+    /// Builds a root scope.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: ScopeId,
         authority: Authority,
         budget: Budget,
@@ -174,7 +175,7 @@ impl Scope {
 
 impl Event {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: EventId,
         delivery_id: DeliveryId,
         kind: EventKind,
@@ -202,7 +203,7 @@ impl Event {
 
 impl Task {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: TaskId,
         serves: Serves,
         scope: ScopeId,
@@ -225,7 +226,7 @@ impl Task {
     }
 
     #[must_use]
-    pub const fn is_well_formed(&self) -> bool {
+    pub fn is_well_formed(&self) -> bool {
         self.lease_holder.is_some() == self.lease_expires_at.is_some()
     }
 }
@@ -233,7 +234,7 @@ impl Task {
 impl Wait {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub const fn new(
+    pub fn new(
         correlation_id: CorrelationId,
         task: TaskId,
         trigger: Trigger,
@@ -260,7 +261,7 @@ impl Wait {
 
 impl Operation {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: OperationId,
         task: TaskId,
         payload_hash: ContentHash,
@@ -287,7 +288,7 @@ impl Operation {
 impl TraceEntry {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: TraceId,
         task: TaskId,
         run: RunId,
@@ -317,7 +318,7 @@ impl TraceEntry {
 
 impl Subject {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: SubjectId,
         kind: SubjectKind,
         scope: ScopeId,
@@ -339,7 +340,7 @@ impl Subject {
 impl Link {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: LinkId,
         from: SubjectId,
         to: SubjectId,
@@ -368,7 +369,7 @@ impl Link {
 impl Claim {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: ClaimId,
         subject: SubjectId,
         statement: Statement,
