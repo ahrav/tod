@@ -456,6 +456,13 @@ mod conformance {
                 assert_eq!((peer.commits(), peer.killed()), (7, true), "{rule}");
                 let rows = first.scan(RecordKind::Subject).expect("scan answers");
                 assert_eq!(rows.len(), 8, "the refused commits changed no row");
+                for limit in [1 << 32, u64::MAX] {
+                    let patient = first.worker();
+                    patient.kill_after(limit);
+                    let rule = "a limit past 32 bits lets commits land";
+                    assert_eq!(patient.commit(Transaction::new()), Ok(()), "{rule}");
+                    assert_eq!((patient.commits(), patient.killed()), (1, false), "{rule}");
+                }
                 let (writer, mut row) = (first.worker(), plain(60));
                 let update = |row: &Subject, expect| {
                     Transaction::new().put(Record::Subject(row.clone()), expect)

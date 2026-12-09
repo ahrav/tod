@@ -425,10 +425,12 @@ other form; versions and tokens that differ only above 32 bits; a put of the rec
 already holds, which stores the next version; two puts on one key that are not adjacent; a check on a put key
 ahead of another guard; a subject key read as empty beside a task of the same id bits, a subject put beside a
 check on that task, and such a pair landed in one commit; cursor keys of different lengths and one that ends in
-a space, and a key that opens the stored keys read as empty. The suite's versions stay below 8, so it does not
+a space, and a key that opens the stored keys read as empty; an unfenced put that replaces the token, the
+holder and the deadline of a live and of a lapsed lease; a fence and a check that commit without a put; exactly
+the bound of guards alone. The suite's versions stay below 8, so it does not
 show how wide a store keeps a version. The core's case adds: a handle made from an armed or a
 killed handle starts unarmed at zero commits; reads past the limit kill nothing; a kill on the store's first
-handle fires there and leaves its workers alone; a limit of seven; one row put 301 times reads version 301; `advance` on a worker handle, through a
+handle fires there and leaves its workers alone; a limit of seven, and limits past 32 bits; one row put 301 times reads version 301; `advance` on a worker handle, through a
 killed handle and past 32 bits moves the one clock; a transaction
 of one guard is not empty; a transaction's accessors keep list order for puts in descending key order and for
 a fence between two checks; `Versioned::new` keeps version 0; the text of each commit error and of a handle's

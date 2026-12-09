@@ -1534,6 +1534,10 @@ fn fence_passes_the_current_token_only(
         transaction,
         "a fence alone on the current token commits",
     );
+    let transaction = Transaction::new()
+        .fence(id, token(2))
+        .check(base.key(), Expect::Version(1));
+    lands(store, transaction, "a fence and a check alone commit");
     holds(
         store,
         &base,
@@ -1572,20 +1576,29 @@ fn fence_passes_the_current_token_only(
 }
 
 fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
+    for deadline in [u64::MAX, 0] {
+        unfenced_put_replaces_a_lease(store, mint, deadline);
+    }
+}
+
+fn unfenced_put_replaces_a_lease(store: &dyn RecordStore, mint: &mut Mint, deadline: u64) {
     let mut task = mint.task();
     task.lease_holder =
         Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
-    task.lease_expires_at = Some(Timestamp::from_millis(u64::MAX));
+    task.lease_expires_at = Some(Timestamp::from_millis(deadline));
     task.state = TaskState::Running;
     put_new(store, &with_token(&task, 6));
-    let lowered = with_token(&task, 1);
+    let mut taken = task.clone();
+    taken.lease_holder =
+        Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
+    taken.lease_expires_at = Some(Timestamp::from_millis(deadline ^ 1));
+    let lowered = with_token(&taken, 1);
     let beside = Record::Subject(mint.subject());
     let transaction = put(&lowered, Expect::Version(1)).put(beside.clone(), Expect::Absent);
-    lands(
-        store,
-        transaction,
-        "an unfenced put ignores the token of a live lease",
+    let rule = format!(
+        "an unfenced put replaces the token, holder and deadline of a lease until {deadline}"
     );
+    lands(store, transaction, &rule);
     holds(store, &lowered, 2, "the put landed");
     holds(store, &beside, 1, "the put landed");
     let refusal = Record::Subject(mint.subject());
@@ -1602,7 +1615,7 @@ fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
     );
     holds(store, &after, 1, "the fenced put landed");
     let raised = with_token(&task, 9);
-    let rule = "a single unfenced put raises the token";
+    let rule = "a single unfenced put raises the token and replaces the lease again";
     lands(store, put(&raised, Expect::Version(2)), rule);
     holds(store, &raised, 3, "the raised token is stored");
     let refusal = Record::Subject(mint.subject());
@@ -1845,6 +1858,8 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
     assert_eq!(transaction.len(), TRANSACTION_BOUND, "exactly the bound");
     let rule = "exactly the bound of guards and puts lands, a fence and a repeated check included";
     lands(store, transaction, rule);
+    let rule = "exactly the bound of guards alone lands";
+    lands(store, checks(Transaction::new(), TRANSACTION_BOUND), rule);
     const LARGEST_PAGE: usize = 1_000;
     let mut many = full;
     while many.len() <= LARGEST_PAGE {
