@@ -134,6 +134,8 @@ mod conformance {
                 assert!(!transaction.is_valid(), "a check on a put key is invalid");
                 let row = Versioned::new(first.clone(), 3);
                 assert_eq!(row.version(), 3, "a row reads its version");
+                let unstored = Versioned::new(first.clone(), 0);
+                assert_eq!(unstored.version(), 0, "a row takes any version, 0 included");
                 assert_eq!(row.into_record(), first, "a row gives back its record");
                 let shown = [
                     (CommitError::Invalid, "invalid transaction".to_owned()),

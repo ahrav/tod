@@ -405,22 +405,28 @@ texts in bounded columns and enums as codes, so each of these is a defect it can
 an adapter proves itself with. The fixture with its fields set now holds `u64::MAX` in each counter, cost,
 position and deadline; lists that repeat an entry out of sorted order; every text and label at its length bound,
 the 256-byte ones in ASCII so that they hold 256 characters, the longer ones and the short ones with upper case,
-a space and `É`; all three evidence variants; a fetchable payload; and one note source of every key kind. After
+a space and `É`; all three evidence variants; a fetchable payload; one note source of every key kind; and a
+compartment of another scope than the record's. After
 the changed puts under `Version(1)`, which now also raise the schema version, each task, wait, operation, claim
 and link is put once more in every state or origin that its two fixtures leave out, and read back through get
-and scan; a fence on the task's token passes in each task state.
+and scan; in each task state a fence on the task's token passes and one on the token beside it is refused.
+The two fixtures of a kind set its optional fields together, so a store that changes a field only in a
+combination they leave out passes the suite.
 
 The suite also stores more than 1,000 subjects in each call and reads them through one scan, so a scan that
 stops at a page of 1,000 rows or fewer fails it. The count is a choice: it covers pages of 100 and of 1,000
 rows, sizes that paged store interfaces often default to. A store with a larger page passes this check, and its
 adapter's ticket raises the count. Further cases the probe added: a failing check in a transaction of guards
-alone; two puts on one key that are not adjacent; a check on a put key ahead of another guard; a subject key
-read as empty beside a task of the same id bits, a subject put beside a check on that task, and such a pair
-landed in one commit; cursor keys of different lengths. The core's case adds: a handle made from an armed or a
+alone, and as the last entry of a transaction at the bound; two checks on one key, and two fences on one task,
+that disagree, in both orders; versions and tokens that differ only above 32 bits; a put of the record the key
+already holds, which stores the next version; two puts on one key that are not adjacent; a check on a put key
+ahead of another guard; a subject key read as empty beside a task of the same id bits, a subject put beside a
+check on that task, and such a pair landed in one commit; cursor keys of different lengths, and a key that opens
+the stored keys read as empty. The core's case adds: a handle made from an armed or a
 killed handle starts unarmed at zero commits; reads past the limit kill nothing; a kill on the store's first
 handle fires there and leaves its workers alone; `advance` on a worker handle moves the one clock; a transaction
-of one guard is not empty; the text of each commit error and of a handle's `Debug`; a third call of the suite
-whose `run` differs from the first in a low bit.
+of one guard is not empty; `Versioned::new` keeps version 0; the text of each commit error and of a handle's
+`Debug`; a third call of the suite whose `run` differs from the first in a low bit.
 
 ## Kernel verbs
 
