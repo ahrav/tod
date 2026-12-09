@@ -1,82 +1,53 @@
 //! Each budget estimates a measure's value from the build plan.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Measure {
-    /// Events made durable per second during a burst at the intake; higher is better.
-    BurstIntake,
-    /// Age in seconds of the oldest pending inbox item when the burst ends; lower is better.
-    OldestPendingAge,
-    /// Pending items settled per second after a worker is killed and a successor takes over; higher is better.
-    RecoveryThroughput,
-    /// Stored bytes for each event; lower is better.
-    BytesPerEvent,
-    /// Bytes of the hot working set; lower is better.
-    HotBytes,
-    /// Cost of each accepted report; lower is better.
-    CostPerAcceptedReport,
-}
+/// Each measure names its bench target and uses its own unit for the budget.
+pub const BUDGETS: [(&str, f64); 6] = [
+    ("burst_intake", 32.0),
+    ("recovery_throughput", 32.0),
+    ("oldest_pending_age", 60.0),
+    ("bytes_per_event", 4096.0),
+    ("hot_bytes", 409_600_000.0),
+    ("cost_per_accepted_report", 15.54),
+];
 
-impl Measure {
-    /// Every measure, in the order of the specification's budget table.
-    pub const ALL: [Measure; 6] = [
-        Measure::BurstIntake,
-        Measure::OldestPendingAge,
-        Measure::RecoveryThroughput,
-        Measure::BytesPerEvent,
-        Measure::HotBytes,
-        Measure::CostPerAcceptedReport,
-    ];
-
-    /// The measure's name, which is also the name of its bench target.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Measure::BurstIntake => "burst_intake",
-            Measure::OldestPendingAge => "oldest_pending_age",
-            Measure::RecoveryThroughput => "recovery_throughput",
-            Measure::BytesPerEvent => "bytes_per_event",
-            Measure::HotBytes => "hot_bytes",
-            Measure::CostPerAcceptedReport => "cost_per_accepted_report",
-        }
-    }
-
-    /// The measure's budget, in the measure's own unit.
-    pub const fn budget(self) -> f64 {
-        match self {
-            Measure::BurstIntake => 32.0,
-            Measure::OldestPendingAge => 60.0,
-            Measure::RecoveryThroughput => 32.0,
-            Measure::BytesPerEvent => 4096.0,
-            Measure::HotBytes => 409_600_000.0,
-            Measure::CostPerAcceptedReport => 15.54,
-        }
-    }
-
-    pub fn budget_line(self) -> String {
-        format!(
-            "tod-measure {{\"measure\": \"{}\", \"value\": {}}}",
-            self.name(),
-            self.budget()
-        )
-    }
+/// A whole budget prints with no fractional part, as `32`.
+#[must_use]
+pub fn budget_line(measure: &str) -> Option<String> {
+    let (name, budget) = BUDGETS.iter().find(|(name, _)| *name == measure)?;
+    Some(format!(
+        "tod-measure {{\"measure\": \"{name}\", \"value\": {budget}}}"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Measure;
+    use super::{BUDGETS, budget_line};
 
     #[test]
     fn budget_lines_match_decision_12() {
-        let lines = Measure::ALL.map(Measure::budget_line);
+        let lines = BUDGETS.map(|(name, _)| budget_line(name));
         assert_eq!(
             lines,
             [
                 r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
-                r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
                 r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
+                r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
                 r#"tod-measure {"measure": "bytes_per_event", "value": 4096}"#,
                 r#"tod-measure {"measure": "hot_bytes", "value": 409600000}"#,
                 r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
             ]
+            .map(|line| Some(line.to_owned()))
         );
+        assert_eq!(budget_line("unknown_measure"), None);
+    }
+
+    #[test]
+    fn each_measure_has_a_bench_target() {
+        let manifest = include_str!("../Cargo.toml");
+        assert_eq!(manifest.matches("[[bench]]").count(), BUDGETS.len());
+        for (name, _) in BUDGETS {
+            let target = format!("[[bench]]\nname = \"{name}\"\nharness = false\n");
+            assert!(manifest.contains(&target), "no bench target for {name}");
+        }
     }
 }

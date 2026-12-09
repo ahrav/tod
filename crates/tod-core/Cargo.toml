@@ -1,7 +1,7 @@
 [package]
 name = "tod-core"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 publish = false
 description = "Tod's core: record types, state machines and invariants as pure functions, with time, randomness and storage behind ports."
 

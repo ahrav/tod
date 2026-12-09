@@ -1,7 +1,7 @@
 [package]
 name = "tod"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 publish = false
 description = "Tod's binary, which wires adapters to ports, and the bench targets of the six measures."
 
@@ -13,11 +13,11 @@ name = "burst_intake"
 harness = false
 
 [[bench]]
-name = "oldest_pending_age"
+name = "recovery_throughput"
 harness = false
 
 [[bench]]
-name = "recovery_throughput"
+name = "oldest_pending_age"
 harness = false
 
 [[bench]]
