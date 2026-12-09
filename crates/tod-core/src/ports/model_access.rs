@@ -1,0 +1,36 @@
+//! `ModelAccess` submits a request to a model under the wake's correlation id, and a repeat under that id sends
+//! nothing.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use super::runner::{Submitted, accept, submits_once};
+use crate::port_error::PortError;
+use crate::records::CorrelationId;
+
+pub trait ModelAccess: Send + Sync {
+    /// `submit` sends `request` to the model under `correlation`, the wake's correlation id. A repeat under the
+    /// same id returns `Duplicate` and sends nothing, whatever bytes it carries.
+    fn submit(&self, correlation: CorrelationId, request: &[u8]) -> Result<Submitted, PortError>;
+}
+
+/// Keeps each correlation id it has accepted.
+#[derive(Debug, Default)]
+pub struct InMemoryModelAccess {
+    accepted: Mutex<BTreeSet<CorrelationId>>,
+}
+
+impl ModelAccess for InMemoryModelAccess {
+    fn submit(&self, correlation: CorrelationId, _request: &[u8]) -> Result<Submitted, PortError> {
+        Ok(accept(&self.accepted, correlation))
+    }
+}
+
+/// The suite panics at the first broken rule. It submits only under correlation ids it mints from `run`, so a
+/// caller over a shared adapter passes a fresh `run` for each call.
+pub fn conformance(model: &dyn ModelAccess, run: u64) {
+    submits_once(
+        &|correlation, request| model.submit(correlation, &[request]),
+        run,
+    );
+}

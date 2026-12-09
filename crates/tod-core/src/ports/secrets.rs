@@ -1,0 +1,73 @@
+//! `Secrets` reads a named secret of a scope.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Mutex, PoisonError};
+
+use crate::port_error::PortError;
+use crate::records::ScopeId;
+
+/// A secret's bytes. `Debug` shows no byte of them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    /// The secret whose bytes are `bytes`.
+    #[must_use]
+    pub const fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+pub trait Secrets: Send + Sync {
+    /// `get` gives the secret set under `name` in `scope`, or `None` where that scope holds no such name.
+    fn get(&self, scope: ScopeId, name: &str) -> Result<Option<Secret>, PortError>;
+}
+
+/// Holds each secret under its scope and name.
+#[derive(Debug, Default)]
+pub struct InMemorySecrets {
+    secrets: Mutex<BTreeMap<(ScopeId, String), Secret>>,
+}
+
+impl InMemorySecrets {
+    /// `set` holds `secret` under `name` in `scope`, replacing a secret set there before.
+    pub fn set(&self, scope: ScopeId, name: &str, secret: Secret) {
+        let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+        secrets.insert((scope, name.to_owned()), secret);
+    }
+}
+
+impl Secrets for InMemorySecrets {
+    fn get(&self, scope: ScopeId, name: &str) -> Result<Option<Secret>, PortError> {
+        let secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(secrets.get(&(scope, name.to_owned())).cloned())
+    }
+}
+
+/// The suite panics at the first broken rule. The caller has set `secret` under `name` in `scope`, and `other`
+/// is a scope that holds no secret under `name`.
+pub fn conformance(
+    secrets: &dyn Secrets,
+    scope: ScopeId,
+    name: &str,
+    secret: &Secret,
+    other: ScopeId,
+) {
+    assert_eq!(
+        secrets.get(scope, name),
+        Ok(Some(secret.clone())),
+        "a set secret reads back in its scope"
+    );
+    assert_eq!(
+        secrets.get(other, name),
+        Ok(None),
+        "a name set in one scope is absent in another"
+    );
+}
