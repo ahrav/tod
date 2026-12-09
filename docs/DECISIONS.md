@@ -420,9 +420,10 @@ that holds through one handle and fails through the other fails the suite; a cal
 order. Each pass stores more than 1,000 subjects and reads them through one scan, so a scan that
 stops at a page of 1,000 rows or fewer fails it. The count is a choice: it covers pages of 100 and of 1,000
 rows, sizes that paged store interfaces often default to. A store with a larger page passes this check, and its
-adapter's ticket raises the count. For every kind, on the row at version 2: a failing check under a stale version and under `Absent`, a passing
-check, two puts on the key and a check beside a put on it, each refused as the rule says. A failing fence stops
-a commit that puts a new record of every kind. Nine records, one of each kind that an id keys, share their id
+adapter's ticket raises the count. For every kind, on the row at version 2: a failing put and a failing check under `Version` 0, 1, 3 and
+`u64::MAX` and under `Absent`, a passing check, two puts on the key and a check beside a put on it, each refused
+as the rule says. A failing fence, a failing check and an invalid shape each stop a commit that puts a new record
+of every kind. Two events of one delivery id keep their own rows: the store holds no uniqueness beyond the key. Nine records, one of each kind that an id keys, share their id
 bits and land one by one, in key order and in reverse, each key read as empty until its own put. Further cases the
 probe added: a failing check in a transaction of guards alone; a failing check, fence and put as the last entry of a
 transaction at the bound; a put and a check under `Version(u64::MAX)` on an absent key; two checks on one key, and two fences on one task,

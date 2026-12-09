@@ -1390,15 +1390,30 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
     pairs.sort_by_key(|(_, higher, _)| Reverse(higher.key()));
     let missing = mint.task().id;
-    let transaction = put_all(pairs.iter().map(|(_, higher, _)| higher));
-    let transaction = transaction.fence(missing, FencingToken::INITIAL);
-    let rule = "a failing fence stops the puts of every kind";
-    refused(store, transaction, CommitError::Fenced(missing), rule);
-    for (_, higher, _) in &pairs {
-        absent(store, higher, rule);
-        scans_none(store, higher, rule);
+    let every = || put_all(pairs.iter().map(|(_, higher, _)| higher));
+    let refusals = [
+        (
+            every().fence(missing, FencingToken::INITIAL),
+            CommitError::Fenced(missing),
+        ),
+        (
+            every().check(Key::Task(missing), Expect::Version(1)),
+            CommitError::Conflict(Key::Task(missing)),
+        ),
+        (
+            every().check(pairs[0].1.key(), Expect::Absent),
+            CommitError::Invalid,
+        ),
+    ];
+    for (transaction, failure) in refusals {
+        let rule = format!("{failure:?} stops the puts of every kind");
+        refused(store, transaction, failure, &rule);
+        for (_, higher, _) in &pairs {
+            absent(store, higher, &rule);
+            scans_none(store, higher, &rule);
+        }
     }
-    let transaction = put_all(pairs.iter().map(|(_, higher, _)| higher));
+    let transaction = every();
     lands(
         store,
         transaction,
@@ -1445,7 +1460,8 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     for (record, now) in records.iter().zip(&touched_rows) {
         let kind = record.kind();
         let conflict = CommitError::Conflict(record.key());
-        for stale in [Expect::Version(1), Expect::Absent] {
+        let versions = [0, 1, 3, u64::MAX].map(Expect::Version);
+        for stale in versions.into_iter().chain([Expect::Absent]) {
             let rule = format!("{stale:?} conflicts on a {kind:?} at version 2");
             refused(store, put(record, stale), conflict.clone(), &rule);
             let check = Transaction::new().check(record.key(), stale);
@@ -1542,6 +1558,16 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     lands(store, put_all([&task, &subject]), rule);
     holds(store, &task, 1, rule);
     holds(store, &subject, 1, rule);
+    let (first, mut second) = (mint.event(), mint.event());
+    second.delivery_id = first.delivery_id.clone();
+    let events = [Record::Event(first), Record::Event(second)];
+    for event in &events {
+        put_new(store, event);
+    }
+    for event in &events {
+        let rule = "two events of one delivery id keep their own rows";
+        holds(store, event, 1, rule);
+    }
     for reversed in [false, true] {
         let mut siblings = mint.siblings();
         assert_eq!(siblings.len(), 9, "nine kinds are keyed by an id");
