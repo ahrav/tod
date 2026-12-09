@@ -397,24 +397,24 @@ which counts the handle's applied commits since it was made; an empty or guard-o
 ### The suite's fixtures hold what a lossy store would change
 
 This entry adds to "The record store's contract after review". A planted-defect probe of the suite found that a
-store could pass it while it changed a stored value the fixtures never held: a number above `i64::MAX` or above
-32 bits, a list entry past the first, the order of a list, an entry that stands twice, a text with upper case
-or a character outside ASCII, a text at its length bound, an enum variant neither fixture used, a schema version
-other than the initial one. A persistent adapter stores numbers in signed columns, lists in child rows or sets,
-texts in bounded columns and enums as codes, so each of these is a defect it can have, and the suite is what such
-an adapter proves itself with. The fixture with its fields set now holds `u64::MAX` in each counter, cost,
-position and deadline, and in a cursor's check time, which also exposes a time kept in whole seconds; lists that repeat an entry out of sorted order; every text and label at its length bound,
-the 256-byte ones in ASCII so that they hold 256 characters, the longer ones and a short alias with upper case
-and `É`, each free text with a space at both ends and a line break; all three evidence variants; a fetchable
-payload; one note source of every key kind; a scope of its own and a compartment of a third scope. After
-the changed puts under `Version(1)`, which now also raise the schema version, each task, wait, operation, claim
-and link is put once more in every state or origin that its two fixtures leave out, and read back through get
-and scan, and a stale put conflicts in each; in each task state a fence on the task's token passes and one on
-the token beside it is refused. The statement also holds a NUL character. By the lead's ruling an adapter keeps a record's bytes whole: the
-bounded text types accept a NUL, so a record with one is a valid record, and an adapter over a store that
-refuses NUL in a text column stores the text as bytes.
-The two fixtures of a kind set its optional fields together, so a store that changes a field only in a
-combination they leave out passes the suite.
+store could pass it while it changed a stored value the fixtures never held: a number above `i64::MAX` or above 32
+bits, a list entry past the first, the order of a list, an entry that stands twice, a text with upper case or a
+character outside ASCII, a text at its length bound, an enum variant neither fixture used, a schema version other
+than the initial one. A persistent adapter stores numbers in signed columns, lists in child rows or sets, texts in
+bounded columns and enums as codes, so each of these is a defect it can have, and the suite is what such an adapter
+proves itself with. The fixture with its fields set now holds `u64::MAX` in each counter, cost, position and
+deadline, and in a cursor's check time, which also exposes a time kept in whole seconds; lists that repeat an entry
+out of sorted order; every text and label at its length bound, the 256-byte ones in ASCII so that they hold 256
+characters, the longer ones and a short alias with upper case and `É`, each free text with a space at both ends and
+a line break; all three evidence variants; a fetchable payload; one note source of every key kind; a scope of its
+own and a compartment of a third scope. After the changed puts under `Version(1)`, which now also raise the schema
+version, each task, wait, operation, claim and link is put once more in every state or origin that its two fixtures
+leave out, and read back through get and scan, and a stale put conflicts in each; in each task state a fence on the
+task's token passes and one on the token beside it is refused. The statement also holds a NUL character. By the
+lead's ruling an adapter keeps a record's bytes whole: the bounded text types accept a NUL, so a record with one is
+a valid record, and an adapter over a store that refuses NUL in a text column stores the text as bytes. The two
+fixtures of a kind set its optional fields together, so a store that changes a field only in a combination they
+leave out passes the suite.
 
 The suite asserts every rule twice in one call, the second time with `store` and `other` exchanged, so a rule
 that holds through one handle and fails through the other fails the suite; a caller's two handles need no
