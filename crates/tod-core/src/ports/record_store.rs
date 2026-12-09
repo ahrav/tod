@@ -781,9 +781,10 @@ impl Mint {
                 let mut cursor = SourceCursor::new(source, 1, scope, compartment, at);
                 if full {
                     cursor.position = Position::new(u64::MAX).expect("a valid position");
-                    cursor.checked_at = Some(at);
+                    cursor.checked_at = Some(Timestamp::from_millis(u64::MAX));
                     let failure = PortError::new(PortErrorKind::Refused, "conformance");
-                    cursor.last_failure = Some(IntakeFailure::new(at, failure));
+                    let failed_at = Timestamp::from_millis(u64::MAX - 1);
+                    cursor.last_failure = Some(IntakeFailure::new(failed_at, failure));
                     cursor.stale_after_ms = u64::MAX;
                 }
                 Record::SourceCursor(cursor)

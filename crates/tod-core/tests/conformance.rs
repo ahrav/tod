@@ -75,6 +75,9 @@ mod conformance {
             peer.advance(5);
             let rule = "advance on any handle moves the one clock";
             assert_eq!(store.now(), Ok(Timestamp::from_millis(1_110)), "{rule}");
+            store.advance(1 << 32);
+            let far = Timestamp::from_millis(1_110 + (1 << 32));
+            assert_eq!(peer.now(), Ok(far), "advance moves the clock past 32 bits");
             let edge = InMemoryRecordStore::new();
             edge.set(Timestamp::from_millis(u64::MAX - 1));
             edge.advance(5);
@@ -240,6 +243,11 @@ mod conformance {
                 observer.set(moved);
                 let rule = "a killed handle reads the clock another handle moved";
                 assert_eq!(worker.now(), Ok(moved), "{rule}");
+                worker.advance(7);
+                worker.set(Timestamp::from_millis(moved.as_millis() + 9));
+                let rule = "the clock controls work through a killed handle";
+                let reading = Timestamp::from_millis(moved.as_millis() + 9);
+                assert_eq!(observer.now(), Ok(reading), "{rule}");
                 for draw in 20..23 {
                     assert_eq!(
                         observer.commit(put(&subject(draw))),
@@ -438,8 +446,16 @@ mod conformance {
                     assert_eq!(peer.commit(put(&subject(draw))), Ok(()), "{rule}");
                 }
                 assert_eq!((peer.commits(), peer.killed()), (2, false), "{rule}");
+                peer.kill_after(7);
+                let rule = "a limit of seven lets seven commits land";
+                for draw in 54..59 {
+                    assert_eq!(peer.commit(put(&subject(draw))), Ok(()), "{rule}");
+                }
+                let refused = peer.commit(put(&subject(59)));
+                assert_eq!(refused, Err(CommitError::Unavailable), "{rule}");
+                assert_eq!((peer.commits(), peer.killed()), (7, true), "{rule}");
                 let rows = first.scan(RecordKind::Subject).expect("scan answers");
-                assert_eq!(rows.len(), 3, "the refused commit changed no row");
+                assert_eq!(rows.len(), 8, "the refused commits changed no row");
             }
         }
     }

@@ -403,7 +403,7 @@ or a character outside ASCII, a text at its length bound, an enum variant neithe
 other than the initial one. A persistent adapter stores numbers in signed columns, lists in child rows or sets,
 texts in bounded columns and enums as codes, so each of these is a defect it can have, and the suite is what such
 an adapter proves itself with. The fixture with its fields set now holds `u64::MAX` in each counter, cost,
-position and deadline; lists that repeat an entry out of sorted order; every text and label at its length bound,
+position and deadline, and in a cursor's check time, which also exposes a time kept in whole seconds; lists that repeat an entry out of sorted order; every text and label at its length bound,
 the 256-byte ones in ASCII so that they hold 256 characters, the longer ones and the short ones with upper case,
 a space and `É`; all three evidence variants; a fetchable payload; one note source of every key kind; and a
 compartment of another scope than the record's. After
@@ -425,7 +425,8 @@ ahead of another guard; a subject key read as empty beside a task of the same id
 check on that task, and such a pair landed in one commit; cursor keys of different lengths, and a key that opens
 the stored keys read as empty. The core's case adds: a handle made from an armed or a
 killed handle starts unarmed at zero commits; reads past the limit kill nothing; a kill on the store's first
-handle fires there and leaves its workers alone; `advance` on a worker handle moves the one clock; a transaction
+handle fires there and leaves its workers alone; a limit of seven; `advance` on a worker handle, through a
+killed handle and past 32 bits moves the one clock; a transaction
 of one guard is not empty; a transaction's accessors keep list order for puts in descending key order and for
 a fence between two checks; `Versioned::new` keeps version 0; the text of each commit error and of a handle's
 `Debug`; a third call of the suite whose `run` differs from the first in a low bit.
