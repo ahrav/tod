@@ -317,6 +317,22 @@ has no control. Its suite, `conformance(store, run)`, mints two fresh compartmen
 rules of the port with the ways around them: an absent hash before the first put, empty bytes as a blob, a second
 blob that leaves the first, and a blob of the second compartment that the first lacks.
 
+### A worker's clock and its entropy are counters the test drives
+
+`Clock` (`crates/tod-core/src/ports/clock.rs`) has `now() -> Timestamp` and `Entropy`
+(`crates/tod-core/src/ports/entropy.rs`) has `next_u128() -> u128`; together they give a minted id its time
+prefix and its draw. `InMemoryClock::new(start)` holds one reading that changes only by `advance(millis)`, which
+saturates at the largest timestamp, and by `set(at)`, which moves the reading only forward: a value earlier than
+the current reading changes nothing. The suite's rule that two readings do not go back binds the in-memory clock
+too, so a test that wants a worker's clock behind the store's sets the store's clock forward instead.
+
+`InMemoryEntropy::new(seed)` is SplitMix64 written in the core: about ten lines, with published outputs to pin
+it, and a stream fixed by its 64-bit seed, so a seed replays every id a run mints. A draw is two outputs, the
+first as the high 64 bits. It serves tests and the simulation and is not a cryptographic generator. The entropy
+suite, `conformance(first, second)`, takes two adapters built from one seed and asserts that they give one
+sequence of 64 draws, with no draw repeated; the core's case also pins the published outputs for seed 0 and
+shows two seeds giving two sequences.
+
 ## Kernel verbs
 
 ## Invariant tests

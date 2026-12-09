@@ -10,6 +10,79 @@ mod conformance {
         }
     }
 
+    mod clock {
+        use tod_core::ports::clock::{Clock, InMemoryClock, conformance};
+        use tod_core::records::Timestamp;
+
+        #[test]
+        fn in_memory() {
+            let clock = InMemoryClock::new(Timestamp::from_millis(1_000));
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(1_000),
+                "a new clock reads its start"
+            );
+            conformance(&clock);
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(1_000),
+                "readings alone leave the clock"
+            );
+            clock.advance(5);
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(1_005),
+                "advance moves the clock"
+            );
+            clock.set(Timestamp::from_millis(1_004));
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(1_005),
+                "set to an earlier time changes nothing"
+            );
+            clock.set(Timestamp::from_millis(2_000));
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(2_000),
+                "set moves the clock"
+            );
+            conformance(&clock);
+            clock.set(Timestamp::from_millis(u64::MAX - 1));
+            clock.advance(5);
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(u64::MAX),
+                "advance saturates at the largest time"
+            );
+            conformance(&clock);
+        }
+    }
+
+    mod entropy {
+        use tod_core::ports::entropy::{Entropy, InMemoryEntropy, conformance};
+
+        #[test]
+        fn in_memory() {
+            for seed in [0, 1, 63, u64::MAX] {
+                conformance(&InMemoryEntropy::new(seed), &InMemoryEntropy::new(seed));
+            }
+            let zero = InMemoryEntropy::new(0);
+            assert_eq!(
+                [zero.next_u128(), zero.next_u128()],
+                [
+                    0xe220_a839_7b1d_cdaf_6e78_9e6a_a1b9_65f4,
+                    0x06c4_5d18_8009_454f_f88b_b8a8_724c_81ec,
+                ],
+                "seed 0 gives the published SplitMix64 outputs, two to a draw"
+            );
+            let draws = |seed| {
+                let entropy = InMemoryEntropy::new(seed);
+                [entropy.next_u128(), entropy.next_u128()]
+            };
+            assert_ne!(draws(1), draws(2), "two seeds give two sequences");
+        }
+    }
+
     mod record_store {
         use tod_core::ports::record_store::{
             CommitError, Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
