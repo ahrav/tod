@@ -66,10 +66,15 @@ of a random draw. `Id::mint(at, draw)` takes the time reading and the draw as va
 ports feed it and the core reads neither itself. Ids of different milliseconds sort by time, since the time is
 the more significant part; inside one millisecond the order is the draw's. The time is the minting caller's
 reading, so id order is the order of those readings; a record's stored times, such as `created_at`, come from
-the store's clock. `mint` returns `Option`: a time of 2^48 ms or later (from August of the year 10889) has no prefix
-that keeps the order, so it gives `None` and every id that exists sorts by its time. `to_bytes` gives the 16
-bytes most significant first, so byte order equals id order. `CompartmentId` holds the id of the scope that
-bounds it.
+the store's clock. The original range rule clamped a time past the 48-bit range to the largest prefix to avoid
+wrapping. `to_bytes` gives the 16 bytes most significant first, so byte order equals id order.
+`CompartmentId` holds the id of the scope that bounds it.
+
+### Minting refuses a time outside the 48-bit range
+
+This replaces the clamp in "Ids are 48 bits of time and 80 random bits, minted by a pure function". With the
+same draw, the last representable millisecond and the next millisecond minted identical ids. `mint` returns
+`None` for a time of 2^48 milliseconds or later, so ids minted at different milliseconds sort by time.
 
 ### Small values: time, money, counters and positions
 
@@ -81,9 +86,14 @@ refuses a value below it, and `successor` returns `None` at the largest value in
 successor is always greater. `FencingToken::new` therefore accepts every value; the shared `Option` keeps one
 definition for the three. The type keeps no history: a stored counter rises because the writers that the
 specification names (claim and cancel for the token, revocation for the goal version) store the successor
-under the version they read. `Position::START` stands before the first delivery and alone holds 0, and
-`Position::new` refuses 0, so an adapter numbers its deliveries from 1 and no delivery can equal the start; a
-store that reads back the number 0 decodes it as `START`.
+under the version they read. The original position rule used 0 for `Position::START` and let the adapter
+construct a delivery position from any `u64`, including 0.
+
+### Position zero is reserved for the start cursor
+
+This replaces the position rule in "Small values: time, money, counters and positions". A first delivery at 0
+compares equal to `START`, so a read after `START` skips it. `Position::new(0)` returns `None`. Adapters number
+deliveries from 1 and decode a stored cursor of 0 as `START`.
 
 ### Labels are short lowercase names; text types are opaque bounded text
 
@@ -113,6 +123,15 @@ under `DeliveryId` dedupe. An intake adapter that cannot represent a delivery fa
 delivery or reports a position past it. The mapping itself is the adapter ticket's to choose. Two types join the ticket's
 list: `DeliveryKey`, the source's own key that `DeliveryId` pairs with its `SourceId`, and `Locator`, the pointer
 half of `PayloadRef`.
+
+### Adapter mappings reserve a separate namespace
+
+This qualifies the mapping rule in "Labels are short lowercase names; text types are opaque bounded text".
+An adapter that maps native values reserves a subset of valid outputs for mappings. It encodes literals in
+that subset too, so a native delivery key equal to the mapped form of a longer key still gets a distinct
+`DeliveryId`. The mapping must be stable across workers and restarts and one-to-one over the supported native
+values. If the adapter cannot meet those conditions within the bound, it fails the read without advancing
+or acknowledging the cursor.
 
 ### The state enums stay closed
 
@@ -148,6 +167,14 @@ with a cutover that keeps one id for each logical action: every existing operati
 dispatch, lookup and delivery, and writers of the old version are drained or fenced before a writer of the new
 one admits a new id, so neither concurrent first requests nor a rollback give one action two ids. A new version
 gives every action a new id, and a resend under it would bypass the destination's dedupe.
+
+### Admission reuses stored operation ids across encoding versions
+
+This extends the cutover rule in "The operation id hashes four inputs and nothing else". Before admitting a
+request, a writer resolves the four inputs against every encoding version with retained operations. A match
+uses the stored id, including for a confirmed operation. Only an absent action gets an id in the active
+encoding, under a conditional insert. The cutover fences writers that cannot perform this lookup, including
+on rollback. Otherwise a repeat of a confirmed action could reach the destination under a second id.
 
 ### What the other supporting values hold
 
