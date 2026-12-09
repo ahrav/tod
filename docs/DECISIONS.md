@@ -127,6 +127,30 @@ record store's reads included, so it precedes every port. It holds a `PortErrorK
 to read. `PortError::new` cuts a detail longer than 1,024 bytes at the last character boundary within the bound,
 so the failure an intake cursor stores stays bounded and the constructor never fails.
 
+### The nine records keep one plain form, frozen at the seal
+
+`Scope`, `Event`, `Task`, `Wait`, `Operation`, `TraceEntry`, `Subject`, `Link` and `Claim` stand once each, in
+`crates/tod-core/src/records/sealed.rs`, in one plain form: `pub struct Name {` on one line with no generic
+parameter and no where clause, each field as `pub name: Type,` on a line of its own, nothing else inside the body,
+and the derives (`Debug`, `Clone`, `PartialEq`, `Eq`) above the struct line. A field's type text is a bare type
+name of the workspace, with `bool`, `Option<..>` and `Vec<..>` as the only std types, and no comma, module path or
+alias. The campaign's grader reads the structs by text pattern and seals the name and the type text of every
+field; after the seal a field changes only by a decision panel's ruling, and a record may gain a field only with
+a default that every existing constructor assigns. Because a body holds no comment, the words on the records
+stand in this file and in the specification's decision 2; the struct docs stay short. Every record holds the
+four common fields `scope`, `compartment`, `created_at` and `schema_version` as its own fields, the `Scope` record
+included. In each struct the record's own fields come first, in the specification's order, and the four common
+fields last. No second `pub struct` of one of the nine names stands anywhere in the core's `src/`, comments
+included, so a text search finds each record once.
+
+### Four fields beyond the build plan's table
+
+Four fields stand beyond the build plan's table, each read from the record by a verb or an invariant, so that a
+successor works from the record alone: `Task.lease_expires_at`, the store's time after which another worker may
+claim (I6); `Event.task`, the binding of an event to its task (I1); `Event.correlation_id`, by which a wait finds
+a completion that arrived before it registered (I3); and `Operation.destination`, from which a successor
+reconciles an operation without the request that made it (I2, I4). No other field is added.
+
 ## Ports
 
 ## Kernel verbs

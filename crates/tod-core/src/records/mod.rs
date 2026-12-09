@@ -6,6 +6,7 @@ mod hash;
 mod ids;
 mod operation;
 mod refs;
+mod sealed;
 mod states;
 mod text;
 mod values;
@@ -18,6 +19,7 @@ pub use ids::{
 };
 pub use operation::OperationId;
 pub use refs::{EvidenceRef, IntakeFailure, PayloadRef, Serves};
+pub use sealed::{Claim, Event, Link, Operation, Scope, Subject, Task, TraceEntry, Wait};
 pub use states::{
     CancelRule, ClaimState, EventStatus, OperationState, Origin, TaskState, Trigger, WaitState,
 };
