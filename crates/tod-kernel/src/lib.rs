@@ -67,7 +67,7 @@ impl std::error::Error for KernelError {}
 #[cfg(test)]
 mod tests {
     use tod_core::ports::record_store::{RecordKind, RecordStore};
-    use tod_core::ports::wiring::InMemoryPorts;
+    use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
         CancelRule, CompartmentId, CorrelationId, DestinationId, EffectKind, EventId, FencingToken,
         Key, OperationId, Receipt, ScopeId, Serves, SourceId, Statement, TaskId, Timestamp,
@@ -89,7 +89,17 @@ mod tests {
     fn every_verb_refuses_as_not_built_and_writes_nothing() {
         let ports = InMemoryPorts::new(0);
         let at = Timestamp::from_millis(1);
-        let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 1));
+        // A crate outside the core builds `Ports` from six trait objects through its public fields.
+        let held = ports.ports();
+        let wired = Ports {
+            record_store: held.record_store,
+            blob_store: held.blob_store,
+            clock: held.clock,
+            entropy: held.entropy,
+            intake: held.intake,
+            destination: held.destination,
+        };
+        let kernel = Kernel::new(wired, WorkerId::mint(at, 1));
         let task = TaskId::mint(at, 2);
         let lease = Lease::new(task, FencingToken::INITIAL, at);
         let source = SourceId::new("ci").unwrap();

@@ -156,7 +156,7 @@ pub struct IntakeHealth {
     pub position: Position,
     pub checked_at: Option<Timestamp>,
     pub last_failure: Option<IntakeFailure>,
-    pub pending: u64,
+    pub pending: usize,
     pub oldest_pending_at: Option<Timestamp>,
 }
 
@@ -167,7 +167,7 @@ impl IntakeHealth {
         position: Position,
         checked_at: Option<Timestamp>,
         last_failure: Option<IntakeFailure>,
-        pending: u64,
+        pending: usize,
         oldest_pending_at: Option<Timestamp>,
     ) -> Self {
         Self {
@@ -193,13 +193,13 @@ pub enum HealthState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntakeOutcome {
     pub stored: Vec<EventId>,
-    pub duplicates: u64,
+    pub duplicates: usize,
     pub position: Position,
 }
 
 impl IntakeOutcome {
     #[must_use]
-    pub const fn new(stored: Vec<EventId>, duplicates: u64, position: Position) -> Self {
+    pub const fn new(stored: Vec<EventId>, duplicates: usize, position: Position) -> Self {
         Self {
             stored,
             duplicates,

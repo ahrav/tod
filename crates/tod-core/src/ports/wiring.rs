@@ -22,8 +22,11 @@ pub struct Ports {
     pub destination: Arc<dyn Destination>,
 }
 
+/// The increment SplitMix64 adds to its state at each step, as `InMemoryEntropy` adds it.
+const SPLIT_MIX_INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// `WORKER_STREAM_STRIDE` equals the SplitMix64 increment times 2^32 modulo 2^64.
-const WORKER_STREAM_STRIDE: u64 = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(1 << 32);
+const WORKER_STREAM_STRIDE: u64 = SPLIT_MIX_INCREMENT.wrapping_mul(1 << 32);
 
 /// The in-memory adapters of one worker. `new` builds the first worker over a fresh store; `worker` builds a
 /// further worker with its own store handle, clock and entropy stream over the same records, blob store,
@@ -110,7 +113,8 @@ impl InMemoryPorts {
 
 #[cfg(test)]
 mod tests {
-    use super::InMemoryPorts;
+    use super::{InMemoryPorts, SPLIT_MIX_INCREMENT};
+    use crate::ports::entropy::{Entropy, InMemoryEntropy};
     use crate::ports::intake::Arrival;
     use crate::ports::record_store::{CommitError, Expect, Record, Transaction};
     use crate::records::{
@@ -120,7 +124,7 @@ mod tests {
 
     fn first_ids(ports: &InMemoryPorts) -> Vec<TaskId> {
         let ports = ports.ports();
-        (0..8)
+        (0..1024)
             .map(|_| TaskId::mint(ports.clock.now(), ports.entropy.next_u128()))
             .collect()
     }
@@ -143,8 +147,8 @@ mod tests {
         all.dedup();
         assert_eq!(
             all.len(),
-            32,
-            "four workers at clock 0 mint 32 distinct ids"
+            4096,
+            "four workers at clock 0 mint 4096 distinct ids"
         );
 
         let again = InMemoryPorts::new(7);
@@ -153,6 +157,17 @@ mod tests {
             workers.each_ref().map(first_ids),
             [1, 2, 3].map(|n| minted[n].clone())
         );
+    }
+
+    #[test]
+    fn the_stride_counts_entropy_steps() {
+        // A draw takes two generator steps, so a seed two increments ahead starts at the second draw.
+        let (seed, steps) = (11_u64, 2_u64);
+        let first = InMemoryEntropy::new(seed);
+        let ahead =
+            InMemoryEntropy::new(seed.wrapping_add(steps.wrapping_mul(SPLIT_MIX_INCREMENT)));
+        first.next_u128();
+        assert_eq!(first.next_u128(), ahead.next_u128());
     }
 
     #[test]

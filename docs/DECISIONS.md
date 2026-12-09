@@ -469,8 +469,10 @@ any value built from one `new` (the first worker is ordinal 0) seeds SplitMix64 
 2^64, where `S` is SplitMix64's increment `g` times 2^32. The `j`-th state of stream `n` is then
 `seed + g * (n * 2^32 + j)`; `g` is odd, so multiplying by it is a bijection modulo 2^64, and two streams never
 share a state while each takes fewer than 2^32 steps (2^31 draws) and fewer than 2^32 workers exist. SplitMix64's
-output is a bijection of its state, and a minted id keeps the low 64 bits of a draw, so two workers that mint in
-one millisecond mint different ids within those bounds, for certain. The ordinals are counted on the shared
+output is a bijection of its state, and a minted id keeps the low 80 bits of a draw, the draw's second output
+whole among them, so two workers that mint in one millisecond mint different ids within those bounds, for
+certain. The wiring names the increment as `SPLIT_MIX_INCREMENT`, a copy of the one `InMemoryEntropy` adds, and a
+unit test ties the two: a seed two increments ahead gives the second draw of the first seed. The ordinals are counted on the shared
 family, so one seed and one order of `worker()` calls replay every worker's ids.
 
 ## Kernel verbs
@@ -551,18 +553,21 @@ that `new` assigns. All derive `Debug`, `Clone`, `PartialEq` and `Eq`. `HealthSt
 | `ToolRequest` | `input: Vec<u8>` |
 | `EffectRequest` | `kind: EffectKind`, `destination: DestinationId`, `payload: Vec<u8>` |
 | `Question` | `text: Statement` |
-| `IntakeHealth` | `state: HealthState`, `position`, `checked_at`, `last_failure`, `pending: u64`, `oldest_pending_at` |
+| `IntakeHealth` | `state: HealthState`, `position`, `checked_at`, `last_failure`, `pending: usize`, `oldest_pending_at` |
 | `HealthState` | `Stale`, `Unreadable`, `Busy`, `Quiet` |
-| `IntakeOutcome` | `stored: Vec<EventId>`, `duplicates: u64`, `position: Position` |
+| `IntakeOutcome` | `stored: Vec<EventId>`, `duplicates: usize`, `position: Position` |
 
-`IntakeHealth` carries the five values of evidence of decision 8: the stored position, the store time of the
-last good check, the last failed read, the count of the source's pending events and the oldest `created_at`
-among them. `IntakeOutcome` lists the events one call stored, counts the deliveries it found already stored and
-gives the position its last commit stored. `Settlement` is the second input of `settle_wait`, a completion event
-or the deadline; the timeout is judged by the store's clock, so it carries no time. A `ToolRequest` carries the
-tool call as bytes in the runner's own encoding, as an arrival carries its payload, and a `Question` its text as
-a `Statement`, the core's bounded text of 4,096 bytes; both verbs stay `NotBuilt` through the reference kernel,
-and a later package that builds them adds the fields it needs with defaults.
+`IntakeHealth` carries the five values of evidence of decision 8: the stored position, the store time of the last
+good check, the last failed read, the count of the source's pending events and the oldest `created_at` among them.
+`IntakeOutcome` lists the events one call stored, counts the deliveries it found already stored and gives the
+position its last commit stored. The two counts are `usize`, as `max`, the length of `stored` and the bounds are,
+so a case compares them with no conversion. `commit_step` returns `()`, as decision 8's table gives it: the ids of
+the waits and operations a step creates are read through the store, scanned by task. `Settlement` is the second
+input of `settle_wait`, a completion event or the deadline; the timeout is judged by the store's clock, so it
+carries no time. A `ToolRequest` carries the tool call as bytes in the runner's own encoding, as an arrival carries
+its payload, and a `Question` its text as a `Statement`, the core's bounded text of 4,096 bytes; both verbs stay
+`NotBuilt` through the reference kernel, and a later package that builds them adds the fields it needs with
+defaults.
 
 The module also holds two of the four bounds of decision 6, each a public constant the sealed file reads:
 `LEASE_TERM_MS` (30,000, the lease term in milliseconds of the store's clock) and `NOTE_CHAIN_DEPTH` (8, the
