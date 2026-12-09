@@ -3,7 +3,7 @@ name = "tod-kernel"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's kernel: the verbs that move tasks, waits and operations over the core's ports."
+description = "Tod's kernel, empty today; its role: the verbs that move tasks, waits and operations over the core's ports."
 
 [package.metadata.tod]
 layer = "core"

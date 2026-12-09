@@ -3,7 +3,8 @@ name = "tod"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's binary, which wires adapters to ports, and the bench targets of the six measures."
+autobenches = false
+description = "Tod's binary, which wires adapters to ports once they exist, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"

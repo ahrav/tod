@@ -1,6 +1,6 @@
-//! Each budget estimates a measure's value from the build plan.
+//! Each bench target reports a budget estimate for its measure.
 
-/// Each measure names its bench target and uses its own unit for the budget.
+/// Each bench target shares its measure's name.
 pub const BUDGETS: [(&str, f64); 6] = [
     ("burst_intake", 32.0),
     ("recovery_throughput", 32.0),
@@ -10,13 +10,27 @@ pub const BUDGETS: [(&str, f64); 6] = [
     ("cost_per_accepted_report", 15.54),
 ];
 
-/// A whole budget prints with no fractional part, as `32`.
+/// Returns the grader's line `tod-measure {"measure": "<name>", "value": <budget>}` for the row of `BUDGETS`
+/// whose name equals `measure` exactly, and `None` for any other input. The line ends at its closing brace, and
+/// a whole budget prints as an integer, as `32`.
 #[must_use]
 pub fn budget_line(measure: &str) -> Option<String> {
     let (name, budget) = BUDGETS.iter().find(|(name, _)| *name == measure)?;
     Some(format!(
-        "tod-measure {{\"measure\": \"{name}\", \"value\": {budget}}}"
+        r#"tod-measure {{"measure": "{name}", "value": {budget}}}"#
     ))
+}
+
+/// Each bench target writes one `tod-measure` record to standard output.
+///
+/// # Panics
+///
+/// Panics when `measure` is absent from `BUDGETS`.
+pub fn print_budget_line(measure: &str) {
+    let line = budget_line(measure).unwrap_or_else(|| {
+        panic!("the bench target {measure} names no measure of the budget table")
+    });
+    println!("{line}");
 }
 
 #[cfg(test)]
@@ -38,16 +52,57 @@ mod tests {
             ]
             .map(|line| Some(line.to_owned()))
         );
-        assert_eq!(budget_line("unknown_measure"), None);
+        for near_miss in [
+            "unknown_measure",
+            "",
+            "burst",
+            "burst_intakes",
+            "Burst_Intake",
+            "burst-intake",
+        ] {
+            assert_eq!(budget_line(near_miss), None, "{near_miss:?} matched a row");
+        }
     }
 
+    /// The manifest's `[[bench]]` tables name exactly the six measures, each with `harness = false`, and
+    /// `autobenches = false` makes those tables the whole set of bench targets.
     #[test]
     fn each_measure_has_a_bench_target() {
         let manifest = include_str!("../Cargo.toml");
-        assert_eq!(manifest.matches("[[bench]]").count(), BUDGETS.len());
-        for (name, _) in BUDGETS {
-            let target = format!("[[bench]]\nname = \"{name}\"\nharness = false\n");
-            assert!(manifest.contains(&target), "no bench target for {name}");
+        let lines: Vec<&str> = manifest
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or_default().trim())
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert!(
+            lines.contains(&"autobenches = false"),
+            "automatic bench discovery is on"
+        );
+        let mut benches = Vec::new();
+        for (at, _) in lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| **line == "[[bench]]")
+        {
+            let table: Vec<&str> = lines[at + 1..]
+                .iter()
+                .copied()
+                .take_while(|line| !line.starts_with('['))
+                .collect();
+            assert!(
+                table.contains(&"harness = false"),
+                "a bench target keeps the default harness: {table:?}"
+            );
+            let name = table.iter().find_map(|line| line.strip_prefix("name = "));
+            benches.push(
+                name.expect("each bench target has a name")
+                    .trim_matches('"'),
+            );
         }
+        assert_eq!(
+            benches,
+            BUDGETS.map(|(name, _)| name),
+            "the bench targets differ from the budget table"
+        );
     }
 }

@@ -3,7 +3,7 @@ name = "tod-sim"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's deterministic simulation rig."
+description = "Tod's deterministic simulation rig, empty today."
 
 [package.metadata.tod]
 layer = "tool"

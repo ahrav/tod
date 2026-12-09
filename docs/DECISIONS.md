@@ -19,7 +19,7 @@ The root is a virtual workspace with `members = ["crates/*"]`, resolver 3 and ed
 takes from `[workspace.package]`, and `Cargo.lock` is committed. It holds four crates and no more, each with
 `publish = false` and its layer as `layer` under `[package.metadata.tod]`:
 
-| Crate | Layer | Holds |
+| Crate | Layer | Role, filled by later tickets |
 |---|---|---|
 | `crates/tod-core` | `core` | record types, supporting types, port traits with their in-memory adapters and conformance suites, the invariants as pure functions |
 | `crates/tod-kernel` | `core` | the kernel verbs over the core's ports |
@@ -30,14 +30,16 @@ The grader and the measures find each role by its directory name, so exactly one
 one `kernel` and one `sim`. The kernel sits in the `core` layer because it does no I/O of its own: it reaches
 time, randomness and storage through the core's ports, and the `core` layer is a peer layer, so the kernel may
 depend on the core. A real adapter gets a crate of its own in the `adapter` layer when it is built. The three
-libraries start with no dependency, since `cargo machete` fails a declared dependency that no source file uses.
+libraries start empty and with no dependency, since `cargo machete` fails a declared dependency that no source
+file uses.
 
 ### No license yet (OQ1)
 
 The repository carries no license file and no `license` field, and every crate sets `publish = false`. This is
 the working assumption held for the repository's owner, who chooses the license before a crate is published or
 an outside contribution is accepted. `publish = false` also keeps the workspace's own crates out of the
-dependency policy's license check.
+dependency policy's license check, because that policy sets its private-crate setting to ignore unpublished
+crates.
 
 ## Records
 
@@ -52,9 +54,13 @@ dependency policy's license check.
 ### Bench targets print budgets, and a budget only tightens
 
 The package `tod` holds one bench target for each of the six measures, named by the measure and declared with
-`harness = false`. Each target's `main` looks up its own target name in the budget table `BUDGETS` of the package's
-library target and prints one line, `tod-measure {"measure": "<name>", "value": <number>}`, with that budget as
-the value. A bench target cannot reach a module of the binary, so the table stands in the library.
+`harness = false`, and sets `autobenches = false`, so the six `[[bench]]` tables are its whole set of bench
+targets. Each target's `main` passes its own target name to `print_budget_line` of the package's library target,
+which looks it up in the budget table `BUDGETS` and prints one line,
+`tod-measure {"measure": "<name>", "value": <number>}`, with that budget as the value. Keying the lookup on the
+target's own name makes each target print its own measure's budget, and a unit test ties every row of the table
+to a `[[bench]]` table of its name. A bench target cannot reach a module of the binary, so the table stands in
+the library.
 
 | Measure | Unit, better | Budget |
 |---|---|---|
@@ -63,9 +69,9 @@ the value. A bench target cannot reach a module of the binary, so the table stan
 | `oldest_pending_age` | s, lower | 60 |
 | `bytes_per_event` | bytes, lower | 4096 |
 | `hot_bytes` | bytes, lower | 409,600,000 |
-| `cost_per_accepted_report` | usd, lower | decision 12 of the specification; the table holds it |
+| `cost_per_accepted_report` | usd, lower | decision 12 of the specification; `BUDGETS` in `crates/tod/src/lib.rs` holds it |
 
 A budget is an estimate from the build plan, so every reading of these targets is a budget and is reported as
-one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
-than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would
-loosen one is a new entry here that names this one.
+one. The ticket that builds a measure's path names the budget it replaces and makes a measurement that is no
+worse than that budget an acceptance line. A budget only tightens: a change may raise a higher-is-better budget
+or lower a lower-is-better one, and no entry here moves a budget the other way.
