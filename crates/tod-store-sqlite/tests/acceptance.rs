@@ -52,7 +52,6 @@ mod acceptance {
                 cut_draw: u64,
                 foreign_id: i64,
                 newer_by: i64,
-                drop_meta: bool,
             }
 
             impl Schedule {
@@ -72,7 +71,6 @@ mod acceptance {
                         }
                     };
                     let newer_by = i64::try_from(draws.within(1, 1000)).expect("at most 1,000");
-                    let drop_meta = draws.next().is_multiple_of(2);
                     Self {
                         one_byte,
                         zeros_len,
@@ -80,7 +78,6 @@ mod acceptance {
                         cut_draw,
                         foreign_id,
                         newer_by,
-                        drop_meta,
                     }
                 }
             }
@@ -227,7 +224,6 @@ mod acceptance {
                 .expect("set 0600");
                 fixtures.push(fixture("other_application", absent_id()));
 
-                let dropped = if schedule.drop_meta { "meta" } else { "record" };
                 for (name, sql, reason) in [
                     (
                         "foreign_id",
@@ -255,8 +251,20 @@ mod acceptance {
                         OpenError::JournalMode,
                     ),
                     (
-                        "dropped_table",
-                        format!("DROP TABLE {dropped}"),
+                        "dropped_record",
+                        "DROP TABLE record".to_owned(),
+                        OpenError::Schema,
+                    ),
+                    (
+                        "dropped_meta",
+                        "DROP TABLE meta".to_owned(),
+                        OpenError::Schema,
+                    ),
+                    (
+                        "changed_index",
+                        "DROP INDEX record_delivery;
+                         CREATE INDEX record_delivery ON record (delivery);"
+                            .to_owned(),
                         OpenError::Schema,
                     ),
                     ("analyzed", "ANALYZE".to_owned(), OpenError::Schema),
@@ -299,7 +307,7 @@ mod acceptance {
                 )
                 .and_then(|connection| {
                     connection.execute_batch("PRAGMA synchronous = FULL")?;
-                    connection.query_row("PRAGMA journal_mode = WAL", [], |row| {
+                    connection.query_one("PRAGMA journal_mode = WAL", [], |row| {
                         row.get::<_, String>(0)
                     })?;
                     connection.close().map_err(|(_, error)| error)
@@ -390,6 +398,7 @@ mod acceptance {
                     .expect("a copy of the closed base store opens");
                 store.now().expect("the control store answers its clock");
                 drop(store);
+                SqliteStore::open(&base_dir, clock()).expect("the closed base store opens");
                 fs::remove_dir_all(&case).expect("remove the case's directory");
             }
         }

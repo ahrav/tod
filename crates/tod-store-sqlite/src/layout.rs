@@ -1,6 +1,8 @@
 //! The layout number is the count of steps a store has run; `user_version` and `meta.layout` both hold it.
-//! Keep the SQL of a landed step unchanged: a store that has run a step skips it at `open`. Put each schema
-//! change in a new step.
+//! `schema_rows` reads the SQL text SQLite retains for schema objects in `main.sqlite_schema`, and the
+//! schema check compares those rows with a scratch build of the steps the store has run. An edit to the
+//! stored text of a landed step makes each store that ran it fail with `Schema`, so each schema change goes
+//! in a new step.
 
 use rusqlite::Connection;
 
@@ -27,14 +29,30 @@ CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), layout INTEGER NOT NUL
   form_level INTEGER NOT NULL CHECK (form_level >= 1), clock_mark INTEGER NOT NULL CHECK (clock_mark >= 0)) STRICT;
 ";
 
-/// `(type, name, tbl_name, sql)`
-pub(crate) type SchemaRow = (String, String, String, Option<String>);
+/// Raw bytes compare text in any encoding. The storage-class prefix distinguishes TEXT from BLOB when
+/// their bytes match.
+pub(crate) type SchemaRow = (
+    String,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
 
 pub(crate) fn schema_rows(connection: &Connection) -> rusqlite::Result<Vec<SchemaRow>> {
-    let mut statement = connection
-        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")?;
+    let mut statement = connection.prepare(
+        "SELECT typeof(type) || ' ' || typeof(name) || ' ' || typeof(tbl_name) || ' ' || typeof(sql),
+           CAST(type AS BLOB), CAST(name AS BLOB), CAST(tbl_name AS BLOB), CAST(sql AS BLOB)
+         FROM main.sqlite_schema ORDER BY type, name",
+    )?;
     let rows = statement.query_map([], |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+        ))
     })?;
     rows.collect()
 }
@@ -47,40 +65,28 @@ pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
     schema_rows(&scratch)
 }
 
-/// `run` applies `steps[from..]` and sets `user_version` and `meta.layout` to `steps.len()` in one
-/// `BEGIN IMMEDIATE` transaction. From 0 the transaction first sets the application id, and it inserts the
-/// `meta` row `(1, layout, 1, 0)`. If `run_inside` returns an error and the transaction remains open, `run`
-/// issues `ROLLBACK`.
-pub(crate) fn run(connection: &Connection, steps: &[&str], from: usize) -> rusqlite::Result<()> {
-    connection.execute_batch("BEGIN IMMEDIATE")?;
-    let result = run_inside(connection, steps, from);
-    if result.is_err() && !connection.is_autocommit() {
-        let _ = connection.execute_batch("ROLLBACK");
-    }
-    result
-}
-
-fn run_inside(connection: &Connection, steps: &[&str], from: usize) -> rusqlite::Result<()> {
-    let layout = number(steps)?;
+/// The caller must wrap `apply` in a transaction to commit the schema steps, `meta.layout`, and
+/// `user_version` atomically.
+pub(crate) fn apply(connection: &Connection, steps: &[&str], from: usize) -> rusqlite::Result<()> {
+    let layout = number(steps);
     if from == 0 {
-        connection.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}"))?;
+        connection.execute_batch(&format!("PRAGMA main.application_id = {APPLICATION_ID}"))?;
     }
     for step in &steps[from..] {
         connection.execute_batch(step)?;
     }
     if from == 0 {
         connection.execute(
-            "INSERT INTO meta (id, layout, form_level, clock_mark) VALUES (1, ?1, ?2, 0)",
+            "INSERT INTO main.meta (id, layout, form_level, clock_mark) VALUES (1, ?1, ?2, 0)",
             [layout, FORM_LEVEL],
         )?;
     } else {
-        connection.execute("UPDATE meta SET layout = ?1 WHERE id = 1", [layout])?;
+        connection.execute("UPDATE main.meta SET layout = ?1 WHERE id = 1", [layout])?;
     }
-    connection.execute_batch(&format!("PRAGMA user_version = {layout}"))?;
-    connection.execute_batch("COMMIT")
+    connection.execute_batch(&format!("PRAGMA main.user_version = {layout}"))
 }
 
 /// The layout number that `steps` reach.
-pub(crate) fn number(steps: &[&str]) -> rusqlite::Result<i64> {
-    i64::try_from(steps.len()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+pub(crate) fn number(steps: &[&str]) -> i64 {
+    i64::try_from(steps.len()).expect("a slice holds at most isize::MAX elements")
 }
