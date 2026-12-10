@@ -296,14 +296,19 @@ first release of its line that fixes the engine's write-ahead-log reset bug, whi
 3.52.0 was withdrawn. The check compares version numbers alone, so a release of another line that carries
 the fix as a backport does not meet it. The build host needs a C compiler, which `blake3` already needs.
 The default feature `cache` (a prepared-statement cache) stays off until a measured read needs it. The
-crate's tests take the `hooks` feature as a dev-dependency, so a test installs an authorizer on a
-connection it hands to `from_connection`; the production build keeps `bundled` alone. By the lead's ruling on
-the defect probe's report, the tests also take `backup`, with no added crate, for one case: the target of an
-unfinished backup whose handle is leaked holds a write transaction with autocommit on and no busy statement,
-and only the read of the connection's transaction state refuses it. The ticket's "`hooks` alone for tests" is
-widened by that one feature and no further, and a build without tests keeps `bundled` alone. SQLite leaves
-the use of a backup's target connection before the backup finishes without a defined result, so that test
-pins what the compiled-in engine does with a connection a caller can still hand to `from_connection`. The crate root sets
+crate's tests take the `hooks` feature as a dev-dependency, so a test installs an authorizer on a connection it
+hands to `from_connection`; the production build keeps `bundled` alone. The specification's C1 (issue 19)
+reads "Tests add its `hooks` feature as a dev-dependency." By the campaign lead's ruling of 2026-12-10, the
+tests also take `backup`, a feature that "adds no crate", for one case: the target of an unfinished backup
+whose handle is leaked holds a write transaction with autocommit on and no busy statement, and on a store that
+every other check admits, only the read of the connection's transaction state refuses it. This entry is the
+repository's record of that ruling. The tests take `hooks` and `backup` and no other feature, and a build
+without tests keeps `bundled` alone. SQLite requires that a backup's destination connection "is not passed to
+any other API (by any thread)" from `sqlite3_backup_init()` until `sqlite3_backup_finish()`; it checks no such
+use and reports no error code for it, and says that "the operations may malfunction nevertheless" and that
+such use "might also cause a mutex deadlock". The test breaks that requirement on one thread to observe what
+the compiled-in engine and `from_connection` do with such a connection, which a caller can still hand to
+`from_connection`; a pass makes that use neither safe nor supported. The crate root sets
 `#![forbid(unsafe_code)]`, which covers the crate's own code; `rusqlite` and the engine hold the unsafe
 code of the binding.
 
@@ -582,6 +587,26 @@ write bit and of a handle the engine opened read-only stand; they cover what the
 show. `open` runs no probe write for the rest, since a probe at open writes to a store that a caller may
 have opened only to read. The handle of this unit makes no write after `open`, so no test of this unit
 shows that first write refused; the record store's commit, a later unit, is the first such write.
+
+### A connection that the rollback leaves in use runs no check
+
+This entry changes "`create` apart from `open`; the check order; one reason for a damaged file" and "A refused
+connection must not checkpoint at an unverified sync level", by the campaign lead's ruling of 2026-12-10 on the
+closing round of pull request 45.
+
+`from_connection` tries `ROLLBACK` on a connection inside a transaction or with an active statement, and then
+reads the idle state again: autocommit on, no active statement and no transaction. Where it holds, the checks
+run as before up to the readback of `synchronous`, and the call returns `InTransaction`. Where it fails, no
+further statement runs, the close checkpoint is turned off, and the call returns `InTransaction`. The earlier
+entries ran the checks whatever the rollback answered. A caller's authorizer that denies or ignores the
+rollback then left a leaked backup's write transaction open, and the schema load of the `synchronous`
+statement committed the backup's first page under autocommit, so a refused store held a page of another
+database in its log. A test leaks such a backup into a store beside a committed log, denies and then ignores
+the rollback, and finds the main file and the log byte for byte as they were. A connection with an active
+statement stays busy after the rollback attempt, so its refusal now also runs no check and keeps the close
+checkpoint off, where the earlier entries closed it with the engine's checkpoint at `FULL`; the reason is the
+same as for every refusal before the readback, the committed frames of another writer at a sync level the
+call has not verified.
 
 ## Measures
 
