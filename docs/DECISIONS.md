@@ -1414,6 +1414,35 @@ SQLite handle closes nothing, which `from_connection` asks its caller never to p
 `a_rollback_that_leaves_the_transaction_open_retires_the_connection` reads through each of the calls after the
 retirement.
 
+### The engine's length limit bounds one stored cell
+
+By the lead's ruling of 2026-12-10 on the second review's finding that the engine loads one stored cell up to its
+own limit before `MAX_BODY_LEN` applies, `from_connection`, which `open` calls, sets the engine's length limit
+(`SQLITE_LIMIT_LENGTH`) on the handle's connection to `LENGTH_LIMIT`, through `rusqlite`'s `set_limit` under its
+`limits` feature, and reads it back: a limit that reads back other than as set refuses the connection as `Failed`.
+`LENGTH_LIMIT` is `MAX_BODY_LEN` and 4,096 bytes for the row's other columns, which hold at most about 1,100 bytes
+with the record's header (a key and a source of at most 256 bytes each, a delivery id of at most 516, two ids of
+16 bytes and three integers). The engine refuses a cell longer than the limit before it loads the cell's bytes
+into a value, with code 18, and the adapter reads that refusal as damage, as "What a read returns" reads a body
+that does not decode: a read returns `Unavailable` and quarantines the handle with the phase, the class corrupt
+and the code 18, and a fence that meets it quarantines the handle at the guard. The handle's own writes stay
+within the limit, since `encode` refuses a body past `MAX_BODY_LEN`, so only a cell written from outside passes
+it; a cell between `MAX_BODY_LEN` and the limit is loaded and `decode` refuses it as before. The case
+`a_cell_past_the_length_limit_is_refused_as_damage` writes a cell one byte past the limit through a plain
+connection and reads it through `get` and `scan`. One read of the engine stays outside the limit: by the engine's
+source, a seek by key in a table whose rows stand whole in its b-tree compares a row that overflows its page by
+reading the row into a buffer it frees after the comparison, bounded by the file's page count. The feature adds no
+crate, and `from_connection` keeps every other limit as the caller set it.
+
+This entry replaces three sentences. In "What a read returns", "a read whose cell passes that limit, or that runs
+out of memory, returns `Unavailable` and quarantines nothing. A per-cell bound below the engine's limit needs a
+layout that stores a body's length or tag apart from the body, which is a layout step" becomes: a read that runs
+out of memory returns `Unavailable` and quarantines nothing, and a cell past the limit is damage as above. In
+"`rusqlite` with the engine compiled in; five crates", "the production build keeps `bundled` alone" becomes: the
+production build takes `bundled` and `limits`. In "The record store's adapter after its first review", "within the
+connection's limits, which `from_connection` keeps as the caller set them" becomes: within the length limit that
+`from_connection` sets and the other limits as the caller set them.
+
 ### The tests' scratch directories are new, and teardown removes what the case made by name
 
 By the lead's ruling of 2026-12-10 this entry replaces the ticket's line "One directory for each case and seed

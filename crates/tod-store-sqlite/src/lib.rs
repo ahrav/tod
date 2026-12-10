@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::limits::Limit;
 use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, TransactionState,
@@ -234,7 +235,9 @@ impl SqliteStore {
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks before it calls `from_connection`. commentlint: allow(JUDGE)
     ///
-    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. It refuses a commentlint: allow(JUDGE)
+    /// `from_connection` preserves the connection's busy timeout, hooks and cache size, and every limit but the commentlint: allow(JUDGE)
+    /// length of one value, which it sets to a body of `MAX_BODY_LEN` bytes and the row's other columns, so the commentlint: allow(JUDGE)
+    /// engine refuses a longer stored cell before it loads the cell. It refuses a commentlint: allow(JUDGE)
     /// connection inside a transaction or with an active statement. `from_connection` requires commentlint: allow(JUDGE)
     /// `main.locking_mode` to be `normal` before it sets and reads back `synchronous=FULL`, commentlint: allow(JUDGE)
     /// `read_uncommitted=OFF` and `count_changes=OFF`, then rejects a connection whose `temp` schema contains commentlint: allow(JUDGE)
@@ -249,15 +252,16 @@ impl SqliteStore {
     ///  commentlint: allow(JUDGE)
     /// The handle checks that `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer commentlint: allow(JUDGE)
     /// the caller installed that answers `Ignore` or `Deny` for the store's data statements or columns is commentlint: allow(JUDGE)
-    /// outside this adapter's contract: such a hook can drop a write that the engine then reports as done. commentlint: allow(JUDGE)
+    /// outside this adapter's contract: such a hook can drop a write that the engine then reports as done. The commentlint: allow(JUDGE)
+    /// caller hands over a connection with no authorizer of its own. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
     /// `Damaged` where the engine answers "not a database" or "corrupt" at any step. commentlint: allow(JUDGE)
     /// Then the first reason that holds from `ApplicationId` to `NewerFormLevel`, in `OpenError`'s order. commentlint: allow(JUDGE)
-    /// `Failed` for any other engine error, for a setting that reads back other than as set, and for a locking commentlint: allow(JUDGE)
-    /// mode other than normal. commentlint: allow(JUDGE)
+    /// `Failed` for any other engine error, for a setting or the length limit that reads back other than as set, commentlint: allow(JUDGE)
+    /// and for a locking mode other than normal. commentlint: allow(JUDGE)
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -269,8 +273,17 @@ impl SqliteStore {
     ) -> Result<Self, OpenError> {
         const TEMPORARY: &str = "check the temporary schema";
         const LOCKING: &str = "check the locking mode";
+        const LENGTH: &str = "bound the length of one value";
         admit(&connection)?;
         set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        let limit = i32::try_from(LENGTH_LIMIT).unwrap_or(i32::MAX);
+        connection
+            .set_limit(Limit::SQLITE_LIMIT_LENGTH, limit)
+            .map_err(OpenError::engine(LENGTH))?;
+        let held = connection.limit(Limit::SQLITE_LIMIT_LENGTH);
+        if held.map_err(OpenError::engine(LENGTH))? != limit {
+            return Err(OpenError::setting(LENGTH));
+        }
         writable(&connection, "check that the connection writes")?;
         if !matches!(
             connection.db_name(2),

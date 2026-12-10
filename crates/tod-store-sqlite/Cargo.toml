@@ -9,7 +9,8 @@ description = "Tod's SQLite record store: the store file, created once, opened w
 layer = "adapter"
 
 [dependencies]
-rusqlite.workspace = true
+# `limits` gives `set_limit`, which bounds the length of one value the engine loads; it adds no crate.
+rusqlite = { workspace = true, features = ["limits"] }
 tod-core = { path = "../tod-core" }
 
 [dev-dependencies]
