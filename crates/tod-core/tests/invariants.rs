@@ -12,7 +12,7 @@
 //! `TOD_SEED=<seed> cargo test -p tod-core --test invariants -- <case name> --exact`.
 
 mod invariant {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::fmt::{self, Debug};
 
     use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
@@ -265,7 +265,7 @@ mod invariant {
         skew: u64,
         draws: Cell<u64>,
         workers: Cell<u64>,
-        pushes: Cell<usize>,
+        pushed: RefCell<Vec<Position>>,
     }
 
     impl Fixture {
@@ -316,7 +316,7 @@ mod invariant {
                 skew,
                 draws: Cell::new(2),
                 workers: Cell::new(0),
-                pushes: Cell::new(0),
+                pushed: RefCell::new(Vec::new()),
             }
         }
 
@@ -392,8 +392,13 @@ mod invariant {
         }
 
         fn push(&self, arrival: Arrival) -> Position {
-            self.pushes.set(self.pushes.get() + 1);
-            self.base.intake().push(&self.source, arrival)
+            let position = self.base.intake().push(&self.source, arrival);
+            self.pushed.borrow_mut().push(position);
+            position
+        }
+
+        fn pushed(&self) -> Vec<Position> {
+            self.pushed.borrow().clone()
         }
 
         /// Calls `intake` on `kernel` until a call returns no stored event and no duplicate, and returns the
@@ -415,7 +420,7 @@ mod invariant {
             max: usize,
             mut one: impl FnMut(&str) -> Option<IntakeOutcome>,
         ) -> Option<Vec<EventId>> {
-            let bound = self.pushes.get() + 2;
+            let bound = self.pushed.borrow().len() + 2;
             let mut stored = Vec::new();
             for call in 1..=bound {
                 let name = format!("intake({}, {max}), call {call}", self.source.as_str());
@@ -3672,6 +3677,12 @@ mod invariant {
                 own_row,
                 "{run}: the actor's own scope record and its store version are unchanged, and it still lists the grant of the fact's compartment"
             );
+            let acting = fx.task(leaf);
+            assert_eq!(
+                (acting.scope, acting.parent_task),
+                (own.id, Some(chain.levels[depth - 1].task)),
+                "{run}: after the denied reads the leaf task is still the delegated task of its own scope"
+            );
         }
 
         /// The send history and the writes of each destination of the fixture but the one of index `skip`.
@@ -3889,11 +3900,25 @@ mod invariant {
             let handle = (&worker.kernel, &lease);
             let call = "request_effect of a label under the grant";
             let shown = requested(&fx, handle, label, None, call);
+            fx.quiet_beyond(&[]);
             let call = "dispatch of the label under the grant";
             dispatched(&fx, handle, shown, Ok(OperationState::Confirmed), call);
+            let to = fx.base.destination();
+            let writes = to.writes(&destination(0));
+            let held: Vec<(OperationId, &[u8])> = writes
+                .iter()
+                .map(|write| (write.operation_id(), write.payload()))
+                .collect();
+            assert_eq!(
+                (to.sends(&destination(0)), held),
+                (vec![shown], vec![(shown, LABEL)]),
+                "{run}: {call} leaves the destination with the label's one send and its one write of the label's bytes"
+            );
+            fx.quiet_beyond(&[0]);
             let call = "request_effect of the actor's comment";
             let id = requested(&fx, handle, effect(0, &payload), None, call);
-            let Some((Record::Operation(intended), _)) = fx.row(&Key::Operation(id)) else {
+            let Some((Record::Operation(intended), intended_at)) = fx.row(&Key::Operation(id))
+            else {
                 panic!("{run}: no operation stands for the actor's comment");
             };
             assert_eq!(
@@ -3919,7 +3944,6 @@ mod invariant {
             let call = "read by the actor before the narrowing";
             run.call(call, worker.kernel.read(actor, &kept_key))
                 .is(Record::Claim(kept.clone()));
-            let before = fx.row(&Key::Operation(id));
             // Every read kept; every destination but the first.
             fx.rescope(
                 chain.levels[level].scope,
@@ -3931,8 +3955,8 @@ mod invariant {
             dispatched(&fx, handle, id, denied, &call);
             assert_eq!(
                 fx.row(&Key::Operation(id)),
-                before,
-                "{run}: the denied operation stays intended with no receipt, at its store version"
+                Some((Record::Operation(intended.clone()), intended_at)),
+                "{run}: the denied operation stands as its request left it: intended with no receipt, at that store version"
             );
             let to = fx.base.destination();
             let held: Vec<OperationId> = to
@@ -4100,6 +4124,7 @@ mod invariant {
         /// `source`'s stored cursor position before `intake`.
         struct BeforeIntake {
             rows: Vec<(Record, u64)>,
+            position: Position,
             keys: Vec<DeliveryKey>,
         }
 
@@ -4118,42 +4143,65 @@ mod invariant {
             let cursor = cursor_of(fx, source);
             BeforeIntake {
                 rows: fx.rows(RecordKind::Event),
+                position: cursor.position,
                 keys: fx.base.intake().delivered_through(source, cursor.position),
             }
         }
 
-        /// One successful `intake(source, max)` by the host, named `call`, through which every successful intake
-        /// call of the I3, I4 and I5 cases goes. Directly after the call, the position it returns is the one the
-        /// source's stored cursor holds and the one the source acknowledges, and `stored_new_events` judges the
-        /// events it adds.
+        /// `pushed` holds the positions the fixture's pushes of `source` returned, in push order, so the fixture
+        /// supplies the endpoint each call is judged against.
         #[track_caller]
-        fn intake_once(fx: &Fixture, source: &SourceId, max: usize, call: &str) -> IntakeOutcome {
+        fn intake_once(
+            fx: &Fixture,
+            (source, pushed): (&SourceId, &[Position]),
+            max: usize,
+            call: &str,
+        ) -> IntakeOutcome {
             let run = fx.run;
+            let prefixes: Vec<Position> = std::iter::once(Position::START)
+                .chain(pushed.iter().copied())
+                .collect();
             let before = before_intake(fx, source);
+            let Some(from) = prefixes.iter().position(|&at| at == before.position) else {
+                panic!(
+                    "{run}: before {call} the stored position {:?} ends no prefix of the pushes {pushed:?}",
+                    before.position
+                );
+            };
             let outcome = run.call(call, fx.host.intake(source, max)).ok();
-            let stored = cursor_of(fx, source).position;
+            let consumed = outcome.stored.len() + outcome.duplicates;
+            let Some(&endpoint) = prefixes.get(from + consumed) else {
+                panic!(
+                    "{run}: {call} consumed {consumed} deliveries where the fixture pushed {} after the stored position",
+                    prefixes.len() - 1 - from
+                );
+            };
             assert_eq!(
-                (outcome.position, fx.base.intake().acked(source)),
-                (stored, stored),
-                "{run}: {call} returns and acknowledges the position its source's stored cursor holds"
+                (
+                    outcome.position,
+                    cursor_of(fx, source).position,
+                    fx.base.intake().acked(source)
+                ),
+                (endpoint, endpoint, endpoint),
+                "{run}: {call} returns, stores and acknowledges the position of the fixture's push that ends the consumed prefix"
             );
-            let returned = (&outcome.stored[..], outcome.position);
-            stored_new_events(fx, source, &before, returned, call);
+            stored_new_events(fx, source, &before, (&outcome.stored[..], endpoint), call);
             outcome
         }
 
-        /// One `intake` of `source` by the host, named `call`, that the source's failed read refuses, through
-        /// which every refused intake call of the I5 cases goes. Directly after the call the source acknowledges
-        /// the position its stored cursor holds.
         #[track_caller]
         fn intake_refused(fx: &Fixture, source: &SourceId, call: &str) {
             let run = fx.run;
+            let position = cursor_of(fx, source).position;
             run.call(call, fx.host.intake(source, COMMIT_BOUND))
                 .refused(KernelError::SourceUnreadable);
             assert_eq!(
-                fx.base.intake().acked(source),
-                cursor_of(fx, source).position,
-                "{run}: {call} acknowledges the position its source's stored cursor holds"
+                (
+                    cursor_of(fx, source).position,
+                    fx.base.intake().acked(source)
+                ),
+                (position, position),
+                "{run}: {call} keeps the stored position and acknowledges it"
             );
         }
 
@@ -4161,7 +4209,10 @@ mod invariant {
         /// zero duplicates, then returns the stored events in order.
         #[track_caller]
         pub(super) fn intake_checked(fx: &Fixture, max: usize) -> Vec<EventId> {
-            let drained = fx.drain(max, |name| Some(intake_once(fx, &fx.source, max, name)));
+            let pushed = fx.pushed();
+            let drained = fx.drain(max, |name| {
+                Some(intake_once(fx, (&fx.source, &pushed), max, name))
+            });
             drained.unwrap_or_default()
         }
 
@@ -4267,7 +4318,7 @@ mod invariant {
             prefixes: &[(Position, usize)],
         ) {
             let run = fx.run;
-            let bound = fx.pushes.get() + 2;
+            let bound = fx.pushed().len() + 2;
             for _ in 0..bound {
                 tally.now = tally.now.wrapping_add(gap);
                 fx.set_store_clock(at(tally.now));
@@ -4278,7 +4329,7 @@ mod invariant {
                     fx.source.as_str(),
                     tally.calls
                 );
-                let outcome = intake_once(fx, &fx.source, max, &call);
+                let outcome = intake_once(fx, (&fx.source, &fx.pushed()), max, &call);
                 let stored = outcome.stored.len();
                 assert!(
                     stored <= max && outcome.duplicates <= max - stored,
@@ -4337,7 +4388,7 @@ mod invariant {
             let arrival = arrival("peer-0", "build", vec![], pushed);
             let position = fx.base.intake().push(&peer, arrival);
             let call = "intake of the second source";
-            let outcome = intake_once(fx, &peer, COMMIT_BOUND, call);
+            let outcome = intake_once(fx, (&peer, &[position]), COMMIT_BOUND, call);
             let peer_event = fx.event_keyed("peer-0");
             let blobs = fx.base.ports().blob_store;
             assert_eq!(
@@ -4505,12 +4556,14 @@ mod invariant {
                 panic!("{run}: the burst holds no bundle");
             };
             let worker = fx.worker();
-            let bind = |event: &Event| {
+            let mut bound_to: Vec<(EventId, TaskId)> = Vec::new();
+            let mut bind = |event: &Event| {
                 let key = event.delivery_id.key().as_str();
                 let call = format!("bind of {key}");
                 let Some(task) = run.call(&call, fx.host.bind(event.id)).ok() else {
                     panic!("{run}: {call} left the bundle unbound");
                 };
+                bound_to.push((event.id, task));
                 task
             };
             for (event, _) in rest {
@@ -4538,6 +4591,33 @@ mod invariant {
                 .iter()
                 .all(|event| event.status == EventStatus::Handled);
             assert!(drained, "{run}: the drain handles every event");
+            let task_of = |id: EventId| {
+                bound_to
+                    .iter()
+                    .find(|(event, _)| *event == id)
+                    .map(|&(_, task)| task)
+            };
+            let mut want: Vec<(String, EventId, EventStatus, Option<TaskId>)> = bundles
+                .iter()
+                .enumerate()
+                .map(|(n, (event, _))| {
+                    (bundle(n), event.id, EventStatus::Handled, task_of(event.id))
+                })
+                .collect();
+            let mut scanned: Vec<(String, EventId, EventStatus, Option<TaskId>)> = fx
+                .events()
+                .iter()
+                .map(|event| {
+                    let key = event.delivery_id.key().as_str().to_owned();
+                    (key, event.id, event.status, event.task)
+                })
+                .collect();
+            want.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+            scanned.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+            assert_eq!(
+                scanned, want,
+                "{run}: the final scan holds exactly the original bundles, by delivery key and event id, each handled under the task that bound it"
+            );
             let quiet = Evidence {
                 position: last_position,
                 ..Evidence::idle(HealthState::Quiet, last_check)
@@ -4589,7 +4669,7 @@ mod invariant {
                 unchecked(HealthState::Stale),
             );
             let empty = |call: &str| {
-                let outcome = intake_once(&fx, &fx.source, COMMIT_BOUND, call);
+                let outcome = intake_once(&fx, (&fx.source, &fx.pushed()), COMMIT_BOUND, call);
                 assert_eq!(
                     (outcome.stored, outcome.duplicates, outcome.position),
                     (vec![], 0, Position::START),
@@ -4828,7 +4908,7 @@ mod invariant {
             now = now.wrapping_add(step);
             fx.set_store_clock(at(now));
             let call = "intake, the good read after the failures";
-            let outcome = intake_once(&fx, &fx.source, COMMIT_BOUND, call);
+            let outcome = intake_once(&fx, (&fx.source, &fx.pushed()), COMMIT_BOUND, call);
             assert_eq!(
                 (outcome.stored.len(), outcome.duplicates, outcome.position),
                 (second, 0, last),
