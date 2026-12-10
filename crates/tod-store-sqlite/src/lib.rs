@@ -20,7 +20,8 @@ use rusqlite::config::DbConfig;
 use rusqlite::ffi::SQLITE_CORRUPT as CORRUPT;
 use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, TransactionState,
+    Connection, FileControl, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+    TransactionState,
 };
 use tod_core::port_error::PortError;
 use tod_core::records::Timestamp;
@@ -237,9 +238,14 @@ impl SqliteStore {
     /// binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the steps
     /// still pending.
     ///
+    /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
+    /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
+    /// first read, after the main file's metadata, `from_connection` asks the `unix` VFS whether the connection's
+    /// file still stands at its name and refuses a file that another entry replaced; a replacement after that
+    /// question reaches the engine, whose first read on a 0-byte file deletes the log at the name.
+    ///
     /// The caller opens the connection on SQLite's default `unix` VFS, on a private cache, without
-    /// `readonly_shm` and with writable engine files, and keeps the main file and its directory in place. The
-    /// checks read the connection at adoption. The `synchronous` readback covers this connection, and on a
+    /// `readonly_shm` and with writable engine files. The checks read the connection at adoption. The `synchronous` readback covers this connection, and on a
     /// shared cache a peer can lower the pager's sync level while the readback still reports `FULL`. The
     /// locking check reads the pager's mode, which a VFS that locks the file itself (`unix-excl`) leaves
     /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable:
@@ -260,7 +266,8 @@ impl SqliteStore {
     /// page count times its page size. commentlint: allow(JUDGE)
     /// Then the first reason that holds from `ApplicationId` to `Meta`, in `OpenError`'s order. commentlint: allow(JUDGE)
     /// `Failed` for any other engine or filesystem error, with "read the store file's metadata" where the main
-    /// file's metadata reads with an error before the first read.
+    /// file's metadata reads with an error before the first read, and "check that the store file stands at its
+    /// name" where the connection's file no longer stands at its name.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -475,6 +482,7 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
     const LOCKING: &str = "check the main locking mode";
     const NAME: &str = "read the store file's name";
     const REPAIR: &str = "check the schema repair setting";
+    const MOVED: &str = "check that the store file stands at its name";
     let idle = || {
         connection.is_autocommit()
             && !connection.is_busy()
@@ -500,6 +508,17 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
         check_attachment(connection.db_name(2))?;
         let main = PathBuf::from(connection.path().ok_or(OpenError::setting(NAME))?);
         preflight(&main)?;
+        // The engine reads the file through the descriptor the caller opened, and `preflight` reads the entry
+        // that stands at the name; the unix VFS compares the two by inode.
+        let mut moved = 0;
+        if !main.as_os_str().is_empty() {
+            connection
+                .file_control(Some(rusqlite::MAIN_DB), FileControl::HasMoved(&mut moved))
+                .map_err(OpenError::engine(MOVED))?;
+        }
+        if moved != 0 {
+            return Err(OpenError::setting(MOVED));
+        }
         if !scalar::<String>(connection, "PRAGMA main.locking_mode", LOCKING)?
             .eq_ignore_ascii_case("normal")
         {
@@ -554,7 +573,8 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
 
 /// `preflight` reads metadata alone: closing a descriptor on the main file would drop the process's locks.
 /// The engine deletes a log beside a main file of no page, and replays a rollback journal at its first read,
-/// so a main file whose metadata reads with an error, its name moved or unreadable, is refused at a named step.
+/// so a main file whose metadata reads with an error, its name moved away or unreadable, is refused at a named
+/// step; `admit` then refuses a connection whose file another entry at the name replaced.
 fn preflight(main: &Path) -> Result<(), OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(());

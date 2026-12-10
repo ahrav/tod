@@ -2621,3 +2621,45 @@ fn a_refused_connection_that_closes_last_keeps_a_peers_commit() {
     }
     remove(&parent);
 }
+
+/// The caller opens a connection on a 0-byte file, and the name then comes to hold another store beside a log
+/// that holds that store's commit. The preflight reads the entry at the name, a whole store, while the engine
+/// holds the 0-byte file, whose first read would delete the log by name. `from_connection` refuses the
+/// connection before its first read, so the store at the name, its log and the old file stand as they were,
+/// and the store opens with the log's commit.
+#[test]
+fn from_connection_refuses_a_connection_whose_file_no_longer_stands_at_the_name() {
+    let parent = fresh("replaced-name");
+    let (base, log) = store_with_record_log(&parent);
+    let dir = parent.join("store");
+    owner_store(&dir, b"");
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open the caller's connection");
+    let old = parent.join("old.db");
+    fs::rename(dir.join(FILE_NAME), &old).expect("move the 0-byte file away");
+    fs::write(dir.join(FILE_NAME), &base).expect("write a store at the name");
+    set_mode(&dir.join(FILE_NAME), 0o600);
+    place_log(&dir, &log);
+    let before = listing(&dir);
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("a replaced name"),
+        failed("check that the store file stands at its name")
+    );
+    assert_eq!(
+        listing(&dir),
+        before,
+        "the store at the name and its log stand"
+    );
+    assert_eq!(entry(&old), file(b""), "the old file stands empty");
+    drop(SqliteStore::open(&dir, lagging()).expect("the store at the name opens"));
+    let changed: Vec<u8> = Connection::open(dir.join(FILE_NAME))
+        .and_then(|reader| {
+            reader.query_row(
+                "SELECT substr(body, 1, 1) FROM record WHERE kind = 1 AND key = CAST(100 AS BLOB)",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .expect("read the record that the log rewrote");
+    assert_eq!(changed, [1], "the log's commit stands");
+    remove(&parent);
+}
