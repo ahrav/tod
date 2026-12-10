@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, TransactionState};
 
 use super::{
-    ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, SqliteStore, admit, check, layout,
-    migrate, open_file, system_clock, transaction,
+    ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, SqliteStore, admit, check,
+    check_length, layout, migrate, open_file, system_clock, transaction,
 };
 
 const SECOND_STEP: &str = "ALTER TABLE record ADD COLUMN later BLOB;
@@ -429,6 +429,30 @@ fn a_failed_check_ends_its_read_transaction() {
         connection.transaction_state(None::<&str>),
         Ok(TransactionState::None)
     ));
+    drop(connection);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+/// A store file's name of 252 bytes stays within the filesystem's bound of 255, and its log's name exceeds it.
+#[test]
+fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
+    let dir = fresh("long-log-name");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join("s".repeat(252));
+    fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
+    let code = fs::symlink_metadata(super::sidecar(&main, "-wal"))
+        .expect_err("a log name past the bound")
+        .raw_os_error()
+        .expect("an operating system error");
+    let connection = connect(&dir);
+    assert_eq!(
+        check_length(&connection, &main),
+        Err(OpenError::Failed {
+            step: "check the store file's length",
+            class: ErrorClass::Io,
+            code,
+        })
+    );
     drop(connection);
     remove(dir.parent().expect("the test's directory"));
 }

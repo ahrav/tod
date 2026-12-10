@@ -535,6 +535,21 @@ index leaves writable. The journal-mode check judges the mode the engine opened 
 file beside a non-empty log opens in write-ahead-log mode, and the next open after a close removed the log
 refuses it as `JournalMode`. A test pins that answer.
 
+### Four rules from the second delta round on the store file
+
+This entry changes "`from_connection` judges the file before its first read", "A `meta` row with a cell out of
+range is refused" and "`create` apart from `open`; the check order; one reason for a damaged file", by the
+lead's ruling on the four findings that the second delta round of the review panel confirmed at critical or
+high on pull request 45.
+
+A metadata error is no absence. Before the first read, `from_connection` reads the main file's metadata with
+`lstat` and refuses an error there as `Failed` at "read the store file's metadata", where the earlier entry
+let an error pass its guard: a main file whose name moved away after the caller opened it then reached the
+engine, whose first read deleted a committed log beside the 0-byte file. The length check reads a log as
+absent on `NotFound` alone and refuses any other error on the log's metadata as `Failed` at "check the store
+file's length", where the earlier entry read every error as an absent log. Both checks return for an empty
+path (a temporary or in-memory database, and the recheck after the pending steps) before any `lstat`.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

@@ -1789,11 +1789,10 @@ fn a_store_file_that_lost_its_tail_is_damaged() {
     remove(&parent);
 }
 
-#[test]
-fn from_connection_keeps_a_log_beside_a_store_file_of_0_or_1_byte() {
+/// The log of a store whose writer set clock mark 7 and kept its log at close: one commit frame.
+fn committed_log(parent: &Path) -> Vec<u8> {
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
-    let parent = fresh("tiny-log");
     let source = parent.join("source");
     drop(SqliteStore::create(&source, clock()).expect("create"));
     let writer = Connection::open(source.join(FILE_NAME)).expect("open a writer");
@@ -1806,12 +1805,23 @@ fn from_connection_keeps_a_log_beside_a_store_file_of_0_or_1_byte() {
     drop(writer);
     let log = fs::read(source.join(format!("{FILE_NAME}-wal"))).expect("read the committed log");
     assert_eq!(commit_frames(&log), 1, "the log holds one commit");
+    log
+}
+
+fn place_log(dir: &Path, log: &[u8]) {
+    let path = dir.join(format!("{FILE_NAME}-wal"));
+    fs::write(&path, log).expect("write the log");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
+}
+
+#[test]
+fn from_connection_keeps_a_log_beside_a_store_file_of_0_or_1_byte() {
+    let parent = fresh("tiny-log");
+    let log = committed_log(&parent);
     for (name, bytes) in [("empty", &b""[..]), ("one_byte", &b"x"[..])] {
         let dir = parent.join(name);
         owner_store(&dir, bytes);
-        let path = dir.join(format!("{FILE_NAME}-wal"));
-        fs::write(&path, &log).expect("write the log");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        place_log(&dir, &log);
         let before = listing(&dir);
         let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
         assert_eq!(
@@ -1821,6 +1831,28 @@ fn from_connection_keeps_a_log_beside_a_store_file_of_0_or_1_byte() {
         );
         assert_eq!(listing(&dir), before, "{name}");
     }
+    remove(&parent);
+}
+
+#[test]
+fn from_connection_refuses_a_store_file_whose_name_moved_and_keeps_the_log() {
+    let parent = fresh("moved-name");
+    let log = committed_log(&parent);
+    let dir = parent.join("store");
+    owner_store(&dir, b"");
+    place_log(&dir, &log);
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+    fs::rename(dir.join(FILE_NAME), parent.join("moved.db")).expect("move the name away");
+    let before = listing(&dir);
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("a moved name"),
+        OpenError::Failed {
+            step: "read the store file's metadata",
+            class: ErrorClass::Io,
+            code: 2,
+        }
+    );
+    assert_eq!(listing(&dir), before, "the committed log stays");
     remove(&parent);
 }
 

@@ -232,7 +232,8 @@ impl SqliteStore {
     /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, and where the main file, commentlint: allow(JUDGE)
     /// beside an absent or empty log, is shorter than its page count times its page size. commentlint: allow(JUDGE)
     /// Then the first reason that holds from `ApplicationId` to `Meta`, in `OpenError`'s order. commentlint: allow(JUDGE)
-    /// `Failed` for any other engine error.
+    /// `Failed` for any other engine or filesystem error, with "read the store file's metadata" where the main
+    /// file's metadata reads with an error before the first read.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -500,12 +501,15 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
 }
 
 /// `preflight` reads metadata alone: closing a descriptor on the main file would drop the process's locks.
-/// The engine deletes a log beside a main file of no page, and replays a rollback journal at its first read.
+/// The engine deletes a log beside a main file of no page, and replays a rollback journal at its first read,
+/// so a main file whose metadata reads with an error, its name moved or unreadable, is refused at a named step.
 fn preflight(main: &Path) -> Result<(), OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(());
     }
-    if matches!(fs::symlink_metadata(main), Ok(found) if found.is_file() && found.len() <= 1) {
+    let found =
+        fs::symlink_metadata(main).map_err(OpenError::io("read the store file's metadata"))?;
+    if found.is_file() && found.len() <= 1 {
         return Err(OpenError::ApplicationId { found: 0 });
     }
     match fs::symlink_metadata(sidecar(main, "-journal")) {
@@ -515,12 +519,20 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
     }
 }
 
+/// A log reads as absent on `NotFound` alone, and any other error on its metadata is refused at the check's step.
 /// Where the log beside it is absent or empty, the main file holds every page of the store, so a length short
 /// of the page count shows a file that lost its tail; the engine counts a part page at the end as a page.
 fn check_length(connection: &Connection, main: &Path) -> Result<(), OpenError> {
     const STEP: &str = "check the store file's length";
-    let log = fs::symlink_metadata(sidecar(main, "-wal")).map_or(0, |found| found.len());
-    if main.as_os_str().is_empty() || log > 0 {
+    if main.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let log = match fs::symlink_metadata(sidecar(main, "-wal")) {
+        Ok(found) => found.len(),
+        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(error) => return Err(OpenError::io(STEP)(error)),
+    };
+    if log > 0 {
         return Ok(());
     }
     let found = fs::symlink_metadata(main).map_err(OpenError::io(STEP))?;
