@@ -193,6 +193,19 @@ fn directory_and_every_file_are_owner_only() {
 }
 
 #[test]
+fn a_handle_prints_its_type_name_alone() {
+    let parent = fresh("debug");
+    let store = SqliteStore::create(&parent.join("store"), clock()).expect("create");
+    assert_eq!(
+        format!("{store:?}"),
+        "SqliteStore { .. }",
+        "a handle's debug text holds no path"
+    );
+    drop(store);
+    remove(&parent);
+}
+
+#[test]
 fn linked_engine_is_at_least_3_51_3() {
     let version = rusqlite::version_number();
     assert!(
