@@ -241,19 +241,14 @@ pub struct Fault {
     code: i32,
 }
 
-/// The engine's code for a value past the connection's length limit. commentlint: allow(JUDGE)
-const TOO_BIG: i32 = 18;
-
 impl Fault {
-    /// The engine's refusal of a value past the length limit is damage: the handle's own writes stay within the commentlint: allow(JUDGE)
-    /// limit, so only a cell written from outside passes it. commentlint: allow(JUDGE)
     pub(crate) fn engine(phase: Phase, error: &rusqlite::Error) -> Self {
         let code = extended_code(error);
-        let class = match code & 0xff {
-            TOO_BIG => ErrorClass::Corrupt,
-            _ => ErrorClass::of_code(code),
-        };
-        Self { phase, class, code }
+        Self {
+            phase,
+            class: ErrorClass::of_code(code),
+            code,
+        }
     }
 
     /// A stored value that fails the adapter's checks: a body that does not decode, a key, version, entry or commentlint: allow(JUDGE)
@@ -282,8 +277,8 @@ impl Fault {
         self.phase
     }
 
-    /// The class of the engine's error; `Corrupt` for damaged stored bytes, also a value the engine refused as commentlint: allow(JUDGE)
-    /// past the length limit, and `Other` for a fault with no engine error. commentlint: allow(JUDGE)
+    /// The class of the engine's error; `Corrupt` for damaged stored bytes and `Other` for a fault with no commentlint: allow(JUDGE)
+    /// engine error. commentlint: allow(JUDGE)
     #[must_use]
     pub const fn class(&self) -> ErrorClass {
         self.class

@@ -903,8 +903,8 @@ mod adapter {
     };
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
-        EventId, EventKind, EventStatus, FencingToken, Key, ScopeId, Serves, SourceId, Task,
-        TaskId, Timestamp, Trigger, Wait, WaitState,
+        EventId, EventKind, EventStatus, FencingToken, ScopeId, Serves, SourceId, Task, TaskId,
+        Timestamp, Trigger, Wait, WaitState,
     };
 
     use super::{clock, connect, fresh, remove, subject};
@@ -1441,40 +1441,45 @@ mod adapter {
         remove(&dir);
     }
 
-    /// A stored body one byte past `MAX_BODY_LEN` is damage to a read, and a scan stops at the first row it
-    /// refuses.
+    /// A stored body one byte past `MAX_BODY_LEN`, or twice that bound, is damage to a read, and a scan stops at commentlint: allow(JUDGE)
+    /// the first row it refuses. The engine loads either cell, within its own bound, and the adapter refuses it commentlint: allow(JUDGE)
+    /// with the code 0 of a check of its own. commentlint: allow(JUDGE)
     #[test]
     fn an_oversized_stored_body_is_damage() {
-        let (dir, store) = store_with("oversized-body", subject(1));
-        store
-            .commit(put(subject(2)))
-            .expect("a second subject lands");
-        drop(store);
-        let len = tod_core::records::MAX_BODY_LEN + 1;
-        sql(
-            &dir,
-            &format!(
-                "UPDATE record SET body = zeroblob({len}) WHERE key = x'{}'",
-                hex(&subject(1).key().to_bytes())
-            ),
-        );
-        let reader = SqliteStore::open(&dir, clock()).expect("open");
-        let read = reader
-            .get(&subject(1).key())
-            .expect_err("an oversized body");
-        assert_eq!(read.kind(), PortErrorKind::Unavailable);
-        assert_eq!(
-            fault_of(&reader),
-            Some((Phase::Read, ErrorClass::Corrupt, 0))
-        );
-        let scanner = SqliteStore::open(&dir, clock()).expect("open");
-        let scan = scanner.scan(tod_core::ports::record_store::RecordKind::Subject);
-        assert_eq!(
-            scan.map_err(|error| error.kind()),
-            Err(PortErrorKind::Unavailable)
-        );
-        drop((reader, scanner));
-        remove(&dir);
+        let bound = tod_core::records::MAX_BODY_LEN;
+        for len in [bound + 1, 2 * bound] {
+            let (dir, store) = store_with("oversized-body", subject(1));
+            store
+                .commit(put(subject(2)))
+                .expect("a second subject lands");
+            drop(store);
+            sql(
+                &dir,
+                &format!(
+                    "UPDATE record SET body = zeroblob({len}) WHERE key = x'{}'",
+                    hex(&subject(1).key().to_bytes())
+                ),
+            );
+            let reader = SqliteStore::open(&dir, clock()).expect("open");
+            let read = reader
+                .get(&subject(1).key())
+                .expect_err("an oversized body");
+            assert_eq!(read.kind(), PortErrorKind::Unavailable, "{len}");
+            assert_eq!(
+                fault_of(&reader),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{len}"
+            );
+            let scanner = SqliteStore::open(&dir, clock()).expect("open");
+            let scan = scanner.scan(tod_core::ports::record_store::RecordKind::Subject);
+            assert_eq!(
+                scan.map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable),
+                "{len}"
+            );
+            drop((reader, scanner));
+            remove(&dir);
+        }
     }
 
     /// A paged read whose selector column names another valid id than its active body does is damage, and the
@@ -2109,42 +2114,6 @@ mod adapter {
         entries
     }
 
-    /// A body cell one byte past `LENGTH_LIMIT`, written through a plain connection, is refused by the engine commentlint: allow(JUDGE)
-    /// before it loads the cell: `get` and `scan` return `Unavailable`, and the handle is quarantined as damage commentlint: allow(JUDGE)
-    /// at the read with the engine's code for a value too long (18). commentlint: allow(JUDGE)
-    #[test]
-    fn a_cell_past_the_length_limit_is_refused_as_damage() {
-        let dir = fresh("long-cell");
-        drop(SqliteStore::create(&dir, clock()).expect("create"));
-        let plain = Connection::open(dir.join(FILE_NAME)).expect("a plain connection");
-        let len = i64::try_from(crate::LENGTH_LIMIT + 1).expect("the length fits");
-        plain
-            .execute(
-                "INSERT INTO record (kind, key, version, body) VALUES (11, zeroblob(16), 1, zeroblob(?1))",
-                [len],
-            )
-            .expect("write the long cell");
-        drop(plain);
-        let store = SqliteStore::open(&dir, clock()).expect("open");
-        let key = Key::from_bytes(RecordKind::Note, &[0; 16]).expect("a note key");
-        let read = store.get(&key).expect_err("the long cell is refused");
-        assert_eq!(read.kind(), PortErrorKind::Unavailable, "{read:?}");
-        let fault = store.fault().expect("the read quarantines the handle");
-        assert_eq!(
-            (fault.phase(), fault.class(), fault.code()),
-            (Phase::Read, ErrorClass::Corrupt, 18),
-            "the engine refused the cell before it loaded it"
-        );
-        let scan = store
-            .scan(RecordKind::Note)
-            .expect_err("the long cell is refused");
-        assert_eq!(scan.kind(), PortErrorKind::Unavailable, "{scan:?}");
-        drop(store);
-        remove(&dir);
-    }
-
-    /// A form level below 1, or one of another storage class, is a malformed `meta` row, refused as `Meta` commentlint: allow(JUDGE)
-    /// whatever the layout cell holds, with the store left as it was. commentlint: allow(JUDGE)
     #[test]
     fn a_form_level_below_one_or_of_another_class_is_refused() {
         let lower = |level: i64| {

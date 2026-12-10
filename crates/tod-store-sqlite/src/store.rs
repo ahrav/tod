@@ -252,8 +252,8 @@ impl Inner {
         }
     }
 
-    /// A busy read leaves the handle usable. The engine's corruption error, its refusal of a value past the length commentlint: allow(JUDGE)
-    /// limit, a missing required row and a cell of another storage class quarantine it. commentlint: allow(JUDGE)
+    /// A busy read leaves the handle usable. The engine's corruption error, a missing required row and a cell of
+    /// another storage class quarantine it.
     fn read_error(&mut self, error: &rusqlite::Error) -> PortError {
         use rusqlite::Error::{InvalidColumnType, QueryReturnedNoRows};
         if matches!(error, InvalidColumnType(..) | QueryReturnedNoRows) {

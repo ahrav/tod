@@ -11,7 +11,9 @@
 //! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the commentlint: allow(JUDGE)
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns commentlint: allow(JUDGE)
 //! `Unavailable`; a caller reads through another handle. A read of a row above this binary's form level commentlint: allow(JUDGE)
-//! returns `Refused` and quarantines nothing. `docs/DECISIONS.md` records the rules under "SQLite record store". commentlint: allow(JUDGE)
+//! returns `Refused` and quarantines nothing. `put` refuses a body above `MAX_BODY_LEN`, and a stored cell above commentlint: allow(JUDGE)
+//! it, which only a writer outside the adapter can make, is loaded by the engine up to the engine's own bound commentlint: allow(JUDGE)
+//! before the adapter refuses it. `docs/DECISIONS.md` records the rules under "SQLite record store". commentlint: allow(JUDGE)
 #![forbid(unsafe_code)]
 
 mod error;
@@ -29,14 +31,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
 use rusqlite::ffi::SQLITE_CORRUPT as CORRUPT;
-use rusqlite::limits::Limit;
 use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{
     Connection, FileControl, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
     TransactionState,
 };
 use tod_core::port_error::PortError;
-use tod_core::records::{MAX_BODY_LEN, Timestamp};
+use tod_core::records::Timestamp;
 
 pub use error::{ErrorClass, Fault, OpenError, Phase};
 
@@ -51,10 +52,6 @@ pub const FILE_NAME: &str = "store.db";
 /// and the rollback journal.
 const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-/// The longest value the engine loads or builds on a handle's connection: a body of `MAX_BODY_LEN` bytes and commentlint: allow(JUDGE)
-/// the row's other columns, which hold at most 1,100 bytes with the record's header (a key and a source of commentlint: allow(JUDGE)
-/// at most 256 bytes, a delivery id of at most 516, two ids of 16 bytes and three integers). commentlint: allow(JUDGE)
-const LENGTH_LIMIT: usize = MAX_BODY_LEN + 4096;
 const OWNER_DIR: u32 = 0o700;
 const OWNER_FILE: u32 = 0o600;
 const FULL: i64 = 2;
@@ -261,9 +258,7 @@ impl SqliteStore {
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
-    /// `from_connection` preserves the connection's busy timeout, hooks and cache size, and every limit but the commentlint: allow(JUDGE)
-    /// length of one value, which it sets to a body of `MAX_BODY_LEN` bytes and the row's other columns, so the commentlint: allow(JUDGE)
-    /// engine refuses a longer stored cell before it loads the cell. Before the commentlint: allow(JUDGE)
+    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. Before the
     /// connection's first read of the file it refuses a connection inside a transaction or with an active
     /// statement, a read-only connection, an attachment, a main file whose name is no UTF-8 (`open` takes such
     /// a path), a main file of 0 or 1 bytes, a rollback journal beside the main file, exclusive main locking,
@@ -274,8 +269,8 @@ impl SqliteStore {
     /// except where the log reads absent or empty as the refusal returns: the connection then takes back the
     /// caller's setting, and a caller's setting that skips the close checkpoint or keeps the log leaves the empty
     /// log and index beside the file. `from_connection` then refuses a `query_only` connection, sets and reads commentlint: allow(JUDGE)
-    /// back the length limit, `read_uncommitted=OFF` and `count_changes=OFF`, and rejects a connection whose commentlint: allow(JUDGE)
-    /// `temp` schema contains an object. commentlint: allow(JUDGE)
+    /// back `read_uncommitted=OFF` and `count_changes=OFF`, and rejects a connection whose `temp` schema commentlint: allow(JUDGE)
+    /// contains an object. commentlint: allow(JUDGE)
     /// It reads the schema table, the header and the `meta` row, in that order, in one read transaction, and
     /// then refuses a store that the engine marks read-only. Where the store's layout is older than this
     /// binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the steps
@@ -314,10 +309,10 @@ impl SqliteStore {
     /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its commentlint: allow(JUDGE)
     /// page count times its page size. commentlint: allow(JUDGE)
     /// Then the first reason that holds from `ApplicationId` to `NewerFormLevel`, in `OpenError`'s order. commentlint: allow(JUDGE)
-    /// `Failed` for any other engine or filesystem error, for a setting or the length limit that reads back other commentlint: allow(JUDGE)
-    /// than as set, with "read the store file's metadata" where the main
-    /// file's metadata reads with an error before the first read, and "check that the store file stands at its
-    /// name" where the connection's file no longer stands at its name.
+    /// `Failed` for any other engine or filesystem error, for a setting that reads back other than as set, with commentlint: allow(JUDGE)
+    /// "read the store file's metadata" where the main file's metadata reads with an error before the first read, commentlint: allow(JUDGE)
+    /// and "check that the store file stands at its name" where the connection's file no longer stands at its commentlint: allow(JUDGE)
+    /// name. commentlint: allow(JUDGE)
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -404,15 +399,6 @@ fn validate(
 ) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
     const TEMPORARY: &str = "check the temporary schema";
     const TEMPORARY_OBJECTS: &str = "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)";
-    const LENGTH: &str = "bound the length of one value";
-    let limit = i32::try_from(LENGTH_LIMIT).unwrap_or(i32::MAX);
-    connection
-        .set_limit(Limit::SQLITE_LIMIT_LENGTH, limit)
-        .map_err(OpenError::engine(LENGTH))?;
-    let held = connection.limit(Limit::SQLITE_LIMIT_LENGTH);
-    if held.map_err(OpenError::engine(LENGTH))? != limit {
-        return Err(OpenError::setting(LENGTH));
-    }
     set_pragma(
         connection,
         "read_uncommitted",
