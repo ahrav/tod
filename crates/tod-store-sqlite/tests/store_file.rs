@@ -2545,3 +2545,73 @@ fn a_connection_refused_before_the_length_check_keeps_a_cut_store_and_its_log() 
     }
     remove(&parent);
 }
+
+/// A peer opens the store, commits to the log and closes while `from_connection` runs its checks, so the
+/// refused connection is the last one on the store when it closes. The peer's close cannot checkpoint while
+/// the caller's connection holds the store, and the refused connection's close runs no checkpoint, so the
+/// main file and the peer's log stand as the peer left them: the cut stays and the commit stays in the log.
+#[test]
+fn a_refused_connection_that_closes_last_keeps_a_peers_commit() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let parent = fresh("peer-commit");
+    let base = marked_store(&parent, "base", 200);
+    for cut in [1, 8] {
+        let dir = parent.join(format!("cut-{cut}"));
+        let bytes = &base[..base.len() - cut];
+        owner_store(&dir, bytes);
+        let path = dir.join(FILE_NAME);
+        let log_path = dir.join(format!("{FILE_NAME}-wal"));
+        let peer_log = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let sink = Arc::clone(&peer_log);
+        let peer_path = path.clone();
+        let mut connection = Connection::open(&path).expect("open the caller's connection");
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                let text = format!("{:?}", context.action);
+                let mut held = sink.lock().expect("lock the peer's log");
+                // The length check's read of the page size comes after the first read opened the log.
+                if held.is_none() && text.contains("\"page_size\", pragma_value: None") {
+                    let peer = Connection::open(&peer_path).expect("open a peer");
+                    peer.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                        .expect("keep the log at the peer's close");
+                    peer.execute("UPDATE meta SET clock_mark = 9", [])
+                        .expect("commit to the log");
+                    drop(peer);
+                    // The engine locks the main file and the index, so a read of the log drops no lock.
+                    *held = Some(fs::read(&log_path).expect("read the peer's log"));
+                }
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        assert_eq!(
+            SqliteStore::from_connection(connection, lagging()).expect_err("a cut store"),
+            OpenError::Damaged { code: 11 },
+            "less {cut} bytes"
+        );
+        let committed = peer_log
+            .lock()
+            .expect("lock the peer's log")
+            .take()
+            .expect("the peer committed during the checks");
+        assert_eq!(
+            commit_frames(&committed),
+            1,
+            "the peer's log holds one commit"
+        );
+        let (store, log) = store_and_log(&dir);
+        assert!(
+            store == bytes,
+            "less {cut} bytes: the main file changed from {} to {} bytes",
+            bytes.len(),
+            store.len()
+        );
+        assert!(
+            log == committed,
+            "less {cut} bytes: the log changed from {} to {} bytes",
+            committed.len(),
+            log.len()
+        );
+    }
+    remove(&parent);
+}
