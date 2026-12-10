@@ -766,6 +766,184 @@ adds the thirteen adds their files and cases and no entry.
 
 ## Invariant tests
 
+## Local blob store
+
+### A payload is a row of its compartment's file
+
+`crates/tod-blob-fs` keeps every payload as one row of a SQLite file of its compartment, under a root directory
+the adapter owns. The row holds the payload's BLAKE3 hash and its bytes, so one engine commit writes the payload
+and its index entry together, the engine's `synchronous=FULL` gives that commit one sync of the log, and a
+process kill leaves the row whole or absent. The layout of a compartment's file, verbatim:
+
+```sql
+CREATE TABLE blob (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32), data BLOB NOT NULL) STRICT;
+CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment BLOB NOT NULL CHECK (length(compartment) = 16)) STRICT;
+```
+
+The page size is 1,024 bytes, the journal mode the write-ahead log, the application id `0x546F6442` (1416586306)
+and `user_version` 1, the layout number. A compartment's file name is the 32 lowercase hex digits of the
+compartment's 16 bytes (the bytes of the id of the scope that bounds it, most significant byte first), then
+`.db`; the hex is formatted in the crate, so the name depends on no text form of the core.
+
+Weighed against it was the source brief's form, one file for each payload, written under a temporary name and
+renamed into place. That form costs each new payload a file, a directory entry, a sync of the file and a sync
+of the directory, and the filesystem rounds each file up to its block size, so a payload of a few hundred bytes
+allocates 4 KiB; the `bytes_per_event` budget of 4,096 bytes for a mean payload of 4,096 bytes leaves no room
+for that rounding. A row shares pages with its neighbours, and a compartment's file is one file whatever its
+count of payloads. A compartment's own file keeps the compartment in the key by construction: a get opens only
+the named compartment's file, so another compartment never answers for a hash it does not hold. No acceptance
+line pins the page size; it is the first lever where a reading of a later unit passes its budget.
+
+The adapter runs no statement that rewrites or compacts a store (`ANALYZE`, `PRAGMA optimize`, `VACUUM`), and
+it keeps no bound on the compartments a handle holds open, no checked close, no put of several payloads, no
+sweep of leftover private files, no compression and no erasure; each waits for evidence that asks for it.
+
+### The marker
+
+`create(root, durability)` accepts an absent path or an empty directory. It makes the root with mode 0700, or
+sets that mode on the empty directory it was given, creates the marker `LAYOUT` new with mode 0600, writes it
+whole and syncs it, then syncs the root and, where it made the root, the root's parent. The marker is four
+lines, each ended by a newline: `tod-blob-fs`, `layout 1`, `hash blake3` and `durability full` or
+`durability nosync`. `open(root)` never creates: it refuses, with one `OpenError` variant each and in this
+order, a root that is absent or no directory (`NotDirectory`), a group or other mode bit on the root
+(`ModeBits`), no marker (`NoMarker`), a group or other mode bit on the marker (`ModeBits`), and then, reading at
+most 64 bytes of the marker, a marker it cannot parse, a cut one included (`Marker`), a layout other than 1
+(`MarkerLayout`, read from the second line before the rest, so a later layout is named as such), and a hash
+other than `blake3` (`HashName`). `open` reads the marker alone, so its work does not grow with history, and a
+compartment's file is checked when a call first names the compartment. `create` refuses a path that holds
+anything other than an empty directory with `PathExists`. Each variant's `Display` is its name and fields, so a
+reason reads the same in every text that carries it, and a failed filesystem or engine step is `Failed` with
+its step, class and code.
+
+### Building a compartment's file: its sync points and the hard link
+
+A compartment's file opens at the first `put` or `get` that names it, and a `get` on a compartment with no file
+returns none and creates nothing. The first `put` into a compartment with no file builds the file, in this
+order:
+
+1. It creates a new private name `.new-<pid>-<counter>.db` in the root with mode 0600, the counter counting
+   from 0 in each process. A private name that exists is never opened or reused: the builder takes the next
+   counter, so a leftover of a killed building stays as it was.
+2. Through the engine, opened without its create flag, it sets the page size to 1,024 and then the
+   write-ahead log (the reverse order gives 4,096-byte pages), then runs one transaction that sets the
+   application id, makes both tables, inserts the `meta` row with the compartment's 16 bytes and sets
+   `user_version` 1. It closes the connection.
+3. It checks that no log file remains beside the private name, so the private file holds the whole layout.
+4. It syncs the private file.
+5. It publishes the file by a hard link to its final name. A link never replaces a name: where the final
+   name exists, another builder won, and this one opens the winner's file.
+6. It removes the private name.
+7. It opens the final name with the checks of `adopt`.
+8. It syncs the root before this handle's first put into the compartment returns. The loser of a race, and
+   a handle that finds the file already there for its first put, sync the root the same way.
+
+The building writes no payload; the first put then runs as any other. A final name therefore names a complete
+file, and of two processes that build one compartment at once each writes into the one file the link
+published. A rename would replace a name: the second builder's rename would unlink the file the first builder
+already writes into, and the first builder's rows would be lost, which the acceptance case of two processes
+shows. A filesystem or engine error while building that is no failed sync returns `Unavailable`, removes the
+private file where it can and leaves the handle usable; a failed sync of the file or of the root returns
+`Unavailable` and quarantines the handle.
+
+### A compartment's file is checked as the record store's file is
+
+`adopt(compartment, connection)` is the public seam that runs the checks on a connection the caller opened and
+installs it as the compartment's connection; the lazy open is an engine open without the create flag, with a
+busy timeout of 5 seconds, followed by the same checks. The checks follow decision 3 of the record store, in
+its order, with a `meta` row that names this compartment as the last: before the engine opens the file, a
+path that holds no regular file (`NotRegularFile`) and a group or other mode bit (`ModeBits`), both by the lazy
+open; then a file the engine reads as damaged or as no database (`Damaged`), a foreign or absent application
+id, no layout (`user_version` 0 or negative), a layout above 1, a journal mode other than the write-ahead log,
+a schema that differs from the layout's, and a `meta` row that is missing or names another compartment
+(`Meta`), so a file copied under another compartment's name is refused. The first check reads the schema table
+in `(type, name)` order, which reads every row, so damage anywhere in it is `Damaged` before any other reason;
+it keeps at most one row more than a scratch build of the layout holds. The checks run in one read transaction
+and write nothing. `adopt` refuses a connection inside a transaction or with an active statement
+(`InTransaction`), a compartment the handle already holds open (`AlreadyOpen`), and a read-only or
+`query_only` connection; it keeps the busy timeout, hooks, limits and cache size of the connection it is
+given, sets `synchronous` from the marker and reads it back, and sets no checkpoint pragma. Through `put` and
+`get` the same refusal is a `PortError` of kind `Refused`, whose detail holds the reason's name, for that
+compartment alone; a `Failed` step there is `Unavailable`. Measured on the compiled-in SQLite 3.54.1 with
+1,024-byte pages: a file of 0 bytes reads as an absent application id; random bytes, and a compartment file cut
+to 2 to 23 bytes, give "not a database" (code 26); a cut of 24 bytes up to the first page gives "corrupt"
+(code 11). These equal the boundaries the specification measured on SQLite 3.40.0. The open checks, the layout
+transaction, the engine's error classes and the quarantine are written in each of the two adapter crates:
+adapters share code through the core alone, and the core holds no engine code.
+
+### A repeat is found by comparing bytes in the engine
+
+`put(compartment, bytes)` hashes the bytes and asks the engine whether a row with that hash holds equal bytes:
+
+```sql
+SELECT data = ?2 FROM blob WHERE hash = ?1;
+```
+
+An equal row is a repeat: the put takes no write lock, writes nothing and returns the hash. A missing or
+unequal row is written by one upsert inside one `BEGIN IMMEDIATE` transaction:
+
+```sql
+INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = excluded.data WHERE blob.data IS NOT excluded.data;
+```
+
+A put returns only after `COMMIT` returned, so it returns only for bytes the store can give back, and a put of
+the right bytes repairs a row whose bytes were damaged. The handle keeps no memory of what it wrote: a repeat is
+what the file holds, so a row removed by another connection is written again. A payload over the engine's
+length limit is `Refused` and quarantines nothing. A busy `BEGIN` after the 5-second timeout is `Unavailable`
+and leaves the handle usable.
+
+### `get` returns bytes only when their hash equals the key
+
+`get(compartment, hash)` reads `SELECT data FROM blob WHERE hash = ?1;`. No file for the compartment, or no row,
+is none. Bytes are returned only when their BLAKE3 hash equals the key; a row whose bytes do not match is
+`Refused`, the row stays, and the handle stays usable, so a put of the same bytes through the same handle
+repairs the row. The hash check runs after the handle's lock is released.
+
+### The quarantine and its results
+
+Decision 6 of the record store holds for puts: a handle whose put met an engine error other than a busy
+`BEGIN` or an oversized payload, or whose read met the engine's corruption error, is quarantined. Every later
+put on it, into any compartment, returns `Unavailable` before any engine or filesystem call, for good, and the
+handle keeps the first error as its fault; `get` still answers and returns what other handles and processes
+put later. The quarantine of one handle stops no other handle and no other process. The adapter rolls back only
+while the connection is still inside the transaction, never retries a commit or a sync, and never reopens a
+connection. `fault()` is none until a quarantine; afterwards it gives the failed step, the error's class (busy,
+full, I/O, corrupt, other) and the engine's extended code or the operating system's error number, with no path
+and no message text. Two results are the blob store's own: an engine error from `COMMIT` is `OutcomeUnknown`,
+and a failed sync while building, or of the root before a first put returns, is `Unavailable`; both
+quarantine. Three cases the decision leaves open are settled here: the engine's corruption error met by a read
+quarantines; a hash mismatch on `get` is `Refused` and quarantines nothing; a filesystem error while building
+that is no failed sync returns `Unavailable` and leaves the handle usable.
+
+### Two durability modes
+
+The marker fixes the mode at `create`, and `durability()` gives it back, which the wiring of a later unit reads.
+`Full` sets `synchronous=FULL` on every connection of the handle: the engine syncs the log at each commit, one
+sync for each new payload. `NoSync` sets `synchronous=NORMAL`, under which the engine syncs at checkpoints
+alone; it exists for a bench of single puts, and the wiring of decision 11 refuses a store that is not `Full`.
+Each connection's setting is set and read back when its compartment's file opens.
+
+### After a failed sync inside `COMMIT`
+
+One limit stands: after a failed sync inside `COMMIT`, no live handle sees the transaction, but a later
+recovery of the file may apply it. The record store reports that as `Unavailable`; the blob store reports it as
+`OutcomeUnknown`, since a later read may find the payload.
+
+### The order for callers
+
+A caller commits a record that names a payload hash only after the put of that hash returned, so a kill between
+the two leaves an unreferenced row and every committed record names a stored payload. The crate's
+documentation states this order.
+
+### `tod-blob-fs`; six crates
+
+This entry replaces "`rusqlite` with the engine compiled in; five crates", whose crate count is five: the
+workspace holds six. `crates/tod-blob-fs` joins the table of "Four crates, each with its layer" with layer
+`adapter`, `publish = false`, and the role "the local blob store". It depends on `tod-core` and `rusqlite`
+alone, takes `rusqlite` from the workspace's one declaration with no feature of its own, and adds no package
+to `Cargo.lock` beyond itself; its tests take `rusqlite`'s `hooks` feature as a dev-dependency, so a test
+installs the commit hook, the log hook and the progress handler on a connection it hands to `adopt`. The crate
+root sets `#![forbid(unsafe_code)]`. Every other line of the replaced entry stands.
+
 ## SQLite record store
 
 ### `rusqlite` with the engine compiled in; five crates
