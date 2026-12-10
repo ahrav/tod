@@ -1252,6 +1252,195 @@ fn seeded_records_round_trip() {
 }
 
 #[test]
+fn an_authority_s_sets_sort_by_their_members_bytes() {
+    let mut second = [0; 16];
+    second[15] = 2;
+    let mut third = [0; 16];
+    third[0] = 1;
+    let mut fourth = third;
+    fourth[15] = 1;
+    let mut fifth = [0xff; 16];
+    fifth[0] = 0x7f;
+    let mut sixth = [0; 16];
+    sixth[0] = 0x80;
+    let ids = [[0; 16], second, third, fourth, fifth, sixth, [0xff; 16]];
+    let texts = [
+        " a",
+        "B",
+        "Z",
+        "a",
+        "aa",
+        "d10",
+        "d9",
+        "\u{e9}",
+        "\u{ffff}",
+        "\u{1f600}",
+    ];
+    assert!(ids.is_sorted() && texts.map(str::as_bytes).is_sorted());
+    let mut expected = vec![7];
+    expected.extend(ids.concat());
+    expected.push(10);
+    for text_of in texts {
+        expected.push(u8::try_from(text_of.len()).expect("a short text"));
+        expected.extend(text_of.as_bytes());
+    }
+    let compartments = ids.map(|id| CompartmentId::of(ScopeId::from_bytes(id)));
+    let destinations = texts.map(|text_of| text(DestinationId::new, text_of));
+    let mut ascending = Authority::empty();
+    let mut descending = Authority::empty();
+    for compartment in compartments {
+        ascending = ascending.with_read(compartment);
+    }
+    for destination in destinations.iter().cloned() {
+        ascending = ascending.with_publish(destination);
+    }
+    for destination in destinations.iter().rev().cloned() {
+        descending = descending.with_publish(destination);
+    }
+    for compartment in compartments.into_iter().rev() {
+        descending = descending.with_read(compartment);
+    }
+    assert_eq!(stored(&ascending), expected);
+    assert_eq!(stored(&descending), expected);
+    assert_eq!(whole::<Authority>(&expected), Ok(ascending));
+}
+
+#[test]
+fn an_authority_of_128_members_is_stored_whole_in_sorted_order() {
+    let compartments: Vec<CompartmentId> = (0..128u8)
+        .map(|n| CompartmentId::of(ScopeId::from_bytes([n; 16])))
+        .collect();
+    let destinations: Vec<DestinationId> = (0..128)
+        .map(|n| text(DestinationId::new, &format!("destination {n:03}")))
+        .collect();
+    let mut authority = Authority::empty();
+    for (compartment, destination) in compartments.iter().zip(&destinations).rev() {
+        authority = authority
+            .with_read(*compartment)
+            .with_publish(destination.clone());
+    }
+    let Record::Scope(mut scope) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    scope.authority = authority;
+    let scope = Record::Scope(scope);
+    let body = encode(&scope).expect("a scope at the level encodes");
+    let sets = [stored(&compartments), stored(&destinations)].concat();
+    assert_eq!(sets[..2], [0x80, 0x01], "128 as a two-byte count");
+    assert!(holds(&body, &sets), "the body holds both sets whole");
+    assert_eq!(decode(RecordKind::Scope, &body), Ok(scope));
+}
+
+#[test]
+fn a_set_out_of_order_at_the_end_of_a_long_body_is_not_canonical() {
+    let members: u128 = 65_000;
+    let mut authority = Authority::empty();
+    for n in 0..members {
+        authority = authority.with_read(CompartmentId::of(ScopeId::from_bytes(n.to_be_bytes())));
+    }
+    let Record::Scope(mut scope) = plain(RecordKind::Scope) else {
+        unreachable!("plain(Scope) is a scope");
+    };
+    scope.authority = authority;
+    let scope = Record::Scope(scope);
+    let body = encode(&scope).expect("a scope under the bound encodes");
+    assert!(body.len() > 1_000_000 && body.len() <= super::MAX_BODY_LEN);
+    let (last, before) = ((members - 1).to_be_bytes(), (members - 2).to_be_bytes());
+    let in_order = [before, last].concat();
+    let at = body
+        .windows(in_order.len())
+        .rposition(|window| window == in_order)
+        .expect("the body holds the set's last two members");
+    assert!(at > 1_000_000, "the last two members stand at {at}");
+    let mut swapped = body.clone();
+    swapped[at..at + 32].copy_from_slice(&[last, before].concat());
+    assert_eq!(swapped.len(), body.len());
+    assert_eq!(
+        decode(RecordKind::Scope, &swapped),
+        Err(FormError::NotCanonical)
+    );
+    assert_eq!(decode(RecordKind::Scope, &body), Ok(scope));
+}
+
+#[test]
+fn ids_and_hashes_of_one_repeated_byte_keep_their_bytes() {
+    for fill in [0x00, 0xff] {
+        macro_rules! ids {
+            ($($name:ident),+) => {$(
+                let id: $name = minted([fill; 16]);
+                assert_eq!(stored(&id), [fill; 16], "{} of {fill:#04x}", stringify!($name));
+            )+};
+        }
+        ids!(
+            ScopeId,
+            EventId,
+            TaskId,
+            RunId,
+            TraceId,
+            SubjectId,
+            LinkId,
+            ClaimId,
+            CorrelationId,
+            WorkerId,
+            NoteId
+        );
+        assert_eq!(stored(&hash_of_bytes([fill; 32])), [fill; 32]);
+        let operation = OperationId::from_bytes([fill; 32]);
+        assert_eq!(whole::<OperationId>(&[fill; 32]), Ok(operation));
+        assert_eq!(stored(&operation), [fill; 32]);
+        for kind in RecordKind::ALL {
+            let (raw, key) = match kind {
+                RecordKind::SourceCursor => continue,
+                RecordKind::Operation => (vec![fill; 32], Key::Operation(operation)),
+                _ => (vec![fill; 16], minted_key(kind, [fill; 16])),
+            };
+            assert_eq!(Key::from_bytes(kind, &raw).as_ref(), Ok(&key), "{kind:?}");
+            assert_eq!(key.to_bytes(), raw, "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn an_option_holding_zero_bytes_stays_set() {
+    let zero = at(0);
+    let mut checked = 0;
+    for kind in RecordKind::ALL {
+        let mut record = plain(kind);
+        match &mut record {
+            Record::Scope(scope) => scope.parent = Some(ScopeId::from_bytes([0; 16])),
+            Record::Event(event) => {
+                event.task = Some(TaskId::from_bytes([0; 16]));
+                event.correlation_id = Some(CorrelationId::from_bytes([0; 16]));
+            }
+            Record::Task(task) => {
+                task.parent_task = Some(TaskId::from_bytes([0; 16]));
+                task.lease_holder = Some(WorkerId::from_bytes([0; 16]));
+                task.lease_expires_at = Some(zero);
+            }
+            Record::SourceCursor(cursor) => {
+                cursor.checked_at = Some(zero);
+                let failure = PortError::new(PortErrorKind::Unavailable, "");
+                cursor.last_failure = Some(IntakeFailure::new(zero, failure));
+            }
+            // A nonempty text contributes a nonzero length prefix to the optional field's encoding.
+            Record::Wait(_)
+            | Record::Operation(_)
+            | Record::TraceEntry(_)
+            | Record::Subject(_)
+            | Record::Link(_)
+            | Record::Claim(_)
+            | Record::Note(_) => continue,
+        }
+        let (options, _) = shape(&record);
+        assert!(options.iter().all(|set| *set), "{kind:?}");
+        let body = encode(&record).expect("a record at the level encodes");
+        assert_eq!(decode(kind, &body), Ok(record), "{kind:?}");
+        checked += options.len();
+    }
+    assert_eq!(checked, 8, "the eight optional ids, times and failures");
+}
+
+#[test]
 fn authority_encodes_in_sorted_order() {
     let (first, second, third) = (
         compartment(),
@@ -1470,6 +1659,7 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
         ($($name:ident),+) => {$(
             let longest = "x".repeat($name::MAX_LEN);
             assert_eq!(whole::<$name>(&stored(&longest)), Ok(text($name::new, &longest)));
+            assert_eq!(stored(&text($name::new, &longest)), stored(&longest));
             for refused in [String::new(), "x".repeat($name::MAX_LEN + 1)] {
                 assert_eq!(whole::<$name>(&stored(&refused)), Err(FormError::InvalidValue));
             }
@@ -1508,6 +1698,29 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
         InstructionVersion
     );
     opaque!(CommitId, Alias, Receipt, Locator, Statement);
+}
+
+#[test]
+fn each_label_type_reads_its_39_bytes_and_refuses_every_other_ascii_byte() {
+    let allowed = "abcdefghijklmnopqrstuvwxyz0123456789_-.";
+    assert_eq!(allowed.len(), 39);
+    macro_rules! labels {
+        ($($name:ident),+) => {$(
+            let whole_set = text($name::new, allowed);
+            assert_eq!(whole::<$name>(&stored(allowed)), Ok(whole_set.clone()));
+            assert_eq!(stored(&whole_set), stored(allowed));
+            for byte in 0..=127u8 {
+                let label = format!("a{}a", char::from(byte));
+                let read = whole::<$name>(&stored(label.as_str()));
+                if allowed.as_bytes().contains(&byte) {
+                    assert_eq!(read.as_ref().map($name::as_str), Ok(label.as_str()));
+                } else {
+                    assert_eq!(read, Err(FormError::InvalidValue), "{label:?}");
+                }
+            }
+        )+};
+    }
+    labels!(EventKind, TraceKind, SubjectKind, LinkKind, EffectKind);
 }
 
 /// Each public conversion that a decode runs returns its own error, which the stored form reports as
@@ -1619,6 +1832,10 @@ fn a_port_error_refuses_a_detail_over_its_bound() {
         let longest = "\u{e9}".repeat(PortError::MAX_DETAIL_LEN / 2);
         let at_bound = whole::<PortError>(&stored(&(kind, &longest)));
         assert_eq!(at_bound, Ok(PortError::new(kind, &longest)));
+        assert_eq!(
+            stored(&PortError::new(kind, &longest)),
+            stored(&(kind, &longest))
+        );
         assert_eq!(
             whole::<PortError>(&stored(&(kind, ""))),
             Ok(PortError::new(kind, ""))
@@ -2091,6 +2308,15 @@ fn texts_of_every_character() -> Vec<String> {
         '\u{1f600}',
         '\u{10ffff}',
     ];
+    let pairs = [
+        "\r\n",
+        "x\r\nx",
+        "x  x",
+        "\n\n",
+        "e\u{301}",
+        "\u{feff}\u{feff}",
+    ]
+    .map(String::from);
     characters
         .iter()
         .flat_map(|c| {
@@ -2101,7 +2327,37 @@ fn texts_of_every_character() -> Vec<String> {
                 format!("{c}"),
             ]
         })
+        .chain(pairs)
         .collect()
+}
+
+#[test]
+fn every_text_type_and_a_detail_keep_every_character() {
+    macro_rules! opaque {
+        ($($name:ident),+) => {$(
+            for text_of in texts_of_every_character() {
+                let value = text($name::new, &text_of);
+                let bytes = stored(text_of.as_str());
+                assert_eq!(stored(&value), bytes, "{} {text_of:?}", stringify!($name));
+                assert_eq!(whole::<$name>(&bytes), Ok(value), "{} {text_of:?}", stringify!($name));
+            }
+        )+};
+    }
+    opaque!(
+        SourceId,
+        DeliveryKey,
+        DestinationId,
+        ModelVersion,
+        InstructionVersion
+    );
+    opaque!(CommitId, Alias, Receipt, Locator, Statement);
+    for text_of in texts_of_every_character() {
+        let kind = PortErrorKind::Refused;
+        let error = PortError::new(kind, &text_of);
+        let bytes = stored(&(kind, &text_of));
+        assert_eq!(stored(&error), bytes, "{text_of:?}");
+        assert_eq!(whole::<PortError>(&bytes), Ok(error), "{text_of:?}");
+    }
 }
 
 #[test]
@@ -2564,6 +2820,31 @@ fn dense_and_overcounted_lists_end_in_a_typed_refusal() {
         decode(RecordKind::Subject, &overcounted),
         Err(FormError::Truncated)
     );
+}
+
+#[test]
+fn a_long_body_is_judged_to_its_last_byte() {
+    use super::MAX_BODY_LEN;
+    let kind = RecordKind::Subject;
+    let record = subject_of_len(MAX_BODY_LEN - 1, 100);
+    let body = encode(&record).expect("a body under the bound encodes");
+    assert_eq!(decode(kind, &body), Ok(record));
+    let followed = [&body[..], &[0]].concat();
+    assert_eq!(decode(kind, &followed), Err(FormError::TrailingBytes));
+    let end = body.len() - 3;
+    assert_eq!(
+        body[end..],
+        [0xc8, 0x01, 0x01],
+        "created_at, then schema_version"
+    );
+    let padded = [&body[..end], &[0xc8, 0x81, 0x00, 0x01]].concat();
+    assert_eq!(padded.len(), MAX_BODY_LEN);
+    assert_eq!(decode(kind, &padded), Err(FormError::NotCanonical));
+    for at in [body.len() / 2, end - 40] {
+        let mut changed = body.clone();
+        changed[at] ^= 0x80;
+        decodes_to_its_own_body(&format!("a long body, byte {at}"), kind, &changed);
+    }
 }
 
 /// `decode` refuses by the first broken rule in its order: the tag's rules before the length, the length before
