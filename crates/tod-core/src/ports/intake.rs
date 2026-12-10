@@ -12,7 +12,13 @@ pub const COMMIT_BOUND: usize = 30;
 /// A pull port over each source's sequence of deliveries, numbered in push order.
 pub trait Intake: Send + Sync {
     /// `read` returns up to `max` deliveries of `source` after the greater of `after` and the acknowledged
-    /// position, in push order, and consumes nothing.
+    /// position, in push order, and consumes nothing. The caller passes as `after` either [`Position::START`] or a
+    /// position that a read of the same `source` returned.
+    ///
+    /// # Errors
+    ///
+    /// [`PortErrorKind::Refused`] means `after` lies past every position the source has reached, and the read
+    /// changed nothing.
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError>;
 
     /// `ack` advances the acknowledged position of `source` to `through` when `through` exceeds it. Later reads
@@ -102,9 +108,21 @@ pub struct Batch {
 }
 
 impl Batch {
+    /// `new` builds a read's batch from the read's effective start and its arrivals, each with its position, in
+    /// push order. The batch's position is the last arrival's, or `start` for no arrival. It returns `None` unless
+    /// every position exceeds `start` and the one before it.
     #[must_use]
-    pub const fn new(arrivals: Vec<Arrival>, position: Position) -> Self {
-        Self { arrivals, position }
+    pub fn new(start: Position, entries: Vec<(Position, Arrival)>) -> Option<Self> {
+        let mut position = start;
+        let mut arrivals = Vec::with_capacity(entries.len());
+        for (at, arrival) in entries {
+            if at <= position {
+                return None;
+            }
+            position = at;
+            arrivals.push(arrival);
+        }
+        Some(Self { arrivals, position })
     }
 
     #[must_use]
@@ -135,8 +153,9 @@ impl Default for Log {
     }
 }
 
-/// For an absent `source`, `read` returns an empty batch at `after` and `acked` returns
-/// [`Position::START`]. The first push of a source takes position 1.
+/// A source with no push reads as an empty log at [`Position::START`], and `acked` returns the start for it. The
+/// first push of a source takes position 1. `read` refuses an `after` past both the source's last delivery and its
+/// acknowledged position.
 #[derive(Debug, Default)]
 pub struct InMemoryIntake {
     sources: Mutex<BTreeMap<SourceId, Log>>,
@@ -199,23 +218,26 @@ fn count_through(position: Position) -> usize {
 impl Intake for InMemoryIntake {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
         let mut sources = self.lock();
-        let Some(log) = sources.get_mut(source) else {
-            return Ok(Batch::new(Vec::new(), after));
+        let empty = Log::default();
+        let log = match sources.get_mut(source) {
+            Some(log) if log.failing_reads > 0 => {
+                log.failing_reads -= 1;
+                let detail = "the source's read failed";
+                return Err(PortError::new(PortErrorKind::Unavailable, detail));
+            }
+            Some(log) => log,
+            None => &empty,
         };
-        if log.failing_reads > 0 {
-            log.failing_reads -= 1;
-            let detail = "the source's read failed";
-            return Err(PortError::new(PortErrorKind::Unavailable, detail));
+        if after > log.acked && count_through(after) > log.arrivals.len() {
+            let detail = "the read starts past every position the source has reached";
+            return Err(PortError::new(PortErrorKind::Refused, detail));
         }
         let start = after.max(log.acked);
         let skip = count_through(start);
-        let arrivals: Vec<Arrival> = log.arrivals.iter().skip(skip).take(max).cloned().collect();
-        let reached = if arrivals.is_empty() {
-            start
-        } else {
-            position_of(skip + arrivals.len())
-        };
-        Ok(Batch::new(arrivals, reached))
+        let entries = log.arrivals.iter().enumerate().skip(skip).take(max);
+        let entries = entries.map(|(index, arrival)| (position_of(index + 1), arrival.clone()));
+        let batch = Batch::new(start, entries.collect());
+        Ok(batch.expect("a log's positions rise from the read's start"))
     }
 
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {

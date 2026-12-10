@@ -463,11 +463,16 @@ that start, so only an empty batch shows the source drained and the kernel reads
 `Batch` holds the read's `Arrival` values in push order and the position the read reached: the last arrival's, or
 the position the read started after when it returned none, so an empty read keeps the position. The kernel
 acknowledges through that one position, so a batch carries no position for each arrival. An adapter crate builds
-its batch with `Batch::new(arrivals, position)`, and a reader takes `arrivals()` and `position()`. `Batch::new` takes the position as given: the
-adapter that builds the batch owns the position rule, and the public suite checks it, since a constructor without
-a position for each arrival could not. `ack` is idempotent and moves the acknowledged position only forward. The
-caller acknowledges only a position that a read of the same source returned, after it has committed the
-deliveries through it: a `Position` names no source, so the port cannot check either condition. An `Arrival`
+its batch with `Batch::new(start, entries)`, from the read's effective start and the arrivals it returns, each
+with its position, and a reader takes `arrivals()` and `position()`. `Batch::new` derives the batch's position
+from the last entry, or keeps `start` for none, and returns `None` unless the positions rise strictly from
+`start`, gaps allowed, so a batch never ends at a position unrelated to its arrivals. It cannot check that the
+adapter passed the source's true positions, the true effective start or every eligible delivery; the public
+suite checks those. `ack` is idempotent and moves the acknowledged position only forward. The
+caller reads after `Position::START` or a position that a read of the same source returned, and acknowledges only
+such a position, after it has committed the deliveries through it: a `Position` names no source, so the port
+cannot check where a position came from. A read after a position past every position the source has reached
+may be refused as `Refused`. An `Arrival`
 carries the source's delivery key, a kind, subjects, the raw
 payload bytes and, where the source knows them, a correlation id and a task; it is built by `Arrival::new(key,
 kind, subjects, payload)` with `with_correlation_id` and `with_task`, and read through accessors, so the sealed
@@ -481,7 +486,9 @@ reads as an empty log at `Position::START`, and `acked` returns the start for it
 source by a store commit of its cursor. `push(source, arrival)` appends a delivery and returns its position,
 numbered from 1; a repeat is a second push under the same key and a second delivery. `fail_next_reads(source,
 n)` makes the next `n` reads of that source fail as `Unavailable` and change nothing; each call sets the count,
-replacing one still armed, and `n` of 0 disarms the source. `acked(source)` gives the
+replacing one still armed, and `n` of 0 disarms the source. `read` refuses, as `Refused` and
+changing nothing, an `after` past both the source's last delivery and its acknowledged position, an unregistered
+source's included, and an armed failure answers before that check. `acked(source)` gives the
 highest acknowledged position and `delivered_through(source, position)` the delivery keys at or before a
 position, in push order. The adapter models no failed acknowledgement. It keeps an ack past a source's last
 delivery as given, so `acked` reports it and the pushes it reaches are never read: a kernel that acknowledges a
@@ -495,7 +502,7 @@ delivery that is not returned again, and, with the ways around them, the bound `
 nothing, an earlier ack that moves nothing back, bounded reads after a position and below the acknowledgement that
 leave deliveries unread, and a second source whose deliveries and acknowledgement stay its own. The fourth rule,
 a failed read that changes nothing, needs the in-memory control, so the core's case asserts it, with the three
-controls, an unregistered source, an ack past the last delivery, a re-armed failure count, and a key pushed again
+controls, an unregistered source, reads refused past the last delivery, an ack past the last delivery, a re-armed failure count, and a key pushed again
 while pending and after its acknowledgement.
 
 ### The destination is keyed by the operation id
@@ -509,7 +516,10 @@ successor learn whether a write landed before it sends again, from the operation
 receives the whole record so that an adapter reads the destination's name and the id together. The caller
 supplies an `operation.id` that `OperationId::derive` built for `operation.destination`, and the `payload` that
 `operation.payload_hash` names; `Operation::new` takes the id and the destination apart and checks neither
-pairing, and the in-memory adapter reads no hash. The one-write rule binds `deliver` calls for one id that
+pairing, and the in-memory adapter reads no hash. The in-memory adapter holds one write for an id across all
+destinations and panics at a `deliver` or `lookup` whose record names another destination than the one that holds
+the id's write, so a broken pairing stops the test at its cause and never returns another destination's receipt;
+it cannot check the derivation of an id it holds no write for. The one-write rule binds `deliver` calls for one id that
 overlap, too. A `deliver` that returns `OutcomeUnknown` may or may not have left a write; `lookup` tells which,
 and an operation stored `Unknown` takes no further send (decision 8 of the specification).
 

@@ -257,6 +257,40 @@ mod conformance {
                 [(both.id, b"both".to_vec(), receipt(3))],
                 "writes keeps destinations apart, and receipts count the writes held"
             );
+
+            let mut misfiled = lost.clone();
+            misfiled.destination = mail.clone();
+            let stops = |call: &dyn Fn()| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).is_err()
+            };
+            assert!(
+                stops(&|| drop(fresh.lookup(&misfiled))),
+                "lookup stops at a record whose destination differs from its held write's"
+            );
+            assert!(
+                stops(&|| drop(fresh.deliver(&misfiled, b"lost"))),
+                "deliver stops at a record whose destination differs from its held write's"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                tracker_writes,
+                "a misfiled record leaves the held write at its own destination"
+            );
+            assert_eq!(
+                held(&fresh, &mail),
+                [(both.id, b"both".to_vec(), receipt(3))],
+                "a misfiled record writes nothing at the other destination"
+            );
+            assert_eq!(
+                fresh.sends(&mail),
+                vec![both.id, both.id, lost.id],
+                "sends lists the misfiled deliver call under the destination it names"
+            );
+            assert_eq!(
+                fresh.deliver(&reworded(&lost, b"later"), b"later"),
+                Ok(receipt(1)),
+                "a retry at the held write's own destination still returns its receipt"
+            );
         }
     }
 
@@ -323,9 +357,19 @@ mod conformance {
             };
             let untouched = SourceId::new("untouched").expect("a valid source");
             assert_eq!(
-                fields(intake.read(&untouched, position(7), 4)),
-                Ok((Vec::new(), position(7))),
-                "a source with no push reads empty at the read's own position"
+                intake
+                    .read(&untouched, position(7), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a source with no push refuses a read after a position it never reached"
+            );
+            for n in 1..=8 {
+                intake.push(&untouched, arrival(n));
+            }
+            assert_eq!(
+                fields(intake.read(&untouched, Position::START, 8)),
+                Ok(((1..=8).map(arrival).collect(), position(8))),
+                "a refused read hides none of the later pushes"
             );
             assert_eq!(
                 fields(intake.read(&source, Position::START, 4)),
@@ -403,6 +447,18 @@ mod conformance {
                 4,
                 "every key stands before a later position"
             );
+            assert_eq!(
+                intake
+                    .read(&source, position(5), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a populated source refuses a read after a position past its last delivery"
+            );
+            assert_eq!(
+                fields(intake.read(&source, position(4), 4)),
+                Ok((Vec::new(), position(4))),
+                "a read after the last delivery is empty and keeps the position"
+            );
             intake.ack(&source, position(2)).expect("ack answers");
             intake.ack(&source, position(1)).expect("ack answers");
             assert_eq!(
@@ -466,6 +522,21 @@ mod conformance {
                 Ok((Vec::new(), Position::START)),
                 "the failure was one shot and changed nothing"
             );
+            intake.fail_next_reads(&other, 1);
+            assert_eq!(
+                intake
+                    .read(&other, position(5), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable),
+                "an armed read fails before its position is checked"
+            );
+            assert_eq!(
+                intake
+                    .read(&other, position(5), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "the armed failure took its one count"
+            );
 
             intake.fail_next_reads(&source, 3);
             intake.fail_next_reads(&source, 1);
@@ -495,6 +566,20 @@ mod conformance {
                 intake.acked(&ahead),
                 position(2),
                 "an ack past the last delivery is recorded as given"
+            );
+            for after in [Position::START, position(2)] {
+                assert_eq!(
+                    fields(intake.read(&ahead, after, 4)),
+                    Ok((Vec::new(), position(2))),
+                    "a read at or below an ack past the last delivery is empty at the ack"
+                );
+            }
+            assert_eq!(
+                intake
+                    .read(&ahead, position(3), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a read after both the last delivery and the ack is refused"
             );
             for n in 1..=3 {
                 intake.push(&ahead, arrival(n));
@@ -553,6 +638,53 @@ mod conformance {
                 Ok((vec![arrival(3)], position(5))),
                 "the new delivery of an acknowledged key is read"
             );
+
+            let three = SourceId::new("three").expect("a valid source");
+            for n in 1..=3 {
+                intake.push(&three, arrival(n));
+            }
+            let page = intake
+                .read(&three, Position::START, 2)
+                .expect("read answers");
+            assert_eq!(
+                (page.arrivals().to_vec(), page.position()),
+                (vec![arrival(1), arrival(2)], position(2)),
+                "a bounded read ends at its last arrival"
+            );
+            assert_eq!(
+                fields(intake.read(&three, page.position(), 2)),
+                Ok((vec![arrival(3)], position(3))),
+                "a read resumed at a bounded read's position returns the rest"
+            );
+
+            let start = position(2);
+            assert_eq!(
+                Batch::new(start, Vec::new())
+                    .map(|batch| (batch.arrivals().to_vec(), batch.position())),
+                Some((Vec::new(), start)),
+                "an empty batch keeps its start"
+            );
+            assert_eq!(
+                Batch::new(
+                    start,
+                    vec![(position(4), arrival(1)), (position(9), arrival(2))]
+                )
+                .map(|batch| (batch.arrivals().to_vec(), batch.position())),
+                Some((vec![arrival(1), arrival(2)], position(9))),
+                "a batch with rising positions ends at its last arrival, gaps allowed"
+            );
+            for entries in [
+                vec![(start, arrival(1))],
+                vec![(Position::START, arrival(1))],
+                vec![(position(3), arrival(1)), (position(3), arrival(2))],
+                vec![(position(5), arrival(1)), (position(4), arrival(2))],
+            ] {
+                assert_eq!(
+                    Batch::new(start, entries),
+                    None,
+                    "a batch refuses a position at or below its start or below the one before"
+                );
+            }
         }
     }
 
