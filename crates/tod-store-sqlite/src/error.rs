@@ -1,7 +1,7 @@
 use std::fmt;
 
 /// The class of an engine error, from the engine's primary result code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
     /// The engine reported a busy or locked store (primary codes 5 and 6).
     Busy,
@@ -18,7 +18,7 @@ pub enum ErrorClass {
 impl ErrorClass {
     /// Reads the class from the code's low byte, so an extended code takes the class of its primary code.
     #[must_use]
-    pub const fn of_code(code: i32) -> Self {
+    pub(crate) const fn of_code(code: i32) -> Self {
         match code & 0xff {
             5 | 6 => Self::Busy,
             13 => Self::Full,
@@ -43,7 +43,7 @@ impl fmt::Display for ErrorClass {
 
 /// Why `create`, `open` or `from_connection` returned no handle.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
     /// `create` received an existing path.
     PathExists,
@@ -61,7 +61,6 @@ pub enum OpenError {
         /// The application id the file holds; 0 where it holds none.
         found: i64,
     },
-    /// The file's `user_version` is 0.
     NoLayout,
     /// The file's layout number is above this binary's highest.
     NewerLayout {
@@ -91,10 +90,7 @@ pub enum OpenError {
 impl OpenError {
     pub(crate) fn engine(step: &'static str) -> impl Fn(rusqlite::Error) -> Self {
         move |error| {
-            let code = match &error {
-                rusqlite::Error::SqliteFailure(failure, _) => failure.extended_code,
-                _ => 0,
-            };
+            let code = extended_code(&error);
             match ErrorClass::of_code(code) {
                 ErrorClass::Corrupt => Self::Damaged { code },
                 class => Self::Failed { step, class, code },
@@ -155,3 +151,11 @@ impl fmt::Display for OpenError {
 }
 
 impl std::error::Error for OpenError {}
+
+/// The engine's extended result code, or 0 for an error the wrapper raised.
+pub(crate) fn extended_code(error: &rusqlite::Error) -> i32 {
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _) => failure.extended_code,
+        _ => 0,
+    }
+}

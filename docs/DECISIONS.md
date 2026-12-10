@@ -306,8 +306,10 @@ read-write without the engine's create flag, so `open` never creates and a damag
 mistaken for an empty store. `from_connection(connection, clock)` runs the same checks on a connection the
 caller opened, which lets a test reach the engine's hooks and page limit with no test feature in `src/`. All
 three constructors return `OpenError`, one variant for each reason, checked in this order: no regular store
-file and a group or other mode bit (by `open` itself, before the engine opens the file); a damaged file or no
-database; a foreign or absent application id; no layout (`user_version` 0); a layout above the binary's; a
+file and a group or other mode bit on the directory, the store file, or its log or shared-memory file where
+one exists (by `open` itself, before the engine opens the file); a damaged file or no database; a foreign or
+absent application id; no layout (`user_version` 0, or a negative value, which names no layout); a layout
+above the binary's; a
 journal mode other than the write-ahead log; a schema that differs from the layout's own; a missing `meta`
 row or one whose layout differs from `user_version`. One variant each covers a path that exists (`create`)
 and a connection inside a transaction, and one covers any other engine or filesystem error, with its class
@@ -323,7 +325,9 @@ They equal the boundaries the specification measured on SQLite 3.40.0. The schem
 `(type, name, tbl_name, sql)` of the schema table, in `(type, name)` order, with a scratch in-memory build of
 the layout steps up to the store's own layout number, so a store that holds a statistics table is refused,
 and the adapter runs no `ANALYZE`, `PRAGMA optimize` or `VACUUM`. The checks read the header, the schema
-table and one row, so the work of `open` stays the same as history grows.
+table and one row, so the work of `open` stays the same as history grows. They run in one read transaction, so
+they judge one committed state of the file, and `from_connection` sets `synchronous=FULL` before them, so a
+log that a refused connection folds into the file at close is synced as any checkpoint is.
 
 ### What a refusal leaves unchanged
 
@@ -344,7 +348,10 @@ that fails leaves the schema, `user_version` and the `meta` row as they were. A 
 layout is above its own. A landed step's text is never edited, and a step only adds a table, a column or an
 index; a later projection arrives as an added column, a partial index and a bounded backfill outside `open`.
 The runner takes its step list as a parameter, so a unit test passes a second step of its own and the crate
-gains no public item for it.
+gains no public item for it. Where two processes open one older store at once, both may find steps pending;
+the second to take the write lock runs a step whose table or column exists, the step fails and rolls back,
+its `open` returns `Failed`, and its next `open` finds the store moved. No store of this layout has a pending
+step, so the first layout step that a later binary adds owns any finer rule.
 
 ### The store's clock
 
@@ -362,8 +369,10 @@ Every process that opens a store runs on the host that holds its files, on a loc
 write-ahead log needs memory shared between the processes. Only the engine compiled into the workspace opens
 a live store, so no second engine version or build of other options reads or writes the file while a Tod
 process holds it. A store directory has mode 0700 and each file in it 0600 whatever the process's umask:
-`create` sets both modes explicitly, and the engine gives its log and shared-memory files the mode of the
-store file.
+`create` sets both modes explicitly, syncs the empty store file before the engine opens it, and the engine
+gives its log and shared-memory files the mode of the store file. `create` names the store directory's
+parent by its path twice, once to make the directory and once to sync it; the caller keeps that path in
+place for the length of the call.
 
 ## Measures
 

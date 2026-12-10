@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{FILE_NAME, HostClock, OpenError, SqliteStore, layout, system_clock};
+use super::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, layout, system_clock};
 
 const SECOND_STEP: &str = "ALTER TABLE record ADD COLUMN later BLOB;
 CREATE INDEX record_later ON record (later) WHERE later IS NOT NULL;";
@@ -23,6 +23,10 @@ fn fresh(name: &str) -> PathBuf {
     }
     fs::create_dir_all(&dir).expect("make the test's directory");
     dir.join("store")
+}
+
+fn remove(dir: &std::path::Path) {
+    fs::remove_dir_all(dir).expect("remove the test's directory");
 }
 
 fn clock() -> HostClock {
@@ -103,6 +107,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
         SqliteStore::open(&dir, clock()).expect_err("the shorter step list"),
         OpenError::NewerLayout { found: 2, known: 1 }
     );
+    remove(dir.parent().expect("the test's directory"));
 }
 
 #[test]
@@ -112,13 +117,17 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     let steps = [layout::STEPS[0], SECOND_STEP, FAILING_STEP];
     assert!(matches!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps),
-        Err(OpenError::Failed { .. })
+        Err(OpenError::Failed {
+            step: "run the pending layout steps",
+            ..
+        })
     ));
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 1");
+    remove(dir.parent().expect("the test's directory"));
 }
 
 #[test]
@@ -136,6 +145,9 @@ fn a_lowered_synchronous_setting_reads_back_full() {
         .query_row("PRAGMA synchronous", [], |row| row.get(0))
         .expect("read synchronous");
     assert_eq!(level, 2);
+    drop(inner);
+    drop(store);
+    remove(dir.parent().expect("the test's directory"));
 }
 
 #[test]
@@ -157,4 +169,38 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
         .expect("set a short timeout");
     let handed = SqliteStore::from_connection(connection, clock()).expect("from_connection");
     assert_eq!(timeout(&handed), 30);
+    drop((opened, handed));
+    remove(dir.parent().expect("the test's directory"));
+}
+
+#[test]
+fn an_engine_code_takes_the_class_of_its_primary_code() {
+    for (codes, class) in [
+        (&[5, 6, 261, 517][..], ErrorClass::Busy),
+        (&[13][..], ErrorClass::Full),
+        (&[10, 266, 3338][..], ErrorClass::Io),
+        (&[11, 267, 26][..], ErrorClass::Corrupt),
+        (&[0, 1, 19, 2067][..], ErrorClass::Other),
+    ] {
+        for &code in codes {
+            assert_eq!(ErrorClass::of_code(code), class, "code {code}");
+        }
+    }
+    let engine = |code| {
+        OpenError::engine("a step")(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            Some("an engine message".to_owned()),
+        ))
+    };
+    assert_eq!(engine(26), OpenError::Damaged { code: 26 });
+    assert_eq!(engine(267), OpenError::Damaged { code: 267 });
+    assert_eq!(
+        engine(517),
+        OpenError::Failed {
+            step: "a step",
+            class: ErrorClass::Busy,
+            code: 517
+        }
+    );
+    assert!(!engine(10).to_string().contains("an engine message"));
 }

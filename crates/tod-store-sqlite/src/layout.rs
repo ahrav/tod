@@ -61,8 +61,7 @@ pub(crate) fn run(connection: &Connection, steps: &[&str], from: usize) -> rusql
 }
 
 fn run_inside(connection: &Connection, steps: &[&str], from: usize) -> rusqlite::Result<()> {
-    let layout = i64::try_from(steps.len())
-        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+    let layout = number(steps)?;
     if from == 0 {
         connection.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}"))?;
     }
@@ -79,4 +78,9 @@ fn run_inside(connection: &Connection, steps: &[&str], from: usize) -> rusqlite:
     }
     connection.execute_batch(&format!("PRAGMA user_version = {layout}"))?;
     connection.execute_batch("COMMIT")
+}
+
+/// The layout number that `steps` reach.
+pub(crate) fn number(steps: &[&str]) -> rusqlite::Result<i64> {
+    i64::try_from(steps.len()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
 }
