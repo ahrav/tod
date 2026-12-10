@@ -689,6 +689,27 @@ reads. The two key-order rules take their expected values from `index_entries`, 
 read, the summary and settling state their expected values directly, so an error in the function itself fails
 the suite.
 
+Cases a probe of planted defects added to the eleven rules, each because a faulty store passed without it. The
+delivery read and the summary miss a text that differs from a stored one by a leading space, a trailing NUL, an
+accent written as two characters, or the last byte of a text of 256 bytes with a NUL inside; the delivery read
+also misses an id with source and key exchanged, an id that lacks a text's last character, and an id that joins
+to a stored id's text around any one character of a stored source. A stored delivery key read as a source has a
+count of 0. Once the least key of a delivery id takes another id, the next key is returned. The summary counts
+two pending events of one delivery id, keeps a least `created_at` of 0, stays as it was after a refused put that
+would lower its time, and counts 1,001 pending events of one source with the least time on the greatest key,
+so a summary that reads one page of 1,000 fails. The count follows the first function's scan of more than 1,000
+subjects. Events of the delivery, summary and correlation fixtures carry a task, subjects and a scope of their
+own, and waits of the task fixture a scope of their own, since `index_entries` reads none of those fields, and
+one candidate of each paged fixture carries an id of millisecond 0. Each paged
+fixture holds nonmatching rows whose task or key holds the wanted id's bytes. After each walk the read holds
+exactly the records that were not settled. A wait put `Open` again from each settled state joins its read. A
+change of indexed values is read in both directions between the two handles, and a handle whose last commit was
+refused reads a later commit of the other handle. The stopped handle also refuses a transaction of one fence.
+The unit cases refuse a page limit and a summary count that are valid only in their low 8 or 32 bits, and take
+`index_entries` of an event and a wait with every optional field set. Each case added to the suite has a fault
+control in the port file's test module, and each rule of the function has one that fails when the rule is left
+out.
+
 ### A store keeps only the schema version its binary knows
 
 This entry replaces one sentence of "The suite's fixtures hold what a lossy store would change": its words that
