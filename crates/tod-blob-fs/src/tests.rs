@@ -326,7 +326,14 @@ fn adopt_turns_off_uncommitted_reads_on_a_shared_cache() {
         rusqlite::params![&hash.as_bytes()[..], &b"uncommitted"[..]],
     )
     .expect("stage the peer's row");
-    assert_ne!(store.get(at, &hash), Ok(Some(b"uncommitted".to_vec())));
+    let locked = store
+        .get(at, &hash)
+        .expect_err("a read the peer's write locks out answers neither bytes nor none");
+    assert_eq!(locked.kind(), PortErrorKind::Unavailable, "{locked}");
+    assert_eq!(
+        locked.detail(),
+        "read the payload failed: busy error, code 262"
+    );
     assert_eq!(store.fault(), None, "a locked read quarantines nothing");
     let locked = store
         .put(at, b"uncommitted")
@@ -464,6 +471,16 @@ fn a_busy_begin_leaves_the_handle_usable_and_a_repeat_takes_no_lock() {
         store.put(at, b"stored"),
         Ok(ContentHash::of(b"stored")),
         "a repeat takes no write lock"
+    );
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"stored")),
+        Ok(Some(b"stored".to_vec())),
+        "a get answers while another connection holds the write lock"
+    );
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"fresh")),
+        Ok(None),
+        "a get of an absent hash answers none while another connection holds the write lock"
     );
     let error = store
         .put(at, b"fresh")
@@ -885,5 +902,25 @@ fn a_locked_upsert_after_the_write_began_quarantines_the_handle() {
     drop(statement);
     drop((store, peer));
     assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
+    fs::remove_dir_all(&dir).expect("remove the test's directory");
+}
+
+#[test]
+fn the_log_of_an_open_compartment_stays_near_the_engines_checkpoint_threshold() {
+    const MIB: usize = 1 << 20;
+    let at = compartment(26);
+    let (dir, root) = stored("the_log_of_an_open_compartment", at, b"warm");
+    let store = open(&root);
+    let log = crate::file::sidecar(&store.path(at), "-wal");
+    for fill in 1..=4_u8 {
+        let bytes = vec![fill; MIB];
+        assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)));
+    }
+    let len = fs::metadata(&log).expect("stat the open log").len();
+    assert!(
+        len > MIB as u64 && len < 2 * MIB as u64,
+        "after four puts of 1 MiB the open log holds {len} bytes: the engine's automatic checkpoint lets each commit start the log again"
+    );
+    drop(store);
     fs::remove_dir_all(&dir).expect("remove the test's directory");
 }
