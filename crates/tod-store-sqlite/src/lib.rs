@@ -229,8 +229,9 @@ impl SqliteStore {
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
     /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes. commentlint: allow(JUDGE)
-    /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, and where the main file, commentlint: allow(JUDGE)
-    /// beside an absent or empty log, is shorter than its page count times its page size. commentlint: allow(JUDGE)
+    /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length commentlint: allow(JUDGE)
+    /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its commentlint: allow(JUDGE)
+    /// page count times its page size. commentlint: allow(JUDGE)
     /// Then the first reason that holds from `ApplicationId` to `Meta`, in `OpenError`'s order. commentlint: allow(JUDGE)
     /// `Failed` for any other engine or filesystem error, with "read the store file's metadata" where the main
     /// file's metadata reads with an error before the first read.
@@ -520,8 +521,9 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
 }
 
 /// A log reads as absent on `NotFound` alone, and any other error on its metadata is refused at the check's step.
-/// Where the log beside it is absent or empty, the main file holds every page of the store, so a length short
-/// of the page count shows a file that lost its tail; the engine counts a part page at the end as a page.
+/// A killed process leaves the main file in whole pages, so a length inside a page is damage, with or without a
+/// log beside it. Where the log is absent or empty, the main file holds every page of the store, so a length
+/// short of the page count shows a file that lost its tail; the engine counts a part page at the end as a page.
 fn check_length(connection: &Connection, main: &Path) -> Result<(), OpenError> {
     const STEP: &str = "check the store file's length";
     if main.as_os_str().is_empty() {
@@ -532,16 +534,20 @@ fn check_length(connection: &Connection, main: &Path) -> Result<(), OpenError> {
         Err(error) if error.kind() == ErrorKind::NotFound => 0,
         Err(error) => return Err(OpenError::io(STEP)(error)),
     };
-    if log > 0 {
-        return Ok(());
-    }
     let found = fs::symlink_metadata(main).map_err(OpenError::io(STEP))?;
     let page = |sql| scalar::<i64>(connection, sql, STEP).map(|n| u64::try_from(n).unwrap_or(0));
     let size = page("PRAGMA main.page_size")?;
-    if found.len() < size.saturating_mul(page("PRAGMA main.page_count")?) {
-        return Err(OpenError::Damaged { code: CORRUPT });
+    let whole = found.len().checked_rem(size) == Some(0);
+    if whole && (log > 0 || found.len() >= size.saturating_mul(page("PRAGMA main.page_count")?)) {
+        return Ok(());
     }
-    Ok(())
+    if log > 0 {
+        // The close checkpoint would truncate the file up to the log's page count, filling the cut with zeros.
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(OpenError::engine(STEP))?;
+    }
+    Err(OpenError::Damaged { code: CORRUPT })
 }
 
 /// The engine opens a write-protected file read-only under the read-write flag.

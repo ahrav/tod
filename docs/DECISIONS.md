@@ -550,6 +550,18 @@ absent on `NotFound` alone and refuses any other error on the log's metadata as 
 file's length", where the earlier entry read every error as an absent log. Both checks return for an empty
 path (a temporary or in-memory database, and the recheck after the pending steps) before any `lstat`.
 
+A length inside a page is damage, with or without a log. The length check refuses as `Damaged` with the
+corrupt code a main file whose length is no whole number of pages, on both constructors and under the write
+lock before the pending steps, where the earlier entry stood aside beside any non-empty log. The reason is
+this increment's fault model, a killed process: the engine writes the main file in whole pages, so a length
+inside a page is damage, and a rule that asks the log to supply the cut page would read the log's frames
+before the engine has checked them. Beside an absent or empty log the check still refuses a whole-page file
+shorter than its page count; beside a non-empty log a whole-page file shorter than its page count opens, since
+the log holds the pages past its end. A refusal of a cut beside a non-empty log turns off the close
+checkpoint, since that checkpoint would truncate the file up to the log's page count and fill the cut with
+zeros, so the next open finds the same cut; a test shows the cut and its refusal standing on a second open.
+The deploy increment looks at this rule again under power loss, where a torn write can leave a part page.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

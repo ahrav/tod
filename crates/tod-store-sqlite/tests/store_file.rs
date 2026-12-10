@@ -1814,6 +1814,62 @@ fn place_log(dir: &Path, log: &[u8]) {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
 }
 
+/// A copy of `store` beside `log`, with the store file cut by `cut` bytes.
+fn store_beside_log(dir: &Path, store: &[u8], cut: usize, log: &[u8]) {
+    owner_store(dir, &store[..store.len() - cut]);
+    place_log(dir, log);
+}
+
+#[test]
+fn a_store_file_cut_inside_a_page_is_damaged_beside_a_log() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let parent = fresh("cut-beside-log");
+    let base = marked_store(&parent, "base", 200);
+    let source = parent.join("source");
+    owner_store(&source, &base);
+    let writer = Connection::open(source.join(FILE_NAME)).expect("open a writer");
+    writer
+        .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .expect("keep the log at close");
+    writer
+        .execute("UPDATE meta SET clock_mark = 778", [])
+        .expect("commit the mark to the log");
+    drop(writer);
+    let committed = fs::read(source.join(format!("{FILE_NAME}-wal"))).expect("read the log");
+    assert_eq!(commit_frames(&committed), 1, "the log holds one commit");
+    assert_eq!(
+        fs::read(source.join(FILE_NAME)).expect("read the store"),
+        base,
+        "the store file stands as it was closed"
+    );
+    for adopt in [false, true] {
+        let control = parent.join(format!("whole-{adopt}"));
+        store_beside_log(&control, &base, 0, &committed);
+        let store = adopt_or_open(&control, adopt, lagging()).expect("a whole store opens");
+        assert_eq!(store.now().expect("a reading").as_millis(), 778);
+        drop(store);
+        for (name, log) in [("junk", vec![7_u8; 4096]), ("committed", committed.clone())] {
+            for cut in [1, 8] {
+                let dir = parent.join(format!("{name}-{cut}-{adopt}"));
+                store_beside_log(&dir, &base, cut, &log);
+                for again in [adopt, false] {
+                    assert_eq!(
+                        adopt_or_open(&dir, again, lagging()).expect_err("a cut inside a page"),
+                        OpenError::Damaged { code: 11 },
+                        "{name} log, less {cut} bytes, adopted: {again}"
+                    );
+                }
+                let length = fs::symlink_metadata(dir.join(FILE_NAME))
+                    .expect("stat")
+                    .len();
+                assert_eq!(length, (base.len() - cut) as u64, "the cut stays");
+            }
+        }
+    }
+    remove(&parent);
+}
+
 #[test]
 fn from_connection_keeps_a_log_beside_a_store_file_of_0_or_1_byte() {
     let parent = fresh("tiny-log");
