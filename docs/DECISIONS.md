@@ -871,7 +871,11 @@ file, and of two processes that build one compartment at once each writes into t
 published. A rename would replace a name: the second builder's rename would unlink the file the first builder
 already writes into, and the first builder's rows would be lost, which the acceptance case of two processes
 shows. A filesystem or engine error while building that is no failed sync returns `Unavailable`, removes the
-private file where it can and leaves the handle usable; a failed sync of the file or of the root, and a sync
+private file where it can and leaves the handle usable. A failed building also removes the log, the index and
+the journal beside its private name where it can: under a file size limit the engine left the log and the
+index when the layout's write failed, and each further attempt left two more entries in the root, which
+nothing sweeps in this increment. The names are the builder's own, since it made the private name new and
+found no engine file beside it. A failed sync of the file or of the root, and a sync
 failure the engine reports while it writes the private file (its extended codes for a failed file or directory
 sync), return `Unavailable` and quarantine the handle.
 

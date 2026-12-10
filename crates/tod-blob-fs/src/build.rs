@@ -9,7 +9,7 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::records::CompartmentId;
 
 use crate::error::{Failure, Fault};
-use crate::file::{APPLICATION_ID, LAYOUT, open_file, orphaned, sidecar};
+use crate::file::{APPLICATION_ID, ENGINE_FILES, LAYOUT, open_file, orphaned, sidecar};
 use crate::root::OWNER_FILE;
 use crate::{FsBlobStore, hex};
 
@@ -50,6 +50,11 @@ impl FsBlobStore {
             }
         });
         let removed = fs::remove_file(&private);
+        if built.is_err() {
+            for suffix in ENGINE_FILES {
+                let _ = fs::remove_file(sidecar(&private, suffix));
+            }
+        }
         built?;
         removed.map_err(|error| Fault::io("remove the private name", &error).usable())
     }

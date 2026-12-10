@@ -22,7 +22,7 @@ CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment BLOB NOT N
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The engine files beside a compartment's file: the log, its shared-memory index and a rollback journal.
-const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+pub(crate) const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// The longest expected schema cell is the `blob` table definition, so a cell longer than `CELL_BOUND`
 /// indicates a schema mismatch.
 const CELL_BOUND: usize = 1024;

@@ -245,7 +245,34 @@ mod acceptance {
 
             impl Running {
                 fn start(case: &str, role: &str, stdin: Stdio) -> Self {
-                    let child = Command::new(std::env::current_exe().expect("the test binary"))
+                    let binary = Command::new(std::env::current_exe().expect("the test binary"));
+                    Self::spawn(binary, case, role, stdin).expect("start a child process")
+                }
+
+                /// The shell ignores the file size signal and sets the limit before it runs the test
+                /// binary, so a write that would pass the limit fails in the child with an error.
+                fn start_under_a_file_size_limit(
+                    case: &str,
+                    role: &str,
+                    blocks: u32,
+                ) -> std::io::Result<Self> {
+                    let mut shell = Command::new("sh");
+                    shell
+                        .arg("-c")
+                        .arg(format!(
+                            "trap '' XFSZ; ulimit -f {blocks}; exec \"$0\" \"$@\""
+                        ))
+                        .arg(std::env::current_exe().expect("the test binary"));
+                    Self::spawn(shell, case, role, Stdio::null())
+                }
+
+                fn spawn(
+                    mut command: Command,
+                    case: &str,
+                    role: &str,
+                    stdin: Stdio,
+                ) -> std::io::Result<Self> {
+                    let child = command
                         .args(["--exact", &format!("{MODULE}::{case}"), "--nocapture"])
                         .arg("--test-threads=1")
                         .env(ROLE, role)
@@ -253,12 +280,11 @@ mod acceptance {
                         .stdin(stdin)
                         .stdout(Stdio::piped())
                         .stderr(Stdio::inherit())
-                        .spawn()
-                        .expect("start a child process");
-                    Self {
+                        .spawn()?;
+                    Ok(Self {
                         child,
                         what: format!("{case}, role {role}"),
-                    }
+                    })
                 }
 
                 fn protocol(&mut self) -> Protocol {
@@ -2354,6 +2380,73 @@ mod acceptance {
                 for compartment in [home, fresh] {
                     assert_eq!(rows(&root, compartment), model_rows([&bytes]));
                 }
+                fs::remove_dir_all(&dir).expect("remove the case's directory");
+            }
+
+            #[test]
+            fn a_failed_building_removes_its_files() {
+                const CASE: &str = "a_failed_building_removes_its_files";
+                const UNBOUND: i32 = 4;
+                let mut draws = Draws::new(15);
+                let [home] = draws.compartments::<1>();
+                let len = draws.within(16, 256);
+                let bytes = draws.bytes(len);
+                let hash = hash_of(&bytes);
+                let dir = case_dir(CASE);
+                let root = dir.join("root");
+                if role().as_deref() == Some("limited") {
+                    let control = dir.join("control");
+                    let unbound = fs::write(&control, vec![0; 1 << 16]).is_ok();
+                    fs::remove_file(&control).expect("remove the control file");
+                    if unbound {
+                        std::process::exit(UNBOUND);
+                    }
+                    let store = open(&root);
+                    for attempt in 0..2 {
+                        let failed = store
+                            .put(home, &bytes)
+                            .expect_err("the engine's files pass the file size limit");
+                        assert_eq!(failed.kind(), PortErrorKind::Unavailable, "{failed}");
+                        assert!(failed.detail().contains(" failed: "), "{failed}");
+                        assert_no_path(failed.detail(), &dir);
+                        assert_eq!(
+                            store.fault(),
+                            None,
+                            "attempt {attempt}: a failed building quarantines nothing"
+                        );
+                    }
+                    assert_eq!(store.get(home, &hash), Ok(None));
+                    return;
+                }
+                let dir = fresh_case(CASE);
+                drop(create(&root));
+                let Ok(mut running) = Running::start_under_a_file_size_limit(CASE, "limited", 16)
+                else {
+                    eprintln!(
+                        "{CASE}: no shell starts the child, so the case plants no failed building"
+                    );
+                    fs::remove_dir_all(&dir).expect("remove the case's directory");
+                    return;
+                };
+                let protocol = running.protocol();
+                let status = running.wait();
+                protocol.finish();
+                if status.code() == Some(UNBOUND) {
+                    eprintln!(
+                        "{CASE}: the child writes past its file size limit, so the case plants no failed building"
+                    );
+                    fs::remove_dir_all(&dir).expect("remove the case's directory");
+                    return;
+                }
+                assert!(status.success(), "{}: the child succeeds", running.what);
+                let found: Vec<String> = files(&root).into_iter().map(|entry| entry.name).collect();
+                assert_eq!(
+                    found,
+                    [MARKER],
+                    "a failed building leaves no private file and no engine file beside one"
+                );
+                assert_eq!(open(&root).put(home, &bytes), Ok(hash));
+                assert_eq!(rows(&root, home), model_rows([&bytes]));
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
         }
