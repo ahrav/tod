@@ -1,4 +1,6 @@
 //! `VersionControl` reads one change under review: its repository, the commit it proposes and its reviews.
+//!
+//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -73,7 +75,7 @@ impl VersionControl for InMemoryVersionControl {
 }
 
 /// The suite panics at the first broken rule. The port holds `prepared`, and `unknown` is a key it does not
-/// hold.
+/// hold. A read consumes nothing, so the prepared change reads back again after the unknown key.
 pub fn conformance(version_control: &dyn VersionControl, prepared: &Change, unknown: &ChangeKey) {
     assert_eq!(
         version_control.change(&prepared.key),
@@ -84,5 +86,10 @@ pub fn conformance(version_control: &dyn VersionControl, prepared: &Change, unkn
         version_control.change(unknown),
         Ok(None),
         "an unknown key gives none"
+    );
+    assert_eq!(
+        version_control.change(&prepared.key),
+        Ok(Some(prepared.clone())),
+        "a prepared change reads back again"
     );
 }

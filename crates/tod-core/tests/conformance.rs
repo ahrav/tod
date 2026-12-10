@@ -59,14 +59,24 @@ mod conformance {
     }
 
     mod compute {
-        use tod_core::ports::compute::{InMemoryCompute, conformance};
-        use tod_core::records::Timestamp;
+        use tod_core::ports::compute::{Compute, InMemoryCompute, Instance, conformance};
+        use tod_core::records::{TaskId, Timestamp};
 
         #[test]
         fn in_memory() {
             let compute = InMemoryCompute::default();
-            conformance(&compute, Timestamp::from_millis(60_000), 1);
-            conformance(&compute, Timestamp::from_millis(60_000), 2);
+            let until = Timestamp::from_millis(60_000);
+            let [a, b, c, d] = [1, 2, 3, 4].map(|n| {
+                TaskId::mint(Timestamp::from_millis(5), n).expect("a time inside the id range")
+            });
+            let first = compute.provision(a, until).expect("provision answers");
+            assert_eq!(first, Instance::new(1), "handles are numbered from 1");
+            assert_eq!(compute.release(first), Ok(()), "release answers");
+            let next = compute.provision(a, until).expect("provision answers");
+            assert_eq!(next, Instance::new(2), "a released handle is not reused");
+            assert_eq!(compute.release(next), Ok(()), "release answers");
+            conformance(&compute, [a, b], until);
+            conformance(&compute, [c, d], until);
         }
     }
 
@@ -328,12 +338,11 @@ mod conformance {
                 )
             };
             bundles.prepare(bundle("bundle-1", 1));
+            bundles.prepare(bundle("bundle-2", 5));
             bundles.prepare(bundle("bundle-1", 63));
-            conformance(
-                &bundles,
-                &bundle("bundle-1", 63),
-                &BundleKey::new("bundle-2"),
-            );
+            let unknown = BundleKey::new("bundle-3");
+            conformance(&bundles, &bundle("bundle-1", 63), &unknown);
+            conformance(&bundles, &bundle("bundle-2", 5), &unknown);
         }
     }
 
@@ -600,13 +609,41 @@ mod conformance {
     }
 
     mod memory {
-        use tod_core::ports::memory::{InMemoryMemory, conformance};
+        use tod_core::ports::memory::{InMemoryMemory, Memory, conformance};
+        use tod_core::records::{
+            Claim, ClaimId, CompartmentId, RunId, ScopeId, Statement, SubjectId, Timestamp,
+        };
 
         #[test]
         fn in_memory() {
             let memory = InMemoryMemory::default();
             conformance(&memory, 1);
             conformance(&memory, 2);
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let scope = ScopeId::mint(at, 1).expect(mint);
+            let subject = SubjectId::mint(at, 1).expect(mint);
+            let claims = [9, 3].map(|n| {
+                Claim::new(
+                    ClaimId::mint(at, n).expect(mint),
+                    subject,
+                    Statement::new("an ordered claim").expect("a valid statement"),
+                    RunId::mint(at, 1).expect(mint),
+                    false,
+                    scope,
+                    CompartmentId::of(scope),
+                    at,
+                )
+            });
+            for claim in &claims {
+                assert_eq!(memory.remember(claim), Ok(()), "remember answers");
+            }
+            let [later, earlier] = claims;
+            assert_eq!(
+                memory.recall(CompartmentId::of(scope), subject),
+                Ok(vec![earlier, later]),
+                "claims are recalled in id order"
+            );
         }
     }
 
@@ -1023,13 +1060,28 @@ mod conformance {
     }
 
     mod search {
-        use tod_core::ports::search::{InMemorySearch, conformance};
+        use tod_core::ports::search::{InMemorySearch, Search, conformance};
+        use tod_core::records::{CompartmentId, Key, ScopeId, SubjectId, Timestamp};
 
         #[test]
         fn in_memory() {
             let search = InMemorySearch::default();
             conformance(&search, 1);
             conformance(&search, 2);
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let compartment = CompartmentId::of(ScopeId::mint(at, 1).expect(mint));
+            let [later, earlier] =
+                [9, 3].map(|n| Key::Subject(SubjectId::mint(at, n).expect(mint)));
+            for key in [&later, &earlier] {
+                let indexed = search.index(compartment, key.clone(), "an ordered text");
+                assert_eq!(indexed, Ok(()), "index answers");
+            }
+            assert_eq!(
+                search.query(compartment, "ordered", 8),
+                Ok(vec![earlier, later]),
+                "a query gives keys in key order"
+            );
         }
     }
 
@@ -1041,13 +1093,16 @@ mod conformance {
         fn in_memory() {
             let secrets = InMemorySecrets::default();
             let at = Timestamp::from_millis(5);
-            let [scope, other] =
-                [1, 2].map(|n| ScopeId::mint(at, n).expect("a time inside the id range"));
+            let [scope, other, third] =
+                [1, 2, 3].map(|n| ScopeId::mint(at, n).expect("a time inside the id range"));
             let secret = Secret::new(b"s3cret\0".to_vec());
+            let peer = Secret::new(b"s3cret\0 of a third scope".to_vec());
             secrets.set(scope, "token", Secret::new(b"first".to_vec()));
             secrets.set(scope, "token", secret.clone());
+            secrets.set(third, "token", peer.clone());
             secrets.set(other, "other-token", Secret::new(b"other".to_vec()));
-            conformance(&secrets, scope, "token", &secret, other);
+            conformance(&secrets, scope, ["token", "other-token"], &secret, other);
+            conformance(&secrets, third, ["token", "other-token"], &peer, other);
             assert_eq!(
                 format!("{secret:?}"),
                 "Secret(..)",
@@ -1057,13 +1112,25 @@ mod conformance {
     }
 
     mod task_engine {
-        use tod_core::ports::task_engine::{InMemoryTaskEngine, conformance};
+        use tod_core::ports::task_engine::{InMemoryTaskEngine, TaskEngine, conformance};
+        use tod_core::records::{FencingToken, TaskId, Timestamp, WorkerId};
 
         #[test]
         fn in_memory() {
             let engine = InMemoryTaskEngine::default();
-            conformance(&engine, 1);
-            conformance(&engine, 2);
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let [first, second, third] = [1, 2, 3].map(|n| TaskId::mint(at, n).expect(mint));
+            conformance(&engine, first, 1);
+            conformance(&engine, second, 2);
+            let worker = WorkerId::mint(at, 1).expect(mint);
+            for _ in 0..2 {
+                assert_eq!(
+                    engine.claim(third, worker),
+                    Ok(FencingToken::new(1)),
+                    "the holder's claims return token 1"
+                );
+            }
         }
     }
 
@@ -1074,13 +1141,16 @@ mod conformance {
         fn in_memory() {
             let tracker = InMemoryTracker::default();
             let item = |key: &str, state: &str| {
-                let labels = vec!["bug".to_owned(), "triaged".to_owned()];
-                let comments = vec!["first comment".to_owned(), "second comment".to_owned()];
+                let labels = vec!["triaged".to_owned(), "bug".to_owned()];
+                let comments = vec!["please retest".to_owned(), "fixed in review".to_owned()];
                 Item::new(ItemKey::new(key), state.to_owned(), labels, comments)
             };
             tracker.prepare(item("item-1", "open"));
+            tracker.prepare(item("item-2", "open"));
             tracker.prepare(item("item-1", "closed"));
-            conformance(&tracker, &item("item-1", "closed"), &ItemKey::new("item-2"));
+            let unknown = ItemKey::new("item-3");
+            conformance(&tracker, &item("item-1", "closed"), &unknown);
+            conformance(&tracker, &item("item-2", "open"), &unknown);
         }
     }
 
@@ -1095,24 +1165,26 @@ mod conformance {
             let version_control = InMemoryVersionControl::default();
             let change = |key: &str, commit: &str| {
                 let commit = CommitId::new(commit).expect("a valid commit");
-                let reviews = vec!["approve".to_owned(), "request changes".to_owned()];
+                let reviews = vec!["request changes".to_owned(), "approve".to_owned()];
                 Change::new(ChangeKey::new(key), "kernel".to_owned(), commit, reviews)
             };
             version_control.prepare(change("change-1", "c0ffee"));
+            version_control.prepare(change("change-2", "facade"));
             version_control.prepare(change("change-1", "decade"));
-            let unknown = ChangeKey::new("change-2");
+            let unknown = ChangeKey::new("change-3");
             conformance(&version_control, &change("change-1", "decade"), &unknown);
+            conformance(&version_control, &change("change-2", "facade"), &unknown);
         }
     }
 
     mod work_queue {
-        use tod_core::ports::work_queue::{InMemoryWorkQueue, conformance};
+        use tod_core::ports::work_queue::{InMemoryWorkQueue, WorkQueue, conformance};
         use tod_core::records::{TaskId, Timestamp};
 
         #[test]
         fn in_memory() {
             let queue = InMemoryWorkQueue::default();
-            conformance(&queue, &[]);
+            assert_eq!(queue.next(), Ok(None), "a new queue holds no task");
             let tasks = [9, 3, 5].map(|n| {
                 TaskId::mint(Timestamp::from_millis(n), 0).expect("a time inside the id range")
             });
@@ -1120,6 +1192,18 @@ mod conformance {
                 queue.push(*task);
             }
             conformance(&queue, &tasks);
+            queue.push(tasks[0]);
+            conformance(&queue, &tasks[..1]);
+            for task in tasks.iter().chain(&tasks[..1]) {
+                queue.push(*task);
+            }
+            let drawn: Vec<_> = (0..4).map(|_| queue.next()).collect();
+            let [nine, three, five] = tasks.map(|task| Ok(Some(task)));
+            assert_eq!(
+                drawn,
+                vec![three, five, nine, Ok(None)],
+                "tasks come out in id order, each once"
+            );
         }
     }
 }

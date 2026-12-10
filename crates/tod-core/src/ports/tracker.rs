@@ -1,4 +1,6 @@
 //! `Tracker` reads one item of a work tracker: its state, its labels and its comments.
+//!
+//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -71,7 +73,7 @@ impl Tracker for InMemoryTracker {
 }
 
 /// The suite panics at the first broken rule. The tracker holds `prepared`, and `unknown` is a key it does not
-/// hold.
+/// hold. A read consumes nothing, so the prepared item reads back again after the unknown key.
 pub fn conformance(tracker: &dyn Tracker, prepared: &Item, unknown: &ItemKey) {
     assert_eq!(
         tracker.item(&prepared.key),
@@ -79,4 +81,9 @@ pub fn conformance(tracker: &dyn Tracker, prepared: &Item, unknown: &ItemKey) {
         "a prepared item reads back whole"
     );
     assert_eq!(tracker.item(unknown), Ok(None), "an unknown key gives none");
+    assert_eq!(
+        tracker.item(&prepared.key),
+        Ok(Some(prepared.clone())),
+        "a prepared item reads back again"
+    );
 }

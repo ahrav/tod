@@ -1,5 +1,7 @@
-//! `ModelAccess` submits a request to a model under the wake's correlation id, and a repeat under that id sends
-//! nothing.
+//! `ModelAccess` submits a request to a model under the correlation id of the wait that its answer settles, and
+//! a repeat under that id sends nothing.
+//!
+//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -11,8 +13,8 @@ use crate::port_error::PortError;
 use crate::records::CorrelationId;
 
 pub trait ModelAccess: Send + Sync {
-    /// `submit` sends `request` to the model under `correlation`, the wake's correlation id. A repeat under the
-    /// same id returns `Duplicate` and sends nothing, whatever bytes it carries.
+    /// `submit` sends `request` to the model under `correlation` and returns without waiting for the answer;
+    /// see `Submitted` for the repeat rule and how the answer arrives.
     fn submit(&self, correlation: CorrelationId, request: &[u8]) -> Result<Submitted, PortError>;
 }
 
@@ -28,11 +30,13 @@ impl ModelAccess for InMemoryModelAccess {
     }
 }
 
-/// The suite panics at the first broken rule. `requests` are two distinct requests a model accepts. It submits only under
-/// correlation ids it mints from `run`, so a caller over a shared adapter passes a fresh `run` for each call.
+/// The suite panics at the first broken rule. `requests` are two distinct requests a model accepts. It submits
+/// only under correlation ids it mints from `run`, so a caller over a shared adapter passes a fresh `run` for
+/// each call.
 pub fn conformance(model: &dyn ModelAccess, requests: [&[u8]; 2], run: u64) {
     submits_once(
-        &|correlation, n| model.submit(correlation, requests[n]),
+        &|correlation, request| model.submit(correlation, request),
+        requests,
         run,
     );
 }

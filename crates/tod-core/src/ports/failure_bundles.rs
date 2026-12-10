@@ -1,5 +1,7 @@
 //! `FailureBundles` reads one failure bundle: the build that failed, its seed, the invariant it broke and the
 //! locations of its artifacts.
+//!
+//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -77,7 +79,7 @@ impl FailureBundles for InMemoryFailureBundles {
 }
 
 /// The suite panics at the first broken rule. The port holds `prepared`, and `unknown` is a key it does not
-/// hold.
+/// hold. A read consumes nothing, so the prepared bundle reads back again after the unknown key.
 pub fn conformance(bundles: &dyn FailureBundles, prepared: &FailureBundle, unknown: &BundleKey) {
     assert_eq!(
         bundles.bundle(&prepared.key),
@@ -88,5 +90,10 @@ pub fn conformance(bundles: &dyn FailureBundles, prepared: &FailureBundle, unkno
         bundles.bundle(unknown),
         Ok(None),
         "an unknown key gives none"
+    );
+    assert_eq!(
+        bundles.bundle(&prepared.key),
+        Ok(Some(prepared.clone())),
+        "a prepared bundle reads back again"
     );
 }

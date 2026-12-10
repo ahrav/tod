@@ -1,4 +1,6 @@
 //! `Secrets` reads a named secret of a scope.
+//!
+//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -7,8 +9,9 @@ use std::sync::{Mutex, PoisonError};
 use crate::port_error::PortError;
 use crate::records::ScopeId;
 
-/// A secret's bytes. `Debug` shows no byte of them. Equality compares the bytes in time that depends on them,
-/// for suites and tests.
+/// A secret's bytes. `Debug` shows no byte of them. Equality compares the bytes in time that depends on them
+/// and serves suites and tests; code that compares a secret with outside input uses a comparison whose time
+/// depends on neither value's bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Vec<u8>);
 
@@ -52,12 +55,12 @@ impl Secrets for InMemorySecrets {
     }
 }
 
-/// The suite panics at the first broken rule. The caller has set `secret` under `name` in `scope`, and `other`
-/// is a scope that holds no secret under `name`.
+/// The suite panics at the first broken rule. The caller has set `secret` under `name` in `scope`; `unset` is a
+/// name that `scope` holds no secret under, and `other` is a scope that holds no secret under `name`.
 pub fn conformance(
     secrets: &dyn Secrets,
     scope: ScopeId,
-    name: &str,
+    [name, unset]: [&str; 2],
     secret: &Secret,
     other: ScopeId,
 ) {
@@ -67,8 +70,18 @@ pub fn conformance(
         "a set secret reads back in its scope"
     );
     assert_eq!(
+        secrets.get(scope, unset),
+        Ok(None),
+        "a name not set in a scope is absent there"
+    );
+    assert_eq!(
         secrets.get(other, name),
         Ok(None),
         "a name set in one scope is absent in another"
+    );
+    assert_eq!(
+        secrets.get(scope, name),
+        Ok(Some(secret.clone())),
+        "a set secret reads back again"
     );
 }

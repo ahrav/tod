@@ -1,4 +1,7 @@
 //! `WorkQueue` hints at the next task worth a worker's claim.
+//!
+//! Provisional at M0: no verb calls it and `Ports` holds no field for it. In M0's design the kernel's own verbs
+//! over the record store are the work queue, so the step that marks an event handled commits once (I1).
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
@@ -33,21 +36,22 @@ impl WorkQueue for InMemoryWorkQueue {
     }
 }
 
-/// The suite panics at the first broken rule. `pushed` holds the distinct tasks the caller queued, and the queue
-/// holds no other task: `next` gives each of them once, in any order, and then `None`.
+/// The suite panics at the first broken rule. `pushed` holds one or more distinct tasks the caller queued, and
+/// the queue holds no other task: `next` gives each of them once, in any order, and then `None`. The suite
+/// drains the queue, so no other producer or consumer touches it from the caller's pushes until the suite
+/// returns.
 pub fn conformance(queue: &dyn WorkQueue, pushed: &[TaskId]) {
-    let mut taken: Vec<TaskId> = pushed
-        .iter()
-        .map(|_| {
-            queue
-                .next()
-                .expect("next answers")
-                .expect("a pushed task comes out")
-        })
-        .collect();
-    taken.sort_unstable();
-    let mut expected = pushed.to_vec();
-    expected.sort_unstable();
-    assert_eq!(taken, expected, "each pushed task comes out once");
+    let mut expected: BTreeSet<TaskId> = pushed.iter().copied().collect();
+    assert!(
+        !pushed.is_empty() && expected.len() == pushed.len(),
+        "the caller pushed one or more distinct tasks"
+    );
+    for _ in pushed {
+        let task = queue
+            .next()
+            .expect("next answers")
+            .expect("a pushed task comes out");
+        assert!(expected.remove(&task), "each pushed task comes out once");
+    }
     assert_eq!(queue.next(), Ok(None), "then none");
 }

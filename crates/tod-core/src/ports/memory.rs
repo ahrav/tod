@@ -1,11 +1,14 @@
 //! `Memory` keeps claims and recalls them by compartment and subject.
+//!
+//! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use crate::port_error::PortError;
 use crate::records::{
-    Claim, ClaimId, CompartmentId, RunId, ScopeId, Statement, SubjectId, Timestamp,
+    Claim, ClaimId, ClaimState, CompartmentId, ContentHash, EventId, EvidenceRef, RunId, ScopeId,
+    Statement, SubjectId, Timestamp,
 };
 
 pub trait Memory: Send + Sync {
@@ -46,39 +49,81 @@ impl Memory for InMemoryMemory {
     }
 }
 
-/// The suite panics at the first broken rule. It remembers only a claim whose ids and compartments it mints
-/// from `run`, so a caller over a shared memory passes a fresh `run` for each call. The claim's scope differs
-/// from the scope that bounds its compartment, as a delegated task's does.
+/// The suite panics at the first broken rule. It remembers only claims whose ids and compartments it mints from
+/// `run`, each from its own draw, so a caller over a shared memory passes a fresh `run` for each call. The first
+/// claim's scope differs from the scope that bounds its compartment, as a delegated task's does, and its fields
+/// all differ from what `Claim::new` gives. A second claim about the same subject stands in another compartment.
 pub fn conformance(memory: &dyn Memory, run: u64) {
     let at = Timestamp::from_millis(0);
     let draw = u128::from(run) << 16;
     let mint = "time 0 lies inside the id range";
-    let [home, other, delegated] = [1, 2, 3].map(|n| ScopeId::mint(at, draw | n).expect(mint));
-    let [subject, unrelated] = [1, 2].map(|n| SubjectId::mint(at, draw | n).expect(mint));
-    let claim = Claim::new(
-        ClaimId::mint(at, draw).expect(mint),
-        subject,
-        Statement::new(&format!("conformance claim {run:x}")).expect("a valid statement"),
-        RunId::mint(at, draw).expect(mint),
-        false,
-        delegated,
-        CompartmentId::of(home),
-        at,
-    );
-    assert_eq!(memory.remember(&claim), Ok(()), "remember answers");
+    let [home, other, delegated, moved] =
+        [1, 2, 3, 4].map(|n| ScopeId::mint(at, draw | n).expect(mint));
+    let [subject, unrelated] = [5, 6].map(|n| SubjectId::mint(at, draw | n).expect(mint));
+    let claim = |id: u128, compartment: ScopeId, text: &str| {
+        let text = format!("{text} {run:x}");
+        let mut claim = Claim::new(
+            ClaimId::mint(at, draw | id).expect(mint),
+            subject,
+            Statement::new(&text).expect("a valid statement"),
+            RunId::mint(at, draw | 9).expect(mint),
+            true,
+            delegated,
+            CompartmentId::of(compartment),
+            at,
+        );
+        claim.evidence = vec![
+            EvidenceRef::Event(EventId::mint(at, draw | 10).expect(mint)),
+            EvidenceRef::Blob(ContentHash::of(text.as_bytes())),
+        ];
+        claim.state = ClaimState::Verified;
+        claim
+    };
+    let (kept, peer) = (claim(7, home, "kept claim"), claim(8, other, "peer claim"));
+    for remembered in [&kept, &peer] {
+        assert_eq!(memory.remember(remembered), Ok(()), "remember answers");
+    }
+    let recalled = |compartment: ScopeId, about| {
+        memory
+            .recall(CompartmentId::of(compartment), about)
+            .expect("recall answers")
+    };
     assert_eq!(
-        memory.recall(CompartmentId::of(home), subject),
-        Ok(vec![claim]),
+        recalled(home, subject),
+        vec![kept.clone()],
         "a remembered claim is recalled for its subject in its compartment"
     );
     assert_eq!(
-        memory.recall(CompartmentId::of(other), subject),
-        Ok(Vec::new()),
-        "a claim is not recalled from another compartment"
+        recalled(other, subject),
+        vec![peer.clone()],
+        "each compartment recalls its own claims"
     );
     assert_eq!(
-        memory.recall(CompartmentId::of(home), unrelated),
-        Ok(Vec::new()),
+        recalled(delegated, subject),
+        Vec::new(),
+        "a claim is not recalled from the compartment of its own scope"
+    );
+    assert_eq!(
+        recalled(home, unrelated),
+        Vec::new(),
         "a claim is not recalled for another subject"
+    );
+    let mut replacement = claim(7, moved, "replacing claim");
+    replacement.state = ClaimState::Disputed;
+    assert_eq!(memory.remember(&replacement), Ok(()), "remember answers");
+    assert_eq!(
+        recalled(home, subject),
+        Vec::new(),
+        "a replaced claim leaves its old compartment"
+    );
+    assert_eq!(
+        recalled(moved, subject),
+        vec![replacement],
+        "the replacing claim is recalled whole"
+    );
+    assert_eq!(
+        recalled(other, subject),
+        vec![peer],
+        "a replacement leaves other claims as they are"
     );
 }
