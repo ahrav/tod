@@ -884,12 +884,13 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   stores, puts the store's clock exactly at the deadline or past it, and compares the wait's record and store
   version after each later attempt; its task parks on the open wait first, so a first completion or timeout also
   wakes it to `Pending`. Decision 8 makes a matching registration and a settlement each one commit, so the
-  matching registration of the "before" variants and a first completion or timeout run as a cut sweep inside the
-  run: the call goes to a fresh worker whose store handle refuses every commit after its first `k`, for `k` from
-  0, and after each attempt the observer reads either the whole state from before the call or the whole state
-  from after it. A cancel commits the task before its waits, so no cut sweep judges it. A second task, running, holds an open wait whose correlation id sorts before
-  the settled wait's on a drawn half of the seeds; its task and wait keep their records and store versions across
-  every attempt. In `takeover_settles_same_wait_once` the successor finds the wait by a scan of its own store
+  matching registration of the "before" variants and a first completion or timeout use the shared kill sweep.
+  Its clean run counts the worker's commits; each cut replays the same schedule on fresh ports. An interrupted
+  call must preserve the observer's pre-call records and their versions. A successor recovers from the stored
+  records, so a partial commit cannot disappear behind a successful retry. A losing settlement after cancellation
+  must also leave the task cancelled. A cancel commits the task before its waits, so no cut sweep judges it.
+  A second running task holds an open wait whose correlation id can sort before or after the settled wait's.
+  Its task and wait keep their records and store versions across every attempt. In `takeover_settles_same_wait_once` the successor finds the wait by a scan of its own store
   handle, which must match the observer's, reads it through its own kernel and settles it. Where it claims first,
   the open wait's record and store version hold across the claim and across a `register_wait` that returns
   `Open`; where it settles first, the settled wait's record and store version hold across the claim. It then
@@ -902,12 +903,13 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   Every narrowed authority is built from `Authority::empty()`. The direct case's actor sits three delegations
   below the root, and its three bystanders stand in scopes under levels 0 to 2, beside the next level down; a
   table in the file gives which of them reads after each level's narrowing. In the delegated case every task of
-  the chain reads the fact, and every task at or below the narrowed scope is denied. In a note chain each note
-  cites a drawn number of records, and a note that has a next note cites it beside them, at a drawn position. On a
-  drawn half of the seeds with two or more hops, a drawn nonterminal note also cites a second note in place of one
-  record, which cites one claim of the reader's compartment and is minted before or after the chain's notes. The
-  note that cites the fact and every note above it are denied, the notes below it still read, and the control
-  chain has the same shape with its fact in a kept compartment. A denied publish leaves the operation's record and
+  the chain reads the fact, and every task at or below the narrowed scope is denied. Two ancestors then hold
+  overlapping read sets: the leaf reads their shared compartment and is denied each compartment granted by
+  just one of them. Each note in a chain has one to four citations. The next note, where present, occupies one
+  of those slots. When another slot is available, some schedules also cite a side note containing a claim in
+  the reader's compartment. After revocation, the first read targets the outermost note, before a direct read
+  can reveal the fact's denial. The note that cites the fact and every note above it are denied; the notes
+  below it and the control chain of the same shape remain readable. A denied publish leaves the operation's record and
   its store version as they were, since decision 8 checks the publish set before the dispatch mark. Where the
   actor's own scope is narrowed, the second task is the actor's delegator in the parent scope, which serves the
   same finding in the same compartment; its request moves the intended operation to its own task, scope and bytes
@@ -915,18 +917,21 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
 - **I5.** An `intake_health` answer is judged by its six fields and the whole stored failure beside its time, and
   the call applies no commit on the polling handle and leaves the observer's snapshot as it was. The burst's first
   intake call takes at most half of the bundles, so at least two calls store events at two store times; a wave
-  ends only at its last push. Each distinct bundle's event comes from the registered source, holds the pushed
-  bytes in the blob store and takes the store time of the call that stored it. The drain takes the bundles in
-  their own order and reads each one handled and bound to its task: every bundle but the last, whose first push
-  lies past the first call's limit, then a `Busy` reading with one pending event at the store time of the call
-  that stored it, then the last. The quiet case registers a second source with one pending event of its own,
-  reads the fixture's source before any check at the bound from the cursor's creation and one millisecond past
-  it, and ends its stop with an empty good check that reads `Quiet` again. The unreadable case also holds a second
-  source with the store's oldest pending event. It stores a first batch by a good check, so every health reading
-  after it counts those events as pending; each failed read leaves the stored events and their store versions as
+  ends only at its last push. Each call's stored and duplicate counts must account for the push prefix it
+  consumed, so a later empty poll cannot make up an earlier duplicate count. Each distinct bundle has an
+  event from the registered source, with the pushed bytes in the blob store and the store time of its intake
+  call. The worker handles all but the last event and the host reads `Busy` with one pending. Binding that
+  event preserves its pending count and oldest time until the handling step. The quiet case registers a
+  second source with one pending event of its own. It reads the fixture's source at the staleness bound
+  from the cursor's creation and one millisecond past it, then resumes good checks. A failed empty read
+  shows `Unreadable` with zero pending; a successful empty read clears the failure. In the unreadable case
+  the second source holds the oldest pending event. The fixture's source takes in a first batch on a good
+  check. Each failed read leaves the stored events and their versions as
   they were, and the good read keeps them and adds the held-back ones. With a failure stored on the second source
-  only, the fixture's source reads `Busy` with no failure, and then `Stale` one millisecond past the bound from
-  the good read, with the same backlog.
+  only, both sources are polled at the same store time: the peer reads `Unreadable` with its own evidence,
+  and the fixture's source reads `Busy` with no failure. The interval accounts for the peer's earlier good
+  check, so every failed read falls within its own source's staleness bound. The fixture's source then reads
+  `Stale` one millisecond past the bound from its good read, with the same backlog.
 - **Later rules.** The integrity specification (#23) adds invariant 7 and asks the sealed cases to meet three
   conditions. A task is exposed (its decision 2) once it took in an untrusted item: an event bound to it, a
   completion that settled its wait and that `read` served it, or a note over an event that `read` served it;
