@@ -2609,6 +2609,68 @@ fn a_record_that_breaks_a_cross_field_rule_decodes_as_stored() {
     assert_eq!(decode(RecordKind::Task, &bytes), Ok(task));
 }
 
+#[test]
+fn a_record_whose_fields_hold_one_value_decodes_as_stored() {
+    let mut records = vec![];
+    for kind in RecordKind::ALL {
+        let mut record = plain(kind);
+        match &mut record {
+            Record::Scope(scope) => {
+                scope.parent = Some(scope.id);
+                scope.compartment = CompartmentId::of(scope.id);
+                scope.authority = Authority::empty().with_read(scope.compartment);
+            }
+            Record::Task(task) => {
+                task.parent_task = Some(task.id);
+                task.lease_holder = Some(WorkerId::from_bytes(task.id.to_bytes()));
+                task.lease_expires_at = Some(task.created_at);
+            }
+            Record::Wait(wait) => {
+                wait.task = TaskId::from_bytes(wait.correlation_id.to_bytes());
+                wait.deadline = wait.created_at;
+            }
+            Record::Link(link) => {
+                link.to = link.from;
+                link.evidence = vec![EvidenceRef::Event(event_id()); 2];
+            }
+            Record::SourceCursor(cursor) => {
+                cursor.checked_at = Some(cursor.created_at);
+                let failure = PortError::new(PortErrorKind::Refused, "ci");
+                cursor.last_failure = Some(IntakeFailure::new(cursor.created_at, failure));
+            }
+            Record::Note(note) => {
+                note.subjects = vec![SubjectId::from_bytes(note.id.to_bytes()); 2];
+                note.sources = vec![Key::Note(note.id), Key::Note(note.id)];
+            }
+            Record::Event(event) => {
+                event.task = Some(TaskId::from_bytes(event.id.to_bytes()));
+                event.correlation_id = Some(CorrelationId::from_bytes(event.id.to_bytes()));
+                event.subjects = vec![SubjectId::from_bytes(event.id.to_bytes())];
+            }
+            Record::Claim(claim) => {
+                claim.evidence =
+                    vec![EvidenceRef::Trace(TraceId::from_bytes(claim.id.to_bytes())); 2];
+                claim.origin_run = RunId::from_bytes(claim.subject.to_bytes());
+            }
+            Record::Operation(operation) => {
+                operation.payload_hash = hash_of_bytes(*operation.id.as_bytes());
+            }
+            Record::TraceEntry(entry) => {
+                entry.task = TaskId::from_bytes(entry.id.to_bytes());
+                entry.run = RunId::from_bytes(entry.id.to_bytes());
+            }
+            Record::Subject(subject) => {
+                subject.aliases = vec![text(Alias::new, subject.kind.as_str()); 2];
+            }
+        }
+        records.push((kind, record));
+    }
+    for (kind, record) in records {
+        let body = encode(&record).expect("a record at the level encodes");
+        assert_eq!(decode(kind, &body), Ok(record), "{kind:?}");
+    }
+}
+
 /// A publish set sorts by the text of its members: `aa` before `b`, the opposite of the order of their
 /// length-prefixed bytes.
 #[test]

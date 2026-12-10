@@ -577,7 +577,10 @@ therefore hold:
 - a `Wait` in each of its four states, the first unused number of each stored enum, a newer tag at each varint
   width, shortest and padded, and a body version above 32 bits;
 - the level 1 bound of each label, each bounded text and the detail as a literal, `MAX_BODY_LEN` as a literal, and
-  the length at which the bounded output asks for each capacity.
+  the length at which the bounded output asks for each capacity;
+- a record of each kind whose fields of one type hold one value: a scope that is its own parent and reads its own
+  compartment, a task that is its own parent, a link from a subject to itself, a wait whose deadline is its
+  creation, a note that cites itself twice. `decode` judges no field against another, so each decodes as stored.
 
 The golden table stays at 21 bodies. The added bodies are built inside their cases from the same fixtures, so no
 golden constant is added or edited. One change of a record passes the cases under `records::form::`: `Wait.trigger`
