@@ -2275,14 +2275,16 @@ mod acceptance {
                 /// For each pair of racers, the second starts its put this long after the release.
                 /// A file published over a name loses rows that the case sees only where the second
                 /// builder publishes after the first opened its file, so the pairs spread that moment.
-                const STAGGERS: [Duration; 4] = [
+                const STAGGERS: [Duration; 6] = [
                     Duration::ZERO,
                     Duration::from_millis(1),
                     Duration::from_millis(2),
                     Duration::from_millis(4),
+                    Duration::from_millis(8),
+                    Duration::from_millis(16),
                 ];
                 let mut draws = Draws::new(10);
-                let homes = draws.compartments::<4>();
+                let homes = draws.compartments::<6>();
                 let count = draws.within(1, 4);
                 let shared: Vec<Vec<u8>> = (0..count)
                     .map(|_| {
