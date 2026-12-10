@@ -91,6 +91,13 @@ fn operation_id() -> OperationId {
     OperationId::from_bytes(*b"Operation id, 32 bytes, 00000017")
 }
 
+/// Every `PortErrorKind`, in declaration order.
+const PORT_ERROR_KINDS: [PortErrorKind; 3] = [
+    PortErrorKind::Unavailable,
+    PortErrorKind::Refused,
+    PortErrorKind::OutcomeUnknown,
+];
+
 /// The hash whose 32 bytes are `bytes`, read through its stored form, which is the bytes with no length.
 fn hash_of_bytes(bytes: [u8; 32]) -> ContentHash {
     let hash: ContentHash = whole(&bytes).expect("a hash is any 32 bytes");
@@ -446,18 +453,23 @@ fn every_shape_of_every_kind_has_a_golden() {
             .filter(|(of, _, _)| *of == kind)
             .map(|(_, shape, _)| *shape)
             .collect();
-        let expected = if kind == RecordKind::Wait {
-            vec!["plain"]
-        } else {
+        let (options, lists) = shape(&plain(kind));
+        assert!(options.iter().all(|set| !set), "{kind:?}");
+        assert!(lists.iter().all(|len| *len == 0), "{kind:?}");
+        // A kind with an optional field or a list has a full shape; at level 1 only `Wait` has neither.
+        let has_full = !options.is_empty() || !lists.is_empty();
+        assert_eq!(has_full, kind != RecordKind::Wait, "{kind:?}");
+        let expected = if has_full {
             vec!["plain", "full"]
+        } else {
+            vec!["plain"]
         };
         assert_eq!(shapes, expected, "{kind:?}");
-        assert!(options(&plain(kind)).iter().all(|set| !set), "{kind:?}");
-        if kind != RecordKind::Wait {
-            assert!(options(&full(kind)).iter().all(|set| *set), "{kind:?}");
-            assert!(lists(&full(kind)).iter().all(|len| *len == 2), "{kind:?}");
+        if has_full {
+            let (options, lists) = shape(&full(kind));
+            assert!(options.iter().all(|set| *set), "{kind:?}");
+            assert!(lists.iter().all(|len| *len == 2), "{kind:?}");
         }
-        assert!(lists(&plain(kind)).iter().all(|len| *len == 0), "{kind:?}");
     }
 }
 
@@ -799,6 +811,12 @@ impl Draws {
         (0..self.below(4)).map(|_| draw(self)).collect()
     }
 
+    /// A delivery id: the source is drawn before the key.
+    fn delivery(&mut self) -> DeliveryId {
+        let source = self.text(SourceId::MAX_LEN, SourceId::new);
+        DeliveryId::new(source, self.text(DeliveryKey::MAX_LEN, DeliveryKey::new))
+    }
+
     fn evidence(&mut self) -> EvidenceRef {
         match self.below(3) {
             0 => EvidenceRef::Event(self.id()),
@@ -809,19 +827,11 @@ impl Draws {
 
     fn key(&mut self) -> Key {
         match self.pick(&RecordKind::ALL) {
-            RecordKind::Scope => Key::Scope(self.id()),
-            RecordKind::Event => Key::Event(self.id()),
-            RecordKind::Task => Key::Task(self.id()),
-            RecordKind::Wait => Key::Wait(self.id()),
             RecordKind::Operation => Key::Operation(OperationId::from_bytes(self.bytes())),
-            RecordKind::TraceEntry => Key::TraceEntry(self.id()),
-            RecordKind::Subject => Key::Subject(self.id()),
-            RecordKind::Link => Key::Link(self.id()),
-            RecordKind::Claim => Key::Claim(self.id()),
             RecordKind::SourceCursor => {
                 Key::SourceCursor(self.text(SourceId::MAX_LEN, SourceId::new))
             }
-            RecordKind::Note => Key::Note(self.id()),
+            kind => minted_key(kind, self.bytes()),
         }
     }
 }
@@ -857,10 +867,7 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
         }
         RecordKind::Event => Record::Event(Event {
             id: d.id(),
-            delivery_id: DeliveryId::new(
-                d.text(SourceId::MAX_LEN, SourceId::new),
-                d.text(DeliveryKey::MAX_LEN, DeliveryKey::new),
-            ),
+            delivery_id: d.delivery(),
             subjects: d.list(Draws::id),
             kind: d.label(EventKind::new),
             payload_hash: d.hash(),
@@ -996,11 +1003,7 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
             position: Position::new(d.number()).unwrap_or(Position::START),
             checked_at: set(0).then(|| at(d.number())),
             last_failure: set(1).then(|| {
-                let kind = d.pick(&[
-                    PortErrorKind::Unavailable,
-                    PortErrorKind::Refused,
-                    PortErrorKind::OutcomeUnknown,
-                ]);
+                let kind = d.pick(&PORT_ERROR_KINDS);
                 let detail: String = d.text(Statement::MAX_LEN, Statement::new).as_str().into();
                 IntakeFailure::new(at(d.number()), PortError::new(kind, &detail))
             }),
@@ -1023,16 +1026,6 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
     }
 }
 
-/// Whether each optional field of `record` is set, in field order.
-fn options(record: &Record) -> Vec<bool> {
-    shape(record).0
-}
-
-/// The length of each list of `record`, in field order, with an `Authority`'s two sets counted as lists.
-fn lists(record: &Record) -> Vec<usize> {
-    shape(record).1
-}
-
 /// The member counts of an `Authority`'s read set and publish set, read from its stored form as two lists.
 fn authority_sizes(authority: &Authority) -> Vec<usize> {
     let (read, publish): (Vec<CompartmentId>, Vec<DestinationId>) =
@@ -1040,7 +1033,8 @@ fn authority_sizes(authority: &Authority) -> Vec<usize> {
     vec![read.len(), publish.len()]
 }
 
-/// Whether each optional field of `record` is set, and the length of each list, in field order. Each pattern
+/// Whether each optional field of `record` is set, and the length of each list, in field order, with an
+/// `Authority`'s two sets counted as lists. Each pattern
 /// names every field, so a field added to a record fails the build here until it is listed as an option, a
 /// list or neither.
 fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
@@ -1198,15 +1192,13 @@ fn seeded_records_round_trip() {
     for kind in RecordKind::ALL {
         let mut seen = vec![];
         for seed in SEEDS {
-            let record = seeded(kind, seed);
-            let bytes = encode(&record).unwrap();
-            assert_eq!(encode(&record), Ok(bytes.clone()), "{kind:?} seed {seed}");
-            assert_eq!(
-                decode(kind, &bytes),
-                Ok(record.clone()),
-                "{kind:?} seed {seed}"
-            );
-            seen.push(options(&record));
+            naming(&format!("{kind:?} seed {seed}"), || {
+                let record = seeded(kind, seed);
+                let bytes = encode(&record).expect("a seeded record encodes");
+                assert_eq!(encode(&record), Ok(bytes.clone()));
+                assert_eq!(decode(kind, &bytes), Ok(record.clone()));
+                seen.push(shape(&record).0);
+            });
         }
         for field in 0..seen[0].len() {
             let set = seen.iter().filter(|options| options[field]).count();
@@ -1300,7 +1292,10 @@ fn a_tag_above_the_level_is_newer_than_the_reader() {
 fn a_tag_unequal_to_the_body_version_is_refused() {
     for (kind, body) in golden_bodies() {
         let last = body.len() - 1;
-        assert_eq!(body[last], 1, "schema_version is the last field");
+        assert_eq!(
+            body[last], 1,
+            "schema_version is the last field of the level 1 golden"
+        );
         let later = decode(kind, &replaced(&body, last, &[2]));
         assert_eq!(
             later,
@@ -1430,6 +1425,7 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
 /// `InvalidValue`.
 #[test]
 fn each_conversion_returns_its_own_error() {
+    use crate::port_error::DetailTooLong;
     use crate::records::{CounterError, TextError};
     assert_eq!(EventKind::try_from(String::new()), Err(TextError::Empty));
     let long_label = "a".repeat(EventKind::MAX_LEN + 1);
@@ -1464,7 +1460,15 @@ fn each_conversion_returns_its_own_error() {
     );
     assert_eq!(
         PortError::try_from((kind, format!("{longest}d"))),
-        Err(TextError::TooLong)
+        Err(DetailTooLong)
+    );
+    assert_eq!(
+        CounterError.to_string(),
+        "the number is below the counter's initial value"
+    );
+    assert_eq!(
+        DetailTooLong.to_string(),
+        "the detail is longer than its bound"
     );
 }
 
@@ -1522,11 +1526,7 @@ fn a_stored_position_of_zero_is_the_start() {
 
 #[test]
 fn a_port_error_refuses_a_detail_over_its_bound() {
-    for kind in [
-        PortErrorKind::Unavailable,
-        PortErrorKind::Refused,
-        PortErrorKind::OutcomeUnknown,
-    ] {
+    for kind in PORT_ERROR_KINDS {
         let longest = "\u{e9}".repeat(PortError::MAX_DETAIL_LEN / 2);
         let at_bound = whole::<PortError>(&stored(&(kind, &longest)));
         assert_eq!(at_bound, Ok(PortError::new(kind, &longest)));
@@ -1558,14 +1558,18 @@ fn a_delivery_id_refuses_an_invalid_part() {
     }
 }
 
-/// The golden body of `kind` with the first copy of `old` replaced by `new`.
-fn edited(kind: RecordKind, shape: fn(RecordKind) -> Record, old: &[u8], new: &[u8]) -> Vec<u8> {
-    let body = encode(&shape(kind)).unwrap();
+/// `body` with its first copy of `old` replaced by `new`; it panics where `body` holds no copy of `old`.
+fn spliced(body: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
     let at = body
         .windows(old.len())
         .position(|window| window == old)
-        .expect("the golden holds the bytes");
+        .expect("the body holds the bytes");
     [&body[..at], new, &body[at + old.len()..]].concat()
+}
+
+/// The golden body of `kind` with the first copy of `old` replaced by `new`.
+fn edited(kind: RecordKind, make: fn(RecordKind) -> Record, old: &[u8], new: &[u8]) -> Vec<u8> {
+    spliced(&encode(&make(kind)).unwrap(), old, new)
 }
 
 #[test]
@@ -1697,13 +1701,24 @@ fn a_body_other_than_the_record_s_own_is_not_canonical() {
     );
 }
 
-/// `decode(kind, bytes)`, which names `case`, `kind` and the bytes on standard error before a panic inside it
-/// goes on.
-fn decode_naming(case: &str, kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
-    std::panic::catch_unwind(|| decode(kind, bytes)).unwrap_or_else(|panic| {
-        eprintln!("decode panicked on {case}, read as {kind:?}: {bytes:02x?}");
+/// `run()`, which names `case` on standard error before a panic inside it, an assertion's among them, goes on.
+fn naming<T>(case: &str, run: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+        eprintln!("failed on {case}");
         std::panic::resume_unwind(panic)
     })
+}
+
+/// Decodes `bytes` as `kind`, naming `case`, `kind` and the bytes before a panic goes on, and checks that a
+/// record it returns is of `kind` and has `bytes` as its own body.
+fn decodes_to_its_own_body(case: &str, kind: RecordKind, bytes: &[u8]) {
+    let decoded = naming(&format!("{case}, read as {kind:?}: {bytes:02x?}"), || {
+        decode(kind, bytes)
+    });
+    if let Ok(record) = decoded {
+        assert_eq!(record.kind(), kind, "{case} as {kind:?}");
+        assert_eq!(encode(&record).as_deref(), Ok(bytes), "{case} as {kind:?}");
+    }
 }
 
 #[test]
@@ -1713,11 +1728,7 @@ fn a_body_under_another_kind_or_random_bytes_never_panics() {
             .into_iter()
             .filter(|kind| *kind != golden_kind)
         {
-            let case = format!("the {golden_kind:?} golden");
-            if let Ok(record) = decode_naming(&case, kind, &body) {
-                assert_eq!(record.kind(), kind, "{case} as {kind:?}");
-                assert_eq!(encode(&record), Ok(body.clone()), "{case} as {kind:?}");
-            }
+            decodes_to_its_own_body(&format!("the {golden_kind:?} golden"), kind, &body);
         }
     }
     for seed in SEEDS {
@@ -1733,9 +1744,7 @@ fn a_body_under_another_kind_or_random_bytes_never_panics() {
             body[at] ^= 1 << d.below(8);
             for (name, bytes) in [("random", &random), ("tagged", &tagged), ("flipped", &body)] {
                 let case = format!("seed {seed}, {name} bytes, golden {kind_of:?}");
-                if let Ok(record) = decode_naming(&case, kind, bytes) {
-                    assert_eq!(encode(&record).as_ref(), Ok(bytes), "{case} as {kind:?}");
-                }
+                decodes_to_its_own_body(&case, kind, bytes);
             }
         }
     }
@@ -1752,9 +1761,7 @@ fn every_bit_flip_of_a_golden_is_refused_or_its_own_body() {
                 let mut flipped = body.clone();
                 flipped[at] ^= 1 << bit;
                 let case = format!("the {kind:?} golden, byte {at} bit {bit}");
-                if let Ok(record) = decode_naming(&case, kind, &flipped) {
-                    assert_eq!(encode(&record), Ok(flipped), "{case}");
-                }
+                decodes_to_its_own_body(&case, kind, &flipped);
             }
         }
     }
@@ -1847,12 +1854,7 @@ fn key_bytes_sort_as_keys_sort() {
                 );
             }
             if kind == RecordKind::SourceCursor && left_raw != right_raw {
-                let (short, long) = if left_raw.len() <= right_raw.len() {
-                    (&left_raw, &right_raw)
-                } else {
-                    (&right_raw, &left_raw)
-                };
-                if long.starts_with(short) {
+                if left_raw.starts_with(&right_raw) || right_raw.starts_with(&left_raw) {
                     prefix_pairs += 1;
                 } else {
                     apart_pairs += 1;
@@ -1932,13 +1934,11 @@ fn bytes_of_another_shape_are_no_key() {
 #[test]
 fn seeded_delivery_bytes_are_the_stored_form() {
     for seed in SEEDS {
-        let mut d = Draws(seed);
-        let id = DeliveryId::new(
-            d.text(SourceId::MAX_LEN, SourceId::new),
-            d.text(DeliveryKey::MAX_LEN, DeliveryKey::new),
-        );
-        assert_eq!(id.to_bytes(), stored(&id), "seed {seed}");
-        assert_eq!(whole::<DeliveryId>(&id.to_bytes()), Ok(id));
+        naming(&format!("DeliveryId seed {seed}"), || {
+            let id = Draws(seed).delivery();
+            assert_eq!(id.to_bytes(), stored(&id));
+            assert_eq!(whole::<DeliveryId>(&id.to_bytes()), Ok(id));
+        });
     }
 }
 
@@ -1965,10 +1965,7 @@ fn form_errors_read_as_text() {
             "the Event body's tag 1 differs from its schema version 2",
         ),
         (FormError::TrailingBytes, "bytes follow the body"),
-        (
-            FormError::Malformed,
-            "a field holds bytes that encode no value",
-        ),
+        (FormError::Malformed, "the bytes break the wire format"),
         (
             FormError::InvalidValue,
             "a field holds a value its type refuses",
@@ -2007,14 +2004,45 @@ fn a_padded_cut_or_overflowing_tag_is_refused() {
             Err(FormError::Malformed),
             "{kind:?}"
         );
-        let canonical_max = replaced(&body, 0, &stored(&u64::MAX));
+        // Nine continuation bytes and a last byte above 1: the varint is terminated and passes a `u64`. Its low
+        // bits hold 2, so a reader that dropped the range check would see a newer tag.
+        let terminated: &[u8] = &[0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let past_u64 = replaced(&body, 0, terminated);
         assert_eq!(
-            decode(kind, &canonical_max),
-            Err(FormError::NewerThanReader {
-                kind,
-                stored: u64::MAX,
-                reader: SchemaVersion::INITIAL.get()
-            })
+            decode(kind, &past_u64),
+            Err(FormError::Malformed),
+            "{kind:?}"
+        );
+        let last = body.len() - 1;
+        let field_past_u64 = replaced(&body, last, terminated);
+        assert_eq!(
+            decode(kind, &field_past_u64),
+            Err(FormError::Malformed),
+            "{kind:?}"
+        );
+        // A tag above the level with a needless byte is not a tag the writer gives.
+        let reader = SchemaVersion::INITIAL.get();
+        let newer = FormError::NewerThanReader {
+            kind,
+            stored: 2,
+            reader,
+        };
+        assert_eq!(
+            decode(kind, &replaced(&body, 0, &[0x02])),
+            Err(newer),
+            "{kind:?}"
+        );
+        let padded_newer = replaced(&body, 0, &[0x82, 0x00]);
+        assert_eq!(
+            decode(kind, &padded_newer),
+            Err(FormError::NotCanonical),
+            "{kind:?}"
+        );
+        let padded_zero = replaced(&body, 0, &[0x80, 0x00]);
+        assert_eq!(
+            decode(kind, &padded_zero),
+            Err(FormError::ZeroTag),
+            "{kind:?}"
         );
     }
 }
@@ -2030,6 +2058,11 @@ fn a_record_that_breaks_a_cross_field_rule_decodes_as_stored() {
     assert!(!scope.is_well_formed());
     let scope = Record::Scope(scope);
     let bytes = encode(&scope).expect("a scope at the level encodes");
+    // The id follows the tag; the scope field stands before the compartment, `created_at` and
+    // `schema_version`, which take the last 16, 2 and 1 bytes.
+    assert_eq!(bytes[1..17], *b"Scope id 0000001");
+    let scope_at = bytes.len() - 35;
+    assert_eq!(bytes[scope_at..scope_at + 16], *b"Scope id 0000002");
     assert_eq!(decode(RecordKind::Scope, &bytes), Ok(scope));
     let Record::Task(mut task) = plain(RecordKind::Task) else {
         unreachable!("plain(Task) is a task");
@@ -2063,12 +2096,8 @@ fn a_publish_set_sorts_by_text_not_by_its_bytes() {
     let scope = Record::Scope(scope);
     let body = encode(&scope).expect("a scope at the level encodes");
     assert_eq!(decode(RecordKind::Scope, &body), Ok(scope));
-    let at = body
-        .windows(expected.len())
-        .position(|window| window == expected)
-        .expect("the body holds the authority");
     let reversed: &[u8] = &[0, 2, 1, b'b', 2, b'a', b'a'];
-    let swapped = [&body[..at], reversed, &body[at + expected.len()..]].concat();
+    let swapped = spliced(&body, expected, reversed);
     assert_eq!(
         decode(RecordKind::Scope, &swapped),
         Err(FormError::NotCanonical)
@@ -2117,28 +2146,33 @@ fn a_high_bit_id_is_its_bytes_in_a_body_and_a_key() {
     assert_eq!(Key::Task(id).to_bytes(), raw);
 }
 
-/// A `Subject` whose body is `len` bytes: aliases of 100 bytes, each 101 stored, and one shorter alias fill the
-/// room past the body with no alias.
-fn subject_of_len(len: usize) -> Record {
+/// A `Subject` whose body is `len` bytes: aliases of `alias_len` bytes, each stored with a one-byte length, and
+/// one alias of up to `alias_len + 1` bytes fill the room past the body with no alias.
+fn subject_of_len(len: usize, alias_len: usize) -> Record {
+    assert!(
+        (1..127).contains(&alias_len),
+        "an alias length takes one byte"
+    );
     let Record::Subject(mut subject) = plain(RecordKind::Subject) else {
         unreachable!("plain(Subject) is a subject");
     };
     let empty = stored(&(1u64, &subject)).len();
+    let width = alias_len + 1;
     let varint_len = |n: usize| stored(&n).len();
-    let (count, rest) = (1..=3)
+    let (full, rest) = (1..=3)
         .find_map(|count_len| {
             // The empty body holds a one-byte count of 0.
             let room = len - (empty - 1) - count_len;
-            let (mut full, mut rest) = (room / 101, room % 101);
+            let (mut full, mut rest) = (room / width, room % width);
             if rest == 1 {
-                (full, rest) = (full - 1, rest + 101);
+                (full, rest) = (full - 1, rest + width);
             }
             let aliases = full + usize::from(rest > 0);
             (varint_len(aliases) == count_len).then_some((full, rest))
         })
         .expect("a count of one to three bytes fits");
-    subject.aliases = (0..count)
-        .map(|_| text(Alias::new, &"a".repeat(100)))
+    subject.aliases = (0..full)
+        .map(|_| text(Alias::new, &"a".repeat(alias_len)))
         .collect();
     if rest > 0 {
         subject
@@ -2156,19 +2190,147 @@ fn subject_of_len(len: usize) -> Record {
 #[test]
 fn a_body_at_its_bound_is_kept_and_one_past_it_is_too_large() {
     use super::MAX_BODY_LEN;
-    let at_bound = subject_of_len(MAX_BODY_LEN);
+    let at_bound = subject_of_len(MAX_BODY_LEN, 100);
     let body = encode(&at_bound).expect("a body at the bound encodes");
     assert_eq!(body.len(), MAX_BODY_LEN);
+    assert!(
+        body.capacity() <= MAX_BODY_LEN,
+        "the output asks for no more than the bound: {}",
+        body.capacity()
+    );
     assert_eq!(decode(RecordKind::Subject, &body), Ok(at_bound));
-    let over = subject_of_len(MAX_BODY_LEN + 1);
+    let over = subject_of_len(MAX_BODY_LEN + 1, 100);
     assert_eq!(encode(&over), Err(FormError::TooLarge));
     let Record::Subject(r) = &over else {
         unreachable!("a subject");
     };
-    let body = stored(&(1u64, r));
-    assert_eq!(decode(RecordKind::Subject, &body), Err(FormError::TooLarge));
     assert_eq!(
-        decode(RecordKind::Subject, &[1; MAX_BODY_LEN + 1]),
+        decode(RecordKind::Subject, &stored(&(1u64, r))),
         Err(FormError::TooLarge)
+    );
+}
+
+/// A body of one-byte aliases at the bound decodes whole, and the same body cut inside its last field is
+/// truncated after every alias is read. A count far past the bytes that follow is truncated too.
+#[test]
+fn dense_and_overcounted_lists_end_in_a_typed_refusal() {
+    use super::MAX_BODY_LEN;
+    let dense = subject_of_len(MAX_BODY_LEN, 1);
+    let body = encode(&dense).expect("a body at the bound encodes");
+    assert_eq!(decode(RecordKind::Subject, &body), Ok(dense));
+    assert_eq!(
+        decode(RecordKind::Subject, &body[..body.len() - 1]),
+        Err(FormError::Truncated)
+    );
+    let plain_body = encode(&plain(RecordKind::Subject)).expect("a plain subject encodes");
+    let overcounted = edited(
+        RecordKind::Subject,
+        plain,
+        &plain_body[17..18],
+        &stored(&u64::MAX),
+    );
+    assert_eq!(
+        plain_body[17], 0,
+        "the alias count follows the tag and the id"
+    );
+    assert_eq!(
+        decode(RecordKind::Subject, &overcounted),
+        Err(FormError::Truncated)
+    );
+}
+
+/// `decode` refuses by the first broken rule in its order: the tag's rules before the length, the length before
+/// any field, trailing bytes before the tag comparison, and the tag comparison before the canonical check.
+#[test]
+fn decode_refuses_by_its_first_broken_rule() {
+    use super::MAX_BODY_LEN;
+    let kind = RecordKind::Note;
+    let reader = SchemaVersion::INITIAL.get();
+    let long = |tag: u8| [&[tag][..], &[0; MAX_BODY_LEN]].concat();
+    assert_eq!(decode(kind, &long(0)), Err(FormError::ZeroTag));
+    assert_eq!(decode(kind, &long(1)), Err(FormError::TooLarge));
+    assert_eq!(
+        decode(kind, &long(2)),
+        Err(FormError::NewerThanReader {
+            kind,
+            stored: 2,
+            reader
+        })
+    );
+    assert_eq!(
+        decode(kind, &[1; MAX_BODY_LEN + 1]),
+        Err(FormError::TooLarge)
+    );
+    let body = encode(&plain(kind)).expect("a plain note encodes");
+    let last = body.len() - 1;
+    let later = replaced(&body, last, &[2]);
+    let mismatch = FormError::TagMismatch {
+        kind,
+        tag: 1,
+        body: 2,
+    };
+    assert_eq!(decode(kind, &later), Err(mismatch));
+    assert_eq!(
+        decode(kind, &[&later[..], &[0]].concat()),
+        Err(FormError::TrailingBytes)
+    );
+    let padded = replaced(&later, 0, &[0x81, 0x00]);
+    assert_eq!(decode(kind, &padded), Err(mismatch));
+}
+
+/// The bounded output takes single bytes up to the bound and refuses the next one without growing.
+#[test]
+fn the_bounded_output_refuses_the_byte_past_the_bound() {
+    use super::{Bounded, MAX_BODY_LEN};
+    use postcard::ser_flavors::Flavor;
+    let mut output = Bounded(vec![0; MAX_BODY_LEN - 1]);
+    assert_eq!(output.try_push(7), Ok(()));
+    assert_eq!(output.0.len(), MAX_BODY_LEN);
+    assert_eq!(
+        output.try_push(7),
+        Err(postcard::Error::SerializeBufferFull)
+    );
+    assert_eq!(
+        output.try_extend(&[7]),
+        Err(postcard::Error::SerializeBufferFull)
+    );
+    assert_eq!(output.0.len(), MAX_BODY_LEN);
+}
+
+/// A label, a bounded text and a counter each read back their own JSON, a format with transparent newtype
+/// structs, and a `SourceCursor` with a failure reads back its named fields.
+#[test]
+fn stored_wrappers_read_back_their_own_json() {
+    fn round_trip<T>(value: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + core::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).expect("a stored value writes as JSON");
+        let read: T = serde_json::from_str(&json).expect("a stored value reads its own JSON");
+        assert_eq!(&read, value, "{json}");
+    }
+    round_trip(&text(EventKind::new, "build.failed"));
+    round_trip(&text(SourceId::new, "ci"));
+    round_trip(&GoalVersion::new(3).expect("3 is above the start"));
+    let Record::SourceCursor(cursor) = full(RecordKind::SourceCursor) else {
+        unreachable!("full(SourceCursor) is a cursor");
+    };
+    round_trip(&cursor);
+}
+
+/// A stored `PortErrorKind` number past the last variant is refused, alone and inside a record.
+#[test]
+fn an_unknown_port_error_kind_is_refused() {
+    assert_eq!(PORT_ERROR_KINDS.len(), 3, "3 is the first unused number");
+    assert_eq!(whole::<PortErrorKind>(&[3]), Err(FormError::InvalidValue));
+    let unknown = edited(
+        RecordKind::SourceCursor,
+        full,
+        b"\x91\x03\x02\x04lost",
+        b"\x91\x03\x03\x04lost",
+    );
+    assert_eq!(
+        decode(RecordKind::SourceCursor, &unknown),
+        Err(FormError::InvalidValue)
     );
 }

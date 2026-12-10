@@ -1,7 +1,8 @@
 //! The two auxiliary records, `SourceCursor` and `Note`, and their constructors.
 //!
 //! They keep the layout of the nine day-one records: field lines alone in each struct body, the words on the
-//! fields in the doc above the derive line, and the four common fields last.
+//! fields in the doc above the derive line, and at stored-form level 1 the four common fields last; a field added
+//! at a later level stands after `schema_version`.
 
 use super::{
     CompartmentId, ContentHash, IntakeFailure, Key, NoteId, Position, SchemaVersion, ScopeId,

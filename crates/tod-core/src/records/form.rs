@@ -17,7 +17,8 @@ use super::{
 use crate::ports::record_store::{Record, RecordKind};
 
 /// The longest stored body, in bytes. `encode` refuses a record whose body would be longer, and `decode` refuses
-/// longer bytes before it reads them, so every body `encode` writes is one `decode` reads.
+/// longer bytes at the current level after it reads the tag and before it reads any field, so every body `encode`
+/// writes is one `decode` reads.
 pub const MAX_BODY_LEN: usize = 1 << 20;
 
 /// The failures of `encode`, `decode` and `Key::from_bytes`.
@@ -43,14 +44,15 @@ pub enum FormError {
     },
     /// `decode` read a whole body and bytes remain after it.
     TrailingBytes,
-    /// A field's bytes break the wire format: a varint longer than its type, an option or `bool` byte above 1,
-    /// or text outside UTF-8.
+    /// The tag's or a field's bytes break the wire format: a varint longer than its type, an option or `bool`
+    /// byte above 1, or text outside UTF-8.
     Malformed,
-    /// A field holds a value its type refuses: a variant past the enum's last, or a value the type's
-    /// constructor refuses, such as an empty label or a `PortError` detail over its bound.
+    /// A field holds a value its type refuses: a variant past the enum's last, or a value the type's stored
+    /// conversion refuses, such as an empty label, a counter below its initial value, or a `PortError` detail
+    /// over its bound.
     InvalidValue,
     /// The body decodes to a record whose own body differs from these bytes, such as a set out of order or a
-    /// varint with a needless byte.
+    /// varint with a needless byte, or its tag above the reader's level carries a needless byte.
     NotCanonical,
     /// `encode` refuses a record of `kind` whose `schema_version`, `version`, differs from
     /// `SchemaVersion::INITIAL`.
@@ -80,7 +82,7 @@ impl fmt::Display for FormError {
                 "the {kind:?} body's tag {tag} differs from its schema version {body}"
             ),
             Self::TrailingBytes => f.write_str("bytes follow the body"),
-            Self::Malformed => f.write_str("a field holds bytes that encode no value"),
+            Self::Malformed => f.write_str("the bytes break the wire format"),
             Self::InvalidValue => f.write_str("a field holds a value its type refuses"),
             Self::NotCanonical => f.write_str("the body differs from the record's own body"),
             Self::NotCurrent { kind, version } => write!(
@@ -98,7 +100,7 @@ impl std::error::Error for FormError {}
 fn from_postcard(error: postcard::Error) -> FormError {
     match error {
         postcard::Error::DeserializeUnexpectedEnd => FormError::Truncated,
-        // `serde` reports a refused constructor and an unknown variant through its custom error.
+        // `serde` reports a refused conversion and an unknown variant through its custom error.
         postcard::Error::SerdeDeCustom => FormError::InvalidValue,
         _ => FormError::Malformed,
     }
@@ -122,9 +124,16 @@ impl postcard::ser_flavors::Flavor for Bounded {
         self.try_extend(&[byte])
     }
 
+    /// The output grows by doubling, as a `Vec` does, with each request capped at `MAX_BODY_LEN`, so the buffer
+    /// it asks for never passes the bound.
     fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
-        if bytes.len() > MAX_BODY_LEN - self.0.len() {
+        let len = self.0.len();
+        if bytes.len() > MAX_BODY_LEN - len {
             return Err(postcard::Error::SerializeBufferFull);
+        }
+        if bytes.len() > self.0.capacity() - len {
+            let wanted = (len + bytes.len()).max(2 * self.0.capacity()).max(64);
+            self.0.reserve_exact(wanted.min(MAX_BODY_LEN) - len);
         }
         self.0.extend_from_slice(bytes);
         Ok(())
@@ -177,27 +186,34 @@ pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
 ///
 /// `kind` alone selects the shape, and a body holds no kind code, so bytes written for one kind may decode as
 /// another; a store reads `kind` from its row and compares the decoded record's key with the row's key. On
-/// success the record is the one value whose `encode` gives `bytes`. The refusals: `TooLarge` for more than
-/// `MAX_BODY_LEN` bytes; `Truncated` for bytes that end inside the tag or a field; `ZeroTag` for a tag of 0;
-/// `NewerThanReader` for a tag above `SchemaVersion::INITIAL`; `Malformed` for a field whose bytes break the
-/// wire format; `InvalidValue` for a field value its type refuses; `TrailingBytes` for bytes after the body;
-/// `TagMismatch` for a whole body whose own valid `schema_version` differs from its tag; and `NotCanonical` for a
-/// body that differs from the encoding of the record it decodes to.
+/// success the record is the one value whose `encode` gives `bytes`. The refusals, in the order `decode` makes
+/// them: `Truncated` for bytes that end inside the tag, and `Malformed` for a tag varint longer than a `u64`;
+/// `ZeroTag` for a tag of 0; for a tag above `SchemaVersion::INITIAL`, `NotCanonical` where the tag carries a
+/// needless byte and `NewerThanReader` otherwise; `TooLarge` for more than `MAX_BODY_LEN` bytes; `Truncated` for
+/// bytes that end inside a field, `Malformed` for a field whose bytes break the wire format and `InvalidValue`
+/// for a field value its type refuses; `TrailingBytes` for bytes after the body; `TagMismatch` for a whole body
+/// whose own valid `schema_version` differs from its tag; and `NotCanonical` for a body that differs from the
+/// encoding of the record it decodes to.
 pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
-    if bytes.len() > MAX_BODY_LEN {
-        return Err(FormError::TooLarge);
-    }
     let (tag, rest) = postcard::take_from_bytes::<u64>(bytes).map_err(from_postcard)?;
     let reader = SchemaVersion::INITIAL.get();
     if tag == 0 {
         return Err(FormError::ZeroTag);
     }
     if tag > reader {
+        // The shortest varint of `tag`: one byte for each 7 bits of its value.
+        let width = (u64::BITS - tag.leading_zeros()).div_ceil(7) as usize;
+        if bytes.len() - rest.len() != width {
+            return Err(FormError::NotCanonical);
+        }
         return Err(FormError::NewerThanReader {
             kind,
             stored: tag,
             reader,
         });
+    }
+    if bytes.len() > MAX_BODY_LEN {
+        return Err(FormError::TooLarge);
     }
     let record = match kind {
         RecordKind::Scope => Record::Scope(whole(rest)?),

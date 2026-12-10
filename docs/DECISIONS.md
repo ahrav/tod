@@ -351,11 +351,12 @@ The two cross-field rules are pure methods, since the fields are public and a ca
 ### `serde` and `postcard` join `blake3` in the core
 
 This replaces "`blake3` is the core's one dependency": the core's `[dependencies]` now hold `blake3`, `serde` and
-`postcard`, each with its default features off. `serde` 1.0 (resolved 1.0.230, features `derive` and `alloc`)
-gives every stored type one derived, reviewed encoding, since a hand-written encoder for eleven records and their
-supporting types would take far more than a hundred lines. `postcard` 1.2 (resolved 1.2.0, feature `alloc`)
-gives that encoding a published, stable wire format, version 1.1 of its specification, with no field names and no
-map, so a body holds the field values alone in field order. `cargo tree -p tod-core -e normal,build` counts 6
+`postcard`, each with its default features off. `serde` 1.0 (resolved 1.0.230, features `derive` and `alloc`) gives
+every stored type but the eleven minted ids one derived, reviewed encoding (the minted ids' 16 bytes are written by
+hand, as "Constrained types decode through their checks" records), since a hand-written encoder for eleven records
+and their supporting types would take far more than a hundred lines. `postcard` 1.2 (resolved 1.2.0, feature
+`alloc`) gives that encoding a published, stable wire format, version 1.1 of its specification, with no field names
+and no map, so a body holds the field values alone in field order. `cargo tree -p tod-core -e normal,build` counts 6
 crates under `serde` (`serde_core`, `serde_derive`, `proc-macro2`, `quote`, `syn`, `unicode-ident`) and 10 under
 `postcard` (`cobs`, `thiserror`, `thiserror-impl`, and `serde` with its 6), so the core's graph grows by 11 crates,
 from 9 to 20 on the aarch64 host; the graph across every target adds the same 11. `Cargo.lock` gains 13 package
@@ -377,18 +378,24 @@ would take far more than a hundred lines to give. It adds 4 crates to the test g
 `encode(&Record)` gives the varint of the record's `schema_version`, the tag, followed by the `postcard` encoding
 of the record's struct, and `decode(RecordKind, &[u8])` reads it back. The form level is `SchemaVersion::INITIAL`,
 the version every record constructor stamps; it is 1 and serves all eleven kinds, and the form adds no second
-constant. `encode` refuses a record whose `schema_version` is not the level with `FormError::NotCurrent`; a store
-adapter that writes through `encode` answers a put of such a record with `Invalid`. In this change no adapter
-calls `encode` yet: the in-memory adapter and the conformance suite of the record store stay as they are, the
-SQLite adapter's unit wires `encode` into its puts, and the unit of the indexed reads changes the one suite helper
-that raises a record's version.
+constant. `encode` refuses a record whose `schema_version` is not the level with `FormError::NotCurrent`, and a
+record whose body would pass `MAX_BODY_LEN` with `FormError::TooLarge`. A put whose record `encode` refuses, for
+either cause, is `Invalid` on every adapter of the record store: the specification's commit order names that one
+cause, "a put whose record `encode` refuses", which holds both, so `Invalid` still gains the one cause its C5
+names. In this change no adapter calls `encode` yet: the in-memory adapter and the conformance suite of the record
+store stay as they are. The SQLite adapter's unit wires `encode` into its puts; the unit of the indexed reads,
+which adds the off-level rule to the suite and changes the one suite helper that raises a record's version, adds
+the in-memory refusal through `encode` and a suite rule that a record whose body is `MAX_BODY_LEN` bytes lands and
+a transaction holding one a byte longer is `Invalid` and applies none of its puts, on both adapters.
 
-`decode` refuses, in this order: bytes longer than `MAX_BODY_LEN` (`TooLarge`); bytes that end inside the tag
-(`Truncated`) or a tag varint longer than a `u64` (`Malformed`); a tag of 0 (`ZeroTag`); a tag above the level with `NewerThanReader` and the kind and both
-versions, since a read followed by a put would drop the fields of the newer level; then, while reading the
-struct, a cut body (`Truncated`), a field whose bytes break the wire format (`Malformed`) and a field value its
-type refuses (`InvalidValue`); a trailing byte (`TrailingBytes`); and last, for a body that decoded whole, a valid
-`schema_version` other than its tag (`TagMismatch`), and then a body other than the record's own (`NotCanonical`). A body
+`decode` refuses, in this order: bytes that end inside the tag (`Truncated`) or a tag varint longer than a `u64`
+(`Malformed`); a tag of 0 (`ZeroTag`); a tag above the level, with `NotCanonical` where its varint carries a
+needless byte, which no writer gives, and otherwise with `NewerThanReader` and the kind and both versions, since a
+read followed by a put would drop the fields of the newer level; bytes longer than `MAX_BODY_LEN` (`TooLarge`), so
+a newer body is named as newer whatever its length; then, while reading the struct, a cut body (`Truncated`), a
+field whose bytes break the wire format (`Malformed`) and a field value its type refuses (`InvalidValue`); a
+trailing byte (`TrailingBytes`); and last, for a body that decoded whole, a valid `schema_version` other than its
+tag (`TagMismatch`), and then a body other than the record's own (`NotCanonical`). A body
 `schema_version` of 0 is a value `SchemaVersion` refuses, so it gives `InvalidValue` while the struct is read and
 never reaches the tag comparison. A lower tag will select a frozen copy of that level's shape and fill each later
 field with its default; level 1 has no lower level, so no such copy exists yet. At level 1 every accepted body
@@ -408,17 +415,30 @@ outside UTF-8) gives `Malformed`, and a value its type refuses, a variant past a
 
 ### A body is at most 1 MiB
 
-`MAX_BODY_LEN` is 1,048,576 bytes. `decode` refuses longer bytes before it reads them, and `encode` writes through
-a `postcard` output that fails at the first byte past the bound, so a record whose body would be longer gives
-`TooLarge` before more than the bound is held, and every body `encode` writes is one `decode` reads. A record is
-metadata: every payload stands in the blob store by its hash, and the longest single text of a record is 4,096
-bytes, so the bound holds some 250 texts at their longest or some 60,000 ids in one list. The bound caps what one
-decode holds. A stored member of a list becomes at most about 28 bytes of heap for each stored byte, the extreme
-being a one-byte alias, two stored bytes that become a `String` and its allocation, so one decode of a body at the
-bound holds at most about 28 MiB beyond its input, plus at most 1 MiB that `serde` reserves for each list from its
-stored count, plus the re-encoded body of the canonical check. The bound is part of the stored form: lowering it
-would leave stored bodies unreadable, so it never falls, and raising it reaches every reader before any writer
-uses it, since a reader of the old bound refuses the longer bodies with `TooLarge`.
+`MAX_BODY_LEN` is 1,048,576 bytes. `decode` refuses longer bytes at the current level after it reads the tag and
+before it reads any field, and `encode` writes through a `postcard` output that fails at the first byte past the
+bound, so a record whose body would be longer gives `TooLarge`, and every body `encode` writes is one `decode`
+reads. That output grows by doubling with each request capped at the bound, so the buffer it asks for never
+passes 1 MiB; the allocator may round a request up. A record is metadata: it holds no payload bytes, only a
+reference to them, a blob's hash or a locator with the hash a fetch is checked against, and the longest single
+text of a record is 4,096 bytes, so the bound holds some 250 texts at their longest or some 60,000 ids in one
+list.
+
+The bound limits what one decode builds, and the heap that build takes is an estimate, not a ceiling the code
+enforces. The extreme is a list of one-byte aliases: a body at the bound holds about 524,000 of them, two stored
+bytes each. On a 64-bit target whose allocator gives at least 32 bytes for each allocation, as glibc's does, each
+becomes a 24-byte `String` in the list's buffer and a 32-byte allocation, and the buffer grows by doubling from
+the first capacity `serde` reserves from the stored count, at most 1 MiB, to about 700,000 members, so after the
+decode the list holds about 17 MiB of buffer and 17 MiB of strings. While the buffer regrows, the old and the new
+buffer stand together, and the canonical check then re-encodes a body of up to 1 MiB, so the peak stands some MiB
+above that figure; other allocators give other figures.
+
+The bound is part of the stored form. Lowering it would leave stored bodies unreadable, so it never falls. Raising
+it changes the values the stored form accepts, so once the stability rules bind it is a level change, and the
+first raise designs its rollout as a level raise does: it splits the bound `decode` reads from the bound `encode`
+writes, and the release that reads the higher bound ships before the release that writes it. Until then a reader
+of the lower bound refuses a longer body at its own level with `TooLarge`, and a body at a newer level with
+`NewerThanReader`.
 
 ### Constrained types decode through their checks
 
@@ -428,18 +448,20 @@ their `TextError`; `SchemaVersion` and `GoalVersion` from a `u64`, refused below
 (`FencingToken` shares the definition and accepts every value); and `PortError` from its kind and detail. The
 labels', the texts' and the counters' conversions accept exactly what their type's `new` accepts. `PortError`'s
 keeps a detail of up to `PortError::MAX_DETAIL_LEN` bytes, the empty detail and one at the bound among them, as
-stored, and refuses a longer one with `TextError::TooLong` where `PortError::new` cuts it, so a stored detail is
-read back whole or not at all. `decode` reports each refusal as `InvalidValue`. `DeliveryId` decodes through its
+stored, and refuses a longer one with `port_error::DetailTooLong` where `PortError::new` cuts it, so a stored detail
+is read back whole or not at all. `decode` reports each refusal as `InvalidValue`. `DeliveryId` decodes through its
 two bounded texts: its own constructor checks nothing beyond them. A stored `Position` of 0 decodes as
 `Position::START`, as "Position zero is reserved for the start cursor" has it, so a position has no invalid stored
 value; a minted id, a hash and an operation id are any bytes of their length.
 
-The stored types' `serde` impls serve the stored form, and each reads the shape it writes. `PortError` writes a
-struct of its two fields and reads from a private struct of the same name, fields and field order, which the
-conversion then checks; `postcard` gives the two shapes one byte sequence, and a test reads a `PortError` back
-through `serde_json`, which tells a struct from a tuple. A label, a bounded text and a counter write a newtype
-struct and read their inner value, a pair that every format with transparent newtype structs, `postcard` and
-`serde_json` among them, reads back.
+The stored types' `serde` impls serve the stored form. `PortError` reads the shape it writes: it writes a struct
+of its two fields and reads from a private struct of the same name, fields and field order, which the conversion
+then checks; `postcard` gives the two shapes one byte sequence, and a test reads a `PortError` and a
+`SourceCursor` that holds one back through `serde_json`, which tells a struct from a tuple. A label, a bounded
+text and a counter write a newtype struct and read their inner value, so they read back in a format whose newtype
+structs are transparent, `postcard` and `serde_json` among them, which a test pins for one of each; a format that
+tells a newtype struct from its inner value reads none of them back. Every decode bounds its input by
+`MAX_BODY_LEN`; a caller that runs a stored type's `Deserialize` on other input bounds that input itself.
 
 The `serde` derive is an attribute line of its own, `#[derive(serde::Serialize, serde::Deserialize)]`, first among
 a stored type's attributes, above its doc comment, with its `#[serde(try_from = ..)]` line, where it has one,
@@ -497,16 +519,19 @@ No map, float or pointer-sized integer stands in a stored type. A set such as `A
 so the `Ord` of a set's member type is part of the stored form. Fields keep their order and their types. Enum
 variants are only appended; serde numbers them by declaration order, whatever discriminant they carry. A record
 gains a field only at its end, after every existing field, with a default. At level 1 the four common fields end
-each record, as "The nine records keep one plain form, frozen at the seal" has it; that layout describes the level
-1 shape, and a field added later stands after `schema_version`. The wire format reads a struct as a fixed sequence
-of fields, so every added field is a level change, and the conversion from the frozen copy of the old shape
-supplies the default. Every change of stored bytes, or of the values a stored type accepts, raises the level by one
-in the same commit. Key bytes and index column bytes never change, and a new projection is a new column. The values
-a stored identity accepts, the key identities and `DeliveryId` among them, never narrow: a key, a reference in a
-body and an index column all hold the same identity, so a change that refuses an identity once accepted needs a
-migration of keys, references and index columns together, which a level raise of the body alone does not give. A
-golden constant is never edited. The rules bind from the first store that outlives a test run, the first
-deployment's. Until then the level stays 1, and a golden changes only beside an entry of this file that says why.
+each record, as "The nine records keep one plain form, frozen at the seal" has it; that layout describes the level 1
+shape, and a field added later stands after `schema_version`. The wire format reads a struct as a fixed sequence of
+fields, so every added field is a level change, and the conversion from the frozen copy of the old shape supplies
+the default. Every change of stored bytes, or of the values a stored type accepts, raises the level by one in the
+same commit. A writer stamps a level only on values that level accepts: a record that holds a variant or a value
+first accepted at a newer level, whether read from a store or built in memory, is written at that newer level or
+refused with a named error, and never mapped to an older value. Key bytes and index column bytes never change, and a
+new projection is a new column. The values a stored identity accepts, the key identities and `DeliveryId` among
+them, never narrow: a key, a reference in a body and an index column all hold the same identity, so a change that
+refuses an identity once accepted needs a migration of keys, references and index columns together, which a level
+raise of the body alone does not give. A golden constant is never edited. The rules bind from the first store that
+outlives a test run, the first deployment's. Until then the level stays 1, and a golden changes only beside an entry
+of this file that says why.
 
 A level raise is read before it is written. The level is both what the writer stamps and the highest level the
 reader takes, so a binary rolled back past a raise refuses the new bodies with `NewerThanReader`. The first raise

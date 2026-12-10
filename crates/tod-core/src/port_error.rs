@@ -74,22 +74,35 @@ impl PortError {
     }
 }
 
-/// The conversion a decode runs. It keeps a detail of up to `MAX_DETAIL_LEN` bytes as it is and refuses a longer
-/// one with `TextError::TooLong`, where `new` cuts it, so a stored detail is read back whole or not at all.
+/// Why a stored `PortError` was refused: its detail is longer than `PortError::MAX_DETAIL_LEN` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailTooLong;
+
+impl fmt::Display for DetailTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the detail is longer than its bound")
+    }
+}
+
+impl std::error::Error for DetailTooLong {}
+
+/// The checked conversion, the public form of the one a decode runs. It keeps a detail of up to `MAX_DETAIL_LEN`
+/// bytes as it is and refuses a longer one with `DetailTooLong`, where `new` cuts it, so a stored detail is read
+/// back whole or not at all.
 impl TryFrom<(PortErrorKind, String)> for PortError {
-    type Error = crate::records::TextError;
+    type Error = DetailTooLong;
 
     fn try_from((kind, detail): (PortErrorKind, String)) -> Result<Self, Self::Error> {
         if detail.len() <= Self::MAX_DETAIL_LEN {
             Ok(Self { kind, detail })
         } else {
-            Err(crate::records::TextError::TooLong)
+            Err(DetailTooLong)
         }
     }
 }
 
 impl TryFrom<stored::PortError> for PortError {
-    type Error = crate::records::TextError;
+    type Error = DetailTooLong;
 
     fn try_from(stored: stored::PortError) -> Result<Self, Self::Error> {
         Self::try_from((stored.kind, stored.detail))

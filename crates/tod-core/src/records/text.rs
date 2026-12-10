@@ -7,8 +7,7 @@ use std::fmt;
 pub enum TextError {
     /// The text is empty.
     Empty,
-    /// The text is longer, in bytes, than its bound: its type's `MAX_LEN`, or `PortError::MAX_DETAIL_LEN` for a
-    /// stored port error's detail.
+    /// The text is longer, in bytes, than its type's `MAX_LEN`.
     TooLong,
     /// A label holds a byte other than a lowercase ASCII letter, a digit, `_`, `-` or `.`.
     BadLabelByte,
