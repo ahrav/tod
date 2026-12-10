@@ -49,12 +49,10 @@ const PENDING_STEPS: &str = "run the pending layout steps";
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
 #[must_use]
 pub fn system_clock() -> Timestamp {
-    let millis = SystemTime::now()
+    let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
-    Timestamp::from_millis(millis)
+        .unwrap_or_default();
+    Timestamp::from_millis(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// A handle on one store file. Each worker takes a handle of its own.
@@ -134,10 +132,8 @@ impl SqliteStore {
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
         sync_dir(dir, "sync the store directory")?;
-        sync_dir(
-            dir.parent().unwrap_or(dir),
-            "sync the store directory's parent",
-        )?;
+        let parent = dir.parent().unwrap_or(dir);
+        sync_dir(parent, "sync the store directory's parent")?;
         Ok(Self::new(connection, clock))
     }
 
@@ -166,13 +162,10 @@ impl SqliteStore {
         // A trailing separator makes lstat follow the final symbolic link on Unix.
         let directory = match fs::symlink_metadata(dir.components().as_path()) {
             Ok(found) if found.is_dir() => found,
-            Ok(_) => return Err(OpenError::NotRegularFile),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                return Err(OpenError::NotRegularFile);
+            Err(error) if !absent(&error) => {
+                return Err(OpenError::io("read the store directory's metadata")(error));
             }
-            Err(error) => return Err(OpenError::io("read the store directory's metadata")(error)),
+            _ => return Err(OpenError::NotRegularFile),
         };
         let path = dir.join(FILE_NAME);
         let Some(file) = regular(&path)? else {
@@ -264,17 +257,14 @@ impl SqliteStore {
         main: &Path,
     ) -> Result<Self, OpenError> {
         const TEMPORARY: &str = "check the temporary schema";
+        const TEMPORARY_OBJECTS: &str = "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)";
         set_pragma(
             &connection,
             "read_uncommitted",
             0,
             "turn off uncommitted reads",
         )?;
-        if scalar::<bool>(
-            &connection,
-            "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)",
-            TEMPORARY,
-        )? {
+        if scalar::<bool>(&connection, TEMPORARY_OBJECTS, TEMPORARY)? {
             return Err(OpenError::setting(TEMPORARY));
         }
         let current = transaction(
@@ -327,23 +317,18 @@ impl SqliteStore {
 /// `check` reports the first failure in validation order. On success, it returns the store's validated
 /// `user_version`.
 fn check(connection: &Connection, steps: &[&str], main: &Path) -> Result<usize, OpenError> {
+    const APPLICATION_ID: &str = "PRAGMA main.application_id";
+    const USER_VERSION: &str = "PRAGMA main.user_version";
+    const JOURNAL_MODE: &str = "PRAGMA main.journal_mode";
     layout::probe(connection).map_err(OpenError::engine("read the schema"))?;
     check_length(connection, main)?;
-    let application_id: i64 = scalar(
-        connection,
-        "PRAGMA main.application_id",
-        "read the application id",
-    )?;
+    let application_id: i64 = scalar(connection, APPLICATION_ID, "read the application id")?;
     if application_id != layout::APPLICATION_ID {
         return Err(OpenError::ApplicationId {
             found: application_id,
         });
     }
-    let user_version: i64 = scalar(
-        connection,
-        "PRAGMA main.user_version",
-        "read the layout number",
-    )?;
+    let user_version: i64 = scalar(connection, USER_VERSION, "read the layout number")?;
     if user_version <= 0 {
         return Err(OpenError::NoLayout);
     }
@@ -356,11 +341,7 @@ fn check(connection: &Connection, steps: &[&str], main: &Path) -> Result<usize, 
             known: layout::number(steps),
         });
     };
-    let mode: String = scalar(
-        connection,
-        "PRAGMA main.journal_mode",
-        "read the journal mode",
-    )?;
+    let mode: String = scalar(connection, JOURNAL_MODE, "read the journal mode")?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(OpenError::JournalMode);
     }
@@ -600,11 +581,14 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
     match fs::symlink_metadata(path) {
         Ok(found) if found.is_file() => Ok(Some(found)),
         Ok(_) => Err(OpenError::NotRegularFile),
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            Ok(None)
-        }
+        Err(error) if absent(&error) => Ok(None),
         Err(error) => Err(OpenError::io("read a store file's metadata")(error)),
     }
+}
+
+/// A path whose lookup ends at a missing entry or at a component that is no directory names no entry.
+fn absent(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 fn scalar<T: FromSql>(
