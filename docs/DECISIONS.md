@@ -825,7 +825,9 @@ specification, and none asks more of a kernel than decision 8 does.
   event's blob holds its bytes, so an intake that commits its events and its cursor apart fails.
 - Every takeover asserts that the grant raises the stored token and that the task stores the lease, and bounds
   the new expiry by the store's time at the claim, read through the observer, and the lease term. I6's statement
-  says each grant raises the token. Every observer read of a task asserts that its two lease fields are both set
+  says each grant raises the token. Decision 6 has a claim commit one put on the task, so every takeover also
+  asserts that each other record and its version, and each destination's sends and writes, read just before the
+  claim, stand unchanged after it. Every observer read of a task asserts that its two lease fields are both set
   or both empty, decision 3's rule, without saying which a park or a finish leaves.
 - In `kill_around_accept_never_duplicates` the clean run's successor finds `Confirmed` and expects decision 8's
   behavior on a confirmed operation: `dispatch` returns `Confirmed` and writes nothing. Every successor repeats
@@ -840,6 +842,18 @@ specification, and none asks more of a kernel than decision 8 does.
   the store's `Fenced` result alone, so a kernel that refuses a current token on time fails, and an expired
   holder that no claim replaced still commits. The stale lease is also sent through the current holder's kernel
   handle, so a kernel that judges the fence by the worker's identity fails.
+- The kill-cut checks of `handled_mark_shares_transaction` and `two_workers_kill_one_other_finishes` find a
+  step's continuation by its fixture key, the wait's correlation id or the step's destination, whatever task the
+  stored row names, and assert that the row names the step's task. A row under another task fails at the cut
+  rather than reading as absent.
+- Every cut of the Dispatched sweep of `late_receipt_settles_after_cancel` is judged before the case picks its
+  branch: the task holds at most one operation at each of the two requested destinations and none elsewhere; an
+  absent or `Intended` first operation has no write; a `Dispatched` or `Confirmed` one has at most one write, under
+  its id and in the first wording, and the receipt its state calls for; `Unknown` and `Failed` fail; and a second
+  operation is `Intended` with no receipt.
+- After the completions' intake and after each settlement and dispatch of the two-workers case, each effect
+  step's destination holds exactly the sends of that step's own dispatch, so a verb that delivers another step's
+  operation early fails at the verb that sent it.
 
 ### A new gate starts in observe mode
 
