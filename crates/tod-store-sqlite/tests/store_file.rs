@@ -1473,14 +1473,7 @@ fn from_connection_refuses_a_setting_or_a_transaction_that_took_no_effect() {
         );
         if name == "synchronous" {
             // The caller vetoed FULL. A verified FULL connection owns checkpoint and cleanup.
-            assert_eq!(
-                fs::read(dir.join(FILE_NAME)).expect("read the database"),
-                base
-            );
-            let wal = dir.join(format!("{FILE_NAME}-wal"));
-            if wal.try_exists().expect("check for a retained log") {
-                assert_eq!(fs::metadata(wal).expect("stat the log").len(), 0);
-            }
+            assert_held_empty_log(&dir, &base, name);
             drop(SqliteStore::open(&dir, clock()).expect("close at FULL"));
         }
         assert_eq!(listing(&dir), store_alone(&base), "{name}");
@@ -1973,6 +1966,7 @@ fn from_connection_refuses_schema_repair_mode() {
         })
         .expect("give an index a root page past the file");
     let before = listing(&dir);
+    let bytes = fs::read(&path).expect("read the closed store");
     let repair = Connection::open(&path).expect("open");
     repair
         .set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
@@ -1991,11 +1985,7 @@ fn from_connection_refuses_schema_repair_mode() {
             .expect_err("a root page past the file"),
         OpenError::Damaged { code: 11 }
     );
-    assert_eq!(
-        listing(&dir),
-        before,
-        "the cold refusal leaves the store as it was"
-    );
+    assert_held_empty_log(&dir, &bytes, "the cold refusal before FULL is verified");
     let warm = Connection::open(&path).expect("open");
     warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
         .expect("turn on repair mode");
@@ -2016,11 +2006,7 @@ fn from_connection_refuses_schema_repair_mode() {
         SqliteStore::from_connection(warm, clock()).expect_err("a schema cached in repair mode"),
         OpenError::Damaged { code: 11 }
     );
-    assert_eq!(
-        listing(&dir),
-        before,
-        "the warm refusal leaves the store as it was"
-    );
+    assert_held_empty_log(&dir, &bytes, "the warm refusal before FULL is verified");
     remove(&parent);
 }
 

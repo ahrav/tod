@@ -139,7 +139,7 @@ impl SqliteStore {
         sync_dir(dir, "sync the store directory")?;
         let parent = dir.parent().unwrap_or(dir);
         sync_dir(parent, "sync the store directory's parent")?;
-        Self::settle(connection, clock, false, Ok(()))
+        Self::settle(connection, clock, false, true, Ok(()))
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
@@ -214,7 +214,8 @@ impl SqliteStore {
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| validate(&connection, layout::STEPS, &path));
-        Self::settle(connection, clock, false, checked)
+        // The connection opens at the engine's default sync level, `FULL`, whether or not the statement took effect.
+        Self::settle(connection, clock, false, true, checked)
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -224,14 +225,16 @@ impl SqliteStore {
     /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. Before the
     /// connection's first read of the file it refuses a connection inside a transaction or with an active
     /// statement, a read-only connection, an attachment, a main file whose name is no UTF-8 (`open` takes such
-    /// a path), a main file of 0 or 1 bytes, a rollback journal beside the main file, exclusive main locking,
+    /// a path), an entry at the main file's name that is no regular file, a symbolic link among them, a main
+    /// file of 0 or 1 bytes, a rollback journal beside the main file, exclusive main locking,
     /// and the schema repair setting (`writable_schema`). It then drops the connection's cached schema with
     /// `writable_schema = RESET`, which reads nothing of the file, and sets and reads back `synchronous=FULL`.
     /// Before its first check it turns the connection's close checkpoint off, and the returned handle takes back
     /// the caller's setting. A refused connection closes without the checkpoint, as `open`'s refused handle does,
-    /// except where the log reads absent or empty as the refusal returns: the connection then takes back the
-    /// caller's setting, and a caller's setting that skips the close checkpoint or keeps the log leaves the empty
-    /// log and index beside the file. `from_connection` then refuses a `query_only` connection, sets
+    /// except where the refusal comes after the readback of `synchronous=FULL` and the log reads absent or empty
+    /// as the refusal returns: the connection then takes back the caller's setting, and a caller's setting that
+    /// skips the close checkpoint or keeps the log leaves the empty log and index beside the file. A refusal
+    /// before that readback leaves the empty log and index that the connection's first read opened. `from_connection` then refuses a `query_only` connection, sets
     /// and reads back `read_uncommitted=OFF`, and rejects a connection whose `temp` schema contains an object.
     /// It reads the schema table, the header and the `meta` row, in that order, in one read transaction, and
     /// then refuses a store that the engine marks read-only. Where the store's layout is older than this
@@ -260,6 +263,7 @@ impl SqliteStore {
     /// # Errors
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
+    /// `NotRegularFile` where the entry at the main file's name is no regular file. commentlint: allow(JUDGE)
     /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes. commentlint: allow(JUDGE)
     /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length commentlint: allow(JUDGE)
     /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its commentlint: allow(JUDGE)
@@ -278,22 +282,26 @@ impl SqliteStore {
         steps: &[&str],
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
-        let checked = admit(&connection).and_then(|main| validate(&connection, steps, &main));
-        Self::settle(connection, clock, keep, checked)
+        let mut full = false;
+        let checked =
+            admit(&connection, &mut full).and_then(|main| validate(&connection, steps, &main));
+        Self::settle(connection, clock, keep, full, checked)
     }
 
     /// An admitted handle takes back `keep`, the close checkpoint setting that the connection had before the
-    /// call. A refused connection closes without the checkpoint, except beside a log that reads absent or empty
-    /// as the refusal returns: that log holds no frame for the checkpoint to fold, and the close removes the
-    /// empty log and index that the connection opened.
+    /// call. A refused connection closes without the checkpoint, except where `full` holds, the connection's
+    /// sync level is `FULL`, and the log reads absent or empty as the refusal returns: the connection then takes
+    /// back `keep`, and a close checkpoint removes the empty log and index that the connection opened. A
+    /// checkpoint at a lower level, such as `OFF`, would fold a peer's later frames into the main file unsynced.
     fn settle(
         connection: Connection,
         clock: HostClock,
         keep: bool,
+        full: bool,
         checked: Result<(), OpenError>,
     ) -> Result<Self, OpenError> {
         let empty = |main: &str| !main.is_empty() && log_len(Path::new(main)).is_ok_and(|n| n == 0);
-        let released = (checked.is_ok() || connection.path().is_some_and(empty))
+        let released = (checked.is_ok() || full && connection.path().is_some_and(empty))
             .then(|| connection.set_db_config(NO_CHECKPOINT, keep));
         checked?;
         released.transpose().map_err(OpenError::engine(HOLD_LOG))?;
@@ -475,9 +483,9 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
     }
 }
 
-/// `admit` returns the main file's path, empty for a temporary or in-memory database, and the caller's close
-/// checkpoint setting, which the admitted handle takes back.
-fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
+/// `admit` returns the main file's path, empty for a temporary or in-memory database, and sets `full` once
+/// `synchronous=FULL` reads back, also on a refusal after that readback.
+fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError> {
     const WRITES: &str = "check that the connection writes";
     const LOCKING: &str = "check the main locking mode";
     const NAME: &str = "read the store file's name";
@@ -535,6 +543,7 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
             .execute_batch("PRAGMA writable_schema = RESET")
             .map_err(OpenError::engine(REPAIR))?;
         set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        *full = true;
         Ok(main)
     });
     if !entered_idle {
@@ -574,14 +583,20 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
 /// `preflight` reads metadata alone: closing a descriptor on the main file would drop the process's locks.
 /// The engine deletes a log beside a main file of no page, and replays a rollback journal at its first read,
 /// so a main file whose metadata reads with an error, its name moved away or unreadable, is refused at a named
-/// step; `admit` then refuses a connection whose file another entry at the name replaced.
+/// step, and an entry at the name that is no regular file is refused as `NotRegularFile`; `admit` then refuses a
+/// connection whose file another entry at the name replaced.
 fn preflight(main: &Path) -> Result<(), OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(());
     }
     let found =
         fs::symlink_metadata(main).map_err(OpenError::io("read the store file's metadata"))?;
-    if found.is_file() && found.len() <= 1 {
+    // The `unix` VFS follows a symbolic link at the name, so a link to the connection's own 0-byte file passes
+    // the moved-file check.
+    if !found.is_file() {
+        return Err(OpenError::NotRegularFile);
+    }
+    if found.len() <= 1 {
         return Err(OpenError::ApplicationId { found: 0 });
     }
     match fs::symlink_metadata(sidecar(main, "-journal")) {

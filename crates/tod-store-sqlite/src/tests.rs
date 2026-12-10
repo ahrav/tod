@@ -483,8 +483,13 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
             .expect("turn the close checkpoint on");
         assert!(!hold(&connection).expect("hold the log"), "{sql}");
-        let refusal = admit(&connection).expect_err("an active statement");
+        let mut full = false;
+        let refusal = admit(&connection, &mut full).expect_err("an active statement");
         assert_eq!(refusal, OpenError::InTransaction, "{sql}");
+        assert!(
+            !full,
+            "{sql}: no FULL readback after a rollback that left the statement active"
+        );
         assert!(
             refusal.to_string().contains("active statement"),
             "{refusal}"
@@ -495,7 +500,7 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"
         );
     }
-    assert!(admit(&connection).is_ok());
+    assert!(admit(&connection, &mut false).is_ok());
     drop(connection);
     remove(dir.parent().expect("the test's directory"));
 }
@@ -510,7 +515,9 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
             "PRAGMA synchronous = OFF; BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;",
         )
         .expect("stage a write at synchronous OFF");
-    assert_eq!(admit(&connection), Err(OpenError::InTransaction));
+    let mut full = false;
+    assert_eq!(admit(&connection, &mut full), Err(OpenError::InTransaction));
+    assert!(full, "FULL reads back after a rollback that took effect");
     assert!(connection.is_autocommit());
     let level: i64 = connection
         .query_row("PRAGMA synchronous", [], |row| row.get(0))
