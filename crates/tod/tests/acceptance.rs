@@ -6,6 +6,7 @@ mod acceptance {
 
             use tod_core::port_error::PortError;
             use tod_core::ports::blob_store::BlobStore;
+            use tod_core::ports::clock::InMemoryClock;
             use tod_core::ports::record_store::{
                 Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
             };
@@ -19,9 +20,6 @@ mod acceptance {
             use tod_kernel::{Kernel, KernelError};
 
             const MAX_PAYLOAD: u64 = 8192;
-
-            /// The most parts a request lists: the head's two and three for each of 24 turns.
-            const MAX_PARTS: u64 = 2 + 3 * 24;
 
             fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
@@ -62,11 +60,14 @@ mod acceptance {
                 }
 
                 /// An addition drawn at random: a new event (one in ten a copy of an earlier event's or output's
-                /// bytes), a model output, an earlier event listed again, or the separator.
-                fn addition(&mut self, events: usize, payloads: &[Vec<u8>]) -> Addition {
+                /// bytes), a model output, an earlier event listed again (`events` holds the prompt position of
+                /// each new event), or the separator.
+                fn addition(&mut self, events: &[usize], payloads: &[Vec<u8>]) -> Addition {
                     match self.next() % 10 {
                         5 | 6 => Addition::Output(self.payload(0)),
-                        7 if events > 0 => Addition::RepeatEvent(self.index(events)),
+                        7 if !events.is_empty() => {
+                            Addition::RepeatEvent(events[self.index(events.len())])
+                        }
                         8 if !payloads.is_empty() => {
                             Addition::Event(payloads[self.index(payloads.len())].clone())
                         }
@@ -79,7 +80,7 @@ mod acceptance {
             enum Addition {
                 Event(Vec<u8>),
                 Output(Vec<u8>),
-                /// The session's event of this ordinal, listed again.
+                /// The event at this zero-based position of the prompt, listed again.
                 RepeatEvent(usize),
                 Separator,
             }
@@ -142,9 +143,10 @@ mod acceptance {
                     for (feature, &turn) in plan.iter().zip(&order) {
                         forced[turn] = Some(*feature);
                     }
-                    // The bytes of each event and output so far, and the count of events.
+                    // The bytes of each event and output so far, and the prompt position of each new event.
                     let mut payloads: Vec<Vec<u8>> = Vec::new();
-                    let (mut parts, mut events) = (2_u64, 0_usize);
+                    let mut events: Vec<usize> = Vec::new();
+                    let mut parts = 2_u64;
                     let mut turns = Vec::with_capacity(count);
                     for (turn, feature) in forced.into_iter().enumerate() {
                         let added = usize::try_from(draws.within(1, 3)).expect("at most 3");
@@ -161,7 +163,7 @@ mod acceptance {
                             } else {
                                 match feature.filter(|_| at == slot) {
                                     // The session's first event, which is never empty.
-                                    Some(Forced::RepeatEvent) => Addition::RepeatEvent(0),
+                                    Some(Forced::RepeatEvent) => Addition::RepeatEvent(events[0]),
                                     Some(Forced::CopyEvent) => Addition::Event(payloads[0].clone()),
                                     Some(Forced::Output) => Addition::Output(draws.payload(1)),
                                     Some(Forced::Separator) => Addition::Separator,
@@ -176,12 +178,13 @@ mod acceptance {
                                     Some(
                                         Forced::FourBreakpoints | Forced::LastBreakpointIsCount,
                                     )
-                                    | None => draws.addition(events, &payloads),
+                                    | None => draws.addition(&events, &payloads),
                                 }
                             };
                             match &addition {
                                 Addition::Event(bytes) => {
-                                    events += 1;
+                                    let position = parts + at as u64;
+                                    events.push(usize::try_from(position).expect("fits usize"));
                                     payloads.push(bytes.clone());
                                 }
                                 Addition::Output(bytes) => payloads.push(bytes.clone()),
@@ -217,19 +220,23 @@ mod acceptance {
                             breakpoints: breakpoints.into_iter().collect(),
                         });
                     }
-                    let foreign_event = draws.payload(1);
-                    // One byte longer than any payload, and so longer than any manifest too (at most 160 bytes
-                    // plus 34 for each of at most 74 parts): no blob of the first compartment equals it.
+                    // The payloads that only the second compartment holds are longer than any payload, and so
+                    // than any manifest too (at most 160 bytes plus 34 for each of at most 74 parts), and differ
+                    // in length from one another: no blob of the first compartment equals one of them.
+                    let max = usize::try_from(MAX_PAYLOAD).expect("fits usize");
+                    let mut foreign_event = draws.payload(1);
+                    foreign_event.resize(max + 2, 0xa5);
                     let mut foreign_blob = draws.payload(1);
-                    foreign_blob
-                        .resize(usize::try_from(MAX_PAYLOAD).expect("fits usize") + 1, 0xa5);
+                    foreign_blob.resize(max + 1, 0xa5);
+                    let mut foreign_output = draws.payload(1);
+                    foreign_output.resize(max + 3, 0xa5);
                     Self {
                         head,
                         separator,
                         turns,
                         foreign_event,
                         foreign_blob,
-                        foreign_output: draws.payload(1),
+                        foreign_output,
                         output: draws.payload(1),
                     }
                 }
@@ -297,21 +304,25 @@ mod acceptance {
                 }
             }
 
-            /// A request of the session: its id, the count of parts it lists and its breakpoints.
+            /// A request of the session: its id, the count of parts it lists, its breakpoints and its prompt's
+            /// length and hash, as the case composed them.
             struct Request {
                 id: TraceId,
                 parts: usize,
                 breakpoints: Vec<u64>,
-            }
-
-            /// A request outside the session, listed with no breakpoints: its parts, its stated length and hash,
-            /// and what its rebuild gives, the prompt's bytes or the refusal.
-            struct Listed {
-                id: TraceId,
-                parts: Vec<EvidenceRef>,
                 total_len: u64,
                 prompt_hash: ContentHash,
+            }
+
+            /// A request outside the session: the manifest it was recorded with, what its rebuild gives (the
+            /// prompt's bytes or the refusal), the blob reads of that rebuild where the case knows each one, and
+            /// what it shows.
+            struct Listed {
+                id: TraceId,
+                manifest: Manifest,
                 rebuild: Result<Vec<u8>, TraceError>,
+                gets: Option<Vec<Pair>>,
+                what: &'static str,
             }
 
             /// What the recording half hands to the rebuilding half: the case's own copy of every part's bytes,
@@ -326,6 +337,8 @@ mod acceptance {
                 pointer: TraceId,
                 pointer_request: TraceId,
                 no_manifest: TraceId,
+                /// The one read of that entry's rebuild: its manifest's hash, in the second compartment.
+                no_manifest_get: Pair,
                 puts: Vec<Pair>,
                 made: BTreeSet<Pair>,
             }
@@ -362,10 +375,17 @@ mod acceptance {
                 Kernel::new(ports, worker)
             }
 
-            fn trace_error<T: std::fmt::Debug>(result: Result<T, KernelError>) -> TraceError {
-                match result {
-                    Err(KernelError::Trace(error)) => error,
+            fn trace_result<T>(result: Result<T, KernelError>) -> Result<T, TraceError> {
+                result.map_err(|error| match error {
+                    KernelError::Trace(error) => error,
                     other => panic!("a trace refusal was expected, got {other:?}"),
+                })
+            }
+
+            fn trace_error<T: std::fmt::Debug>(result: Result<T, KernelError>) -> TraceError {
+                match trace_result(result) {
+                    Err(error) => error,
+                    Ok(value) => panic!("a trace refusal was expected, got {value:?}"),
                 }
             }
 
@@ -377,30 +397,33 @@ mod acceptance {
                 }
             }
 
-            /// Every trace entry with its store version, through the record port.
-            fn entries(store: &dyn RecordStore) -> Vec<Versioned> {
-                store.scan(RecordKind::TraceEntry).expect("the store scans")
+            /// Every record of every kind with its store version, through the record port.
+            fn rows(store: &dyn RecordStore) -> Vec<Versioned> {
+                RecordKind::ALL
+                    .into_iter()
+                    .flat_map(|kind| store.scan(kind).expect("the store scans"))
+                    .collect()
             }
 
             fn in_one(gets: &[Pair], compartment: CompartmentId) -> bool {
                 gets.iter().all(|(read, _)| *read == compartment)
             }
 
+            /// The two head parts of every refused request, with their bytes.
+            type Head = [(EvidenceRef, Vec<u8>); 2];
+
             /// The recording half's writers over one set of ports.
             struct Session {
                 ports: Ports,
                 kernel: Kernel,
+                recording: Arc<Recording>,
                 minted: u128,
             }
 
             impl Session {
                 /// A blob put, then the event's commit.
                 fn event(&mut self, context: &TraceContext, bytes: &[u8]) -> EventId {
-                    let hash = self
-                        .ports
-                        .blob_store
-                        .put(context.compartment, bytes)
-                        .expect("the blob store takes the payload");
+                    let hash = self.blob(context.compartment, bytes);
                     self.minted += 1;
                     let id = EventId::mint(Timestamp::from_millis(1), self.minted)
                         .expect("time 1 has ids");
@@ -438,29 +461,62 @@ mod acceptance {
                 }
 
                 fn output(&self, context: &TraceContext, bytes: &[u8]) -> TraceId {
-                    let payload = TracePayload::Bytes(bytes.to_vec());
+                    self.record(
+                        context,
+                        TraceLabel::Output,
+                        TracePayload::Bytes(bytes.to_vec()),
+                    )
+                }
+
+                /// A pointer entry to bytes of `hash` held elsewhere.
+                fn pointer(
+                    &self,
+                    context: &TraceContext,
+                    label: TraceLabel,
+                    hash: ContentHash,
+                ) -> TraceId {
+                    let locator = Locator::new("snapshot/1").expect("a locator");
+                    self.record(context, label, TracePayload::Pointer { locator, hash })
+                }
+
+                fn record(
+                    &self,
+                    context: &TraceContext,
+                    label: TraceLabel,
+                    payload: TracePayload,
+                ) -> TraceId {
                     self.kernel
-                        .record_trace(context, TraceLabel::Output.kind(), payload)
-                        .expect("the output is recorded")
+                        .record_trace(context, label.kind(), payload)
+                        .expect("the entry is recorded")
+                }
+
+                /// Records a request that passes its checks, and shows that it reads one compartment.
+                fn request(&self, context: &TraceContext, manifest: &Manifest) -> TraceId {
+                    let (id, gets) = self
+                        .recording
+                        .reads(|| self.kernel.record_model_request(context, manifest));
+                    assert!(
+                        in_one(&gets, context.compartment),
+                        "recording reads one compartment"
+                    );
+                    id.expect("the request is recorded")
                 }
             }
 
-            /// A part one request lists where its prompt's head has two parts, and the refusal that part gives at
-            /// recording and at rebuild.
+            /// A part one request lists after a head of two parts, and the refusal that part gives at recording
+            /// and at rebuild.
             struct Probe {
                 part: EvidenceRef,
                 at: usize,
                 bytes: Vec<u8>,
                 refusal: TraceError,
-                /// The part's bytes stand in the second compartment alone, so no read names their hash.
-                foreign_only: bool,
                 what: &'static str,
             }
 
             impl Probe {
                 /// The head's two parts with the probe inserted at its index, and the true length and hash of
                 /// their bytes, so the probe is the manifest's one fault.
-                fn manifest(&self, head: &[(EvidenceRef, Vec<u8>); 2]) -> Manifest {
+                fn manifest(&self, head: &Head) -> Manifest {
                     let mut parts = vec![head[0].0, head[1].0];
                     parts.insert(self.at, self.part);
                     let mut whole = vec![head[0].1.clone(), head[1].1.clone()];
@@ -468,6 +524,20 @@ mod acceptance {
                     let whole = whole.concat();
                     Manifest::new(parts, vec![], whole.len() as u64, ContentHash::of(&whole))
                         .expect("no breakpoints")
+                }
+
+                /// The blob reads a correct kernel makes for the parts up to the probe: the head parts before
+                /// it, then the probe's own hash when it is a bare blob. A record of another compartment, a
+                /// missing record and a pointer entry are refused before any read of their bytes.
+                fn gets(&self, compartment: CompartmentId, head: &Head) -> Vec<Pair> {
+                    let mut gets: Vec<Pair> = head[..self.at]
+                        .iter()
+                        .map(|(_, bytes)| (compartment, ContentHash::of(bytes)))
+                        .collect();
+                    if let EvidenceRef::Blob(hash) = self.part {
+                        gets.push((compartment, hash));
+                    }
+                    gets
                 }
             }
 
@@ -486,45 +556,39 @@ mod acceptance {
                 }
                 let separator =
                     EvidenceRef::Blob(session.blob(home.compartment, &schedule.separator));
-                let mut events: Vec<(EventId, Vec<u8>)> = Vec::new();
                 let mut requests = Vec::with_capacity(schedule.turns.len());
                 for turn in &schedule.turns {
                     for addition in &turn.additions {
                         let (part, bytes) = match addition {
-                            Addition::Event(bytes) => {
-                                let id = session.event(home, bytes);
-                                events.push((id, bytes.clone()));
-                                (EvidenceRef::Event(id), bytes.clone())
-                            }
+                            Addition::Event(bytes) => (
+                                EvidenceRef::Event(session.event(home, bytes)),
+                                bytes.clone(),
+                            ),
                             Addition::Output(bytes) => (
                                 EvidenceRef::Trace(session.output(home, bytes)),
                                 bytes.clone(),
                             ),
-                            Addition::RepeatEvent(index) => {
-                                let (id, bytes) = events[*index].clone();
-                                (EvidenceRef::Event(id), bytes)
-                            }
+                            Addition::RepeatEvent(at) => (parts[*at], part_bytes[*at].clone()),
                             Addition::Separator => (separator, schedule.separator.clone()),
                         };
                         parts.push(part);
                         part_bytes.push(bytes);
                     }
                     let whole = part_bytes.concat();
+                    let (total_len, prompt_hash) = (whole.len() as u64, ContentHash::of(&whole));
                     let manifest = Manifest::new(
                         parts.clone(),
                         turn.breakpoints.clone(),
-                        whole.len() as u64,
-                        ContentHash::of(&whole),
+                        total_len,
+                        prompt_hash,
                     )
                     .expect("the schedule's breakpoints rise within the parts");
-                    let id = session
-                        .kernel
-                        .record_model_request(home, &manifest)
-                        .expect("the request is recorded");
                     requests.push(Request {
-                        id,
+                        id: session.request(home, &manifest),
                         parts: parts.len(),
                         breakpoints: turn.breakpoints.clone(),
+                        total_len,
+                        prompt_hash,
                     });
                 }
                 (parts, part_bytes, requests)
@@ -539,16 +603,20 @@ mod acceptance {
                 // Records of the second compartment whose bytes the first compartment holds as well.
                 let mirrored_event = session.event(&foreign, &schedule.head[0]);
                 let mirrored_output = session.output(&foreign, &schedule.head[1]);
+                let foreign_pointer = session.pointer(
+                    &foreign,
+                    TraceLabel::Output,
+                    ContentHash::of(&schedule.output),
+                );
                 let never_event =
                     EventId::mint(Timestamp::from_millis(1), u128::MAX).expect("time 1 has ids");
                 let never_trace = TraceId::mint(Timestamp::from_millis(1), u128::MAX - 1)
                     .expect("time 1 has ids");
-                let probe = |part, at, bytes: &[u8], refusal, foreign_only, what| Probe {
+                let probe = |part, at, bytes: &[u8], refusal, what| Probe {
                     part,
                     at,
                     bytes: bytes.to_vec(),
                     refusal,
-                    foreign_only,
                     what,
                 };
                 vec![
@@ -557,7 +625,6 @@ mod acceptance {
                         2,
                         &schedule.foreign_event,
                         TraceError::ForeignPart(2),
-                        true,
                         "an event of the second compartment is a foreign part",
                     ),
                     probe(
@@ -565,7 +632,6 @@ mod acceptance {
                         1,
                         &schedule.foreign_blob,
                         TraceError::MissingPart(1),
-                        false,
                         "a blob that only the second compartment holds is a missing part",
                     ),
                     probe(
@@ -573,7 +639,6 @@ mod acceptance {
                         2,
                         &schedule.foreign_output,
                         TraceError::ForeignPart(2),
-                        true,
                         "an entry of the second compartment is a foreign part",
                     ),
                     probe(
@@ -581,7 +646,6 @@ mod acceptance {
                         2,
                         &schedule.head[0],
                         TraceError::ForeignPart(2),
-                        false,
                         "an event of the second compartment is foreign though its bytes are local",
                     ),
                     probe(
@@ -589,15 +653,20 @@ mod acceptance {
                         2,
                         &schedule.head[1],
                         TraceError::ForeignPart(2),
-                        false,
                         "an entry of the second compartment is foreign though its bytes are local",
+                    ),
+                    probe(
+                        EvidenceRef::Trace(foreign_pointer),
+                        2,
+                        &schedule.output,
+                        TraceError::ForeignPart(2),
+                        "a pointer entry of the second compartment is foreign before it is a pointer",
                     ),
                     probe(
                         EvidenceRef::Event(never_event),
                         1,
                         &[],
                         TraceError::MissingPart(1),
-                        false,
                         "an event never recorded is a missing part",
                     ),
                     probe(
@@ -605,7 +674,6 @@ mod acceptance {
                         2,
                         &[],
                         TraceError::MissingPart(2),
-                        false,
                         "an entry never recorded is a missing part",
                     ),
                     probe(
@@ -613,178 +681,178 @@ mod acceptance {
                         2,
                         &schedule.output,
                         TraceError::PointerPart(2),
-                        false,
                         "a part that names a pointer entry is refused",
                     ),
                 ]
             }
 
-            /// Writes the session and the refused requests through `ports` and returns what the rebuilds check.
-            /// The recording wrapper and every `Kernel` over it are dropped when it returns.
-            fn record(ports: Ports, schedule: &Schedule) -> Recorded {
-                let recording = Recording::over(Arc::clone(&ports.blob_store));
-                let ports = Ports {
-                    blob_store: recording.clone(),
-                    ..ports
-                };
-                let mut session = Session {
-                    kernel: kernel(ports.clone()),
-                    ports,
-                    minted: 0,
-                };
-                let (home, foreign) = (context(1), context(2));
-                let (parts, part_bytes, requests) = record_turns(&mut session, &home, schedule);
-                let head = [
-                    (parts[0], part_bytes[0].clone()),
-                    (parts[1], part_bytes[1].clone()),
-                ];
-                let head_len = (head[0].1.len() + head[1].1.len()) as u64;
+            fn head_len(head: &Head) -> u64 {
+                (head[0].1.len() + head[1].1.len()) as u64
+            }
 
-                let output = session.output(&home, &schedule.output);
-                let sibling_output = session.output(&sibling(), &schedule.output);
-                let pointer = session
-                    .kernel
-                    .record_trace(
-                        &home,
-                        TraceLabel::Output.kind(),
-                        TracePayload::Pointer {
-                            locator: Locator::new("snapshot/1").expect("a locator"),
-                            hash: ContentHash::of(&schedule.output),
-                        },
-                    )
-                    .expect("the pointer entry is recorded");
-                let probes = probes(&mut session, schedule, pointer);
-                let foreign_blob = ContentHash::of(&schedule.foreign_blob);
-                assert_eq!(
-                    session
-                        .ports
-                        .blob_store
-                        .get(home.compartment, &foreign_blob),
-                    Ok(None),
-                    "the first compartment holds no copy of the foreign blob"
-                );
-
-                // The refusals at recording. Each reads its parts in the request's compartment alone before any
-                // write, so it adds no blob and no record.
-                let (puts, rows) = (
-                    recording.puts().len(),
-                    entries(&*session.ports.record_store),
-                );
-                for probe in &probes {
-                    let manifest = probe.manifest(&head);
-                    let (result, gets) =
-                        recording.reads(|| session.kernel.record_model_request(&home, &manifest));
-                    assert_eq!(trace_error(result), probe.refusal, "{}", probe.what);
+            /// The refusals at recording. Each reads its parts in the request's compartment alone before any
+            /// write, so it adds no blob and no record.
+            fn refuse_at_recording(
+                session: &Session,
+                home: &TraceContext,
+                head: &Head,
+                probes: &[(Probe, Manifest)],
+                pointer: TraceId,
+            ) {
+                let puts = session.recording.puts().len();
+                let before = rows(&*session.ports.record_store);
+                let refuse = |manifest: &Manifest| {
+                    let call = || trace_error(session.kernel.record_model_request(home, manifest));
+                    session.recording.reads(call)
+                };
+                for (probe, manifest) in probes {
+                    let (refusal, gets) = refuse(manifest);
+                    assert_eq!(refusal, probe.refusal, "{}", probe.what);
+                    assert_eq!(
+                        gets,
+                        probe.gets(home.compartment, head),
+                        "{}: recording reads the request's compartment alone",
+                        probe.what
+                    );
+                }
+                let short = |parts: Vec<EvidenceRef>, stated| {
+                    let manifest = Manifest::new(parts, vec![1], stated, ContentHash::of(b"any"))
+                        .expect("one breakpoint within the parts");
+                    let (refusal, gets) = refuse(&manifest);
                     assert!(
                         in_one(&gets, home.compartment),
                         "recording reads one compartment"
                     );
-                    let hash = ContentHash::of(&probe.bytes);
-                    assert!(
-                        !probe.foreign_only || gets.iter().all(|(_, read)| *read != hash),
-                        "a foreign part's bytes are never read"
-                    );
-                }
-                let refuse = |parts: Vec<EvidenceRef>, stated| {
-                    let manifest = Manifest::new(parts, vec![1], stated, ContentHash::of(b"any"))
-                        .expect("one breakpoint within the parts");
-                    trace_error(session.kernel.record_model_request(&home, &manifest))
+                    refusal
                 };
-                for stated in [head_len + 1, head_len - 1, 0] {
+                let len = head_len(head);
+                for stated in [len + 1, len - 1, 0] {
                     assert_eq!(
-                        refuse(vec![head[0].0, head[1].0], stated),
+                        short(vec![head[0].0, head[1].0], stated),
                         TraceError::LengthMismatch {
                             stated,
-                            actual: head_len
+                            actual: u128::from(len)
                         },
                         "a total_len off the parts' sum is refused with the whole sum"
                     );
                 }
                 assert_eq!(
-                    refuse(vec![head[0].0, head[1].0, EvidenceRef::Trace(pointer)], 0),
+                    short(vec![head[0].0, head[1].0, EvidenceRef::Trace(pointer)], 0),
                     TraceError::PointerPart(2),
                     "a part's refusal outranks a length the prefix already passed"
                 );
                 assert_eq!(
-                    recording.puts().len(),
+                    session.recording.puts().len(),
                     puts,
                     "a request refused by its checks puts no blob"
                 );
                 assert_eq!(
-                    entries(&*session.ports.record_store),
-                    rows,
+                    rows(&*session.ports.record_store),
+                    before,
                     "a request refused by its checks commits no record"
                 );
+            }
 
-                // Requests outside the session. A wrong prompt hash is recorded, since recording trusts it. A part
-                // recorded under another scope of the same compartment is a part like any other.
-                let mut listed = Vec::new();
-                let mut checked = |parts: Vec<EvidenceRef>, total_len, prompt_hash, rebuild| {
-                    let manifest = Manifest::new(parts.clone(), vec![], total_len, prompt_hash)
-                        .expect("no breakpoints");
-                    let id = session
-                        .kernel
-                        .record_model_request(&home, &manifest)
-                        .expect("the request is recorded");
-                    listed.push(Listed {
-                        id,
-                        parts,
-                        total_len,
-                        prompt_hash,
-                        rebuild,
-                    });
-                };
-                let wrong = ContentHash::of(b"not the prompt");
+            /// Requests outside the session. Two pass the recording checks: a wrong prompt hash, which recording
+            /// trusts, and a part recorded under another scope of the same compartment. The rest skip the checks,
+            /// written with `record_trace`, so each refusal comes from the rebuild's own reads; each states its
+            /// prompt's true hash.
+            fn record_outside(
+                session: &Session,
+                home: &TraceContext,
+                head: &Head,
+                probes: Vec<(Probe, Manifest)>,
+                outputs: (TraceId, TraceId, &[u8]),
+            ) -> Vec<Listed> {
+                let (sibling_output, pointer, output) = outputs;
                 let heads = vec![head[0].0, head[1].0];
-                checked(heads, head_len, wrong, Err(TraceError::PromptHashMismatch));
-                let whole = [&head[0].1[..], &head[1].1, &schedule.output].concat();
-                let listing = vec![head[0].0, head[1].0, EvidenceRef::Trace(sibling_output)];
-                let hash = ContentHash::of(&whole);
-                checked(listing, whole.len() as u64, hash, Ok(whole));
+                let mut listed = Vec::new();
+                let wrong = Manifest::new(
+                    heads.clone(),
+                    vec![],
+                    head_len(head),
+                    ContentHash::of(b"not the prompt"),
+                )
+                .expect("no breakpoints");
+                listed.push(Listed {
+                    id: session.request(home, &wrong),
+                    manifest: wrong,
+                    rebuild: Err(TraceError::PromptHashMismatch),
+                    gets: None,
+                    what: "a wrong prompt hash is recorded and refused at rebuild",
+                });
+                let whole = [&head[0].1[..], &head[1].1, output].concat();
+                let parts = vec![head[0].0, head[1].0, EvidenceRef::Trace(sibling_output)];
+                let len = whole.len() as u64;
+                let sibling = Manifest::new(parts, vec![], len, ContentHash::of(&whole))
+                    .expect("no breakpoints");
+                listed.push(Listed {
+                    id: session.request(home, &sibling),
+                    manifest: sibling,
+                    rebuild: Ok(whole),
+                    gets: None,
+                    what: "a part of another scope of the compartment rebuilds",
+                });
 
-                // Request entries that skip the recording checks, written with `record_trace`, so each refusal
-                // below comes from the rebuild's own reads. Each states its prompt's true length and hash.
-                for probe in &probes {
-                    let manifest = probe.manifest(&head);
+                let mut forge = |manifest: Manifest, rebuild, gets: Vec<Pair>, what| {
                     let bytes = manifest
                         .to_bytes()
                         .expect("the manifest is within its bound");
-                    let id = session
-                        .kernel
-                        .record_trace(
-                            &home,
-                            TraceLabel::Request.kind(),
-                            TracePayload::Bytes(bytes),
-                        )
-                        .expect("the forged request is recorded");
+                    let hash = ContentHash::of(&bytes);
+                    let id = session.record(home, TraceLabel::Request, TracePayload::Bytes(bytes));
+                    let gets = [vec![(home.compartment, hash)], gets].concat();
                     listed.push(Listed {
                         id,
-                        parts: manifest.parts().to_vec(),
-                        total_len: manifest.total_len(),
-                        prompt_hash: manifest.prompt_hash(),
-                        rebuild: Err(probe.refusal.clone()),
+                        manifest,
+                        rebuild,
+                        gets: Some(gets),
+                        what,
                     });
+                };
+                for (probe, manifest) in probes {
+                    let gets = probe.gets(home.compartment, head);
+                    forge(manifest, Err(probe.refusal), gets, probe.what);
                 }
-                let pointer_request = session
-                    .kernel
-                    .record_trace(
-                        &home,
-                        TraceLabel::Request.kind(),
-                        TracePayload::Pointer {
-                            locator: Locator::new("snapshot/2").expect("a locator"),
-                            hash: ContentHash::of(&schedule.output),
-                        },
-                    )
-                    .expect("the pointer entry is recorded");
-                // An entry of the second compartment whose manifest only the first compartment holds.
-                let no_manifest =
-                    TraceId::mint(Timestamp::from_millis(1), 99).expect("time 1 has ids");
+                // Lengths below the sum: the rebuild reads every part and states the whole sum, and a later
+                // part's refusal outranks the length.
+                let head_gets: Vec<Pair> = head
+                    .iter()
+                    .map(|(_, bytes)| (home.compartment, ContentHash::of(bytes)))
+                    .collect();
+                let heads_whole = [&head[0].1[..], &head[1].1].concat();
+                let short = Manifest::new(heads.clone(), vec![], 0, ContentHash::of(&heads_whole))
+                    .expect("no breakpoints");
+                let len = u128::from(head_len(head));
+                let mismatch = TraceError::LengthMismatch {
+                    stated: 0,
+                    actual: len,
+                };
+                let what = "a total_len below the sum is refused at rebuild with the whole sum";
+                forge(short, Err(mismatch), head_gets.clone(), what);
+                let whole = [&heads_whole[..], output].concat();
+                let parts = vec![head[0].0, head[1].0, EvidenceRef::Trace(pointer)];
+                let pointed = Manifest::new(parts, vec![], 0, ContentHash::of(&whole))
+                    .expect("no breakpoints");
+                let what = "a pointer part at rebuild outranks a length the prefix already passed";
+                forge(pointed, Err(TraceError::PointerPart(2)), head_gets, what);
+                listed
+            }
+
+            /// An entry of the second compartment whose manifest only the first compartment holds, and the one
+            /// read its rebuild makes.
+            fn no_manifest(session: &Session, first_request: TraceId) -> (TraceId, Pair) {
+                let foreign = context(2);
+                let id = TraceId::mint(Timestamp::from_millis(1), 99).expect("time 1 has ids");
+                let payload_ref = entry(&session.ports, first_request).payload_ref;
+                let PayloadRef::Stored(hash) = payload_ref else {
+                    panic!("a request's payload is a stored manifest");
+                };
                 let record = TraceEntry::new(
-                    no_manifest,
+                    id,
                     foreign.task,
                     foreign.run,
                     TraceLabel::Request.kind(),
-                    entry(&session.ports, requests[0].id).payload_ref,
+                    payload_ref,
                     foreign.cost,
                     foreign.scope,
                     foreign.compartment,
@@ -800,24 +868,71 @@ mod acceptance {
                     .record_store
                     .commit(put)
                     .expect("the entry commits");
+                (id, (foreign.compartment, hash))
+            }
+
+            /// Writes the session and the refused requests through `ports` and returns what the rebuilds check.
+            /// The recording wrapper and every `Kernel` over it are dropped when it returns.
+            fn record(ports: Ports, schedule: &Schedule) -> Recorded {
+                let recording = Recording::over(Arc::clone(&ports.blob_store));
+                // The recording kernels mint every trace id at time 0, apart from the case's own ids at time 1.
+                let ports = Ports {
+                    blob_store: recording.clone(),
+                    clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
+                    ..ports
+                };
+                let mut session = Session {
+                    kernel: kernel(ports.clone()),
+                    ports,
+                    recording,
+                    minted: 0,
+                };
+                let (home, foreign) = (context(1), context(2));
+                let (parts, part_bytes, requests) = record_turns(&mut session, &home, schedule);
+                let head = [
+                    (parts[0], part_bytes[0].clone()),
+                    (parts[1], part_bytes[1].clone()),
+                ];
+                let output = session.output(&home, &schedule.output);
+                let sibling_output = session.output(&sibling(), &schedule.output);
+                let pointer =
+                    session.pointer(&home, TraceLabel::Output, ContentHash::of(&schedule.output));
+                let probes: Vec<(Probe, Manifest)> = probes(&mut session, schedule, pointer)
+                    .into_iter()
+                    .map(|probe| {
+                        let manifest = probe.manifest(&head);
+                        (probe, manifest)
+                    })
+                    .collect();
+                let foreign_only = [
+                    &schedule.foreign_event,
+                    &schedule.foreign_blob,
+                    &schedule.foreign_output,
+                ];
+                for bytes in foreign_only {
+                    let hash = ContentHash::of(bytes);
+                    assert_eq!(
+                        session.ports.blob_store.get(home.compartment, &hash),
+                        Ok(None),
+                        "the first compartment holds no copy of a foreign-only payload"
+                    );
+                }
+                refuse_at_recording(&session, &home, &head, &probes, pointer);
+                let outputs = (sibling_output, pointer, &schedule.output[..]);
+                let listed = record_outside(&session, &home, &head, probes, outputs);
+                let hash = ContentHash::of(&schedule.output);
+                let pointer_request = session.pointer(&home, TraceLabel::Request, hash);
+                let (no_manifest, no_manifest_get) = no_manifest(&session, requests[0].id);
 
                 let home_blobs = part_bytes
                     .iter()
                     .chain([&schedule.separator, &schedule.output]);
-                let foreign_blobs = [
-                    &schedule.foreign_event,
-                    &schedule.foreign_blob,
-                    &schedule.foreign_output,
-                    &schedule.head[0],
-                    &schedule.head[1],
-                ];
+                let foreign_blobs = foreign_only
+                    .into_iter()
+                    .chain([&schedule.head[0], &schedule.head[1]]);
                 let made = home_blobs
                     .map(|bytes| (home.compartment, ContentHash::of(bytes)))
-                    .chain(
-                        foreign_blobs
-                            .into_iter()
-                            .map(|bytes| (foreign.compartment, ContentHash::of(bytes))),
-                    )
+                    .chain(foreign_blobs.map(|bytes| (foreign.compartment, ContentHash::of(bytes))))
                     .collect();
                 Recorded {
                     parts,
@@ -829,7 +944,8 @@ mod acceptance {
                     pointer,
                     pointer_request,
                     no_manifest,
-                    puts: recording.puts(),
+                    no_manifest_get,
+                    puts: session.recording.puts(),
                     made,
                 }
             }
@@ -903,8 +1019,9 @@ mod acceptance {
                 assert!(repeated_blob, "the separator blob is listed more than once");
             }
 
-            /// The stored manifest of a request, decoded.
-            fn manifest_of(ports: &Ports, id: TraceId) -> (Manifest, usize) {
+            /// The stored manifest of a request, decoded, with its stored size and the place and hash it is stored
+            /// under.
+            fn manifest_of(ports: &Ports, id: TraceId) -> (Manifest, usize, Pair) {
                 let entry = entry(ports, id);
                 assert_eq!(entry.kind, TraceLabel::Request.kind());
                 let PayloadRef::Stored(hash) = entry.payload_ref else {
@@ -916,28 +1033,15 @@ mod acceptance {
                     .expect("the blob store reads")
                     .expect("the manifest is stored");
                 let manifest = Manifest::from_blob(&bytes, &hash).expect("the manifest decodes");
-                (manifest, bytes.len())
+                (manifest, bytes.len(), (entry.compartment, hash))
             }
 
-            /// The scenario over any ports: `open` gives the ports, once to record the session and once more,
-            /// after the first ports, every `Kernel` over them and the recording wrapper are dropped, to rebuild.
-            pub(super) fn scenario(seed: u64, open: &mut dyn FnMut() -> Ports) {
-                let schedule = Schedule::draw(seed);
-                let recorded = record(open(), &schedule);
-                let ports = open();
-                // The rebuilds read through a second recording wrapper, which shows that they put nothing and
-                // which compartment each reads.
-                let rebuilding = Recording::over(Arc::clone(&ports.blob_store));
-                let ports = Ports {
-                    blob_store: rebuilding.clone(),
-                    ..ports
-                };
-                let home = context(1);
+            /// Every rebuild: the session's prompts byte for byte, and each request outside the session and each
+            /// refusal by its exact result, each reading its entry's compartment alone.
+            fn check_rebuilds(ports: &Ports, rebuilding: &Recording, recorded: &Recorded) {
+                let home = context(1).compartment;
                 let foreign = context(2).compartment;
-                holds_every_feature(&recorded);
-                let rows = entries(&*ports.record_store);
                 let rebuild = |id| rebuilding.reads(|| kernel(ports.clone()).rebuild_prompt(id));
-
                 for request in &recorded.requests {
                     let parts = &recorded.part_bytes[..request.parts];
                     let whole = parts.concat();
@@ -959,17 +1063,14 @@ mod acceptance {
                         "the rebuilt bytes equal the composed prompt"
                     );
                     assert_eq!(prompt.breakpoint_offsets(), offsets);
-                    assert!(
-                        in_one(&gets, home.compartment),
-                        "a rebuild reads one compartment"
-                    );
+                    assert!(in_one(&gets, home), "a rebuild reads one compartment");
                     if parts.iter().filter(|part| !part.is_empty()).count() >= 2 {
                         let hash = ContentHash::of(&whole);
                         assert!(
                             recorded.puts.iter().all(|(_, put)| *put != hash),
                             "no put holds a whole prompt"
                         );
-                        for compartment in [home.compartment, foreign] {
+                        for compartment in [home, foreign] {
                             let held = ports.blob_store.get(compartment, &hash);
                             assert_eq!(held, Ok(None), "no blob holds a whole prompt");
                         }
@@ -978,23 +1079,22 @@ mod acceptance {
 
                 for listed in &recorded.listed {
                     let (result, gets) = rebuild(listed.id);
+                    let what = listed.what;
                     match (trace_result(result), &listed.rebuild) {
                         (Ok(prompt), Ok(whole)) => {
-                            assert!(
-                                prompt.bytes() == whole,
-                                "the rebuilt bytes equal the prompt"
-                            );
-                            assert_eq!(prompt.breakpoint_offsets(), &[] as &[u64]);
+                            assert!(prompt.bytes() == whole, "{what}: the bytes are the prompt");
+                            assert_eq!(prompt.breakpoint_offsets(), &[] as &[u64], "{what}");
                         }
-                        (Err(error), Err(refusal)) => {
-                            assert_eq!(&error, refusal, "the rebuild reads one compartment");
-                        }
-                        (got, wanted) => panic!("the rebuild gave {got:?}, not {wanted:?}"),
+                        (Err(error), Err(refusal)) => assert_eq!(&error, refusal, "{what}"),
+                        (got, wanted) => panic!("{what}: the rebuild gave {got:?}, not {wanted:?}"),
                     }
                     assert!(
-                        in_one(&gets, home.compartment),
-                        "a rebuild reads one compartment"
+                        in_one(&gets, home),
+                        "{what}: a rebuild reads one compartment"
                     );
+                    if let Some(expected) = &listed.gets {
+                        assert_eq!(&gets, expected, "{what}: the rebuild reads what it must");
+                    }
                 }
                 let refused = |id| {
                     let (result, gets) = rebuild(id);
@@ -1006,26 +1106,22 @@ mod acceptance {
                 for id in [recorded.output, recorded.pointer, recorded.pointer_request] {
                     assert_eq!(refused(id), (TraceError::NotARequest, vec![]));
                 }
-                let (error, gets) = refused(recorded.no_manifest);
-                assert_eq!(error, TraceError::MissingManifest);
-                assert!(
-                    in_one(&gets, foreign),
-                    "a rebuild reads its entry's compartment"
-                );
-                assert_eq!(rebuilding.puts(), vec![], "a rebuild puts no blob");
                 assert_eq!(
-                    entries(&*ports.record_store),
-                    rows,
-                    "a rebuild writes no record"
+                    refused(recorded.no_manifest),
+                    (TraceError::MissingManifest, vec![recorded.no_manifest_get]),
+                    "a rebuild reads its entry's compartment alone"
                 );
+            }
 
-                // Each recorded entry holds the context it was recorded with.
+            /// Each recorded entry holds the context it was recorded with.
+            fn check_fields(ports: &Ports, recorded: &Recorded) {
+                let home = context(1);
                 for (id, label, context) in [
                     (recorded.output, TraceLabel::Output, home.clone()),
-                    (recorded.requests[0].id, TraceLabel::Request, home.clone()),
+                    (recorded.requests[0].id, TraceLabel::Request, home),
                     (recorded.sibling_output, TraceLabel::Output, sibling()),
                 ] {
-                    let entry = entry(&ports, id);
+                    let entry = entry(ports, id);
                     assert_eq!(entry.id, id);
                     assert_eq!(entry.kind, label.kind());
                     assert_eq!(
@@ -1039,48 +1135,84 @@ mod acceptance {
                     assert_eq!(entry.model_version, context.model_version);
                     assert_eq!(entry.instruction_version, context.instruction_version);
                 }
+            }
 
-                // Each stored manifest holds the references, the breakpoints, the length and the hash the request
-                // supplied, and stays within its bound.
+            /// Each stored manifest holds the references, the breakpoints, the length and the hash its request
+            /// supplied, stands in the first compartment and stays within its bound, and so shorter than the
+            /// foreign blob. Returns where each is stored.
+            fn check_manifests(
+                ports: &Ports,
+                recorded: &Recorded,
+                foreign_blob: usize,
+            ) -> BTreeSet<Pair> {
+                let home = context(1).compartment;
                 let mut manifests = BTreeSet::new();
-                let mut check = |id, parts: &[EvidenceRef], breakpoints: &[u64], len, hash| {
-                    let (manifest, size) = manifest_of(&ports, id);
+                let mut stored = |id, parts: usize| {
+                    let (manifest, size, pair) = manifest_of(ports, id);
                     assert_eq!(
-                        manifest.parts(),
-                        parts,
-                        "the manifest lists the supplied parts"
-                    );
-                    assert_eq!(manifest.breakpoints(), breakpoints);
-                    assert_eq!(
-                        (manifest.total_len(), manifest.prompt_hash()),
-                        (len, hash),
-                        "the manifest states the supplied length and hash"
+                        pair.0, home,
+                        "a request's manifest stands in its compartment"
                     );
                     assert!(
-                        size as u64 <= 160 + 34 * parts.len() as u64,
+                        size as u64 <= 160 + 34 * parts as u64,
                         "the manifest stays within its bound"
                     );
-                    let hash = ContentHash::of(&manifest.to_bytes().expect("within its bound"));
                     assert!(
-                        manifests.insert((home.compartment, hash)),
-                        "each request has its own manifest"
+                        size < foreign_blob,
+                        "the foreign blob is longer than any manifest"
                     );
+                    assert!(manifests.insert(pair), "each request has its own manifest");
+                    manifest
                 };
                 for request in &recorded.requests {
-                    let whole = recorded.part_bytes[..request.parts].concat();
-                    check(
-                        request.id,
+                    let manifest = stored(request.id, request.parts);
+                    assert_eq!(
+                        manifest.parts(),
                         &recorded.parts[..request.parts],
-                        &request.breakpoints,
-                        whole.len() as u64,
-                        ContentHash::of(&whole),
+                        "the manifest lists the supplied parts"
+                    );
+                    assert_eq!(manifest.breakpoints(), request.breakpoints);
+                    assert_eq!(
+                        (manifest.total_len(), manifest.prompt_hash()),
+                        (request.total_len, request.prompt_hash),
+                        "the manifest states the supplied length and hash"
                     );
                 }
                 for listed in &recorded.listed {
-                    let (len, hash) = (listed.total_len, listed.prompt_hash);
-                    check(listed.id, &listed.parts, &[], len, hash);
+                    let manifest = stored(listed.id, listed.manifest.parts().len());
+                    assert_eq!(
+                        manifest, listed.manifest,
+                        "{}: the stored manifest",
+                        listed.what
+                    );
                 }
-                assert!(recorded.parts.len() as u64 <= MAX_PARTS);
+                manifests
+            }
+
+            /// The scenario over any ports: `open` gives the ports, once to record the session and once more,
+            /// after the first ports, every `Kernel` over them and the recording wrapper are dropped, to rebuild.
+            pub(super) fn scenario(seed: u64, open: &mut dyn FnMut() -> Ports) {
+                let schedule = Schedule::draw(seed);
+                let recorded = record(open(), &schedule);
+                let ports = open();
+                // The rebuilds read through a second recording wrapper, which shows that they put nothing and
+                // which compartment each reads.
+                let rebuilding = Recording::over(Arc::clone(&ports.blob_store));
+                let ports = Ports {
+                    blob_store: rebuilding.clone(),
+                    ..ports
+                };
+                holds_every_feature(&recorded);
+                let before = rows(&*ports.record_store);
+                check_rebuilds(&ports, &rebuilding, &recorded);
+                assert_eq!(rebuilding.puts(), vec![], "a rebuild puts no blob");
+                assert_eq!(
+                    rows(&*ports.record_store),
+                    before,
+                    "a rebuild writes no record"
+                );
+                check_fields(&ports, &recorded);
+                let manifests = check_manifests(&ports, &recorded, schedule.foreign_blob.len());
 
                 // The puts: the distinct byte strings of each compartment, and one manifest for each request.
                 assert!(recorded.made.is_disjoint(&manifests));
@@ -1090,13 +1222,6 @@ mod acceptance {
                     puts == expected,
                     "the puts are the distinct payloads and the manifests"
                 );
-            }
-
-            fn trace_result<T>(result: Result<T, KernelError>) -> Result<T, TraceError> {
-                result.map_err(|error| match error {
-                    KernelError::Trace(error) => error,
-                    other => panic!("a trace refusal was expected, got {other:?}"),
-                })
             }
 
             #[test]

@@ -5,8 +5,8 @@ use std::fmt;
 
 use crate::port_error::PortError;
 use crate::records::{
-    CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Locator, ModelVersion,
-    RunId, ScopeId, TaskId, TraceKind,
+    Bounded, CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Locator,
+    ModelVersion, RunId, ScopeId, TaskId, TraceKind,
 };
 
 /// The format number `Manifest::to_bytes` writes first; `Manifest::from_bytes` refuses a higher one. The number
@@ -16,20 +16,23 @@ use crate::records::{
 pub const MANIFEST_FORMAT: u64 = 1;
 
 /// The longest manifest, its format number included, that `Manifest::to_bytes` writes and
-/// `Manifest::from_bytes` reads: 1 MiB, room for about 30,000 parts. The bound limits the decoder's input; it
-/// bounds neither the blob read before the decode nor the rebuilt prompt. It never falls, so every manifest
-/// written under it stays readable.
+/// `Manifest::from_bytes` reads: 1 MiB, room for about 30,000 parts. The bound limits the decoder's input and the
+/// writer's output; it bounds neither the blob read before the decode nor the rebuilt prompt. It never falls, so
+/// every manifest written under it stays readable. A raise changes the manifests a format accepts, so it raises
+/// [`MANIFEST_FORMAT`] in the same commit, and a reader of the earlier format refuses the new manifests as newer.
 pub const MAX_MANIFEST_LEN: usize = 1 << 20;
 
-/// The three kind labels the trace methods give meaning to. `Kernel::record_trace` takes any valid `TraceKind`;
-/// a rebuild reads only an entry of kind `request`.
+/// The three kind labels this unit names. Of them the trace methods act on `request` alone: a rebuild reads only
+/// an entry of that kind, and `Kernel::record_model_request` writes it. `Kernel::record_trace` takes any valid
+/// `TraceKind`, and an entry of any kind can be a part of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceLabel {
     /// A model request, whose payload is a manifest.
     Request,
     /// A model's output.
     Output,
-    /// A checkpoint the host records of its own.
+    /// A checkpoint. The step's checkpoint entry carries this label through the fenced step commit; a host can
+    /// also record a checkpoint of its own through `Kernel::record_trace`.
     Checkpoint,
 }
 
@@ -105,8 +108,10 @@ pub enum TracePayload {
 /// breakpoints rise strictly, from at least 1 to at most the count of parts.
 ///
 /// The bytes are the varint of [`MANIFEST_FORMAT`] and then the `postcard` encoding of the four fields in their
-/// declaration order, the shape `from_bytes` decodes. With at most four breakpoints, `to_bytes` writes at most 160 bytes
-/// plus 34 for each part; `from_bytes` also reads longer, non-canonical varints of the same fields.
+/// declaration order, the shape `from_bytes` decodes for format 1. With at most four breakpoints, `to_bytes` writes
+/// at most 160 bytes plus 34 for each part. `from_bytes` also reads longer, non-canonical varints of the same
+/// fields: the format number and the integers up to ten bytes, a part's tag up to five, and each list's count as
+/// `postcard` reads a `usize`, up to ten bytes on a 64-bit target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     parts: Vec<EvidenceRef>,
@@ -163,26 +168,27 @@ impl Manifest {
         self.prompt_hash
     }
 
-    /// The manifest's bytes at [`MANIFEST_FORMAT`]. Bytes longer than [`MAX_MANIFEST_LEN`] are `TooLong`.
+    /// The manifest's bytes at [`MANIFEST_FORMAT`]. The output stops at the first byte past
+    /// [`MAX_MANIFEST_LEN`], which is `TooLong`, so the buffer it asks for never passes the bound.
     pub fn to_bytes(&self) -> Result<Vec<u8>, ManifestError> {
-        let fields = (
+        let fields: Fields<&[EvidenceRef], &[u64]> = (
             &self.parts,
             &self.breakpoints,
             self.total_len,
             self.prompt_hash,
         );
-        let bytes = postcard::to_allocvec(&(MANIFEST_FORMAT, fields))
-            .expect("a manifest serializes into a growable buffer");
-        if bytes.len() > MAX_MANIFEST_LEN {
-            return Err(ManifestError::TooLong);
-        }
-        Ok(bytes)
+        postcard::serialize_with_flavor(&(MANIFEST_FORMAT, fields), Bounded::new(MAX_MANIFEST_LEN))
+            .map_err(|error| match error {
+                postcard::Error::SerializeBufferFull => ManifestError::TooLong,
+                other => unreachable!("a manifest serializes into a bounded buffer: {other}"),
+            })
     }
 
-    /// Reads bytes of any format up to [`MANIFEST_FORMAT`]. It refuses, in this order: a format number above
-    /// [`MANIFEST_FORMAT`] with `NewerFormat`; a format of 0 with `Malformed`; bytes longer than
-    /// [`MAX_MANIFEST_LEN`] with `TooLong`; bytes that break the wire format and trailing bytes with `Malformed`.
-    /// Decoded fields then go through [`Manifest::new`], whose breakpoint refusals it returns unchanged.
+    /// Reads bytes of any format up to [`MANIFEST_FORMAT`]. It refuses, in this order: bytes that hold no
+    /// readable format number with `Malformed`, at any length; a format number above [`MANIFEST_FORMAT`] with
+    /// `NewerFormat`; a format of 0 with `Malformed`; bytes longer than [`MAX_MANIFEST_LEN`] with `TooLong`; bytes
+    /// that break the format's wire shape and trailing bytes with `Malformed`. Decoded fields then go through
+    /// [`Manifest::new`], whose breakpoint refusals it returns unchanged.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ManifestError> {
         let (format, rest) =
             postcard::take_from_bytes::<u64>(bytes).map_err(|_| ManifestError::Malformed)?;
@@ -198,7 +204,11 @@ impl Manifest {
         if bytes.len() > MAX_MANIFEST_LEN {
             return Err(ManifestError::TooLong);
         }
-        match postcard::take_from_bytes::<Fields>(rest) {
+        let fields = match format {
+            1 => postcard::take_from_bytes::<Fields>(rest),
+            _ => unreachable!("every format from 1 to MANIFEST_FORMAT has its decoder"),
+        };
+        match fields {
             Ok(((parts, breakpoints, total_len, prompt_hash), [])) => {
                 Self::new(parts, breakpoints, total_len, prompt_hash)
             }
@@ -217,14 +227,14 @@ impl Manifest {
     }
 
     /// `check_len` returns `TraceError::LengthMismatch` when the summed part length `actual` differs from
-    /// `total_len`. A sum past `u64::MAX` differs from every `total_len`, and the error then states `u64::MAX`.
+    /// `total_len`. A sum past `u64::MAX` differs from every `total_len`.
     pub fn check_len(&self, actual: u128) -> Result<(), TraceError> {
         if actual == u128::from(self.total_len) {
             Ok(())
         } else {
             Err(TraceError::LengthMismatch {
                 stated: self.total_len,
-                actual: u64::try_from(actual).unwrap_or(u64::MAX),
+                actual,
             })
         }
     }
@@ -233,40 +243,66 @@ impl Manifest {
     /// it stops at the first `read` error, so a part's refusal comes before the length and hash checks. `read`
     /// returns the verified bytes of the part its reference names: `rebuild` itself checks only the joined
     /// length and then the whole hash, which prove the prompt's bytes and leave the boundaries between parts to
-    /// `read`. Past `total_len` it keeps reading and summing the parts and holds no more of their bytes. When the
-    /// rebuilt bytes match `total_len` and `prompt_hash`, `rebuild` returns the prompt with the ending byte offset
-    /// of each breakpoint's prefix.
-    pub fn rebuild<F>(&self, mut read: F) -> Result<Prompt, TraceError>
+    /// `read`. When the running sum first passes `total_len` it releases the bytes it holds, then keeps reading
+    /// and summing the parts. When the rebuilt bytes match `total_len` and `prompt_hash`, `rebuild` returns the
+    /// prompt with the ending byte offset of each breakpoint's prefix.
+    pub fn rebuild<F>(&self, read: F) -> Result<Prompt, TraceError>
     where
         F: FnMut(usize, &EvidenceRef) -> Result<Vec<u8>, TraceError>,
     {
-        let mut bytes = Vec::new();
-        let mut actual: u128 = 0;
-        let mut breakpoints = self.breakpoints.iter().peekable();
-        let mut offsets = Vec::with_capacity(self.breakpoints.len());
-        for (index, part) in self.parts.iter().enumerate() {
-            let part = read(index, part)?;
-            actual += part.len() as u128;
-            if actual <= u128::from(self.total_len) {
-                bytes.extend_from_slice(&part);
-            }
-            if breakpoints.next_if_eq(&&(index as u64 + 1)).is_some() {
-                offsets.push(bytes.len() as u64);
-            }
-        }
-        self.check_len(actual)?;
+        let joined = self.join(read)?;
+        self.check_len(joined.actual)?;
+        let (Some(bytes), Some(breakpoints)) = (joined.bytes, joined.offsets) else {
+            unreachable!("a sum equal to total_len never passed it, so the bytes are held");
+        };
         if ContentHash::of(&bytes) != self.prompt_hash {
             return Err(TraceError::PromptHashMismatch);
         }
-        Ok(Prompt {
-            bytes,
-            breakpoints: offsets,
-        })
+        Ok(Prompt { bytes, breakpoints })
+    }
+
+    /// Reads every part in order and sums the lengths; it holds the bytes and the offsets only while the sum stays
+    /// within `total_len`.
+    fn join<F>(&self, mut read: F) -> Result<Joined, TraceError>
+    where
+        F: FnMut(usize, &EvidenceRef) -> Result<Vec<u8>, TraceError>,
+    {
+        let mut joined = Joined {
+            bytes: Some(Vec::new()),
+            offsets: Some(Vec::with_capacity(self.breakpoints.len())),
+            actual: 0,
+        };
+        let mut breakpoints = self.breakpoints.iter().copied().peekable();
+        for (index, part) in self.parts.iter().enumerate() {
+            let part = read(index, part)?;
+            joined.actual += part.len() as u128;
+            if joined.actual > u128::from(self.total_len) {
+                joined.bytes = None;
+                joined.offsets = None;
+            }
+            if let Some(bytes) = joined.bytes.as_mut() {
+                bytes.extend_from_slice(&part);
+            }
+            if breakpoints.next_if_eq(&(index as u64 + 1)).is_some()
+                && let Some(offsets) = joined.offsets.as_mut()
+            {
+                offsets.push(joined.actual as u64);
+            }
+        }
+        Ok(joined)
     }
 }
 
-/// The four fields of format 1 in their stored order.
-type Fields = (Vec<EvidenceRef>, Vec<u64>, u64, ContentHash);
+/// The parts as `Manifest::join` read them: their bytes and breakpoint offsets while the sum stayed within
+/// `total_len`, and the sum.
+struct Joined {
+    bytes: Option<Vec<u8>>,
+    offsets: Option<Vec<u64>>,
+    actual: u128,
+}
+
+/// The four fields of format 1 in their stored order: owned lists to read, borrowed ones to write.
+type Fields<P = Vec<EvidenceRef>, B = Vec<u64>> = (P, B, u64, ContentHash);
 
 /// A rebuilt prompt: its bytes and, for each breakpoint, the byte offset at which its cached prefix ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,8 +362,9 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 /// Why a trace method refused. Part indices count from zero across the whole prompt. Recording and rebuilding
-/// read a part the same way, so each part refusal comes from both; a recording refusal says nothing on whether
-/// a blob was put before it.
+/// read a part the same way, so each part refusal comes from both. `Kernel::record_model_request` returns
+/// `MalformedManifest` and each part and length refusal before it writes anything, so such a refusal leaves no
+/// blob and no record of this call. `IdUnavailable` and `Port` can follow the put of a payload's blob.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceError {
@@ -335,8 +372,8 @@ pub enum TraceError {
     UnknownTrace,
     /// A rebuild: the entry's kind is other than `request`, or its payload is a pointer.
     NotARequest,
-    /// Recording: the manifest is longer than its bound. A rebuild: the manifest's bytes do not match their hash
-    /// or do not decode.
+    /// Recording: `Manifest::to_bytes` refuses the supplied manifest as `TooLong`. A rebuild: the stored bytes
+    /// do not match their hash, are at a newer format, are longer than the bound or do not decode.
     MalformedManifest(ManifestError),
     /// A rebuild: the entry's compartment holds no blob of the manifest's hash.
     MissingManifest,
@@ -350,13 +387,17 @@ pub enum TraceError {
     /// The part names a trace entry whose payload is a pointer.
     PointerPart(usize),
     /// The parts' summed length differs from the stated `total_len`.
-    LengthMismatch { stated: u64, actual: u64 },
+    LengthMismatch { stated: u64, actual: u128 },
     /// A rebuild: the whole prompt's hash differs from the stated `prompt_hash`, which recording trusts.
     PromptHashMismatch,
-    /// Recording: no trace id can be minted at the clock's time.
+    /// Recording: no trace id can be minted at the clock's time. A payload of bytes is already put.
     IdUnavailable,
-    /// A port failed, its error unchanged. An adapter that checks a blob's hash on read and refuses the read
-    /// gives this, with no part index. A commit that may have applied is kind `OutcomeUnknown`.
+    /// A port failed. A read, the blob put and the store clock give the adapter's `PortError` unchanged, so
+    /// `OutcomeUnknown` can come from a failed read or put that submitted no entry. An adapter that checks a
+    /// blob's hash on read and refuses the read gives this, with no part index. The entry's commit gives a
+    /// `PortError` the kernel builds, its detail the commit's result: `Conflict`, `Fenced` and `Invalid`, which
+    /// commit nothing, are `Refused`; `Unavailable` and any later result, which may have applied, are
+    /// `OutcomeUnknown`.
     Port(PortError),
 }
 
@@ -487,12 +528,21 @@ mod tests {
     #[test]
     fn the_writer_writes_the_golden_bytes() {
         assert_eq!(MANIFEST_FORMAT, 1);
-        let bytes = bytes_of(&golden());
-        assert_eq!(hex(&bytes), hex(&format_1_bytes()));
-        assert!(
-            bytes.len() <= 160 + 34 * 4,
-            "the manifest stays within its bound"
-        );
+        assert_eq!(hex(&bytes_of(&golden())), hex(&format_1_bytes()));
+    }
+
+    /// Padding is read as the value it pads, and a part's tag that format 1 never wrote is malformed.
+    #[test]
+    fn the_format_1_reader_reads_padded_varints_and_refuses_an_unused_tag() {
+        let literal = format_1_bytes();
+        let padded_format = [&[0x81, 0x00][..], &literal[1..]].concat();
+        let padded_count = [&[0x01, 0x84, 0x00][..], &literal[2..]].concat();
+        for padded in [padded_format, padded_count] {
+            assert_eq!(Manifest::from_bytes(&padded), Ok(golden()));
+        }
+        let mut unused = literal.clone();
+        unused[2] = 0x03; // the first part's tag
+        assert_eq!(Manifest::from_bytes(&unused), Err(ManifestError::Malformed));
     }
 
     #[test]
@@ -564,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_format_above_the_binarys_is_refused_as_newer() {
-        let fields = bytes_of(&golden())[1..].to_vec();
+        let fields = format_1_bytes()[1..].to_vec();
         let newer = |stored| ManifestError::NewerFormat {
             stored,
             reader: MANIFEST_FORMAT,
@@ -584,7 +634,7 @@ mod tests {
 
     #[test]
     fn bytes_that_are_no_manifest_are_malformed() {
-        let bytes = bytes_of(&golden());
+        let bytes = format_1_bytes();
         let zero_format = [&[0x00][..], &bytes[1..]].concat();
         let trailing = [&bytes[..], &[0x00]].concat();
         for bad in [
@@ -604,6 +654,13 @@ mod tests {
             Manifest::from_bytes(&falling),
             Err(ManifestError::BreakpointsNotRising)
         );
+        // A list count far past the bytes that follow is refused, for the parts and for the breakpoints.
+        let huge = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        let parts = [&[0x01][..], &huge].concat();
+        let breakpoints = [&[0x01, 0x00][..], &huge].concat();
+        for bad in [parts, breakpoints] {
+            assert_eq!(Manifest::from_bytes(&bad), Err(ManifestError::Malformed));
+        }
     }
 
     /// A manifest of exactly `MAX_MANIFEST_LEN` bytes with `total_len` 0: the format byte, a 3-byte count of
@@ -624,9 +681,14 @@ mod tests {
 
     #[test]
     fn a_manifest_past_its_bound_is_neither_written_nor_read() {
+        assert_eq!(MAX_MANIFEST_LEN, 1_048_576, "format 1 reads 1 MiB");
         let exact = at_the_bound();
         let bytes = bytes_of(&exact);
         assert_eq!(bytes.len(), MAX_MANIFEST_LEN);
+        assert!(
+            bytes.capacity() <= MAX_MANIFEST_LEN,
+            "the writer never asks for more than the bound"
+        );
         assert_eq!(Manifest::from_bytes(&bytes), Ok(exact.clone()));
         // The same parts with a total_len of 128, a varint of two bytes: one byte past the bound.
         let over = Manifest::new(exact.parts().to_vec(), vec![], 128, exact.prompt_hash())
@@ -636,6 +698,15 @@ mod tests {
         let longer = [&bytes[..hash_at - 1], &[0x80, 0x01], &bytes[hash_at..]].concat();
         assert_eq!(longer.len(), MAX_MANIFEST_LEN + 1);
         assert_eq!(Manifest::from_bytes(&longer), Err(ManifestError::TooLong));
+        assert_eq!(
+            Manifest::from_blob(&longer, &ContentHash::of(&bytes)),
+            Err(ManifestError::NotItsHash),
+            "the hash is checked before the length"
+        );
+        assert_eq!(
+            Manifest::from_blob(&longer, &ContentHash::of(&longer)),
+            Err(ManifestError::TooLong)
+        );
         // The format checks come first.
         let mut newer = longer.clone();
         newer[0] = 0x02;
@@ -739,16 +810,36 @@ mod tests {
     }
 
     #[test]
-    fn a_sum_past_u64_states_the_largest_length() {
-        let manifest =
-            Manifest::new(vec![], vec![], u64::MAX, ContentHash::of(b"")).expect("no breakpoints");
-        assert_eq!(manifest.check_len(u128::from(u64::MAX)), Ok(()));
-        assert_eq!(
-            manifest.check_len(u128::from(u64::MAX) + 1),
-            Err(TraceError::LengthMismatch {
-                stated: u64::MAX,
-                actual: u64::MAX
-            })
-        );
+    fn a_sum_past_u64_is_compared_and_stated_whole() {
+        let stated =
+            |len| Manifest::new(vec![], vec![], len, ContentHash::of(b"")).expect("no breakpoints");
+        let past = u128::from(u64::MAX) + 1;
+        assert_eq!(stated(u64::MAX).check_len(u128::from(u64::MAX)), Ok(()));
+        for (len, actual) in [(u64::MAX, past), (5, past + 5), (0, past)] {
+            assert_eq!(
+                stated(len).check_len(actual),
+                Err(TraceError::LengthMismatch {
+                    stated: len,
+                    actual
+                }),
+                "the sum's high bits count"
+            );
+        }
+    }
+
+    /// Past `total_len`, the join releases the bytes and offsets it held and still sums every part.
+    #[test]
+    fn a_join_past_total_len_holds_no_bytes() {
+        let parts: [&[u8]; 4] = [b"ab", b"", b"\xff\xfe", b"c"];
+        let refs = vec![EvidenceRef::Blob(ContentHash::of(b"x")); 4];
+        let read = |index: usize, _: &EvidenceRef| Ok(parts[index].to_vec());
+        for (stated, held) in [(5, true), (3, false), (0, false)] {
+            let manifest = Manifest::new(refs.clone(), vec![1, 2, 4], stated, ContentHash::of(b""))
+                .expect("rising breakpoints");
+            let joined = manifest.join(read).expect("every part reads");
+            assert_eq!(joined.actual, 5);
+            assert_eq!(joined.bytes.is_some(), held);
+            assert_eq!(joined.offsets.is_some(), held);
+        }
     }
 }
