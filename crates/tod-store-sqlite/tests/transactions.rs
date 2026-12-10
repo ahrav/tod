@@ -4,8 +4,8 @@
 mod scratch;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -47,12 +47,22 @@ fn fault_of(store: &SqliteStore) -> Option<(Phase, ErrorClass, i32)> {
         .map(|fault| (fault.phase(), fault.class(), fault.code()))
 }
 
+/// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned. commentlint: allow(JUDGE)
+static CASES: Mutex<Vec<(PathBuf, Scratch)>> = Mutex::new(Vec::new());
+
+fn cases() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Scratch)>> {
+    CASES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn fresh(name: &str) -> PathBuf {
-    let case = Scratch::new(
+    let mut case = Scratch::new(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
         &format!("transactions-{name}"),
     );
-    let dir = case.path().join("store");
+    let dir = case.store("store");
+    cases().push((dir.clone(), case));
     let store = SqliteStore::create(&dir, clock()).expect("create");
     store
         .commit(put(subject(1)))
@@ -60,10 +70,17 @@ fn fresh(name: &str) -> PathBuf {
     dir
 }
 
-/// Unlinks the store's files by name and removes `store` and its case directory, each empty. commentlint: allow(JUDGE)
+/// Ends the case that `fresh` started for `store`: its teardown unlinks the store's files by name and removes commentlint: allow(JUDGE)
+/// `store` and the case's directory, each empty. commentlint: allow(JUDGE)
 fn remove(store: &Path) {
-    let mut case = Scratch::at(store.parent().expect("the case directory"));
-    case.store("store");
+    let case = {
+        let mut cases = cases();
+        let at = cases
+            .iter()
+            .position(|(started, _)| started == store)
+            .expect("a case that fresh started");
+        cases.swap_remove(at).1
+    };
     case.remove();
 }
 

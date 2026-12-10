@@ -38,6 +38,10 @@ const MARK: i64 = 777;
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
 
+/// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned. commentlint: allow(JUDGE)
+static CASES: std::sync::Mutex<Vec<(PathBuf, scratch::Scratch)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Each case's own directory holds one store directory, `store`, which `remove` takes. commentlint: allow(JUDGE)
 fn fresh(name: &str) -> PathBuf {
     let parent = PathBuf::from(concat!(
@@ -46,15 +50,30 @@ fn fresh(name: &str) -> PathBuf {
     ));
     fs::create_dir_all(&parent).expect("make the unit tests' directory");
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("set 0700");
-    scratch::Scratch::new(&parent, name).path().join("store")
+    let mut case = scratch::Scratch::new(&parent, name);
+    let store = case.store("store");
+    cases().push((store.clone(), case));
+    store
 }
 
-/// Unlinks the store's files by name and removes `store` and its case directory, each empty. commentlint: allow(JUDGE)
+fn cases() -> std::sync::MutexGuard<'static, Vec<(PathBuf, scratch::Scratch)>> {
+    CASES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Ends the case that `fresh` started for `store`: its teardown unlinks the store's files by name and removes commentlint: allow(JUDGE)
+/// `store` and the case's directory, each empty. commentlint: allow(JUDGE)
 fn remove(store: &std::path::Path) {
-    let case = store.parent().expect("the case directory");
-    let mut scratch = scratch::Scratch::at(case);
-    scratch.store("store");
-    scratch.remove();
+    let case = {
+        let mut cases = cases();
+        let at = cases
+            .iter()
+            .position(|(started, _)| started == store)
+            .expect("a case that fresh started");
+        cases.swap_remove(at).1
+    };
+    case.remove();
 }
 
 fn live(inner: &super::Inner) -> &Connection {
@@ -2291,5 +2310,124 @@ fn a_refused_migration_beside_a_log_keeps_the_store_file_and_the_log() {
         );
         assert!(store_and_log(&dir) == before, "{name}: the files changed");
         remove(&dir);
+    }
+}
+
+/// The scratch helper's teardown checks each directory without following a link before it goes one level in, commentlint: allow(JUDGE)
+/// and a name of more than one component fails the case with the path. commentlint: allow(JUDGE)
+mod teardown {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::{Path, PathBuf};
+
+    use super::scratch::Scratch;
+
+    const SENTINEL: &[u8] = b"a store file outside the case";
+
+    fn parent() -> PathBuf {
+        let parent = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tod-store-sqlite-unit"
+        ));
+        fs::create_dir_all(&parent).expect("make the unit tests' directory");
+        parent
+    }
+
+    fn message(run: impl FnOnce()) -> String {
+        let panic = catch_unwind(AssertUnwindSafe(run)).expect_err("the call fails the case");
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .expect("a panic message")
+    }
+
+    /// A case directory outside the case under test, with a store directory whose store file is the sentinel. commentlint: allow(JUDGE)
+    fn outside(name: &str) -> (Scratch, PathBuf) {
+        let mut outside = Scratch::new(&parent(), name);
+        let store = outside.store("store");
+        fs::create_dir(&store).expect("make the outside store directory");
+        fs::write(store.join("store.db"), SENTINEL).expect("write the sentinel");
+        (outside, store)
+    }
+
+    fn sentinel_stands(store: &Path) {
+        let found = fs::read(store.join("store.db")).expect("the sentinel stands");
+        assert_eq!(found, SENTINEL);
+    }
+
+    #[test]
+    fn a_link_at_a_recorded_directory_stops_teardown_before_any_unlink() {
+        let (outside, target) = outside("teardown-outside");
+        let mut case = Scratch::new(&parent(), "teardown-linked-store");
+        let root = case.path().to_path_buf();
+        let fixture = case.made_dir(Scratch::CASE, "fixture");
+        let store = case.store_in(fixture, "store");
+        fs::create_dir(case.dir_path(fixture)).expect("make the fixture directory");
+        symlink(&target, &store).expect("plant a link at the store directory");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&store.display().to_string()), "{refused}");
+        sentinel_stands(&target);
+        fs::remove_file(&store).expect("remove the link");
+        fs::remove_dir(store.parent().expect("the fixture")).expect("remove the fixture");
+        fs::remove_dir(&root).expect("remove the case directory");
+
+        let mut case = Scratch::new(&parent(), "teardown-linked-fixture");
+        let root = case.path().to_path_buf();
+        let fixture = case.made_dir(Scratch::CASE, "fixture");
+        case.store_in(fixture, "store");
+        let linked = case.dir_path(fixture);
+        symlink(target.parent().expect("the outside case"), &linked)
+            .expect("plant a link at the fixture directory");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&linked.display().to_string()), "{refused}");
+        sentinel_stands(&target);
+        fs::remove_file(&linked).expect("remove the link");
+        fs::remove_dir(&root).expect("remove the case directory");
+        outside.remove();
+    }
+
+    #[test]
+    fn a_case_directory_replaced_by_a_link_stops_teardown() {
+        let (outside, target) = outside("teardown-outside-root");
+        let mut case = Scratch::new(&parent(), "teardown-linked-root");
+        let root = case.path().to_path_buf();
+        case.store("store");
+        fs::remove_dir(&root).expect("remove the case directory");
+        symlink(target.parent().expect("the outside case"), &root)
+            .expect("plant a link at the case directory");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&root.display().to_string()), "{refused}");
+        sentinel_stands(&target);
+        fs::remove_file(&root).expect("remove the link");
+        outside.remove();
+    }
+
+    #[test]
+    fn a_name_of_more_than_one_component_fails_the_case() {
+        let mut case = Scratch::new(&parent(), "teardown-names");
+        let root = case.path().to_path_buf();
+        for name in ["a/b", "..", ".", "/absolute", "", "a/"] {
+            let refused = message(|| {
+                case.store(name);
+            });
+            assert!(
+                refused.contains(&root.display().to_string()),
+                "{name}: {refused}"
+            );
+            let refused = message(|| {
+                case.made_dir(Scratch::CASE, name);
+            });
+            assert!(
+                refused.contains("names no single entry"),
+                "{name}: {refused}"
+            );
+        }
+        let refused = message(|| {
+            Scratch::new(&parent(), "../escape");
+        });
+        assert!(refused.contains("names no single entry"), "{refused}");
+        case.remove();
     }
 }

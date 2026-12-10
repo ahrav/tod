@@ -655,7 +655,7 @@ pub fn case() {
     let plan = Plan::draw(seed);
     let mut scratch = harness::case_dir(CASE, seed);
     for site in SITES {
-        scratch.store(format!("site-{site}"));
+        scratch.store(&format!("site-{site}"));
     }
     let case = scratch.path().to_path_buf();
     let steps = plan.steps.len();

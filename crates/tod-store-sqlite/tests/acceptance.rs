@@ -408,12 +408,12 @@ mod acceptance {
                 // file, a directory at the file's name in the fixture `directory`. commentlint: allow(JUDGE)
                 let names = fixtures.iter().map(|fixture| fixture.name);
                 for fixture in names.chain(["control"]) {
-                    let root = scratch.made_dir(&case.join(fixture));
+                    let root = scratch.made_dir(Scratch::CASE, fixture);
                     if fixture == "directory" {
-                        let store = scratch.made_dir(&root.join("store"));
-                        scratch.made_dir(&store.join(FILE_NAME));
+                        let store = scratch.made_dir(root, "store");
+                        scratch.made_dir(store, FILE_NAME);
                     } else {
-                        scratch.store(root.join("store"));
+                        scratch.store_in(root, "store");
                     }
                 }
                 scratch.remove();
