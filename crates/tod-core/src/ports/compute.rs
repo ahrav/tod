@@ -59,8 +59,9 @@ impl Compute for InMemoryCompute {
 }
 
 /// The instances the suite holds and every handle it was given. Dropping it, on a broken rule too, attempts once
-/// to release each instance still held; a release that panics there is contained, so the rest are attempted and
-/// the broken rule stays the reported failure.
+/// to release each instance still held, and the broken rule stays the reported failure. When a release unwinds,
+/// the guard leaks the panic payload to skip its destructor and continues with the next held instance. If
+/// `release` aborts, cleanup stops at that instance.
 struct Held<'a> {
     compute: &'a dyn Compute,
     live: Vec<Instance>,
@@ -98,7 +99,9 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         for instance in self.live.drain(..) {
             let release = || self.compute.release(instance);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(release));
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(release)) {
+                std::mem::forget(payload);
+            }
         }
     }
 }
@@ -134,4 +137,86 @@ pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp)
     held.release(fourth);
     let fifth = held.provision(owners[1], until);
     held.release(fifth);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{Compute, Instance, conformance};
+    use crate::port_error::PortError;
+    use crate::records::{TaskId, Timestamp};
+
+    /// A panic payload that counts its drops. A payload of this kind whose destructor panicked would abort the
+    /// process if the guard dropped it while the suite unwinds, so the count shows whether the guard drops it.
+    struct CountsDrops(Arc<AtomicUsize>);
+
+    impl Drop for CountsDrops {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Issues handles 1, 2, then the retired 1 again, records every release, and panics with a `CountsDrops`
+    /// payload on the first release after the third provision.
+    #[derive(Default)]
+    struct Recycling {
+        provisions: Mutex<u64>,
+        releases: Mutex<Vec<Instance>>,
+        payload_drops: Arc<AtomicUsize>,
+    }
+
+    impl Compute for Recycling {
+        fn provision(&self, _owner: TaskId, _until: Timestamp) -> Result<Instance, PortError> {
+            let mut provisions = self.provisions.lock().expect("no panic holds the lock");
+            *provisions += 1;
+            Ok(Instance::new(if *provisions == 2 { 2 } else { 1 }))
+        }
+
+        fn release(&self, instance: Instance) -> Result<(), PortError> {
+            let after_reuse = *self.provisions.lock().expect("no panic holds the lock") >= 3;
+            let mut releases = self.releases.lock().expect("no panic holds the lock");
+            releases.push(instance);
+            let first_cleanup = after_reuse && releases.len() == 3;
+            drop(releases);
+            if first_cleanup {
+                panic::panic_any(CountsDrops(Arc::clone(&self.payload_drops)));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cleanup_runs_no_destructor_of_a_caught_release_panic() {
+        let compute = Recycling::default();
+        let owners = [1, 2].map(|draw| {
+            TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+        });
+        let until = Timestamp::from_millis(60_000);
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| conformance(&compute, owners, until)))
+            .expect_err("the reused handle breaks the suite");
+        assert_eq!(
+            compute.payload_drops.load(Ordering::SeqCst),
+            0,
+            "the guard drops no payload of a release that panics in cleanup"
+        );
+        let message = caught
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| caught.downcast_ref::<String>().cloned())
+            .expect("the suite panics with a message");
+        assert!(
+            message.starts_with("two live instances have distinct handles"),
+            "the broken rule stays the reported failure, not the cleanup panic: {message}"
+        );
+        let mut cleanup = compute.releases.lock().expect("no panic holds the lock")[2..].to_vec();
+        cleanup.sort();
+        assert_eq!(
+            cleanup,
+            [Instance::new(1), Instance::new(2)],
+            "cleanup attempts every held handle after a release panics"
+        );
+    }
 }
