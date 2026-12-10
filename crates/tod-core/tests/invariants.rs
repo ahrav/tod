@@ -623,11 +623,14 @@ mod invariant {
                     self.holds_receipt_of(operation, state, "at an observer read");
                 }
             }
-            for (intent, seen) in intents.iter().zip(seen) {
+            for (intent, seen) in intents.iter_mut().zip(seen) {
                 assert!(
                     seen || !intent.stored,
                     "{run}: the expected operation {intent:?} stood at an earlier read and is gone"
                 );
+                if !seen && intent.id.is_none() {
+                    intent.started = false;
+                }
             }
         }
 
@@ -704,9 +707,12 @@ mod invariant {
         }
 
         /// The call that may create the operation of `task` at `to` runs next: from here a read takes a row of
-        /// that task and destination for it, and before it such a row matches no expected operation.
+        /// that task and destination for it, and before it such a row matches no expected operation. The stored
+        /// operations are judged before the mark is set, and a read that finds no row for an operation whose id
+        /// is still unknown clears its mark, so a retried call is marked again.
         #[track_caller]
         fn starts(&self, task: TaskId, to: usize) {
+            self.judge_operations(&self.scanned(RecordKind::Operation));
             self.intent(task, to, |intent| intent.started = true);
         }
 
@@ -1946,8 +1952,8 @@ mod invariant {
             let lease = takeover(fx, &next, task);
             let request = |wording: &'static [u8], what: &str| {
                 let call = format!("request_effect in {what} after finding {}", found.what);
-                fx.starts(task, 0);
                 let before = one_task_operations(fx, task);
+                fx.starts(task, 0);
                 let sends = to.sends(&destination(0));
                 let id = run
                     .call(
