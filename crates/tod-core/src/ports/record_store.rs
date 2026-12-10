@@ -2577,7 +2577,8 @@ fn decomposed(text: &str) -> String {
 /// The greatest key takes the later id time and the smallest draw, and the two lesser keys share the earlier id
 /// time, the greater of them put first, so draw order and put order differ from key order. The least key's
 /// `created_at` lies between the other two, so once all three are stored neither the oldest nor the newest event
-/// holds the least key.
+/// holds the least key. A fourth event of the earlier id time is inserted after the least key with a greater key
+/// than both of that millisecond, so the latest insert of the delivery id holds a key above the least.
 fn least_key_wins_one_delivery(store: &dyn RecordStore, mint: &mut Mint) {
     let shared = delivery(&mint.text(), &mint.text());
     let (earlier, later) = two_times(mint);
@@ -2602,6 +2603,7 @@ fn least_key_wins_one_delivery(store: &dyn RecordStore, mint: &mut Mint) {
     holds(store, &Record::Event(high.clone()), 1, rule);
     let rule = "of two events with one delivery id the least key is returned";
     assert_eq!(by_delivery(store, &shared), row(&middle, 1), "{rule}");
+    let high_id = high.id;
     high.status = EventStatus::Handled;
     let rule = "the greater key is put again";
     lands(store, put(&Record::Event(high), Expect::Version(1)), rule);
@@ -2609,6 +2611,17 @@ fn least_key_wins_one_delivery(store: &dyn RecordStore, mint: &mut Mint) {
     assert_eq!(by_delivery(store, &shared), row(&middle, 1), "{rule}");
     put_new(store, &Record::Event(low.clone()));
     let rule = "after a third event of the delivery id, in the millisecond of the second, the least key is returned";
+    assert_eq!(by_delivery(store, &shared), row(&low, 1), "{rule}");
+    let newer = Event {
+        id: EventId::mint(earlier, mint.draw()).expect("an id time inside the id range"),
+        delivery_id: shared.clone(),
+        created_at: Timestamp::from_millis(7_000),
+        ..mint.event()
+    };
+    let rule = "the later insert's key lies between the least key's and the greatest";
+    assert!(middle.id < newer.id && newer.id < high_id, "{rule}");
+    put_new(store, &Record::Event(newer));
+    let rule = "after a later insert of a greater key the least key is returned";
     assert_eq!(by_delivery(store, &shared), row(&low, 1), "{rule}");
     low.status = EventStatus::Handled;
     let rule = "the least key is marked Handled";
@@ -4248,6 +4261,7 @@ mod tests {
     enum Fault {
         GreatestKeyOfADelivery,
         LatestPutOfADelivery,
+        LatestInsertOfADelivery,
         OldestOfADelivery,
         DeliveryFolds(Fold),
         DeliveryMatchesAKeyPrefix,
@@ -4576,6 +4590,13 @@ mod tests {
                     let puts = self.puts.lock().unwrap_or_else(PoisonError::into_inner);
                     let order =
                         |row: &Versioned| puts.iter().rposition(|key| *key == row.record().key());
+                    Ok(rows.into_iter().max_by_key(order))
+                }
+                Fault::LatestInsertOfADelivery => {
+                    let rows = self.matching_events(&entry)?;
+                    let puts = self.puts.lock().unwrap_or_else(PoisonError::into_inner);
+                    let order =
+                        |row: &Versioned| puts.iter().position(|key| *key == row.record().key());
                     Ok(rows.into_iter().max_by_key(order))
                 }
                 Fault::DeliveryFolds(fold) => {
@@ -4930,6 +4951,12 @@ mod tests {
     #[should_panic(expected = "after a put of the greater key the least key is returned")]
     fn the_second_suite_catches_the_latest_put_of_a_delivery() {
         run_faulty(Fault::LatestPutOfADelivery);
+    }
+
+    #[test]
+    #[should_panic(expected = "after a later insert of a greater key the least key is returned")]
+    fn the_second_suite_catches_the_latest_insert_of_a_delivery() {
+        run_faulty(Fault::LatestInsertOfADelivery);
     }
 
     #[test]
