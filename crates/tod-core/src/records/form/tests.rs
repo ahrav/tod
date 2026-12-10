@@ -521,6 +521,40 @@ fn source_cursor_golden_by_hand() {
     assert_eq!(encode(&full(RecordKind::SourceCursor)), Ok(fields.concat()));
 }
 
+/// `WaitState::Open`, `trigger` and `cancel_rule` each encode as 0 in this fixture; the three settled states
+/// distinguish the `state` byte from the `trigger` and `cancel_rule` bytes.
+#[test]
+fn a_wait_body_in_each_state_by_hand() {
+    let states = [
+        (WaitState::Open, 0),
+        (WaitState::Completed, 1),
+        (WaitState::TimedOut, 2),
+        (WaitState::Cancelled, 3),
+    ];
+    for (state, number) in states {
+        let Record::Wait(mut wait) = plain(RecordKind::Wait) else {
+            unreachable!("plain(Wait) is a wait");
+        };
+        wait.state = state;
+        let wait = Record::Wait(wait);
+        let fields: [&[u8]; 11] = [
+            &[1],                // tag
+            b"Correlation 0008", // correlation_id
+            b"Task id 00000006", // task
+            &[0],                // trigger: CompletionEvent
+            &[0xf4, 0x03],       // deadline: 500
+            &[0],                // cancel_rule: WithTask
+            &[number],           // state
+            b"Scope id 0000001", // scope
+            b"Compartment 0003", // compartment
+            &[0xc8, 0x01],       // created_at
+            &[1],                // schema_version
+        ];
+        assert_eq!(encode(&wait), Ok(fields.concat()), "{state:?}");
+        assert_eq!(decode(RecordKind::Wait, &fields.concat()), Ok(wait));
+    }
+}
+
 /// The full `Event` golden, one literal for each field in field order.
 #[test]
 fn event_golden_by_hand() {
@@ -558,7 +592,7 @@ where
 
 /// Each stored enum's goldens: the bare bytes of each variant, through a `match` with no catch-all arm, so an
 /// added variant fails the build until it has a golden. Each row's sample is checked against its own pattern
-/// and its own literal.
+/// and its own literal. A variant number equal to the row count decodes to `InvalidValue`.
 macro_rules! variants {
     ($test:ident: $ty:ty { $($value:expr => $pattern:pat => $hex:literal,)+ }) => {
         #[test]
@@ -574,6 +608,13 @@ macro_rules! variants {
                 assert_eq!(golden(&value), $hex, "{value:?}");
                 bare(&value, $hex);
             )+
+            let rows = [$($hex),+].len();
+            let past_the_last = u8::try_from(rows).expect("fewer than 256 variants");
+            assert_eq!(
+                whole::<$ty>(&[past_the_last]),
+                Err(FormError::InvalidValue),
+                "variant number {past_the_last}"
+            );
         }
     };
 }
@@ -1314,10 +1355,54 @@ fn a_tag_unequal_to_the_body_version_is_refused() {
                 body: 300
             })
         );
+        for version in [1 << 32, u64::MAX] {
+            let wide = decode(kind, &replaced(&body, last, &stored(&version)));
+            assert_eq!(
+                wide,
+                Err(FormError::TagMismatch {
+                    kind,
+                    tag: 1,
+                    body: version
+                })
+            );
+        }
         assert_eq!(
             decode(kind, &replaced(&body, last, &[0])),
             Err(FormError::InvalidValue)
         );
+    }
+}
+
+/// At each varint width boundary, 2^(7n) - 1 and 2^(7n), `decode` returns `NewerThanReader` for the shortest
+/// varint of a tag greater than `SchemaVersion::INITIAL`, and `NotCanonical` for a one-byte-padded encoding
+/// when the shortest varint uses fewer than 10 bytes.
+#[test]
+fn a_newer_tag_is_judged_by_its_own_width() {
+    let reader = SchemaVersion::INITIAL.get();
+    let kind = RecordKind::Task;
+    let edges = (1..=9).flat_map(|n| [(1u64 << (7 * n)) - 1, 1 << (7 * n)]);
+    for tag in edges.chain([u64::MAX]) {
+        let shortest = stored(&tag);
+        assert_eq!(
+            decode(kind, &shortest),
+            Err(FormError::NewerThanReader {
+                kind,
+                stored: tag,
+                reader
+            }),
+            "{tag:#x}"
+        );
+        if shortest.len() < 10 {
+            let mut padded = shortest.clone();
+            *padded.last_mut().expect("a varint has a byte") |= 0x80;
+            padded.push(0);
+            assert_eq!(whole::<u64>(&padded), Ok(tag), "{tag:#x} padded");
+            assert_eq!(
+                decode(kind, &padded),
+                Err(FormError::NotCanonical),
+                "{tag:#x} padded"
+            );
+        }
     }
 }
 
@@ -1408,6 +1493,10 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
             assert_eq!(whole::<$name>(&stored(&at_bound)), Ok(text($name::new, &at_bound)));
             let over = format!("{at_bound}x");
             assert_eq!(whole::<$name>(&stored(&over)), Err(FormError::InvalidValue));
+            // The `x` prefix puts byte `MAX_LEN` of the text inside a character.
+            let across = format!("x{at_bound}");
+            assert!(!across.is_char_boundary($name::MAX_LEN));
+            assert_eq!(whole::<$name>(&stored(&across)), Err(FormError::InvalidValue));
         )+};
     }
     labels!(EventKind, TraceKind, SubjectKind, LinkKind, EffectKind);
@@ -1536,6 +1625,11 @@ fn a_port_error_refuses_a_detail_over_its_bound() {
         );
         let over = format!("{longest}x");
         let refused = whole::<PortError>(&stored(&(kind, &over)));
+        assert_eq!(refused, Err(FormError::InvalidValue));
+        // The `x` prefix puts byte `MAX_DETAIL_LEN` of the text inside a character.
+        let across = format!("x{longest}");
+        assert!(!across.is_char_boundary(PortError::MAX_DETAIL_LEN));
+        let refused = whole::<PortError>(&stored(&(kind, &across)));
         assert_eq!(refused, Err(FormError::InvalidValue));
     }
 }
@@ -1888,6 +1982,32 @@ fn source_keys_keep_a_trailing_nul_and_space() {
 }
 
 #[test]
+fn source_keys_keep_their_case_and_a_leading_space() {
+    let cases: [(&str, &[u8]); 6] = [
+        (" a", b"\x20a"),
+        ("A", b"A"),
+        ("a", b"a"),
+        ("aB", b"aB"),
+        ("ab", b"ab"),
+        ("\u{c9}", b"\xc3\x89"),
+    ];
+    let keys = cases.map(|(source, raw)| {
+        let key = Key::SourceCursor(text(SourceId::new, source));
+        assert_eq!(key.to_bytes(), raw, "{source:?}");
+        assert_eq!(
+            Key::from_bytes(RecordKind::SourceCursor, raw).as_ref(),
+            Ok(&key),
+            "{source:?}"
+        );
+        key
+    });
+    for pair in keys.windows(2) {
+        assert!(pair[0] < pair[1], "{pair:?}");
+        assert!(pair[0].to_bytes() < pair[1].to_bytes(), "{pair:?}");
+    }
+}
+
+#[test]
 fn key_bytes_of_a_minted_id_hold_its_time_first() {
     let at_millis = 0x0102_0304_0506;
     let task = TaskId::mint(at(at_millis), 0x0708_090a_0b0c_0d0e_0f10)
@@ -1939,6 +2059,140 @@ fn seeded_delivery_bytes_are_the_stored_form() {
             assert_eq!(id.to_bytes(), stored(&id));
             assert_eq!(whole::<DeliveryId>(&id.to_bytes()), Ok(id));
         });
+    }
+}
+
+/// The cases cover whitespace, controls, uppercase and lowercase letters, a combining mark, a byte order mark,
+/// and all four UTF-8 widths.
+fn texts_of_every_character() -> Vec<String> {
+    let characters = [
+        ' ',
+        '\t',
+        '\n',
+        '\r',
+        '\0',
+        '\u{7f}',
+        'a',
+        'A',
+        'z',
+        'Z',
+        '0',
+        '/',
+        '\\',
+        '.',
+        '%',
+        '\u{e9}',
+        '\u{c9}',
+        '\u{df}',
+        '\u{130}',
+        '\u{301}',
+        '\u{feff}',
+        '\u{20ac}',
+        '\u{1f600}',
+        '\u{10ffff}',
+    ];
+    characters
+        .iter()
+        .flat_map(|c| {
+            [
+                format!("{c}x"),
+                format!("x{c}x"),
+                format!("x{c}"),
+                format!("{c}"),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn source_keys_and_delivery_bytes_keep_every_character() {
+    for text_of in texts_of_every_character() {
+        let raw = text_of.as_bytes();
+        let source = text(SourceId::new, &text_of);
+        let key = Key::SourceCursor(source);
+        assert_eq!(key.to_bytes(), raw, "{text_of:?}");
+        assert_eq!(
+            Key::from_bytes(RecordKind::SourceCursor, raw).as_ref(),
+            Ok(&key),
+            "{text_of:?}"
+        );
+        let len = u8::try_from(raw.len()).expect("a text of at most six bytes");
+        let as_source = [&[len][..], raw, &[1, b'k']].concat();
+        assert_eq!(delivery(&text_of, "k").to_bytes(), as_source, "{text_of:?}");
+        let as_key = [&[1, b's', len][..], raw].concat();
+        assert_eq!(delivery("s", &text_of).to_bytes(), as_key, "{text_of:?}");
+    }
+    let longest = "s".repeat(SourceId::MAX_LEN);
+    let key = Key::SourceCursor(text(SourceId::new, &longest));
+    assert_eq!(key.to_bytes(), longest.as_bytes());
+}
+
+/// The 10-byte varint of `u64::MAX`.
+const LARGEST: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+
+#[test]
+fn records_keep_the_largest_numbers() {
+    let largest = at(u64::MAX);
+    let mut records = vec![];
+    for kind in RecordKind::ALL {
+        let mut record = if kind == RecordKind::Wait {
+            plain(kind)
+        } else {
+            full(kind)
+        };
+        // Each arm returns its count of fields set to `u64::MAX`.
+        let fields = match &mut record {
+            Record::Scope(scope) => {
+                scope.goal_version = GoalVersion::new(u64::MAX).expect("above the start");
+                scope.budget = Budget::capped_at(Cost::from_billionths(u64::MAX));
+                scope.created_at = largest;
+                3
+            }
+            Record::Task(task) => {
+                task.fencing_token = FencingToken::new(u64::MAX).expect("any number");
+                task.lease_expires_at = Some(largest);
+                task.created_at = largest;
+                3
+            }
+            Record::Wait(wait) => {
+                wait.deadline = largest;
+                wait.created_at = largest;
+                2
+            }
+            Record::TraceEntry(entry) => {
+                entry.cost = Cost::from_billionths(u64::MAX);
+                entry.created_at = largest;
+                2
+            }
+            Record::SourceCursor(cursor) => {
+                cursor.position = Position::new(u64::MAX).expect("above the start");
+                cursor.checked_at = Some(largest);
+                let failure = PortError::new(PortErrorKind::Refused, "no");
+                cursor.last_failure = Some(IntakeFailure::new(largest, failure));
+                cursor.stale_after_ms = u64::MAX;
+                cursor.created_at = largest;
+                5
+            }
+            Record::Event(Event { created_at, .. })
+            | Record::Operation(Operation { created_at, .. })
+            | Record::Subject(Subject { created_at, .. })
+            | Record::Link(Link { created_at, .. })
+            | Record::Claim(Claim { created_at, .. })
+            | Record::Note(Note { created_at, .. }) => {
+                *created_at = largest;
+                1
+            }
+        };
+        records.push((kind, record, fields));
+    }
+    for (kind, record, fields) in records {
+        let body = encode(&record).expect("a record at the level encodes");
+        let written = body
+            .windows(LARGEST.len())
+            .filter(|window| *window == LARGEST)
+            .count();
+        assert_eq!(written, fields, "{kind:?}");
+        assert_eq!(decode(kind, &body), Ok(record), "{kind:?}");
     }
 }
 
@@ -2126,6 +2380,71 @@ fn a_list_of_128_members_keeps_its_order_and_repeats() {
     assert_eq!(decode(RecordKind::Note, &body), Ok(note));
 }
 
+/// Indices 100 and 120 both pass 7 to `make`, placing the duplicate input beyond the first 100 members.
+fn members_128<T>(make: impl Fn(u8) -> T) -> Vec<T> {
+    (0..128u8)
+        .map(|i| make(if i == 100 { 7 } else { 127 - i }))
+        .collect()
+}
+
+#[test]
+fn every_list_of_128_members_keeps_its_order_and_repeats() {
+    let subjects = members_128(|n| SubjectId::from_bytes([n; 16]));
+    let aliases = members_128(|n| text(Alias::new, &format!("alias {n}")));
+    let evidence = members_128(|n| match n % 3 {
+        0 => EvidenceRef::Event(EventId::from_bytes([n; 16])),
+        1 => EvidenceRef::Trace(TraceId::from_bytes([n; 16])),
+        _ => EvidenceRef::Blob(hash(n)),
+    });
+    let sources = members_128(|n| match n % 3 {
+        0 => Key::Event(EventId::from_bytes([n; 16])),
+        1 => Key::SourceCursor(text(SourceId::new, &format!("source {n}"))),
+        _ => Key::Operation(OperationId::from_bytes([n; 32])),
+    });
+    let mut cases: Vec<(Record, Vec<u8>)> = vec![];
+    for kind in RecordKind::ALL {
+        let mut record = plain(kind);
+        match &mut record {
+            Record::Event(event) => {
+                event.subjects.clone_from(&subjects);
+                cases.push((record, stored(&subjects)));
+            }
+            Record::Subject(subject) => {
+                subject.aliases.clone_from(&aliases);
+                cases.push((record, stored(&aliases)));
+            }
+            Record::Link(link) => {
+                link.evidence.clone_from(&evidence);
+                cases.push((record, stored(&evidence)));
+            }
+            Record::Claim(claim) => {
+                claim.evidence.clone_from(&evidence);
+                cases.push((record, stored(&evidence)));
+            }
+            Record::Note(note) => {
+                note.subjects.clone_from(&subjects);
+                note.sources.clone_from(&sources);
+                cases.push((record.clone(), stored(&subjects)));
+                cases.push((record, stored(&sources)));
+            }
+            Record::Scope(_)
+            | Record::Task(_)
+            | Record::Wait(_)
+            | Record::Operation(_)
+            | Record::TraceEntry(_)
+            | Record::SourceCursor(_) => {}
+        }
+    }
+    assert_eq!(cases.len(), 6, "the six lists of the eleven kinds");
+    for (record, list) in cases {
+        let kind = record.kind();
+        assert_eq!(list[..2], [0x80, 0x01], "{kind:?}: 128 as a two-byte count");
+        let body = encode(&record).expect("a record at the level encodes");
+        assert!(holds(&body, &list), "{kind:?} holds its list whole");
+        assert_eq!(decode(kind, &body), Ok(record), "{kind:?}");
+    }
+}
+
 /// An id whose time and draw have their high bits set is its 16 bytes in a body and in a key.
 #[test]
 fn a_high_bit_id_is_its_bytes_in_a_body_and_a_key() {
@@ -2190,6 +2509,7 @@ fn subject_of_len(len: usize, alias_len: usize) -> Record {
 #[test]
 fn a_body_at_its_bound_is_kept_and_one_past_it_is_too_large() {
     use super::MAX_BODY_LEN;
+    assert_eq!(MAX_BODY_LEN, 1_048_576, "1 MiB");
     let at_bound = subject_of_len(MAX_BODY_LEN, 100);
     let body = encode(&at_bound).expect("a body at the bound encodes");
     assert_eq!(body.len(), MAX_BODY_LEN);
@@ -2199,6 +2519,13 @@ fn a_body_at_its_bound_is_kept_and_one_past_it_is_too_large() {
         body.capacity()
     );
     assert_eq!(decode(RecordKind::Subject, &body), Ok(at_bound));
+    // The first alias of 126 bytes ends at byte 147, past the output's first 64 bytes and their double, so the
+    // capacity becomes 147 and its thirteenth doubling, 1,204,224, exceeds the bound.
+    let uneven = subject_of_len(MAX_BODY_LEN, 126);
+    let body = encode(&uneven).expect("a body at the bound encodes");
+    assert_eq!(body.len(), MAX_BODY_LEN);
+    assert_eq!(body.capacity(), MAX_BODY_LEN);
+    assert_eq!(decode(RecordKind::Subject, &body), Ok(uneven));
     let over = subject_of_len(MAX_BODY_LEN + 1, 100);
     assert_eq!(encode(&over), Err(FormError::TooLarge));
     let Record::Subject(r) = &over else {
@@ -2295,6 +2622,29 @@ fn the_bounded_output_refuses_the_byte_past_the_bound() {
         Err(postcard::Error::SerializeBufferFull)
     );
     assert_eq!(output.0.len(), MAX_BODY_LEN);
+}
+
+#[test]
+fn the_bounded_output_grows_by_doubling_up_to_the_bound() {
+    use super::{Bounded, MAX_BODY_LEN};
+    use postcard::ser_flavors::Flavor;
+    let mut output = Bounded(Vec::new());
+    let mut capacities = vec![];
+    for _ in 0..300 {
+        assert_eq!(output.try_push(7), Ok(()));
+        if capacities.last() != Some(&output.0.capacity()) {
+            capacities.push(output.0.capacity());
+        }
+    }
+    assert_eq!(capacities, [64, 128, 256, 512]);
+    assert_eq!(output.try_extend(&[7; 2000]), Ok(()));
+    assert_eq!(output.0.capacity(), 2300, "a request past the double");
+    while output.0.len() < MAX_BODY_LEN {
+        let room = MAX_BODY_LEN - output.0.len();
+        assert_eq!(output.try_extend(&[7; 4096][..room.min(4096)]), Ok(()));
+        assert!(output.0.capacity() <= MAX_BODY_LEN);
+    }
+    assert_eq!(output.0.capacity(), MAX_BODY_LEN);
 }
 
 /// A label, a bounded text and a counter each read back their own JSON, a format with transparent newtype
