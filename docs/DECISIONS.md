@@ -882,7 +882,12 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   registration as decision 11's row requires, and the completion settles the wait at registration, where the case
   asserts `Handled`. `first_settlement_wins` holds its six orders in one table with the state the first settlement
   stores, puts the store's clock exactly at the deadline or past it, and compares the wait's record and store
-  version after each later attempt. A second task, running, holds an open wait whose correlation id sorts before
+  version after each later attempt; its task parks on the open wait first, so a first completion or timeout also
+  wakes it to `Pending`. Decision 8 makes a matching registration and a settlement each one commit, so the
+  matching registration of the "before" variants and a first completion or timeout run as a cut sweep inside the
+  run: the call goes to a fresh worker whose store handle refuses every commit after its first `k`, for `k` from
+  0, and after each attempt the observer reads either the whole state from before the call or the whole state
+  from after it. A cancel commits the task before its waits, so no cut sweep judges it. A second task, running, holds an open wait whose correlation id sorts before
   the settled wait's on a drawn half of the seeds; its task and wait keep their records and store versions across
   every attempt. In `takeover_settles_same_wait_once` the successor finds the wait by a scan of its own store
   handle, which must match the observer's, reads it through its own kernel and settles it. Where it claims first,

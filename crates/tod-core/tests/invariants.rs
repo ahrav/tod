@@ -2282,9 +2282,11 @@ mod invariant {
         };
         use tod_core::verbs::{SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
+        use tod_kernel::KernelError;
+
         use super::{
-            Fixture, OFFSET_MAX_MS, Run, Stream, WAIT_DEADLINE_MS, arrival, takeover, tod_seed,
-            wait_on,
+            Fixture, OFFSET_MAX_MS, Run, Stream, WAIT_DEADLINE_MS, Worker, arrival, takeover,
+            tod_seed, wait_on,
         };
 
         const EARLY: &str = "invariant::i3::early_completion_matched_at_registration";
@@ -2328,6 +2330,40 @@ mod invariant {
                 "{}: {when}, the wait is the task's and {state:?}, with its requested deadline",
                 fx.run
             );
+        }
+
+        /// The most commit cuts `cut_sweep` tries on one call; decision 8 makes each call it judges one commit.
+        const CUTS: u64 = 8;
+
+        /// Decision 8 makes the call under test one commit. `attempt` makes the call on a fresh worker whose
+        /// store handle refuses every commit after its first `k`, for `k` from 0. After each attempt the observer
+        /// reads either the whole state from after the call (`after`), and the attempt's result comes back for
+        /// the caller to assert, or the whole state from before it (`before`), and the next cut follows.
+        #[track_caller]
+        fn cut_sweep<T>(
+            fx: &Fixture,
+            what: &str,
+            before: &dyn Fn() -> bool,
+            after: &dyn Fn() -> bool,
+            attempt: &dyn Fn(&Worker) -> Result<T, KernelError>,
+        ) -> Result<T, KernelError> {
+            let run = fx.run;
+            for k in 0..CUTS {
+                let worker = fx.worker();
+                worker.ports.record_store().kill_after(k);
+                let got = attempt(&worker);
+                if after() {
+                    return got;
+                }
+                assert!(
+                    before(),
+                    "{run}: {what}, cut after {k} commits, left part of its writes in the store"
+                );
+                if !worker.ports.record_store().killed() {
+                    return got;
+                }
+            }
+            panic!("{run}: {what} was cut on each of {CUTS} commit cuts");
         }
 
         fn step_waiting_on(request: WaitRequest) -> Step {
@@ -2450,7 +2486,42 @@ mod invariant {
                 let read = worker.kernel.read(task, &Key::Event(event));
                 run.call(call, read).is(Record::Event(pending));
                 let others = [before, after].map(|id| (id, fx.row(&Key::Event(id))));
-                register("after the completion", WaitState::Completed);
+                // The registration that matches the early completion writes the wait and the event together.
+                let unmatched = || {
+                    fx.row(&Key::Wait(correlation)).is_none()
+                        && fx.event(event).status == EventStatus::Pending
+                };
+                let matched = || {
+                    fx.wait(correlation).map(|wait| (wait.task, wait.state))
+                        == Some((task, WaitState::Completed))
+                        && fx.event(event).status == EventStatus::Handled
+                };
+                if by_step {
+                    let call = "commit_step that registers the wait after the completion";
+                    let got = cut_sweep(&fx, call, &unmatched, &matched, &|by| {
+                        by.kernel
+                            .commit_step(&lease, step_waiting_on(wait_on(correlation)))
+                    });
+                    run.call(call, got).is(());
+                    assert_eq!(
+                        fx.task(task).state,
+                        TaskState::Running,
+                        "{run}: {call} ends Continue and keeps the task running"
+                    );
+                } else {
+                    let call = "register_wait after the completion";
+                    let got = cut_sweep(&fx, call, &unmatched, &matched, &|by| {
+                        by.kernel.register_wait(&lease, wait_on(correlation))
+                    });
+                    run.call(call, got).is(WaitState::Completed);
+                }
+                wait_stands(
+                    &fx,
+                    correlation,
+                    task,
+                    WaitState::Completed,
+                    "after registration",
+                );
                 for (id, before) in &others {
                     unchanged(*id, before, "the registration");
                 }
@@ -2574,6 +2645,17 @@ mod invariant {
                 WaitState::Open,
                 "after registration",
             );
+            // The task parks on its open wait, so the first settlement that completes or times it out also wakes
+            // the task.
+            let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+            let call = "commit_step that parks the task on its open wait";
+            run.call(call, worker.kernel.commit_step(&lease, park))
+                .is(());
+            assert_eq!(
+                fx.task(task).state,
+                TaskState::Waiting,
+                "{run}: {call} parks the task"
+            );
             // Each settlement attempt on `task` preserves the bystander's task and wait rows and store versions.
             let (_, bystander, _) = fx.finding_task("bystander");
             let call = "claim of the bystander task";
@@ -2629,7 +2711,42 @@ mod invariant {
             };
             let [first, later @ ..] = order;
             let call = format!("{first:?} as settlement 1 of {name}");
-            settle(first, &call, SettleOutcome::Settled);
+            // A completion or a timeout settles the wait, marks a completion handled and wakes the task in one
+            // commit; a cancel commits the task first and then its open waits.
+            let completes = matches!(first, Attempt::Completion);
+            let open = || {
+                fx.wait(correlation).map(|wait| wait.state) == Some(WaitState::Open)
+                    && fx.task(task).state == TaskState::Waiting
+                    && (!completes || fx.event(event).status == EventStatus::Pending)
+            };
+            let woken = || {
+                fx.wait(correlation).map(|wait| wait.state) == Some(first_state)
+                    && fx.task(task).state == TaskState::Pending
+                    && (!completes || fx.event(event).status == EventStatus::Handled)
+            };
+            match first {
+                Attempt::Completion => {
+                    let completion = Settlement::Completion(event);
+                    let got = cut_sweep(&fx, &call, &open, &woken, &|by| {
+                        by.kernel.settle_wait(correlation, completion)
+                    });
+                    run.call(&call, got).is(SettleOutcome::Settled);
+                }
+                Attempt::Timeout => {
+                    let got = cut_sweep(&fx, &call, &open, &woken, &|by| {
+                        by.kernel.settle_wait(correlation, Settlement::Timeout)
+                    });
+                    run.call(&call, got).is(SettleOutcome::Settled);
+                }
+                Attempt::Cancel => settle(first, &call, SettleOutcome::Settled),
+            }
+            if !matches!(first, Attempt::Cancel) {
+                assert_eq!(
+                    fx.task(task).state,
+                    TaskState::Pending,
+                    "{run}: {call} wakes the parked task"
+                );
+            }
             wait_stands(&fx, correlation, task, first_state, &call);
             spared(&call);
             let settled = fx.row(&Key::Wait(correlation));
