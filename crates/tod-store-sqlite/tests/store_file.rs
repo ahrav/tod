@@ -239,6 +239,9 @@ fn refusal_reason_follows_the_cut_length() {
         };
         let refusal = SqliteStore::open(&dir, clock()).expect_err("a cut store");
         assert_eq!(refusal, expected, "cut at {cut} bytes");
-        assert_eq!(fs::read(dir.join(FILE_NAME)).expect("read"), &base[..cut]);
+        assert!(
+            fs::read(dir.join(FILE_NAME)).expect("read") == base[..cut],
+            "the refusal changed the store cut at {cut} bytes"
+        );
     }
 }

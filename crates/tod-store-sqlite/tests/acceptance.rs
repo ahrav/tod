@@ -319,6 +319,13 @@ mod acceptance {
                 fixtures
             }
 
+            fn lengths(entries: &[(PathBuf, Option<Vec<u8>>)]) -> Vec<(&Path, Option<usize>)> {
+                entries
+                    .iter()
+                    .map(|(path, bytes)| (path.as_path(), bytes.as_ref().map(Vec::len)))
+                    .collect()
+            }
+
             fn assert_no_path(refusal: &OpenError, case: &Path, name: &str) {
                 let case = case.to_str().expect("the case's path is UTF-8");
                 for text in [refusal.to_string(), format!("{refusal:?}")] {
@@ -366,11 +373,13 @@ mod acceptance {
                         );
                         assert_no_path(&refusal, &case, &name);
                     }
-                    assert_eq!(
-                        snapshot(&root),
-                        before,
-                        "the refusal changed fixture {}",
-                        fixture.name
+                    let after = snapshot(&root);
+                    assert!(
+                        after == before,
+                        "the refusal changed fixture {}: {:?} became {:?}",
+                        fixture.name,
+                        lengths(&before),
+                        lengths(&after)
                     );
                 }
 
