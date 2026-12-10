@@ -48,6 +48,7 @@ impl Item {
 
 pub trait Tracker: Send + Sync {
     /// `item` gives the item under `key` whole, or `None` for a key the tracker does not hold.
+    /// An adapter that cannot give the whole item refuses with a `PortError` and gives no part of it.
     fn item(&self, key: &ItemKey) -> Result<Option<Item>, PortError>;
 }
 

@@ -50,6 +50,7 @@ impl Change {
 
 pub trait VersionControl: Send + Sync {
     /// `change` gives the change under review under `key` whole, or `None` for a key the port does not hold.
+    /// An adapter that cannot give the whole change refuses with a `PortError` and gives no part of it.
     fn change(&self, key: &ChangeKey) -> Result<Option<Change>, PortError>;
 }
 

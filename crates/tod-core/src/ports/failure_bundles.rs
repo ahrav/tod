@@ -54,6 +54,7 @@ impl FailureBundle {
 
 pub trait FailureBundles: Send + Sync {
     /// `bundle` gives the failure bundle under `key` whole, or `None` for a key the port does not hold.
+    /// An adapter that cannot give the whole bundle refuses with a `PortError` and gives no part of it.
     fn bundle(&self, key: &BundleKey) -> Result<Option<FailureBundle>, PortError>;
 }
 

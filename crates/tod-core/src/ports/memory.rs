@@ -16,6 +16,7 @@ pub trait Memory: Send + Sync {
     fn remember(&self, claim: &Claim) -> Result<(), PortError>;
 
     /// `recall` gives the kept claims about `subject` whose compartment is `compartment`.
+    /// An adapter that cannot give the whole set of matching claims refuses with a `PortError` and gives no part of it.
     fn recall(
         &self,
         compartment: CompartmentId,
