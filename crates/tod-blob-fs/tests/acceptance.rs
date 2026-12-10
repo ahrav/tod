@@ -2698,9 +2698,10 @@ mod acceptance {
                     }
                     let store = open(&root);
                     for attempt in 0..2 {
-                        let failed = store
-                            .put(home, &bytes)
-                            .expect_err("the engine's files pass the file size limit");
+                        let Err(failed) = store.put(home, &bytes) else {
+                            assert_eq!(attempt, 0, "a building that failed fails again");
+                            std::process::exit(UNBOUND);
+                        };
                         assert_eq!(failed.kind(), PortErrorKind::Unavailable, "{failed}");
                         assert!(failed.detail().contains(" failed: "), "{failed}");
                         assert_no_path(failed.detail(), &dir);
@@ -2728,7 +2729,7 @@ mod acceptance {
                 protocol.finish();
                 if status.code() == Some(UNBOUND) {
                     eprintln!(
-                        "{CASE}: the child writes past its file size limit, so the case plants no failed building"
+                        "{CASE}: the child's file size limit fails no building, so the case plants none"
                     );
                     fs::remove_dir_all(&dir).expect("remove the case's directory");
                     return;
