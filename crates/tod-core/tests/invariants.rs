@@ -4310,14 +4310,16 @@ mod invariant {
     /// loses nothing and is measured afterwards. The health answer tells a checked quiet source from an unchecked
     /// or unreadable one.
     mod i5 {
+        use std::cell::RefCell;
         use std::collections::BTreeSet;
 
+        use tod_core::port_error::PortErrorKind;
         use tod_core::ports::intake::COMMIT_BOUND;
         use tod_core::ports::record_store::{Record, RecordKind};
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
-            DeliveryKey, Event, EventId, EventStatus, IntakeFailure, Key, Position, SourceCursor,
-            SourceId, SubjectId, TaskId, Timestamp,
+            CompartmentId, DeliveryKey, Event, EventId, EventStatus, IntakeFailure, Key, Position,
+            SourceCursor, SourceId, SubjectId, TaskId, Timestamp,
         };
         use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome, Step, StepEnd};
         use tod_kernel::{Kernel, KernelError};
@@ -4354,6 +4356,17 @@ mod invariant {
                     oldest_pending_at: None,
                 }
             }
+
+            fn of(health: &IntakeHealth) -> Self {
+                Self {
+                    state: health.state,
+                    position: health.position,
+                    checked_at: health.checked_at,
+                    failed_at: health.last_failure.as_ref().map(IntakeFailure::at),
+                    pending: health.pending,
+                    oldest_pending_at: health.oldest_pending_at,
+                }
+            }
         }
 
         #[track_caller]
@@ -4374,16 +4387,9 @@ mod invariant {
                 "{}: {call} applies no commit and leaves every record and its store version as they were",
                 fx.run
             );
-            let read = Evidence {
-                state: health.state,
-                position: health.position,
-                checked_at: health.checked_at,
-                failed_at: health.last_failure.as_ref().map(IntakeFailure::at),
-                pending: health.pending,
-                oldest_pending_at: health.oldest_pending_at,
-            };
             assert_eq!(
-                read, want,
+                Evidence::of(&health),
+                want,
                 "{}: {call} reads its state with its evidence",
                 fx.run
             );
@@ -4985,6 +4991,251 @@ mod invariant {
             health("after the drain", quiet);
         }
 
+        /// The health case derives `Known` from its calls on this source alone. Each time is a store time in
+        /// milliseconds: `created` for the cursor, `checked` for the last good check, `failure` for the last
+        /// failed read with its kind, and one entry of `pending` per pending event.
+        struct Known {
+            source: SourceId,
+            compartment: CompartmentId,
+            created: u64,
+            bound: u64,
+            checked: Option<u64>,
+            failure: Option<(u64, PortErrorKind)>,
+            position: Position,
+            pending: Vec<u64>,
+        }
+
+        impl Known {
+            /// `answer` derives decision 8's answer for the source at store time `now` from the source's entries
+            /// alone. `answer` first asserts that the source is outside the state decision 8 leaves open: more
+            /// than its bound past its last good check, or past its creation before any check, with a stored
+            /// failure.
+            #[track_caller]
+            fn answer(&self, run: Run, now: u64) -> Evidence {
+                let origin = self.checked.unwrap_or(self.created);
+                let stale = now.saturating_sub(origin) > self.bound;
+                assert!(
+                    !(stale && self.failure.is_some()),
+                    "{run}: a health reading of {:?} at store time {now} would observe the state decision 8 leaves open: more than its bound past {origin} while it holds the failure {:?}",
+                    self.source,
+                    self.failure
+                );
+                let state = if stale {
+                    HealthState::Stale
+                } else if self.failure.is_some() {
+                    HealthState::Unreadable
+                } else if self.pending.is_empty() {
+                    HealthState::Quiet
+                } else {
+                    HealthState::Busy
+                };
+                Evidence {
+                    state,
+                    position: self.position,
+                    checked_at: self.checked.map(at),
+                    failed_at: self.failure.map(|(failed, _)| at(failed)),
+                    pending: self.pending.len(),
+                    oldest_pending_at: self.pending.iter().min().copied().map(at),
+                }
+            }
+        }
+
+        /// The host's health answer for each source, in the order the case registered the sources.
+        struct Readings {
+            answers: Vec<(SourceId, IntakeHealth)>,
+        }
+
+        impl Readings {
+            #[track_caller]
+            fn of(&self, source: &SourceId) -> &IntakeHealth {
+                let found = self.answers.iter().find(|(read, _)| read == source);
+                let Some((_, health)) = found else {
+                    panic!("the readings hold no answer for {source:?}");
+                };
+                health
+            }
+        }
+
+        /// The host and the second worker, `other`, both read health for every registered source. Every intake
+        /// call, refused read and move of the store's clock in the two health cases goes through `intake`,
+        /// `refused` or `clock`, and each ends in `every_source_reads`.
+        struct Sources<'f> {
+            fx: &'f Fixture,
+            other: Worker,
+            known: RefCell<Vec<Known>>,
+            /// Each good check and failure so far, as (compartment, store time, source).
+            events: RefCell<Vec<(CompartmentId, u64, SourceId)>>,
+        }
+
+        impl<'f> Sources<'f> {
+            fn new(fx: &'f Fixture, other: Worker) -> Self {
+                let registered = Known {
+                    source: fx.source.clone(),
+                    compartment: fx.compartment,
+                    created: STORE_START_MS,
+                    bound: STALE_AFTER_MS,
+                    checked: None,
+                    failure: None,
+                    position: Position::START,
+                    pending: Vec::new(),
+                };
+                Self {
+                    fx,
+                    other,
+                    known: RefCell::new(vec![registered]),
+                    events: RefCell::new(Vec::new()),
+                }
+            }
+
+            fn now(&self) -> u64 {
+                self.fx.store_now().as_millis()
+            }
+
+            /// Records a good check or a failure of `source` at the store's time, and asserts that no other source
+            /// of `compartment` holds a good check or a failure at that millisecond.
+            #[track_caller]
+            fn own_millisecond(&self, source: &SourceId, compartment: CompartmentId, call: &str) {
+                let now = self.now();
+                let mut events = self.events.borrow_mut();
+                let shared: Vec<&SourceId> = events
+                    .iter()
+                    .filter(|(place, time, other)| {
+                        (*place, *time) == (compartment, now) && other != source
+                    })
+                    .map(|(_, _, other)| other)
+                    .collect();
+                assert!(
+                    shared.is_empty(),
+                    "{}: {call} at store time {now} shares its millisecond with {shared:?} in its compartment",
+                    self.fx.run
+                );
+                events.push((compartment, now, source.clone()));
+            }
+
+            /// Applies `change` to the entries of `source` and of no other source.
+            #[track_caller]
+            fn update(&self, source: &SourceId, call: &str, change: impl FnOnce(&mut Known, u64)) {
+                let now = self.now();
+                let compartment = {
+                    let mut known = self.known.borrow_mut();
+                    let Some(entry) = known.iter_mut().find(|entry| &entry.source == source) else {
+                        panic!(
+                            "{}: {call} addresses the unregistered {source:?}",
+                            self.fx.run
+                        );
+                    };
+                    change(entry, now);
+                    entry.compartment
+                };
+                self.own_millisecond(source, compartment, call);
+            }
+
+            /// Registers `name` through `peer_source`, whose intake call stores its one pending event, then reads
+            /// every source.
+            #[track_caller]
+            fn peer(&self, name: &str, apart: bool) -> (SourceId, Position) {
+                let (peer, position) = peer_source(self.fx, name, apart);
+                let now = self.now();
+                let compartment = cursor_of(self.fx, &peer).compartment;
+                self.known.borrow_mut().push(Known {
+                    source: peer.clone(),
+                    compartment,
+                    created: now,
+                    bound: STALE_AFTER_MS,
+                    checked: Some(now),
+                    failure: None,
+                    position,
+                    pending: vec![now],
+                });
+                let call = format!("intake of the source {name}");
+                self.own_millisecond(&peer, compartment, &call);
+                self.every_source_reads(&format!("after the {call}"));
+                (peer, position)
+            }
+
+            /// One `intake` call through `intake_once`: the call stores a good check at the store's time, clears
+            /// the failure, moves the position and adds one pending event for each event it stored.
+            #[track_caller]
+            fn intake(
+                &self,
+                (source, pushed): (&SourceId, &[Position]),
+                max: usize,
+                call: &str,
+            ) -> (IntakeOutcome, Readings) {
+                let outcome = intake_once(self.fx, (source, pushed), max, call);
+                self.update(source, call, |entry, now| {
+                    entry.checked = Some(now);
+                    entry.failure = None;
+                    entry.position = outcome.position;
+                    entry
+                        .pending
+                        .extend(std::iter::repeat_n(now, outcome.stored.len()));
+                });
+                let readings = self.every_source_reads(&format!("after {call}"));
+                (outcome, readings)
+            }
+
+            /// One refused read of `source` through `intake_refused`: the source stores an `Unavailable` failure
+            /// at the store's time, as the intake's control fails a read.
+            #[track_caller]
+            fn refused(&self, source: &SourceId, call: &str) -> Readings {
+                intake_refused(self.fx, source, call);
+                self.update(source, call, |entry, now| {
+                    entry.failure = Some((now, PortErrorKind::Unavailable));
+                });
+                self.every_source_reads(&format!("after {call}"))
+            }
+
+            /// Moves the store's clock to `millis`.
+            #[track_caller]
+            fn clock(&self, millis: u64, what: &str) -> Readings {
+                self.fx.set_store_clock(at(millis));
+                self.every_source_reads(what)
+            }
+
+            #[track_caller]
+            fn every_source_reads(&self, what: &str) -> Readings {
+                let (fx, run) = (self.fx, self.fx.run);
+                let now = self.now();
+                let known = self.known.borrow();
+                let mut answers = Vec::new();
+                for entry in known.iter() {
+                    let source = &entry.source;
+                    let what = format!("of {} {what}", source.as_str());
+                    let host = (&fx.host, &fx.base);
+                    let read = health_reads(fx, host, source, &what, entry.answer(run, now));
+                    let other = (&self.other.kernel, &self.other.ports);
+                    let by_other = format!("{what}, by another worker");
+                    let seen = health_reads(fx, other, source, &by_other, entry.answer(run, now));
+                    let failure = |health: &IntakeHealth| {
+                        let failure = health.last_failure.as_ref();
+                        failure.map(|failure| (failure.at(), failure.reason().kind()))
+                    };
+                    assert_eq!(
+                        (failure(&read), &seen),
+                        (
+                            entry.failure.map(|(failed, kind)| (at(failed), kind)),
+                            &read
+                        ),
+                        "{run}: intake_health {what} names the source's own failure with its kind, and another worker's handle reads the host's answer"
+                    );
+                    answers.push((source.clone(), read));
+                }
+                Readings { answers }
+            }
+
+            #[track_caller]
+            fn expect(&self, readings: &Readings, source: &SourceId, what: &str, want: Evidence) {
+                assert_eq!(
+                    Evidence::of(readings.of(source)),
+                    want,
+                    "{}: {} reads {what} with its evidence",
+                    self.fx.run,
+                    source.as_str()
+                );
+            }
+        }
+
         #[test]
         fn quiet_vs_broken_intake() {
             let seed = tod_seed();
@@ -4993,14 +5244,39 @@ mod invariant {
             let checks = 1 + stream.index(4);
             let stop = stream.between(0, STALE_AFTER_MS);
             let beyond = stream.between(0, OFFSET_MAX_MS);
-            // The other worker's clock stands more than the bound from the store's at both of its readings.
+            // At store times `bound_at` and `bound_at + 1`, the other worker's clock differs from the store's by
+            // more than `STALE_AFTER_MS`.
             let apart = STALE_AFTER_MS + stream.between(2, OFFSET_MAX_MS);
             let ahead = stream.chance();
             let skew = stream.between(1, OFFSET_MAX_MS);
             let run = Run::new(QUIET, seed, "quiet checks, then a stop past the bound");
             let fx = Fixture::new(run, skew);
+            let first_bound = STORE_START_MS.wrapping_add(STALE_AFTER_MS);
+            let ticks: Vec<u64> = (0..checks)
+                .scan(first_bound.wrapping_add(1), |tick, _| {
+                    *tick = tick.wrapping_add(interval);
+                    Some(*tick)
+                })
+                .collect();
+            let Some(&tick) = ticks.last() else {
+                panic!("{run}: the case draws no quiet check");
+            };
+            let bound_at = tick.wrapping_add(STALE_AFTER_MS);
+            let other_clock = if ahead {
+                bound_at.wrapping_add(apart)
+            } else {
+                tick.wrapping_sub(apart)
+            };
+            let sources = Sources::new(&fx, fx.worker_clocked(at(other_clock)));
             // Health reads count pending events only for the source being read, though both share a compartment.
-            peer_source(&fx, "nightly", false);
+            sources.peer("nightly", false);
+            let ci = |readings: &Readings, what: &str, want: Evidence| {
+                assert_eq!(
+                    Evidence::of(readings.of(&fx.source)),
+                    want,
+                    "{run}: the fixture source reads {what} with its evidence"
+                );
+            };
             let unchecked = |state: HealthState| Evidence {
                 state,
                 position: Position::START,
@@ -5009,126 +5285,68 @@ mod invariant {
                 pending: 0,
                 oldest_pending_at: None,
             };
-            let first_bound = STORE_START_MS.wrapping_add(STALE_AFTER_MS);
-            fx.set_store_clock(at(first_bound));
             let what = "before any check, at the bound from the cursor's creation";
-            health_reads(
-                &fx,
-                (&fx.host, &fx.base),
-                &fx.source,
+            ci(
+                &sources.clock(first_bound, what),
                 what,
                 unchecked(HealthState::Quiet),
             );
-            fx.set_store_clock(at(first_bound.wrapping_add(1)));
             let what = "before any check, one millisecond past the bound";
-            health_reads(
-                &fx,
-                (&fx.host, &fx.base),
-                &fx.source,
+            let past = first_bound.wrapping_add(1);
+            ci(
+                &sources.clock(past, what),
                 what,
                 unchecked(HealthState::Stale),
             );
             let empty = |call: &str| {
-                let outcome = intake_once(&fx, (&fx.source, &fx.pushed()), COMMIT_BOUND, call);
+                let pushed = fx.pushed();
+                let (outcome, readings) = sources.intake((&fx.source, &pushed), COMMIT_BOUND, call);
                 assert_eq!(
                     (outcome.stored, outcome.duplicates, outcome.position),
                     (vec![], 0, Position::START),
                     "{run}: {call} finds no arrival"
                 );
+                readings
             };
-            let mut tick = first_bound.wrapping_add(1);
-            for n in 1..=checks {
-                tick = tick.wrapping_add(interval);
-                fx.set_store_clock(at(tick));
-                empty(&format!("intake, quiet check {n}"));
+            for (n, &tick) in (1..).zip(&ticks) {
+                sources.clock(tick, &format!("at quiet check {n}"));
+                let readings = empty(&format!("intake, quiet check {n}"));
                 assert_eq!(
                     fx.cursor().checked_at,
                     Some(at(tick)),
                     "{run}: quiet check {n} stores its time"
                 );
-                let quiet = Evidence::idle(HealthState::Quiet, tick);
-                health_reads(
-                    &fx,
-                    (&fx.host, &fx.base),
-                    &fx.source,
-                    &format!("after quiet check {n}"),
-                    quiet,
-                );
+                let what = format!("after quiet check {n}");
+                ci(&readings, &what, Evidence::idle(HealthState::Quiet, tick));
             }
-            let bound_at = tick.wrapping_add(STALE_AFTER_MS);
-            let other_clock = if ahead {
-                bound_at.wrapping_add(apart)
-            } else {
-                tick.wrapping_sub(apart)
-            };
-            let other = fx.worker_clocked(at(other_clock));
             let quiet = || Evidence::idle(HealthState::Quiet, tick);
             let stale = || Evidence::idle(HealthState::Stale, tick);
-            fx.set_store_clock(at(tick.wrapping_add(stop)));
-            health_reads(
-                &fx,
-                (&fx.host, &fx.base),
-                &fx.source,
-                "during the stop, within the bound",
-                quiet(),
-            );
-            fx.set_store_clock(at(bound_at));
-            let host = health_reads(
-                &fx,
-                (&fx.host, &fx.base),
-                &fx.source,
+            let what = "during the stop, within the bound";
+            ci(&sources.clock(tick.wrapping_add(stop), what), what, quiet());
+            // Both handles report `Quiet` at `bound_at` and `Stale` at `bound_at + 1` for the fixture source.
+            ci(
+                &sources.clock(bound_at, "at the bound"),
                 "at the bound",
                 quiet(),
             );
-            let seen = health_reads(
-                &fx,
-                (&other.kernel, &other.ports),
-                &fx.source,
-                "by another worker at the bound",
-                quiet(),
-            );
-            assert_eq!(
-                seen, host,
-                "{run}: another worker's handle reads the host's answer at the bound"
-            );
-            fx.set_store_clock(at(bound_at.wrapping_add(1)));
-            let host = health_reads(
-                &fx,
-                (&fx.host, &fx.base),
-                &fx.source,
-                "one millisecond past the bound",
+            let what = "one millisecond past the bound";
+            ci(
+                &sources.clock(bound_at.wrapping_add(1), what),
+                what,
                 stale(),
-            );
-            let seen = health_reads(
-                &fx,
-                (&other.kernel, &other.ports),
-                &fx.source,
-                "by another worker past the bound",
-                stale(),
-            );
-            assert_eq!(
-                seen, host,
-                "{run}: another worker's handle reads the host's answer past the bound"
             );
             let resumed = bound_at.wrapping_add(1).wrapping_add(beyond);
-            fx.set_store_clock(at(resumed));
-            let host = (&fx.host, &fx.base);
-            health_reads(&fx, host, &fx.source, "later in the stop", stale());
-            empty("intake after the stop");
+            let what = "later in the stop";
+            ci(&sources.clock(resumed, what), what, stale());
+            let readings = empty("intake after the stop");
             let checked = Evidence::idle(HealthState::Quiet, resumed);
-            health_reads(
-                &fx,
-                host,
-                &fx.source,
-                "after the check that ends the stop",
-                checked,
-            );
+            ci(&readings, "after the check that ends the stop", checked);
             let failed = resumed + 1;
-            fx.set_store_clock(at(failed));
+            sources.clock(failed, "at the failed empty read");
             fx.base.intake().fail_next_reads(&fx.source, 1);
             let call = "failed empty read";
             let rows = fx.rows(RecordKind::Event);
-            intake_refused(&fx, &fx.source, call);
+            let readings = sources.refused(&fx.source, call);
             assert_eq!(
                 fx.rows(RecordKind::Event),
                 rows,
@@ -5138,27 +5356,16 @@ mod invariant {
                 failed_at: Some(at(failed)),
                 ..Evidence::idle(HealthState::Unreadable, resumed)
             };
-            let health = health_reads(
-                &fx,
-                host,
-                &fx.source,
-                "after the failed empty read",
-                unreadable,
-            );
+            ci(&readings, "after the failed empty read", unreadable);
             assert_eq!(
-                health.last_failure,
+                readings.of(&fx.source).last_failure,
                 fx.cursor().last_failure,
                 "{run}: health names the failed empty read"
             );
-            fx.set_store_clock(at(failed + 1));
-            empty("successful empty read after the failure");
-            health_reads(
-                &fx,
-                host,
-                &fx.source,
-                "after empty recovery",
-                Evidence::idle(HealthState::Quiet, failed + 1),
-            );
+            sources.clock(failed + 1, "at the empty read after the failure");
+            let readings = empty("successful empty read after the failure");
+            let recovered = Evidence::idle(HealthState::Quiet, failed + 1);
+            ci(&readings, "after empty recovery", recovered);
             assert_eq!(
                 fx.cursor().last_failure,
                 None,
@@ -5173,18 +5380,17 @@ mod invariant {
             let failures = stream.between(3, 5);
             let first = 1 + stream.index(3);
             let second = 1 + stream.index(5);
-            // Every failed read and the good read after them fall within the bound of the last good check, and
-            // at least one millisecond remains after the good read for the other sources' failed reads.
-            let step = stream.between(1, (STALE_AFTER_MS - 1) / (failures + 2));
+            // The `step` limit keeps `(failures + 2) * step + 5` at or below `STALE_AFTER_MS`.
+            let step = stream.between(1, (STALE_AFTER_MS - 5) / (failures + 2));
             let skew = stream.between(1, OFFSET_MAX_MS);
             let run = Run::new(UNREADABLE, seed, "failed reads within the bound");
             let fx = Fixture::new(run, skew);
             let intake = fx.base.intake();
-            // Source `nightly` shares the fixture's scope and compartment. It holds the store's oldest pending
-            // event and later its own failure; health readings report each source's own evidence. Source `weekly`
-            // has its own scope and compartment, where the store records its event and later its failure.
-            let (peer, peer_position) = peer_source(&fx, "nightly", false);
-            let (weekly, weekly_position) = peer_source(&fx, "weekly", true);
+            let sources = Sources::new(&fx, fx.worker());
+            // `nightly` shares the fixture's scope and compartment; `weekly` has a scope and a compartment of its
+            // own.
+            let (peer, peer_position) = sources.peer("nightly", false);
+            let (weekly, weekly_position) = sources.peer("weekly", true);
             let key = |batch: &str, n: usize| format!("{batch}-{n}");
             let mut position = Position::START;
             for n in 0..first {
@@ -5192,8 +5398,13 @@ mod invariant {
                 position = fx.push(arrival(&pushed, "build", vec![], pushed.as_bytes()));
             }
             let good = STORE_START_MS.wrapping_add(step);
-            fx.set_store_clock(at(good));
-            let taken = intake_checked(&fx, COMMIT_BOUND);
+            sources.clock(good, "at the good check");
+            let pushed = fx.pushed();
+            let taken = fx.drain(COMMIT_BOUND, |name| {
+                let (outcome, _) = sources.intake((&fx.source, &pushed), COMMIT_BOUND, name);
+                Some(outcome)
+            });
+            let taken = taken.unwrap_or_default();
             assert_eq!(
                 taken.len(),
                 first,
@@ -5226,17 +5437,16 @@ mod invariant {
                 last = fx.push(arrival(&pushed, "build", vec![], pushed.as_bytes()));
             }
             intake.fail_next_reads(&fx.source, failures);
-            let host = (&fx.host, &fx.base);
             let mut now = good;
             for n in 1..=failures {
                 now = now.wrapping_add(step);
-                fx.set_store_clock(at(now));
+                sources.clock(now, &format!("at failing read {n}"));
                 let call = format!("intake, failing read {n} of {failures}");
                 assert!(
                     now - good <= STALE_AFTER_MS,
                     "{run}: {call} is within the last good check's bound"
                 );
-                intake_refused(&fx, &fx.source, &call);
+                let readings = sources.refused(&fx.source, &call);
                 let cursor = fx.cursor();
                 assert_eq!(
                     (cursor.position, cursor.checked_at, intake.acked(&fx.source)),
@@ -5262,16 +5472,19 @@ mod invariant {
                     oldest_pending_at: Some(at(good)),
                 };
                 let what = format!("after failing read {n}");
-                let health = health_reads(&fx, host, &fx.source, &what, unreadable);
+                sources.expect(&readings, &fx.source, &what, unreadable);
                 assert_eq!(
-                    health.last_failure, cursor.last_failure,
+                    readings.of(&fx.source).last_failure,
+                    cursor.last_failure,
                     "{run}: the health answer after {call} names the stored failure"
                 );
             }
-            now = now.wrapping_add(step);
-            fx.set_store_clock(at(now));
+            // Reserved millisecond 1 of 5: nightly's good read, after the fixture source's last failure.
+            let last_failed = now;
+            let nightly_checked = last_failed + 1;
+            sources.clock(nightly_checked, "at nightly's good read");
             let call = "intake of the source nightly, an empty good read beside the failing source";
-            let outcome = intake_once(&fx, (&peer, &[peer_position]), COMMIT_BOUND, call);
+            let (outcome, readings) = sources.intake((&peer, &[peer_position]), COMMIT_BOUND, call);
             assert_eq!(
                 (outcome.stored, outcome.duplicates, outcome.position),
                 (vec![], 0, peer_position),
@@ -5281,19 +5494,22 @@ mod invariant {
                 state: HealthState::Unreadable,
                 position,
                 checked_at: Some(at(good)),
-                failed_at: Some(at(now - step)),
+                failed_at: Some(at(last_failed)),
                 pending: first,
                 oldest_pending_at: Some(at(good)),
             };
             let what = "after a sibling's good check newer than the failure";
-            let health = health_reads(&fx, host, &fx.source, what, behind);
+            sources.expect(&readings, &fx.source, what, behind);
             assert_eq!(
-                health.last_failure,
+                readings.of(&fx.source).last_failure,
                 fx.cursor().last_failure,
                 "{run}: the health answer after {call} names the fixture source's own stored failure"
             );
+            let recovered_at = nightly_checked + step;
+            sources.clock(recovered_at, "at the good read after the failures");
             let call = "intake, the good read after the failures";
-            let outcome = intake_once(&fx, (&fx.source, &fx.pushed()), COMMIT_BOUND, call);
+            let pushed = fx.pushed();
+            let (outcome, _) = sources.intake((&fx.source, &pushed), COMMIT_BOUND, call);
             assert_eq!(
                 (outcome.stored.len(), outcome.duplicates, outcome.position),
                 (second, 0, last),
@@ -5307,7 +5523,7 @@ mod invariant {
                     cursor.last_failure.clone(),
                     intake.acked(&fx.source)
                 ),
-                (last, Some(at(now)), None, last),
+                (last, Some(at(recovered_at)), None, last),
                 "{run}: {call} stores its check, clears the failure and acknowledges"
             );
             let recovered = fx.rows(RecordKind::Event);
@@ -5326,26 +5542,27 @@ mod invariant {
                 );
                 holds_bytes(&fx, event, pushed.as_bytes());
             }
-            // The one-millisecond offset places the `peer` and `weekly` failures strictly after the fixture
-            // source's good read.
-            let peers_failed = now + 1;
-            fx.set_store_clock(at(peers_failed));
+            // Reserved milliseconds 2 and 3 of 5: the failures of `nightly` and `weekly`, strictly after the
+            // fixture source's good read.
+            let (peer_failed_at, weekly_failed_at) = (recovered_at + 1, recovered_at + 2);
             assert!(
-                peers_failed - STORE_START_MS <= STALE_AFTER_MS,
+                weekly_failed_at - STORE_START_MS <= STALE_AFTER_MS,
                 "{run}: the other sources' failed reads fall within their last good checks' bound"
             );
+            let rows = fx.rows(RecordKind::Event);
+            sources.clock(peer_failed_at, "at the failing read of nightly");
             intake.fail_next_reads(&peer, 1);
             let call = "intake of the second source, failing";
-            let rows = fx.rows(RecordKind::Event);
-            intake_refused(&fx, &peer, call);
+            sources.refused(&peer, call);
             assert_eq!(
                 fx.rows(RecordKind::Event),
                 rows,
                 "{run}: {call} stores no event and leaves each stored event at its store version"
             );
+            sources.clock(weekly_failed_at, "at the failing read of weekly");
             intake.fail_next_reads(&weekly, 1);
             let call = "intake of the source weekly, failing";
-            intake_refused(&fx, &weekly, call);
+            let readings = sources.refused(&weekly, call);
             assert_eq!(
                 fx.rows(RecordKind::Event),
                 rows,
@@ -5354,33 +5571,37 @@ mod invariant {
             let backlog = |state: HealthState| Evidence {
                 state,
                 position: last,
-                checked_at: Some(at(now)),
+                checked_at: Some(at(recovered_at)),
                 failed_at: None,
                 pending: first + second,
                 oldest_pending_at: Some(at(good)),
             };
             let what = "after the good read, with the other sources failing";
-            health_reads(&fx, host, &fx.source, what, backlog(HealthState::Busy));
+            sources.expect(&readings, &fx.source, what, backlog(HealthState::Busy));
             let peer_failed = Evidence {
                 state: HealthState::Unreadable,
                 position: peer_position,
-                checked_at: Some(at(now)),
-                failed_at: Some(at(peers_failed)),
+                checked_at: Some(at(nightly_checked)),
+                failed_at: Some(at(peer_failed_at)),
                 pending: 1,
                 oldest_pending_at: Some(at(STORE_START_MS)),
             };
             let weekly_failed = Evidence {
                 position: weekly_position,
                 checked_at: Some(at(STORE_START_MS)),
+                failed_at: Some(at(weekly_failed_at)),
                 ..peer_failed
             };
-            health_reads(&fx, host, &peer, "for the failing peer", peer_failed);
+            sources.expect(&readings, &peer, "for the failing peer", peer_failed);
             let what = "for the failing source weekly";
-            let health = health_reads(&fx, host, &weekly, what, weekly_failed);
+            sources.expect(&readings, &weekly, what, weekly_failed);
             let stored = cursor_of(&fx, &weekly);
             let own = fx.event_keyed("weekly-0");
             assert_eq!(
-                ((stored.scope, stored.compartment), &health.last_failure),
+                (
+                    (stored.scope, stored.compartment),
+                    &readings.of(&weekly).last_failure
+                ),
                 ((own.scope, own.compartment), &stored.last_failure),
                 "{run}: the health answer for weekly names the failure stored under weekly's own scope and compartment"
             );
@@ -5389,13 +5610,52 @@ mod invariant {
                 (fx.scope, fx.compartment),
                 "{run}: weekly's cursor keeps a placement apart from the fixture's"
             );
-            let bound_at = now.wrapping_add(STALE_AFTER_MS);
-            fx.set_store_clock(at(bound_at));
+            // Reserved milliseconds 4 and 5 of 5: the good reads of `nightly` and `weekly` after their failures,
+            // before the store's clock moves to the fixture source's bound.
+            let back = |source: &SourceId, source_position: Position, millis: u64| {
+                let name = source.as_str();
+                sources.clock(
+                    millis,
+                    &format!("at the good read of {name} after its failure"),
+                );
+                let call = format!("intake of the source {name}, the good read after its failure");
+                let checked = (source, &[source_position][..]);
+                let (outcome, readings) = sources.intake(checked, COMMIT_BOUND, &call);
+                assert_eq!(
+                    (outcome.stored, outcome.duplicates, outcome.position),
+                    (vec![], 0, source_position),
+                    "{run}: {call} finds no arrival"
+                );
+                let busy = Evidence {
+                    state: HealthState::Busy,
+                    position: source_position,
+                    checked_at: Some(at(millis)),
+                    failed_at: None,
+                    pending: 1,
+                    oldest_pending_at: Some(at(STORE_START_MS)),
+                };
+                sources.expect(&readings, source, &format!("after {call}"), busy);
+            };
+            let peer_back = recovered_at + 3;
+            back(&peer, peer_position, peer_back);
+            back(&weekly, weekly_position, recovered_at + 4);
+            let bound_at = recovered_at.wrapping_add(STALE_AFTER_MS);
             let what = "at the bound from the good read";
-            health_reads(&fx, host, &fx.source, what, backlog(HealthState::Busy));
-            fx.set_store_clock(at(bound_at.wrapping_add(1)));
+            let readings = sources.clock(bound_at, what);
+            sources.expect(&readings, &fx.source, what, backlog(HealthState::Busy));
             let what = "one millisecond past the bound, with events pending";
-            health_reads(&fx, host, &fx.source, what, backlog(HealthState::Stale));
+            let readings = sources.clock(bound_at.wrapping_add(1), what);
+            sources.expect(&readings, &fx.source, what, backlog(HealthState::Stale));
+            let sibling = Evidence {
+                state: HealthState::Busy,
+                position: peer_position,
+                checked_at: Some(at(peer_back)),
+                failed_at: None,
+                pending: 1,
+                oldest_pending_at: Some(at(STORE_START_MS)),
+            };
+            let what = "while the fixture source reads Stale, with a good check newer than the fixture source's";
+            sources.expect(&readings, &peer, what, sibling);
         }
     }
 
