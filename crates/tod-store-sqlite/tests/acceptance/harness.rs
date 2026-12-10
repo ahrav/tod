@@ -18,7 +18,10 @@ use rusqlite::Connection;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::HostClock;
 
+use crate::scratch::Scratch;
+
 const ROLE: &str = "TOD_ACCEPTANCE_ROLE";
+const DIR: &str = "TOD_ACCEPTANCE_DIR";
 /// Every protocol line holds this token; the test harness may print the child's test name before it on the
 /// same line.
 const TOKEN: &str = "@tod ";
@@ -109,22 +112,18 @@ pub fn owner_file(path: &Path, bytes: &[u8]) {
     file.sync_all().expect("sync the fixture's file");
 }
 
-/// One directory for each case and seed, under `CARGO_TARGET_TMPDIR`.
-pub fn case_path(case: &str, seed: u64) -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{case}-{seed}"))
+/// A new directory for the case and seed under `CARGO_TARGET_TMPDIR`. commentlint: allow(JUDGE)
+pub fn case_dir(case: &str, seed: u64) -> Scratch {
+    Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &format!("{case}-{seed}"),
+    )
 }
 
-/// `case_dir` discards any previous contents for the same case and seed.
-pub fn case_dir(case: &str, seed: u64) -> PathBuf {
-    let dir = case_path(case, seed);
-    if dir.exists() {
-        remove_tree(&dir);
-    }
-    fs::create_dir(&dir).expect("make the case directory");
-    dir
+/// The case directory the parent names on the child's command. commentlint: allow(JUDGE)
+pub fn child_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os(DIR).expect("the parent names the case directory"))
 }
-
-pub use crate::cleanup::remove_tree;
 
 pub fn report(line: &str) {
     let mut out = std::io::stdout().lock();
@@ -146,11 +145,13 @@ pub struct Child {
 }
 
 impl Child {
-    pub fn spawn(test: &str, role: &str, seed: u64) -> Self {
+    /// The child's role, its seed and the case directory stand on its own command. commentlint: allow(JUDGE)
+    pub fn spawn(test: &str, role: &str, seed: u64, dir: &Path) -> Self {
         let exe = std::env::current_exe().expect("the test binary's path");
         let mut process = Command::new(exe)
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
             .env(ROLE, role)
+            .env(DIR, dir)
             .env("TOD_SEED", seed.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

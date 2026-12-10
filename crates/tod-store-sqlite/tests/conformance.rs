@@ -1,8 +1,8 @@
-mod cleanup;
+mod scratch;
 
 mod conformance {
     mod record_store {
-        use std::path::{Path, PathBuf};
+        use std::path::Path;
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::sync::{Arc, Barrier, mpsc};
         use std::thread;
@@ -18,17 +18,18 @@ mod conformance {
         };
         use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
+        use crate::scratch::Scratch;
+
         /// The writer's wait for the scanner, the same for every run.
         const DEADLINE: Duration = Duration::from_secs(20);
         /// The extended code of a commit that the engine's commit hook refused.
         const COMMIT_HOOK: i32 = 531;
 
-        fn fresh(name: &str) -> PathBuf {
-            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-            if dir.exists() {
-                crate::cleanup::remove_tree(&dir);
-            }
-            dir
+        /// A new case directory that holds the store directory `store`. commentlint: allow(JUDGE)
+        fn fresh(name: &str) -> Scratch {
+            let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
+            case.store("store");
+            case
         }
 
         /// Both `conformance` handles share a clock that advances one millisecond per read.
@@ -78,12 +79,13 @@ mod conformance {
         /// file.
         #[test]
         fn sqlite() {
-            let dir = fresh("conformance-sqlite");
+            let case = fresh("conformance-sqlite");
+            let dir = case.path().join("store");
             let clock = stepped(1_700_000_000_000);
             drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the store"));
             suites(&dir, &clock, [1, 2]);
             suites(&dir, &clock, [3, 4]);
-            crate::cleanup::remove_tree(&dir);
+            case.remove();
         }
 
         fn subject(draw: u128) -> Record {
@@ -102,7 +104,8 @@ mod conformance {
         /// subjects while the other scans, and every scan holds whole batches.
         #[test]
         fn two_handles_at_once() {
-            let dir = fresh("conformance-two-handles");
+            let case = fresh("conformance-two-handles");
+            let dir = case.path().join("store");
             let clock = stepped(1_700_000_000_000);
             drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the store"));
             let handles = [0, 1]
@@ -172,7 +175,7 @@ mod conformance {
             overlap(&dir, &handles[1], &clock);
             paused_scan(&dir, &handles[0], &clock);
             drop(handles);
-            crate::cleanup::remove_tree(&dir);
+            case.remove();
         }
 
         /// Each batch's keys interleave with every other batch's in key order, so a scan that read two committed

@@ -503,7 +503,7 @@ fn child(role: &str, seed: u64) -> ! {
     let site: u8 = site.parse().expect("a site number");
     let planned: usize = planned.parse().expect("a step number");
     let plan = Plan::draw(seed);
-    let dir = pass_dir(&harness::case_path(CASE, seed), site);
+    let dir = pass_dir(&harness::child_dir(), site);
     let start = WRITER_CLOCK + 10_000 * u64::try_from(planned).expect("a small step");
     let clock = harness::stepped(start);
     if !dir.exists() {
@@ -653,14 +653,18 @@ pub fn case() {
         child(&role, seed);
     }
     let plan = Plan::draw(seed);
-    let case = harness::case_dir(CASE, seed);
+    let mut scratch = harness::case_dir(CASE, seed);
+    for site in SITES {
+        scratch.store(format!("site-{site}"));
+    }
+    let case = scratch.path().to_path_buf();
     let steps = plan.steps.len();
     let (mut reached, mut killed, mut reopened, mut checked) = (0, 0, 0, 0);
     for site in SITES {
         let dir = pass_dir(&case, site);
         let mut heard = Heard::default();
         for planned in 1..=steps {
-            let child = Child::spawn(TEST, &format!("step {site} {planned}"), seed);
+            let child = Child::spawn(TEST, &format!("step {site} {planned}"), seed, &case);
             reached += heard.until_site(&child, site, planned);
             let name = format!("site {site} of step {planned}");
             killed += child.kill(&name);
@@ -698,7 +702,7 @@ pub fn case() {
     stored_rows(&pass_dir(&case, 3), &plan, steps);
     raised_form_level(&pass_dir(&case, 3), &plan);
     newer_tag(&pass_dir(&case, 2), &plan);
-    harness::remove_tree(&case);
+    scratch.remove();
 }
 
 /// A handle open across a raise of the form level, made through the case's own connection, is quarantined at
@@ -743,9 +747,9 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
     );
     assert_eq!(files(dir), before, "the refusal leaves the store as it was");
     let refusal = refused.expect_err("the refusal");
-    let case = harness::case_path(CASE, harness::seed());
-    let name = case
-        .file_name()
+    let name = dir
+        .parent()
+        .and_then(Path::file_name)
         .expect("a case directory name")
         .to_string_lossy()
         .into_owned();
@@ -763,6 +767,8 @@ fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
         .expect("list the store")
         .map(|entry| {
             let entry = entry.expect("an entry");
+            let kind = entry.file_type().expect("an entry's own type");
+            assert!(kind.is_file(), "{:?} is a regular file", entry.file_name());
             (
                 entry.file_name(),
                 std::fs::read(entry.path()).expect("read an entry"),

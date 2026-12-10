@@ -140,9 +140,17 @@ fn commit_history(dir: &Path, fixture: &mut Fixture, commits: usize) {
 fn copy_store(from: &Path, to: &Path) {
     let names: Vec<_> = fs::read_dir(from)
         .expect("list the store")
-        .map(|entry| entry.expect("an entry").file_name())
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            let regular = entry.file_type().expect("an entry's own type").is_file();
+            (entry.file_name(), regular)
+        })
         .collect();
-    assert_eq!(names, [FILE_NAME], "a closed store holds its file alone");
+    assert_eq!(
+        names,
+        [(FILE_NAME.into(), true)],
+        "a closed store holds its file alone"
+    );
     harness::owner_dir(to);
     let bytes = fs::read(from.join(FILE_NAME)).expect("read the closed store file");
     harness::owner_file(&to.join(FILE_NAME), &bytes);
@@ -260,8 +268,8 @@ pub fn case() {
     {
         state = state.put(record, Expect::Absent);
     }
-    let case = harness::case_dir(CASE, seed);
-    let (a, b) = (case.join("a"), case.join("b"));
+    let mut case = harness::case_dir(CASE, seed);
+    let (a, b) = (case.store("a"), case.store("b"));
     SqliteStore::create(&a, stepped())
         .expect("create store A")
         .commit(state)
@@ -316,5 +324,5 @@ pub fn case() {
         long.scan,
         short.scan
     );
-    harness::remove_tree(&case);
+    case.remove();
 }

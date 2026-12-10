@@ -1,10 +1,10 @@
-mod cleanup;
 #[path = "acceptance/harness.rs"]
 mod harness;
 #[path = "acceptance/quarantine.rs"]
 mod quarantine;
 #[path = "acceptance/restart.rs"]
 mod restart;
+mod scratch;
 #[path = "acceptance/steps.rs"]
 mod steps;
 
@@ -20,6 +20,7 @@ mod acceptance {
             use tod_store_sqlite::{FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
 
             use crate::harness::{Draws, owner_dir, owner_file, seed};
+            use crate::scratch::Scratch;
 
             const TOD_APPLICATION_ID: i64 = 0x546F_6452;
             const NOT_A_DATABASE: i32 = 26;
@@ -319,15 +320,18 @@ mod acceptance {
             fn refuses_malformed() {
                 let seed = seed();
                 let schedule = Schedule::draw(seed);
-                let name = format!("refuses-malformed-qz7wk-{seed}");
-                let case = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&name);
-                if case.exists() {
-                    crate::cleanup::remove_tree(&case);
-                }
-                fs::create_dir_all(&case).expect("make the case's directory");
-                fs::set_permissions(&case, Permissions::from_mode(0o700)).expect("set 0700");
+                let mut scratch = Scratch::new(
+                    Path::new(env!("CARGO_TARGET_TMPDIR")),
+                    &format!("refuses-malformed-qz7wk-{seed}"),
+                );
+                let case = scratch.path().to_path_buf();
+                let name = case
+                    .file_name()
+                    .expect("a case directory name")
+                    .to_string_lossy()
+                    .into_owned();
 
-                let base_dir = case.join("base");
+                let base_dir = scratch.store("base");
                 drop(SqliteStore::create(&base_dir, clock()).expect("create the base store"));
                 let names: Vec<_> = fs::read_dir(&base_dir)
                     .expect("read the base store's directory")
@@ -336,7 +340,8 @@ mod acceptance {
                 assert_eq!(names, [FILE_NAME], "the closed base store is one file");
                 let base = fs::read(base_dir.join(FILE_NAME)).expect("read the base store");
 
-                for fixture in build(&case, &schedule, &base) {
+                let fixtures = build(&case, &schedule, &base);
+                for fixture in &fixtures {
                     let root = case.join(fixture.name);
                     let store = root.join("store");
                     let before = snapshot(&root);
@@ -371,7 +376,19 @@ mod acceptance {
                 store.now().expect("the control store answers its clock");
                 drop(store);
                 SqliteStore::open(&base_dir, clock()).expect("the closed base store opens");
-                crate::cleanup::remove_tree(&case);
+                // `build` and the control made each fixture directory and its `store` beneath it, with the store commentlint: allow(JUDGE)
+                // file, a directory at the file's name in the fixture `directory`. commentlint: allow(JUDGE)
+                let names = fixtures.iter().map(|fixture| fixture.name);
+                for fixture in names.chain(["control"]) {
+                    let root = scratch.made_dir(&case.join(fixture));
+                    if fixture == "directory" {
+                        let store = scratch.made_dir(&root.join("store"));
+                        scratch.made_dir(&store.join(FILE_NAME));
+                    } else {
+                        scratch.store(root.join("store"));
+                    }
+                }
+                scratch.remove();
             }
 
             #[test]

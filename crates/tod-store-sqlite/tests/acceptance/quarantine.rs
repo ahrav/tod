@@ -203,9 +203,10 @@ fn after_fault(
         expected,
         "the fault names its phase, class and code"
     );
-    let case = harness::case_path(CASE, harness::seed());
-    let name = case
-        .file_name()
+    let name = model
+        .dir
+        .parent()
+        .and_then(Path::file_name)
         .expect("a case directory name")
         .to_string_lossy()
         .into_owned();
@@ -267,6 +268,7 @@ fn after_fault(
         TEST,
         &format!("commit {dir_name} {number}"),
         harness::seed(),
+        model.dir.parent().expect("the case directory"),
     );
     assert_eq!(
         child.line("the child's commit"),
@@ -309,7 +311,7 @@ fn child(role: &str, seed: u64) {
     let ["commit", dir @ ("hook" | "full" | "damage"), number] = words[..] else {
         panic!("a commit child's role names one of the case's stores and a number: {role}");
     };
-    let dir = harness::case_path(CASE, seed).join(dir);
+    let dir = harness::child_dir().join(dir);
     let record = Mint::new(seed).subject(number.parse().expect("a record number"));
     let store = SqliteStore::open(&dir, clock()).expect("the child opens the store");
     let landed = store.commit(Transaction::new().put(record, Expect::Absent));
@@ -737,11 +739,15 @@ pub fn case() {
         return;
     }
     let schedule = Schedule::draw(seed);
-    let case = harness::case_dir(CASE, seed);
-    refused_by_the_hook(&case, seed, schedule.refusals[0]);
-    filled_under_a_page_limit(&case, seed, schedule.refusals[1]);
-    damaged_page(&case, seed, schedule.refusals[2], schedule.page);
-    busy_start(&case, seed);
-    undecodable_task(&case, seed);
-    harness::remove_tree(&case);
+    let mut scratch = harness::case_dir(CASE, seed);
+    for store in ["hook", "full", "damage", "busy", "task"] {
+        scratch.store(store);
+    }
+    let case = scratch.path();
+    refused_by_the_hook(case, seed, schedule.refusals[0]);
+    filled_under_a_page_limit(case, seed, schedule.refusals[1]);
+    damaged_page(case, seed, schedule.refusals[2], schedule.page);
+    busy_start(case, seed);
+    undecodable_task(case, seed);
+    scratch.remove();
 }

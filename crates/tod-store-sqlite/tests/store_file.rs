@@ -1,3 +1,5 @@
+mod scratch;
+
 use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -985,7 +987,12 @@ fn last_position(actions: &[String], start: &str, part: &str) -> Option<usize> {
 
 #[test]
 fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
-    let parent = fresh("hooks");
+    let mut case =
+        scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-hooks");
+    let parent = case.path().to_path_buf();
+    for store in ["base", "analyzed", "meta_layout_2", "good"] {
+        case.store(store);
+    }
     let base_dir = parent.join("base");
     drop(SqliteStore::create(&base_dir, clock()).expect("create"));
     let base = fs::read(base_dir.join(FILE_NAME)).expect("read the base store");
@@ -1064,5 +1071,5 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
     let written = written.lock().expect("lock the record").clone();
     assert_eq!(writes(&written).len(), 2, "{written:?}");
     drop((store, writer));
-    remove(&parent);
+    case.remove();
 }

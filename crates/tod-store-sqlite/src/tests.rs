@@ -32,30 +32,26 @@ INSERT INTO child SELECT kind FROM record;";
 
 const MARK: i64 = 777;
 
+#[path = "../tests/scratch/mod.rs"]
+mod scratch;
+
+/// Each case's own directory holds one store directory, `store`, which `remove` takes. commentlint: allow(JUDGE)
 fn fresh(name: &str) -> PathBuf {
-    let dir = PathBuf::from(concat!(
+    let parent = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/tod-store-sqlite-unit"
-    ))
-    .join(format!("{name}-{}-{}", std::process::id(), nanos()));
-    fs::create_dir_all(dir.parent().expect("the unit tests' directory"))
-        .expect("make the unit tests' directory");
-    fs::create_dir(&dir).expect("make the test's own directory");
-    for owned in [dir.parent().expect("the unit tests' directory"), &dir] {
-        fs::set_permissions(owned, fs::Permissions::from_mode(0o700)).expect("set 0700");
-    }
-    dir.join("store")
+    ));
+    fs::create_dir_all(&parent).expect("make the unit tests' directory");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    scratch::Scratch::new(&parent, name).path().join("store")
 }
 
-fn remove(dir: &std::path::Path) {
-    fs::remove_dir_all(dir).expect("remove the test's directory");
-}
-
-fn nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("a time after the epoch")
-        .as_nanos()
+/// Unlinks the store's files by name and removes `store` and its case directory, each empty. commentlint: allow(JUDGE)
+fn remove(store: &std::path::Path) {
+    let case = store.parent().expect("the case directory");
+    let mut scratch = scratch::Scratch::at(case);
+    scratch.store("store");
+    scratch.remove();
 }
 
 fn live(inner: &super::Inner) -> &Connection {
@@ -140,7 +136,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
         SqliteStore::open(&dir, clock()).expect_err("the shorter step list"),
         OpenError::NewerLayout { found: 2, known: 1 }
     );
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -162,7 +158,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 1");
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -183,7 +179,7 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     assert_eq!((read("synchronous"), read("read_uncommitted")), (2, 0));
     drop(inner);
     drop(store);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -222,7 +218,7 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
     let handed = SqliteStore::from_connection(connection, clock()).expect("from_connection");
     assert_eq!(settings(&handed), [30, -1234, 54321, 77]);
     drop((opened, handed));
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -301,7 +297,7 @@ fn a_refused_meta_write_leaves_the_store_as_it_was() {
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -320,7 +316,7 @@ fn a_refused_store_with_a_pending_step_stays_unmoved() {
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -345,7 +341,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert_eq!(state(&connect(&dir)), moved);
     drop(stale);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -369,7 +365,7 @@ fn a_failed_check_ends_its_read_transaction() {
         Ok(TransactionState::None)
     ));
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -386,7 +382,7 @@ fn admit_refuses_a_connection_with_an_active_statement() {
     }
     assert_eq!(admit(&connection), Ok(()));
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -411,7 +407,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
         "the staged write is gone"
     );
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -439,7 +435,7 @@ fn from_connection_refuses_a_connection_with_a_temp_object() {
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -455,7 +451,7 @@ fn a_step_whose_marker_write_takes_no_effect_rolls_back() {
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -481,7 +477,7 @@ fn a_refused_commit_leaves_the_store_as_it_was() {
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -495,7 +491,7 @@ fn open_file_creates_no_file() {
         "{refusal:?}"
     );
     assert!(!path.exists());
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 fn subject(draw: u128) -> tod_core::ports::record_store::Record {
@@ -565,7 +561,7 @@ fn every_commit_result_leaves_no_transaction_open() {
         "a refused transaction applies nothing"
     );
     drop(store);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 /// A last clock reading above `i64::MAX` makes a commit `Unavailable` before `BEGIN`, and the handle stays
@@ -587,7 +583,7 @@ fn a_reading_past_the_engine_integer_begins_nothing() {
     assert!(live(&inner).is_autocommit());
     drop(inner);
     drop(store);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 /// The summary reads `pending_since` as an unsigned time across the signed boundary: 0, `i64::MAX`, 2^63 and
@@ -634,7 +630,7 @@ fn the_summary_takes_the_least_unsigned_time() {
         );
     }
     drop(store);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 fn fixed(millis: u64) -> HostClock {
@@ -669,7 +665,7 @@ fn a_commit_with_an_older_reading_keeps_the_mark() {
     let reader = SqliteStore::open(&dir, fixed(1)).expect("a reader");
     assert_eq!(reader.now(), Ok(Timestamp::from_millis(10_000)));
     drop((behind, ahead, reader));
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 /// A handle open across a removal of the `meta` row, a change of its layout or a raise of its form level is
@@ -707,7 +703,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
             "{edit}: the commit applies nothing"
         );
         drop(store);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 }
 
@@ -729,7 +725,7 @@ fn a_refused_begin_quarantines_the_handle() {
     assert_eq!(fault.phase(), Phase::Begin, "{fault}");
     assert!(live(&store.raw()).is_autocommit());
     drop(store);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 /// A transaction left open on the handle's connection, as a panic between `BEGIN` and its end leaves it, is
@@ -766,7 +762,7 @@ fn a_transaction_left_open_is_rolled_back_at_the_next_call() {
     );
     assert_eq!(store.commit(transaction), Err(CommitError::Unavailable));
     drop((store, other));
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 mod adapter {
@@ -890,7 +886,7 @@ mod adapter {
             Ok(true)
         );
         drop((normal, peer));
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// A connection adopted with `count_changes` on commits an insert, a versioned update and a clock-only commentlint: allow(JUDGE)
@@ -930,7 +926,7 @@ mod adapter {
         );
         assert_eq!(store.fault(), None);
         drop(store);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// A stored version of 0 or below, planted past the layout's check, is damage: a check on it quarantines commentlint: allow(JUDGE)
@@ -985,7 +981,7 @@ mod adapter {
                 .expect("the planted row");
             assert_eq!(version, planted, "the planted row stands");
             drop((guard, reader, writer));
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
     }
 
@@ -1026,7 +1022,7 @@ mod adapter {
             assert_eq!(held[0].2, 1, "{edit}: the update is absent");
             assert_eq!(super::mark(&dir), mark, "{edit}: the mark stands");
             drop(store);
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
     }
 
@@ -1045,7 +1041,7 @@ mod adapter {
         assert_eq!(store.commit(put(subject(2))), Ok(()));
         assert_eq!(store.fault(), None);
         drop(store);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// Only a busy start that began nothing leaves the handle usable: a lost race on the log's index, code 15,
@@ -1128,7 +1124,7 @@ mod adapter {
                 "{name}: no put landed"
             );
             drop((writer, reader));
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
     }
 
@@ -1163,7 +1159,7 @@ mod adapter {
             Some((Phase::Read, ErrorClass::Corrupt, 0))
         );
         drop(store);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// A task row whose version is damaged makes a fence quarantine at the guard, and a held row whose version
@@ -1235,7 +1231,7 @@ mod adapter {
                 "{name}: no companion put landed, no repair"
             );
             drop((fencer, writer));
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
         let (dir, store) = store_with("top-version", subject(1));
         sql(&dir, &format!("UPDATE record SET version = {}", i64::MAX));
@@ -1268,7 +1264,7 @@ mod adapter {
             "the writer still commits"
         );
         drop(store);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// A settled wait leaves the open-wait index: its column holds the task's 16 bytes while it is open and SQL
@@ -1306,7 +1302,7 @@ mod adapter {
         let body = tod_core::records::encode(&Record::Wait(settled)).expect("a body");
         assert_eq!(column(), (2, body, None));
         drop(store);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// A stored body one byte past `MAX_BODY_LEN` is damage to a read, and a scan stops at the first row it
@@ -1342,7 +1338,7 @@ mod adapter {
             Err(PortErrorKind::Unavailable)
         );
         drop((reader, scanner));
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// A paged read whose selector column names another valid id than its active body does is damage, and the
@@ -1428,7 +1424,7 @@ mod adapter {
                 "{edit}"
             );
             drop(store);
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
     }
 
@@ -1443,7 +1439,7 @@ mod adapter {
         assert_eq!(stepped.commit(put(subject(2))), Ok(()));
         assert_eq!(stepped.fault(), None);
         drop(stepped);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// `fault()` reads the handle's state alone and leaves a transaction a panic left open, and the next commit
@@ -1474,7 +1470,7 @@ mod adapter {
         );
         assert_eq!(super::mark(&dir), 0, "the open transaction's write is gone");
         drop(store);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// A record cell of another storage class, a version stored as text or a pending time stored as text, is commentlint: allow(JUDGE)
@@ -1524,7 +1520,7 @@ mod adapter {
             );
             assert_eq!(store.commit(put(subject(2))), Err(CommitError::Unavailable));
             drop(store);
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
     }
 
@@ -1608,7 +1604,7 @@ mod adapter {
                 "{edit}"
             );
             drop(store);
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
     }
 
@@ -1658,7 +1654,7 @@ mod adapter {
             );
             assert_eq!(store.commit(put(subject(3))), Err(CommitError::Unavailable));
             drop(store);
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
     }
 
@@ -1692,7 +1688,7 @@ mod adapter {
             "the commit applied nothing"
         );
         drop((reader, writer));
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     /// A pending event with a correlation id stores its delivery bytes, its source's text, its `created_at` and commentlint: allow(JUDGE)
@@ -1738,7 +1734,7 @@ mod adapter {
             "a handled event keeps its delivery alone"
         );
         drop(store);
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 
     fn listing(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
@@ -1793,7 +1789,7 @@ mod adapter {
                 before,
                 "the refusal leaves the store as it was"
             );
-            remove(dir.parent().expect("the test's directory"));
+            remove(&dir);
         }
     }
 }

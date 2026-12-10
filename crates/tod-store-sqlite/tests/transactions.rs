@@ -1,7 +1,7 @@
 //! Each case installs its hooks on the caller's connection before `from_connection` and arms them after
 //! adoption.
 
-mod cleanup;
+mod scratch;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +16,8 @@ use tod_core::records::{
     CompartmentId, SchemaVersion, ScopeId, Subject, SubjectId, SubjectKind, Timestamp,
 };
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
+
+use crate::scratch::Scratch;
 
 /// The busy timeout of a handle that `open` builds.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,17 +45,23 @@ fn fault_of(store: &SqliteStore) -> Option<(Phase, ErrorClass, i32)> {
 }
 
 fn fresh(name: &str) -> PathBuf {
-    let case = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("transactions-{name}"));
-    if case.exists() {
-        cleanup::remove_tree(&case);
-    }
-    std::fs::create_dir(&case).expect("make the case directory");
-    let dir = case.join("store");
+    let case = Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &format!("transactions-{name}"),
+    );
+    let dir = case.path().join("store");
     let store = SqliteStore::create(&dir, clock()).expect("create");
     store
         .commit(put(subject(1)))
         .expect("the held record lands");
     dir
+}
+
+/// Unlinks the store's files by name and removes `store` and its case directory, each empty. commentlint: allow(JUDGE)
+fn remove(store: &Path) {
+    let mut case = Scratch::at(store.parent().expect("the case directory"));
+    case.store("store");
+    case.remove();
 }
 
 /// The hooks a case arms after adoption: which transaction statement the authorizer answers, with what, and commentlint: allow(JUDGE)
@@ -156,7 +164,7 @@ fn a_transaction_statement_that_changes_no_state_quarantines() {
         peer_commits(&dir, &subject(2), subject(3), &format!("{phase}"));
         assert_eq!(fault_of(&store), Some((phase, ErrorClass::Other, 0)));
         drop(store);
-        cleanup::remove_tree(dir.parent().expect("the case directory"));
+        remove(&dir);
     }
 }
 
@@ -193,7 +201,7 @@ fn a_rollback_that_leaves_the_transaction_open_retires_the_connection() {
             Some((Phase::Rollback, ErrorClass::Other, code))
         );
         drop(store);
-        cleanup::remove_tree(dir.parent().expect("the case directory"));
+        remove(&dir);
     }
 }
 
@@ -264,7 +272,7 @@ fn a_refused_commit_runs_no_statement_and_the_first_fault_stays() {
     );
     assert_eq!(ahead.fault(), None);
     drop(ahead);
-    cleanup::remove_tree(dir.parent().expect("the case directory"));
+    remove(&dir);
 }
 
 /// An interrupted read returns `Unavailable` and leaves the handle usable.
@@ -281,5 +289,5 @@ fn an_interrupted_read_leaves_the_handle_usable() {
     assert_eq!(store.fault(), None, "an interrupt quarantines nothing");
     assert_eq!(store.commit(put(subject(2))), Ok(()), "the handle commits");
     drop(store);
-    cleanup::remove_tree(dir.parent().expect("the case directory"));
+    remove(&dir);
 }
