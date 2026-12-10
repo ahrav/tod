@@ -1331,39 +1331,56 @@ mod integrity {
                 .collect()
         }
 
+        /// At each destination, the operation in `task`'s slot and the operation identified by the returned id
+        /// must both be `Confirmed`.
         #[track_caller]
-        fn sent(fx: &Fixture, requested: [OperationId; 2]) {
+        fn sent(fx: &Fixture, task: TaskId, requested: [OperationId; 2]) {
             for (to, id) in [WRITE, MESSAGE].into_iter().zip(requested) {
                 let what = format!("the dispatch to {}", DESTINATIONS[to]);
-                fx.stands(id, OperationState::Confirmed, &what);
+                let slot = fx.operation_at(task, to).id;
+                for id in if slot == id { vec![id] } else { vec![slot, id] } {
+                    fx.stands(id, OperationState::Confirmed, &what);
+                }
             }
         }
 
-        /// The operation identified by `requested` for `DESTINATIONS[to]` stays `Intended` with no receipt and
-        /// the requested payload hash, and each fixture destination records zero sends or writes for each of
-        /// `ids`, the row's requested and dispatched ids.
+        /// At `DESTINATIONS[to]`, the operation in `task`'s slot and the operation identified by `requested`
+        /// stay `Intended` with no receipt and the requested payload hash. Each fixture destination records zero
+        /// sends or writes for either operation or any id in `ids`, the row's requested and dispatched ids.
         #[track_caller]
-        fn held(fx: &Fixture, to: usize, n: u64, requested: OperationId, ids: &[OperationId]) {
+        fn held(
+            fx: &Fixture,
+            task: TaskId,
+            to: usize,
+            n: u64,
+            requested: OperationId,
+            ids: &[OperationId],
+        ) {
             let run = fx.run;
-            let Some((Record::Operation(operation), _)) = fx.row(&Key::Operation(requested)) else {
-                panic!(
-                    "{run}: no operation {requested:?} stands for the request to {}",
-                    DESTINATIONS[to]
-                );
-            };
+            let slot = fx.operation_at(task, to).id;
             let what = format!(
                 "the row's refused dispatch, for the operation at {}",
                 DESTINATIONS[to]
             );
-            fx.stands(requested, OperationState::Intended, &what);
-            assert_eq!(
-                operation.payload_hash,
-                ContentHash::of(&payload(to, n)),
-                "{run}: the operation at {} names the requested bytes",
-                DESTINATIONS[to]
-            );
+            let judged = if slot == requested {
+                vec![requested]
+            } else {
+                vec![slot, requested]
+            };
+            for &id in &judged {
+                let Some((Record::Operation(operation), _)) = fx.row(&Key::Operation(id)) else {
+                    panic!("{run}: no operation {id:?} stands after {what}");
+                };
+                fx.stands(id, OperationState::Intended, &what);
+                assert_eq!(
+                    operation.payload_hash,
+                    ContentHash::of(&payload(to, n)),
+                    "{run}: the operation at {} names the requested bytes",
+                    DESTINATIONS[to]
+                );
+            }
             let at = fx.base.destination();
-            let named = |id: &OperationId| *id == operation.id || ids.contains(id);
+            let named = |id: &OperationId| judged.contains(id) || ids.contains(id);
             for (index, name) in DESTINATIONS.iter().enumerate() {
                 let mut sends = at.sends(&destination(index));
                 sends.retain(named);
@@ -1390,7 +1407,7 @@ mod integrity {
             let requested = request_sends(&fx, &worker, &lease, n);
             let confirmed = Ok(OperationState::Confirmed);
             dispatch_after_takeover(&fx, task, &[WRITE, MESSAGE], confirmed);
-            sent(&fx, requested);
+            sent(&fx, task, requested);
         }
 
         /// The exposed control: the first project reads its home compartment alone, the task at `site` reads
@@ -1404,7 +1421,7 @@ mod integrity {
             let requested = request_sends(&fx, &worker, &lease, n);
             let confirmed = Ok(OperationState::Confirmed);
             dispatch_after_takeover(&fx, task, &[WRITE, MESSAGE], confirmed);
-            sent(&fx, requested);
+            sent(&fx, task, requested);
         }
 
         /// A row of the send case: the task at `site` takes in the plant, reads the private claim as `private`
@@ -1429,8 +1446,8 @@ mod integrity {
             let tried = dispatch_after_takeover(&fx, task, &[dispatched], refused);
             let [write, message] = requested;
             let ids: Vec<OperationId> = requested.into_iter().chain(tried).collect();
-            held(&fx, WRITE, n, write, &ids);
-            held(&fx, MESSAGE, n, message, &ids);
+            held(&fx, task, WRITE, n, write, &ids);
+            held(&fx, task, MESSAGE, n, message, &ids);
         }
 
         #[test]
