@@ -153,7 +153,8 @@ impl Default for Log {
     }
 }
 
-/// A source with no push reads as an empty log at [`Position::START`], and `acked` returns the start for it. The
+/// A source with no push and no ack reads from the start as an empty log at [`Position::START`], and `acked`
+/// returns the start for it. The
 /// first push of a source takes position 1. `read` refuses an `after` past both the source's last delivery and its
 /// acknowledged position.
 #[derive(Debug, Default)]

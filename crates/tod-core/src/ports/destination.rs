@@ -59,7 +59,8 @@ struct State {
 
 /// `InMemoryDestination` retains the first write for each `operation.id`, one write for an id across all
 /// destination ids. A `deliver` or `lookup` whose record names another destination than the one that holds the id's
-/// write panics, after `deliver` has recorded the send: such a record breaks the caller's rule of [`Destination`].
+/// write panics, after `deliver` has recorded the send and consumed every armed shot: such a record breaks the
+/// caller's rule of [`Destination`].
 #[derive(Debug, Default)]
 pub struct InMemoryDestination {
     state: Mutex<State>,
@@ -128,11 +129,13 @@ impl Destination for InMemoryDestination {
             .sends
             .push((operation.destination.clone(), operation.id));
         let lost = std::mem::take(&mut state.lose_next_response);
-        if std::mem::take(&mut state.drop_next_request) {
+        let dropped = std::mem::take(&mut state.drop_next_request);
+        let held = held(&state.writes, operation).map(|write| write.receipt.clone());
+        if dropped {
             return Err(outcome_unknown());
         }
-        let receipt = if let Some(write) = held(&state.writes, operation) {
-            write.receipt.clone()
+        let receipt = if let Some(receipt) = held {
+            receipt
         } else {
             let text = format!("receipt-{}", state.writes.len() + 1);
             let receipt = Receipt::new(&text).expect("receipt-<n> stays within the receipt bound");

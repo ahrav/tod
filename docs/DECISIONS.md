@@ -468,7 +468,8 @@ with its position, and a reader takes `arrivals()` and `position()`. `Batch::new
 from the last entry, or keeps `start` for none, and returns `None` unless the positions rise strictly from
 `start`, gaps allowed, so a batch never ends at a position unrelated to its arrivals. It cannot check that the
 adapter passed the source's true positions, the true effective start or every eligible delivery; the public
-suite checks those. `ack` is idempotent and moves the acknowledged position only forward. The
+suite checks those. This checked form replaces the first draft's `Batch::new(arrivals, position)`, which took
+the position as given and let a batch end at a position unrelated to its arrivals. `ack` is idempotent and moves the acknowledged position only forward. The
 caller reads after `Position::START` or a position that a read of the same source returned, and acknowledges only
 such a position, after it has committed the deliveries through it: a `Position` names no source, so the port
 cannot check where a position came from. A read after a position past every position the source has reached
@@ -482,7 +483,7 @@ transaction bound, because a chunk takes one put for each event and one for the 
 under half of 64.
 
 `InMemoryIntake` keeps a log for each source. A source needs no registration at the adapter: one with no push
-reads as an empty log at `Position::START`, and `acked` returns the start for it, since the kernel registers a
+and no ack reads from the start as an empty log at `Position::START`, and `acked` returns the start for it, since the kernel registers a
 source by a store commit of its cursor. `push(source, arrival)` appends a delivery and returns its position,
 numbered from 1; a repeat is a second push under the same key and a second delivery. `fail_next_reads(source,
 n)` makes the next `n` reads of that source fail as `Unavailable` and change nothing; each call sets the count,

@@ -271,6 +271,11 @@ mod conformance {
                 stops(&|| drop(fresh.deliver(&misfiled, b"lost"))),
                 "deliver stops at a record whose destination differs from its held write's"
             );
+            fresh.drop_next_request();
+            assert!(
+                stops(&|| drop(fresh.deliver(&misfiled, b"lost"))),
+                "deliver stops at a misfiled record with a drop armed"
+            );
             assert_eq!(
                 held(&fresh, &tracker),
                 tracker_writes,
@@ -283,13 +288,13 @@ mod conformance {
             );
             assert_eq!(
                 fresh.sends(&mail),
-                vec![both.id, both.id, lost.id],
-                "sends lists the misfiled deliver call under the destination it names"
+                vec![both.id, both.id, lost.id, lost.id],
+                "sends lists each misfiled deliver call under the destination it names"
             );
             assert_eq!(
                 fresh.deliver(&reworded(&lost, b"later"), b"later"),
                 Ok(receipt(1)),
-                "a retry at the held write's own destination still returns its receipt"
+                "the misfiled call consumed the drop, and a retry at the held write's own destination returns its receipt"
             );
         }
     }
@@ -655,6 +660,21 @@ mod conformance {
                 fields(intake.read(&three, page.position(), 2)),
                 Ok((vec![arrival(3)], position(3))),
                 "a read resumed at a bounded read's position returns the rest"
+            );
+            assert_eq!(
+                intake
+                    .read(&three, position(5), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a populated source refuses a read past its last delivery"
+            );
+            for n in 4..=6 {
+                intake.push(&three, arrival(n));
+            }
+            assert_eq!(
+                fields(intake.read(&three, Position::START, 8)),
+                Ok(((1..=6).map(arrival).collect(), position(6))),
+                "a refused read on a populated source hides none of the later pushes"
             );
 
             let start = position(2);
