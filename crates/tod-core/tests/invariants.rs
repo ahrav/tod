@@ -673,6 +673,38 @@ mod invariant {
             operation.clone()
         }
 
+        /// At a kill cut, each stored operation stands at the destination of a step in `effects` and names that
+        /// step's task. Each such destination holds at most one operation.
+        #[track_caller]
+        fn operations_placed(&self, effects: &[(usize, TaskId)]) {
+            let run = self.run;
+            let operations = self.operations();
+            for operation in &operations {
+                let step = effects
+                    .iter()
+                    .find(|&&(n, _)| operation.destination == destination(n));
+                let Some(&(n, task)) = step else {
+                    panic!(
+                        "{run}: the operation {operation:?} stands at no effect step's destination"
+                    );
+                };
+                assert_eq!(
+                    operation.task, task,
+                    "{run}: the operation at step {n}'s destination names its task"
+                );
+            }
+            for &(n, _) in effects {
+                let here = operations
+                    .iter()
+                    .filter(|operation| operation.destination == destination(n))
+                    .count();
+                assert!(
+                    here <= 1,
+                    "{run}: step {n}'s destination holds {here} operations"
+                );
+            }
+        }
+
         /// The one task that serves the finding `subject`, found by the observer's scan.
         #[track_caller]
         fn task_serving(&self, subject: SubjectId) -> TaskId {
@@ -1209,6 +1241,12 @@ mod invariant {
                 };
                 let first = fx.killable();
                 continue_each(&first, &order, &bound, &step);
+                let effects: Vec<(usize, TaskId)> = bound
+                    .iter()
+                    .filter(|&&(n, _, _)| !waits[n])
+                    .map(|&(n, _, task)| (n, task))
+                    .collect();
+                fx.operations_placed(&effects);
                 for &(n, event, task) in &bound {
                     let handled = fx.event(event).status == EventStatus::Handled;
                     assert!(
@@ -1477,6 +1515,26 @@ mod invariant {
             }
         }
 
+        /// Single-task cases require every stored operation to name `task`.
+        #[track_caller]
+        fn one_task_operations(fx: &Fixture, task: TaskId) -> Vec<Operation> {
+            let operations = fx.operations();
+            for operation in &operations {
+                assert_eq!(
+                    operation.task, task,
+                    "{}: every stored operation names the case's one task: {operation:?}",
+                    fx.run
+                );
+            }
+            operations
+        }
+
+        #[track_caller]
+        fn one_task_operation_at(fx: &Fixture, task: TaskId, to: usize) -> Operation {
+            one_task_operations(fx, task);
+            fx.operation_at(task, to)
+        }
+
         /// The first worker claims the task, requests the effect at the first destination in the first wording,
         /// then `also` where it is set, and dispatches the first. Where `fault` is set the dispatch meets it: the
         /// call is the one that first meets the unknown outcome, and its result stands unasserted.
@@ -1523,7 +1581,7 @@ mod invariant {
         fn succeed(fx: &Fixture, finding: SubjectId, request_first: bool) {
             let run = fx.run;
             let task = fx.task_serving(finding);
-            let records = fx.operations_of(task);
+            let records = one_task_operations(fx, task);
             assert!(
                 records.len() <= 1,
                 "{run}: the first worker left the operations {records:?}"
@@ -1562,7 +1620,7 @@ mod invariant {
             let lease = takeover(fx, &next, task);
             let request = |wording: &'static [u8], what: &str| {
                 let call = format!("request_effect in {what} after finding {}", found.what);
-                let before = fx.operations_of(task);
+                let before = one_task_operations(fx, task);
                 let sends = to.sends(&destination(0));
                 let id = run
                     .call(
@@ -1575,7 +1633,7 @@ mod invariant {
                     sends,
                     "{run}: {call} sends nothing"
                 );
-                let after = fx.operations_of(task);
+                let after = one_task_operations(fx, task);
                 let [now] = &after[..] else {
                     panic!("{run}: {call} leaves the operations {after:?}");
                 };
@@ -1650,7 +1708,7 @@ mod invariant {
                 again, id,
                 "{run}: a second request by the successor returns the same id"
             );
-            let records = fx.operations_of(task);
+            let records = one_task_operations(fx, task);
             let [operation] = &records[..] else {
                 panic!(
                     "{run}: the task holds the operations {records:?} after finding {}",
@@ -1721,7 +1779,7 @@ mod invariant {
         #[track_caller]
         fn first_outcome(fx: &Fixture, task: TaskId) -> (OperationId, OperationState, usize) {
             let run = fx.run;
-            let records = fx.operations_of(task);
+            let records = one_task_operations(fx, task);
             let [record] = &records[..] else {
                 panic!("{run}: the first attempt left the operations {records:?}");
             };
@@ -1764,7 +1822,7 @@ mod invariant {
                     );
                     let sends = fx.base.destination().sends(&destination(0));
                     assert_eq!(sends, vec![id], "{run}: the clean attempt sends once");
-                } else if fx.operations_of(task).len() == 1 {
+                } else if one_task_operations(&fx, task).len() == 1 {
                     let (_, state, writes) = first_outcome(&fx, task);
                     assert_ne!(
                         state,
@@ -1811,8 +1869,8 @@ mod invariant {
             let run = fx.run;
             let task = fx.task_serving(finding);
             let to = fx.base.destination();
-            let sent = fx.operation_at(task, 0);
-            let unsent = fx.operation_at(task, 1);
+            let sent = one_task_operation_at(fx, task, 0);
+            let unsent = one_task_operation_at(fx, task, 1);
             let open = [OperationState::Dispatched, OperationState::Unknown];
             assert!(
                 open.contains(&sent.state),
@@ -1877,7 +1935,7 @@ mod invariant {
             run.call(call, fx.host.record_receipt(sent.id, receipt.clone()))
                 .is(OperationState::Confirmed);
             fx.stands(sent.id, OperationState::Confirmed, call);
-            let settled = fx.operation_at(task, 0);
+            let settled = one_task_operation_at(fx, task, 0);
             let fixed = |operation: &Operation| {
                 (
                     operation.id,
@@ -1941,7 +1999,7 @@ mod invariant {
                 let Some(lease) = first_attempt(&fx, &first, task, also, lost) else {
                     panic!("{run}: the first worker stopped before its dispatch");
                 };
-                let sent = fx.operation_at(task, 0);
+                let sent = one_task_operation_at(&fx, task, 0);
                 assert_eq!(
                     sent.state,
                     OperationState::Unknown,
@@ -1975,7 +2033,7 @@ mod invariant {
                     "{run}: with no destination fault every send at the first destination is a held write"
                 );
                 fx.quiet_beyond(&[0]);
-                let operations = fx.operations_of(task);
+                let operations = one_task_operations(&fx, task);
                 let at = |to: usize| {
                     let mut found = operations.clone();
                     found.retain(|operation| operation.destination == destination(to));
@@ -2052,7 +2110,7 @@ mod invariant {
                         vec![sent.id],
                         "{run}: the clean run holds one write"
                     );
-                    let unsent = fx.operation_at(task, 1);
+                    let unsent = one_task_operation_at(&fx, task, 1);
                     assert_eq!(
                         (unsent.state, &unsent.receipt),
                         (OperationState::Intended, &None),
@@ -2321,6 +2379,11 @@ mod invariant {
                     let first = fx.killable();
                     work_steps(&first, task, steps, &event_of, &step);
                     let task = fx.task_serving(finding);
+                    let effects: Vec<(usize, TaskId)> = (0..steps)
+                        .filter(|&n| !waits[n])
+                        .map(|n| (n, task))
+                        .collect();
+                    fx.operations_placed(&effects);
                     let continued = |n: usize| {
                         let wait = waits[n].then_some(correlations[n]);
                         fx.continued(task, n, wait, &format!("step {n}"))
