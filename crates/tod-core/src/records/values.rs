@@ -96,9 +96,6 @@ macro_rules! rising_counter {
 }
 
 rising_counter! {
-    /// The token of a lease. Each grant raises it, and a commit made under a lease carries it, so a commit under
-    /// an older token is refused. The initial value stands before the first grant.
-    ///
     /// `FencingToken::new` returns `Some` for every `u64`.
     FencingToken starts at 0;
     /// The version of a scope's goal and authority. A revocation stores the scope with the successor.
@@ -166,6 +163,7 @@ mod tests {
     fn start_position_sorts_first() {
         let at = |value| Position::new(value).unwrap();
         assert_eq!(Position::new(0), None);
+        assert_eq!(Position::START.get(), 0);
         assert!(Position::START < at(1));
         assert_eq!(at(1).get(), 1);
         assert!(at(1) < at(2));
@@ -176,14 +174,16 @@ mod tests {
     #[test]
     fn plain_values_read_back() {
         assert_eq!(Timestamp::from_millis(7).as_millis(), 7);
-        assert_eq!(
-            Cost::from_billionths(5_000_000_001).billionths(),
-            5_000_000_001
-        );
-        let cap = Cost::from_billionths(37);
-        assert_eq!(Budget::capped_at(cap).cap(), cap);
+        for millis in [1_700_000_000_000, u64::MAX - 1] {
+            assert!(Timestamp::from_millis(millis) < Timestamp::from_millis(millis + 1));
+        }
+        for billionths in [37, 5_000_000_001] {
+            let cost = Cost::from_billionths(billionths);
+            assert_eq!(cost.billionths(), billionths);
+            assert_eq!(Budget::capped_at(cost).cap().billionths(), billionths);
+        }
         assert_ne!(
-            Budget::capped_at(cap),
+            Budget::capped_at(Cost::from_billionths(37)),
             Budget::capped_at(Cost::from_billionths(38))
         );
     }
