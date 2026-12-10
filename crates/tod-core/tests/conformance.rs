@@ -7,8 +7,8 @@ mod conformance {
         };
         use tod_core::records::{
             Alias, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-            Event, EventId, EventKind, EventStatus, FencingToken, ScopeId, SourceId, Subject,
-            SubjectId, SubjectKind, TaskId, Timestamp, Trigger, Wait, WaitState,
+            Event, EventId, EventKind, EventStatus, FencingToken, SchemaVersion, ScopeId, SourceId,
+            Subject, SubjectId, SubjectKind, TaskId, Timestamp, Trigger, Wait, WaitState,
         };
 
         #[test]
@@ -320,6 +320,9 @@ mod conformance {
                 assert_eq!(observer.commit(put(&held)), Ok(()), "{rule}");
                 let never = subject(31);
                 let missing = TaskId::mint(later, 3).expect("a time inside the id range");
+                let later_schema = SchemaVersion::INITIAL
+                    .successor()
+                    .expect("a later schema version");
                 let failing = || {
                     [
                         (put(&held), CommitError::Conflict(held.key())),
@@ -333,6 +336,13 @@ mod conformance {
                         ),
                         (
                             put(&never).put(never.clone(), Expect::Absent),
+                            CommitError::Invalid,
+                        ),
+                        (
+                            put(&Record::Subject(Subject {
+                                schema_version: later_schema,
+                                ..plain(41)
+                            })),
                             CommitError::Invalid,
                         ),
                     ]

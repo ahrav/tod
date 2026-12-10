@@ -408,17 +408,19 @@ and this branch does not hold yet; the verb then takes the port's count with no 
 no time and a count of 0 with one. The two paged reads return the matching records whose key is greater than
 `after`, in key order, at most `limit`; `PageLimit` holds 1 to `PAGE_BOUND`, which equals the transaction bound of
 64, so no adapter needs a rule for 0 or 65, and `PageLimit::MAX` is a full page. A page shorter than its limit is
-the last one, and the caller continues by passing the last key it got as `after`, which need not name a record
-still in the read, so a caller that settles each record it reads still pages through the rest.
+the last one, and the caller continues by passing the last key it got as `after`. With `after` of `None` a read
+starts at the least matching key; a supplied `after` is an exclusive bound compared by key, so it may name a
+record that has left the read or a key that was never stored, and a caller that settles each record it reads
+still pages through the rest.
 
 What a read promises. Its answer comes from one committed state that holds every commit completed, on any
 handle, before the read was called. An `Err` from an indexed read is a failed read and carries no answer about
-which records match; a summary with a count of 0 is an answer. It promises nothing about the caller's later commit: the transaction's
+which records match; a summary with a count of 0 is an answer. A read promises nothing about the caller's later commit: the transaction's
 guards protect that commit, since the state can move between the read and the commit.
 
 The second suite function, `conformance_indexed(store, other, stopped, run)`, stands beside the first,
 public and unconditional. It takes the adapter, a second handle over the same records and a stopped handle, each
-as `&dyn RecordStore`, asserts by address that they are three objects, and mints every source, delivery key,
+as `&dyn RecordStore`, compares their data addresses and refuses two equal ones, and mints every source, delivery key,
 correlation id and task id it reads by from the store's clock and `run`, so its rules hold on a store that
 already holds other records. Its name says what it checks beside `conformance`: the indexed reads. Its
 precondition is that the store's other rows use none of the keys and indexed values it mints, which rows of
@@ -467,10 +469,13 @@ and three in the core's case, the two kill rules and the killed handle's four re
 contract after review", the sentence "Readings of `now` that do not overlap never decrease, across handles too"
 gives way to a promise relative to commits alone: readings on one handle never decrease, and once a commit
 applies every reading that starts later, on any handle, is at least every reading the committing handle
-took before the commit. A persistent store whose handles keep clocks of their own can keep that promise through
-the mark each commit raises, and it cannot keep the earlier one. The first suite function's rule on `now`, which
-compares readings of its two handles with no commit between them, stays as it landed; an adapter passes it with
-handles over one clock, and the second function's rule carries the promise relative to commits. The rustdoc of
+took before the commit. The first entry's words that the clock "never goes back" hold on one handle, and across
+handles only relative to a commit that applied. A persistent store whose handles keep clocks of their own can
+keep that promise through the mark each commit raises, and it cannot keep the earlier one. The first suite
+function's rule on `now`, which compares readings of its two handles with no commit between them, stays as it
+landed. It is a setup requirement of that suite, and no promise of the port: an adapter passes it when its two
+test handles read one nondecreasing clock, such as fresh handles over a fixed or stepped test clock. The second
+function's rule carries the promise relative to commits. The rustdoc of
 `RecordStore`, of `commit` and of `CommitError::Invalid` states the same.
 
 ### The kill is a crash at a commit boundary
