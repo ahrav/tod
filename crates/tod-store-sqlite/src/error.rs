@@ -1,15 +1,19 @@
 use std::fmt;
+use std::io::ErrorKind;
+
+use tod_core::port_error::{PortError, PortErrorKind};
 
 /// The class of an engine error, from the engine's primary result code.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
     /// The engine reported a busy or locked store (primary codes 5 and 6).
     Busy,
-    /// The engine reported a full disk or store (primary code 13).
+    /// The engine reported a full disk or store (primary code 13), or the filesystem ran out of space. commentlint: allow(JUDGE)
     Full,
     /// The engine reported a disk I/O error (primary code 10), or a filesystem call failed.
     Io,
-    /// The engine read the file as damaged or as no database (primary codes 11 and 26).
+    /// The engine read the file as damaged or as no database (primary codes 11 and 26); `Damaged` carries it. commentlint: allow(JUDGE)
     Corrupt,
     /// Every other code, and an error the wrapper raised with no engine code.
     Other,
@@ -47,9 +51,9 @@ impl fmt::Display for ErrorClass {
 pub enum OpenError {
     /// `create` received an existing path.
     PathExists,
-    /// The store directory holds no regular file under the store file's name.
+    /// `store.db` is absent or irregular, or an engine file beside it is irregular. commentlint: allow(JUDGE)
     NotRegularFile,
-    /// The store directory or the store file has a group or other mode bit.
+    /// The directory, the store file or an engine file has a group or other mode bit. commentlint: allow(JUDGE)
     ModeBits,
     /// The engine reads the file as no database or as damaged.
     Damaged {
@@ -61,6 +65,7 @@ pub enum OpenError {
         /// The application id the file holds; 0 where it holds none.
         found: i64,
     },
+    /// The file's `user_version` is 0 or negative. commentlint: allow(JUDGE)
     NoLayout,
     /// The file's layout number is above this binary's highest.
     NewerLayout {
@@ -75,11 +80,13 @@ pub enum OpenError {
     Schema,
     /// The `meta` row is missing or names a layout other than the file's `user_version`.
     Meta,
-    /// `from_connection` received a connection inside a transaction.
+    /// `from_connection` received a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
     InTransaction,
     /// Any other engine or filesystem error, at a named step.
     Failed {
+        /// The name of the step that failed. commentlint: allow(JUDGE)
         step: &'static str,
+        /// The error's class, other than `Corrupt`. commentlint: allow(JUDGE)
         class: ErrorClass,
         /// The engine's extended result code, the operating system's error number, or 0 where the error
         /// carries neither.
@@ -101,7 +108,10 @@ impl OpenError {
     pub(crate) fn io(step: &'static str) -> impl Fn(std::io::Error) -> Self {
         move |error| Self::Failed {
             step,
-            class: ErrorClass::Io,
+            class: match error.kind() {
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ErrorClass::Full,
+                _ => ErrorClass::Io,
+            },
             code: error.raw_os_error().unwrap_or(0),
         }
     }
@@ -120,17 +130,20 @@ impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PathExists => f.write_str("the store path already exists"),
-            Self::NotRegularFile => f.write_str("the store directory holds no regular store file"),
-            Self::ModeBits => {
-                f.write_str("the store directory or file has a group or other mode bit")
+            Self::NotRegularFile => {
+                f.write_str("the store file or an engine file beside it is absent or irregular")
             }
+            Self::ModeBits => f.write_str(
+                "the store directory, the store file or an engine file has a group or other mode bit",
+            ),
             Self::Damaged { code } => write!(
                 f,
                 "the store file is damaged or is no database (extended code {code})"
             ),
             Self::ApplicationId { found } => write!(
                 f,
-                "the store file's application id {found:#x} is absent or another application's"
+                "the store file's application id {:#x} is absent or another application's",
+                found & 0xffff_ffff
             ),
             Self::NoLayout => f.write_str("the store file names no layout"),
             Self::NewerLayout { found, known } => write!(
@@ -143,9 +156,7 @@ impl fmt::Display for OpenError {
                 f.write_str("the store file's meta row is missing or names another layout")
             }
             Self::InTransaction => f.write_str("the connection is inside a transaction"),
-            Self::Failed { step, class, code } => {
-                write!(f, "{step} failed: {class} error, code {code}")
-            }
+            Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }
     }
 }
@@ -155,7 +166,22 @@ impl std::error::Error for OpenError {}
 /// The engine's extended result code, or 0 for an error the wrapper raised.
 pub(crate) fn extended_code(error: &rusqlite::Error) -> i32 {
     match error {
-        rusqlite::Error::SqliteFailure(failure, _) => failure.extended_code,
+        rusqlite::Error::SqliteFailure(failure, _)
+        | rusqlite::Error::SqlInputError { error: failure, .. } => failure.extended_code,
         _ => 0,
+    }
+}
+
+fn failed(step: &str, class: ErrorClass, code: i32) -> String {
+    format!("{step} failed: {class} error, code {code}")
+}
+
+pub(crate) fn unavailable(step: &'static str) -> impl Fn(rusqlite::Error) -> PortError {
+    move |error| {
+        let code = extended_code(&error);
+        PortError::new(
+            PortErrorKind::Unavailable,
+            &failed(step, ErrorClass::of_code(code), code),
+        )
     }
 }

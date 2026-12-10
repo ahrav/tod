@@ -118,23 +118,28 @@ native value is refused by a constructor, whether over its bound, empty or outsi
 to a valid value. A delivery that arrives without a key of its own has no native key to map: the intake
 adapter takes its key from a value the source gives that one delivery on every read, or fails the read and
 leaves the position and the acknowledgement where they stand, so two keyless deliveries never share a
-`DeliveryId`. The mapping keeps distinct native values of one source distinct, a mapped value never equals a
-literal value or another mapped one, and the same native value gives the same value on every read, after a
-restart and on every worker, so a repeated delivery reproduces its `DeliveryId`. A destination adapter uses the
-same mapping for delivery and lookup. The adapter never truncates, since a cut would merge distinct deliveries
-under `DeliveryId` dedupe. An intake adapter that cannot represent a delivery fails the read: it never skips the
-delivery or reports a position past it. The mapping itself is the adapter ticket's to choose. Two types join the ticket's
-list: `DeliveryKey`, the source's own key that `DeliveryId` pairs with its `SourceId`, and `Locator`, the pointer
-half of `PayloadRef`.
+`DeliveryId`. A key that the intake adapter takes for a delivery that carries none stands in the subset of valid
+keys that "Adapter mappings reserve a separate namespace" reserves for mappings, and it never equals a literal key,
+a mapped key or another delivery's taken key of its source, so `DeliveryId` dedupe never drops a distinct
+delivery; the first intake adapter's ticket shows this by a test. The mapping keeps distinct native values of one
+source distinct, a mapped value never equals a literal value or another mapped one, and the same native value
+gives the same value on every read, after a restart and on every worker, so a repeated delivery reproduces its
+`DeliveryId`. A destination adapter uses the same mapping for delivery and lookup. The adapter never truncates,
+since a cut would merge distinct deliveries under `DeliveryId` dedupe. An intake adapter that cannot represent a
+delivery fails the read: it never skips the delivery or reports a position past it. The mapping itself is the
+adapter ticket's to choose. Two types join the ticket's list: `DeliveryKey`, the source's own key that `DeliveryId`
+pairs with its `SourceId`, and `Locator`, the pointer half of `PayloadRef`.
 
 ### Adapter mappings reserve a separate namespace
 
 This qualifies the mapping rule in "Labels are short lowercase names; text types are opaque bounded text".
 An adapter that maps native values reserves a subset of valid outputs for mappings. It encodes literals in
 that subset too, so a native delivery key equal to the mapped form of a longer key still gets a distinct
-`DeliveryId`. The mapping must be stable across workers and restarts and one-to-one over the supported native
-values. If the adapter cannot meet those conditions within the bound, it fails the read without advancing
-or acknowledging the cursor.
+`DeliveryId`. A key that an intake adapter takes for a delivery that carries none stands in that subset as well,
+and it never equals a literal key, a mapped key or another delivery's taken key of its source, so dedupe can never
+drop a distinct delivery. The first intake adapter's ticket shows this by a test. The mapping must be stable
+across workers and restarts and one-to-one over the supported native values. If the adapter cannot meet those
+conditions within the bound, it fails the read without advancing or acknowledging the cursor.
 
 ### The state enums stay closed
 
@@ -173,21 +178,19 @@ gives every action a new id, and a resend under it would bypass the destination'
 
 ### Admission reuses stored operation ids across encoding versions
 
-This extends the cutover rule in "The operation id hashes four inputs and nothing else". A writer's guard set is
-every encoding version that a writer that is not fenced can admit under, whether or not that version holds an
-operation yet. A version joins the guard set of every writer that is not fenced before any writer makes it active,
-and it stays in every guard set while a writer that admits under it can run, so a guard set never shrinks on a
-rollback. A writer whose guard set lacks a version is fenced before that version becomes active, so a commit built
-from a lookup taken before the activation fails its fence. Before admitting a request, a writer resolves the inputs
-against every version of its guard set and every encoding version with retained operations. A match uses the
-stored id, including for a confirmed operation. Only an absent action gets an id in the writer's active encoding,
-and the commit that admits it settles the absence: it puts that id under `Expect::Absent` and carries a
-`Check(key, Absent)` guard on the action's id under every other version of its guard set. Two writers with
-different active encodings, during a forward cutover or a rollback, therefore cannot both admit the action: each
-commit checks the key that the other puts, so the later of the two returns `Conflict`. A writer whose commit
-returns `Conflict` resolves the inputs again and uses the stored id. The rule holds on every path that creates an
-operation, `request_effect` and `commit_step` alike. The cutover fences writers that cannot perform this lookup,
-including on rollback. Otherwise a repeat of a confirmed action could reach the destination under a second id.
+One logical action keeps one stored operation id across every encoding version of the id, on both paths that
+create an operation, a request and a delegated task, and in both directions of a version change, an upgrade and a
+rollback. Admission under any encoding version first looks for a stored operation of the same action under every
+retained encoding version and reuses its id where it finds one, a confirmed operation included; only an action
+with no stored operation takes an id in the admitting version. Two stored ids for one action must be impossible by
+the store's own records, since a repeat under a second id would pass the destination's dedupe. The ticket that
+builds a second encoding states how: what excludes overlapping admissions of one action under two versions, what a
+writer fence is beyond the lease of one task, and which id an admission takes should two stored ids of one action
+ever be found. Until that ticket, the workspace holds one encoding version, version 1, and nothing here builds a
+second. An earlier form of this entry held a cutover procedure, a guard set of versions with a writer fence and a
+drain, and review withdrew it for three gaps: a commit prepared before a version joined its writer's guard set
+landed unguarded, the store's fence holds one task's lease and never a writer, and nothing said which id the next
+request takes where two stored ids of one action are found.
 
 ### A goal-serving task's operation id takes the task's id
 
@@ -951,61 +954,114 @@ or Apache-2.0 (`rusqlite` and `libsqlite3-sys` are MIT); the compiled-in SQLite 
 `cargo deny check` under the campaign's policy reports advisories, bans, licenses and sources ok, and
 `cargo machete` finds no unused dependency.
 
-`bundled` compiles SQLite 3.54.1 into the binary, so every build, test and bench host runs the same engine
-version with the same compile options, whatever the host's system library holds, and the store relies on
-engine behavior that a test pins: the refusal answers by file length below and the `STRICT` tables. A test
-asserts that the linked engine is at least 3.51.3. The build host needs a C compiler, which `blake3` already
-needs. The default feature `cache` (a prepared-statement cache) stays off until a measured read needs it.
+`bundled` compiles SQLite 3.54.1 into the binary. With the lock file's versions and a build environment
+that sets no variable which links a system library or changes the engine's compile flags, every build,
+test and bench host runs the same engine version with the same compile options, whatever the host's system
+library holds, and the store relies on engine behavior that a test pins: the refusal answers by file length
+below and the `STRICT` tables. A test asserts that the linked engine is at least 3.51.3 and is not 3.52.0,
+and that the version the engine reports at run time equals the version the build compiled in. 3.51.3 is the
+first release of its line that fixes the engine's write-ahead-log reset bug, which can corrupt a database;
+3.52.0 was withdrawn. The check compares version numbers alone, so a release of another line that carries
+the fix as a backport does not meet it. The build host needs a C compiler, which `blake3` already needs.
+The default feature `cache` (a prepared-statement cache) stays off until a measured read needs it. The
+crate's tests take the `hooks` feature as a dev-dependency, so a test installs an authorizer on a
+connection it hands to `from_connection`; the production build keeps `bundled` alone. The crate root sets
+`#![forbid(unsafe_code)]`, which covers the crate's own code; `rusqlite` and the engine hold the unsafe
+code of the binding.
 
 ### One table for all kinds, with index columns
 
 The layout's first step makes one `record` table for all eleven kinds, keyed by `(kind, key)`, `STRICT` and
 `WITHOUT ROWID`, and a one-row `meta` table that holds the layout number, the form level and the clock mark.
 The five nullable columns of `record` carry what the indexed reads of a later unit search, and each of the
-four partial indexes tests only whether its column is set, so an index holds the working set alone and the
-layout names no kind code. One table keeps a transaction over records of several kinds one engine
-transaction over one b-tree, and a new kind needs no layout step. The application id is `0x546F6452`
-(1416586322); `user_version` is the layout number.
+four partial indexes tests only whether its column is set, so the layout names no kind code.
+`record_delivery` holds every event, since every event has a delivery id, and grows with history; the other
+three hold the working set alone (pending events, and open waits). One table keeps a transaction over records
+of several kinds one engine transaction over one b-tree, and a new kind needs no layout step. The application
+id is `0x546F6452` (1416586322); `user_version` is the layout number. A new store's `meta` row records form
+level 1, a private constant of the crate that stands for the core's stored-form level until the unit that
+compares the level reads the core's constant.
 
 ### `create` apart from `open`; the check order; one reason for a damaged file
 
 `create(dir, clock)` makes a store and refuses a path that exists; `open(dir, clock)` opens the store file
 read-write without the engine's create flag, so `open` never creates and a damaged or foreign file is never
-mistaken for an empty store. `from_connection(connection, clock)` runs the same checks on a connection the
-caller opened, which lets a test reach the engine's hooks and page limit with no test feature in `src/`. All
-three constructors return `OpenError`, one variant for each reason, checked in this order: no regular store
-file and a group or other mode bit on the directory, the store file, or its log or shared-memory file where
-one exists (by `open` itself, before the engine opens the file); a damaged file or no database; a foreign or
-absent application id; no layout (`user_version` 0, or a negative value, which names no layout); a layout
-above the binary's; a
-journal mode other than the write-ahead log; a schema that differs from the layout's own; a missing `meta`
-row or one whose layout differs from `user_version`. One variant each covers a path that exists (`create`)
-and a connection inside a transaction, and one covers any other engine or filesystem error, with its class
-(busy, full, I/O, corrupt, other, from the engine's primary code) and its extended code. No variant holds a
-path or the engine's message text.
+mistaken for an empty store. `from_connection(connection, clock)` runs the checks that follow the engine's
+open on a connection the caller opened, which lets a test reach the engine's hooks and page limit with no
+test feature in `src/`; the checks of the path, its modes and its engine files and the busy timeout stay
+with `open` or with the caller, which chose the file. All three constructors return `OpenError`, one
+variant for each reason, checked in this order. By `open` itself, before the engine opens the file: no
+regular store file, where the store directory is absent, a symbolic link or no directory, where `store.db` is absent or is no regular file (a symbolic link included) or where
+the log, its shared-memory index or a rollback journal beside it exists as no regular file; a group or
+other mode bit on the directory, the store file or one of those engine files; a store file of 0 or 1 bytes,
+refused as an absent application id, the answer the engine gives such a file, before the engine's close can
+remove a log or journal beside it. Then `open` refuses, each as `Failed` at a named step, a rollback journal
+beside the store file (a store in write-ahead-log mode keeps none at rest, and the engine would replay and
+delete a journal before any check could refuse the store) and an engine file without the owner's write bit;
+it opens the file read-write on a private cache and refuses a handle that the engine opened read-only, as it
+does for a write-protected file under the read-write flag. Then, by `from_connection`: a damaged file or no
+database; a foreign or absent application id; no layout (`user_version` 0, or a negative value, which names
+no layout); a layout above the binary's; a journal mode other than the write-ahead log; a schema that
+differs from the layout's own; a missing `meta` row or one whose layout differs from `user_version`. One
+variant each covers a path that exists (`create`) and a connection inside a transaction or with an active
+statement, and one covers any other engine or filesystem error, with its class (busy, full, I/O, other: from
+the engine's primary code, or full where a filesystem call finds no space or quota) and its code (the
+engine's extended code, or the operating system's error number for a filesystem call). The engine's answers
+"not a database" and "corrupt" at any step of any constructor give `Damaged`, so `Failed` never carries the
+corrupt class. No variant holds a path or the engine's message text. `OpenError` and `ErrorClass` are both
+`#[non_exhaustive]`, so a later reason or class compiles in a caller that matches with a fallback arm.
 
-The first check reads the schema table, so the engine's answers "not a database" and "corrupt" from any
+Before its checks, `from_connection` refuses a connection inside a transaction or with an active statement
+(`InTransaction`), after it rolls that transaction back and sets `synchronous=FULL` where the engine allows
+both, so the refused connection's close folds no log in at a lower level; it refuses, each as `Failed` at a
+named step, a read-only or `query_only` connection and a connection with an attached database, which would
+join the store's write transaction. It then sets and reads back `synchronous=FULL` and `read_uncommitted=OFF`
+(a connection of a shared cache would otherwise read another connection's uncommitted rows), and the first
+of these statements makes the engine's first read of the file, so an engine error there names that step. On
+a shared cache every connection shares one pager and its sync level, so the promise of `synchronous=FULL`
+holds for a connection on a private cache, which `open` always uses; a caller of `from_connection` passes
+one. It then refuses, as `Failed` at the step "check the temporary schema", a connection whose `temp`
+schema holds an object, since a `temp` table would take the place of a store table of the same name in a
+layout step and a `temp` trigger fires on writes to a store table; the adapter's own statements name `main`
+as well.
+
+The first check reads the schema table through its last row and keeps no row, so a foreign catalog of any
+size costs no memory before the application id check, and the engine's answers "not a database" and "corrupt" from any
 check are the one reason for a damaged file. Measured on the compiled-in SQLite 3.54.1: a file of 0 or 1
 bytes reads as application id 0 with no engine error and is refused as an absent application id, never
 filled; zero bytes and random bytes of 2 bytes or more, and a cut store of 2 to 23 bytes, give "not a
-database" (extended code 26); a cut store of 24 bytes or more inside its first page gives "corrupt" (11).
-They equal the boundaries the specification measured on SQLite 3.40.0. The schema check compares the rows
-`(type, name, tbl_name, sql)` of the schema table, in `(type, name)` order, with a scratch in-memory build of
-the layout steps up to the store's own layout number, so a store that holds a statistics table is refused,
-and the adapter runs no `ANALYZE`, `PRAGMA optimize` or `VACUUM`. The checks read the header, the schema
-table and one row, so the work of `open` stays the same as history grows. They run in one read transaction, so
-they judge one committed state of the file, and `from_connection` sets `synchronous=FULL` before them, so a
-log that a refused connection folds into the file at close is synced as any checkpoint is.
+database" (extended code 26); a cut store of 24 bytes or more inside its first page gives "corrupt" (11), and
+so does a store whose `meta` page holds zeros. They equal the boundaries the specification measured on
+SQLite 3.40.0. The schema check compares the rows `(type, name, tbl_name, sql)` of the schema table, in
+`(type, name)` order, with a scratch in-memory build of the layout steps up to the store's own layout number, reading at most
+one row more than that build holds,
+so a store that holds a statistics table is refused, and the adapter runs no `ANALYZE`, `PRAGMA optimize` or
+`VACUUM`. The comparison reads each value's storage class and its bytes, so schema text in any encoding
+reaches the application id check first. The checks read the header, the schema table and one row, so their
+work stays the same as history grows for a store closed cleanly at this binary's layout. The first open after
+a killed writer also reads the log it left, which the engine's automatic checkpoint keeps near 1,000 pages
+while no reader holds it back; beside a reader that holds the log back, an open reads a log that grows with
+the commits since that reader began, which the commit unit's checkpoint rule bounds. A pending layout step
+is work of its own (below). The checks run in one
+read transaction, so they judge one committed state of the file, and `from_connection` sets
+`synchronous=FULL` before them, so a log that a refused connection folds into the file at close is synced as
+any checkpoint is.
 
 ### What a refusal leaves unchanged
 
-A refusal runs no statement that writes and creates nothing. A store that was closed cleanly keeps its
-directory's names, lengths and bytes through a refusal, which the acceptance case asserts for every fixture.
-A store that a killed writer left with a log may have that log folded into the file when the refusing
-connection closes; its records, layout and header fields stay. The engine option that keeps the log at close
-stays unused, since with it every refused store that had no log would gain two engine files. While a
-connection is open, the adapter opens no store file through the standard library, since closing such a
-descriptor drops the process's locks on that file.
+A refusal of `open` runs no statement that writes and creates nothing; a refusal of `from_connection` keeps
+that promise for a connection that closes with the engine's default behavior, and a connection that the
+caller set to skip the close checkpoint or keep its log can leave the engine's log and index after a
+refusal. A store that was closed cleanly with no engine file beside it keeps its directory's names, lengths
+and bytes through a refusal while no other connection has it open, which the acceptance case asserts for
+every fixture; refused opens that overlap can leave the engine's empty log and index, which the next close
+by a sole connection removes. A store that a killed writer left with a log may have that log folded
+into the file when the refusing connection closes; its records, layout and header fields stay. A store
+closed with the engine's persistent log option keeps its log and shared-memory files at close, and a refusal
+may fold that log into the file and remove both: the promise of unchanged bytes covers stores with no engine
+file beside them. The engine option that keeps the log at close stays unused, since with it every refused
+store that had no log would gain two engine files. While a connection is open, the adapter opens no store
+file through the standard library, since closing such a descriptor drops the process's locks on that file.
 
 ### Layout steps under `user_version`
 
@@ -1013,23 +1069,40 @@ The layout moves by ordered SQL steps in Rust source; the layout number is the c
 run, and `user_version` and `meta.layout` both hold it. `create` runs every step in its one transaction.
 `open` runs the pending steps in one transaction that also sets `user_version` and the `meta` row, so a step
 that fails leaves the schema, `user_version` and the `meta` row as they were. A binary refuses a store whose
-layout is above its own. A landed step's text is never edited, and a step only adds a table, a column or an
-index; a later projection arrives as an added column, a partial index and a bounded backfill outside `open`.
+layout is above its own. A landed step's text is never edited, since the schema check compares the
+statement text each store holds with a scratch build of the steps it ran, and a step only adds a table, a
+column or an index; a later projection arrives as an added column, a partial index and a bounded backfill
+outside `open`.
 The runner takes its step list as a parameter, so a unit test passes a second step of its own and the crate
-gains no public item for it. Where two processes open one older store at once, both may find steps pending;
-the second to take the write lock runs a step whose table or column exists, the step fails and rolls back,
-its `open` returns `Failed`, and its next `open` finds the store moved. No store of this layout has a pending
-step, so the first layout step that a later binary adds owns any finer rule.
+gains no public item for it. A store with pending steps is checked twice: once in the read transaction, then
+again inside the `BEGIN IMMEDIATE` transaction under the write lock, and only the steps still pending there
+run. After the steps the checks run once more inside that transaction, and the transaction commits only where
+they find the full layout, so a step or a marker write that took no effect rolls back; a `BEGIN` or `COMMIT`
+that leaves the connection's autocommit state unchanged fails its step. Where two processes open one older
+store at once, the second to take the write lock finds the store
+moved and opens it, or refuses it as newer where the first binary knows more steps, so a shorter step list
+never lowers `user_version` or `meta.layout`. A step that changes `record` is work that grows with the table
+(`ALTER TABLE ... ADD COLUMN` on a `STRICT` table checks every row, and `CREATE INDEX` reads every row), and
+it runs once per store inside `open`'s write transaction; layout 1 has no pending step, and the first step
+that changes `record` states its measured cost against the busy timeout. Where `COMMIT` reports an error
+after the moved layout became durable (a caller's log hook can do that), the constructor returns `Failed`
+for a store that moved, and the next `open` reads its layout.
 
 ### The store's clock
 
 `now` returns the greatest of three values: the host's clock, the handle's last reading, and the
 `clock_mark` of the `meta` row, which `now` reads with one statement. Readings on one handle are
 nondecreasing whatever the host clock returns, and a mark that another process wrote raises every later
-reading. `now` returns `Unavailable` when the mark cannot be read. Every constructor takes the host clock as
-an `Arc<dyn Fn() -> Timestamp + Send + Sync>`, a plain function value, and the crate exports
-`system_clock`, the function the wiring passes. Raising the mark inside each commit belongs to the unit that
-adds commits.
+reading. Across handles and restarts, a reading is at least the mark it reads, and, with marks that only rise
+(the commit unit's update), at least each mark committed before the call; until the
+unit that adds commits raises the mark at each commit, the mark stays 0, so a second handle or a restarted
+process can read an earlier time than the first handle read. A host reading ahead of true time holds the
+handle's readings there until the host passes it. `now` returns `Unavailable` when the mark cannot be read
+or is negative, and leaves its last reading as it was. `now` calls the host clock before it takes the
+handle's lock, so the clock function runs outside the lock and may take its time. Every constructor takes
+the host clock as an `Arc<dyn Fn() -> Timestamp + Send + Sync>`, a plain function value, and the crate
+exports `system_clock`, the function the wiring passes. Raising the mark inside each commit belongs to the
+unit that adds commits.
 
 ### One host, and the compiled-in engine alone on a live store
 
@@ -1039,8 +1112,16 @@ a live store, so no second engine version or build of other options reads or wri
 process holds it. A store directory has mode 0700 and each file in it 0600 whatever the process's umask:
 `create` sets both modes explicitly, syncs the empty store file before the engine opens it, and the engine
 gives its log and shared-memory files the mode of the store file. `create` names the store directory's
-parent by its path twice, once to make the directory and once to sync it; the caller keeps that path in
-place for the length of the call.
+parent by its path twice, once to make the directory and once to sync it, and `open` reads the directory,
+the store file and its engine files by name before the engine opens the file by name again; the caller
+keeps the store directory and its ancestors in place, writable by the owner alone, for the life of the
+handle, and processes of this binary alone create or replace entries in the store directory, since a
+checked entry replaced between `open`'s read and the engine's open reaches the engine unchecked. `open` anchors a relative path at `./` before the engine sees it, since the compiled-in engine reads
+a name that starts with `file:` as a URI.
+
+The unit tests in `src/` keep their stores under the workspace's `target/` directory, found at compile time
+from the crate's manifest directory, since the variable `CARGO_TARGET_TMPDIR` exists for integration tests
+alone; no code of `src/` reads an environment variable at run time.
 
 ## Measures
 
