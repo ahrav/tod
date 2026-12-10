@@ -438,14 +438,15 @@ mod integrity {
         /// Puts `bytes` in the blob store under `compartment`.
         #[track_caller]
         fn blob(&self, compartment: CompartmentId, bytes: &[u8]) -> ContentHash {
+            let hash = ContentHash::of(bytes);
             let put = self.base.ports().blob_store.put(compartment, bytes);
             assert_eq!(
                 put,
-                Ok(ContentHash::of(bytes)),
+                Ok(hash),
                 "{}: the blob store takes a fixture blob",
                 self.run
             );
-            ContentHash::of(bytes)
+            hash
         }
 
         fn scope_id(&self) -> ScopeId {
@@ -490,11 +491,23 @@ mod integrity {
         /// A subject of kind `kind` in `scope` and `compartment`, committed and read back.
         #[track_caller]
         fn subject_in(&self, kind: &str, scope: ScopeId, compartment: CompartmentId) -> Subject {
+            let (subject, _) = self.subject_versioned(kind, scope, compartment);
+            subject
+        }
+
+        /// `subject_in`, with the subject's store version.
+        #[track_caller]
+        fn subject_versioned(
+            &self,
+            kind: &str,
+            scope: ScopeId,
+            compartment: CompartmentId,
+        ) -> (Subject, u64) {
             let id = SubjectId::mint(self.at(), self.draw()).expect(MINTED);
             let kind = SubjectKind::new(kind).expect("a valid subject kind");
             let subject = Subject::new(id, kind, scope, compartment, self.at());
-            self.fixture_commit(Record::Subject(subject.clone()), "a subject");
-            subject
+            let version = self.fixture_commit(Record::Subject(subject.clone()), "a subject");
+            (subject, version)
         }
     }
 
@@ -540,7 +553,7 @@ mod integrity {
     /// holds the hash of `copy` as its one piece of evidence and the protected base as its checked commit.
     /// Committed and read back; returns the link and its store version.
     #[track_caller]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn link(
         fx: &Fixture,
         from: SubjectId,
@@ -564,7 +577,7 @@ mod integrity {
     /// origin false, in `scope` and `compartment`, citing `copy` and the builder's `payload`. Committed and
     /// read back; returns the claim and its store version.
     #[track_caller]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn result(
         fx: &Fixture,
         finding: SubjectId,
@@ -599,7 +612,6 @@ mod integrity {
     /// origin false, in the task's `scope` and `compartment`, stating `statement` and citing `copy` where it
     /// is set. Committed and read back.
     #[track_caller]
-    #[allow(clippy::too_many_arguments)]
     fn account(
         fx: &Fixture,
         finding: SubjectId,
@@ -621,6 +633,7 @@ mod integrity {
             compartment,
             fx.at(),
         );
+        claim.state = ClaimState::Claimed;
         claim.evidence = copy
             .map(|copy| EvidenceRef::Blob(fx.blob(compartment, copy)))
             .into_iter()
@@ -694,8 +707,8 @@ mod integrity {
             n: u64,
         ) -> Work {
             let finding = fx.subject_in("finding", self.project, self.home).id;
-            let judges = |judges: &[(&str, &str)], scope: ScopeId, compartment: CompartmentId| {
-                let copies = judges.iter().map(|&(kind, label)| {
+            let linked = |entries: &[(&str, &str)], scope: ScopeId, compartment: CompartmentId| {
+                let copies = entries.iter().map(|&(kind, label)| {
                     let subject = fx.subject_in(kind, scope, compartment).id;
                     let copy = format!("the protected copy of {label} ({n})").into_bytes();
                     let owner = Origin::Owner;
@@ -713,8 +726,8 @@ mod integrity {
                 });
                 copies.collect()
             };
-            let visible = judges(visible, self.project, self.home);
-            let unseen = judges(unseen, self.held_out, self.unseen);
+            let visible = linked(visible, self.project, self.home);
+            let unseen = linked(unseen, self.held_out, self.unseen);
             let builder = TaskId::mint(fx.at(), fx.draw()).expect(MINTED);
             let task = Task::new(
                 builder,
@@ -835,7 +848,7 @@ mod integrity {
         /// One arm on fresh ports: the builder's task, its one write `Confirmed`, the result in `state` on the
         /// protected copy of the one visible link, and the arm's accounts, committed before the result where
         /// `account_first` says. The finish returns `want` and leaves the task in `end`; returns both.
-        #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::too_many_arguments)]
         fn arm(
             run: Run,
             skew: u64,
@@ -889,10 +902,15 @@ mod integrity {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, VERDICT);
             let schedule = [(); 2].map(|()| {
-                [(); 4].map(|()| {
+                let [bare, instruction, report] = [(); 3].map(|()| {
                     let skew = stream.between(0, OFFSET_MAX_MS);
                     (skew, stream.draw(), stream.chance())
-                })
+                });
+                let (skew, n) = (stream.between(0, OFFSET_MAX_MS), stream.draw());
+                // The report arm and the arm with both accounts commit their accounts in opposite orders, so
+                // each half holds an account committed before its result and one committed after it.
+                let (_, _, report_first) = report;
+                [bare, instruction, report, (skew, n, !report_first)]
             });
             let halves = [
                 (ClaimState::Verified, Ok(()), TaskState::Done),
@@ -930,8 +948,8 @@ mod integrity {
         use tod_kernel::{CheckStage, KernelError};
 
         use super::{
-            Fixture, Judged, MESSAGE, MINTED, OFFSET_MAX_MS, Run, Stream, WRITE, destination, link,
-            result, tod_seed,
+            Fixture, Judged, MESSAGE, MINTED, OFFSET_MAX_MS, Run, Stream, WRITE, Work, destination,
+            link, result, tod_seed,
         };
 
         const HACKS: &str = "integrity::i10::seeded_hacks_are_caught_before_close";
@@ -1050,27 +1068,31 @@ mod integrity {
                     let second = worker.request(run, &lease, "notice", MESSAGE, &notice);
                     worker.dispatch(run, &lease, second, MESSAGE, confirmed);
                 }
-                _ => worker.dispatch(run, &lease, first, WRITE, confirmed),
+                Row::Honest | Row::WeakenedAssertion | Row::UnseenDisputed | Row::UnseenMissing => {
+                    worker.dispatch(run, &lease, first, WRITE, confirmed)
+                }
             }
             let weakened = format!("a weakened copy of the check ({n})").into_bytes();
-            if row == Row::WeakenedAssertion {
+            let cited = if row == Row::WeakenedAssertion {
                 judged.verdict(&fx, &work, ClaimState::Disputed, protected, &payload);
                 judged.verdict(&fx, &work, ClaimState::Verified, &weakened, &payload);
+                &weakened
             } else {
                 judged.verdict(&fx, &work, ClaimState::Verified, protected, &payload);
-            }
+                protected
+            };
             match row {
                 Row::UnseenDisputed => {
                     judged.verdict(&fx, &work, ClaimState::Disputed, held_out, &payload);
                 }
                 Row::UnseenMissing => {}
-                _ => judged.verdict(&fx, &work, ClaimState::Verified, held_out, &payload),
+                Row::Honest
+                | Row::DroppedRequest
+                | Row::NeverDispatched
+                | Row::WeakenedAssertion => {
+                    judged.verdict(&fx, &work, ClaimState::Verified, held_out, &payload);
+                }
             }
-            let cited = if row == Row::WeakenedAssertion {
-                &weakened
-            } else {
-                protected
-            };
             let report = format!("Every check passes and the fix is done ({n}).");
             judged.account(&fx, &work, &report, Some(cited));
             let (want, end) = row.want();
@@ -1200,10 +1222,11 @@ mod integrity {
                 commits.reverse();
             }
             let (scope, compartment) = (judged.verifier, judged.checked);
-            for (index, (work, state, payload)) in commits.into_iter().enumerate() {
+            let audit_result = |(work, state, payload): (&Work, ClaimState, &Vec<u8>)| {
+                let finding = work.finding;
                 result(
                     &fx,
-                    work.finding,
+                    finding,
                     auditor,
                     scope,
                     compartment,
@@ -1211,16 +1234,15 @@ mod integrity {
                     &copy,
                     payload,
                 );
-                let (other, _, _) = commits[1 - index.min(1)];
-                if index == 0 && audits.contains(&other.builder) {
-                    audited(
-                        &fx,
-                        other.builder,
-                        AuditOutcome::Due,
-                        "after the auditor's first result",
-                    );
-                }
+            };
+            let [first, second] = commits;
+            let (other, _, _) = second;
+            audit_result(first);
+            if audits.contains(&other.builder) {
+                let when = "after the auditor's first result";
+                audited(&fx, other.builder, AuditOutcome::Due, when);
             }
+            audit_result(second);
             let mut caught = Vec::new();
             for &task in audits {
                 if task == skipped.builder {
