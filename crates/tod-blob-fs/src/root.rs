@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{Durability, FsBlobStore, OpenError};
 
+/// The marker's file name in the root.
 pub const MARKER: &str = "LAYOUT";
 
 pub(crate) const OWNER_DIR: u32 = 0o700;
@@ -12,6 +13,11 @@ pub(crate) const OWNER_FILE: u32 = 0o600;
 const MARKER_BOUND: u64 = 64;
 
 impl FsBlobStore {
+    /// "The marker" in `docs/DECISIONS.md` describes `create`'s steps and sync points.
+    ///
+    /// # Errors
+    ///
+    /// `create` returns `PathExists` or `Failed` on error.
     pub fn create(root: &Path, durability: Durability) -> Result<Self, OpenError> {
         let root = absolute(root)?;
         let made = match DirBuilder::new().mode(OWNER_DIR).create(&root) {
@@ -51,6 +57,12 @@ impl FsBlobStore {
         Ok(Self::new(root, durability))
     }
 
+    /// `open` reads the existing store's marker. A compartment's file opens at the first call that names the
+    /// compartment.
+    ///
+    /// # Errors
+    ///
+    /// `NotDirectory`, `ModeBits`, `NoMarker`, `Marker`, `MarkerLayout`, `HashName` or `Failed`.
     pub fn open(root: &Path) -> Result<Self, OpenError> {
         let root = absolute(root)?;
         let directory = match fs::symlink_metadata(&root) {
