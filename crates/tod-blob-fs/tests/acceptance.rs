@@ -25,6 +25,8 @@ mod acceptance {
             const TOKEN: &str = "tod-blob-fs-protocol";
             const DEADLINE: Duration = Duration::from_secs(60);
             const MIB: usize = 1 << 20;
+            /// `MODE_BITS` lists each group and other permission bit separately.
+            const MODE_BITS: [u32; 6] = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
 
             fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
@@ -374,6 +376,15 @@ mod acceptance {
                 ContentHash::of(bytes)
             }
 
+            /// A text names no path when it holds neither the case's directory nor that directory's name.
+            fn assert_no_path(text: &str, dir: &Path) {
+                let name = dir.file_name().expect("a name").to_string_lossy();
+                assert!(
+                    !text.contains(&*dir.to_string_lossy()) && !text.contains(&*name),
+                    "the text names no path: {text}"
+                );
+            }
+
             fn kind(result: Result<impl std::fmt::Debug, PortError>) -> PortErrorKind {
                 result.expect_err("the call fails").kind()
             }
@@ -383,6 +394,8 @@ mod acceptance {
                 payloads: Vec<Vec<u8>>,
                 first: Vec<(usize, usize)>,
                 repeats: Vec<(usize, usize)>,
+                /// `fresh` has a length no scheduled payload has, so its put after the repeats writes a row.
+                fresh: Vec<u8>,
             }
 
             impl Schedule {
@@ -427,11 +440,14 @@ mod acceptance {
                         }
                     }
                     draws.shuffle(&mut repeats);
+                    let fresh_len = draws.within(16, 64);
+                    let fresh = draws.bytes(fresh_len);
                     Self {
                         compartments,
                         payloads,
                         first,
                         repeats,
+                        fresh,
                     }
                 }
 
@@ -531,11 +547,25 @@ mod acceptance {
                     "{allocated} allocated bytes stay within {bound}"
                 );
                 let half = schedule.repeats.len() / 2;
+                let log_bytes = || -> u64 {
+                    schedule.compartments[..2]
+                        .iter()
+                        .map(|&compartment| {
+                            let log = &engine_files(&file_of(&root, compartment))[1];
+                            fs::metadata(log).map_or(0, |found| found.len())
+                        })
+                        .sum()
+                };
                 {
                     let store = open(&root);
                     for &pair in &schedule.repeats[..half] {
                         schedule.put(&store, pair);
                     }
+                    assert_eq!(
+                        log_bytes(),
+                        0,
+                        "with the handle open, the repeats left no frame in a compartment's log"
+                    );
                 }
                 {
                     let store = open(&root);
@@ -543,6 +573,11 @@ mod acceptance {
                         schedule.put(&store, pair);
                     }
                     schedule.check_reads(&store, &root);
+                    assert_eq!(
+                        log_bytes(),
+                        0,
+                        "with the handle open, the repeats left no frame in a compartment's log"
+                    );
                 }
                 for at in 0..2 {
                     assert_eq!(
@@ -555,6 +590,17 @@ mod acceptance {
                     before,
                     "the repeats change no byte of any file"
                 );
+                {
+                    let store = open(&root);
+                    assert_eq!(
+                        store.put(schedule.compartments[0], &schedule.fresh),
+                        Ok(hash_of(&schedule.fresh))
+                    );
+                    assert!(
+                        log_bytes() > 0,
+                        "the control: a put of new bytes leaves frames in the open handle's log"
+                    );
+                }
                 eprintln!("repeats_write_nothing: {allocated} of {bound} allocated bytes");
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
@@ -630,11 +676,16 @@ mod acceptance {
                 file[found[0] + offset] ^= mask;
                 fs::write(&path, &file).expect("write the flipped byte");
                 let store = open(&root);
+                let refused = store
+                    .get(home, &hash)
+                    .expect_err("a row whose bytes do not match the hash gives no bytes");
                 assert_eq!(
-                    kind(store.get(home, &hash)),
+                    refused.kind(),
                     PortErrorKind::Refused,
                     "a row whose bytes do not match the hash is refused"
                 );
+                assert_no_path(refused.detail(), &dir);
+                assert_eq!(store.fault(), None, "a refused row quarantines nothing");
                 let mut flipped = target.clone();
                 flipped[offset] ^= mask;
                 let kept: Vec<u8> = engine_open(&path)
@@ -894,7 +945,7 @@ mod acceptance {
                     let root = root_with(&format!("prefix_{len}"), Some(&marker[..len]));
                     fixtures.push((root, OpenError::Marker));
                 }
-                let unparsed: [(&str, &[u8], OpenError); 7] = [
+                let unparsed: [(&str, &[u8], OpenError); 19] = [
                     (
                         "suffixed",
                         b"tod-blob-fsx\nlayout 1\nhash blake3\ndurability full\n",
@@ -930,6 +981,66 @@ mod acceptance {
                         b"tod-blob-fs\nlayout 1\nhash blake3\ndurability full",
                         OpenError::Marker,
                     ),
+                    (
+                        "layout_0",
+                        b"tod-blob-fs\nlayout 0\nhash blake3\ndurability full\n",
+                        OpenError::MarkerLayout { found: 0 },
+                    ),
+                    (
+                        "layout_plus_2",
+                        b"tod-blob-fs\nlayout +2\nhash blake3\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "layout_largest",
+                        b"tod-blob-fs\nlayout 18446744073709551615\nhash blake3\ndurability full\n",
+                        OpenError::MarkerLayout { found: u64::MAX },
+                    ),
+                    (
+                        "layout_past_largest",
+                        b"tod-blob-fs\nlayout 18446744073709551616\nhash blake3\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "hash_suffixed",
+                        b"tod-blob-fs\nlayout 1\nhash blake3x\ndurability full\n",
+                        OpenError::HashName,
+                    ),
+                    (
+                        "hash_upper_case",
+                        b"tod-blob-fs\nlayout 1\nhash BLAKE3\ndurability full\n",
+                        OpenError::HashName,
+                    ),
+                    (
+                        "hash_no_utf8",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\xff\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "durability_suffixed",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability fullx\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "durability_upper_case",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability FULL\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "nosync_suffixed",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability nosyncx\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "nosync_trailing_line",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability nosync\nmore\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "nosync_trailing_newline",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability nosync\n\n",
+                        OpenError::Marker,
+                    ),
                 ];
                 for (name, bytes, reason) in unparsed {
                     fixtures.push((root_with(name, Some(bytes)), reason));
@@ -950,6 +1061,28 @@ mod acceptance {
                         .expect("set the root's mode");
                     fixtures.push((root, OpenError::ModeBits));
                 }
+                for bit in MODE_BITS {
+                    let root = root_with(&format!("root_bit_{bit:03o}"), Some(&marker));
+                    fs::set_permissions(&root, Permissions::from_mode(0o700 | bit))
+                        .expect("set the root's mode");
+                    fixtures.push((root, OpenError::ModeBits));
+                    let root = root_with(&format!("marker_bit_{bit:03o}"), Some(&marker));
+                    fs::set_permissions(root.join(MARKER), Permissions::from_mode(0o600 | bit))
+                        .expect("set the marker's mode");
+                    fixtures.push((root, OpenError::ModeBits));
+                }
+                let bit_no_marker = root_with("root_bit_no_marker", None);
+                fs::set_permissions(&bit_no_marker, Permissions::from_mode(0o710))
+                    .expect("set the root's mode");
+                fixtures.push((bit_no_marker, OpenError::ModeBits));
+                let bit_unparsed = root_with("marker_bit_unparsed", Some(b"x"));
+                fs::set_permissions(bit_unparsed.join(MARKER), Permissions::from_mode(0o640))
+                    .expect("set the marker's mode");
+                fixtures.push((bit_unparsed, OpenError::ModeBits));
+                let linked_marker = root_with("marker_link", None);
+                std::os::unix::fs::symlink(made.join(MARKER), linked_marker.join(MARKER))
+                    .expect("link the marker's name to a valid marker");
+                fixtures.push((linked_marker, OpenError::Marker));
                 for (root, reason) in fixtures {
                     let before = tree(&root);
                     assert_eq!(
@@ -966,6 +1099,22 @@ mod acceptance {
                         .expect("create a NoSync store"),
                 );
                 assert_eq!(open(&nosync).durability(), Durability::NoSync);
+                for (parent, code) in [("absent", 2), ("file", 20)] {
+                    assert_eq!(
+                        FsBlobStore::create(&dir.join(parent).join("root"), Durability::Full)
+                            .map(|_| ()),
+                        Err(OpenError::Failed {
+                            step: "make the root",
+                            class: ErrorClass::Io,
+                            code,
+                        }),
+                        "create under {parent}"
+                    );
+                }
+                assert!(
+                    !dir.join("absent").exists(),
+                    "a failed create makes no parent"
+                );
                 let full = root_with("full", Some(b"x"));
                 assert_eq!(
                     FsBlobStore::create(&full, Durability::Full).map(|_| ()),
@@ -1086,6 +1235,12 @@ mod acceptance {
                         .expect("edit a copy of the compartment file");
                     fs::read(&path).expect("read the edited copy")
                 };
+                let near = |at: usize| {
+                    let mut bytes = home.scope().to_bytes();
+                    bytes[at] ^= 1;
+                    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                    format!("UPDATE meta SET compartment = X'{hex}';")
+                };
                 let foreign_path = dir.join("foreign.db");
                 Connection::open(&foreign_path)
                     .and_then(|connection| {
@@ -1112,6 +1267,26 @@ mod acceptance {
                         OpenError::Damaged { code: 11 },
                     ),
                     (
+                        "a cut of 2 bytes",
+                        base[..2].to_vec(),
+                        OpenError::Damaged { code: 26 },
+                    ),
+                    (
+                        "a cut of 23 bytes",
+                        base[..23].to_vec(),
+                        OpenError::Damaged { code: 26 },
+                    ),
+                    (
+                        "a cut of 24 bytes",
+                        base[..24].to_vec(),
+                        OpenError::Damaged { code: 11 },
+                    ),
+                    (
+                        "a cut of one page less a byte",
+                        base[..page_size(&base) - 1].to_vec(),
+                        OpenError::Damaged { code: 11 },
+                    ),
+                    (
                         "another application's database",
                         fs::read(&foreign_path).expect("read the foreign database"),
                         OpenError::ApplicationId { found: foreign },
@@ -1125,6 +1300,23 @@ mod acceptance {
                         "a raised layout",
                         edited("raised.db", &format!("PRAGMA user_version = {raised};")),
                         OpenError::NewerLayout { found: raised },
+                    ),
+                    (
+                        "a negative user_version",
+                        edited("negative.db", "PRAGMA user_version = -1;"),
+                        OpenError::NoLayout,
+                    ),
+                    (
+                        "layout 2",
+                        edited("layout_2.db", "PRAGMA user_version = 2;"),
+                        OpenError::NewerLayout { found: 2 },
+                    ),
+                    (
+                        "the largest user_version",
+                        edited("largest.db", "PRAGMA user_version = 2147483647;"),
+                        OpenError::NewerLayout {
+                            found: 2_147_483_647,
+                        },
                     ),
                     (
                         "the journal mode DELETE",
@@ -1178,6 +1370,16 @@ mod acceptance {
                     (
                         "another compartment's file",
                         fs::read(file_of(&scratch, other)).expect("read the other file"),
+                        OpenError::Meta,
+                    ),
+                    (
+                        "a meta row that differs in the id's first byte",
+                        edited("near_first.db", &near(0)),
+                        OpenError::Meta,
+                    ),
+                    (
+                        "a meta row that differs in the id's last byte",
+                        edited("near_last.db", &near(15)),
                         OpenError::Meta,
                     ),
                     (
@@ -1264,7 +1466,7 @@ mod acceptance {
                 }
                 let [log, shm, journal] = [&names[1], &names[2], &names[3]];
                 type Planted<'a> = (&'a str, &'a [(&'a PathBuf, u32, &'a [u8])], &'a str);
-                let planted: [Planted<'_>; 8] = [
+                let planted: [Planted<'_>; 11] = [
                     (
                         "one byte and a log",
                         &[(&path, 0o600, b"x"), (log, 0o600, b"frames")],
@@ -1305,6 +1507,21 @@ mod acceptance {
                         &[(&path, 0o600, b""), (log, 0o600, b"frames")],
                         "ApplicationId",
                     ),
+                    (
+                        "zero bytes with a group bit",
+                        &[(&path, 0o640, b"")],
+                        "ModeBits",
+                    ),
+                    (
+                        "a hot journal with an other bit on the file",
+                        &[(&path, 0o604, &base), (journal, 0o600, b"\xd9\xd5")],
+                        "ModeBits",
+                    ),
+                    (
+                        "a protected log with a group bit",
+                        &[(&path, 0o600, &base), (log, 0o440, b"")],
+                        "ModeBits",
+                    ),
                 ];
                 for (what, files, reason) in planted {
                     for &(at, mode, bytes) in files {
@@ -1324,6 +1541,79 @@ mod acceptance {
                     for &(at, _, _) in files {
                         fs::set_permissions(at, Permissions::from_mode(0o600)).expect("set 0600");
                         fs::remove_file(at).expect("remove the fixture");
+                    }
+                }
+                for bit in MODE_BITS {
+                    for at in [&path, log, shm] {
+                        owner_file(&path, &base);
+                        if at != &path {
+                            owner_file(at, b"");
+                        }
+                        fs::set_permissions(at, Permissions::from_mode(0o600 | bit))
+                            .expect("set one mode bit");
+                        let before = snapshot(&names);
+                        for refused in [
+                            store.get(home, &hash).map(|_| ()),
+                            store.put(home, &payload).map(|_| ()),
+                        ] {
+                            let refused = refused.expect_err("a mode bit is refused");
+                            assert_eq!(
+                                refused.kind(),
+                                PortErrorKind::Refused,
+                                "bit {bit:03o} on {at:?}: {refused}"
+                            );
+                            assert!(
+                                refused.detail().contains("ModeBits"),
+                                "bit {bit:03o} on {at:?}: {refused}"
+                            );
+                        }
+                        assert_eq!(
+                            snapshot(&names),
+                            before,
+                            "bit {bit:03o} on {at:?}: the files are unchanged"
+                        );
+                        for made in [&path, at] {
+                            if made.exists() {
+                                fs::remove_file(made).expect("remove the fixture");
+                            }
+                        }
+                    }
+                }
+                owner_file(&path, &base);
+                fs::set_permissions(&path, Permissions::from_mode(0o200)).expect("set 0200");
+                if fs::File::open(&path).is_ok() {
+                    eprintln!(
+                        "refused_compartment_files: the process reads a file without its read bit, so the case skips the failed engine open"
+                    );
+                } else {
+                    for failed in [
+                        store.get(home, &hash).map(|_| ()),
+                        store.put(home, &payload).map(|_| ()),
+                    ] {
+                        let failed = failed.expect_err("the engine cannot open the file");
+                        assert_eq!(
+                            failed.kind(),
+                            PortErrorKind::Unavailable,
+                            "a failed step names no defect of the file: {failed}"
+                        );
+                        assert_eq!(
+                            failed.detail(),
+                            "the compartment's file: open a compartment's file failed: other error, code 14"
+                        );
+                    }
+                    assert_eq!(store.fault(), None, "a failed open quarantines nothing");
+                }
+                fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
+                assert_eq!(
+                    store.get(home, &hash),
+                    Ok(Some(payload.clone())),
+                    "the handle reads the file once the engine can open it"
+                );
+                drop(store);
+                let store = open(&root);
+                for name in &names {
+                    if name.exists() {
+                        fs::remove_file(name).expect("remove the compartment's files");
                     }
                 }
                 let target = dir.join("target.db");
@@ -1569,9 +1859,19 @@ mod acceptance {
                     operations.load(Ordering::SeqCst) > before,
                     "the counter sees the handle's engine operations"
                 );
-                let (failed, class) = match fail {
-                    Fail::Commit => (PortErrorKind::OutcomeUnknown, ErrorClass::Other),
-                    Fail::PageLimit => (PortErrorKind::Unavailable, ErrorClass::Full),
+                let (failed, class, step, code) = match fail {
+                    Fail::Commit => (
+                        PortErrorKind::OutcomeUnknown,
+                        ErrorClass::Other,
+                        "commit the payload",
+                        531,
+                    ),
+                    Fail::PageLimit => (
+                        PortErrorKind::Unavailable,
+                        ErrorClass::Full,
+                        "write the payload",
+                        13,
+                    ),
                 };
                 let first = store
                     .put(home, &failing)
@@ -1579,7 +1879,24 @@ mod acceptance {
                 assert_eq!(first.kind(), failed, "{first}");
                 let fault = store.fault().expect("the handle names its fault");
                 assert_eq!(fault.class, class, "{fault}");
-                let mut details = vec![first.detail().to_owned(), fault.to_string()];
+                assert_eq!(
+                    (fault.step, fault.code),
+                    (step, code),
+                    "the fault names its step and the engine's extended code"
+                );
+                let text = format!("{step} failed: {class} error, code {code}");
+                assert_eq!(fault.to_string(), text);
+                assert_eq!(
+                    first.detail(),
+                    text,
+                    "the failed put's detail is the step, the class and the code"
+                );
+                let shown = format!("{store:?}");
+                assert!(
+                    shown.starts_with("FsBlobStore") && shown.contains("Full"),
+                    "{shown}"
+                );
+                let mut details = vec![first.detail().to_owned(), fault.to_string(), shown];
                 for (compartment, bytes) in [
                     (home, &failing),
                     (home, &later),
@@ -1591,7 +1908,10 @@ mod acceptance {
                         .put(compartment, bytes)
                         .expect_err("a quarantined handle puts nothing");
                     assert_eq!(error.kind(), PortErrorKind::Unavailable);
-                    assert!(error.detail().contains("quarantined"), "{error}");
+                    assert_eq!(
+                        error.detail(),
+                        format!("the handle is quarantined by its first fault: {text}")
+                    );
                     assert_eq!(
                         operations.load(Ordering::SeqCst),
                         before,
@@ -1805,6 +2125,31 @@ mod acceptance {
                 assert_eq!(store.get(home, &hash_of(&small)), Ok(Some(small.clone())));
                 drop(store);
                 assert_eq!(open(&root).get(second, &hash_of(&later)), Ok(None));
+                let earlier = open(&root);
+                assert_eq!(
+                    earlier.get(second, &hash_of(&small)),
+                    Ok(Some(small.clone()))
+                );
+                let away = dir.join("away");
+                fs::rename(&root, &away).expect("move the root away");
+                assert_eq!(
+                    kind(earlier.put(second, &later)),
+                    PortErrorKind::Unavailable
+                );
+                fs::rename(&away, &root).expect("move the root back");
+                let first = earlier.fault().expect("a failed root sync quarantines");
+                assert_eq!(first.step, "sync the root", "{first}");
+                assert_eq!(
+                    kind(earlier.get(home, &hash_of(&large))),
+                    PortErrorKind::Unavailable
+                );
+                assert_eq!(
+                    earlier.fault(),
+                    Some(first),
+                    "a later damaged read leaves the first fault in place"
+                );
+                drop(earlier);
+                assert_eq!(open(&root).get(second, &hash_of(&later)), Ok(None));
                 assert_eq!(
                     open(&root).put(second, &later),
                     Ok(hash_of(&later)),
@@ -1819,6 +2164,8 @@ mod acceptance {
                 let [home, fresh] = draws.compartments::<2>();
                 let len = draws.within(16, 256);
                 let bytes = draws.bytes(len);
+                let second = draws.bytes(len + 1);
+                let third = draws.bytes(len + 2);
                 let dir = fresh_case("a_failed_sync_is_reported");
                 let moved = dir.join("moved");
                 assert_eq!(create(&moved).put(home, &bytes), Ok(hash_of(&bytes)));
@@ -1882,7 +2229,15 @@ mod acceptance {
                     Ok(Some(bytes.clone()))
                 );
                 let building = open(&root);
+                let synced = open(&root);
+                assert_eq!(synced.put(home, &second), Ok(hash_of(&second)));
                 fs::set_permissions(&root, Permissions::from_mode(0o300)).expect("set 0300");
+                assert_eq!(
+                    synced.put(home, &third),
+                    Ok(hash_of(&third)),
+                    "a handle syncs the root before its first put into a compartment and not again"
+                );
+                assert_eq!(synced.fault(), None);
                 for (store, compartment) in [(&installed, home), (&building, fresh)] {
                     assert_eq!(
                         kind(store.put(compartment, &bytes)),
@@ -1902,12 +2257,103 @@ mod acceptance {
                     installed.get(home, &hash_of(&bytes)),
                     Ok(Some(bytes.clone()))
                 );
-                drop((installed, building));
+                drop((installed, building, synced));
                 assert_eq!(
                     open(&root).get(fresh, &hash_of(&bytes)),
                     Ok(None),
                     "the failed first put stored no row"
                 );
+                assert_eq!(rows(&root, home), model_rows([&bytes, &second, &third]));
+                fs::remove_dir_all(&dir).expect("remove the case's directory");
+            }
+
+            #[test]
+            fn a_filesystem_error_is_unavailable_and_the_handle_stays_usable() {
+                const CASE: &str = "a_filesystem_error_is_unavailable_and_the_handle_stays_usable";
+                const DENIED: i32 = 13;
+                let mut draws = Draws::new(14);
+                let [home, fresh] = draws.compartments::<2>();
+                let len = draws.within(16, 256);
+                let bytes = draws.bytes(len);
+                let hash = hash_of(&bytes);
+                let dir = fresh_case(CASE);
+                let root = dir.join("root");
+                assert_eq!(create(&root).put(home, &bytes), Ok(hash));
+                let mode = |path: &Path, mode: u32| {
+                    fs::set_permissions(path, Permissions::from_mode(mode)).expect("set a mode");
+                };
+                let probe = dir.join("probe");
+                owner_dir(&probe);
+                mode(&probe, 0o500);
+                let unbound = fs::File::create(probe.join("entry")).is_ok();
+                mode(&probe, 0o700);
+                if unbound {
+                    eprintln!(
+                        "{CASE}: the process creates an entry in a directory without its write bit, so the case has no filesystem error to plant"
+                    );
+                    fs::remove_dir_all(&dir).expect("remove the case's directory");
+                    return;
+                }
+                let denied = |step: &'static str| OpenError::Failed {
+                    step,
+                    class: ErrorClass::Io,
+                    code: DENIED,
+                };
+                let store = open(&root);
+                assert_eq!(store.get(home, &hash), Ok(Some(bytes.clone())));
+                mode(&root, 0o500);
+                let failed = store
+                    .put(fresh, &bytes)
+                    .expect_err("a root without its write bit takes no private file");
+                assert_eq!(failed.kind(), PortErrorKind::Unavailable, "{failed}");
+                assert_eq!(
+                    failed.detail(),
+                    "create a private file failed: I/O error, code 13"
+                );
+                assert_eq!(store.fault(), None, "a failed building quarantines nothing");
+                mode(&root, 0o700);
+                assert_eq!(
+                    store.put(fresh, &bytes),
+                    Ok(hash),
+                    "the handle builds once the root takes entries"
+                );
+                drop(store);
+                let reader = open(&root);
+                mode(&root, 0o600);
+                for failed in [
+                    reader.get(home, &hash).map(|_| ()),
+                    reader.put(home, &bytes).map(|_| ()),
+                ] {
+                    let failed = failed.expect_err("a root without its search bit shows no entry");
+                    assert_eq!(failed.kind(), PortErrorKind::Unavailable, "{failed}");
+                    assert_eq!(
+                        failed.detail(),
+                        "the compartment's file: read a compartment file's metadata failed: I/O error, code 13"
+                    );
+                }
+                assert_eq!(reader.fault(), None);
+                assert_eq!(
+                    FsBlobStore::open(&root).map(|_| ()),
+                    Err(denied("read the marker's metadata"))
+                );
+                mode(&root, 0o700);
+                assert_eq!(
+                    reader.get(home, &hash),
+                    Ok(Some(bytes.clone())),
+                    "the handle reads once the root shows its entries"
+                );
+                drop(reader);
+                mode(&dir, 0o600);
+                let hidden = FsBlobStore::open(&root).map(|_| ());
+                mode(&dir, 0o700);
+                assert_eq!(hidden, Err(denied("read the root's metadata")));
+                let found: Vec<String> = files(&root).into_iter().map(|entry| entry.name).collect();
+                let mut names = vec![MARKER.to_owned(), name_of(home), name_of(fresh)];
+                names.sort();
+                assert_eq!(found, names, "the failed calls left no entry in the root");
+                for compartment in [home, fresh] {
+                    assert_eq!(rows(&root, compartment), model_rows([&bytes]));
+                }
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
         }

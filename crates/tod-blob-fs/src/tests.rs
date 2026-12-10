@@ -205,6 +205,27 @@ fn a_payload_over_the_length_limit_is_refused() {
     );
     assert_eq!(store.put(at, b"after"), Ok(ContentHash::of(b"after")));
     drop(store);
+    assert_eq!(open(&root).put(at, &large), Ok(ContentHash::of(&large)));
+    let store = open(&root);
+    let connection = open_file(&store.path(at)).expect("open the file");
+    connection
+        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)
+        .expect("lower the length limit");
+    store.adopt(at, connection).expect("adopt the connection");
+    let error = store
+        .get(at, &ContentHash::of(&large))
+        .expect_err("a stored row over the limit fails the read");
+    assert_eq!(error.kind(), PortErrorKind::Refused, "{error}");
+    assert_eq!(
+        error.detail(),
+        "read the payload failed: other error, code 18"
+    );
+    assert_eq!(store.fault(), None, "an oversized row quarantines nothing");
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"after")),
+        Ok(Some(b"after".to_vec()))
+    );
+    drop(store);
     fs::remove_dir_all(&dir).expect("remove the test's directory");
 }
 
@@ -420,6 +441,7 @@ fn a_busy_begin_leaves_the_handle_usable_and_a_repeat_takes_no_lock() {
         .put(at, b"fresh")
         .expect_err("a new payload meets the lock");
     assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+    assert_eq!(error.detail(), "begin the write failed: busy error, code 5");
     assert_eq!(store.fault(), None, "a busy BEGIN quarantines nothing");
     writer
         .execute_batch("ROLLBACK")
@@ -592,6 +614,7 @@ fn a_built_file_holds_the_tickets_layout() {
     };
     assert_eq!(pragma("application_id"), 1_416_586_306);
     assert_eq!(pragma("user_version"), 1);
+    assert_eq!(pragma("page_size"), 1024);
     let mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("read the journal mode");
@@ -748,5 +771,91 @@ fn adopt_accepts_its_file_under_a_root_whose_name_is_no_utf8() {
         Ok(Some(b"u".to_vec()))
     );
     drop(store);
+    fs::remove_dir_all(&dir).expect("remove the test's directory");
+}
+
+#[test]
+fn an_error_takes_the_class_of_its_primary_code() {
+    use crate::error::{ErrorClass, Fault};
+    for (code, class) in [
+        (5, ErrorClass::Busy),
+        (6, ErrorClass::Busy),
+        (261, ErrorClass::Busy),
+        (262, ErrorClass::Busy),
+        (13, ErrorClass::Full),
+        (10, ErrorClass::Io),
+        (1034, ErrorClass::Io),
+        (11, ErrorClass::Corrupt),
+        (267, ErrorClass::Corrupt),
+        (26, ErrorClass::Corrupt),
+        (1, ErrorClass::Other),
+        (19, ErrorClass::Other),
+        (531, ErrorClass::Other),
+        (14, ErrorClass::Other),
+        (18, ErrorClass::Other),
+        (0, ErrorClass::Other),
+    ] {
+        assert_eq!(ErrorClass::of_code(code), class, "engine code {code}");
+    }
+    for (number, class) in [
+        (28, ErrorClass::Full),
+        (122, ErrorClass::Full),
+        (5, ErrorClass::Io),
+        (13, ErrorClass::Io),
+        (2, ErrorClass::Io),
+    ] {
+        let fault = Fault::io("a step", &std::io::Error::from_raw_os_error(number));
+        assert_eq!(
+            (fault.class, fault.code),
+            (class, number),
+            "error number {number}"
+        );
+        assert_eq!(
+            fault.to_string(),
+            format!("a step failed: {class} error, code {number}")
+        );
+    }
+    let texts = [
+        (ErrorClass::Busy, "busy"),
+        (ErrorClass::Full, "full"),
+        (ErrorClass::Io, "I/O"),
+        (ErrorClass::Corrupt, "corrupt"),
+        (ErrorClass::Other, "other"),
+    ];
+    for (class, text) in texts {
+        assert_eq!(class.to_string(), text);
+    }
+}
+
+#[test]
+fn a_locked_upsert_after_the_write_began_quarantines_the_handle() {
+    use rusqlite::{Connection, OpenFlags};
+    let at = compartment(25);
+    let (dir, root) = stored("a_locked_upsert_after_the_write_began", at, b"warm");
+    let store = open(&root);
+    let path = store.path(at);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+    let peer = Connection::open_with_flags(&path, flags).expect("open the peer");
+    let adopted = Connection::open_with_flags(&path, flags).expect("open the adopted connection");
+    store.adopt(at, adopted).expect("adopt the connection");
+    let mut statement = peer.prepare("SELECT id FROM blob").expect("prepare a read");
+    let mut rows = statement.query([]).expect("start the read");
+    assert!(rows.next().expect("step the read").is_some());
+    let error = store
+        .put(at, b"fresh")
+        .expect_err("the peer's read holds the table's lock");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+    assert_eq!(
+        error.detail(),
+        "write the payload failed: busy error, code 262"
+    );
+    let fault = store
+        .fault()
+        .expect("a locked upsert is no busy start, so it quarantines");
+    assert_eq!(fault.step, "write the payload", "{fault}");
+    drop(rows);
+    drop(statement);
+    drop((store, peer));
+    assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
     fs::remove_dir_all(&dir).expect("remove the test's directory");
 }

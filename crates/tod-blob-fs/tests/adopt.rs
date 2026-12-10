@@ -110,7 +110,10 @@ mod adopt {
 
     #[test]
     fn a_commit_the_engine_skips_is_no_success() {
-        for ignored in [commit as fn(&AuthAction<'_>) -> bool, commit_and_rollback] {
+        for (ignored, stuck) in [
+            (commit as fn(&AuthAction<'_>) -> bool, false),
+            (commit_and_rollback, true),
+        ] {
             let at = compartment(1);
             let (dir, root) = stored("a_commit_the_engine_skips", at, b"warm");
             let store = open(&root);
@@ -123,6 +126,20 @@ mod adopt {
             assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
             let fault = store.fault().expect("the handle is quarantined");
             assert_eq!(fault.step, "commit the payload", "{fault}");
+            let again = store.adopt(at, engine_open(&file_of(&root, at)));
+            if stuck {
+                assert_eq!(
+                    again,
+                    Ok(()),
+                    "a connection left inside its transaction was closed"
+                );
+            } else {
+                assert_eq!(
+                    again,
+                    Err(OpenError::AlreadyOpen),
+                    "a connection the rollback freed stays installed"
+                );
+            }
             assert_eq!(store.get(at, &ContentHash::of(b"staged")), Ok(None));
             let other = open(&root);
             assert_eq!(other.put(at, b"peer"), Ok(ContentHash::of(b"peer")));
@@ -227,6 +244,15 @@ mod adopt {
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         let fault = store.fault().expect("the handle is quarantined");
         assert_eq!(fault.step, "check the written payload", "{fault}");
+        assert_eq!(
+            error.detail(),
+            "check the written payload failed: other error, code 0"
+        );
+        assert_eq!(
+            store.adopt(at, engine_open(&file_of(&root, at))),
+            Err(OpenError::AlreadyOpen),
+            "a connection the rollback freed stays installed"
+        );
         drop(store);
         assert_eq!(open(&root).get(at, &ContentHash::of(b"skipped")), Ok(None));
         let hash = ContentHash::of(b"warm");
@@ -312,5 +338,44 @@ mod adopt {
         drop(store);
         assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
         fs::remove_dir_all(&dir).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn an_installed_connection_keeps_its_checkpoint_on_close() {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        for kept in [false, true] {
+            let at = compartment(7);
+            let (dir, root) = stored("an_installed_connection_keeps_its_checkpoint", at, b"warm");
+            let path = file_of(&root, at);
+            let mut log = path.clone().into_os_string();
+            log.push("-wal");
+            let store = open(&root);
+            let connection = engine_open(&path);
+            connection
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, kept)
+                .expect("set the caller's checkpoint on close");
+            store.adopt(at, connection).expect("adopt the connection");
+            assert_eq!(store.put(at, b"logged"), Ok(ContentHash::of(b"logged")));
+            let open_len = fs::metadata(&log).map_or(0, |found| found.len());
+            assert!(open_len > 0, "the put left frames in the log");
+            drop(store);
+            let closed_len = fs::metadata(&log).map_or(0, |found| found.len());
+            if kept {
+                assert_eq!(
+                    closed_len, open_len,
+                    "a caller that turned the checkpoint on close off keeps its log"
+                );
+            } else {
+                assert_eq!(
+                    closed_len, 0,
+                    "the last close checkpoints the log as the caller's setting has it"
+                );
+            }
+            assert_eq!(
+                open(&root).get(at, &ContentHash::of(b"logged")),
+                Ok(Some(b"logged".to_vec()))
+            );
+            fs::remove_dir_all(&dir).expect("remove the case's directory");
+        }
     }
 }
