@@ -570,13 +570,17 @@ therefore hold:
 - each label type against every ASCII byte: its 39 bytes are read and the other 89 are refused;
 - `u64::MAX` in each numeric field, an id, a hash and an operation id of all zero bytes and of all one bits, in a
   body and as a key, and each optional id, time and failure set to zero bytes;
-- each of the six lists with 128 members, one a repeat, in descending order; an authority's two sets in the byte
-  order of members that differ by case, by a leading space, by a trailing number, by UTF-8 width and in an id's
-  first, last and high bits; and a read set of 65,000 members whose last two are exchanged, which is `NotCanonical`;
+- each of the six lists with 128 members in descending order, two neighbours equal and a later member equal to
+  them; an authority's two sets in the byte order of members that differ by case, by a leading space, by a trailing
+  number, by UTF-8 width and in an id's first, last and high bits; and a read set of 65,000 members whose last two
+  are exchanged, which is `NotCanonical`;
 - a `Wait` in each of its four states, the first unused number of each stored enum, a newer tag at each varint
   width, shortest and padded, and a body version above 32 bits;
 - the level 1 bound of each label, each bounded text and the detail as a literal, `MAX_BODY_LEN` as a literal, and
-  the length at which the bounded output asks for each capacity.
+  the length at which the bounded output asks for each capacity;
+- a record of each kind whose fields of one type hold one value: a scope that is its own parent and reads its own
+  compartment, a task that is its own parent, a link from a subject to itself, a wait whose deadline is its
+  creation, a note that cites itself twice. `decode` judges no field against another, so each decodes as stored.
 
 The golden table stays at 21 bodies. The added bodies are built inside their cases from the same fixtures, so no
 golden constant is added or edited. One change of a record passes the cases under `records::form::`: `Wait.trigger`
