@@ -66,24 +66,34 @@ of a random draw. `Id::mint(at, draw)` takes the time reading and the draw as va
 ports feed it and the core reads neither itself. Ids of different milliseconds sort by time, since the time is
 the more significant part; inside one millisecond the order is the draw's. The time is the minting caller's
 reading, so id order is the order of those readings; a record's stored times, such as `created_at`, come from
-the store's clock. `mint` returns `Option`: a time past the 48-bit range (after the year 10889) has no prefix
-that keeps the order, so it gives `None` and every id that exists sorts by its time. `to_bytes` gives the 16
-bytes most significant first, so byte order equals id order. `CompartmentId` holds the id of the scope that
-bounds it.
+the store's clock. The original range rule clamped a time past the 48-bit range to the largest prefix to avoid
+wrapping. `to_bytes` gives the 16 bytes most significant first, so byte order equals id order.
+`CompartmentId` holds the id of the scope that bounds it.
+
+### Minting refuses a time outside the 48-bit range
+
+This replaces the clamp in "Ids are 48 bits of time and 80 random bits, minted by a pure function". With the
+same draw, the last representable millisecond and the next millisecond minted identical ids. `mint` returns
+`None` for a time of 2^48 milliseconds or later, so ids minted at different milliseconds sort by time.
 
 ### Small values: time, money, counters and positions
 
 The small value types hold a private number and are ordered where a later ticket compares them: `Timestamp`
 (milliseconds since the epoch), `Cost` (billionths of a dollar), `Budget` (a cap in `Cost`), the three counters
-`FencingToken` (from 0, before the first grant), `GoalVersion` (from 1) and `SchemaVersion` (from 1), and
+`FencingToken` (from 0), `GoalVersion` (from 1) and `SchemaVersion` (from 1), and
 `Position` (opaque to the kernel). The counters share one definition: `INITIAL` is the first value, `new`
 refuses a value below it, and `successor` returns `None` at the largest value instead of wrapping, so a
 successor is always greater. `FencingToken::new` therefore accepts every value; the shared `Option` keeps one
 definition for the three. The type keeps no history: a stored counter rises because the writers that the
 specification names (claim and cancel for the token, revocation for the goal version) store the successor
-under the version they read. `Position::START` stands before the first delivery and alone holds 0, and
-`Position::new` refuses 0, so an adapter numbers its deliveries from 1 and no delivery can equal the start; a
-store that reads back the number 0 decodes it as `START`.
+under the version they read. The original position rule used 0 for `Position::START` and let the adapter
+construct a delivery position from any `u64`, including 0.
+
+### Position zero is reserved for the start cursor
+
+This replaces the position rule in "Small values: time, money, counters and positions". A first delivery at 0
+compares equal to `START`, so a read after `START` skips it. `Position::new(0)` returns `None`. Adapters number
+deliveries from 1 and decode a stored cursor of 0 as `START`.
 
 ### Labels are short lowercase names; text types are opaque bounded text
 
@@ -92,7 +102,8 @@ definition in `crates/tod-core/src/records/text.rs`. `Kind::new(text)` accepts 1
 ASCII letter, a digit, `_`, `-` or `.`, and refuses anything else with `TextError::Empty`, `TooLong` or
 `BadLabelByte`. Keeping labels to ASCII makes the lowercase rule exact, with no case or Unicode variants of one
 label. Labels compare byte for byte, so `add-comment` and `add_comment` are two labels with two operation ids.
-64 bytes holds a dotted name such as `ci.build_failed` with room to spare.
+64 bytes holds a dotted name such as `ci.build_failed` with room to spare. A source's native kind that fails the
+label rule is the source adapter's to map to a label; the adapter never drops the delivery for it.
 
 The bounded text types stand behind a second definition. Each is opaque UTF-8 text of 1 to `MAX_LEN` bytes,
 compared byte for byte with no normalization; `new` refuses empty text and text over the bound. A
@@ -103,17 +114,36 @@ bounds, in bytes: 256 for the names and versions (`SourceId`, `DeliveryKey`, `De
 `InstructionVersion`, `CommitId`, `Alias`), which holds a commit hash, a model name or a short key; 1,024 for a
 `Receipt`, a destination's own reference; 2,048 for a `Locator`, the address of bytes that can be fetched again,
 which holds a long URL; 4,096 for a `Statement`, a claim's text. A longer value is refused. An adapter whose
-native key or reference can exceed its bound maps it to a value within the bound, keeps distinct native values
-distinct and uses the same mapping for delivery and lookup; it never truncates, since a cut would merge distinct
-deliveries under `DeliveryId` dedupe. The mapping is the adapter ticket's to choose. Two types join the ticket's
+native value is refused by a constructor, whether over its bound, empty or outside the label alphabet, maps it
+to a valid value. A delivery that arrives without a key of its own has no native key to map: the intake
+adapter takes its key from a value the source gives that one delivery on every read, or fails the read and
+leaves the position and the acknowledgement where they stand, so two keyless deliveries never share a
+`DeliveryId`. The mapping keeps distinct native values of one source distinct, a mapped value never equals a
+literal value or another mapped one, and the same native value gives the same value on every read, after a
+restart and on every worker, so a repeated delivery reproduces its `DeliveryId`. A destination adapter uses the
+same mapping for delivery and lookup. The adapter never truncates, since a cut would merge distinct deliveries
+under `DeliveryId` dedupe. An intake adapter that cannot represent a delivery fails the read: it never skips the
+delivery or reports a position past it. The mapping itself is the adapter ticket's to choose. Two types join the ticket's
 list: `DeliveryKey`, the source's own key that `DeliveryId` pairs with its `SourceId`, and `Locator`, the pointer
 half of `PayloadRef`.
+
+### Adapter mappings reserve a separate namespace
+
+This qualifies the mapping rule in "Labels are short lowercase names; text types are opaque bounded text".
+An adapter that maps native values reserves a subset of valid outputs for mappings. It encodes literals in
+that subset too, so a native delivery key equal to the mapped form of a longer key still gets a distinct
+`DeliveryId`. The mapping must be stable across workers and restarts and one-to-one over the supported native
+values. If the adapter cannot meet those conditions within the bound, it fails the read without advancing
+or acknowledging the cursor.
 
 ### The state enums stay closed
 
 The closed enums `WaitState`, `OperationState`, `ClaimState`, `TaskState`, `EventStatus` and `Origin`, and the
 one-variant `Trigger` (`CompletionEvent`) and `CancelRule` (`WithTask`), stay exhaustive, so a new state fails
-every match that does not handle it.
+every match that does not handle it. `OperationState::Failed` stands for a definitive refusal of the write with
+no effect; a decline on a condition that can pass is `Unavailable` and stays out of it, and an outcome that is
+not established is `Unknown`. A `TaskState::Running` task's lease ends at `lease_expires_at`, judged by the
+record store's clock, and a claim can take the task again after that.
 
 ### The operation id hashes four inputs and nothing else
 
@@ -127,15 +157,60 @@ these. The payload, the worker, the run, the attempt, the clock and every random
 logical action keeps one id across attempts, replacement workers and new wordings (I2).
 
 Requests with equal inputs are one operation for as long as its record stands: a second request returns the
-existing id, and while the operation is `Intended` it replaces its payload. A caller that means a second action
+existing id, and while the operation is `Intended` a later request replaces its task, its scope and its payload in
+one put under the version it read; from the dispatch mark on the three are fixed. A caller that means a second action
 on the same destination names it with a distinct `EffectKind`. `Serves::Goal` carries no scope, as the
 specification fixes it, so the tasks of every scope inside one compartment that serve the goal share one id for
-each kind and destination; a child scope inside its parent's compartment acts on the destination as one with its
-parent. `digest_follows_the_recorded_encoding` pins that rule: the `Goal` field is the tag byte 0 alone, and no
+each kind and destination; a child scope inside its parent's compartment shares one operation record and one
+destination key with its parent, and dispatch still checks the authority of the task that the operation names.
+`digest_follows_the_recorded_encoding` pins the derivation half of that rule: the `Goal` field is the tag byte 0 alone, and no
 scope id enters the digest beside the compartment's. Whether goal actions should be
 apart per scope is a question for the lead, since it needs a fifth input. A later encoding version lands only
-with a rule that finds the operations stored under version 1 ids, since a new version gives every action a new
-id and a resend under it would bypass the destination's dedupe.
+with a cutover that keeps one id for each logical action: every existing operation keeps its stored id for
+dispatch, lookup and delivery, and writers of the old version are drained or fenced before a writer of the new
+one admits a new id, so neither concurrent first requests nor a rollback give one action two ids. A new version
+gives every action a new id, and a resend under it would bypass the destination's dedupe.
+
+### Admission reuses stored operation ids across encoding versions
+
+This extends the cutover rule in "The operation id hashes four inputs and nothing else". A writer's guard set is
+every encoding version that a writer that is not fenced can admit under, whether or not that version holds an
+operation yet. A version joins the guard set of every writer that is not fenced before any writer makes it active,
+and it stays in every guard set while a writer that admits under it can run, so a guard set never shrinks on a
+rollback. A writer whose guard set lacks a version is fenced before that version becomes active, so a commit built
+from a lookup taken before the activation fails its fence. Before admitting a request, a writer resolves the inputs
+against every version of its guard set and every encoding version with retained operations. A match uses the
+stored id, including for a confirmed operation. Only an absent action gets an id in the writer's active encoding,
+and the commit that admits it settles the absence: it puts that id under `Expect::Absent` and carries a
+`Check(key, Absent)` guard on the action's id under every other version of its guard set. Two writers with
+different active encodings, during a forward cutover or a rollback, therefore cannot both admit the action: each
+commit checks the key that the other puts, so the later of the two returns `Conflict`. A writer whose commit
+returns `Conflict` resolves the inputs again and uses the stored id. The rule holds on every path that creates an
+operation, `request_effect` and `commit_step` alike. The cutover fences writers that cannot perform this lookup,
+including on rollback. Otherwise a repeat of a confirmed action could reach the destination under a second id.
+
+### A goal-serving task's operation id takes the task's id
+
+This replaces the shared goal rule of "The operation id hashes four inputs and nothing else" (commit `43ccd6e`):
+the sentences there that the tasks of one compartment that serve the goal share one id for each kind and
+destination, and that `digest_follows_the_recorded_encoding` pins the `Goal` field as the tag byte 0 alone. The
+campaign's decision panel ruled it, 3 of 3, on review finding C30.
+
+`OperationId::derive(compartment, task, serves, kind, destination)` takes five inputs: the compartment, the task's
+id, the task's `serves` value, the effect kind and the destination. Where `serves` is `Goal`, the encoded field is
+the goal tag byte (0) followed by the task id's 16 bytes. Where `serves` is `Finding(subject)`, the encoded field is
+the finding tag byte (1) followed by the subject id's 16 bytes, as before, and the task's id stays out of the
+digest, so two tasks that serve one finding keep one id for one kind and destination. `Serves::Goal` stays a unit
+variant and `Task.serves: Serves` keeps its type. The payload, the worker, the run, the attempt, the time and every
+random draw stay out, as before. The encoding's version stays 1, since no id of the earlier form was ever stored.
+The rest of the earlier entry stands, and "Admission reuses stored operation ids across encoding versions" applies
+to the five inputs.
+
+The reason: the kernel gives each event with no correlation id and no subject a new task that serves its scope's
+goal. Under the shared rule the tasks of unrelated events would share one operation for a kind and a destination,
+and every write after the first would never be sent. A variant that names the scope leaves that collision inside
+one scope. The task is the durable thing that tells such actions apart, and a takeover keeps the task, so the id
+holds across attempts, replacement workers and new wording.
 
 ### What the other supporting values hold
 
@@ -152,20 +227,35 @@ reader's handling of a code it does not know, belong to the first adapter that w
 
 ### One port error, in its own module
 
-`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`, because every fallible port method
-returns it, the record store's reads included, so it precedes every port. The record store's commit returns its
-`CommitError` instead, and `Clock::now` and `Entropy::next_u128` return their value alone. It holds a
-`PortErrorKind` and a detail for a person to read. Each kind is defined by the call's effect: `Unavailable`, the
-call took no effect because the port was not reached or declined it on a condition that can pass, such as a rate
-limit; `Refused`, the port rejected the call definitively and it took no effect; `OutcomeUnknown`, the call may or
-may not have taken effect, as after a lost response, a dropped request or a response that fails validation. The
-kind is `#[non_exhaustive]`, so the core can add a kind without breaking a match in another crate. A caller
-outside the core treats a kind it does not know as `OutcomeUnknown` on a call that writes, which keeps an unknown
-kind out of `Failed` (I2), and as a failed read on a read. `PortError::new` keeps a detail of up to 1,024 bytes
-whole and cuts a longer one at a character boundary, ending it with `\u{2026}` within the bound, so the failure an
-intake cursor stores stays bounded, a reader sees the cut, and the constructor never fails. `Display` writes the
-kind as a phrase (`unavailable`, `refused`, `outcome unknown`), then `": "` and the detail where the detail is not
-empty, with the detail's control characters escaped; `detail()` returns the detail as kept.
+`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`. Every fallible port method returns it
+except the record store's commit, which returns its `CommitError`; the record store's reads return it, so it
+precedes every port. `Clock::now` and `Entropy::next_u128` return their value alone. It holds a `PortErrorKind`
+and a detail for a person to read. Each kind is defined by what the adapter knows of the call's effect:
+`Unavailable`, the adapter knows the call took no effect, because the port was not reached or declined it on a
+condition that can pass, such as a rate limit; `Refused`, the adapter knows the call took no effect, because the
+port rejected it definitively; `OutcomeUnknown`, the request may have left and no valid answer came back, as after
+a lost response, a dropped request, a timeout or reset after sending, or a response that fails validation. On a
+read, `OutcomeUnknown` is a failed read. The kind is `#[non_exhaustive]`, so the core can add a kind without
+breaking a match in another crate. A caller outside the core that acts on a failed call treats a kind it does not
+know as `OutcomeUnknown` on a call that writes, which keeps an unknown kind out of `Failed` (I2), and as a failed
+read on a read; a test that expects one exact kind may still fail on any other.
+
+`PortError::new` keeps a detail of up to 1,024 bytes whole and cuts a longer one at a character boundary,
+ending it with `\u{2026}` within the bound, so the failure an intake cursor stores stays bounded, a reader sees
+the cut, and the constructor never fails. The mark is a hint for a person: a complete detail can end with the
+same character, and the two forms are not told apart. `Display` writes the kind as a phrase (`unavailable`,
+`refused`, `outcome unknown`), then `": "` and the detail where the detail is not empty, with control
+characters, the backslash, the Unicode line and paragraph separators and the bidirectional formatting
+characters written as escapes, so a line feed and a literal backslash and `n` display apart; `detail()`
+returns the detail as kept, unescaped. The escaping covers `Display` alone and can make its output longer than
+1,024 bytes.
+
+### The core forbids unsafe code
+
+`crates/tod-core/src/lib.rs` carries `#![forbid(unsafe_code)]`. The core holds pure value types and functions,
+so no part of it needs `unsafe`, and the attribute keeps it that way. It covers the code compiled as part of
+`tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks. `tod-kernel`, the other
+crate of the core layer, takes the same attribute with its first code.
 
 ### The nine records keep one plain form, frozen at the seal
 
@@ -395,6 +485,86 @@ The in-memory kill has three states: unarmed, armed with a limit, and fired. `ki
 unchanged, so a crashed handle stays refused. Before the kill fires, a later `kill_after` replaces the limit,
 which counts the handle's applied commits since it was made; an empty or guard-only commit counts as one.
 
+### The suite's fixtures hold what a lossy store would change
+
+This entry adds to "The record store's contract after review". A planted-defect probe of the suite found that a
+store could pass it while it changed a stored value the fixtures never held: a number above `i64::MAX` or above 32
+bits, a list entry past the first, the order of a list, an entry that stands twice, a text with upper case or a
+character outside ASCII, a text at its length bound, an enum variant neither fixture used, a schema version other
+than the initial one. A persistent adapter stores numbers in signed columns, lists in child rows or sets, texts in
+bounded columns and enums as codes, so each of these is a defect it can have, and the suite is what such an adapter
+proves itself with. The fixture with its fields set now holds `u64::MAX` in each counter, cost, position and
+deadline, and in a cursor's check time, which also exposes a time kept in whole seconds; lists that repeat an entry
+out of sorted order; every text and label at its length bound, the 256-byte ones in ASCII so that they hold 256
+characters, the longer ones and a short alias with upper case and `É`, each free text with a space at both ends and
+a line break; all three evidence variants; a fetchable payload; one note source of every key kind; a scope of its
+own and a compartment of a third scope. After the changed puts under `Version(1)`, which now also raise the schema
+version, each task, wait, operation, claim and link is put once more in every state or origin that its two fixtures
+leave out, and read back through get and scan, and a stale put conflicts in each; in each task state a fence on the
+task's token passes and one on the token beside it is refused. The statement also holds a NUL character. By the
+lead's ruling an adapter keeps a record's bytes whole: the bounded text types accept a NUL, so a record with one is
+a valid record, and an adapter over a store that refuses NUL in a text column stores the text as bytes. The two
+fixtures of a kind set its optional fields together, so a store that changes a field only in a combination they
+leave out passes the suite.
+
+The suite asserts every rule twice in one call, the second time with `store` and `other` exchanged, so a rule
+that holds through one handle and fails through the other fails the suite; a caller's two handles need no
+order. Each pass stores more than 1,000 subjects and reads them through one scan, so a scan that
+stops at a page of 1,000 rows or fewer fails it. The count is a choice: it covers pages of 100 and of 1,000
+rows, sizes that paged store interfaces often default to. A store with a larger page passes this check, and its
+adapter's ticket raises the count. For every kind, on the row at version 2: a failing put and a failing check under `Version` 0, 1, 3 and
+`u64::MAX` and under `Absent`, a passing check, two puts on the key and a check beside a put on it, each refused
+as the rule says. A failing fence, a failing check and an invalid shape each stop a commit that puts a new record
+of every kind. Two events of one delivery id keep their own rows: the store holds no uniqueness beyond the key. Nine records, one of each kind that an id keys, share their id
+bits and land one by one, in key order and in reverse, each key read as empty until its own put. Further cases the
+probe added: a failing check in a transaction of guards alone; a failing check, fence and put as the last entry of a
+transaction at the bound; a put and a check under `Version(u64::MAX)` on an absent key; a failing put behind a passing check and a
+passing fence; a wrong token refused on the first task a call stores; two checks on one key, and two fences on one task,
+that disagree, in both orders; a failing guard or put of one form of expectation ahead of a failing one of the
+other form; versions and tokens that differ only above 32 bits; a put of the record the key
+already holds, which stores the next version; two puts on one key that are not adjacent; a check on a put key
+ahead of another guard; a subject key read as empty beside a task of the same id bits, a subject put beside a
+check on that task, and such a pair landed in one commit; cursor keys of different lengths and one that ends in
+a space, and a key that opens the stored keys read as empty; an unfenced put that replaces the token, the
+holder and the deadline of a live and of a lapsed lease; a fence and a check that commit without a put; exactly
+the bound of guards alone. The suite's versions stay below 8, so it does not
+show how wide a store keeps a version. The core's case adds: a handle made from an armed or a
+killed handle starts unarmed at zero commits and takes a kill of its own; `advance` by 0 and `set` to the current
+reading change nothing; the suite runs at a clock reading above 32 bits, so a store that keeps a time in 32 bits
+fails; a failing check on a handle's first commit; reads past the limit kill nothing; a kill on the store's first
+handle fires there and leaves its workers alone; a limit of seven, and limits past 32 bits; one row put 301 times reads version 301; `advance` on a worker handle, through a
+killed handle and past 32 bits moves the one clock; a transaction
+of one guard is not empty; a transaction's accessors keep list order for puts in descending key order and for
+a fence between two checks; `Versioned::new` keeps version 0; the text of each commit error and of a handle's
+`Debug`; a third call of the suite whose `run` differs from the first in a low bit.
+
+### The record store's contract after the delta round
+
+This entry replaces two sentences of "The record store's contract after review" and adds to the suite's
+entries, because the delta review of the record store found the first overstated what a read proves and the
+second let a persistent store expose a commit before it was durable.
+
+It replaces "A read after an `Unavailable` that shows the puts proves they applied". A read after an
+`Unavailable` shows the current state and not which attempt wrote it: another handle can write the same rows,
+and separate reads share no snapshot. A read that lacks the puts still does not prove they never land. A caller
+that needs to know whether its own attempt applied relies on an adapter's guarantee or on a record unique to the
+attempt that the same commit writes, and otherwise reconciles through stable ids and guards.
+
+It replaces "A store that outlives its process returns `Ok(())` only once the whole commit survives a restart of
+that store". Such a store makes a commit visible to any read or later commit judgment, and returns `Ok(())` for
+it, only once the whole commit, its records and their versions, survives a restart of that store. A reply lost
+after that point leaves the commit durable and the caller with `Unavailable`. The ticket of the first persistent
+adapter adds one more test to the three the earlier entry names: it drops the writer's reply, lets a peer read the
+batch, stops the store abruptly and reopens it from its persistent state alone to find the whole batch at its
+versions. The suite still checks no durability.
+
+The suite compares each reading of `now` it takes, the one its keys are minted from included, with the reading
+before it, across both passes, so a clock that goes back between the mint and the first pass or between the two
+passes fails it. It runs on every store clock: on a store whose clock reads past 2^48 - 1 ms, the last
+millisecond an id holds, its ids carry that millisecond and its records keep the store's reading. The core's unit
+cases run the suite at 2^48 - 1 ms, 2^48 ms and `u64::MAX`, and on a scripted clock that goes back once at the
+mint's reading and once at the second pass's opening.
+
 ### Port traits are synchronous and object-safe
 
 Every port is `pub trait <Name>: Send + Sync` with `&self` methods, no generic parameter and no associated
@@ -616,6 +786,14 @@ the library.
 | `cost_per_accepted_report` | usd, lower | decision 12 of the specification; `BUDGETS` in `crates/tod/src/lib.rs` holds it |
 
 A budget is an estimate from the build plan, so every reading of these targets is a budget and is reported as
-one. The ticket that builds a measure's path names the budget it replaces and makes a measurement that is no
-worse than that budget an acceptance line. A budget only tightens: a change may raise a higher-is-better budget
-or lower a lower-is-better one, and no entry here moves a budget the other way.
+one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
+than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would
+loosen one is a new entry here that names this one.
+
+### No entry loosens a budget
+
+This entry replaces the last sentence of "Bench targets print budgets, and a budget only tightens", which let a
+new entry loosen a budget. A budget only tightens: a change may raise a higher-is-better budget or lower a
+lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
+each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
+measurement above a budget goes to the campaign's lead.

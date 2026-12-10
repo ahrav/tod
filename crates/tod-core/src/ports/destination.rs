@@ -183,7 +183,7 @@ pub fn conformance(
         Serves::Finding(SubjectId::mint(at, draw(2)).expect("time 0 lies inside the id range"));
     let operation = |kind: &str, task: TaskId, payload: &[u8]| {
         let kind = EffectKind::new(kind).expect("a valid label");
-        let id = OperationId::derive(compartment, serves, &kind, to);
+        let id = OperationId::derive(compartment, task, serves, &kind, to);
         let hash = ContentHash::of(payload);
         let mut operation = Operation::new(id, task, hash, to.clone(), scope, compartment, at);
         operation.state = OperationState::Dispatched;
