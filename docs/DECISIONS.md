@@ -1034,15 +1034,22 @@ specification, and none asks more of a kernel than decision 8 does.
   stored row names, and assert that the row names the step's task. A row under another task fails at the cut
   rather than reading as absent. Each cut also reads every stored operation before it judges a step: each stands
   at the destination of an effect step and names that step's task, and each such destination holds at most one,
-  so a row stored at another destination, or a second row at one, fails at the cut.
+  so a row stored at another destination, or a second row at one, fails at the cut. At the two-workers cut the
+  operation of each handled effect step names the hash of that step's own bytes, so a row that holds another
+  step's bytes fails at the cut even where a later commit puts the right hash back.
 - In the one-task cases of I2, `kill_around_accept_never_duplicates` and `late_receipt_settles_after_cancel`,
   each read of the operations takes every stored operation and asserts first that each names the case's one task,
-  so a row under another task fails where it is read rather than reading as absent.
+  so a row under another task fails where it is read rather than reading as absent. At each kill cut of
+  `kill_around_accept_never_duplicates` the first attempt's one operation names the first destination, the case's
+  compartment and the hash of the first wording, before any successor runs.
 - Every cut of the Dispatched sweep of `late_receipt_settles_after_cancel` is judged before the case picks its
   branch: every stored operation names the task, which holds at most one operation at each of the two requested
   destinations and none elsewhere; an absent or `Intended` first operation has no write; a `Dispatched` or
   `Confirmed` one has at most one write, under its id and in the first wording, and the receipt its state calls
-  for; `Unknown` and `Failed` fail; and a second operation is `Intended` with no receipt.
+  for; `Unknown` and `Failed` fail; and a second operation is `Intended` with no receipt. Each operation present
+  names the case's compartment and the hash of the wording requested at its destination, and a second operation
+  stands only beside the first, so an intent stored at the wrong destination or in the wrong wording fails at
+  the cut even where a later commit corrects it.
 - After the completions' intake and after each settlement and dispatch of the two-workers case, each effect
   step's destination holds exactly the sends of that step's own dispatch, so a verb that delivers another step's
   operation early fails at the verb that sent it.

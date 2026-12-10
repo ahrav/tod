@@ -1812,6 +1812,15 @@ mod invariant {
             let [record] = &records[..] else {
                 panic!("{run}: the first attempt left the operations {records:?}");
             };
+            assert_eq!(
+                (&record.destination, record.compartment, record.payload_hash),
+                (
+                    &destination(0),
+                    fx.compartment,
+                    ContentHash::of(FIRST_WORDING)
+                ),
+                "{run}: the first attempt's operation names the first destination, the case's compartment and the first wording"
+            );
             let writes = fx.base.destination().writes(&destination(0));
             for write in &writes {
                 assert_eq!(
@@ -2084,6 +2093,20 @@ mod invariant {
                     operations.len(),
                     usize::from(sent.is_some()) + usize::from(second.is_some()),
                     "{run}: the task's operations stand at the two requested destinations: {operations:?}"
+                );
+                for (held, to, wording) in [(&sent, 0, FIRST_WORDING), (&second, 1, NEW_WORDING)] {
+                    if let Some(held) = held {
+                        assert_eq!(
+                            (held.compartment, held.payload_hash),
+                            (fx.compartment, ContentHash::of(wording)),
+                            "{run}: the operation at {} names the case's compartment and its requested wording",
+                            DESTINATIONS[to]
+                        );
+                    }
+                }
+                assert!(
+                    sent.is_some() || second.is_none(),
+                    "{run}: the second operation stands only after the first: {operations:?}"
                 );
                 let state = sent.as_ref().map(|operation| operation.state);
                 match &sent {
@@ -2464,7 +2487,7 @@ mod invariant {
                             fx.stands(operation, OperationState::Confirmed, &what);
                         }
                     };
-                    for n in 0..steps {
+                    for (n, &wait_step) in waits.iter().enumerate() {
                         let handled = fx.event(event_of(n)).status == EventStatus::Handled;
                         assert!(
                             handled || run.kill.is_some(),
@@ -2475,6 +2498,13 @@ mod invariant {
                             continued(n),
                             "{run}: step {n}'s event is handled exactly when its continuation exists"
                         );
+                        if handled && !wait_step {
+                            assert_eq!(
+                                fx.operation_at(task, n).payload_hash,
+                                ContentHash::of(&work(n)),
+                                "{run}: at the cut, step {n}'s operation names the hash of its own bytes"
+                            );
+                        }
                     }
                     let held = fx.task(task);
                     let next = fx.worker();
