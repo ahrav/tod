@@ -844,39 +844,64 @@ specification, and none asks more of a kernel than decision 8 does.
 ### How the cases of I3, I4 and I5 build their fixtures
 
 The ten cases of part two reuse part one's helpers and add builders for scope chains, facts, notes and delegated
-tasks, each a store commit through the setup handle. Each choice below reads a rule of decision 8 or a fixture
-condition of the ticket, so none asks more of a kernel than the specification does.
+tasks; each record a builder makes is one store commit through the setup handle. Each choice below reads a rule of
+decision 8 or a fixture condition of the ticket, so none asks more of a kernel than the specification does.
 
-- **I3.** "Readable before registration" means two reads: the observer reads the completion `Pending`, and the
-  task's own `read` of it is admitted. A `settle_wait` before registration returns `NotRegistered`, and the case
-  still reads the completion `Pending` before registration, as decision 11's row and I3's statement require;
-  OQ2's open status is that of a completion that arrives after a settlement or races a registration, which no
-  case asserts. `first_settlement_wins` holds its six orders in one table with the state the first settlement
-  stores, puts the store's clock exactly at the deadline or past it, and compares the wait's record and store
-  version after each later attempt. In `takeover_settles_same_wait_once` the successor finds the wait by a scan
-  of its own store handle, which must match the observer's, reads it through its own kernel, settles it, and then
-  settles it again with the same completion and registers it again. The settled wait's record and store version
-  hold across the successor's claim and both later calls.
+- **I3.** "Readable before registration" means two reads: the observer reads the completion `Pending` and
+  unbound, and the task's own `read` of it is admitted. Before registration `bind` returns no task for it, since
+  an event with a correlation id never starts one; after registration `bind` returns the wait's task. In the
+  "before" variants two completions of other correlation ids are taken in beside the matching one, and the
+  registration leaves both as they were. On a drawn half of the seeds the registration is a `commit_step` that
+  carries the wait and ends `Continue`, since a park needs an open wait. Every check of a wait also compares its
+  deadline with the one the fixture requested. OQ2 leaves open what happens to a completion that a racing
+  registration left pending, and in which status a completion ends that settles no wait; no case asserts either.
+  In the "settled before registration" variant the completion's `settle_wait` returns `NotRegistered` and settles
+  no wait, the case reads it `Pending` before registration as decision 11's row requires, and the completion
+  settles the wait at registration, where the case asserts `Handled`. `first_settlement_wins` holds its six
+  orders in one table with the state the first settlement stores, puts the store's clock exactly at the deadline
+  or past it, and compares the wait's record and store version after each later attempt; a second task's open
+  wait keeps its record and store version across every attempt. In `takeover_settles_same_wait_once` the
+  successor finds the wait by a scan of its own store handle, which must match the observer's, reads it through
+  its own kernel and settles it. Where it claims first, the open wait's record and store version hold across the
+  claim; where it settles first, the settled wait's record and store version hold across the claim. It then
+  settles again with the same completion and registers again, with the requested deadline or a later one, by
+  `register_wait` or on a drawn half of the seeds by a step. Each repeated `settle_wait` and `register_wait`
+  leaves every record and store version as it was; across the step, which commits the task, the wait's record
+  and store version hold.
 - **I4.** The fixture's root scope is granted the case's full authority by a commit that raises its goal version.
   A delegated scope stands in the fixture's compartment. The revoked fact and the control fact each stand in a
   compartment bounded by a root scope of its own; every other cited record stands in the fixture's compartment.
   Every narrowed authority is built from `Authority::empty()`. The direct case's actor sits three delegations
   below the root, and its three bystanders stand in scopes under levels 0 to 2, beside the next level down; a
   table in the file gives which of them reads after each level's narrowing. In the delegated case every task of
-  the chain reads the fact, and every task at or below the narrowed scope is denied. A note chain cites a drawn
-  number of records and then the next note; the note that cites the fact and every note above it are denied, the
-  notes below it still read, and the control chain has the same shape with its fact in a kept compartment. A
-  denied publish leaves the operation's record and its store version as they were, since decision 8 checks the
-  publish set before the dispatch mark. Where the actor's own scope is narrowed, the second task is the actor's
-  delegator in the parent scope, which serves the same finding in the same compartment.
-- **I5.** An `intake_health` answer is judged by its six fields. The burst's first intake call takes at most half
-  of the bundles, so at least two calls store events at two store times, and the drain binds, claims and finishes
-  each event's task with nothing open. The quiet case ends its stop with an empty good check that reads `Quiet`
-  again. The unreadable case stores a first batch by a good check, so every health reading after it counts those
-  events as pending.
-- **Later rules.** No claim has an untrusted origin; no task made by `intake` and `bind` dispatches after a read
-  of another compartment; and no assertion compares a commit count, a record count or the records of a kind
-  across a `read`, so a `read` that commits in a later package leaves every case's result as it is.
+  the chain reads the fact, and every task at or below the narrowed scope is denied. In a note chain each note
+  cites a drawn number of records, and a note that has a next note cites it at a drawn position among them; on a
+  drawn half of the seeds with two or more hops, the first note also cites a second note in place of one record,
+  which cites one claim of the reader's compartment. The note that cites the fact and every note above it are
+  denied, the notes below it still read, and the control chain has the same shape with its fact in a kept
+  compartment. A denied publish leaves the operation's record and its store version as they were, since decision
+  8 checks the publish set before the dispatch mark. Where the actor's own scope is narrowed, the second task is
+  the actor's delegator in the parent scope, which serves the same finding in the same compartment, and its
+  request moves the intended operation to its own task, scope and bytes.
+- **I5.** An `intake_health` answer is judged by its six fields, the whole stored failure beside its time, and
+  the observer's snapshot, which the call leaves as it was. The burst's first intake call takes at most half of
+  the bundles, so at least two calls store events at two store times. Each distinct bundle's event holds the
+  pushed bytes in the blob store. The drain takes the bundles in their own order: every bundle but the last,
+  whose first push lies past the first call's limit, then a `Busy` reading with one pending event at the store
+  time of the call that stored it, then the last. The quiet case registers a second source with one pending event
+  of its own, reads the fixture's source before any check at the bound from the cursor's creation and one
+  millisecond past it, and ends its stop with an empty good check that reads `Quiet` again. The unreadable case
+  stores a first batch by a good check, so every health reading after it counts those events as pending, and
+  each failed read leaves the stored events and their store versions as they were.
+- **Later rules.** Invariant 7 (the owner's addition of 2026-12-09, whose tests the next increment writes, #23)
+  refuses a dispatch to `Confirmed` by a task that holds a bound event after it read a record of another
+  compartment, and a read across scopes of a claim of untrusted origin or of a note whose chain reaches one. The
+  rule names tasks made by `intake` and `bind`, so every claim of the file has a trusted origin and no such task
+  that dispatches reads a record of another compartment. A later package, not yet assigned, makes
+  `read` commit a record of what a task was served; so no assertion compares a commit count, a record count or
+  the records of a kind across a `read`. Across reads the cases compare only named records with their store
+  versions, among them the delegated task's own scope, so a `read` that commits records no case names leaves
+  every case's result as it is.
 
 ### A new gate starts in observe mode
 
