@@ -2272,8 +2272,17 @@ mod acceptance {
             #[test]
             fn two_processes_build_one_compartment() {
                 const CASE: &str = "two_processes_build_one_compartment";
+                /// For each pair of racers, the second starts its put this long after the release.
+                /// A file published over a name loses rows that the case sees only where the second
+                /// builder publishes after the first opened its file, so the pairs spread that moment.
+                const STAGGERS: [Duration; 4] = [
+                    Duration::ZERO,
+                    Duration::from_millis(1),
+                    Duration::from_millis(2),
+                    Duration::from_millis(4),
+                ];
                 let mut draws = Draws::new(10);
-                let [home] = draws.compartments::<1>();
+                let homes = draws.compartments::<4>();
                 let count = draws.within(1, 4);
                 let shared: Vec<Vec<u8>> = (0..count)
                     .map(|_| {
@@ -2284,33 +2293,39 @@ mod acceptance {
                 let own = [draws.bytes(MIB), draws.bytes(MIB)];
                 let root = case_dir(CASE).join("root");
                 if let Some(role) = role() {
-                    let index: usize = role
+                    let (pair, index) = role
                         .strip_prefix("race:")
-                        .and_then(|index| index.parse().ok())
+                        .and_then(|role| role.split_once(':'))
                         .expect("a race role");
+                    let pair: usize = pair.parse().expect("a pair's number");
+                    let index: usize = index.parse().expect("a racer's number");
                     let store = open(&root);
                     report("ready");
                     std::io::stdin()
                         .read_to_end(&mut Vec::new())
                         .expect("wait for the release");
+                    if index == 1 {
+                        thread::sleep(STAGGERS[pair]);
+                    }
                     for bytes in [&own[index]].into_iter().chain(&shared) {
-                        assert_eq!(store.put(home, bytes), Ok(hash_of(bytes)));
+                        assert_eq!(store.put(homes[pair], bytes), Ok(hash_of(bytes)));
                     }
                     return;
                 }
                 let dir = fresh_case(CASE);
                 drop(create(&root));
                 let (release, signal) = std::io::pipe().expect("make the release pipe");
-                let mut children: Vec<Running> = (0..2)
-                    .map(|index| {
+                let mut children: Vec<Running> = (0..STAGGERS.len() * 2)
+                    .map(|racer| {
                         let stdin = release.try_clone().expect("share the release pipe");
-                        Running::start(CASE, &format!("race:{index}"), Stdio::from(stdin))
+                        let role = format!("race:{}:{}", racer / 2, racer % 2);
+                        Running::start(CASE, &role, Stdio::from(stdin))
                     })
                     .collect();
                 drop(release);
                 let protocols: Vec<Protocol> = children.iter_mut().map(Running::protocol).collect();
-                for (index, protocol) in protocols.iter().enumerate() {
-                    protocol.expect("ready", &format!("racer {index}"));
+                for (racer, protocol) in protocols.iter().enumerate() {
+                    protocol.expect("ready", &format!("racer {racer}"));
                 }
                 drop(signal);
                 for (child, protocol) in children.iter_mut().zip(protocols) {
@@ -2318,14 +2333,24 @@ mod acceptance {
                     protocol.finish();
                     assert!(status.success(), "{}: the racer succeeds", child.what);
                 }
-                assert_eq!(rows(&root, home), model_rows(own.iter().chain(&shared)));
+                let expected = model_rows(own.iter().chain(&shared));
+                let lost: Vec<usize> = (0..homes.len())
+                    .filter(|&pair| rows(&root, homes[pair]) != expected)
+                    .collect();
+                assert!(
+                    lost.is_empty(),
+                    "the rows are the distinct pairs of both processes; the pairs {lost:?} differ"
+                );
                 let store = open(&root);
-                for bytes in own.iter().chain(&shared) {
-                    assert_eq!(store.get(home, &hash_of(bytes)), Ok(Some(bytes.clone())));
+                for home in homes {
+                    for bytes in own.iter().chain(&shared) {
+                        assert_eq!(store.get(home, &hash_of(bytes)), Ok(Some(bytes.clone())));
+                    }
                 }
                 drop(store);
                 let found: Vec<String> = files(&root).into_iter().map(|entry| entry.name).collect();
-                let mut names = vec![MARKER.to_owned(), name_of(home)];
+                let mut names: Vec<String> = homes.iter().map(|&home| name_of(home)).collect();
+                names.push(MARKER.to_owned());
                 names.sort();
                 assert_eq!(found, names, "each builder removed its private name");
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
