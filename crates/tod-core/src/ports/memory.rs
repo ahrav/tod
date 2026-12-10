@@ -50,9 +50,11 @@ impl Memory for InMemoryMemory {
 }
 
 /// The suite panics at the first broken rule. It remembers only claims whose ids and compartments it mints from
-/// `run`, each from its own draw, so a caller over a shared memory passes a fresh `run` for each call. The first
-/// claim's scope differs from the scope that bounds its compartment, as a delegated task's does, and its fields
-/// all differ from what `Claim::new` gives. A second claim about the same subject stands in another compartment.
+/// `run`, each from its own draw, so a caller over a shared memory passes a fresh `run` for each call. Each claim's
+/// scope differs from the scope that bounds its compartment, as a delegated task's does, and each has an
+/// untrusted origin, two evidence references out of their sorted order and a state other than `Claimed`. Two
+/// claims about one subject share a compartment, and a third stands in another; the suite compares results as
+/// sets sorted by claim id, since the trait promises no order.
 pub fn conformance(memory: &dyn Memory, run: u64) {
     let at = Timestamp::from_millis(0);
     let draw = u128::from(run) << 16;
@@ -60,38 +62,46 @@ pub fn conformance(memory: &dyn Memory, run: u64) {
     let [home, other, delegated, moved] =
         [1, 2, 3, 4].map(|n| ScopeId::mint(at, draw | n).expect(mint));
     let [subject, unrelated] = [5, 6].map(|n| SubjectId::mint(at, draw | n).expect(mint));
-    let claim = |id: u128, compartment: ScopeId, text: &str| {
-        let text = format!("{text} {run:x}");
+    let [kept_id, sibling_id, peer_id] =
+        [7, 8, 9].map(|n| ClaimId::mint(at, draw | n).expect(mint));
+    let origin = RunId::mint(at, draw | 10).expect(mint);
+    let event = EventId::mint(at, draw | 11).expect(mint);
+    let claim = |id: ClaimId, compartment: ScopeId, text: &str, state: ClaimState| {
         let mut claim = Claim::new(
-            ClaimId::mint(at, draw | id).expect(mint),
+            id,
             subject,
-            Statement::new(&text).expect("a valid statement"),
-            RunId::mint(at, draw | 9).expect(mint),
+            Statement::new(text).expect("a valid statement"),
+            origin,
             true,
             delegated,
             CompartmentId::of(compartment),
             at,
         );
         claim.evidence = vec![
-            EvidenceRef::Event(EventId::mint(at, draw | 10).expect(mint)),
             EvidenceRef::Blob(ContentHash::of(text.as_bytes())),
+            EvidenceRef::Event(event),
         ];
-        claim.state = ClaimState::Verified;
+        claim.state = state;
         claim
     };
-    let (kept, peer) = (claim(7, home, "kept claim"), claim(8, other, "peer claim"));
-    for remembered in [&kept, &peer] {
-        assert_eq!(memory.remember(remembered), Ok(()), "remember answers");
-    }
+    let remember = |claim: &Claim| assert_eq!(memory.remember(claim), Ok(()), "remember answers");
     let recalled = |compartment: ScopeId, about| {
-        memory
+        let mut claims = memory
             .recall(CompartmentId::of(compartment), about)
-            .expect("recall answers")
+            .expect("recall answers");
+        claims.sort_by_key(|claim| claim.id);
+        claims
     };
+    let kept = claim(kept_id, home, "kept claim", ClaimState::Verified);
+    let sibling = claim(sibling_id, home, "sibling claim", ClaimState::Verified);
+    let peer = claim(peer_id, other, "peer claim", ClaimState::Verified);
+    for remembered in [&kept, &sibling, &peer] {
+        remember(remembered);
+    }
     assert_eq!(
         recalled(home, subject),
-        vec![kept.clone()],
-        "a remembered claim is recalled for its subject in its compartment"
+        vec![kept.clone(), sibling.clone()],
+        "the remembered claims are recalled for their subject in their compartment"
     );
     assert_eq!(
         recalled(other, subject),
@@ -108,18 +118,24 @@ pub fn conformance(memory: &dyn Memory, run: u64) {
         Vec::new(),
         "a claim is not recalled for another subject"
     );
-    let mut replacement = claim(7, moved, "replacing claim");
-    replacement.state = ClaimState::Disputed;
-    assert_eq!(memory.remember(&replacement), Ok(()), "remember answers");
+    let revised = claim(kept.id, home, "revised claim", ClaimState::Disputed);
+    remember(&revised);
     assert_eq!(
         recalled(home, subject),
-        Vec::new(),
-        "a replaced claim leaves its old compartment"
+        vec![revised, sibling.clone()],
+        "remembering a claim's id again replaces the claim in place"
+    );
+    let replacement = claim(kept.id, moved, "moved claim", ClaimState::Disputed);
+    remember(&replacement);
+    assert_eq!(
+        recalled(home, subject),
+        vec![sibling],
+        "a moved claim leaves its old compartment"
     );
     assert_eq!(
         recalled(moved, subject),
         vec![replacement],
-        "the replacing claim is recalled whole"
+        "the moved claim is recalled whole"
     );
     assert_eq!(
         recalled(other, subject),

@@ -11,7 +11,9 @@ use crate::records::TaskId;
 
 pub trait WorkQueue: Send + Sync {
     /// `next` takes one queued task off the queue, or gives `None` when none is queued. The answer is a hint:
-    /// the claim, through the record store, decides who works on the task.
+    /// the claim, through the record store, decides who works on the task. After `OutcomeUnknown` a task may or
+    /// may not have left the queue with no caller holding its id; the record store, not the queue, keeps the
+    /// tasks that still wait.
     fn next(&self) -> Result<Option<TaskId>, PortError>;
 }
 

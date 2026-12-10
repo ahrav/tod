@@ -9,9 +9,10 @@ use std::sync::{Mutex, PoisonError};
 use crate::port_error::PortError;
 use crate::records::ScopeId;
 
-/// A secret's bytes. `Debug` shows no byte of them. Equality compares the bytes in time that depends on them
-/// and serves suites and tests; code that compares a secret with outside input uses a comparison whose time
-/// depends on neither value's bytes.
+/// A secret's bytes. `Debug` shows no byte of them. Equality compares the bytes in time that depends on them and
+/// serves suites and tests alone: no code compares a secret with outside input through `==`. The type has no other
+/// comparison yet; the first code that checks outside input against a secret adds one whose time depends on
+/// neither value's bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Vec<u8>);
 
@@ -64,6 +65,7 @@ pub fn conformance(
     secret: &Secret,
     other: ScopeId,
 ) {
+    assert_ne!(name, unset, "the caller passes two distinct names");
     assert_eq!(
         secrets.get(scope, name),
         Ok(Some(secret.clone())),

@@ -1,5 +1,5 @@
 //! `Sandbox` submits a command to an isolated environment under the correlation id of the wait that its result
-//! settles, and a repeat under that id runs nothing.
+//! settles; `Submitted` states the repeat rule.
 //!
 //! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 

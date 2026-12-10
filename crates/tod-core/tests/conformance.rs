@@ -69,6 +69,11 @@ mod conformance {
             let [a, b, c, d] = [1, 2, 3, 4].map(|n| {
                 TaskId::mint(Timestamp::from_millis(5), n).expect("a time inside the id range")
             });
+            assert_eq!(
+                compute.release(Instance::new(u64::MAX)),
+                Ok(()),
+                "release answers Ok for a handle never provisioned"
+            );
             let first = compute.provision(a, until).expect("provision answers");
             assert_eq!(first, Instance::new(1), "handles are numbered from 1");
             assert_eq!(compute.release(first), Ok(()), "release answers");
@@ -623,7 +628,7 @@ mod conformance {
             let mint = "a time inside the id range";
             let scope = ScopeId::mint(at, 1).expect(mint);
             let subject = SubjectId::mint(at, 1).expect(mint);
-            let claims = [9, 3].map(|n| {
+            let claims = [9, 3, 5].map(|n| {
                 Claim::new(
                     ClaimId::mint(at, n).expect(mint),
                     subject,
@@ -638,10 +643,10 @@ mod conformance {
             for claim in &claims {
                 assert_eq!(memory.remember(claim), Ok(()), "remember answers");
             }
-            let [later, earlier] = claims;
+            let [nine, three, five] = claims;
             assert_eq!(
                 memory.recall(CompartmentId::of(scope), subject),
-                Ok(vec![earlier, later]),
+                Ok(vec![three, five, nine]),
                 "claims are recalled in id order"
             );
         }
@@ -1024,12 +1029,34 @@ mod conformance {
 
     mod router {
         use tod_core::ports::router::{InMemoryRouter, conformance};
+        use tod_core::records::{
+            CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
+            EventKind, ScopeId, SourceId, SubjectId, TaskId, Timestamp,
+        };
 
         #[test]
         fn in_memory() {
             let router = InMemoryRouter;
-            conformance(&router, 1);
-            conformance(&router, 2);
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let scope = ScopeId::mint(at, 1).expect(mint);
+            let delivery = DeliveryId::new(
+                SourceId::new("conformance").expect("a valid source"),
+                DeliveryKey::new("router-1").expect("a valid key"),
+            );
+            let mut unbound = Event::new(
+                EventId::mint(at, 1).expect(mint),
+                delivery,
+                EventKind::new("conformance").expect("a valid label"),
+                ContentHash::of(b"router event"),
+                scope,
+                CompartmentId::of(scope),
+                at,
+            );
+            unbound.subjects.push(SubjectId::mint(at, 1).expect(mint));
+            let task = TaskId::mint(at, 1).expect(mint);
+            let correlation = CorrelationId::mint(at, 1).expect(mint);
+            conformance(&router, &unbound, task, correlation);
         }
     }
 
@@ -1071,15 +1098,15 @@ mod conformance {
             let at = Timestamp::from_millis(5);
             let mint = "a time inside the id range";
             let compartment = CompartmentId::of(ScopeId::mint(at, 1).expect(mint));
-            let [later, earlier] =
-                [9, 3].map(|n| Key::Subject(SubjectId::mint(at, n).expect(mint)));
-            for key in [&later, &earlier] {
+            let [nine, three, five] =
+                [9, 3, 5].map(|n| Key::Subject(SubjectId::mint(at, n).expect(mint)));
+            for key in [&nine, &three, &five] {
                 let indexed = search.index(compartment, key.clone(), "an ordered text");
                 assert_eq!(indexed, Ok(()), "index answers");
             }
             assert_eq!(
                 search.query(compartment, "ordered", 8),
-                Ok(vec![earlier, later]),
+                Ok(vec![three, five, nine]),
                 "a query gives keys in key order"
             );
         }
@@ -1097,12 +1124,15 @@ mod conformance {
                 [1, 2, 3].map(|n| ScopeId::mint(at, n).expect("a time inside the id range"));
             let secret = Secret::new(b"s3cret\0".to_vec());
             let peer = Secret::new(b"s3cret\0 of a third scope".to_vec());
+            let backup = Secret::new(b"backup bytes".to_vec());
             secrets.set(scope, "token", Secret::new(b"first".to_vec()));
+            secrets.set(scope, "backup", backup.clone());
             secrets.set(scope, "token", secret.clone());
             secrets.set(third, "token", peer.clone());
             secrets.set(other, "other-token", Secret::new(b"other".to_vec()));
             conformance(&secrets, scope, ["token", "other-token"], &secret, other);
             conformance(&secrets, third, ["token", "other-token"], &peer, other);
+            conformance(&secrets, scope, ["backup", "other-token"], &backup, other);
             assert_eq!(
                 format!("{secret:?}"),
                 "Secret(..)",
@@ -1120,14 +1150,14 @@ mod conformance {
             let engine = InMemoryTaskEngine::default();
             let at = Timestamp::from_millis(5);
             let mint = "a time inside the id range";
-            let [first, second, third] = [1, 2, 3].map(|n| TaskId::mint(at, n).expect(mint));
-            conformance(&engine, first, 1);
-            conformance(&engine, second, 2);
+            let [a, b, c, d, third] = [1, 2, 3, 4, 5].map(|n| TaskId::mint(at, n).expect(mint));
+            conformance(&engine, [a, b], 1);
+            conformance(&engine, [c, d], 2);
             let worker = WorkerId::mint(at, 1).expect(mint);
             for _ in 0..2 {
                 assert_eq!(
                     engine.claim(third, worker),
-                    Ok(FencingToken::new(1)),
+                    Ok(Some(FencingToken::new(1).expect("a valid token"))),
                     "the holder's claims return token 1"
                 );
             }

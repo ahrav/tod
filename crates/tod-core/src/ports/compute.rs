@@ -8,7 +8,7 @@ use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{TaskId, Timestamp};
 
 /// The handle of one provisioned instance.
-#[must_use = "an instance runs until it is released or its time ends"]
+#[must_use = "a provisioned instance stays held until it is released"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Instance(u64);
 
@@ -21,10 +21,12 @@ impl Instance {
 
 pub trait Compute: Send + Sync {
     /// `provision` starts an instance that `owner` holds until `until` and returns its handle. The handle names
-    /// no other instance the adapter has provisioned, live or ended, so a late release never ends another one.
+    /// no other instance provisioned through the same backend, live or ended, across adapter values and restarts
+    /// that accept its handles, so a late release never ends another instance.
     ///
-    /// Each call starts a new instance. After `OutcomeUnknown` an instance may stand whose handle the caller
-    /// lacks; a repeat of the call starts a second one.
+    /// Each call starts a new instance. After `OutcomeUnknown` an instance may or may not stand, and the caller
+    /// lacks its handle; a repeat of the call may start a second one, so the caller reconciles outside the port
+    /// before it provisions for the same purpose again.
     fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError>;
 
     /// `release` ends `instance`. Releasing an instance that has ended answers `Ok(())` and changes nothing.
@@ -32,8 +34,8 @@ pub trait Compute: Send + Sync {
 }
 
 /// Numbers its instances from 1 in the order of provisioning and reuses no handle; once every `u64` handle is
-/// used, `provision` refuses with `Refused`. It keeps no live set: `release` answers `Ok(())` for every handle,
-/// one it never provisioned included.
+/// used, `provision` refuses with `Refused`. Each value is its own backend and numbers independently. It keeps no
+/// live set: `release` answers `Ok(())` for every handle, one it never provisioned included.
 #[derive(Debug, Default)]
 pub struct InMemoryCompute {
     last_handle: Mutex<u64>,
@@ -56,39 +58,57 @@ impl Compute for InMemoryCompute {
     }
 }
 
-/// The instances the suite holds; dropping it, on a broken rule too, releases each one still held.
+/// The instances the suite holds and every handle it was given. Dropping it, on a broken rule too, attempts once
+/// to release each instance still held; a release that panics there is contained, so the rest are attempted and
+/// the broken rule stays the reported failure.
 struct Held<'a> {
     compute: &'a dyn Compute,
     live: Vec<Instance>,
+    issued: Vec<Instance>,
 }
 
 impl Held<'_> {
+    /// Provisions an instance and checks that its handle names no instance issued earlier in this run.
     fn provision(&mut self, owner: TaskId, until: Timestamp) -> Instance {
         let instance = self
             .compute
             .provision(owner, until)
             .expect("provision answers");
         self.live.push(instance);
+        assert!(
+            !self.issued.contains(&instance),
+            "two live instances have distinct handles, and a new instance takes no ended instance's handle"
+        );
+        self.issued.push(instance);
         instance
     }
 
+    /// Releases a held instance; on an error the instance stays held, so the drop attempts it again.
     fn release(&mut self, instance: Instance) {
         self.live.retain(|held| *held != instance);
-        assert_eq!(self.compute.release(instance), Ok(()), "release answers");
+        let released = self.compute.release(instance);
+        if released.is_err() {
+            self.live.push(instance);
+        }
+        assert_eq!(released, Ok(()), "release answers");
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         for instance in self.live.drain(..) {
-            let _ = self.compute.release(instance);
+            let release = || self.compute.release(instance);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(release));
         }
     }
 }
 
-/// The suite panics at the first broken rule, and releases every instance it provisioned first. `owners` are two
-/// distinct tasks and `until` a time the adapter accepts. It holds at most two instances at once: two for the
-/// first owner, then, after one is released, one for the second owner.
+/// The suite panics at the first broken rule, and first attempts to release every instance it holds. `owners`
+/// are two distinct tasks and `until` a time the adapter accepts that stays ahead of the backend's clock while
+/// the suite runs. It holds at most two instances at once. The first owner gets two live instances; after one is
+/// released, twice, the first owner gets a third while the second lives, then the second owner gets a fourth;
+/// after every instance is released, a fifth. Each new handle must differ from every handle of the run. The
+/// suite checks handles and release answers; it observes no instance's liveness.
 pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp) {
     assert_ne!(
         owners[0], owners[1],
@@ -97,21 +117,21 @@ pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp)
     let mut held = Held {
         compute,
         live: Vec::new(),
+        issued: Vec::new(),
     };
     let first = held.provision(owners[0], until);
     let second = held.provision(owners[0], until);
-    assert_ne!(first, second, "two live instances have distinct handles");
     held.release(first);
     assert_eq!(
         compute.release(first),
         Ok(()),
         "releasing an instance that has ended answers Ok"
     );
-    let third = held.provision(owners[1], until);
-    assert!(
-        third != first && third != second,
-        "a new instance of another owner takes the handle of no live or ended instance"
-    );
+    let third = held.provision(owners[0], until);
     held.release(second);
+    let fourth = held.provision(owners[1], until);
     held.release(third);
+    held.release(fourth);
+    let fifth = held.provision(owners[1], until);
+    held.release(fifth);
 }

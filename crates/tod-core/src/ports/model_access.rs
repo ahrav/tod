@@ -1,5 +1,5 @@
-//! `ModelAccess` submits a request to a model under the correlation id of the wait that its answer settles, and
-//! a repeat under that id sends nothing.
+//! `ModelAccess` submits a request to a model under the correlation id of the wait that its answer settles;
+//! `Submitted` states the repeat rule.
 //!
 //! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
