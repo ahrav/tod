@@ -4430,11 +4430,11 @@ mod invariant {
             );
         }
 
-        /// `BeforeIntake` holds the event rows with their store versions and the delivery keys through
-        /// `source`'s stored cursor position before `intake`.
+        /// `BeforeIntake` holds the event rows with their store versions, `source`'s stored cursor and the
+        /// delivery keys through that cursor's position before `intake`.
         struct BeforeIntake {
             rows: Vec<(Record, u64)>,
-            position: Position,
+            cursor: SourceCursor,
             keys: Vec<DeliveryKey>,
         }
 
@@ -4453,13 +4453,14 @@ mod invariant {
             let cursor = cursor_of(fx, source);
             BeforeIntake {
                 rows: fx.rows(RecordKind::Event),
-                position: cursor.position,
                 keys: fx.base.intake().delivered_through(source, cursor.position),
+                cursor,
             }
         }
 
-        /// `pushed` holds the positions the fixture's pushes of `source` returned, in push order, so the fixture
-        /// supplies the endpoint each call is judged against.
+        /// `pushed` lists `source`'s push positions in order. The last position of the consumed prefix is the
+        /// call's expected endpoint. The call keeps every cursor field except `position` (the endpoint),
+        /// `checked_at` (the store's time) and `last_failure` (cleared).
         #[track_caller]
         fn intake_once(
             fx: &Fixture,
@@ -4472,10 +4473,10 @@ mod invariant {
                 .chain(pushed.iter().copied())
                 .collect();
             let before = before_intake(fx, source);
-            let Some(from) = prefixes.iter().position(|&at| at == before.position) else {
+            let Some(from) = prefixes.iter().position(|&at| at == before.cursor.position) else {
                 panic!(
                     "{run}: before {call} the stored position {:?} ends no prefix of the pushes {pushed:?}",
-                    before.position
+                    before.cursor.position
                 );
             };
             let outcome = run.call(call, fx.host.intake(source, max)).ok();
@@ -4495,23 +4496,33 @@ mod invariant {
                 (endpoint, endpoint, endpoint),
                 "{run}: {call} returns, stores and acknowledges the position of the fixture's push that ends the consumed prefix"
             );
+            let mut kept = before.cursor.clone();
+            kept.position = endpoint;
+            kept.checked_at = Some(fx.store_now());
+            kept.last_failure = None;
+            assert_eq!(
+                cursor_of(fx, source),
+                kept,
+                "{run}: {call} keeps the source's registration and stores its good check at the store's time"
+            );
             stored_new_events(fx, source, &before, (&outcome.stored[..], endpoint), call);
             outcome
         }
 
+        /// A refused call keeps every cursor field except `last_failure`, and acknowledges the stored position.
         #[track_caller]
         fn intake_refused(fx: &Fixture, source: &SourceId, call: &str) {
             let run = fx.run;
-            let position = cursor_of(fx, source).position;
+            let before = cursor_of(fx, source);
             run.call(call, fx.host.intake(source, COMMIT_BOUND))
                 .refused(KernelError::SourceUnreadable);
+            let after = cursor_of(fx, source);
+            let mut kept = before.clone();
+            kept.last_failure = after.last_failure.clone();
             assert_eq!(
-                (
-                    cursor_of(fx, source).position,
-                    fx.base.intake().acked(source)
-                ),
-                (position, position),
-                "{run}: {call} keeps the stored position and acknowledges it"
+                (&after, fx.base.intake().acked(source)),
+                (&kept, before.position),
+                "{run}: {call} keeps the source's registration, its stored position and its last good check, and acknowledges the position"
             );
         }
 
@@ -4550,8 +4561,8 @@ mod invariant {
 
         /// `stored_new_events` checks one `intake` call on `source` against `before`. Every earlier event row
         /// keeps its store version. The call adds one event for each delivery key that the consumed deliveries
-        /// hold for the first time, from `source` and at the store's current time, and `stored` names exactly
-        /// the added events.
+        /// hold for the first time, from `source` at the store's current time, each in the pre-call cursor's
+        /// scope and compartment, and `stored` names exactly the added events.
         #[track_caller]
         fn stored_new_events(
             fx: &Fixture,
@@ -4601,11 +4612,16 @@ mod invariant {
                 "{run}: {call} adds one event for each key the consumed deliveries hold for the first time"
             );
             let now = fx.store_now();
+            let placed = (before.cursor.scope, before.cursor.compartment);
             for event in added {
                 assert_eq!(
-                    (event.delivery_id.source(), event.created_at),
-                    (source, now),
-                    "{run}: {call} adds {event:?} from its source at the store's time"
+                    (
+                        event.delivery_id.source(),
+                        event.created_at,
+                        (event.scope, event.compartment)
+                    ),
+                    (source, now, placed),
+                    "{run}: {call} adds {event:?} from its source at the store's time, under its cursor's scope and compartment"
                 );
             }
         }
@@ -4673,13 +4689,13 @@ mod invariant {
             panic!("{run}: intake stored or skipped deliveries on each of {bound} calls");
         }
 
-        /// A second source, registered by a store commit at the store's current time, with one pending event
-        /// of its own taken in by the host. With `apart` the source stands in a scope and a compartment of its
-        /// own; without it, in the fixture's, so a health answer that counts by compartment counts its event.
+        /// Registers source `name` at the store's current time and takes in its one pending event, keyed
+        /// `{name}-0`, through the host. With `apart` the source gets a scope and a compartment of its own;
+        /// otherwise it takes the fixture's.
         #[track_caller]
-        fn peer_source(fx: &Fixture, apart: bool) -> (SourceId, Position) {
+        fn peer_source(fx: &Fixture, name: &str, apart: bool) -> (SourceId, Position) {
             let run = fx.run;
-            let peer = SourceId::new("nightly").expect("a valid source");
+            let peer = SourceId::new(name).expect("a valid source");
             let (scope, compartment) = if apart {
                 let place = fx.compartment_apart();
                 (place.scope, place.compartment)
@@ -4694,12 +4710,13 @@ mod invariant {
                 fx.store_now(),
             );
             fx.commit_new(Record::SourceCursor(cursor), "a second source");
-            let pushed = b"peer-0";
-            let arrival = arrival("peer-0", "build", vec![], pushed);
+            let key = format!("{name}-0");
+            let pushed = key.as_bytes();
+            let arrival = arrival(&key, "build", vec![], pushed);
             let position = fx.base.intake().push(&peer, arrival);
-            let call = "intake of the second source";
-            let outcome = intake_once(fx, (&peer, &[position]), COMMIT_BOUND, call);
-            let peer_event = fx.event_keyed("peer-0");
+            let call = format!("intake of the source {name}");
+            let outcome = intake_once(fx, (&peer, &[position]), COMMIT_BOUND, &call);
+            let peer_event = fx.event_keyed(&key);
             let blobs = fx.base.ports().blob_store;
             assert_eq!(
                 (
@@ -4950,7 +4967,7 @@ mod invariant {
             let run = Run::new(QUIET, seed, "quiet checks, then a stop past the bound");
             let fx = Fixture::new(run, skew);
             // Health reads count pending events only for the source being read, though both share a compartment.
-            peer_source(&fx, false);
+            peer_source(&fx, "nightly", false);
             let unchecked = |state: HealthState| Evidence {
                 state,
                 position: Position::START,
@@ -5129,9 +5146,11 @@ mod invariant {
             let run = Run::new(UNREADABLE, seed, "failed reads within the bound");
             let fx = Fixture::new(run, skew);
             let intake = fx.base.intake();
-            // A second source, in a scope and a compartment of its own, holds the store's oldest pending event,
-            // and later a failure of its own.
-            let (peer, peer_position) = peer_source(&fx, true);
+            // Source `nightly` shares the fixture's scope and compartment. It holds the store's oldest pending
+            // event and later its own failure; health readings report each source's own evidence. Source `weekly`
+            // has its own scope and compartment, where the store records its event.
+            let (peer, peer_position) = peer_source(&fx, "nightly", false);
+            peer_source(&fx, "weekly", true);
             let key = |batch: &str, n: usize| format!("{batch}-{n}");
             let mut position = Position::START;
             for n in 0..first {
@@ -5154,8 +5173,8 @@ mod invariant {
             let first_rows = fx.rows(RecordKind::Event);
             assert_eq!(
                 first_rows.len(),
-                first + 1,
-                "{run}: the store holds the first arrivals' events and the second source's event"
+                first + 2,
+                "{run}: the store holds the first arrivals' events and the other two sources' events"
             );
             let held = fx.events();
             for n in 0..first {
@@ -5238,7 +5257,7 @@ mod invariant {
             let recovered = fx.rows(RecordKind::Event);
             let kept = first_rows.iter().all(|row| recovered.contains(row));
             assert!(
-                kept && recovered.len() == first + 1 + second,
+                kept && recovered.len() == first + 2 + second,
                 "{run}: {call} adds the held-back events and leaves each earlier event at its store version"
             );
             let held = fx.events();
