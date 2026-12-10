@@ -836,22 +836,27 @@ tasks, each a store commit through the setup handle. Each choice below reads a r
 condition of the ticket, so none asks more of a kernel than the specification does.
 
 - **I3.** "Readable before registration" means two reads: the observer reads the completion `Pending`, and the
-  task's own `read` of it is admitted. A `settle_wait` before registration returns `NotRegistered`, and the
-  completion stays pending. `first_settlement_wins` holds its six orders in one table with the state the first
-  settlement stores, puts the store's clock exactly at the deadline or past it, and compares the wait's record and
-  store version after each later attempt. In `takeover_settles_same_wait_once` the successor finds the wait by a
-  scan of its own store handle, reads it through its own kernel, and settles again with the same completion; the
-  observer counts the task's waits before any `read`.
+  task's own `read` of it is admitted. A `settle_wait` before registration returns `NotRegistered`, and the case
+  still reads the completion `Pending` before registration, as decision 11's row and I3's statement require;
+  OQ2's open status is that of a completion that arrives after a settlement or races a registration, which no
+  case asserts. `first_settlement_wins` holds its six orders in one table with the state the first settlement
+  stores, puts the store's clock exactly at the deadline or past it, and compares the wait's record and store
+  version after each later attempt. In `takeover_settles_same_wait_once` the successor finds the wait by a scan
+  of its own store handle, which must match the observer's, reads it through its own kernel, settles it, and then
+  settles it again with the same completion and registers it again. The settled wait's record and store version
+  hold across the successor's claim and both later calls.
 - **I4.** The fixture's root scope is granted the case's full authority by a commit that raises its goal version.
-  A delegated scope stands in the fixture's compartment; a fact (a claim of trusted origin on a subject) stands in
-  a compartment bounded by a root scope of its own. Every narrowed authority is built from `Authority::empty()`.
-  The direct case's bystanders hang beside each level of a four-level chain, and a table in the file gives which
-  of them reads after each level's narrowing. In the delegated case each task of the chain reads the fact, and a
-  task at or below the narrowed scope is the one denied. A note chain cites the next note and a drawn number of
-  records; the note that cites the fact and every note above it are denied, the notes below it still read, and
-  the control chain has the same shape with its fact in a kept compartment. In the publish case, where the actor's
-  own scope is narrowed, the second task is its delegator in the parent scope, which serves the same finding in
-  the same compartment.
+  A delegated scope stands in the fixture's compartment. The revoked fact and the control fact each stand in a
+  compartment bounded by a root scope of its own; every other cited record stands in the fixture's compartment.
+  Every narrowed authority is built from `Authority::empty()`. The direct case's actor sits three delegations
+  below the root, and its three bystanders stand in scopes under levels 0 to 2, beside the next level down; a
+  table in the file gives which of them reads after each level's narrowing. In the delegated case every task of
+  the chain reads the fact, and every task at or below the narrowed scope is denied. A note chain cites a drawn
+  number of records and then the next note; the note that cites the fact and every note above it are denied, the
+  notes below it still read, and the control chain has the same shape with its fact in a kept compartment. A
+  denied publish leaves the operation's record and its store version as they were, since decision 8 checks the
+  publish set before the dispatch mark. Where the actor's own scope is narrowed, the second task is the actor's
+  delegator in the parent scope, which serves the same finding in the same compartment.
 - **I5.** An `intake_health` answer is judged by its six fields. The burst's first intake call takes at most half
   of the bundles, so at least two calls store events at two store times, and the drain binds, claims and finishes
   each event's task with nothing open. The quiet case ends its stop with an empty good check that reads `Quiet`
