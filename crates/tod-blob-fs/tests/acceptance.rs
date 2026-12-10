@@ -2672,6 +2672,9 @@ mod acceptance {
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
 
+            /// The case asserts on a building that fails under a file size limit. A run where no shell
+            /// starts the child, or where the limit fails no building, ends before that assertion and
+            /// says so on standard error: such a run shows nothing about a failed building.
             #[test]
             fn a_failed_building_removes_its_files() {
                 const CASE: &str = "a_failed_building_removes_its_files";
