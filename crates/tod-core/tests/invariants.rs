@@ -253,6 +253,7 @@ mod invariant {
         to: usize,
         hash: ContentHash,
         id: Option<OperationId>,
+        started: bool,
         stored: bool,
         state: Option<OperationState>,
     }
@@ -575,14 +576,15 @@ mod invariant {
                     .position(|intent| intent.id == Some(operation.id));
                 let by_place = || {
                     intents.iter().position(|intent| {
-                        intent.id.is_none()
+                        intent.started
+                            && intent.id.is_none()
                             && intent.task == operation.task
                             && destination(intent.to) == operation.destination
                     })
                 };
                 let Some(n) = by_id.or_else(by_place) else {
                     panic!(
-                        "{run}: the stored operation {operation:?} is none of the expected operations {intents:?}"
+                        "{run}: the stored operation {operation:?} is none of the expected operations whose call has started {intents:?}"
                     );
                 };
                 assert!(
@@ -618,7 +620,7 @@ mod invariant {
                         "{run}: the operation {:?} stands in the state the case fixes",
                         operation.id
                     );
-                    self.holds_receipt_of(operation, state);
+                    self.holds_receipt_of(operation, state, "at an observer read");
                 }
             }
             for (intent, seen) in intents.iter().zip(seen) {
@@ -630,15 +632,25 @@ mod invariant {
         }
 
         #[track_caller]
-        fn holds_receipt_of(&self, operation: &Operation, state: OperationState) {
-            let writes = self.base.destination().writes(&operation.destination);
+        fn holds_receipt_of(&self, operation: &Operation, state: OperationState, when: &str) {
+            let to = self.base.destination();
+            let writes = to.writes(&operation.destination);
             let mut under = writes
                 .iter()
                 .filter(|write| write.operation_id() == operation.id);
+            if state == OperationState::Intended {
+                let sends = to.sends(&operation.destination);
+                assert!(
+                    !sends.contains(&operation.id) && under.clone().next().is_none(),
+                    "{}: {when}, the intended operation {:?} has no send and no write, where the destination holds the sends {sends:?} and the writes {writes:?}",
+                    self.run,
+                    operation.id
+                );
+            }
             let receipt = if state == OperationState::Confirmed {
                 let (Some(write), None) = (under.next(), under.next()) else {
                     panic!(
-                        "{}: the destination holds {writes:?} for the confirmed operation {:?}",
+                        "{}: {when}, the destination holds {writes:?} for the confirmed operation {:?}",
                         self.run, operation.id
                     );
                 };
@@ -649,7 +661,7 @@ mod invariant {
             assert_eq!(
                 operation.receipt.as_ref(),
                 receipt,
-                "{}: the operation {:?} holds the receipt of its state {state:?}",
+                "{}: {when}, the operation {:?} holds the receipt of its state {state:?}",
                 self.run,
                 operation.id
             );
@@ -670,6 +682,7 @@ mod invariant {
                 to,
                 hash: ContentHash::of(wording),
                 id: None,
+                started: false,
                 stored: false,
                 state: Some(OperationState::Intended),
             });
@@ -690,10 +703,18 @@ mod invariant {
             change(intent)
         }
 
+        /// The call that may create the operation of `task` at `to` runs next: from here a read takes a row of
+        /// that task and destination for it, and before it such a row matches no expected operation.
+        #[track_caller]
+        fn starts(&self, task: TaskId, to: usize) {
+            self.intent(task, to, |intent| intent.started = true);
+        }
+
         #[track_caller]
         fn requested(&self, task: TaskId, to: usize, wording: &[u8], id: OperationId, what: &str) {
             let run = self.run;
             self.intent(task, to, |intent| {
+                assert!(intent.started, "{run}: the case starts {what} before it");
                 if let Some(known) = intent.id {
                     assert_eq!(
                         id, known,
@@ -718,7 +739,14 @@ mod invariant {
 
         #[track_caller]
         fn stepped(&self, task: TaskId, to: usize) {
-            self.intent(task, to, |intent| intent.stored = true);
+            let run = self.run;
+            self.intent(task, to, |intent| {
+                assert!(
+                    intent.started,
+                    "{run}: the case starts the step before it commits"
+                );
+                intent.stored = true;
+            });
             self.operations();
         }
 
@@ -928,7 +956,8 @@ mod invariant {
         }
 
         /// The operation `id` stands in `state` after `what`, read through the observer: `Confirmed` with the
-        /// receipt of the destination's one write under the id, any other state with no receipt.
+        /// receipt of the destination's one write under the id, `Intended` with no receipt and no send or write
+        /// under the id, any other state with no receipt.
         #[track_caller]
         fn stands(&self, id: OperationId, state: OperationState, what: &str) {
             let run = self.run;
@@ -940,21 +969,7 @@ mod invariant {
                 operation.state, state,
                 "{run}: the operation's state after {what}"
             );
-            let writes = self.base.destination().writes(&operation.destination);
-            let mut under = writes.iter().filter(|write| write.operation_id() == id);
-            let receipt = if state == OperationState::Confirmed {
-                let (Some(write), None) = (under.next(), under.next()) else {
-                    panic!("{run}: the destination holds {writes:?} after {what}");
-                };
-                Some(write.receipt())
-            } else {
-                None
-            };
-            assert_eq!(
-                operation.receipt.as_ref(),
-                receipt,
-                "{run}: the operation's receipt after {what}"
-            );
+            self.holds_receipt_of(&operation, state, &format!("after {what}"));
         }
 
         /// Destinations outside `used` have empty send and write histories.
@@ -1445,6 +1460,7 @@ mod invariant {
                             StepEnd::Park,
                         )
                     } else {
+                        fx.starts(bound[n].2, n);
                         Step::new(
                             vec![event],
                             vec![],
@@ -1845,10 +1861,12 @@ mod invariant {
             let lease = first.call(&format!("claim({task:?})"), first.kernel.claim(task), None)?;
             let request = effect(0, FIRST_WORDING);
             let call = "request_effect in the first wording";
+            fx.starts(task, 0);
             let operation = first.call(call, first.kernel.request_effect(&lease, request), None)?;
             fx.requested(task, 0, FIRST_WORDING, operation, call);
             if let Some((to, wording)) = also {
                 let call = "request_effect at the second destination";
+                fx.starts(task, to);
                 let request = first.kernel.request_effect(&lease, effect(to, wording));
                 let second = first.call(call, request, None)?;
                 fx.requested(task, to, wording, second, call);
@@ -1928,6 +1946,7 @@ mod invariant {
             let lease = takeover(fx, &next, task);
             let request = |wording: &'static [u8], what: &str| {
                 let call = format!("request_effect in {what} after finding {}", found.what);
+                fx.starts(task, 0);
                 let before = one_task_operations(fx, task);
                 let sends = to.sends(&destination(0));
                 let id = run
@@ -2515,6 +2534,7 @@ mod invariant {
                 .map(|&n| {
                     let (lease, to, what) = requests[n];
                     let call = format!("request_effect for {what}");
+                    fx.starts(tasks[n], to);
                     let id = run
                         .call(
                             &call,
@@ -2730,6 +2750,7 @@ mod invariant {
                                 StepEnd::Continue,
                             )
                         } else {
+                            fx.starts(task, n);
                             Step::new(
                                 vec![event],
                                 vec![],
@@ -3019,6 +3040,7 @@ mod invariant {
             let own_comment: &[u8] = b"the new holder's comment";
             fx.intend(task, 0, first_comment);
             fx.intend(task, 3, own_comment);
+            fx.starts(task, 0);
             let request = first
                 .kernel
                 .request_effect(&stale, effect(0, first_comment));
@@ -3222,6 +3244,7 @@ mod invariant {
                 "{run}: {call} stores the wait open"
             );
             let call = "request_effect by the new holder past its own expiry";
+            fx.starts(task, 3);
             let request = next.kernel.request_effect(&lease, effect(3, own_comment));
             let own_operation = run.call(call, request).ok();
             fx.requested(task, 3, own_comment, own_operation, call);
