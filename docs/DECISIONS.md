@@ -1093,6 +1093,56 @@ own, so the expectation of each other block lapses once the reference kernel's b
 `expect` warns once its lint no longer fires, so the reference kernel removes each one as it lapses.
 `tod-kernel` depends on `tod-core` alone, and no file under `crates/tod-core/src/` names `tod_kernel` (C2).
 
+### A model request is a trace entry whose payload is a manifest blob
+
+Decision 8 of the package 1 specification. A model request is a `TraceEntry` of kind `request` whose
+`payload_ref` is `PayloadRef::Stored` with the hash of a manifest blob in the entry's compartment. No record field
+changes: the nine sealed records already hold what a request needs (the task, the run, the kind label, the
+versions, the payload reference, the cost and the place), and a manifest is a payload like any other. The core
+names no provider. `crates/tod-core/src/trace.rs` holds the manifest, `TraceContext` (the values every entry
+takes from its caller), `TracePayload` (bytes or a pointer), `Prompt`, `TraceError` and `TraceLabel` with the
+three labels this unit names, `request`, `output` and `checkpoint`. Breakpoints are counts of parts; the adapter
+that speaks to a provider maps a count to that provider's own marker.
+
+- **The manifest's fields**, in this order: `parts`, the `EvidenceRef` of each part of the whole prompt in order;
+  `breakpoints`, each a count of parts after which a cached prefix ends, strictly rising from at least 1 to at
+  most the count of parts; `total_len`, the prompt's length in bytes; `prompt_hash`, the BLAKE3 hash of the whole
+  prompt. Its bytes are the varint of its own format number, `MANIFEST_FORMAT` (1), then the `postcard` encoding of
+  the four fields. The format number is the manifest's own, apart from the records' form level: a later format
+  reads every earlier one, and a format above the binary's is refused as `ManifestError::NewerFormat`, carried by
+  the malformed-manifest refusal. A format of 0, a cut or trailing byte and a field that breaks the wire format are
+  `Malformed`; decoded fields pass the constructor's breakpoint checks. With at most four breakpoints a manifest
+  is at most 160 bytes plus 34 for each part: an event or trace part is 17 bytes and a blob part 33.
+- **The prompt is its parts' bytes in order.** A part's bytes are the payload of what its reference names: an
+  event's `payload_hash` blob, a trace entry's `payload_ref` blob (for a request entry, its manifest bytes), or
+  the blob itself. Bytes between parts, such as role markers or separators, are blob parts. The prompt's bytes as
+  one value are stored nowhere.
+- **A trace entry is written once.** `record_trace` commits the entry under `Expect::Absent` and no method
+  changes it later.
+- **Recording is a host-side write with no fence**, blob first and record second: `record_trace` puts the bytes in
+  the blob store of the entry's compartment, or keeps a pointer as `PayloadRef::Fetchable`, then mints the id from
+  the `Clock` and `Entropy` ports, takes `created_at` from `RecordStore::now` and commits the entry. A kill between
+  the two leaves an unreferenced blob, never an entry that names a missing blob. `record_trace` reads no task
+  record: the caller is the host, which knows the task's scope and compartment. An id that cannot be minted is
+  `TraceError::IdUnavailable`. A refused commit is `TraceError::Port`: `Unavailable` as a `PortError` of that
+  kind, any other result as a `PortError` of kind `Refused` whose detail names the result.
+- **What recording checks.** `record_model_request` reads every part before it writes anything: the part's
+  record exists in the entry's compartment, its blob is there and its bytes equal their hash; a part that names a
+  pointer entry is refused; the parts' summed length must equal `total_len`. Then it records the manifest's bytes
+  with the label `request`. It trusts the stated `prompt_hash`, which every rebuild proves, so a wrong hash is
+  recorded and its rebuild is refused. A refused request puts no blob.
+- **A rebuild reads one compartment.** `rebuild_prompt` reads, in order: the trace entry (absent is
+  `UnknownTrace`; another kind or a pointer payload is `NotARequest`); the manifest blob in the entry's compartment
+  (absent is `MissingManifest`; bytes unequal to their hash or bytes that do not decode are `MalformedManifest`);
+  each part in order, its record (absent is `MissingPart`, a record of another compartment `ForeignPart`, a
+  pointer entry `PointerPart`) and then its blob (absent is `MissingPart`, unequal to its hash `PartMismatch`),
+  each with the part's index from 0 in the whole prompt; last the length and the whole hash (`LengthMismatch`,
+  `PromptHashMismatch`). It returns the bytes and the byte offset of each breakpoint only when every check
+  passed. Recording and rebuilding share one read of a part, so both see only the entry's compartment.
+- **Kernel shape.** The three methods stand in `crates/tod-kernel/src/trace/mod.rs`, beside the fifteen verbs and
+  outside the verb modules. `KernelError` gains one appended variant, `Trace(TraceError)`. The step's checkpoint is
+  no trace method: it is one more put of the fenced step commit.
+
 ### Six asserted refusals and `NotBuilt`
 
 `KernelError` holds `NotBuilt` and the six variants the sealed invariant file asserts: `Denied(DenialKind)`, with

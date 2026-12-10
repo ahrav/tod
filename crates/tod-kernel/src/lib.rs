@@ -4,6 +4,7 @@ use std::fmt;
 
 use tod_core::ports::wiring::Ports;
 use tod_core::records::WorkerId;
+use tod_core::trace::TraceError;
 
 mod gate;
 mod intake;
@@ -11,6 +12,7 @@ mod leases;
 mod ledger;
 mod router;
 mod tasks;
+mod trace;
 
 #[derive(Debug)]
 #[expect(
@@ -39,6 +41,7 @@ pub enum KernelError {
     TaskCancelled,
     OutcomeUnknown,
     SourceUnreadable,
+    Trace(TraceError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +62,7 @@ impl fmt::Display for KernelError {
             Self::TaskCancelled => f.write_str("the task is cancelled"),
             Self::OutcomeUnknown => f.write_str("the outcome of the send is unknown"),
             Self::SourceUnreadable => f.write_str("the source's read failed"),
+            Self::Trace(error) => write!(f, "the trace refused: {error}"),
         }
     }
 }
