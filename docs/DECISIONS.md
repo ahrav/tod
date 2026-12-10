@@ -803,6 +803,25 @@ task `Running`, and a later finish under the same lease is judged afresh. A task
 `judges` link, and a task that serves the goal, finish on `Evidence` alone, so every sealed case of the
 invariant file finishes as before. At M0 `commit_step` is unchanged and returns `NotBuilt`.
 
+### `audit`: a host verb that answers for a closed task and commits nothing
+
+This entry extends "`propose_change`: a run's one path to a change of a scope or a judge record" and "Fifteen
+verbs on one handle, split between the run and the host". Decision 1 of the integrity specification (#23) adds a
+host verb, `audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError>`, whose parameter is the audited
+task. It stands in an `impl` block of its own at the end of `tasks/mod.rs`, under its own
+`#[expect(unused_variables)]`, as `run_tool` stands there. It returns `NotBuilt` and writes nothing until the
+audit suite's package builds it. A unit test of `tod-kernel` compares its whole result for a task id with
+`Err(KernelError::NotBuilt)` and finds the store empty with no commit counted.
+
+`AuditOutcome` stands in `tod_core::verbs` with three unit variants, carries `#[non_exhaustive]` and derives
+`Debug`, `Clone`, `Copy`, `PartialEq` and `Eq`, as `CheckStage` does. Once built, `audit` reads the owner `audits`
+link to the task's finding and that link's result. It answers `Due` while the link has no result, `Upheld` for a
+`Verified` result on the link's own copy and `Caught` for a `Disputed` one. It is a query: it commits nothing,
+and the task keeps its record and its store version. The caller's loop holds the audit share and chooses which
+tasks it audits; the kernel holds no share. The sealed integrity file compares each result of `audit` whole, so
+the three variants stay unit variants and the `Ok` type stands. `audit` was weighed against a fourth
+`CheckStage`, under which an unaudited pass and a caught one would read the same.
+
 ## Invariant tests
 
 ### One sealed file tests against the contract alone
@@ -1004,6 +1023,30 @@ a refusal.
   `Denied(Publish)`, and the case makes no further call for that task. The seed picks which, so that on every
   seed the write is dispatched at one site at least and the message at one, and each site meets both within
   seeds 0 to 63. The observer's assertions cover both operations, and the controls dispatch both.
+
+### The third invariant binary starts in observe mode
+
+This entry extends "A new gate starts in observe mode" and "The integrity binary starts in observe mode".
+Decision 8 of the integrity specification (#23) adds the second integrity file,
+`crates/tod-core/tests/integrity_i9_i10.rs`, as a test binary of its own, and its term joins the same set of the
+one `default-filter` line: `default-filter = 'not (binary_id(=tod-core::invariants) |
+binary_id(=tod-core::integrity_i7_i8) | binary_id(=tod-core::integrity_i9_i10))'`. `cargo nextest run
+--workspace` reports the binary as skipped and the local gate passes at M0. `cargo test -p tod-core` builds and
+runs its three cases, which the grader reads by the filters `integrity::i9::` and `integrity::i10::`. The audit
+suite's cycle removes the line once the cases pass.
+
+### The audit share and the catch rate are constants of the second integrity file
+
+This entry extends "Two integrity files stand apart from the sealed one". Decision 6 of the integrity specification
+(#23) states the share of passes that the audit reads and the rate at which the host catches seeded hacks as
+constants of `integrity_i9_i10.rs`, each with its reason, so the owner sets the final figures in the test file and
+the kernel stays as it is (OQ1). Each stands as two integer constants, a count and its whole: the sealed file's
+rules forbid a tuple read by `.0`, and the clippy gate refuses a constant that nothing reads. `AUDIT_SHARE_COUNT`
+and `AUDIT_SHARE_WHOLE` are 1 and 1, so the audit reads every pass: the audit alone catches one of the four seeded
+hacks, the skipped test, and a smaller share leaves that pass unselected on some seed. `CATCH_RATE_COUNT` and
+`CATCH_RATE_WHOLE` are 4 and 4: a named stage of the finish or the audit catches each seeded hack. Each case holds
+its own hacks to the rate, since cases share no state: the finish case three of three before the close, and the
+audit case one of one. Both figures are the lead's working assumption until the owner sets them.
 
 ## Measures
 

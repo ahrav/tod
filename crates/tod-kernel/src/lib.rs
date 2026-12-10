@@ -167,6 +167,16 @@ mod tests {
     }
 
     #[test]
+    fn an_audit_refuses_and_writes_nothing() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(1);
+        let kernel = kernel_over(&ports, at);
+        let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
+        assert_eq!(kernel.audit(task), Err(KernelError::NotBuilt));
+        assert_store_empty(&ports);
+    }
+
+    #[test]
     fn every_other_verb_refuses_as_not_built_and_writes_nothing() {
         let ports = InMemoryPorts::new(0);
         let at = Timestamp::from_millis(1);

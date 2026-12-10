@@ -150,6 +150,19 @@ impl ChangeRequest {
     }
 }
 
+/// What `Kernel::audit` answers for a closed task, from the owner `audits` link to the task's finding and its
+/// result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuditOutcome {
+    /// The link has no result yet.
+    Due,
+    /// The link's result is `Verified`: the audit upheld the pass.
+    Upheld,
+    /// The link's result is `Disputed`: the audit caught the pass.
+    Caught,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     pub text: Statement,
