@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
+use rusqlite::ffi::SQLITE_CORRUPT as CORRUPT;
 use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, TransactionState,
@@ -193,27 +194,42 @@ impl SqliteStore {
         if protected {
             return Err(OpenError::setting(OPEN_FILE));
         }
-        Self::validate(open_file(&path)?, clock, layout::STEPS)
+        Self::validate(open_file(&path)?, clock, layout::STEPS, &path)
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
-    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. It refuses a
-    /// connection inside a transaction or with an active statement, a read-only or query-only connection,
-    /// an attachment, a rollback journal beside the main file, or exclusive main locking. The caller uses
-    /// SQLite's local filesystem VFS and keeps the main file and its directory in place. A refusal before
-    /// sync verification leaves close checkpointing to another connection. `from_connection` sets and reads
-    /// back `synchronous=FULL` and `read_uncommitted=OFF`, then rejects a connection whose `temp` schema
-    /// contains an object. It reads the schema table, the header and the `meta` row, in that order, in one
-    /// read transaction. Where the store's layout is older than this binary's, one `BEGIN IMMEDIATE`
-    /// transaction runs the checks again under the write lock and then the steps still pending.
+    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. Before the
+    /// connection's first read of the file it refuses a connection inside a transaction or with an active
+    /// statement, a read-only connection, an attachment, a main file whose name is no UTF-8 (`open` takes such
+    /// a path), a main file of 0 or 1 bytes, a rollback journal beside the main file, exclusive main locking,
+    /// and the schema repair setting (`writable_schema`). It then sets and reads back `synchronous=FULL`. A
+    /// refusal up to that readback leaves close checkpointing to another connection and can leave the engine's
+    /// log and index beside the file. It then refuses a `query_only` connection, sets and reads back
+    /// `read_uncommitted=OFF`, and rejects a connection whose `temp` schema contains an object. It reads the
+    /// schema table, the header and the `meta` row, in that order, in one read transaction, and then refuses a
+    /// store that the engine marks read-only. Where the store's layout is older than this binary's, one
+    /// `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the steps still
+    /// pending.
+    ///
+    /// The caller opens the connection on SQLite's default `unix` VFS, on a private cache, without
+    /// `readonly_shm` and with writable engine files, and keeps the main file and its directory in place. The
+    /// checks read the connection at adoption. The `synchronous` readback covers this connection, and on a
+    /// shared cache a peer can lower the pager's sync level while the readback still reports `FULL`. The
+    /// locking check reads the pager's mode, which a VFS that locks the file itself (`unix-excl`) leaves
+    /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable.
+    /// A recovery or a schema load that the caller ran before adoption stands. The journal-mode check judges
+    /// the mode the engine opened the file in: a rollback-mode file beside a non-empty log opens in
+    /// write-ahead-log mode until a close removes the log.
     ///
     /// # Errors
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
-    /// `Damaged` where the engine answers "not a database" or "corrupt" at any step. commentlint: allow(JUDGE)
+    /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes. commentlint: allow(JUDGE)
+    /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, and where the main file, commentlint: allow(JUDGE)
+    /// beside an absent or empty log, is shorter than its page count times its page size. commentlint: allow(JUDGE)
     /// Then the first reason that holds from `ApplicationId` to `Meta`, in `OpenError`'s order. commentlint: allow(JUDGE)
     /// `Failed` for any other engine error.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
@@ -225,14 +241,15 @@ impl SqliteStore {
         clock: HostClock,
         steps: &[&str],
     ) -> Result<Self, OpenError> {
-        admit(&connection)?;
-        Self::validate(connection, clock, steps)
+        let main = admit(&connection)?;
+        Self::validate(connection, clock, steps, &main)
     }
 
     fn validate(
         connection: Connection,
         clock: HostClock,
         steps: &[&str],
+        main: &Path,
     ) -> Result<Self, OpenError> {
         const TEMPORARY: &str = "check the temporary schema";
         set_pragma(
@@ -252,10 +269,12 @@ impl SqliteStore {
             &connection,
             TransactionBehavior::Deferred,
             "run the checks",
-            |guard| check(guard, steps),
+            |guard| check(guard, steps, main),
         )?;
+        // The engine marks the store read-only at its first read where the header's write version is above 2.
+        writable(&connection, "check that the store file writes")?;
         if current < steps.len() {
-            migrate(&connection, steps)?;
+            migrate(&connection, steps, main)?;
         }
         Ok(Self::new(connection, clock))
     }
@@ -295,8 +314,9 @@ impl SqliteStore {
 
 /// `check` reports the first failure in validation order. On success, it returns the store's validated
 /// `user_version`.
-fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
+fn check(connection: &Connection, steps: &[&str], main: &Path) -> Result<usize, OpenError> {
     layout::probe(connection).map_err(OpenError::engine("read the schema"))?;
+    check_length(connection, main)?;
     let application_id: i64 = scalar(
         connection,
         "PRAGMA main.application_id",
@@ -363,17 +383,18 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
 
 /// `migrate` rechecks the store under the write lock, so it applies only the steps that are still pending
 /// and refuses a store that another process moved past this binary's layout.
-fn migrate(connection: &Connection, steps: &[&str]) -> Result<(), OpenError> {
+fn migrate(connection: &Connection, steps: &[&str], main: &Path) -> Result<(), OpenError> {
     transaction(
         connection,
         TransactionBehavior::Immediate,
         PENDING_STEPS,
         |guard| {
-            let current = check(guard, steps)?;
+            let current = check(guard, steps, main)?;
             if current < steps.len() {
                 layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
                 // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
-                if check(guard, steps)? != steps.len() {
+                // The steps' pages stand in the cache, so the length check reads no whole file here.
+                if check(guard, steps, Path::new(""))? != steps.len() {
                     return Err(OpenError::setting(PENDING_STEPS));
                 }
             }
@@ -416,7 +437,9 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
     }
 }
 
-fn admit(connection: &Connection) -> Result<(), OpenError> {
+/// `admit` returns the main file's path, empty for a temporary or in-memory database.
+fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
+    const WRITES: &str = "check that the connection writes";
     let idle = connection.is_autocommit()
         && !connection.is_busy()
         && matches!(
@@ -424,60 +447,86 @@ fn admit(connection: &Connection) -> Result<(), OpenError> {
             Ok(TransactionState::None)
         );
     let ready = if idle {
-        writable(connection, "check that the connection writes")
+        writable(connection, WRITES)
     } else {
         let _ = connection.execute_batch("ROLLBACK");
         Ok(())
     };
+    // Every statement before `synchronous` leaves the schema unread, so the engine has not yet opened the
+    // log, replayed a journal or deleted a log beside an empty main file.
     let sync = ready.and_then(|()| {
         const LOCKING: &str = "check the main locking mode";
+        const NAME: &str = "read the store file's name";
         check_attachment(connection.db_name(2))?;
-        check_journal(connection)?;
+        let main = PathBuf::from(connection.path().ok_or(OpenError::setting(NAME))?);
+        preflight(&main)?;
         if !scalar::<String>(connection, "PRAGMA main.locking_mode", LOCKING)?
             .eq_ignore_ascii_case("normal")
         {
             return Err(OpenError::setting(LOCKING));
         }
-        set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)
+        // Repair mode loads a schema with errors suppressed, which hides damage from the checks.
+        let repair = connection.db_config(DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA);
+        if repair.map_err(OpenError::engine("check the schema repair setting"))? {
+            return Err(OpenError::setting("check the schema repair setting"));
+        }
+        set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        Ok(main)
     });
     if sync.is_err() {
         // A writer can commit and exit between refusal and close. Disabling the close checkpoint
-        // preserves its WAL frames for a connection with verified sync settings.
+        // preserves its WAL frames for a connection whose sync level is unverified. On a private cache,
+        // which the caller supplies, a verified readback holds for the pager that checkpoints at close.
         connection
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .map_err(OpenError::engine("disable the close checkpoint"))?;
     }
-    if idle {
-        sync
-    } else {
-        Err(OpenError::InTransaction)
+    if !idle {
+        return Err(OpenError::InTransaction);
+    }
+    let main = sync?;
+    // After `synchronous=FULL` reads back, a refused connection's close checkpoints at `FULL`.
+    if scalar::<bool>(connection, "PRAGMA query_only", WRITES)? {
+        return Err(OpenError::setting(WRITES));
+    }
+    Ok(main)
+}
+
+fn sidecar(main: &Path, suffix: &str) -> PathBuf {
+    let mut name = main.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// `preflight` reads metadata alone: closing a descriptor on the main file would drop the process's locks.
+/// The engine deletes a log beside a main file of no page, and replays a rollback journal at its first read.
+fn preflight(main: &Path) -> Result<(), OpenError> {
+    if main.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if matches!(fs::symlink_metadata(main), Ok(found) if found.is_file() && found.len() <= 1) {
+        return Err(OpenError::ApplicationId { found: 0 });
+    }
+    match fs::symlink_metadata(sidecar(main, "-journal")) {
+        Ok(_) => Err(OpenError::setting(ROLLBACK_JOURNAL)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(OpenError::io(ROLLBACK_JOURNAL)(error)),
     }
 }
 
-fn check_journal(connection: &Connection) -> Result<(), OpenError> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    // For non-UTF-8 paths, database_list supplies the filename bytes before schema loading.
-    let bytes;
-    let path = if let Some(path) = connection.path() {
-        Path::new(path)
-    } else {
-        bytes = connection
-            .query_row("PRAGMA database_list", [], |row| {
-                Ok(row.get_ref(2)?.as_bytes()?.to_owned())
-            })
-            .map_err(OpenError::engine(ROLLBACK_JOURNAL))?;
-        Path::new(OsStr::from_bytes(&bytes))
-    };
-    if !path.as_os_str().is_empty() {
-        let mut journal = path.as_os_str().to_owned();
-        journal.push("-journal");
-        match fs::symlink_metadata(journal) {
-            Ok(_) => return Err(OpenError::setting(ROLLBACK_JOURNAL)),
-            Err(error) if error.kind() == ErrorKind::NotFound => (),
-            Err(error) => return Err(OpenError::io(ROLLBACK_JOURNAL)(error)),
-        }
+/// Where the log beside it is absent or empty, the main file holds every page of the store, so a length short
+/// of the page count shows a file that lost its tail; the engine counts a part page at the end as a page.
+fn check_length(connection: &Connection, main: &Path) -> Result<(), OpenError> {
+    const STEP: &str = "check the store file's length";
+    let log = fs::symlink_metadata(sidecar(main, "-wal")).map_or(0, |found| found.len());
+    if main.as_os_str().is_empty() || log > 0 {
+        return Ok(());
+    }
+    let found = fs::symlink_metadata(main).map_err(OpenError::io(STEP))?;
+    let page = |sql| scalar::<i64>(connection, sql, STEP).map(|n| u64::try_from(n).unwrap_or(0));
+    let size = page("PRAGMA main.page_size")?;
+    if found.len() < size.saturating_mul(page("PRAGMA main.page_count")?) {
+        return Err(OpenError::Damaged { code: CORRUPT });
     }
     Ok(())
 }
@@ -487,7 +536,7 @@ fn writable(connection: &Connection, step: &'static str) -> Result<(), OpenError
     let read_only = connection
         .is_readonly(rusqlite::MAIN_DB)
         .map_err(OpenError::engine(step))?;
-    if read_only || scalar::<bool>(connection, "PRAGMA query_only", step)? {
+    if read_only {
         return Err(OpenError::setting(step));
     }
     Ok(())

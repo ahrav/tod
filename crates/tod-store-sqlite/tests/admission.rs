@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -42,6 +43,14 @@ fn idle_connection_with_rollback_journal_is_refused_before_schema_access() {
         with_store(name, |dir, mut db| {
             let journal = dir.join(format!("{FILE_NAME}-journal"));
             fs::write(&journal, []).unwrap();
+            if name.to_str().is_none() {
+                // A UTF-16 connection would hand the name to SQL as text that lost its bytes.
+                fs::write(&journal, [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]).unwrap();
+                db.execute_batch("PRAGMA encoding = 'UTF-16'").unwrap();
+            }
+            fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+            let held = fs::read(&journal).unwrap();
+            let store = fs::read(dir.join(FILE_NAME)).unwrap();
             db.authorizer(Some(|action: AuthContext<'_>| match action.action {
                 AuthAction::Pragma {
                     pragma_name: "synchronous",
@@ -51,14 +60,25 @@ fn idle_connection_with_rollback_journal_is_refused_before_schema_access() {
                 _ => Authorization::Allow,
             }))
             .unwrap();
+            // `from_connection` reads a file name that is no UTF-8 as no name; `open` keeps the path's bytes.
+            let step = if name.to_str().is_some() {
+                "refuse a rollback journal beside the store file"
+            } else {
+                "read the store file's name"
+            };
             assert!(matches!(
                 SqliteStore::from_connection(db, Arc::new(system_clock)),
+                Err(OpenError::Failed { step: found, .. }) if found == step
+            ));
+            assert!(matches!(
+                SqliteStore::open(dir, Arc::new(system_clock)),
                 Err(OpenError::Failed {
                     step: "refuse a rollback journal beside the store file",
                     ..
                 })
             ));
-            assert_eq!(fs::read(journal).unwrap(), b"");
+            assert_eq!(fs::read(journal).unwrap(), held);
+            assert_eq!(fs::read(dir.join(FILE_NAME)).unwrap(), store);
         });
     }
 }
@@ -97,12 +117,18 @@ fn early_refusals_keep_committed_wal_for_a_full_connection() {
                 assert!(
                     matches!(SqliteStore::from_connection(db, Arc::new(system_clock)), Err(OpenError::Failed {step: found, ..}) if found == step)
                 );
-                assert_eq!(
-                    fs::metadata(log)
-                        .expect("the refused connection preserves the committed WAL")
-                        .len(),
-                    committed
-                );
+                if query_only {
+                    // `query_only` is refused after `synchronous=FULL` reads back, so the close folds
+                    // the committed frames into the file at `FULL`.
+                    assert!(!log.exists(), "the refused connection checkpoints at FULL");
+                } else {
+                    assert_eq!(
+                        fs::metadata(log)
+                            .expect("the refused connection preserves the committed WAL")
+                            .len(),
+                        committed
+                    );
+                }
                 let reader = Connection::open(dir.join(FILE_NAME)).unwrap();
                 reader.execute_batch("PRAGMA synchronous = FULL").unwrap();
                 assert_eq!(

@@ -454,8 +454,7 @@ fn refusal_reason_follows_the_cut_length() {
         let expected = match cut {
             0 | 1 => OpenError::ApplicationId { found: 0 },
             2..=23 => OpenError::Damaged { code: 26 },
-            _ if cut <= size - page => OpenError::Damaged { code: 11 },
-            _ => OpenError::Meta,
+            _ => OpenError::Damaged { code: 11 },
         };
         let refusal = SqliteStore::open(&dir, clock()).expect_err("a cut store");
         assert_eq!(refusal, expected, "cut at {cut} bytes");
@@ -1058,6 +1057,8 @@ fn writes(actions: &[String]) -> Vec<&String> {
         "\"journal_mode\"",
         "\"locking_mode\"",
         "\"query_only\"",
+        "\"page_size\"",
+        "\"page_count\"",
     ];
     actions
         .iter()
@@ -1721,5 +1722,250 @@ fn an_application_id_that_shares_bits_with_the_stores_is_foreign() {
         );
         assert_eq!(listing(&dir), before, "{found:#x}");
     }
+    remove(&parent);
+}
+
+fn lagging() -> HostClock {
+    Arc::new(|| Timestamp::from_millis(0))
+}
+
+/// A store closed cleanly with clock mark 777 and `rows` records, whose pages then stand last in the file.
+fn marked_store(parent: &Path, name: &str, rows: i64) -> Vec<u8> {
+    let dir = parent.join(name);
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    Connection::open(dir.join(FILE_NAME))
+        .and_then(|connection| {
+            connection.execute_batch("UPDATE meta SET clock_mark = 777")?;
+            connection.execute(
+                "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO record (kind, key, version, body)
+                 SELECT 1, CAST(i AS BLOB), 1, zeroblob(300) FROM n WHERE ?1 > 0",
+                [rows],
+            )?;
+            connection.close().map_err(|(_, error)| error)
+        })
+        .expect("set the mark and write the records");
+    assert!(
+        !dir.join(format!("{FILE_NAME}-wal")).exists(),
+        "closed cleanly"
+    );
+    fs::read(dir.join(FILE_NAME)).expect("read the store")
+}
+
+fn adopt_or_open(dir: &Path, adopt: bool, clock: HostClock) -> Result<SqliteStore, OpenError> {
+    if adopt {
+        let connection =
+            Connection::open(dir.join(FILE_NAME)).expect("open the caller's connection");
+        SqliteStore::from_connection(connection, clock)
+    } else {
+        SqliteStore::open(dir, clock)
+    }
+}
+
+#[test]
+fn a_store_file_that_lost_its_tail_is_damaged() {
+    let parent = fresh("lost-tail");
+    for (name, rows) in [("marked", 0), ("records", 200)] {
+        let base = marked_store(&parent, name, rows);
+        for adopt in [false, true] {
+            let control = parent.join(format!("{name}-whole-{adopt}"));
+            owner_store(&control, &base);
+            let store = adopt_or_open(&control, adopt, lagging()).expect("the whole store opens");
+            assert_eq!(store.now().expect("a reading").as_millis(), 777, "{name}");
+            drop(store);
+            for cut in 1..=8 {
+                let bytes = &base[..base.len() - cut];
+                let dir = parent.join(format!("{name}-{cut}-{adopt}"));
+                owner_store(&dir, bytes);
+                assert_eq!(
+                    adopt_or_open(&dir, adopt, lagging()).expect_err("a store that lost its tail"),
+                    OpenError::Damaged { code: 11 },
+                    "{name} less {cut} bytes, adopted: {adopt}"
+                );
+                assert_eq!(listing(&dir), store_alone(bytes), "{name} less {cut} bytes");
+            }
+        }
+    }
+    remove(&parent);
+}
+
+#[test]
+fn from_connection_keeps_a_log_beside_a_store_file_of_0_or_1_byte() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let parent = fresh("tiny-log");
+    let source = parent.join("source");
+    drop(SqliteStore::create(&source, clock()).expect("create"));
+    let writer = Connection::open(source.join(FILE_NAME)).expect("open a writer");
+    writer
+        .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .expect("keep the log at close");
+    writer
+        .execute("UPDATE meta SET clock_mark = 7", [])
+        .expect("commit a frame");
+    drop(writer);
+    let log = fs::read(source.join(format!("{FILE_NAME}-wal"))).expect("read the committed log");
+    assert_eq!(commit_frames(&log), 1, "the log holds one commit");
+    for (name, bytes) in [("empty", &b""[..]), ("one_byte", &b"x"[..])] {
+        let dir = parent.join(name);
+        owner_store(&dir, bytes);
+        let path = dir.join(format!("{FILE_NAME}-wal"));
+        fs::write(&path, &log).expect("write the log");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        let before = listing(&dir);
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+        assert_eq!(
+            SqliteStore::from_connection(connection, clock()).expect_err(name),
+            OpenError::ApplicationId { found: 0 },
+            "{name}"
+        );
+        assert_eq!(listing(&dir), before, "{name}");
+    }
+    remove(&parent);
+}
+
+#[test]
+fn from_connection_refuses_schema_repair_mode() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA;
+
+    let parent = fresh("repair-mode");
+    let dir = parent.join("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let path = dir.join(FILE_NAME);
+    Connection::open(&path)
+        .and_then(|editor| {
+            editor.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)?;
+            editor.execute(
+                "UPDATE sqlite_schema SET rootpage = 9999 WHERE name = 'record_delivery'",
+                [],
+            )?;
+            editor.close().map_err(|(_, error)| error)
+        })
+        .expect("give an index a root page past the file");
+    let before = listing(&dir);
+    let repair = Connection::open(&path).expect("open");
+    repair
+        .set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+        .expect("turn on repair mode");
+    assert_eq!(
+        SqliteStore::from_connection(repair, clock()).expect_err("repair mode"),
+        failed("check the schema repair setting")
+    );
+    assert_eq!(
+        listing(&dir),
+        before,
+        "the refusal comes before the first read"
+    );
+    assert_eq!(
+        SqliteStore::from_connection(Connection::open(&path).expect("open"), clock())
+            .expect_err("a root page past the file"),
+        OpenError::Damaged { code: 11 }
+    );
+    remove(&parent);
+}
+
+#[test]
+fn a_store_the_engine_reads_as_read_only_is_refused() {
+    let parent = fresh("read-only-format");
+    let base = base_store(&parent);
+    assert_eq!(&base[18..20], &[2, 2], "a write-ahead-log store");
+    let mut bytes = base.clone();
+    bytes[18] = 3;
+    for adopt in [false, true] {
+        let dir = parent.join(format!("adopted-{adopt}"));
+        owner_store(&dir, &bytes);
+        assert_eq!(
+            adopt_or_open(&dir, adopt, clock()).expect_err("a write version of 3"),
+            failed("check that the store file writes"),
+            "adopted: {adopt}"
+        );
+        assert_eq!(listing(&dir), store_alone(&bytes), "adopted: {adopt}");
+        let control = parent.join(format!("control-{adopt}"));
+        owner_store(&control, &base);
+        adopt_or_open(&control, adopt, clock()).expect("an unmodified copy opens");
+    }
+    remove(&parent);
+}
+
+#[test]
+fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
+    let parent = fresh("warm-query-only");
+    let dir = parent.join("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let before = listing(&dir);
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+    connection
+        .execute_batch("SELECT clock_mark FROM meta; PRAGMA query_only = ON;")
+        .expect("read the store, then turn on query_only");
+    assert!(
+        dir.join(format!("{FILE_NAME}-wal")).exists(),
+        "the read opened the log"
+    );
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("query_only"),
+        failed("check that the connection writes")
+    );
+    assert_eq!(listing(&dir), before);
+    remove(&parent);
+}
+
+#[test]
+fn a_refusal_before_full_is_verified_leaves_the_engine_files_to_the_next_open() {
+    let parent = fresh("unverified-full");
+    let base = base_store(&parent);
+    let bytes = &base[..1000];
+    let dir = parent.join("store");
+    owner_store(&dir, bytes);
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("a cut first page"),
+        OpenError::Damaged { code: 11 }
+    );
+    let names: Vec<_> = listing(&dir).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(
+        names,
+        [".", FILE_NAME, "store.db-shm", "store.db-wal"],
+        "a refusal that cannot verify FULL keeps the log and its index"
+    );
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).expect_err("the cut store"),
+        OpenError::Damaged { code: 11 }
+    );
+    assert_eq!(
+        listing(&dir),
+        store_alone(bytes),
+        "the next open's close removes both"
+    );
+    remove(&parent);
+}
+
+#[test]
+fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
+    let parent = fresh("rollback-beside-log");
+    let base_dir = parent.join("base");
+    drop(SqliteStore::create(&base_dir, clock()).expect("create"));
+    Connection::open(base_dir.join(FILE_NAME))
+        .and_then(|connection| {
+            connection.execute_batch("PRAGMA journal_mode = DELETE")?;
+            connection.close().map_err(|(_, error)| error)
+        })
+        .expect("switch the copy to rollback mode");
+    let base = fs::read(base_dir.join(FILE_NAME)).expect("read the rollback-mode store");
+    assert_eq!(&base[18..20], &[1, 1], "a rollback-mode header");
+    let dir = parent.join("store");
+    owner_store(&dir, &base);
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).expect_err("rollback mode"),
+        OpenError::JournalMode
+    );
+    let log = dir.join(format!("{FILE_NAME}-wal"));
+    fs::write(&log, vec![7_u8; 4096]).expect("write a log with no valid frame");
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("set 0600");
+    drop(SqliteStore::open(&dir, clock()).expect("the engine opens the file in the log's mode"));
+    assert!(!log.exists(), "the sole connection's close removes the log");
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).expect_err("rollback mode again"),
+        OpenError::JournalMode
+    );
     remove(&parent);
 }

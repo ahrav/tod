@@ -344,7 +344,7 @@ fn a_refused_store_with_a_pending_step_stays_unmoved() {
         );
         assert_unchanged();
         assert_eq!(
-            migrate(&connect(&dir), &steps),
+            migrate(&connect(&dir), &steps, &dir.join(FILE_NAME)),
             Err(OpenError::Schema),
             "{change}: the checks under the write lock refuse the store before a step runs"
         );
@@ -368,7 +368,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
         .busy_timeout(std::time::Duration::from_millis(1))
         .expect("set a short timeout");
     assert_eq!(
-        migrate(&stale, &two),
+        migrate(&stale, &two, &dir.join(FILE_NAME)),
         Err(OpenError::Failed {
             step: PENDING_STEPS,
             class: ErrorClass::Busy,
@@ -378,7 +378,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     writer.execute_batch("ROLLBACK").expect("free the lock");
     assert_eq!(
-        migrate(&stale, &two),
+        migrate(&stale, &two, &dir.join(FILE_NAME)),
         Err(OpenError::NewerLayout { found: 3, known: 2 })
     );
     assert!(stale.is_autocommit());
@@ -390,7 +390,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
             .expect("read the data version")
     };
     let unchanged = data_version();
-    assert_eq!(migrate(&stale, &three), Ok(()));
+    assert_eq!(migrate(&stale, &three, &dir.join(FILE_NAME)), Ok(()));
     assert_eq!(
         data_version(),
         unchanged,
@@ -421,7 +421,7 @@ fn a_failed_check_ends_its_read_transaction() {
         &connection,
         TransactionBehavior::Deferred,
         "run the checks",
-        |guard| check(guard, layout::STEPS),
+        |guard| check(guard, layout::STEPS, &dir.join(FILE_NAME)),
     );
     assert_eq!(refusal, Err(OpenError::ApplicationId { found: 7 }));
     assert!(connection.is_autocommit());
@@ -459,7 +459,7 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             "{refusal}"
         );
     }
-    assert_eq!(admit(&connection), Ok(()));
+    assert!(admit(&connection).is_ok());
     drop(connection);
     remove(dir.parent().expect("the test's directory"));
 }
@@ -542,7 +542,7 @@ fn a_refused_commit_leaves_the_store_as_it_was() {
         .execute_batch("PRAGMA foreign_keys = ON")
         .expect("turn on foreign keys");
     assert_eq!(
-        migrate(&connection, &steps),
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
         Err(OpenError::Failed {
             step: PENDING_STEPS,
             class: ErrorClass::Other,
