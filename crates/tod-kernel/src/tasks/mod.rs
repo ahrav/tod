@@ -1,5 +1,7 @@
 use tod_core::records::{CorrelationId, TaskId, WaitState};
-use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, ToolRequest, WaitRequest};
+use tod_core::verbs::{
+    AuditOutcome, Lease, SettleOutcome, Settlement, Step, ToolRequest, WaitRequest,
+};
 
 use crate::{Kernel, KernelError};
 
@@ -43,6 +45,18 @@ impl Kernel {
         lease: &Lease,
         request: ToolRequest,
     ) -> Result<CorrelationId, KernelError> {
+        Err(KernelError::NotBuilt)
+    }
+}
+
+#[expect(
+    unused_variables,
+    reason = "audit stays NotBuilt through the reference kernel and reads no parameter"
+)]
+impl Kernel {
+    /// A host verb: for the closed `task`, whether its audit is due, upheld the pass or caught it. It commits
+    /// nothing; the caller's loop chooses the tasks it audits.
+    pub fn audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError> {
         Err(KernelError::NotBuilt)
     }
 }

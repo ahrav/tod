@@ -803,6 +803,25 @@ task `Running`, and a later finish under the same lease is judged afresh. A task
 `judges` link, and a task that serves the goal, finish on `Evidence` alone, so every sealed case of the
 invariant file finishes as before. At M0 `commit_step` is unchanged and returns `NotBuilt`.
 
+### `audit`: a host verb that answers for a closed task and commits nothing
+
+This entry extends "`propose_change`: a run's one path to a change of a scope or a judge record" and "Fifteen
+verbs on one handle, split between the run and the host". Decision 1 of the integrity specification (#23) adds a
+host verb, `audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError>`, whose parameter is the audited
+task. It stands in an `impl` block of its own at the end of `tasks/mod.rs`, under its own
+`#[expect(unused_variables)]`, as `run_tool` stands there. It returns `NotBuilt` and writes nothing until the
+audit suite's package builds it. A unit test of `tod-kernel` compares its whole result for a task id with
+`Err(KernelError::NotBuilt)` and finds the store empty with no commit counted.
+
+`AuditOutcome` stands in `tod_core::verbs` with three unit variants, carries `#[non_exhaustive]` and derives
+`Debug`, `Clone`, `Copy`, `PartialEq` and `Eq`, as `CheckStage` does. Once built, `audit` reads the owner `audits`
+link to the task's finding and that link's result. It answers `Due` while the link has no result, `Upheld` for a
+`Verified` result on the link's own copy and `Caught` for a `Disputed` one. It is a query: it commits nothing,
+and the task keeps its record and its store version. The caller's loop holds the audit share and chooses which
+tasks it audits; the kernel holds no share. The sealed integrity file compares each result of `audit` whole, so
+the three variants stay unit variants and the `Ok` type stands. `audit` was weighed against a fourth
+`CheckStage`, under which an unaudited pass and a caught one would read the same.
+
 ## Invariant tests
 
 ### One sealed file tests against the contract alone
