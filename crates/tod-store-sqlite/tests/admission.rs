@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, TransactionState};
 use tod_store_sqlite::{FILE_NAME, OpenError, SqliteStore, system_clock};
@@ -150,10 +151,10 @@ fn store_files(dir: &Path) -> [Vec<u8>; 2] {
     })
 }
 
-/// A store, its log and a leaked backup into its connection, kept alive across the call under test.
+/// A store, its log and a leaked backup into its connection, kept alive across the call under test. The
+/// refused connection is the last one on the store when it closes, so its close would checkpoint the log where
+/// `from_connection` left the close checkpoint on.
 struct LeakedBackup {
-    /// A connection that has read the store, so a closing connection leaves the log beside the main file.
-    peer: Connection,
     /// The backup's source, in memory, which the leaked backup pins.
     source: Connection,
     /// The main file and the log before the backup starts.
@@ -167,17 +168,20 @@ impl LeakedBackup {
     /// `sqlite3_backup_finish`, and says that such a call may malfunction or deadlock on a mutex. These tests
     /// break that requirement to observe what the compiled-in engine and `from_connection` do.
     fn start(dir: &Path, target: &mut Connection) -> Self {
-        let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
-        let page: i64 = peer
+        let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at the writer's close");
+        let page: i64 = writer
             .query_row("SELECT page_size FROM pragma_page_size, meta", [], |row| {
                 row.get(0)
             })
             .expect("read the page size and the store");
-        let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
         writer
             .execute_batch("UPDATE meta SET clock_mark = 7")
             .expect("commit to the log");
         drop(writer);
+        // `target` has read nothing, so it holds no lock that a read of the main file would drop.
         let before = store_files(dir);
         assert!(!before[1].is_empty(), "the store has a committed log");
         // A destination in write-ahead-log mode takes pages of its own size alone; two pages of filler keep
@@ -200,14 +204,11 @@ impl LeakedBackup {
                 && target.transaction_state(None::<&str>) == Ok(TransactionState::Write),
             "the leaked backup holds a write transaction that autocommit and busy do not show"
         );
-        Self {
-            peer,
-            source,
-            before,
-        }
+        Self { source, before }
     }
 
-    /// Compares the store's files with their state before the backup, then ends the fixture. The leaked backup
+    /// Compares the store's files with their state before the backup, after the refused connection closed and
+    /// while no connection is open on the store, then ends the fixture. The leaked backup
     /// pins its source, whose close the engine answers with BUSY, and still points at the closed target, so
     /// nothing writes through the source and its handle stays open until the process exits.
     fn finish(self, dir: &Path) {
@@ -223,7 +224,6 @@ impl LeakedBackup {
             );
         }
         std::mem::forget(self.source);
-        drop(self.peer);
     }
 }
 

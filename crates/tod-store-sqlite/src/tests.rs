@@ -3,11 +3,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, TransactionState};
 
 use super::{
     ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, SqliteStore, admit, check,
-    check_length, layout, migrate, open_file, system_clock, transaction,
+    check_length, hold, layout, migrate, open_file, system_clock, transaction,
 };
 
 const SECOND_STEP: &str = "ALTER TABLE record ADD COLUMN later BLOB;
@@ -476,14 +477,19 @@ fn admit_refuses_a_connection_with_an_active_statement() {
         let mut stepped = statement.query([]).expect("query");
         stepped.next().expect("step").expect("a row");
         assert!(connection.is_autocommit() && connection.is_busy(), "{sql}");
+        // Each case starts with the close checkpoint on, as a caller's connection has it, and takes the hold
+        // that `from_connection` sets before `admit`.
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+            .expect("turn the close checkpoint on");
+        assert!(!hold(&connection).expect("hold the log"), "{sql}");
         let refusal = admit(&connection).expect_err("an active statement");
         assert_eq!(refusal, OpenError::InTransaction, "{sql}");
         assert!(
             refusal.to_string().contains("active statement"),
             "{refusal}"
         );
-        let kept =
-            connection.db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE);
+        let kept = connection.db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE);
         assert!(
             kept.expect("read the close checkpoint setting"),
             "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"

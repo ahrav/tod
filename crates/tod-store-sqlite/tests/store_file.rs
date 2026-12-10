@@ -1863,17 +1863,17 @@ fn a_store_file_cut_inside_a_page_is_damaged_beside_a_log() {
             for cut in [1, 8] {
                 let dir = parent.join(format!("{name}-{cut}-{adopt}"));
                 store_beside_log(&dir, &base, cut, &log);
+                let before = store_and_log(&dir);
+                assert_eq!(before.0.len(), base.len() - cut, "the cut stands");
                 for again in [adopt, false] {
-                    assert_eq!(
-                        adopt_or_open(&dir, again, lagging()).expect_err("a cut inside a page"),
-                        OpenError::Damaged { code: 11 },
-                        "{name} log, less {cut} bytes, adopted: {again}"
+                    assert_refusal_keeps_the_files(
+                        &dir,
+                        &before,
+                        adopt_or_open(&dir, again, lagging()),
+                        &OpenError::Damaged { code: 11 },
+                        &format!("{name} log, less {cut} bytes, adopted: {again}"),
                     );
                 }
-                let length = fs::symlink_metadata(dir.join(FILE_NAME))
-                    .expect("stat")
-                    .len();
-                assert_eq!(length, (base.len() - cut) as u64, "the cut stays");
             }
         }
     }
@@ -1907,9 +1907,14 @@ fn from_connection_refuses_a_store_file_whose_name_moved_and_keeps_the_log() {
     let dir = parent.join("store");
     owner_store(&dir, b"");
     place_log(&dir, &log);
+    let moved = parent.join("moved.db");
     let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
-    fs::rename(dir.join(FILE_NAME), parent.join("moved.db")).expect("move the name away");
+    fs::rename(dir.join(FILE_NAME), &moved).expect("move the name away");
     let before = listing(&dir);
+    assert!(
+        before.contains(&(format!("{FILE_NAME}-wal").into(), file(&log))),
+        "the log stands beside the moved name"
+    );
     assert_eq!(
         SqliteStore::from_connection(connection, clock()).expect_err("a moved name"),
         OpenError::Failed {
@@ -1919,6 +1924,7 @@ fn from_connection_refuses_a_store_file_whose_name_moved_and_keeps_the_log() {
         }
     );
     assert_eq!(listing(&dir), before, "the committed log stays");
+    assert_eq!(entry(&moved), file(b""), "the moved file stands empty");
     remove(&parent);
 }
 
@@ -1959,6 +1965,11 @@ fn from_connection_refuses_schema_repair_mode() {
             .expect_err("a root page past the file"),
         OpenError::Damaged { code: 11 }
     );
+    assert_eq!(
+        listing(&dir),
+        before,
+        "the cold refusal leaves the store as it was"
+    );
     let warm = Connection::open(&path).expect("open");
     warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
         .expect("turn on repair mode");
@@ -1978,6 +1989,11 @@ fn from_connection_refuses_schema_repair_mode() {
     assert_eq!(
         SqliteStore::from_connection(warm, clock()).expect_err("a schema cached in repair mode"),
         OpenError::Damaged { code: 11 }
+    );
+    assert_eq!(
+        listing(&dir),
+        before,
+        "the warm refusal leaves the store as it was"
     );
     remove(&parent);
 }
@@ -2027,33 +2043,23 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
     remove(&parent);
 }
 
+/// A refusal at the `synchronous` statement, before `FULL` is verified, of a store with no log: the first read
+/// opened an empty log and its index, which hold no frame, so the refused connection's close removes both.
 #[test]
-fn a_refusal_before_full_is_verified_leaves_the_engine_files_to_the_next_open() {
+fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_was() {
     let parent = fresh("unverified-full");
     let base = base_store(&parent);
     let bytes = &base[..1000];
     let dir = parent.join("store");
     owner_store(&dir, bytes);
-    let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
-    assert_eq!(
-        SqliteStore::from_connection(connection, clock()).expect_err("a cut first page"),
-        OpenError::Damaged { code: 11 }
-    );
-    let names: Vec<_> = listing(&dir).into_iter().map(|(name, _)| name).collect();
-    assert_eq!(
-        names,
-        [".", FILE_NAME, "store.db-shm", "store.db-wal"],
-        "a refusal that cannot verify FULL keeps the log and its index"
-    );
-    assert_eq!(
-        SqliteStore::open(&dir, clock()).expect_err("the cut store"),
-        OpenError::Damaged { code: 11 }
-    );
-    assert_eq!(
-        listing(&dir),
-        store_alone(bytes),
-        "the next open's close removes both"
-    );
+    for adopt in [true, false] {
+        assert_eq!(
+            adopt_or_open(&dir, adopt, clock()).expect_err("a cut first page"),
+            OpenError::Damaged { code: 11 },
+            "adopted: {adopt}"
+        );
+        assert_eq!(listing(&dir), store_alone(bytes), "adopted: {adopt}");
+    }
     remove(&parent);
 }
 
