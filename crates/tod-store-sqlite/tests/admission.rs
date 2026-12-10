@@ -11,7 +11,12 @@ use rusqlite::{Connection, TransactionState};
 use tod_store_sqlite::{FILE_NAME, OpenError, SqliteStore, system_clock};
 
 fn with_store(name: impl AsRef<OsStr>, test: impl FnOnce(&Path, Connection)) {
-    let mut dir = std::ffi::OsString::from(format!("admission-{}-", std::process::id()));
+    // The time in nanoseconds keeps a directory that a failed earlier run left from meeting this one's name.
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a time after the epoch")
+        .as_nanos();
+    let mut dir = std::ffi::OsString::from(format!("admission-{}-{since}-", std::process::id()));
     dir.push(name);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(dir);
     drop(SqliteStore::create(&dir, Arc::new(system_clock)).expect("create and close a store"));
@@ -273,42 +278,38 @@ fn from_connection_keeps_the_store_whose_backup_rollback_is_vetoed() {
     }
 }
 
-/// The target of an unfinished backup whose handle is leaked holds a write transaction with autocommit on
-/// and no busy statement, so the read of the transaction state is the one check that refuses it.
+/// The target of an unfinished backup whose handle is leaked holds a write transaction with autocommit on and no
+/// busy statement, so the read of the transaction state is the one check that refuses it: the same store opens
+/// through `from_connection` on an idle connection, and its main file is a whole store that the preflight admits.
 #[test]
-fn the_target_of_a_leaked_backup_is_refused_and_attempts_no_write() {
-    with_store("backup", |dir, source| {
-        let mut target = Connection::open(dir.join("copy.db")).expect("open the backup's target");
-        let backup = Backup::new(&source, &mut target).expect("start a backup");
-        let step = backup.step(1).expect("copy one page");
-        assert_eq!(step, StepResult::More, "the backup stays unfinished");
-        std::mem::forget(backup);
-        assert!(
-            target.is_autocommit()
-                && !target.is_busy()
-                && target.transaction_state(None::<&str>) == Ok(TransactionState::Write),
-            "the leaked backup holds a write transaction that autocommit and busy do not show"
-        );
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        target
-            .authorizer(Some(move |context: AuthContext<'_>| {
-                sink.lock()
-                    .expect("lock the record")
-                    .push(format!("{:?}", context.action));
-                Authorization::Allow
-            }))
-            .expect("install the authorizer");
+fn from_connection_refuses_the_target_of_a_leaked_backup_and_attempts_no_write() {
+    with_store("backup", |dir, mut target| {
+        let fixture = LeakedBackup::start(dir, &mut target);
+        let seen = record_actions(&mut target, Authorization::Allow);
         assert_eq!(
             SqliteStore::from_connection(target, Arc::new(system_clock))
                 .expect_err("the target of a backup"),
             OpenError::InTransaction
         );
+        // The authorizer runs as each statement is prepared. `admit` prepares the checks after ROLLBACK only
+        // where the connection reads as idle again, and the locking-mode read follows the preflight.
         assert_eq!(
             *seen.lock().expect("lock the record"),
-            ["Transaction { operation: Rollback }"],
-            "the refusal rolls the backup's transaction back and attempts no write"
+            [
+                "Transaction { operation: Rollback }",
+                "Pragma { pragma_name: \"locking_mode\", pragma_value: None }",
+                "Pragma { pragma_name: \"writable_schema\", pragma_value: Some(\"RESET\") }",
+                "Pragma { pragma_name: \"synchronous\", pragma_value: Some(\"2\") }",
+                "Pragma { pragma_name: \"synchronous\", pragma_value: None }",
+            ],
+            "admission prepares ROLLBACK, then, past the preflight, the checks up to the readback of \
+             `synchronous`, and no write"
         );
-        drop(source);
+        fixture.finish(dir);
+        let idle = Connection::open(dir.join(FILE_NAME)).expect("open an idle connection");
+        drop(
+            SqliteStore::from_connection(idle, Arc::new(system_clock))
+                .expect("the same store opens"),
+        );
     });
 }
