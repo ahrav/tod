@@ -32,7 +32,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, TransactionState,
 };
 use tod_core::port_error::PortError;
-use tod_core::records::Timestamp;
+use tod_core::records::{MAX_BODY_LEN, Timestamp};
 
 pub use error::{ErrorClass, Fault, OpenError, Phase};
 
@@ -47,6 +47,10 @@ pub const FILE_NAME: &str = "store.db";
 /// and the rollback journal.
 const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest value the engine loads or builds on a handle's connection: a body of `MAX_BODY_LEN` bytes and commentlint: allow(JUDGE)
+/// the row's other columns, which hold at most 1,100 bytes with the record's header (a key and a source of commentlint: allow(JUDGE)
+/// at most 256 bytes, a delivery id of at most 516, two ids of 16 bytes and three integers). commentlint: allow(JUDGE)
+const LENGTH_LIMIT: usize = MAX_BODY_LEN + 4096;
 const OWNER_DIR: u32 = 0o700;
 const OWNER_FILE: u32 = 0o600;
 const FULL: i64 = 2;
