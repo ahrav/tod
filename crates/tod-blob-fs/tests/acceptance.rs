@@ -13,7 +13,7 @@ mod acceptance {
             use std::thread::{self, JoinHandle};
             use std::time::{Duration, Instant};
 
-            use rusqlite::{Connection, OpenFlags};
+            use rusqlite::{Connection, OpenFlags, params};
             use tod_blob_fs::{Durability, ErrorClass, FsBlobStore, OpenError};
             use tod_core::port_error::{PortError, PortErrorKind};
             use tod_core::ports::blob_store::BlobStore;
@@ -678,6 +678,50 @@ mod acceptance {
                 let offset = draws.within(0, len - 1);
                 let mask = u8::try_from(draws.within(1, 255)).expect("a mask fits a byte");
                 let hash = hash_of(&target);
+                let empty = Vec::new();
+                let tiny = draws.bytes(1);
+                let large_len = draws.within(65_536, 131_072);
+                let large = draws.bytes(large_len);
+                let changed = |bytes: &[u8], at: usize| {
+                    let mut bytes = bytes.to_vec();
+                    bytes[at] ^= mask;
+                    bytes
+                };
+                let replaced: [(&str, &Vec<u8>, Vec<u8>); 9] = [
+                    ("one byte under the hash of no bytes", &empty, vec![mask]),
+                    (
+                        "another payload under the hash of no bytes",
+                        &empty,
+                        target.clone(),
+                    ),
+                    (
+                        "another byte for a payload of one byte",
+                        &tiny,
+                        changed(&tiny, 0),
+                    ),
+                    ("no bytes for a payload of one byte", &tiny, Vec::new()),
+                    (
+                        "a large payload's first byte changed",
+                        &large,
+                        changed(&large, 0),
+                    ),
+                    (
+                        "a large payload's last byte changed",
+                        &large,
+                        changed(&large, large_len - 1),
+                    ),
+                    (
+                        "a large payload cut by its last byte",
+                        &large,
+                        large[..large_len - 1].to_vec(),
+                    ),
+                    (
+                        "a large payload cut to its first byte",
+                        &large,
+                        large[..1].to_vec(),
+                    ),
+                    ("no bytes for a large payload", &large, Vec::new()),
+                ];
                 let dir = fresh_case("a_flipped_byte_is_refused_and_repaired");
                 let root = dir.join("root");
                 {
@@ -740,6 +784,59 @@ mod acceptance {
                 assert_eq!(
                     rows(&root, home),
                     model_rows(others.iter().chain([&target]))
+                );
+                {
+                    let store = open(&root);
+                    for bytes in [&empty, &tiny, &large] {
+                        assert_eq!(store.put(home, bytes), Ok(hash_of(bytes)));
+                    }
+                }
+                for (what, payload, stored) in &replaced {
+                    let key = hash_of(payload);
+                    let updated = engine_open(&path)
+                        .execute(
+                            "UPDATE blob SET data = ?2 WHERE hash = ?1",
+                            params![&key.as_bytes()[..], stored],
+                        )
+                        .expect("replace the row's bytes through the case's own connection");
+                    assert_eq!(updated, 1, "{what}: the case replaces one row's bytes");
+                    let store = open(&root);
+                    assert_eq!(
+                        kind(store.get(home, &key)),
+                        PortErrorKind::Refused,
+                        "{what}: the row is refused"
+                    );
+                    let kept: Vec<u8> = engine_open(&path)
+                        .query_row(
+                            "SELECT data FROM blob WHERE hash = ?1",
+                            [&key.as_bytes()[..]],
+                            |row| row.get(0),
+                        )
+                        .expect("the refused row stays");
+                    assert_eq!(
+                        &kept, stored,
+                        "{what}: the refusal leaves the row as it was"
+                    );
+                    assert_eq!(
+                        store.put(home, payload),
+                        Ok(key),
+                        "{what}: the put repairs the row"
+                    );
+                    assert_eq!(
+                        store.get(home, &key),
+                        Ok(Some((*payload).clone())),
+                        "{what}"
+                    );
+                    drop(store);
+                    assert_eq!(
+                        open(&root).get(home, &key),
+                        Ok(Some((*payload).clone())),
+                        "{what}: a fresh handle reads the repaired row"
+                    );
+                }
+                assert_eq!(
+                    rows(&root, home),
+                    model_rows(others.iter().chain([&target, &empty, &tiny, &large]))
                 );
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
