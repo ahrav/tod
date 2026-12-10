@@ -117,13 +117,26 @@ pub fn case_path(case: &str, seed: u64) -> PathBuf {
 /// `case_dir` discards any previous contents for the same case and seed.
 pub fn case_dir(case: &str, seed: u64) -> PathBuf {
     let dir = case_path(case, seed);
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("remove the case directory: {error}"),
+    if dir.exists() {
+        remove_tree(&dir);
     }
     fs::create_dir(&dir).expect("make the case directory");
     dir
+}
+
+/// `remove_tree` panics before deletion if it finds a mount point at or below `dir`.
+pub fn remove_tree(dir: &Path) {
+    let mounts = fs::read_to_string("/proc/self/mountinfo").expect("read the mount table");
+    let dir = fs::canonicalize(dir).expect("resolve the case directory");
+    for line in mounts.lines() {
+        let point = line.split(' ').nth(4).expect("a mount point field");
+        let point = point.replace("\\040", " ");
+        assert!(
+            !Path::new(&point).starts_with(&dir),
+            "a mount stands under the case directory: {point}"
+        );
+    }
+    fs::remove_dir_all(&dir).expect("remove the case directory");
 }
 
 pub fn report(line: &str) {
@@ -223,12 +236,16 @@ impl Child {
     }
 }
 
-/// A parent that fails between a child's start and its kill still ends the child.
+/// A parent that fails between a child's start and its kill still ends the child, waiting at most `DEADLINE` commentlint: allow(JUDGE)
+/// for it to end. commentlint: allow(JUDGE)
 impl Drop for Child {
     fn drop(&mut self) {
         if let Ok(None) = self.process.try_wait() {
             let _ = self.process.kill();
-            let _ = self.process.wait();
+            let end = Instant::now() + DEADLINE;
+            while matches!(self.process.try_wait(), Ok(None)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
     }
 }

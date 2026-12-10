@@ -2,7 +2,7 @@ mod conformance {
     mod record_store {
         use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-        use std::sync::{Arc, Barrier};
+        use std::sync::{Arc, Barrier, mpsc};
         use std::thread;
         use std::time::{Duration, Instant};
 
@@ -23,8 +23,25 @@ mod conformance {
 
         fn fresh(name: &str) -> PathBuf {
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-            let _ = std::fs::remove_dir_all(&dir);
+            if dir.exists() {
+                remove_tree(&dir);
+            }
             dir
+        }
+
+        /// `remove_tree` panics before deletion if it finds a mount point at or below `dir`.
+        fn remove_tree(dir: &Path) {
+            let mounts = std::fs::read_to_string("/proc/self/mountinfo").expect("the mount table");
+            let dir = std::fs::canonicalize(dir).expect("resolve the store directory");
+            for line in mounts.lines() {
+                let point = line.split(' ').nth(4).expect("a mount point field");
+                let point = point.replace("\\040", " ");
+                assert!(
+                    !Path::new(&point).starts_with(&dir),
+                    "a mount under {point}"
+                );
+            }
+            std::fs::remove_dir_all(&dir).expect("remove the store");
         }
 
         /// Both `conformance` handles share a clock that advances one millisecond per read.
@@ -66,7 +83,7 @@ mod conformance {
             conformance(&store, &other, runs[0]);
             drop(other);
             let behind = SqliteStore::open(dir, fixed(1)).expect("a handle with a clock behind");
-            let stopped = quarantined(dir, Arc::clone(clock));
+            let stopped = quarantined(dir, fixed(1));
             conformance_indexed(&store, &behind, &stopped, runs[1]);
         }
 
@@ -79,7 +96,7 @@ mod conformance {
             drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the store"));
             suites(&dir, &clock, [1, 2]);
             suites(&dir, &clock, [3, 4]);
-            std::fs::remove_dir_all(&dir).expect("remove the store");
+            remove_tree(&dir);
         }
 
         fn subject(draw: u128) -> Record {
@@ -147,30 +164,45 @@ mod conformance {
                     );
                 }
             }
-            overlap(&handles);
+            overlap(&dir, &handles[1], &clock);
             drop(handles);
-            std::fs::remove_dir_all(&dir).expect("remove the store");
+            remove_tree(&dir);
         }
 
-        /// The writer waits after each batch until two more scans have finished, so scans run while batches
-        /// commit and between them, and some scan reads a part of the batches.
-        fn overlap(handles: &[Arc<SqliteStore>; 2]) {
+        /// Each batch's keys interleave with every other batch's in key order, so a scan that read two committed
+        /// states would hold part of a batch. The writer waits after each batch until two more scans have
+        /// finished, and its commit hook holds one batch inside `COMMIT` while the reader scans.
+        fn overlap(dir: &Path, reader: &SqliteStore, clock: &HostClock) {
             const BATCHES: u128 = 24;
+            const HELD: u128 = 12;
             let first = 1 << 20;
-            let keys: Vec<Key> = (0..BATCHES * BATCH)
-                .map(|n| subject(first + n).key())
+            let record = move |batch: u128, n: u128| subject(first + n * BATCHES + batch);
+            let keys: Vec<Key> = (0..BATCHES)
+                .flat_map(|batch| (0..BATCH).map(move |n| record(batch, n).key()))
                 .collect();
-            let writer = Arc::clone(&handles[0]);
-            let (done, scans) = (
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicUsize::new(0)),
-            );
-            let (finished, scanned) = (Arc::clone(&done), Arc::clone(&scans));
+            let (entered, inside) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let armed = Arc::new(AtomicBool::new(false));
+            let hook = Arc::clone(&armed);
+            let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store");
+            connection
+                .commit_hook(Some(move || {
+                    if hook.swap(false, Ordering::SeqCst) {
+                        let _ = entered.send(());
+                        let _ = released.recv_timeout(DEADLINE);
+                    }
+                    false
+                }))
+                .expect("install the commit hook");
+            let writer =
+                SqliteStore::from_connection(connection, Arc::clone(clock)).expect("a writer");
+            let scans = Arc::new(AtomicUsize::new(0));
+            let scanned = Arc::clone(&scans);
             let commits = thread::spawn(move || {
                 for batch in 0..BATCHES {
-                    let records = (0..BATCH).map(|n| subject(first + batch * BATCH + n));
-                    let transaction = records.fold(Transaction::new(), |transaction, record| {
-                        transaction.put(record, Expect::Absent)
+                    armed.store(batch == HELD, Ordering::SeqCst);
+                    let transaction = (0..BATCH).fold(Transaction::new(), |transaction, n| {
+                        transaction.put(record(batch, n), Expect::Absent)
                     });
                     writer.commit(transaction).expect("a batch lands");
                     let (after, end) = (scanned.load(Ordering::SeqCst), Instant::now() + DEADLINE);
@@ -179,16 +211,27 @@ mod conformance {
                         thread::yield_now();
                     }
                 }
-                finished.store(true, Ordering::SeqCst);
             });
             let ours = |rows: Vec<tod_core::ports::record_store::Versioned>| {
                 rows.iter()
                     .filter(|row| keys.contains(&row.record().key()))
                     .count()
             };
-            let mut partial = 0;
-            while !done.load(Ordering::SeqCst) {
-                let count = ours(handles[1].scan(RecordKind::Subject).expect("a scan"));
+            let (mut partial, mut held) = (0, false);
+            let end = Instant::now() + DEADLINE * 4;
+            while !commits.is_finished() {
+                assert!(Instant::now() < end, "the writer ends in time");
+                if inside.try_recv().is_ok() {
+                    let count = ours(reader.scan(RecordKind::Subject).expect("a scan"));
+                    let before = usize::try_from(HELD * BATCH).expect("a small count");
+                    assert_eq!(
+                        count, before,
+                        "a scan inside the held commit reads the batches before it"
+                    );
+                    release.send(()).expect("release the held commit");
+                    held = true;
+                }
+                let count = ours(reader.scan(RecordKind::Subject).expect("a scan"));
                 assert_eq!(
                     count % BATCH as usize,
                     0,
@@ -198,8 +241,9 @@ mod conformance {
                 scans.fetch_add(1, Ordering::SeqCst);
             }
             commits.join().expect("the writer ends");
+            assert!(held, "one scan ran inside a held commit");
             assert!(partial > 0, "some scan read a part of the batches");
-            let count = ours(handles[1].scan(RecordKind::Subject).expect("a scan"));
+            let count = ours(reader.scan(RecordKind::Subject).expect("a scan"));
             assert_eq!(count, keys.len(), "every batch landed");
         }
     }

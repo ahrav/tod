@@ -308,9 +308,13 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Option<&IndexEntry>) -> Resu
     let record = match decode(kind, body) {
         Ok(record) => record,
         Err(FormError::NewerThanReader { stored, reader, .. }) => {
-            let detail =
-                format!("a stored {kind:?} body is at form level {stored}, above this binary's {reader}");
-            return Err(Bad::Refused(PortError::new(PortErrorKind::Refused, &detail)));
+            let detail = format!(
+                "a stored {kind:?} body is at form level {stored}, above this binary's {reader}"
+            );
+            return Err(Bad::Refused(PortError::new(
+                PortErrorKind::Refused,
+                &detail,
+            )));
         }
         Err(_) => return Err(Bad::Damaged),
     };
@@ -337,7 +341,14 @@ fn judge(
         let meta = |row: &Row<'_>| {
             let mark = matches!(row.get_ref(2)?, ValueRef::Integer(mark) if mark >= 0);
             let (layout, level) = (row.get(0)?, row.get(1)?);
-            Ok((Meta { layout, level, schema }, mark))
+            Ok((
+                Meta {
+                    layout,
+                    level,
+                    schema,
+                },
+                mark,
+            ))
         };
         connection.query_row(META, [], meta).optional()
     })();
@@ -499,8 +510,12 @@ impl RecordStore for SqliteStore {
         let kind = RecordKind::Wait;
         let after = after_bytes(after.map(Key::Wait));
         let bound = params![task.to_bytes(), kind.code(), after, limit(page)];
-        self.lock()
-            .rows(kind, OPEN_WAITS, bound, Some(&IndexEntry::OpenWaitTask(task)))
+        self.lock().rows(
+            kind,
+            OPEN_WAITS,
+            bound,
+            Some(&IndexEntry::OpenWaitTask(task)),
+        )
     }
 
     /// `CommitError::Unavailable` takes precedence over transaction validation when the handle is quarantined.

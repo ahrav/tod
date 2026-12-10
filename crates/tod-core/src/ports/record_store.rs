@@ -486,23 +486,6 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
     }
 }
 
-#[cfg(test)]
-fn schema_version(record: &Record) -> SchemaVersion {
-    match record {
-        Record::Scope(record) => record.schema_version,
-        Record::Event(record) => record.schema_version,
-        Record::Task(record) => record.schema_version,
-        Record::Wait(record) => record.schema_version,
-        Record::Operation(record) => record.schema_version,
-        Record::TraceEntry(record) => record.schema_version,
-        Record::Subject(record) => record.schema_version,
-        Record::Link(record) => record.schema_version,
-        Record::Claim(record) => record.schema_version,
-        Record::SourceCursor(record) => record.schema_version,
-        Record::Note(record) => record.schema_version,
-    }
-}
-
 /// One lock protects the ordered rows and the store clock. Only [`InMemoryRecordStore::advance`] and
 /// [`InMemoryRecordStore::set`] change the clock.
 pub struct InMemoryRecordStore {
@@ -3686,9 +3669,6 @@ fn longest_note(mint: &mut Mint) -> Note {
     let each = length(&note) - empty;
     let wanted = (len - 200 - empty) / each;
     note.subjects.resize(wanted, subject);
-    while length(&note) > len - 140 {
-        note.subjects.pop();
-    }
     while length(&note) + each <= len - 140 {
         note.subjects.push(subject);
     }
@@ -3735,6 +3715,24 @@ fn body_at_the_bound_lands(store: &dyn RecordStore, mint: &mut Mint) {
             record,
             "a transaction with an oversized body applies none of its puts",
         );
+    }
+    // In isolation, the failing check and the stale put each yield `Conflict`, and the fence on `missing`
+    // yields `Fenced`.
+    let missing = mint.task().id;
+    let failing = [
+        Transaction::new().check(longest.key(), Expect::Version(7)),
+        Transaction::new().fence(missing, FencingToken::INITIAL),
+        Transaction::new().put(longest.clone(), Expect::Version(9)),
+    ];
+    let rule =
+        "an oversized body is Invalid ahead of a failing check, a failing fence and a stale put";
+    for transaction in failing {
+        let transaction = transaction
+            .put(over.clone(), Expect::Absent)
+            .put(fresh.clone(), Expect::Absent);
+        refused(store, transaction, CommitError::Invalid, rule);
+        holds(store, &longest, 1, rule);
+        absent(store, &fresh, rule);
     }
 }
 
@@ -4379,6 +4377,7 @@ mod tests {
         PagesReturnAStrayRow,
         RefusesABodyAtTheBound,
         OversizedAppliesTheRest,
+        JudgesGuardsBeforeSize,
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance_indexed` to detect. The caching
@@ -4922,24 +4921,38 @@ mod tests {
             {
                 return Err(CommitError::Invalid);
             }
-            let sized = |put: &&Put| length(put) != Err(FormError::TooLarge);
-            if self.fault == Fault::OversizedAppliesTheRest
-                && !transaction.puts.iter().all(|put| sized(&put))
+            let oversized = |put: &Put| super::encode(&put.record) == Err(FormError::TooLarge);
+            if self.fault == Fault::JudgesGuardsBeforeSize && transaction.puts.iter().any(oversized)
             {
-                let rest = Transaction {
-                    guards: Vec::new(),
-                    puts: transaction.puts.iter().filter(sized).cloned().collect(),
+                let guards = Transaction {
+                    guards: transaction.guards.clone(),
+                    puts: Vec::new(),
                 };
-                let _ = self.inner.commit(rest);
-                return Err(CommitError::Invalid);
+                self.inner.commit(guards)?;
             }
-            let known = |put: &&Put| super::schema_version(&put.record) == SchemaVersion::INITIAL;
-            if self.fault == Fault::InvalidAppliesTheRest
-                && !transaction.puts.iter().all(|put| known(&put))
+            let kept: Option<fn(&Put) -> bool> = match self.fault {
+                Fault::OversizedAppliesTheRest => {
+                    Some(|put| !matches!(super::encode(&put.record), Err(FormError::TooLarge)))
+                }
+                Fault::InvalidAppliesTheRest => Some(|put| {
+                    !matches!(
+                        super::encode(&put.record),
+                        Err(FormError::NotCurrent { .. })
+                    )
+                }),
+                _ => None,
+            };
+            if let Some(kept) = kept
+                && !transaction.puts.iter().all(kept)
             {
                 let rest = Transaction {
                     guards: Vec::new(),
-                    puts: transaction.puts.iter().filter(known).cloned().collect(),
+                    puts: transaction
+                        .puts
+                        .iter()
+                        .filter(|put| kept(put))
+                        .cloned()
+                        .collect(),
                 };
                 let _ = self.inner.commit(rest);
                 return Err(CommitError::Invalid);
@@ -5093,6 +5106,12 @@ mod tests {
     #[should_panic(expected = "a transaction with an oversized body applies none of its puts")]
     fn the_second_suite_catches_an_oversized_put_that_applies_the_rest() {
         run_faulty(Fault::OversizedAppliesTheRest);
+    }
+
+    #[test]
+    #[should_panic(expected = "an oversized body is Invalid ahead of a failing check")]
+    fn the_second_suite_catches_a_store_that_judges_guards_before_the_size() {
+        run_faulty(Fault::JudgesGuardsBeforeSize);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use tod_core::records::{
     EventKind, EventStatus, FencingToken, Key, Link, LinkId, LinkKind, Locator, Note, NoteId,
     Operation, OperationId, Origin, PayloadRef, RunId, Scope, ScopeId, Serves, SourceCursor,
     SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp,
-    TraceEntry, TraceId, TraceKind, Trigger, Wait, WorkerId,
+    TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_store_sqlite::{FILE_NAME, OpenError, Phase, SqliteStore};
 
@@ -627,11 +627,13 @@ fn check(dir: &Path, plan: &Plan, applied: usize, heard: &Heard, name: &str) -> 
         state, model,
         "after {name} the store equals the model after {applied} steps"
     );
+    // The mark is the reading the writer took before the last applied step, which a reader whose host clock
+    // stands below every writer reading returns exactly.
     let now = store.now().expect("now answers").as_millis();
     let last = heard.readings[&applied];
-    assert!(
-        now >= last,
-        "after {name} now {now} is at least the writer's reading {last}"
+    assert_eq!(
+        now, last,
+        "after {name} now is the writer's reading before step {applied}"
     );
     drop(store);
     let again = SqliteStore::open(dir, fixed(READER_CLOCK)).expect("open the store again");
@@ -640,6 +642,8 @@ fn check(dir: &Path, plan: &Plan, applied: usize, heard: &Heard, name: &str) -> 
         state,
         "a second open after {name} reads the same state"
     );
+    let now = again.now().expect("now answers").as_millis();
+    assert_eq!(now, last, "a second open after {name} reads the same mark");
     [2, 2]
 }
 
@@ -691,9 +695,10 @@ pub fn case() {
         [planned; 4],
         "every planned activation ran"
     );
+    stored_rows(&pass_dir(&case, 3), &plan, steps);
     raised_form_level(&pass_dir(&case, 3), &plan);
     newer_tag(&pass_dir(&case, 2), &plan);
-    std::fs::remove_dir_all(&case).expect("remove the case directory");
+    harness::remove_tree(&case);
 }
 
 /// A handle open across a raise of the form level, made through the case's own connection, is quarantined at
@@ -726,11 +731,133 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
         "the refused commit applies nothing"
     );
     drop(store);
+    let before = files(dir);
     let refused = SqliteStore::open(dir, fixed(READER_CLOCK)).map(drop);
     assert_eq!(
         refused,
         Err(OpenError::NewerFormLevel { found: 2, known: 1 }),
         "open refuses the raise"
+    );
+    assert_eq!(files(dir), before, "the refusal leaves the store as it was");
+    let text = refused.expect_err("the refusal").to_string();
+    let path = dir.to_string_lossy();
+    assert!(
+        !text.contains(path.as_ref()),
+        "the refusal holds no path: {text}"
+    );
+}
+
+fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .expect("list the store")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            (
+                entry.file_name(),
+                std::fs::read(entry.path()).expect("read an entry"),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+type StoredRow = (
+    i64,
+    Vec<u8>,
+    i64,
+    Vec<u8>,
+    [Option<Vec<u8>>; 4],
+    Option<i64>,
+);
+
+/// The model's row as decision 3 of the store file states it, built from the record's fields and the core's
+/// encodings: the delivery bytes of every event, the source's text, `created_at`, the correlation id of a
+/// pending event, and the task of an open wait; every other index column null.
+fn model_row(row: &Versioned) -> StoredRow {
+    const CODES: [(RecordKind, i64); 11] = [
+        (RecordKind::Scope, 1),
+        (RecordKind::Event, 2),
+        (RecordKind::Task, 3),
+        (RecordKind::Wait, 4),
+        (RecordKind::Operation, 5),
+        (RecordKind::TraceEntry, 6),
+        (RecordKind::Subject, 7),
+        (RecordKind::Link, 8),
+        (RecordKind::Claim, 9),
+        (RecordKind::SourceCursor, 10),
+        (RecordKind::Note, 11),
+    ];
+    let record = row.record();
+    let code = CODES
+        .iter()
+        .find(|(kind, _)| *kind == record.kind())
+        .expect("a kind")
+        .1;
+    let (mut columns, mut since) = ([None, None, None, None], None);
+    match record {
+        Record::Event(event) => {
+            columns[0] = Some(event.delivery_id.to_bytes());
+            if event.status == EventStatus::Pending {
+                columns[1] = Some(event.delivery_id.source().as_str().as_bytes().to_vec());
+                since = Some(i64::try_from(event.created_at.as_millis()).expect("a fixture time"));
+                columns[2] = event.correlation_id.map(|id| id.to_bytes().to_vec());
+            }
+        }
+        Record::Wait(wait) if wait.state == WaitState::Open => {
+            columns[3] = Some(wait.task.to_bytes().to_vec());
+        }
+        _ => {}
+    }
+    let body = tod_core::records::encode(record).expect("a model record encodes");
+    let version = i64::try_from(row.version()).expect("a small version");
+    (code, record.key().to_bytes(), version, body, columns, since)
+}
+
+/// The rows the store holds, read with SQL, equal the model's rows as `model_row` builds them, and each index
+/// column the plan fills is set on some row.
+fn stored_rows(dir: &Path, plan: &Plan, applied: usize) {
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("the case's own connection");
+    let sql = "SELECT kind, key, version, body, delivery, pending_source, pending_correlation, \
+               open_wait_task, pending_since FROM record ORDER BY kind, key";
+    let mut statement = connection.prepare(sql).expect("read the rows");
+    let rows = statement.query_map([], |row| {
+        let columns = [row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?];
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            columns,
+            row.get(8)?,
+        ))
+    });
+    let stored: Vec<StoredRow> = rows
+        .expect("the rows")
+        .collect::<rusqlite::Result<_>>()
+        .expect("the rows");
+    let mut expected: Vec<StoredRow> = plan.model(applied).values().map(model_row).collect();
+    expected.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    assert_eq!(
+        stored, expected,
+        "the stored rows follow the store's layout"
+    );
+    let kinds: std::collections::BTreeSet<i64> = stored.iter().map(|row| row.0).collect();
+    assert_eq!(kinds.len(), 11, "the store holds a row of every kind");
+    // The plan holds no pending event with a correlation id; a unit test of `src/` covers that column.
+    for column in [0, 1, 3] {
+        assert!(
+            stored.iter().any(|row| row.4[column].is_some()),
+            "index column {column} is set on some row"
+        );
+    }
+    assert!(
+        stored.iter().any(|row| row.5.is_some()),
+        "pending_since is set on some row"
+    );
+    assert!(
+        stored.iter().any(|row| row.0 == 2 && row.4[1].is_none()),
+        "a handled event holds no pending columns"
     );
 }
 

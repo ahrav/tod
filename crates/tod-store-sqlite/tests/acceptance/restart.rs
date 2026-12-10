@@ -21,9 +21,9 @@ use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
 use crate::harness::{self, Draws};
 
 const CASE: &str = "restart_cost_bounded";
-/// N: the commits of store A's history. Store B takes 9 N more. The lead's ruling of 2026-12-10 sets N to 100
-/// from the measured commit rate, so the acceptance binary meets its bound of 5 seconds.
-const HISTORY: usize = 100;
+/// N: the commits of store A's history. Store B takes 9 N more, 450. By the lead's ruling of 2026-12-10, N is
+/// 50: at N = 200 the acceptance binary took about 8 seconds and at N = 100 about 5, against its bound of 5.
+const HISTORY: usize = 50;
 /// Each history commit holds this many records: handled events and settled waits.
 const HISTORY_RECORDS: usize = 30;
 const SLACK: u64 = 64;
@@ -80,8 +80,8 @@ impl Fixture {
     }
 
     fn wait(&mut self, state: WaitState) -> Wait {
-        let id =
-            CorrelationId::mint(Self::at(), self.draw()).expect("an id time inside the id range");
+        let draw = self.draw();
+        let id = CorrelationId::mint(self.minted(), draw).expect("an id time inside the id range");
         let deadline = Timestamp::from_millis(AT + 3_600_000);
         let (trigger, cancel) = (Trigger::CompletionEvent, CancelRule::WithTask);
         let (task, scope, compartment) = (self.task.id, self.scope, self.compartment);
@@ -140,8 +140,8 @@ fn copy_store(from: &Path, to: &Path) {
     harness::owner_file(&to.join(FILE_NAME), &bytes);
 }
 
-/// What one store answers, with the engine operations each answer cost: the open, `get` and the four indexed
-/// reads.
+/// What one store answers, with the engine operations each answer cost: the open, `get`, the four indexed reads
+/// and two misses.
 #[derive(Debug)]
 struct Costed {
     answers: (
@@ -151,14 +151,27 @@ struct Costed {
         Vec<Versioned>,
         Vec<Versioned>,
     ),
-    costs: [u64; 6],
+    costs: [u64; 8],
+    misses: (Option<Versioned>, Option<Versioned>),
     scan: u64,
+}
+
+/// Misses whose keys sort past every history event and every history delivery, so a walk of the growing kind
+/// that stops at the first larger key still crosses the whole history.
+fn misses(fixture: &Fixture) -> (Key, DeliveryId) {
+    let late = Timestamp::from_millis(AT + 1_000_000_000);
+    let event = EventId::mint(late, 1).expect("an id time inside the id range");
+    let key = DeliveryKey::new("delivery-99999999-absent").expect("a valid key");
+    (
+        Key::Event(event),
+        DeliveryId::new(fixture.source.clone(), key),
+    )
 }
 
 fn measure(dir: &Path, fixture: &Fixture, current: &Event) -> Costed {
     let mut connection = Connection::open(dir.join(FILE_NAME)).expect("the case's connection");
     let operations = harness::count_operations(&mut connection);
-    let mut costs = [0; 6];
+    let mut costs = [0; 8];
     let mut cost = |index: usize| costs[index] = operations.swap(0, Ordering::Relaxed);
     let store = SqliteStore::from_connection(connection, stepped()).expect("open the store");
     cost(0);
@@ -181,6 +194,13 @@ fn measure(dir: &Path, fixture: &Fixture, current: &Event) -> Costed {
         .open_waits_of_task(fixture.task.id, None, limit)
         .expect("the open waits answer");
     cost(5);
+    let (absent, unused) = misses(fixture);
+    let missed = store.get(&absent).expect("a missed get answers");
+    cost(6);
+    let unheard = store
+        .event_by_delivery(&unused)
+        .expect("a missed delivery read answers");
+    cost(7);
     drop(cost);
     let scanned = store
         .scan(RecordKind::Event)
@@ -190,6 +210,7 @@ fn measure(dir: &Path, fixture: &Fixture, current: &Event) -> Costed {
     Costed {
         answers: (task, delivery, summary, events, waits),
         costs,
+        misses: (missed, unheard),
         scan,
     }
 }
@@ -231,9 +252,8 @@ pub fn case() {
     }
     let case = harness::case_dir(CASE, seed);
     let (a, b) = (case.join("a"), case.join("b"));
-    drop(SqliteStore::create(&a, stepped()).expect("create store A"));
-    SqliteStore::open(&a, stepped())
-        .expect("open store A")
+    SqliteStore::create(&a, stepped())
+        .expect("create store A")
         .commit(state)
         .expect("the current state lands");
     commit_history(&a, &mut fixture, HISTORY);
@@ -265,6 +285,11 @@ pub fn case() {
         short.answers, expected,
         "the stores answer the current state"
     );
+    assert_eq!(
+        (short.misses.clone(), long.misses.clone()),
+        ((None, None), (None, None)),
+        "the misses find no record"
+    );
     for (index, (a, b)) in short.costs.iter().zip(long.costs).enumerate() {
         assert!(
             *a > 0 && b > 0,
@@ -281,5 +306,5 @@ pub fn case() {
         long.scan,
         short.scan
     );
-    fs::remove_dir_all(&case).expect("remove the case directory");
+    harness::remove_tree(&case);
 }

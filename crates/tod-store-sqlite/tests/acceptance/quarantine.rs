@@ -5,13 +5,14 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{
     CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
@@ -79,10 +80,12 @@ impl Mint {
 }
 
 /// A connection the case opens with its probes installed before `from_connection`: a commit hook that refuses
-/// while armed, and a progress handler of period 1 that counts the engine's operations.
+/// while armed, a progress handler of period 1 that counts the engine's operations, and an authorizer that
+/// counts the `ROLLBACK` statements the connection prepares.
 struct Probe {
     armed: Arc<AtomicBool>,
     operations: Arc<AtomicU64>,
+    rollbacks: Arc<AtomicU64>,
 }
 
 impl Probe {
@@ -95,8 +98,26 @@ impl Probe {
             .commit_hook(Some(move || hook.swap(false, Ordering::SeqCst)))
             .expect("install the commit hook");
         let operations = harness::count_operations(&mut connection);
+        let rollbacks = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&rollbacks);
+        let count = move |context: AuthContext<'_>| {
+            if let AuthAction::Transaction { operation } = context.action
+                && matches!(operation, TransactionOperation::Rollback)
+            {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            Authorization::Allow
+        };
+        connection
+            .authorizer(Some(count))
+            .expect("install the authorizer");
         let store = SqliteStore::from_connection(connection, clock()).expect("a handle");
-        (store, Self { armed, operations })
+        let probe = Self {
+            armed,
+            operations,
+            rollbacks,
+        };
+        (store, probe)
     }
 }
 
@@ -195,6 +216,10 @@ fn after_fault(
             "the fault holds no path: {text}"
         );
     }
+    assert!(
+        probe.operations.load(Ordering::Relaxed) > 0,
+        "the progress handler counts this connection's operations"
+    );
     let before = lengths(&model.dir);
     if let Some(failed_at) = failed_at {
         assert_eq!(
@@ -280,8 +305,8 @@ fn after_fault(
 /// A child commits the subject the parent names by its number, through a handle of its own.
 fn child(role: &str, seed: u64) {
     let words: Vec<&str> = role.split(' ').collect();
-    let ["commit", dir, number] = words[..] else {
-        panic!("a commit child's role names a store and a number: {role}");
+    let ["commit", dir @ ("hook" | "full" | "damage"), number] = words[..] else {
+        panic!("a commit child's role names one of the case's stores and a number: {role}");
     };
     let dir = harness::case_path(CASE, seed).join(dir);
     let record = Mint::new(seed).subject(number.parse().expect("a record number"));
@@ -350,11 +375,14 @@ fn refused_by_the_hook(case: &Path, seed: u64, refusals: u64) {
         put_all(&failed[..2], Expect::Absent).put(failed[2].clone(), Expect::Version(1));
     probe.armed.store(true, Ordering::SeqCst);
     let failed_at = lengths(&model.dir);
+    probe.rollbacks.store(0, Ordering::SeqCst);
     assert_eq!(
         store.commit(transaction),
         Err(CommitError::Unavailable),
         "the hook's refusal"
     );
+    let rule = "the refused commit left the transaction, so the adapter issued no ROLLBACK";
+    assert_eq!(probe.rollbacks.load(Ordering::SeqCst), 0, "{rule}");
     after_fault(
         &store,
         &probe,
@@ -388,11 +416,14 @@ fn filled_under_a_page_limit(case: &Path, seed: u64, refusals: u64) {
     assert_eq!(store.fault(), None, "a fresh handle holds no fault");
     let failed = model.fresh(60);
     let failed_at = lengths(&model.dir);
+    probe.rollbacks.store(0, Ordering::SeqCst);
     assert_eq!(
         store.commit(put_all(&failed, Expect::Absent)),
         Err(CommitError::Unavailable),
         "a full store"
     );
+    let rule = "the full store left the transaction, so the adapter issued no ROLLBACK";
+    assert_eq!(probe.rollbacks.load(Ordering::SeqCst), 0, "{rule}");
     after_fault(
         &store,
         &probe,
@@ -426,6 +457,7 @@ fn damage_a_leaf(model: &mut Model, pick: usize) {
     let size: i64 = connection
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .expect("the page size");
+    let inspected = fs::metadata(model.dir.join(FILE_NAME)).expect("the inspected file");
     drop(connection);
     // The last three leaves stay whole, so the appends after the fault meet no damaged sibling.
     let index = 1 + pick % (leaves.len() - 4);
@@ -436,19 +468,39 @@ fn damage_a_leaf(model: &mut Model, pick: usize) {
         .write(true)
         .open(model.dir.join(FILE_NAME))
         .expect("open the file");
+    let opened = file.metadata().expect("the opened file");
+    assert_eq!(
+        (opened.dev(), opened.ino()),
+        (inspected.dev(), inspected.ino()),
+        "the case zeroes the file it inspected"
+    );
+    assert!(
+        offset + zeros.len() as u64 <= opened.len(),
+        "the page lies inside the file"
+    );
     file.write_all_at(&zeros, offset).expect("zero the page");
     file.sync_all().expect("sync the damage");
     drop(file);
     let connection = Connection::open(model.dir.join(FILE_NAME)).expect("the case's connection");
     let sql = "SELECT version FROM record WHERE kind = ?1 AND key = ?2";
-    for key in model.rows.keys() {
+    for (key, row) in &model.rows {
         let code = i64::from(key.kind().code());
         let read: rusqlite::Result<i64> =
             connection.query_row(sql, rusqlite::params![code, key.to_bytes()], |row| {
                 row.get(0)
             });
-        if read.is_err() {
-            model.damaged.push(key.clone());
+        match read {
+            Ok(version) => assert_eq!(
+                u64::try_from(version).ok(),
+                Some(row.version()),
+                "a key off the zeroed page reads its version"
+            ),
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.extended_code & 0xff == CORRUPT =>
+            {
+                model.damaged.push(key.clone());
+            }
+            Err(other) => panic!("a read fails only as damage of the zeroed page: {other}"),
         }
     }
     assert!(
@@ -467,6 +519,7 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
             let batch = model.fresh(50);
             model.commit(&store, &batch, Expect::Absent);
         }
+        model.reads(&store, "the store holds the model before the damage");
     }
     damage_a_leaf(&mut model, pick);
     drop(SqliteStore::open(&model.dir, clock()).expect("open passes beside a damaged page"));
@@ -501,11 +554,17 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
         let row = &model.rows[&key];
         let update = touched(row.record());
         let version = row.version();
-        let transaction = Transaction::new().put(update.clone(), Expect::Version(version));
+        // The fresh subject's key sorts past every model key, onto the last leaves, which stay whole.
+        let fresh = model.fresh(1).remove(0);
+        let transaction = Transaction::new()
+            .put(fresh.clone(), Expect::Absent)
+            .put(update.clone(), Expect::Version(version));
         failed_at = lengths(&model.dir);
+        probe.rollbacks.store(0, Ordering::SeqCst);
         match writer.commit(transaction) {
             Ok(()) => {
                 model.rows.insert(key, Versioned::new(update, version + 1));
+                model.rows.insert(fresh.key(), Versioned::new(fresh, 1));
             }
             Err(error) => {
                 assert_eq!(
@@ -513,7 +572,10 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
                     CommitError::Unavailable,
                     "an update that meets the page"
                 );
-                failed = Some(update);
+                let rule =
+                    "the failed update left the transaction open, and the adapter rolled it back";
+                assert_eq!(probe.rollbacks.load(Ordering::SeqCst), 1, "{rule}");
+                failed = Some([fresh, update]);
                 break;
             }
         }
@@ -531,7 +593,7 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
         &writer,
         &probe,
         &mut model,
-        &[failed],
+        &failed,
         (Phase::Put, ErrorClass::Corrupt, CORRUPT),
         refusals,
         None,
@@ -674,5 +736,5 @@ pub fn case() {
     damaged_page(&case, seed, schedule.refusals[2], schedule.page);
     busy_start(&case, seed);
     undecodable_task(&case, seed);
-    fs::remove_dir_all(&case).expect("remove the case directory");
+    harness::remove_tree(&case);
 }
