@@ -156,9 +156,7 @@ impl fmt::Display for OpenError {
                 f.write_str("the store file's meta row is missing or names another layout")
             }
             Self::InTransaction => f.write_str("the connection is inside a transaction"),
-            Self::Failed { step, class, code } => {
-                write!(f, "{step} failed: {class} error, code {code}")
-            }
+            Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }
     }
 }
@@ -174,14 +172,16 @@ pub(crate) fn extended_code(error: &rusqlite::Error) -> i32 {
     }
 }
 
+fn failed(step: &str, class: ErrorClass, code: i32) -> String {
+    format!("{step} failed: {class} error, code {code}")
+}
+
 pub(crate) fn unavailable(step: &'static str) -> impl Fn(rusqlite::Error) -> PortError {
     move |error| {
         let code = extended_code(&error);
-        let failed = OpenError::Failed {
-            step,
-            class: ErrorClass::of_code(code),
-            code,
-        };
-        PortError::new(PortErrorKind::Unavailable, &failed.to_string())
+        PortError::new(
+            PortErrorKind::Unavailable,
+            &failed(step, ErrorClass::of_code(code), code),
+        )
     }
 }

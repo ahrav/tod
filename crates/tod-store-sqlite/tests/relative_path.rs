@@ -1,6 +1,7 @@
 //! A single-test binary isolates the process-wide effect of `set_current_dir`.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ fn a_relative_directory_named_like_a_uri_holds_its_own_store() {
         fs::remove_dir_all(&root).expect("remove an earlier run's directory");
     }
     fs::create_dir_all(&root).expect("make the test's directory");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("set 0700");
     std::env::set_current_dir(&root).expect("enter the test's directory");
     let clock = || -> tod_store_sqlite::HostClock { Arc::new(system_clock) };
     drop(SqliteStore::create(Path::new("xy"), clock()).expect("create the decoy store"));

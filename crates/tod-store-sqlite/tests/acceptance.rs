@@ -160,19 +160,17 @@ mod acceptance {
                     1 => 65_536,
                     size => usize::from(size),
                 };
-                let cut = 2 + usize::try_from(schedule.cut_draw % (page as u64 - 2))
-                    .expect("a cut fits usize");
-                let cut_code = if cut < FIRST_CORRUPT_CUT {
-                    NOT_A_DATABASE
-                } else {
-                    CORRUPT
-                };
+                let short_cut =
+                    2 + usize::try_from(schedule.cut_draw % 22).expect("a cut fits usize");
+                let long_cut = FIRST_CORRUPT_CUT
+                    + usize::try_from(schedule.cut_draw % (page - FIRST_CORRUPT_CUT) as u64)
+                        .expect("a cut fits usize");
                 let mut fixtures = Vec::new();
 
-                fs::create_dir(case.join("missing")).expect("make the missing fixture's parent");
+                owner_dir(&case.join("missing"));
                 fixtures.push(fixture("missing", OpenError::NotRegularFile));
 
-                fs::create_dir(case.join("directory")).expect("make a fixture parent");
+                owner_dir(&case.join("directory"));
                 owner_dir(&at("directory"));
                 owner_dir(&at("directory").join(FILE_NAME));
                 fixtures.push(fixture("directory", OpenError::NotRegularFile));
@@ -195,18 +193,25 @@ mod acceptance {
                         },
                     ),
                     (
-                        "cut",
-                        base[..cut].to_vec(),
-                        OpenError::Damaged { code: cut_code },
+                        "short_cut",
+                        base[..short_cut].to_vec(),
+                        OpenError::Damaged {
+                            code: NOT_A_DATABASE,
+                        },
+                    ),
+                    (
+                        "long_cut",
+                        base[..long_cut].to_vec(),
+                        OpenError::Damaged { code: CORRUPT },
                     ),
                 ] {
-                    fs::create_dir(case.join(name)).expect("make a fixture parent");
+                    owner_dir(&case.join(name));
                     store_of(&at(name), &bytes);
                     fixtures.push(fixture(name, reason));
                 }
 
                 let other = case.join("other_application");
-                fs::create_dir(&other).expect("make a fixture parent");
+                owner_dir(&other);
                 owner_dir(&at("other_application"));
                 Connection::open(at("other_application").join(FILE_NAME))
                     .and_then(|connection| {
@@ -279,7 +284,7 @@ mod acceptance {
                         OpenError::Meta,
                     ),
                 ] {
-                    fs::create_dir(case.join(name)).expect("make a fixture parent");
+                    owner_dir(&case.join(name));
                     edited_copy(base, &at(name), &sql);
                     fixtures.push(fixture(name, reason));
                 }
@@ -288,18 +293,18 @@ mod acceptance {
                     ("group_dir", at("group_dir"), 0o750),
                     ("group_file", at("group_file").join(FILE_NAME), 0o640),
                 ] {
-                    fs::create_dir(case.join(name)).expect("make a fixture parent");
+                    owner_dir(&case.join(name));
                     store_of(&at(name), base);
                     fs::set_permissions(target, Permissions::from_mode(mode))
                         .expect("add a group bit");
                     fixtures.push(fixture(name, OpenError::ModeBits));
                 }
 
-                fs::create_dir(case.join("killed_empty_dir")).expect("make a fixture parent");
+                owner_dir(&case.join("killed_empty_dir"));
                 owner_dir(&at("killed_empty_dir"));
-                fs::create_dir(case.join("killed_empty_file")).expect("make a fixture parent");
+                owner_dir(&case.join("killed_empty_file"));
                 store_of(&at("killed_empty_file"), &[]);
-                fs::create_dir(case.join("killed_no_table")).expect("make a fixture parent");
+                owner_dir(&case.join("killed_no_table"));
                 store_of(&at("killed_no_table"), &[]);
                 Connection::open_with_flags(
                     at("killed_no_table").join(FILE_NAME),
@@ -354,6 +359,7 @@ mod acceptance {
                     fs::remove_dir_all(&case).expect("remove an earlier run's directory");
                 }
                 fs::create_dir_all(&case).expect("make the case's directory");
+                fs::set_permissions(&case, Permissions::from_mode(0o700)).expect("set 0700");
 
                 let base_dir = case.join("base");
                 drop(SqliteStore::create(&base_dir, clock()).expect("create the base store"));
@@ -392,7 +398,7 @@ mod acceptance {
                 }
 
                 let control = case.join("control");
-                fs::create_dir(&control).expect("make the control's parent");
+                owner_dir(&control);
                 store_of(&control.join("store"), &base);
                 let store = SqliteStore::open(&control.join("store"), clock())
                     .expect("a copy of the closed base store opens");

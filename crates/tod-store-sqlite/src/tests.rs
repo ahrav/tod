@@ -1,12 +1,13 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, TransactionState};
 
 use super::{
-    ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, SqliteStore, check, engine_name,
-    layout, migrate, open_file, parent_of, system_clock, transaction,
+    ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, SqliteStore, admit, check, layout,
+    migrate, open_file, system_clock, transaction,
 };
 
 const SECOND_STEP: &str = "ALTER TABLE record ADD COLUMN later BLOB;
@@ -22,6 +23,13 @@ const REPEATABLE_STEP: &str = "CREATE INDEX IF NOT EXISTS record_kind ON record 
 
 const THIRD_STEP: &str = "CREATE TABLE later (id INTEGER PRIMARY KEY) STRICT;";
 
+const IGNORING_STEP: &str =
+    "CREATE TRIGGER meta_kept BEFORE UPDATE ON meta BEGIN SELECT RAISE(IGNORE); END;";
+
+const DEFERRED_VIOLATION: &str = "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
+CREATE TABLE child (parent INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED) STRICT;
+INSERT INTO child SELECT kind FROM record;";
+
 const MARK: i64 = 777;
 
 fn fresh(name: &str) -> PathBuf {
@@ -34,6 +42,9 @@ fn fresh(name: &str) -> PathBuf {
         fs::remove_dir_all(&dir).expect("remove an earlier run's directory");
     }
     fs::create_dir_all(&dir).expect("make the test's directory");
+    for owned in [dir.parent().expect("the unit tests' directory"), &dir] {
+        fs::set_permissions(owned, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    }
     dir.join("store")
 }
 
@@ -92,7 +103,7 @@ fn store_with_rows(name: &str) -> (PathBuf, Vec<Row>) {
         .execute_batch(
             "INSERT INTO record (kind, key, version, body) VALUES
                (1, x'01', 1, x'aa'), (2, x'0203', 4, x'bbcc'), (11, x'ff', 9, x'');
-             UPDATE meta SET clock_mark = 777;",
+             UPDATE meta SET clock_mark = 777, form_level = 9;",
         )
         .expect("insert rows");
     let held = rows(&inner.connection);
@@ -109,7 +120,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(&inner.connection), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(&inner.connection);
-    assert_eq!((user_version, meta), (2, (1, 2, 1, MARK)));
+    assert_eq!((user_version, meta), (2, (1, 2, 9, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -138,7 +149,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 1, 1, MARK));
+    assert_eq!(before.2, (1, 1, 9, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 1");
@@ -171,9 +182,15 @@ fn a_lowered_synchronous_setting_reads_back_full() {
 fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
     let dir = fresh("busy");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
-    let settings = |store: &SqliteStore| -> [i64; 3] {
+    let settings = |store: &SqliteStore| -> [i64; 4] {
         let inner = store.inner.lock().expect("lock");
-        ["busy_timeout", "cache_size", "max_page_count"].map(|pragma| {
+        [
+            "busy_timeout",
+            "cache_size",
+            "max_page_count",
+            "wal_autocheckpoint",
+        ]
+        .map(|pragma| {
             inner
                 .connection
                 .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
@@ -191,10 +208,12 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
         .busy_timeout(std::time::Duration::from_millis(30))
         .expect("set a short timeout");
     connection
-        .execute_batch("PRAGMA cache_size = -1234; PRAGMA max_page_count = 54321;")
-        .expect("set the cache size and the page limit");
+        .execute_batch(
+            "PRAGMA cache_size = -1234; PRAGMA max_page_count = 54321; PRAGMA wal_autocheckpoint = 77;",
+        )
+        .expect("set the cache size, the page limit and the checkpoint size");
     let handed = SqliteStore::from_connection(connection, clock()).expect("from_connection");
-    assert_eq!(settings(&handed), [30, -1234, 54321]);
+    assert_eq!(settings(&handed), [30, -1234, 54321, 77]);
     drop((opened, handed));
     remove(dir.parent().expect("the test's directory"));
 }
@@ -230,17 +249,26 @@ fn an_engine_code_takes_the_class_of_its_primary_code() {
     );
     assert!(!engine(10).to_string().contains("an engine message"));
     let io = |code| OpenError::io("a step")(std::io::Error::from_raw_os_error(code));
-    for (code, class) in [
-        (28, ErrorClass::Full),
-        (122, ErrorClass::Full),
-        (2, ErrorClass::Io),
-    ] {
+    for (code, class) in [(28, ErrorClass::Full), (2, ErrorClass::Io)] {
         assert_eq!(
             io(code),
             OpenError::Failed {
                 step: "a step",
                 class,
                 code
+            }
+        );
+    }
+    for kind in [
+        std::io::ErrorKind::StorageFull,
+        std::io::ErrorKind::QuotaExceeded,
+    ] {
+        assert_eq!(
+            OpenError::io("a step")(std::io::Error::from(kind)),
+            OpenError::Failed {
+                step: "a step",
+                class: ErrorClass::Full,
+                code: 0
             }
         );
     }
@@ -301,7 +329,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (3, (1, 3, 1, MARK)));
+    assert_eq!((moved.1, moved.2), (3, (1, 3, 9, MARK)));
     assert_eq!(migrate(&stale, &three), Ok(()));
     assert_eq!(state(&connect(&dir)), moved);
     drop(stale);
@@ -320,7 +348,7 @@ fn a_failed_check_ends_its_read_transaction() {
         &connection,
         TransactionBehavior::Deferred,
         "run the checks",
-        || check(&connection, layout::STEPS),
+        |guard| check(guard, layout::STEPS),
     );
     assert_eq!(refusal, Err(OpenError::ApplicationId { found: 7 }));
     assert!(connection.is_autocommit());
@@ -333,43 +361,114 @@ fn a_failed_check_ends_its_read_transaction() {
 }
 
 #[test]
-fn from_connection_refuses_a_connection_with_an_active_statement() {
+fn admit_refuses_a_connection_with_an_active_statement() {
     let dir = fresh("active-statement");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let connection = connect(&dir);
-    let mut statement = connection.prepare("SELECT id FROM meta").expect("prepare");
-    let mut stepped = statement.query([]).expect("query");
-    stepped.next().expect("step").expect("the meta row");
-    // The stepped statement keeps a read transaction active even while `is_autocommit()` returns true.
-    std::mem::forget(stepped);
-    std::mem::forget(statement);
+    for sql in ["SELECT id FROM meta", "SELECT 1 UNION ALL SELECT 2"] {
+        let mut statement = connection.prepare(sql).expect("prepare");
+        let mut stepped = statement.query([]).expect("query");
+        stepped.next().expect("step").expect("a row");
+        assert!(connection.is_autocommit() && connection.is_busy(), "{sql}");
+        assert_eq!(admit(&connection), Err(OpenError::InTransaction), "{sql}");
+    }
+    assert_eq!(admit(&connection), Ok(()));
+    drop(connection);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+#[test]
+fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
+    let dir = fresh("refused-transaction");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let connection = connect(&dir);
+    connection
+        .execute_batch(
+            "PRAGMA synchronous = OFF; BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;",
+        )
+        .expect("stage a write at synchronous OFF");
+    assert_eq!(admit(&connection), Err(OpenError::InTransaction));
     assert!(connection.is_autocommit());
+    let level: i64 = connection
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .expect("read synchronous");
+    assert_eq!(level, 2);
     assert_eq!(
-        SqliteStore::from_connection(connection, clock()).expect_err("an active statement"),
-        OpenError::InTransaction
+        state(&connect(&dir)).2,
+        (1, 1, 1, 0),
+        "the staged write is gone"
     );
+    drop(connection);
     remove(dir.parent().expect("the test's directory"));
 }
 
 #[test]
 fn from_connection_refuses_a_connection_with_a_temp_object() {
-    let dir = fresh("temp-object");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let (dir, held) = store_with_rows("temp-object");
+    let before = state(&connect(&dir));
+    for steps in [layout::STEPS, &[layout::STEPS[0], SECOND_STEP][..]] {
+        let connection = connect(&dir);
+        connection
+            .execute_batch(
+                "CREATE TEMP TABLE meta (id INTEGER PRIMARY KEY, layout INTEGER, clock_mark INTEGER);
+                 INSERT INTO temp.meta VALUES (1, 1, 99999999999999);",
+            )
+            .expect("make a temp meta table");
+        assert_eq!(
+            SqliteStore::with_steps(connection, clock(), steps).expect_err("a temp object"),
+            OpenError::Failed {
+                step: "check the temporary schema",
+                class: ErrorClass::Other,
+                code: 0,
+            }
+        );
+    }
+    let connection = connect(&dir);
+    assert_eq!(state(&connection), before);
+    assert_eq!(rows(&connection), held);
+    drop(connection);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+#[test]
+fn a_step_whose_marker_write_takes_no_effect_rolls_back() {
+    let (dir, held) = store_with_rows("ignored-marker");
+    let before = state(&connect(&dir));
+    let steps = [layout::STEPS[0], IGNORING_STEP];
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("an ignored update"),
+        OpenError::Meta
+    );
+    let connection = connect(&dir);
+    assert_eq!(state(&connection), before);
+    assert_eq!(rows(&connection), held);
+    drop(connection);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+#[test]
+fn a_refused_commit_leaves_the_store_as_it_was() {
+    let (dir, held) = store_with_rows("refused-commit");
+    let before = state(&connect(&dir));
+    let steps = [layout::STEPS[0], DEFERRED_VIOLATION];
     let connection = connect(&dir);
     connection
-        .execute_batch(
-            "CREATE TEMP TABLE meta (id INTEGER PRIMARY KEY, layout INTEGER, clock_mark INTEGER);
-             INSERT INTO temp.meta VALUES (1, 1, 99999999999999);",
-        )
-        .expect("make a temp meta table");
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .expect("turn on foreign keys");
     assert_eq!(
-        SqliteStore::from_connection(connection, clock()).expect_err("a temp object"),
-        OpenError::Failed {
-            step: "check the temporary schema",
+        migrate(&connection, &steps),
+        Err(OpenError::Failed {
+            step: PENDING_STEPS,
             class: ErrorClass::Other,
-            code: 0,
-        }
+            code: 787,
+        })
     );
+    assert!(connection.is_autocommit());
+    drop(connection);
+    let connection = connect(&dir);
+    assert_eq!(state(&connection), before);
+    assert_eq!(rows(&connection), held);
+    drop(connection);
     remove(dir.parent().expect("the test's directory"));
 }
 
@@ -385,19 +484,4 @@ fn open_file_creates_no_file() {
     );
     assert!(!path.exists());
     remove(dir.parent().expect("the test's directory"));
-}
-
-#[test]
-fn a_relative_name_reaches_the_engine_as_a_path() {
-    assert_eq!(
-        engine_name(Path::new("file:x/store.db")),
-        Path::new("./file:x/store.db")
-    );
-    assert_eq!(
-        engine_name(Path::new("/stores/file:x/store.db")),
-        Path::new("/stores/file:x/store.db")
-    );
-    assert_eq!(parent_of(Path::new("store")), Path::new("."));
-    assert_eq!(parent_of(Path::new("stores/store")), Path::new("stores"));
-    assert_eq!(parent_of(Path::new("/store")), Path::new("/"));
 }

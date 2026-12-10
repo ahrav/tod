@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, TransactionState,
 };
@@ -37,7 +38,9 @@ const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const OWNER_DIR: u32 = 0o700;
 const OWNER_FILE: u32 = 0o600;
-const SYNCHRONOUS: &str = "set synchronous to FULL";
+const FULL: i64 = 2;
+const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
+const OPEN_FILE: &str = "open the store file";
 const PENDING_STEPS: &str = "run the pending layout steps";
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
@@ -76,8 +79,8 @@ impl SqliteStore {
     /// it, opens the existing file read-write, sets a 5-second busy timeout and `synchronous=FULL`, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
     /// layout step, inserts the `meta` row `(1, 1, 1, 0)` and sets `user_version`, and syncs `dir`, then its
-    /// parent. The caller keeps `dir`'s parent in place, writable by the owner alone, for the length of the
-    /// call.
+    /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
+    /// and the life of the returned handle.
     ///
     /// # Errors
     ///
@@ -90,6 +93,7 @@ impl SqliteStore {
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         const WAL: &str = "switch to the write-ahead log";
         const LAYOUT: &str = "write the first layout";
+        let dir = &absolute(dir)?;
         DirBuilder::new()
             .mode(OWNER_DIR)
             .create(dir)
@@ -113,7 +117,7 @@ impl SqliteStore {
             .map_err(OpenError::io("sync the store file"))?;
         drop(file);
         let connection = open_file(&path)?;
-        set_pragma(&connection, "synchronous", 2, SYNCHRONOUS)?;
+        set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
         // `query_one` steps the statement to its end, so an error from committing the header reaches `create`.
         let mode: String = connection
             .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -121,11 +125,17 @@ impl SqliteStore {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(OpenError::setting(WAL));
         }
-        transaction(&connection, TransactionBehavior::Immediate, LAYOUT, || {
-            layout::apply(&connection, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT))
-        })?;
+        transaction(
+            &connection,
+            TransactionBehavior::Immediate,
+            LAYOUT,
+            |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
+        )?;
         sync_dir(dir, "sync the store directory")?;
-        sync_dir(parent_of(dir), "sync the store directory's parent")?;
+        sync_dir(
+            dir.parent().unwrap_or(dir),
+            "sync the store directory's parent",
+        )?;
         Ok(Self::new(connection, clock))
     }
 
@@ -133,34 +143,29 @@ impl SqliteStore {
     /// no regular file, or where an engine file beside it (the log, its shared-memory index, a rollback
     /// journal) exists as no regular file. `open` returns `ModeBits` where `dir`, `store.db` or an engine file
     /// grants a group or other permission, and `ApplicationId { found: 0 }` where `store.db` holds 0 or 1
-    /// bytes. `open` then opens the file read-write, refuses a read-only handle, sets a 5-second busy timeout
-    /// and passes the connection to `from_connection`. `open` reads each path by name, so the caller keeps
-    /// `dir` and its ancestors in place, writable by the owner alone.
+    /// bytes.
+    ///
+    /// The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call and the
+    /// life of the returned handle.
     ///
     /// # Errors
     ///
     /// `open` returns the first error in the order listed, then the errors of `from_connection`.
     pub fn open(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
+        let dir = &absolute(dir)?;
         let path = dir.join(FILE_NAME);
-        let file = match fs::symlink_metadata(&path) {
-            Ok(file) if file.is_file() => file,
-            Ok(_) => return Err(OpenError::NotRegularFile),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                return Err(OpenError::NotRegularFile);
-            }
-            Err(error) => return Err(OpenError::io("read the store file's metadata")(error)),
+        let Some(file) = regular(&path)? else {
+            return Err(OpenError::NotRegularFile);
         };
         let directory =
             fs::metadata(dir).map_err(OpenError::io("read the store directory's metadata"))?;
         let mut mode = directory.permissions().mode() | file.permissions().mode();
+        let (mut journal, mut protected) = (false, false);
         for suffix in ENGINE_FILES {
-            match fs::symlink_metadata(dir.join(format!("{FILE_NAME}{suffix}"))) {
-                Ok(found) if found.is_file() => mode |= found.permissions().mode(),
-                Ok(_) => return Err(OpenError::NotRegularFile),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(OpenError::io("read an engine file's metadata")(error)),
+            if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
+                mode |= found.permissions().mode();
+                protected |= found.permissions().mode() & 0o200 == 0;
+                journal |= suffix == "-journal";
             }
         }
         if mode & 0o077 != 0 {
@@ -168,6 +173,14 @@ impl SqliteStore {
         }
         if file.len() <= 1 {
             return Err(OpenError::ApplicationId { found: 0 });
+        }
+        if journal {
+            return Err(OpenError::setting(
+                "refuse a rollback journal beside the store file",
+            ));
+        }
+        if protected {
+            return Err(OpenError::setting(OPEN_FILE));
         }
         Self::from_connection(open_file(&path)?, clock)
     }
@@ -199,36 +212,29 @@ impl SqliteStore {
         steps: &[&str],
     ) -> Result<Self, OpenError> {
         const TEMPORARY: &str = "check the temporary schema";
-        let idle = connection.is_autocommit()
-            && matches!(
-                connection.transaction_state(None::<&str>),
-                Ok(TransactionState::None)
-            );
-        if !idle {
-            // A refused connection closes at synchronous=FULL. commentlint: allow(JUDGE)
-            let _ = set_pragma(&connection, "synchronous", 2, SYNCHRONOUS);
-            return Err(OpenError::InTransaction);
+        admit(&connection)?;
+        if connection.db_name(2).is_ok() {
+            return Err(OpenError::setting("check for attached databases"));
         }
-        set_pragma(&connection, "synchronous", 2, SYNCHRONOUS)?;
+        set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
         set_pragma(
             &connection,
             "read_uncommitted",
             0,
             "turn off uncommitted reads",
         )?;
-        let temporary: i64 = connection
-            .query_row("SELECT count(*) FROM temp.sqlite_schema", [], |row| {
-                row.get(0)
-            })
-            .map_err(OpenError::engine(TEMPORARY))?;
-        if temporary != 0 {
+        if scalar::<bool>(
+            &connection,
+            "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)",
+            TEMPORARY,
+        )? {
             return Err(OpenError::setting(TEMPORARY));
         }
         let current = transaction(
             &connection,
             TransactionBehavior::Deferred,
             "run the checks",
-            || check(&connection, steps),
+            |guard| check(guard, steps),
         )?;
         if current < steps.len() {
             migrate(&connection, steps)?;
@@ -247,8 +253,7 @@ impl SqliteStore {
     }
 
     /// The store's time: the greatest of the host clock, this handle's last reading and the `meta` row's
-    /// `clock_mark`, read with one statement. Readings on one handle are nondecreasing, and each reading is
-    /// at least the greatest `clock_mark` committed before the call.
+    /// `clock_mark`, read with one statement. Readings on one handle are nondecreasing. commentlint: allow(JUDGE)
     ///
     /// `now` calls the host clock before it takes the handle's lock, also on a call that then fails.
     ///
@@ -273,19 +278,22 @@ impl SqliteStore {
 /// `check` reports the first failure in validation order. On success, it returns the store's validated
 /// `user_version`.
 fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
-    let integer = |sql: &str, step: &'static str| {
-        connection
-            .query_row(sql, [], |row| row.get::<_, i64>(0))
-            .map_err(OpenError::engine(step))
-    };
     let rows = layout::schema_rows(connection).map_err(OpenError::engine("read the schema"))?;
-    let application_id = integer("PRAGMA main.application_id", "read the application id")?;
+    let application_id: i64 = scalar(
+        connection,
+        "PRAGMA main.application_id",
+        "read the application id",
+    )?;
     if application_id != layout::APPLICATION_ID {
         return Err(OpenError::ApplicationId {
             found: application_id,
         });
     }
-    let user_version = integer("PRAGMA main.user_version", "read the layout number")?;
+    let user_version: i64 = scalar(
+        connection,
+        "PRAGMA main.user_version",
+        "read the layout number",
+    )?;
     if user_version <= 0 {
         return Err(OpenError::NoLayout);
     }
@@ -298,9 +306,11 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
             known: layout::number(steps),
         });
     };
-    let mode: String = connection
-        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
-        .map_err(OpenError::engine("read the journal mode"))?;
+    let mode: String = scalar(
+        connection,
+        "PRAGMA main.journal_mode",
+        "read the journal mode",
+    )?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(OpenError::JournalMode);
     }
@@ -311,11 +321,11 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
     }
     let meta = connection
         .query_row("SELECT layout FROM main.meta WHERE id = 1", [], |row| {
-            row.get::<_, i64>(0)
+            Ok(matches!(row.get_ref(0)?, ValueRef::Integer(layout) if layout == user_version))
         })
         .optional()
         .map_err(OpenError::engine("read the meta row"))?;
-    if meta != Some(user_version) {
+    if meta != Some(true) {
         return Err(OpenError::Meta);
     }
     Ok(current)
@@ -328,65 +338,109 @@ fn migrate(connection: &Connection, steps: &[&str]) -> Result<(), OpenError> {
         connection,
         TransactionBehavior::Immediate,
         PENDING_STEPS,
-        || {
-            let current = check(connection, steps)?;
+        |guard| {
+            let current = check(guard, steps)?;
             if current < steps.len() {
-                layout::apply(connection, steps, current)
-                    .map_err(OpenError::engine(PENDING_STEPS))?;
+                layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
+                // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
+                if check(guard, steps)? != steps.len() {
+                    return Err(OpenError::setting(PENDING_STEPS));
+                }
             }
             Ok(())
         },
     )
 }
 
-/// If `body` or `commit` fails, dropping `guard` rolls back the transaction and `transaction` returns the
-/// original error.
+/// The guard's drop rolls back a transaction that is still open when `body` or `COMMIT` fails. A `COMMIT`
+/// error can come after the transaction became durable. A `BEGIN` or `COMMIT` that leaves the autocommit
+/// state unchanged fails at `step`.
 fn transaction<T>(
     connection: &Connection,
     behavior: TransactionBehavior,
     step: &'static str,
-    body: impl FnOnce() -> Result<T, OpenError>,
+    body: impl FnOnce(&Transaction<'_>) -> Result<T, OpenError>,
 ) -> Result<T, OpenError> {
     let guard =
         Transaction::new_unchecked(connection, behavior).map_err(OpenError::engine(step))?;
-    let value = body()?;
-    guard.commit().map_err(OpenError::engine(step))?;
+    if connection.is_autocommit() {
+        return Err(OpenError::setting(step));
+    }
+    let value = body(&guard)?;
+    connection
+        .execute_batch("COMMIT")
+        .map_err(OpenError::engine(step))?;
+    if !connection.is_autocommit() {
+        return Err(OpenError::setting(step));
+    }
+    drop(guard);
     Ok(value)
 }
 
-fn open_file(path: &Path) -> Result<Connection, OpenError> {
-    const STEP: &str = "open the store file";
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection =
-        Connection::open_with_flags(engine_name(path), flags).map_err(OpenError::engine(STEP))?;
-    // The engine opens a write-protected file read-only under the read-write flag.
-    if connection
-        .is_readonly(rusqlite::MAIN_DB)
-        .map_err(OpenError::engine(STEP))?
-    {
-        return Err(OpenError::setting(STEP));
+fn admit(connection: &Connection) -> Result<(), OpenError> {
+    let idle = connection.is_autocommit()
+        && !connection.is_busy()
+        && matches!(
+            connection.transaction_state(None::<&str>),
+            Ok(TransactionState::None)
+        );
+    if !idle {
+        let _ = connection.execute_batch("ROLLBACK");
+        let _ = set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS);
+        return Err(OpenError::InTransaction);
     }
+    writable(connection, "check that the connection writes")
+}
+
+/// The engine opens a write-protected file read-only under the read-write flag.
+fn writable(connection: &Connection, step: &'static str) -> Result<(), OpenError> {
+    let read_only = connection
+        .is_readonly(rusqlite::MAIN_DB)
+        .map_err(OpenError::engine(step))?;
+    if read_only || scalar::<bool>(connection, "PRAGMA query_only", step)? {
+        return Err(OpenError::setting(step));
+    }
+    Ok(())
+}
+
+fn open_file(path: &Path) -> Result<Connection, OpenError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+    let connection =
+        Connection::open_with_flags(path, flags).map_err(OpenError::engine(OPEN_FILE))?;
+    writable(&connection, OPEN_FILE)?;
     connection
         .busy_timeout(BUSY_TIMEOUT)
         .map_err(OpenError::engine("set the busy timeout"))?;
     Ok(connection)
 }
 
-/// The engine reads a name that starts with `file:` as a URI, so `engine_name` anchors a relative path at
-/// `./`.
-fn engine_name(path: &Path) -> PathBuf {
-    if path.is_relative() {
-        Path::new(".").join(path)
-    } else {
-        path.to_path_buf()
+/// Using one absolute path for the call keeps `dir` stable across working-directory changes and prevents a
+/// relative `file:` prefix from reaching the engine.
+fn absolute(dir: &Path) -> Result<PathBuf, OpenError> {
+    std::path::absolute(dir).map_err(OpenError::io("resolve the store directory"))
+}
+
+fn regular(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() => Ok(Some(found)),
+        Ok(_) => Err(OpenError::NotRegularFile),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(error) => Err(OpenError::io("read a store file's metadata")(error)),
     }
 }
 
-fn parent_of(dir: &Path) -> &Path {
-    match dir.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
+fn scalar<T: FromSql>(
+    connection: &Connection,
+    sql: &str,
+    step: &'static str,
+) -> Result<T, OpenError> {
+    connection
+        .query_row(sql, [], |row| row.get(0))
+        .map_err(OpenError::engine(step))
 }
 
 fn set_pragma(
@@ -398,10 +452,7 @@ fn set_pragma(
     connection
         .execute_batch(&format!("PRAGMA {name} = {value}"))
         .map_err(OpenError::engine(step))?;
-    let read: i64 = connection
-        .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
-        .map_err(OpenError::engine(step))?;
-    if read == value {
+    if scalar::<i64>(connection, &format!("PRAGMA {name}"), step)? == value {
         Ok(())
     } else {
         Err(OpenError::setting(step))

@@ -176,7 +176,7 @@ fn linked_engine_is_at_least_3_51_3() {
     assert_eq!(
         version,
         rusqlite::ffi::SQLITE_VERSION_NUMBER,
-        "the linked engine is the compiled-in one"
+        "the run-time version equals the compiled-in version"
     );
 }
 
@@ -251,6 +251,7 @@ fn readings_hold_against_a_host_clock_that_steps_back() {
     writer
         .execute_batch("PRAGMA ignore_check_constraints = ON; UPDATE meta SET clock_mark = -5;")
         .expect("plant a negative mark");
+    host.store(99_000, Ordering::SeqCst);
     let error = store.now().expect_err("a negative mark is unavailable");
     assert_eq!(error.kind(), PortErrorKind::Unavailable);
     writer
@@ -439,11 +440,13 @@ fn the_earlier_reason_wins_when_two_hold() {
         Connection::open(dir.join(FILE_NAME))
             .and_then(|connection| connection.execute_batch(sql))
             .expect("edit the copy");
+        let before = listing(&dir);
         assert_eq!(
             SqliteStore::open(&dir, clock()).expect_err(name),
             expected,
             "{name}"
         );
+        assert_eq!(listing(&dir), before, "{name}");
     }
 
     let empty_with_group_bit = parent.join("empty_with_group_bit");
@@ -518,9 +521,12 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     fs::create_dir(log_directory.join(format!("{FILE_NAME}-wal"))).expect("a directory at the log");
     let index_socket = parent.join("index_socket");
     owner_store(&index_socket, &base);
-    let listener =
-        std::os::unix::net::UnixListener::bind(index_socket.join(format!("{FILE_NAME}-shm")))
-            .expect("a socket at the shared-memory file");
+    let index = index_socket.join(format!("{FILE_NAME}-shm"));
+    let listener = std::os::unix::net::UnixListener::bind(&index).ok();
+    if listener.is_none() {
+        eprintln!("the socket path is too long to bind; the test puts a directory at the index");
+        fs::create_dir(&index).expect("a directory at the shared-memory file");
+    }
     let journal_link = parent.join("journal_link");
     owner_store(&journal_link, &base);
     std::os::unix::fs::symlink(
@@ -535,11 +541,13 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
         &index_socket,
         &journal_link,
     ] {
+        let before = dir.is_dir().then(|| listing(dir));
         assert_eq!(
             SqliteStore::open(dir, clock()).expect_err("no regular file"),
             OpenError::NotRegularFile,
             "{dir:?}"
         );
+        assert_eq!(dir.is_dir().then(|| listing(dir)), before, "{dir:?}");
     }
     drop(listener);
     SqliteStore::open(&base_dir, clock()).expect("the base store opens");
@@ -625,8 +633,8 @@ fn schema_text_that_is_not_utf8_meets_the_header_checks_first() {
     drop(SqliteStore::create(&base_dir, clock()).expect("create"));
     let base = fs::read(base_dir.join(FILE_NAME)).expect("read the base store");
     let foreign = parent.join("foreign");
-    owner_store(&foreign, &[]);
-    fs::remove_file(foreign.join(FILE_NAME)).expect("remove the empty file");
+    fs::create_dir(&foreign).expect("make the store directory");
+    fs::set_permissions(&foreign, fs::Permissions::from_mode(0o700)).expect("set 0700");
     set_schema_text(
         &foreign.join(FILE_NAME),
         "note",
@@ -687,6 +695,209 @@ fn a_damaged_meta_page_is_damaged() {
     remove(&parent);
 }
 
+fn base_store(parent: &Path) -> Vec<u8> {
+    let base_dir = parent.join("base");
+    drop(SqliteStore::create(&base_dir, clock()).expect("create"));
+    fs::read(base_dir.join(FILE_NAME)).expect("read the base store")
+}
+
+fn failed(step: &'static str) -> OpenError {
+    OpenError::Failed {
+        step,
+        class: ErrorClass::Other,
+        code: 0,
+    }
+}
+
+#[test]
+fn open_refuses_a_rollback_journal_beside_the_store_file() {
+    let parent = fresh("journal");
+    let base = base_store(&parent);
+    let rollback = parent.join("rollback.db");
+    let writer = Connection::open(&rollback).expect("open a rollback-mode database");
+    writer
+        .execute_batch(
+            "CREATE TABLE t (a BLOB); INSERT INTO t VALUES (randomblob(100000));
+             BEGIN IMMEDIATE; UPDATE t SET a = randomblob(100000);",
+        )
+        .expect("stage a write in rollback mode");
+    let journal = fs::read(parent.join("rollback.db-journal")).expect("read the hot journal");
+    writer.execute_batch("ROLLBACK").expect("roll back");
+    assert!(journal.len() > 512, "the journal holds pages");
+    let dir = parent.join("store");
+    owner_store(&dir, &base);
+    let path = dir.join(format!("{FILE_NAME}-journal"));
+    fs::write(&path, &journal).expect("write the journal");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
+    let before = listing(&dir);
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).expect_err("a journal"),
+        failed("refuse a rollback journal beside the store file")
+    );
+    assert_eq!(listing(&dir), before);
+    drop(writer);
+    remove(&parent);
+}
+
+#[test]
+fn open_refuses_an_engine_file_without_the_owners_write_bit() {
+    let parent = fresh("protected-engine-file");
+    let base = base_store(&parent);
+    for (suffix, mode) in [("-wal", 0o400), ("-shm", 0o400), ("-wal", 0o600)] {
+        let dir = parent.join(format!("{suffix}-{mode:o}"));
+        owner_store(&dir, &base);
+        let engine_file = dir.join(format!("{FILE_NAME}{suffix}"));
+        fs::write(&engine_file, []).expect("write an engine file");
+        fs::set_permissions(&engine_file, fs::Permissions::from_mode(mode)).expect("set the mode");
+        if mode == 0o600 {
+            SqliteStore::open(&dir, clock()).expect("an owner-writable log");
+            continue;
+        }
+        let before = listing(&dir);
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).expect_err(suffix),
+            failed("open the store file")
+        );
+        assert_eq!(listing(&dir), before, "{suffix}");
+        fs::set_permissions(&engine_file, fs::Permissions::from_mode(0o600)).expect("set 0600");
+    }
+    remove(&parent);
+}
+
+#[test]
+fn from_connection_refuses_a_connection_that_cannot_write_or_holds_an_attachment() {
+    let parent = fresh("cannot-write");
+    let dir = parent.join("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let path = dir.join(FILE_NAME);
+    let before = listing(&dir);
+    let read_only = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open read-only");
+    let query_only = Connection::open(&path).expect("open");
+    query_only
+        .execute_batch("PRAGMA query_only = ON")
+        .expect("set query_only");
+    for connection in [read_only, query_only] {
+        assert_eq!(
+            SqliteStore::from_connection(connection, clock()).expect_err("cannot write"),
+            failed("check that the connection writes")
+        );
+    }
+    assert_eq!(listing(&dir), before);
+    let attached = Connection::open(&path).expect("open");
+    attached
+        .execute(
+            "ATTACH DATABASE ?1 AS side",
+            [parent.join("side.db").to_string_lossy()],
+        )
+        .expect("attach a database");
+    assert_eq!(
+        SqliteStore::from_connection(attached, clock()).expect_err("an attachment"),
+        failed("check for attached databases")
+    );
+    SqliteStore::from_connection(Connection::open(&path).expect("open"), clock())
+        .expect("a read-write connection");
+    remove(&parent);
+}
+
+#[test]
+fn from_connection_refuses_a_store_file_of_0_or_1_byte() {
+    let parent = fresh("tiny-connection");
+    for (name, bytes) in [("empty", &b""[..]), ("one_byte", &b"x"[..])] {
+        let dir = parent.join(name);
+        owner_store(&dir, bytes);
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+        assert_eq!(
+            SqliteStore::from_connection(connection, clock()).expect_err(name),
+            OpenError::ApplicationId { found: 0 }
+        );
+    }
+    remove(&parent);
+}
+
+#[test]
+fn a_store_in_utf16_opens() {
+    let parent = fresh("utf16");
+    for encoding in ["UTF-16le", "UTF-16be"] {
+        let dir = parent.join(encoding);
+        fs::create_dir(&dir).expect("make the store directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
+        let path = dir.join(FILE_NAME);
+        let connection = Connection::open(&path).expect("open a new database");
+        connection
+            .execute_batch(&format!(
+                "PRAGMA encoding = '{encoding}'; PRAGMA journal_mode = WAL;
+                 PRAGMA application_id = 1416586322; {RECORD};"
+            ))
+            .expect("start the layout");
+        for (_, _, _, sql) in &CREATED_SCHEMA[..4] {
+            connection.execute_batch(sql).expect("make an index");
+        }
+        connection
+            .execute_batch(&format!(
+                "{META}; INSERT INTO meta VALUES (1, 1, 1, 0); PRAGMA user_version = 1;"
+            ))
+            .expect("finish the layout");
+        connection
+            .close()
+            .map_err(|(_, error)| error)
+            .expect("close");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        let store = SqliteStore::open(&dir, clock()).expect(encoding);
+        store.now().expect("read the clock");
+    }
+    remove(&parent);
+}
+
+fn edit_meta_text(path: &Path, sql: &str) {
+    let connection = Connection::open(path).expect("open the copy");
+    connection
+        .execute_batch(&format!("PRAGMA writable_schema = ON; {sql}"))
+        .expect("edit the meta table's text");
+    connection
+        .close()
+        .map_err(|(_, error)| error)
+        .expect("close the copy");
+}
+
+#[test]
+fn a_meta_cell_of_another_storage_class_is_refused() {
+    let parent = fresh("storage-class");
+    let base = base_store(&parent);
+    let text_layout = parent.join("text_layout");
+    owner_store(&text_layout, &base);
+    let path = text_layout.join(FILE_NAME);
+    edit_meta_text(
+        &path,
+        "UPDATE sqlite_schema SET sql = replace(sql, ') STRICT', ')') WHERE name = 'meta';",
+    );
+    Connection::open(&path)
+        .and_then(|connection| connection.execute_batch("UPDATE meta SET layout = '1x'"))
+        .expect("write a text layout");
+    edit_meta_text(
+        &path,
+        "UPDATE sqlite_schema SET sql = sql || ' STRICT' WHERE name = 'meta';",
+    );
+    let blob_text = parent.join("blob_text");
+    owner_store(&blob_text, &base);
+    edit_meta_text(
+        &blob_text.join(FILE_NAME),
+        "UPDATE sqlite_schema SET sql = CAST(sql AS BLOB) WHERE name = 'meta';",
+    );
+    for (dir, expected) in [
+        (&text_layout, OpenError::Meta),
+        (&blob_text, OpenError::Schema),
+    ] {
+        let before = listing(dir);
+        assert_eq!(
+            SqliteStore::open(dir, clock()).expect_err("a storage class"),
+            expected
+        );
+        assert_eq!(listing(dir), before, "{dir:?}");
+    }
+    remove(&parent);
+}
+
 fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
@@ -702,18 +913,26 @@ fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
 }
 
 fn writes(actions: &[String]) -> Vec<&String> {
-    let kept_settings = ["\"synchronous\"", "\"read_uncommitted\""];
+    let settings = ["\"synchronous\"", "\"read_uncommitted\""];
+    let reads = [
+        "\"application_id\"",
+        "\"user_version\"",
+        "\"journal_mode\"",
+        "\"query_only\"",
+    ];
     actions
         .iter()
         .filter(|action| {
             [
                 "Insert", "Update", "Delete", "Create", "Drop", "Alter", "Reindex", "Analyze",
+                "Attach", "Detach",
             ]
             .iter()
             .any(|write| action.starts_with(write))
                 || (action.starts_with("Pragma")
-                    && action.contains("pragma_value: Some")
-                    && !kept_settings.iter().any(|name| action.contains(name)))
+                    && !settings.iter().any(|name| action.contains(name))
+                    && !(action.contains("pragma_value: None")
+                        && reads.iter().any(|name| action.contains(name))))
         })
         .collect()
 }
@@ -722,6 +941,12 @@ fn position(actions: &[String], start: &str, part: &str) -> Option<usize> {
     actions
         .iter()
         .position(|action| action.starts_with(start) && action.contains(part))
+}
+
+fn last_position(actions: &[String], start: &str, part: &str) -> Option<usize> {
+    actions
+        .iter()
+        .rposition(|action| action.starts_with(start) && action.contains(part))
 }
 
 #[test]
@@ -743,17 +968,36 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
         owner_store(&dir, &base);
         open(&dir).execute_batch(sql).expect("edit the copy");
         let mut connection = open(&dir);
+        connection
+            .execute_batch("PRAGMA synchronous = OFF")
+            .expect("lower synchronous");
         let seen = recorder(&mut connection);
         assert_eq!(
             SqliteStore::from_connection(connection, clock()).expect_err(name),
             expected
         );
         let actions = seen.lock().expect("lock the record").clone();
-        let synchronous = position(&actions, "Pragma", "\"synchronous\"");
+        let full = position(
+            &actions,
+            "Pragma",
+            "\"synchronous\", pragma_value: Some(\"2\")",
+        );
+        let uncommitted = position(
+            &actions,
+            "Pragma",
+            "\"read_uncommitted\", pragma_value: Some",
+        );
         let begin = position(&actions, "Transaction", "Begin");
         let schema = position(&actions, "Read", "sqlite_master");
+        let last_read = last_position(&actions, "Read", "");
+        let rollback = position(&actions, "Transaction", "Rollback");
+        let commit = position(&actions, "Transaction", "Commit");
         assert!(
-            matches!((synchronous, begin, schema), (Some(a), Some(b), Some(c)) if a < b && b < c),
+            matches!(
+                (full, uncommitted, begin, schema, last_read, rollback),
+                (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f))
+                    if a < c && b < c && c < d && d <= e && e < f
+            ) && commit.is_none(),
             "{name}: {actions:?}"
         );
         assert!(
@@ -780,7 +1024,11 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
     writer
         .execute("UPDATE meta SET clock_mark = 1", [])
         .expect("write the mark");
-    assert!(!writes(&written.lock().expect("lock the record")).is_empty());
+    writer
+        .query_row("PRAGMA wal_checkpoint", [], |_| Ok(()))
+        .expect("run a checkpoint");
+    let written = written.lock().expect("lock the record").clone();
+    assert_eq!(writes(&written).len(), 2, "{written:?}");
     drop((store, writer));
     remove(&parent);
 }

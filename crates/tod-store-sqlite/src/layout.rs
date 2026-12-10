@@ -4,7 +4,8 @@
 //! stored text of a landed step makes each store that ran it fail with `Schema`, so each schema change goes
 //! in a new step.
 
-use rusqlite::Connection;
+use rusqlite::types::{Type, ValueRef};
+use rusqlite::{Connection, Transaction};
 
 /// The application id of a Tod record store, `0x546F6452` (`TodR`).
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
@@ -29,30 +30,29 @@ CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), layout INTEGER NOT NUL
   form_level INTEGER NOT NULL CHECK (form_level >= 1), clock_mark INTEGER NOT NULL CHECK (clock_mark >= 0)) STRICT;
 ";
 
-/// Raw bytes compare text in any encoding. The storage-class prefix distinguishes TEXT from BLOB when
-/// their bytes match.
-pub(crate) type SchemaRow = (
-    String,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-);
+/// Each cell retains its SQLite storage class, so TEXT and BLOB values with identical bytes compare unequal.
+pub(crate) type SchemaRow = [(Type, Vec<u8>); 4];
+
+fn cell(value: ValueRef<'_>) -> (Type, Vec<u8>) {
+    let bytes = match value {
+        ValueRef::Null => Vec::new(),
+        ValueRef::Integer(number) => number.to_le_bytes().to_vec(),
+        ValueRef::Real(number) => number.to_le_bytes().to_vec(),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.to_vec(),
+    };
+    (value.data_type(), bytes)
+}
 
 pub(crate) fn schema_rows(connection: &Connection) -> rusqlite::Result<Vec<SchemaRow>> {
-    let mut statement = connection.prepare(
-        "SELECT typeof(type) || ' ' || typeof(name) || ' ' || typeof(tbl_name) || ' ' || typeof(sql),
-           CAST(type AS BLOB), CAST(name AS BLOB), CAST(tbl_name AS BLOB), CAST(sql AS BLOB)
-         FROM main.sqlite_schema ORDER BY type, name",
-    )?;
+    let mut statement = connection
+        .prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name")?;
     let rows = statement.query_map([], |row| {
-        Ok((
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-        ))
+        Ok([
+            cell(row.get_ref(0)?),
+            cell(row.get_ref(1)?),
+            cell(row.get_ref(2)?),
+            cell(row.get_ref(3)?),
+        ])
     })?;
     rows.collect()
 }
@@ -65,9 +65,12 @@ pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
     schema_rows(&scratch)
 }
 
-/// The caller must wrap `apply` in a transaction to commit the schema steps, `meta.layout`, and
-/// `user_version` atomically.
-pub(crate) fn apply(connection: &Connection, steps: &[&str], from: usize) -> rusqlite::Result<()> {
+/// The caller controls when changes made through `connection` commit.
+pub(crate) fn apply(
+    connection: &Transaction<'_>,
+    steps: &[&str],
+    from: usize,
+) -> rusqlite::Result<()> {
     let layout = number(steps);
     if from == 0 {
         connection.execute_batch(&format!("PRAGMA main.application_id = {APPLICATION_ID}"))?;

@@ -324,7 +324,10 @@ regular store file, where `store.db` is absent or is no regular file (a symbolic
 the log, its shared-memory index or a rollback journal beside it exists as no regular file; a group or
 other mode bit on the directory, the store file or one of those engine files; a store file of 0 or 1 bytes,
 refused as an absent application id, the answer the engine gives such a file, before the engine's close can
-remove a log or journal beside it. Then `open` refuses a handle that the engine opened read-only, as it
+remove a log or journal beside it. Then `open` refuses, each as `Failed` at a named step, a rollback journal
+beside the store file (a store in write-ahead-log mode keeps none at rest, and the engine would replay and
+delete a journal before any check could refuse the store) and an engine file without the owner's write bit;
+it opens the file read-write on a private cache and refuses a handle that the engine opened read-only, as it
 does for a write-protected file under the read-write flag. Then, by `from_connection`: a damaged file or no
 database; a foreign or absent application id; no layout (`user_version` 0, or a negative value, which names
 no layout); a layout above the binary's; a journal mode other than the write-ahead log; a schema that
@@ -337,13 +340,19 @@ engine's extended code, or the operating system's error number for a filesystem 
 corrupt class. No variant holds a path or the engine's message text. `OpenError` and `ErrorClass` are both
 `#[non_exhaustive]`, so a later reason or class compiles in a caller that matches with a fallback arm.
 
-Before its checks, `from_connection` sets and reads back `synchronous=FULL` and `read_uncommitted=OFF` (a
-connection of a shared cache would otherwise read another connection's uncommitted rows), and the first of
-these statements makes the engine's first read of the file, so an engine error there names that step. It
-then refuses, as `Failed` at the step "check the temporary schema", a connection whose `temp` schema holds
-an object, since a `temp` table would take the place of a store table of the same name in a layout step;
-the adapter's own statements name `main` as well. A refused connection inside a transaction is set to
-`synchronous=FULL`, where the engine allows it, before it is dropped.
+Before its checks, `from_connection` refuses a connection inside a transaction or with an active statement
+(`InTransaction`), after it rolls that transaction back and sets `synchronous=FULL` where the engine allows
+both, so the refused connection's close folds no log in at a lower level; it refuses, each as `Failed` at a
+named step, a read-only or `query_only` connection and a connection with an attached database, which would
+join the store's write transaction. It then sets and reads back `synchronous=FULL` and `read_uncommitted=OFF`
+(a connection of a shared cache would otherwise read another connection's uncommitted rows), and the first
+of these statements makes the engine's first read of the file, so an engine error there names that step. On
+a shared cache every connection shares one pager and its sync level, so the promise of `synchronous=FULL`
+holds for a connection on a private cache, which `open` always uses; a caller of `from_connection` passes
+one. It then refuses, as `Failed` at the step "check the temporary schema", a connection whose `temp`
+schema holds an object, since a `temp` table would take the place of a store table of the same name in a
+layout step and a `temp` trigger fires on writes to a store table; the adapter's own statements name `main`
+as well.
 
 The first check reads the schema table, so the engine's answers "not a database" and "corrupt" from any
 check are the one reason for a damaged file. Measured on the compiled-in SQLite 3.54.1: a file of 0 or 1
@@ -358,17 +367,22 @@ so a store that holds a statistics table is refused, and the adapter runs no `AN
 reaches the application id check first. The checks read the header, the schema table and one row, so their
 work stays the same as history grows for a store closed cleanly at this binary's layout. The first open after
 a killed writer also reads the log it left, which the engine's automatic checkpoint keeps near 1,000 pages
-while no reader holds it back, and a pending layout step is work of its own (below). The checks run in one
+while no reader holds it back; beside a reader that holds the log back, an open reads a log that grows with
+the commits since that reader began, which the commit unit's checkpoint rule bounds. A pending layout step
+is work of its own (below). The checks run in one
 read transaction, so they judge one committed state of the file, and `from_connection` sets
 `synchronous=FULL` before them, so a log that a refused connection folds into the file at close is synced as
 any checkpoint is.
 
 ### What a refusal leaves unchanged
 
-A refusal runs no statement that writes and creates nothing. A store that was closed cleanly with no engine
-file beside it keeps its directory's names, lengths and bytes through a refusal of `open`, which the
-acceptance case asserts for every fixture; `from_connection` keeps that promise for a connection that closes
-with the engine's default behavior. A store that a killed writer left with a log may have that log folded
+A refusal of `open` runs no statement that writes and creates nothing; a refusal of `from_connection` keeps
+that promise for a connection that closes with the engine's default behavior, and a connection that the
+caller set to skip the close checkpoint or keep its log can leave the engine's log and index after a
+refusal. A store that was closed cleanly with no engine file beside it keeps its directory's names, lengths
+and bytes through a refusal while no other connection has it open, which the acceptance case asserts for
+every fixture; refused opens that overlap can leave the engine's empty log and index, which the next close
+by a sole connection removes. A store that a killed writer left with a log may have that log folded
 into the file when the refusing connection closes; its records, layout and header fields stay. A store
 closed with the engine's persistent log option keeps its log and shared-memory files at close, and a refusal
 may fold that log into the file and remove both: the promise of unchanged bytes covers stores with no engine
@@ -382,12 +396,17 @@ The layout moves by ordered SQL steps in Rust source; the layout number is the c
 run, and `user_version` and `meta.layout` both hold it. `create` runs every step in its one transaction.
 `open` runs the pending steps in one transaction that also sets `user_version` and the `meta` row, so a step
 that fails leaves the schema, `user_version` and the `meta` row as they were. A binary refuses a store whose
-layout is above its own. A landed step's text is never edited, and a step only adds a table, a column or an
-index; a later projection arrives as an added column, a partial index and a bounded backfill outside `open`.
+layout is above its own. A landed step's text is never edited, since the schema check compares the
+statement text each store holds with a scratch build of the steps it ran, and a step only adds a table, a
+column or an index; a later projection arrives as an added column, a partial index and a bounded backfill
+outside `open`.
 The runner takes its step list as a parameter, so a unit test passes a second step of its own and the crate
 gains no public item for it. A store with pending steps is checked twice: once in the read transaction, then
 again inside the `BEGIN IMMEDIATE` transaction under the write lock, and only the steps still pending there
-run. Where two processes open one older store at once, the second to take the write lock finds the store
+run. After the steps the checks run once more inside that transaction, and the transaction commits only where
+they find the full layout, so a step or a marker write that took no effect rolls back; a `BEGIN` or `COMMIT`
+that leaves the connection's autocommit state unchanged fails its step. Where two processes open one older
+store at once, the second to take the write lock finds the store
 moved and opens it, or refuses it as newer where the first binary knows more steps, so a shorter step list
 never lowers `user_version` or `meta.layout`. A step that changes `record` is work that grows with the table
 (`ALTER TABLE ... ADD COLUMN` on a `STRICT` table checks every row, and `CREATE INDEX` reads every row), and
@@ -401,7 +420,8 @@ for a store that moved, and the next `open` reads its layout.
 `now` returns the greatest of three values: the host's clock, the handle's last reading, and the
 `clock_mark` of the `meta` row, which `now` reads with one statement. Readings on one handle are
 nondecreasing whatever the host clock returns, and a mark that another process wrote raises every later
-reading. Across handles and restarts, a reading is at least each mark committed before the call; until the
+reading. Across handles and restarts, a reading is at least the mark it reads, and, with marks that only rise
+(the commit unit's update), at least each mark committed before the call; until the
 unit that adds commits raises the mark at each commit, the mark stays 0, so a second handle or a restarted
 process can read an earlier time than the first handle read. A host reading ahead of true time holds the
 handle's readings there until the host passes it. `now` returns `Unavailable` when the mark cannot be read
