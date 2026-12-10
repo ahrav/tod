@@ -1,6 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BlobStore;
@@ -9,14 +9,24 @@ use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 use crate::file::open_file;
 use crate::{Durability, FsBlobStore, OpenError};
 
-fn fresh(name: &str) -> PathBuf {
-    let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp/")).join(name);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).expect("remove the test's directory before use");
+#[path = "../tests/support/scratch.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod scratch;
+
+use scratch::Scratch;
+
+fn fresh(name: &str) -> Scratch {
+    let base = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"));
+    fs::create_dir_all(&base).expect("make the scratch base");
+    Scratch::new(&base, name, None)
+}
+
+fn made_store(dir: &Scratch, root: &Path, compartments: &[CompartmentId]) {
+    dir.made_dir(root);
+    dir.made_file(root.join(crate::root::MARKER));
+    for &at in compartments {
+        dir.made_database(root.join(crate::hex(at) + ".db"));
     }
-    fs::create_dir_all(&dir).expect("make the test's directory");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
-    dir
 }
 
 fn compartment(draw: u128) -> CompartmentId {
@@ -48,6 +58,7 @@ fn adopt_sets_the_synchronous_level_of_the_marker() {
         ));
         let root = dir.join("root");
         let (adopted, lazy) = (compartment(1), compartment(2));
+        made_store(&dir, &root, &[adopted, lazy]);
         {
             let store = FsBlobStore::create(&root, durability).expect("create a store");
             for at in [adopted, lazy] {
@@ -80,7 +91,7 @@ fn adopt_sets_the_synchronous_level_of_the_marker() {
             "{durability:?}, a lazy open"
         );
         drop(store);
-        fs::remove_dir_all(&dir).expect("remove the test's directory");
+        dir.finish();
     }
 }
 
@@ -89,6 +100,7 @@ fn adopt_refuses_a_compartment_the_handle_holds_open() {
     let dir = fresh("adopt_refuses_a_compartment_the_handle_holds_open");
     let root = dir.join("root");
     let (lazy, adopted) = (compartment(3), compartment(4));
+    made_store(&dir, &root, &[lazy, adopted]);
     {
         let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
         for at in [lazy, adopted] {
@@ -120,7 +132,7 @@ fn adopt_refuses_a_compartment_the_handle_holds_open() {
         Ok(Some(b"y".to_vec()))
     );
     drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -128,6 +140,7 @@ fn adopt_refuses_a_connection_it_cannot_own() {
     let dir = fresh("adopt_refuses_a_connection_it_cannot_own");
     let root = dir.join("root");
     let at = compartment(5);
+    made_store(&dir, &root, &[at]);
     assert_eq!(
         FsBlobStore::create(&root, Durability::Full)
             .expect("create a store")
@@ -176,7 +189,7 @@ fn adopt_refuses_a_connection_it_cannot_own() {
         Ok(Some(b"z".to_vec()))
     );
     drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -184,6 +197,7 @@ fn a_payload_over_the_length_limit_is_refused() {
     let dir = fresh("a_payload_over_the_length_limit_is_refused");
     let root = dir.join("root");
     let at = compartment(6);
+    made_store(&dir, &root, &[at]);
     drop(FsBlobStore::create(&root, Durability::Full).expect("create a store"));
     let store = FsBlobStore::open(&root).expect("open the store");
     assert_eq!(store.put(at, b"small"), Ok(ContentHash::of(b"small")));
@@ -232,18 +246,19 @@ fn a_payload_over_the_length_limit_is_refused() {
         Ok(Some(b"after".to_vec()))
     );
     drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
-fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (PathBuf, PathBuf) {
+fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (Scratch, PathBuf) {
     let dir = fresh(name);
     let root = dir.join("root");
+    made_store(&dir, &root, &[at]);
     let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
     assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
     (dir, root)
 }
 
-fn open(root: &std::path::Path) -> FsBlobStore {
+fn open(root: &Path) -> FsBlobStore {
     FsBlobStore::open(root).expect("open the store")
 }
 
@@ -252,6 +267,7 @@ fn adopt_refuses_the_same_compartment_under_another_root() {
     let at = compartment(7);
     let (dir, first) = stored("adopt_refuses_another_root", at, b"a");
     let second = dir.join("second");
+    made_store(&dir, &second, &[at]);
     assert_eq!(
         FsBlobStore::create(&second, Durability::Full)
             .expect("create a second store")
@@ -261,7 +277,7 @@ fn adopt_refuses_the_same_compartment_under_another_root() {
     let store = open(&first);
     let foreign = open_file(&open(&second).path(at)).expect("open the second root's file");
     assert_eq!(store.adopt(at, foreign), Err(OpenError::OtherFile));
-    let alias = first.join(".new-alias.db");
+    let alias = dir.made_database(first.join(".new-alias.db"));
     fs::hard_link(store.path(at), &alias).expect("link a second name to the file");
     let aliased = open_file(&alias).expect("open the alias");
     assert_eq!(store.adopt(at, aliased), Err(OpenError::OtherFile));
@@ -301,7 +317,7 @@ fn adopt_refuses_the_same_compartment_under_another_root() {
         open(&second).get(at, &ContentHash::of(b"b")),
         Ok(Some(b"b".to_vec()))
     );
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -343,7 +359,7 @@ fn adopt_turns_off_uncommitted_reads_on_a_shared_cache() {
     peer.execute_batch("ROLLBACK").expect("roll back the peer");
     drop((store, peer));
     assert_eq!(open(&root).get(at, &hash), Ok(None));
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -351,7 +367,8 @@ fn adopt_refuses_attached_databases_and_exclusive_locking() {
     let at = compartment(11);
     let (dir, root) = stored("adopt_refuses_attached_databases", at, b"w");
     let store = open(&root);
-    drop(rusqlite::Connection::open(dir.join("other.db")).expect("make a second file"));
+    let other = dir.made_database(dir.join("other.db"));
+    drop(rusqlite::Connection::open(&other).expect("make a second file"));
     let attached = open_file(&store.path(at)).expect("open the file");
     attached
         .execute_batch(&format!(
@@ -392,7 +409,7 @@ fn adopt_refuses_attached_databases_and_exclusive_locking() {
         .expect("a main-only connection adopts");
     assert_eq!(store.put(at, b"after"), Ok(ContentHash::of(b"after")));
     drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -401,6 +418,7 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
         let at = compartment(12);
         let dir = fresh(&format!("the_first_put_syncs_the_log_{durability:?}"));
         let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
         let created = FsBlobStore::create(&root, durability).expect("create a store");
         assert_eq!(created.put(at, b"w"), Ok(ContentHash::of(b"w")));
         drop(created);
@@ -410,7 +428,7 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
             Ok(Some(b"w".to_vec()))
         );
         let log = crate::file::sidecar(&store.path(at), "-wal");
-        let aside = dir.join("log-aside");
+        let aside = dir.made_file(dir.join("log-aside"));
         fs::rename(&log, &aside).expect("move the log's name aside");
         std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
         let put = store.put(at, b"w");
@@ -433,7 +451,7 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
             Ok(Some(b"w".to_vec()))
         );
         drop(store);
-        fs::remove_dir_all(&dir).expect("remove the test's directory");
+        dir.finish();
     }
 }
 
@@ -441,6 +459,7 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
 fn a_busy_begin_leaves_the_handle_usable_and_a_repeat_takes_no_lock() {
     let (at, lazy) = (compartment(13), compartment(14));
     let (dir, root) = stored("a_busy_begin_leaves_the_handle_usable", at, b"stored");
+    made_store(&dir, &root, &[lazy]);
     assert_eq!(open(&root).put(lazy, b"l"), Ok(ContentHash::of(b"l")));
     let store = open(&root);
     assert_eq!(
@@ -497,7 +516,7 @@ fn a_busy_begin_leaves_the_handle_usable_and_a_repeat_takes_no_lock() {
         Ok(Some(b"fresh".to_vec()))
     );
     drop((store, writer));
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -526,7 +545,7 @@ fn a_builder_that_finds_the_name_published_keeps_the_winners_file() {
         names.is_empty(),
         "the loser removed its private name: {names:?}"
     );
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -546,10 +565,10 @@ fn a_row_over_the_length_limit_at_the_write_is_refused() {
     assert_eq!(store.get(at, &ContentHash::of(&near)), Ok(None));
     assert_eq!(store.put(at, b"after"), Ok(ContentHash::of(b"after")));
     drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
-fn rewrite_schema(path: &std::path::Path, sql: &str) {
+fn rewrite_schema(path: &Path, sql: &str) {
     let connection = rusqlite::Connection::open(path).expect("open the file for the fixture");
     connection
         .execute_batch("PRAGMA writable_schema = ON")
@@ -610,7 +629,7 @@ fn a_cell_of_another_type_is_refused_and_repaired() {
             Ok(Some(bytes.clone())),
             "{name}"
         );
-        fs::remove_dir_all(&dir).expect("remove the test's directory");
+        dir.finish();
     }
 }
 
@@ -646,7 +665,7 @@ fn a_file_the_engine_opens_read_only_is_refused() {
         open(&root).get(at, &ContentHash::of(b"r")),
         Ok(Some(b"r".to_vec()))
     );
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -718,10 +737,10 @@ fn a_built_file_holds_the_tickets_layout() {
     assert_eq!(meta, at.scope().to_bytes());
     drop(statement);
     drop(connection);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
-fn rewrite_meta(path: &std::path::Path, sql: &str) {
+fn rewrite_meta(path: &Path, sql: &str) {
     let connection = rusqlite::Connection::open(path).expect("open the file for the fixture");
     connection
         .execute_batch("PRAGMA writable_schema = ON")
@@ -746,6 +765,7 @@ fn a_null_meta_compartment_is_refused() {
         .expect("a statement ends with a semicolon");
     let (at, other) = (compartment(21), compartment(22));
     let (dir, root) = stored("a_null_meta_compartment_is_refused", at, b"m");
+    made_store(&dir, &root, &[other]);
     assert_eq!(open(&root).put(other, b"o"), Ok(ContentHash::of(b"o")));
     let path = open(&root).path(at);
     rewrite_meta(&path, LOOSE);
@@ -771,7 +791,7 @@ fn a_null_meta_compartment_is_refused() {
         Ok(Some(b"o".to_vec()))
     );
     drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -779,6 +799,7 @@ fn adopt_refuses_a_connection_whose_file_moved() {
     let at = compartment(23);
     let (dir, root) = stored("adopt_refuses_a_connection_whose_file_moved", at, b"old");
     let stale = open_file(&open(&root).path(at)).expect("open the old file");
+    made_store(&dir, &dir.join("away"), &[at]);
     fs::rename(&root, dir.join("away")).expect("move the old root away");
     assert_eq!(
         FsBlobStore::create(&root, Durability::Full)
@@ -796,7 +817,7 @@ fn adopt_refuses_a_connection_whose_file_moved() {
     );
     assert_eq!(fresh.get(at, &ContentHash::of(b"old")), Ok(None));
     drop(fresh);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -805,6 +826,7 @@ fn adopt_accepts_its_file_under_a_root_whose_name_is_no_utf8() {
     let at = compartment(24);
     let dir = fresh("adopt_accepts_a_root_whose_name_is_no_utf8");
     let root = dir.join(std::ffi::OsStr::from_bytes(b"root-\xff"));
+    made_store(&dir, &root, &[at]);
     assert_eq!(
         FsBlobStore::create(&root, Durability::Full)
             .expect("create a store")
@@ -821,7 +843,7 @@ fn adopt_accepts_its_file_under_a_root_whose_name_is_no_utf8() {
         Ok(Some(b"u".to_vec()))
     );
     drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -907,7 +929,7 @@ fn a_locked_upsert_after_the_write_began_quarantines_the_handle() {
     drop(statement);
     drop((store, peer));
     assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
 }
 
 #[test]
@@ -927,5 +949,88 @@ fn the_log_of_an_open_compartment_stays_near_the_engines_checkpoint_threshold() 
         "after four puts of 1 MiB the open log holds {len} bytes: the engine's automatic checkpoint lets each commit start the log again"
     );
     drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
+    dir.finish();
+}
+
+#[test]
+fn a_teardown_removes_the_names_it_recorded_and_leaves_what_they_point_to() {
+    let outside = fresh("a_teardown_outside");
+    let sentinel = outside.made_file(outside.join("sentinel"));
+    fs::write(&sentinel, b"kept").expect("write the sentinel");
+    let outside_dir = outside.owner_dir(outside.join("kept"));
+    let dir = fresh("a_teardown_removes_the_names_it_recorded");
+    std::os::unix::fs::symlink(&outside_dir, dir.made_file(dir.join("dir-link")))
+        .expect("link to a directory outside the case");
+    std::os::unix::fs::symlink(&sentinel, dir.made_file(dir.join("file-link")))
+        .expect("link to a file outside the case");
+    dir.made_file(dir.join("never-made"));
+    let case = dir.to_path_buf();
+    dir.finish();
+    assert!(!case.exists(), "the teardown removed the case's directory");
+    assert_eq!(fs::read(&sentinel).expect("read the sentinel"), b"kept");
+    assert!(outside_dir.is_dir(), "the linked directory stays");
+    outside.finish();
+}
+
+#[test]
+fn a_teardown_that_meets_an_entry_it_did_not_record_fails_and_leaves_it() {
+    let dir = fresh("a_teardown_that_meets_an_entry_it_did_not_record");
+    let sub = dir.owner_dir(dir.join("sub"));
+    let known = dir.made_file(sub.join("known"));
+    fs::write(&known, b"known").expect("write a recorded file");
+    let stranger = sub.join("stranger");
+    fs::write(&stranger, b"stranger").expect("write a file the case leaves unrecorded");
+    let case = dir.to_path_buf();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dir.finish()))
+        .expect_err("the teardown fails");
+    let text = failed
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(
+        text.contains(&format!("{sub:?}")),
+        "the failure names the directory: {text}"
+    );
+    assert!(!known.exists(), "the recorded file is unlinked");
+    assert_eq!(fs::read(&stranger).expect("read the stranger"), b"stranger");
+    assert!(case.is_dir(), "the case's directory stays");
+    fs::remove_file(&stranger).expect("remove the stranger by name");
+    fs::remove_dir(&sub).expect("remove the emptied directory");
+    fs::remove_dir(&case).expect("remove the case's directory");
+}
+
+#[test]
+fn a_case_under_a_linked_ancestor_removes_only_what_it_made() {
+    let outside = fresh("a_linked_ancestor_outside");
+    let elsewhere = outside.owner_dir(outside.join("elsewhere"));
+    let sentinel = outside.made_file(elsewhere.join("sentinel"));
+    fs::write(&sentinel, b"kept").expect("write the sentinel");
+    let dir = fresh("a_case_under_a_linked_ancestor");
+    let ancestor = dir.made_file(dir.join("ancestor"));
+    std::os::unix::fs::symlink(&elsewhere, &ancestor).expect("link the ancestor elsewhere");
+    let inner = Scratch::new(&ancestor, "inner", None);
+    fs::write(inner.made_file(inner.join("made")), b"made").expect("write a file");
+    let made: Vec<_> = fs::read_dir(&elsewhere)
+        .expect("read the link's target")
+        .map(|entry| entry.expect("an entry").file_name())
+        .filter(|name| name != "sentinel")
+        .collect();
+    assert_eq!(
+        made.len(),
+        1,
+        "the inner case's directory stands in the target"
+    );
+    inner.finish();
+    assert_eq!(fs::read(&sentinel).expect("read the sentinel"), b"kept");
+    let left: Vec<_> = fs::read_dir(&elsewhere)
+        .expect("read the link's target")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(
+        left,
+        ["sentinel"],
+        "the teardown removed what the case made"
+    );
+    dir.finish();
+    assert!(elsewhere.is_dir(), "the link's target stays");
+    outside.finish();
 }

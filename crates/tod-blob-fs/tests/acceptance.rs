@@ -1,3 +1,7 @@
+#[path = "support/scratch.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod scratch;
+
 mod acceptance {
     mod p1 {
         mod repeated_payload_stored_once {
@@ -19,7 +23,11 @@ mod acceptance {
             use tod_core::ports::blob_store::BlobStore;
             use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
+            use crate::scratch::Scratch;
+
             const ROLE: &str = "TOD_BLOB_FS_ROLE";
+            /// The parent passes each child the path of the case's directory in this variable.
+            const CASE_DIR: &str = "TOD_BLOB_FS_CASE_DIR";
             const MARKER: &str = "LAYOUT";
             const MODULE: &str = "acceptance::p1::repeated_payload_stored_once";
             const TOKEN: &str = "tod-blob-fs-protocol";
@@ -88,43 +96,23 @@ mod acceptance {
                 }
             }
 
-            fn case_dir(case: &str) -> PathBuf {
-                PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-                    .join("tod-blob-fs")
-                    .join(format!("{case}-{}", seed()))
+            fn fresh_case(case: &str) -> Scratch {
+                Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case, Some(seed()))
             }
 
-            fn fresh_case(case: &str) -> PathBuf {
-                let dir = case_dir(case);
-                if fs::symlink_metadata(&dir).is_ok_and(|found| !found.is_dir()) {
-                    fs::remove_file(&dir).expect("remove the entry at the case's path");
-                }
-                if dir.exists() {
-                    let mut pending = vec![dir.clone()];
-                    while let Some(at) = pending.pop() {
-                        fs::set_permissions(&at, Permissions::from_mode(0o700))
-                            .expect("let the last run's directory be removed");
-                        for entry in fs::read_dir(&at).expect("read the last run's directory") {
-                            let path = entry.expect("read an entry").path();
-                            if fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir()) {
-                                pending.push(path);
-                            }
-                        }
-                    }
-                    fs::remove_dir_all(&dir).expect("remove the case's directory before use");
-                }
-                fs::create_dir_all(dir.parent().expect("the cases' directory"))
-                    .expect("make the cases' directory");
-                owner_dir(&dir);
-                dir
+            fn child_dir() -> PathBuf {
+                std::env::var_os(CASE_DIR)
+                    .expect("the parent names the case's directory")
+                    .into()
             }
 
-            fn owner_dir(dir: &Path) {
-                DirBuilder::new()
-                    .mode(0o700)
-                    .create(dir)
-                    .expect("make an owner-only directory");
-                fs::set_permissions(dir, Permissions::from_mode(0o700)).expect("set 0700");
+            fn made_store(dir: &Scratch, root: PathBuf, compartments: &[CompartmentId]) -> PathBuf {
+                let root = dir.made_dir(root);
+                dir.made_file(root.join(MARKER));
+                for &compartment in compartments {
+                    dir.made_database(file_of(&root, compartment));
+                }
+                root
             }
 
             fn owner_file(path: &Path, bytes: &[u8]) {
@@ -244,15 +232,16 @@ mod acceptance {
             }
 
             impl Running {
-                fn start(case: &str, role: &str, stdin: Stdio) -> Self {
+                fn start(case: &str, dir: &Path, role: &str, stdin: Stdio) -> Self {
                     let binary = Command::new(std::env::current_exe().expect("the test binary"));
-                    Self::spawn(binary, case, role, stdin).expect("start a child process")
+                    Self::spawn(binary, case, dir, role, stdin).expect("start a child process")
                 }
 
                 /// The shell ignores the file size signal and sets the limit before it runs the test
                 /// binary, so a write that would pass the limit fails in the child with an error.
                 fn start_under_a_file_size_limit(
                     case: &str,
+                    dir: &Path,
                     role: &str,
                     blocks: u32,
                 ) -> std::io::Result<Self> {
@@ -263,12 +252,13 @@ mod acceptance {
                             "trap '' XFSZ; ulimit -f {blocks}; exec \"$0\" \"$@\""
                         ))
                         .arg(std::env::current_exe().expect("the test binary"));
-                    Self::spawn(shell, case, role, Stdio::null())
+                    Self::spawn(shell, case, dir, role, Stdio::null())
                 }
 
                 fn spawn(
                     mut command: Command,
                     case: &str,
+                    dir: &Path,
                     role: &str,
                     stdin: Stdio,
                 ) -> std::io::Result<Self> {
@@ -276,6 +266,7 @@ mod acceptance {
                         .args(["--exact", &format!("{MODULE}::{case}"), "--nocapture"])
                         .arg("--test-threads=1")
                         .env(ROLE, role)
+                        .env(CASE_DIR, dir)
                         .env("TOD_SEED", seed().to_string())
                         .stdin(stdin)
                         .stdout(Stdio::piped())
@@ -527,18 +518,17 @@ mod acceptance {
             #[test]
             fn repeats_write_nothing() {
                 let schedule = Schedule::draw();
-                let dir = case_dir("repeats_write_nothing");
-                let root = dir.join("root");
                 if role().as_deref() == Some("first") {
-                    let store = open(&root);
+                    let store = open(&child_dir().join("root"));
                     for &pair in &schedule.first {
                         schedule.put(&store, pair);
                     }
                     return;
                 }
                 let dir = fresh_case("repeats_write_nothing");
+                let root = made_store(&dir, dir.join("root"), &schedule.compartments);
                 drop(create(&root));
-                Running::start("repeats_write_nothing", "first", Stdio::null()).succeeds();
+                Running::start("repeats_write_nothing", &dir, "first", Stdio::null()).succeeds();
                 for at in 0..2 {
                     assert_eq!(
                         rows(&root, schedule.compartments[at]),
@@ -628,7 +618,7 @@ mod acceptance {
                     );
                 }
                 eprintln!("repeats_write_nothing: {allocated} of {bound} allocated bytes");
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[test]
@@ -639,7 +629,7 @@ mod acceptance {
                 let bytes = draws.bytes(len);
                 let hash = hash_of(&bytes);
                 let dir = fresh_case("a_repeat_is_the_stores_knowledge");
-                let root = dir.join("root");
+                let root = made_store(&dir, dir.join("root"), &[home]);
                 {
                     let store = create(&root);
                     assert_eq!(store.put(home, &bytes), Ok(hash));
@@ -659,7 +649,7 @@ mod acceptance {
                     model_rows([&bytes]),
                     "one row for the hash"
                 );
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[test]
@@ -723,7 +713,7 @@ mod acceptance {
                     ("no bytes for a large payload", &large, Vec::new()),
                 ];
                 let dir = fresh_case("a_flipped_byte_is_refused_and_repaired");
-                let root = dir.join("root");
+                let root = made_store(&dir, dir.join("root"), &[home]);
                 {
                     let store = create(&root);
                     for bytes in others.iter().chain([&target]) {
@@ -838,7 +828,7 @@ mod acceptance {
                     rows(&root, home),
                     model_rows(others.iter().chain([&target, &empty, &tiny, &large]))
                 );
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             struct KillPlan {
@@ -917,12 +907,13 @@ mod acceptance {
             fn a_kill_leaves_a_payload_whole_or_absent() {
                 const CASE: &str = "a_kill_leaves_a_payload_whole_or_absent";
                 let plan = kill_plan();
-                let root = case_dir(CASE).join("root");
                 if let Some(role) = role() {
                     let index = role.strip_prefix("kill:").expect("a kill role");
+                    let root = child_dir().join("root");
                     killed_child(&root, &plan, index.parse().expect("an activation index"));
                 }
                 let dir = fresh_case(CASE);
+                let root = made_store(&dir, dir.join("root"), &[plan.home]);
                 assert_eq!(
                     create(&root).put(plan.home, &plan.warm),
                     Ok(hash_of(&plan.warm))
@@ -936,7 +927,7 @@ mod acceptance {
                     let what = format!("a put of {} bytes killed at site {site}", bytes.len());
                     let hash = hash_of(bytes);
                     let mut running =
-                        Running::start(CASE, &format!("kill:{index}"), Stdio::piped());
+                        Running::start(CASE, &dir, &format!("kill:{index}"), Stdio::piped());
                     let protocol = running.protocol();
                     protocol.expect(&format!("site {site}"), &what);
                     reached += 1;
@@ -1004,7 +995,7 @@ mod acceptance {
                     (reached, killed, reopened, checked),
                     (planned, planned, planned, planned)
                 );
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, u32)> {
@@ -1035,7 +1026,7 @@ mod acceptance {
             fn refused_roots() {
                 let unmarked_name = name_of(Draws::new(5).compartment());
                 let dir = fresh_case("refused_roots");
-                let made = dir.join("made");
+                let made = made_store(&dir, dir.join("made"), &[]);
                 drop(create(&made));
                 let marker = fs::read(made.join(MARKER)).expect("read the created marker");
                 assert_eq!(
@@ -1043,15 +1034,14 @@ mod acceptance {
                     b"tod-blob-fs\nlayout 1\nhash blake3\ndurability full\n"
                 );
                 let root_with = |name: &str, marker: Option<&[u8]>| {
-                    let root = dir.join(name);
-                    owner_dir(&root);
+                    let root = dir.owner_dir(dir.join(name));
                     if let Some(bytes) = marker {
-                        owner_file(&root.join(MARKER), bytes);
+                        owner_file(&dir.made_file(root.join(MARKER)), bytes);
                     }
                     root
                 };
                 let mut fixtures = vec![(dir.join("missing"), OpenError::NotDirectory)];
-                owner_file(&dir.join("file"), b"no directory");
+                owner_file(&dir.made_file(dir.join("file")), b"no directory");
                 fixtures.push((dir.join("file"), OpenError::NotDirectory));
                 assert_eq!(
                     FsBlobStore::open(&dir.join("file").join("under")).map(|_| ()),
@@ -1060,7 +1050,7 @@ mod acceptance {
                 );
                 fixtures.push((root_with("empty", None), OpenError::NoMarker));
                 let unmarked = root_with("unmarked", None);
-                owner_file(&unmarked.join(&unmarked_name), b"rows");
+                owner_file(&dir.made_file(unmarked.join(&unmarked_name)), b"rows");
                 fixtures.push((unmarked, OpenError::NoMarker));
                 let layout_2 = b"tod-blob-fs\nlayout 2\nhash blake3\ndurability full\n";
                 fixtures.push((
@@ -1204,7 +1194,7 @@ mod acceptance {
                     fixtures.push((root_with(name, Some(bytes)), reason));
                 }
                 let marker_dir = root_with("marker_dir", None);
-                owner_dir(&marker_dir.join(MARKER));
+                dir.owner_dir(marker_dir.join(MARKER));
                 fixtures.push((marker_dir, OpenError::Marker));
                 for (name, root_mode, marker_mode) in [
                     ("group_root", 0o750, 0o600),
@@ -1238,11 +1228,14 @@ mod acceptance {
                     .expect("set the marker's mode");
                 fixtures.push((bit_unparsed, OpenError::ModeBits));
                 let private_only = root_with("private_marker_only", None);
-                owner_file(&private_only.join(".new-LAYOUT"), &marker);
+                owner_file(&dir.made_file(private_only.join(".new-LAYOUT")), &marker);
                 fixtures.push((private_only.clone(), OpenError::NoMarker));
                 let linked_marker = root_with("marker_link", None);
-                std::os::unix::fs::symlink(made.join(MARKER), linked_marker.join(MARKER))
-                    .expect("link the marker's name to a valid marker");
+                std::os::unix::fs::symlink(
+                    made.join(MARKER),
+                    dir.made_file(linked_marker.join(MARKER)),
+                )
+                .expect("link the marker's name to a valid marker");
                 fixtures.push((linked_marker, OpenError::Marker));
                 for (root, reason) in fixtures {
                     let before = tree(&root);
@@ -1259,7 +1252,7 @@ mod acceptance {
                     Err(OpenError::PathExists),
                     "a root that holds the marker's private name is no empty directory"
                 );
-                let nosync = dir.join("nosync");
+                let nosync = made_store(&dir, dir.join("nosync"), &[]);
                 let created = FsBlobStore::create(&nosync, Durability::NoSync)
                     .expect("create a NoSync store");
                 assert_eq!(
@@ -1295,7 +1288,7 @@ mod acceptance {
                     Err(OpenError::PathExists)
                 );
                 let other = root_with("other", None);
-                owner_file(&other.join("note"), b"x");
+                owner_file(&dir.made_file(other.join("note")), b"x");
                 let before = tree(&other);
                 assert_eq!(
                     FsBlobStore::create(&other, Durability::Full).map(|_| ()),
@@ -1306,7 +1299,7 @@ mod acceptance {
                     before,
                     "a refused create leaves the directory as it was"
                 );
-                let given = dir.join("given");
+                let given = made_store(&dir, dir.join("given"), &[]);
                 DirBuilder::new()
                     .mode(0o755)
                     .create(&given)
@@ -1323,7 +1316,7 @@ mod acceptance {
                     "create sets the given directory's mode"
                 );
                 assert_eq!(open(&given).durability(), Durability::NoSync);
-                let link = dir.join("link");
+                let link = dir.made_file(dir.join("link"));
                 std::os::unix::fs::symlink(&made, &link).expect("link to a valid root");
                 let made_before = tree(&made);
                 let mut slashed = link.clone().into_os_string();
@@ -1336,7 +1329,7 @@ mod acceptance {
                     );
                 }
                 let empty_target = root_with("empty_target", None);
-                let empty_link = dir.join("empty_link");
+                let empty_link = dir.made_file(dir.join("empty_link"));
                 std::os::unix::fs::symlink(&empty_target, &empty_link)
                     .expect("link to an empty directory");
                 let mut slashed = empty_link.into_os_string();
@@ -1356,7 +1349,7 @@ mod acceptance {
                     open(Path::new(&made_slashed)).durability(),
                     Durability::Full
                 );
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             fn engine_files(path: &Path) -> Vec<PathBuf> {
@@ -1390,7 +1383,7 @@ mod acceptance {
                 let payload = draws.bytes(len);
                 let hash = hash_of(&payload);
                 let dir = fresh_case("refused_compartment_files");
-                let scratch = dir.join("scratch");
+                let scratch = made_store(&dir, dir.join("scratch"), &[home, other]);
                 {
                     let store = create(&scratch);
                     for compartment in [home, other] {
@@ -1402,7 +1395,7 @@ mod acceptance {
                 let page = page_size(&base) as u64;
                 let long_cut = 24 + usize::try_from(long_draw % (page - 24)).expect("a cut fits");
                 let edited = |name: &str, sql: &str| {
-                    let path = dir.join(name);
+                    let path = dir.made_database(dir.join(name));
                     owner_file(&path, &base);
                     Connection::open(&path)
                         .and_then(|connection| connection.execute_batch(sql))
@@ -1415,7 +1408,7 @@ mod acceptance {
                     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
                     format!("UPDATE meta SET compartment = X'{hex}';")
                 };
-                let foreign_path = dir.join("foreign.db");
+                let foreign_path = dir.made_database(dir.join("foreign.db"));
                 Connection::open(&foreign_path)
                     .and_then(|connection| {
                         connection.execute_batch(&format!(
@@ -1641,7 +1634,7 @@ mod acceptance {
                         OpenError::Schema,
                     ),
                 ];
-                let root = dir.join("root");
+                let root = made_store(&dir, dir.join("root"), &[working, home]);
                 let store = create(&root);
                 assert_eq!(store.put(working, &payload), Ok(hash));
                 let path = file_of(&root, home);
@@ -1858,7 +1851,7 @@ mod acceptance {
                     "a handle reads the file once the engine can open it"
                 );
                 fs::remove_file(&path).expect("remove the fixture");
-                let target = dir.join("target.db");
+                let target = dir.made_file(dir.join("target.db"));
                 owner_file(&target, &base);
                 owner_file(&path, &base);
                 std::os::unix::fs::symlink(&target, log).expect("link the log's name");
@@ -1922,7 +1915,7 @@ mod acceptance {
                 assert_eq!(found, names, "a refused compartment builds nothing");
                 fs::remove_dir(&path).expect("remove the directory");
                 drop(store);
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[test]
@@ -1937,16 +1930,17 @@ mod acceptance {
                 let hash = hash_of(&payload);
                 let sentinel_len = draws.within(1, 3000);
                 let sentinel = draws.bytes(sentinel_len);
-                let root = case_dir(CASE).join("root");
-                let templates = case_dir(CASE).join("templates");
-                let leftover =
-                    |pid: u32, counter: usize| root.join(format!(".new-{pid}-{counter}.db"));
+                let leftover = |root: &Path, pid: u32, counter: usize| {
+                    root.join(format!(".new-{pid}-{counter}.db"))
+                };
                 if role().as_deref() == Some("leftovers") {
+                    let (root, templates) =
+                        (child_dir().join("root"), child_dir().join("templates"));
                     for (counter, name) in LEFTOVERS.iter().enumerate() {
                         let bytes = fs::read(templates.join(name)).expect("read a template");
-                        owner_file(&leftover(std::process::id(), counter), &bytes);
+                        owner_file(&leftover(&root, std::process::id(), counter), &bytes);
                     }
-                    let orphan = leftover(std::process::id(), LEFTOVERS.len());
+                    let orphan = leftover(&root, std::process::id(), LEFTOVERS.len());
                     for (suffix, bytes) in ORPHANS {
                         let mut name = orphan.clone().into_os_string();
                         name.push(suffix);
@@ -1956,13 +1950,13 @@ mod acceptance {
                     return;
                 }
                 let dir = fresh_case(CASE);
-                owner_dir(&templates);
-                let scratch = dir.join("scratch");
+                let templates = dir.owner_dir(dir.join("templates"));
+                let scratch = made_store(&dir, dir.join("scratch"), &[home]);
                 assert_eq!(
                     create(&scratch).put(home, &sentinel),
                     Ok(hash_of(&sentinel))
                 );
-                let tableless = templates.join("tableless");
+                let tableless = dir.made_database(templates.join("tableless"));
                 Connection::open(&tableless)
                     .and_then(|connection| {
                         connection
@@ -1975,17 +1969,22 @@ mod acceptance {
                     fs::read(file_of(&scratch, home)).expect("read a complete file"),
                 ];
                 for (name, bytes) in LEFTOVERS.iter().zip(&bytes) {
-                    fs::write(templates.join(name), bytes).expect("write a template");
+                    fs::write(dir.made_file(templates.join(name)), bytes)
+                        .expect("write a template");
                 }
+                let root = made_store(&dir, dir.join("root"), &[home]);
                 drop(create(&root));
-                let running = Running::start(CASE, "leftovers", Stdio::null());
+                let running = Running::start(CASE, &dir, "leftovers", Stdio::null());
                 let pid = running.child.id();
+                for counter in 0..=LEFTOVERS.len() {
+                    dir.made_database(leftover(&root, pid, counter));
+                }
                 running.succeeds();
                 let mut names = vec![MARKER.to_owned(), name_of(home)];
                 let published =
                     fs::metadata(file_of(&root, home)).expect("stat the published file");
                 for (counter, bytes) in bytes.iter().enumerate() {
-                    let path = leftover(pid, counter);
+                    let path = leftover(&root, pid, counter);
                     assert_eq!(
                         &fs::read(&path).expect("a leftover stays"),
                         bytes,
@@ -2005,7 +2004,7 @@ mod acceptance {
                     );
                 }
                 for (suffix, bytes) in ORPHANS {
-                    let mut name = leftover(pid, LEFTOVERS.len()).into_os_string();
+                    let mut name = leftover(&root, pid, LEFTOVERS.len()).into_os_string();
                     name.push(suffix);
                     let path = PathBuf::from(name);
                     assert_eq!(fs::read(&path).expect("an orphan stays"), bytes, "{path:?}");
@@ -2024,7 +2023,7 @@ mod acceptance {
                 );
                 assert_eq!(open(&root).get(home, &hash), Ok(Some(payload.clone())));
                 assert_eq!(rows(&root, home), model_rows([&payload]));
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2054,12 +2053,13 @@ mod acceptance {
                 };
                 let later = payload(16, 256);
                 let from_child = payload(16, 256);
-                let root = case_dir(case).join("root");
                 if role().as_deref() == Some("child") {
+                    let root = child_dir().join("root");
                     assert_eq!(open(&root).put(home, &from_child), Ok(hash_of(&from_child)));
                     return;
                 }
                 let dir = fresh_case(case);
+                let root = made_store(&dir, dir.join("root"), &[home, second, never]);
                 {
                     let store = create(&root);
                     for compartment in [home, second] {
@@ -2221,7 +2221,7 @@ mod acceptance {
                     "a second handle puts"
                 );
                 assert_eq!(other.fault(), None);
-                Running::start(case, "child", Stdio::null()).succeeds();
+                Running::start(case, &dir, "child", Stdio::null()).succeeds();
                 for bytes in [&failing, &from_child] {
                     assert_eq!(store.get(home, &hash_of(bytes)), Ok(Some(bytes.clone())));
                 }
@@ -2242,7 +2242,7 @@ mod acceptance {
                         "{detail}"
                     );
                 }
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[test]
@@ -2287,7 +2287,6 @@ mod acceptance {
                     })
                     .collect();
                 let own = [draws.bytes(MIB), draws.bytes(MIB)];
-                let root = case_dir(CASE).join("root");
                 if let Some(role) = role() {
                     let (pair, index) = role
                         .strip_prefix("race:")
@@ -2295,7 +2294,7 @@ mod acceptance {
                         .expect("a race role");
                     let pair: usize = pair.parse().expect("a pair's number");
                     let index: usize = index.parse().expect("a racer's number");
-                    let store = open(&root);
+                    let store = open(&child_dir().join("root"));
                     report("ready");
                     std::io::stdin()
                         .read_to_end(&mut Vec::new())
@@ -2309,13 +2308,14 @@ mod acceptance {
                     return;
                 }
                 let dir = fresh_case(CASE);
+                let root = made_store(&dir, dir.join("root"), &homes);
                 drop(create(&root));
                 let (release, signal) = std::io::pipe().expect("make the release pipe");
                 let mut children: Vec<Running> = (0..STAGGERS.len() * 2)
                     .map(|racer| {
                         let stdin = release.try_clone().expect("share the release pipe");
                         let role = format!("race:{}:{}", racer / 2, racer % 2);
-                        Running::start(CASE, &role, Stdio::from(stdin))
+                        Running::start(CASE, &dir, &role, Stdio::from(stdin))
                     })
                     .collect();
                 drop(release);
@@ -2349,7 +2349,7 @@ mod acceptance {
                 names.push(MARKER.to_owned());
                 names.sort();
                 assert_eq!(found, names, "each builder removed its private name");
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[test]
@@ -2359,7 +2359,7 @@ mod acceptance {
                 let len = draws.within(1, 3000);
                 let payload = draws.bytes(len);
                 let dir = fresh_case("modes_are_owner_only");
-                let control = dir.join("control");
+                let control = dir.made_file(dir.join("control"));
                 fs::File::create(&control).expect("create a control file with no mode request");
                 let mode = |path: &Path| {
                     fs::metadata(path)
@@ -2373,7 +2373,7 @@ mod acceptance {
                         "modes_are_owner_only: the umask leaves no group or other bit on a new file, so the case asserts the modes alone"
                     );
                 }
-                let root = dir.join("root");
+                let root = made_store(&dir, dir.join("root"), &[home]);
                 let store = create(&root);
                 assert_eq!(store.put(home, &payload), Ok(hash_of(&payload)));
                 assert_eq!(mode(&root), 0o700, "the root");
@@ -2388,7 +2388,7 @@ mod acceptance {
                     );
                 }
                 drop(store);
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[test]
@@ -2401,7 +2401,7 @@ mod acceptance {
                 let mut offset = draws.within(10_000, MIB - 10_000);
                 let later = draws.bytes(32);
                 let dir = fresh_case("a_damaged_page_quarantines_the_writer");
-                let root = dir.join("root");
+                let root = made_store(&dir, dir.join("root"), &[home, second]);
                 {
                     let store = create(&root);
                     for (compartment, bytes) in [(home, &large), (home, &small), (second, &small)] {
@@ -2470,7 +2470,7 @@ mod acceptance {
                     Ok(hash_of(&later)),
                     "a second handle puts"
                 );
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[test]
@@ -2482,7 +2482,7 @@ mod acceptance {
                 let second = draws.bytes(len + 1);
                 let third = draws.bytes(len + 2);
                 let dir = fresh_case("a_failed_sync_is_reported");
-                let moved = dir.join("moved");
+                let moved = made_store(&dir, dir.join("moved"), &[home]);
                 assert_eq!(create(&moved).put(home, &bytes), Ok(hash_of(&bytes)));
                 let warmed = open(&moved);
                 assert_eq!(warmed.get(home, &hash_of(&bytes)), Ok(Some(bytes.clone())));
@@ -2495,10 +2495,9 @@ mod acceptance {
                     .expect("a failed root sync quarantines the handle");
                 assert_eq!(fault.step, "sync the root", "{fault}");
                 drop(warmed);
-                let probe = dir.join("probe");
-                owner_dir(&probe);
-                let given = probe.join("given");
-                owner_dir(&given);
+                let probe = dir.owner_dir(dir.join("probe"));
+                let given = made_store(&dir, dir.owner_dir(probe.join("given")), &[]);
+                made_store(&dir, probe.join("root"), &[]);
                 // Mode 0300 denies the owner the read permission `sync_dir` needs to open `probe`.
                 fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
                 if fs::File::open(&probe).is_ok() {
@@ -2506,7 +2505,7 @@ mod acceptance {
                         "a_failed_sync_is_reported: the process opens a directory without its read bit, so the case skips the parent sync and the building handle's root sync; the moved-root check ran"
                     );
                     fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
-                    fs::remove_dir_all(&dir).expect("remove the case's directory");
+                    dir.finish();
                     return;
                 }
                 assert_eq!(
@@ -2536,7 +2535,7 @@ mod acceptance {
                     drop(FsBlobStore::create(&failed, Durability::Full).expect("a retry creates"));
                     assert_eq!(open(&failed).durability(), Durability::Full);
                 }
-                let root = dir.join("root");
+                let root = made_store(&dir, dir.join("root"), &[home, fresh]);
                 assert_eq!(create(&root).put(home, &bytes), Ok(hash_of(&bytes)));
                 let installed = open(&root);
                 assert_eq!(
@@ -2579,7 +2578,7 @@ mod acceptance {
                     "the failed first put stored no row"
                 );
                 assert_eq!(rows(&root, home), model_rows([&bytes, &second, &third]));
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             #[test]
@@ -2592,21 +2591,20 @@ mod acceptance {
                 let bytes = draws.bytes(len);
                 let hash = hash_of(&bytes);
                 let dir = fresh_case(CASE);
-                let root = dir.join("root");
+                let root = made_store(&dir, dir.join("root"), &[home, fresh]);
                 assert_eq!(create(&root).put(home, &bytes), Ok(hash));
                 let mode = |path: &Path, mode: u32| {
                     fs::set_permissions(path, Permissions::from_mode(mode)).expect("set a mode");
                 };
-                let probe = dir.join("probe");
-                owner_dir(&probe);
+                let probe = dir.owner_dir(dir.join("probe"));
                 mode(&probe, 0o500);
-                let unbound = fs::File::create(probe.join("entry")).is_ok();
+                let unbound = fs::File::create(dir.made_file(probe.join("entry"))).is_ok();
                 mode(&probe, 0o700);
                 if unbound {
                     eprintln!(
                         "{CASE}: the process creates an entry in a directory without its write bit, so the case has no filesystem error to plant"
                     );
-                    fs::remove_dir_all(&dir).expect("remove the case's directory");
+                    dir.finish();
                     return;
                 }
                 let denied = |step: &'static str| OpenError::Failed {
@@ -2669,7 +2667,7 @@ mod acceptance {
                 for compartment in [home, fresh] {
                     assert_eq!(rows(&root, compartment), model_rows([&bytes]));
                 }
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
 
             /// The case asserts on a building that fails under a file size limit. A run where no shell
@@ -2684,9 +2682,9 @@ mod acceptance {
                 let len = draws.within(16, 256);
                 let bytes = draws.bytes(len);
                 let hash = hash_of(&bytes);
-                let dir = case_dir(CASE);
-                let root = dir.join("root");
                 if role().as_deref() == Some("limited") {
+                    let dir = child_dir();
+                    let root = dir.join("root");
                     let control = dir.join("control");
                     let unbound = fs::write(&control, vec![0; 1 << 16]).is_ok();
                     fs::remove_file(&control).expect("remove the control file");
@@ -2712,13 +2710,16 @@ mod acceptance {
                     return;
                 }
                 let dir = fresh_case(CASE);
+                dir.made_file(dir.join("control"));
+                let root = made_store(&dir, dir.join("root"), &[home]);
                 drop(create(&root));
-                let Ok(mut running) = Running::start_under_a_file_size_limit(CASE, "limited", 16)
+                let Ok(mut running) =
+                    Running::start_under_a_file_size_limit(CASE, &dir, "limited", 16)
                 else {
                     eprintln!(
                         "{CASE}: no shell starts the child, so the case plants no failed building"
                     );
-                    fs::remove_dir_all(&dir).expect("remove the case's directory");
+                    dir.finish();
                     return;
                 };
                 let protocol = running.protocol();
@@ -2728,7 +2729,7 @@ mod acceptance {
                     eprintln!(
                         "{CASE}: the child's file size limit fails no building, so the case plants none"
                     );
-                    fs::remove_dir_all(&dir).expect("remove the case's directory");
+                    dir.finish();
                     return;
                 }
                 assert!(status.success(), "{}: the child succeeds", running.what);
@@ -2740,7 +2741,7 @@ mod acceptance {
                 );
                 assert_eq!(open(&root).put(home, &bytes), Ok(hash));
                 assert_eq!(rows(&root, home), model_rows([&bytes]));
-                fs::remove_dir_all(&dir).expect("remove the case's directory");
+                dir.finish();
             }
         }
     }

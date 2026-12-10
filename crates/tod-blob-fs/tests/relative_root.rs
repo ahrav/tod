@@ -1,8 +1,11 @@
 //! A single-test binary isolates the process-wide effect of `set_current_dir`.
 
+#[path = "support/scratch.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod scratch;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::ports::blob_store::BlobStore;
@@ -23,25 +26,32 @@ fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn a_relative_root_named_like_a_uri_holds_its_own_store() {
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("a time after the epoch")
-        .as_nanos();
-    let run = format!("blob-relative-root-{}-{since}", std::process::id());
-    let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(run);
-    fs::create_dir(&scratch).expect("make the test's own directory");
-    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).expect("set 0700");
-    let elsewhere = scratch.join("elsewhere");
-    fs::create_dir(&elsewhere).expect("make a second directory");
+    let scratch = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "relative-root",
+        None,
+    );
+    let elsewhere = scratch.owner_dir(scratch.join("elsewhere"));
     std::env::set_current_dir(&scratch).expect("enter the test's directory");
     let at = CompartmentId::of(
         ScopeId::mint(Timestamp::from_millis(11), 1).expect("time 11 lies inside the id range"),
     );
+    let hex: String = at
+        .scope()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let name = "file:x%79";
+    for root in ["xy", name] {
+        let root = scratch.made_dir(scratch.join(root));
+        scratch.made_file(root.join("LAYOUT"));
+        scratch.made_database(root.join(format!("{hex}.db")));
+    }
     let decoy = FsBlobStore::create(Path::new("xy"), Durability::Full).expect("create the decoy");
     assert_eq!(decoy.put(at, b"decoy"), Ok(ContentHash::of(b"decoy")));
     drop(decoy);
     let before = files(Path::new("xy"));
-    let name = "file:x%79";
     let created = FsBlobStore::create(Path::new(name), Durability::Full).expect(name);
     std::env::set_current_dir(&elsewhere).expect("move away before the first put");
     assert_eq!(created.put(at, b"own"), Ok(ContentHash::of(b"own")));
@@ -63,5 +73,5 @@ fn a_relative_root_named_like_a_uri_holds_its_own_store() {
     );
     assert_eq!(files(&scratch.join("xy")), before, "the decoy is unchanged");
     std::env::set_current_dir(env!("CARGO_TARGET_TMPDIR")).expect("leave the test's directory");
-    fs::remove_dir_all(&scratch).expect("remove the test's directory");
+    scratch.finish();
 }

@@ -1,8 +1,11 @@
 //! These tests install engine hooks on a connection before passing it to `adopt`.
 
+#[path = "support/scratch.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod scratch;
+
 mod adopt {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,16 +17,10 @@ mod adopt {
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
-    fn fresh(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join("tod-blob-fs-adopt")
-            .join(name);
-        if dir.exists() {
-            fs::remove_dir_all(&dir).expect("remove the case's directory before use");
-        }
-        fs::create_dir_all(&dir).expect("make the case's directory");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
-        dir
+    use crate::scratch::Scratch;
+
+    fn fresh(name: &str) -> Scratch {
+        Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), name, None)
     }
 
     fn compartment(draw: u128) -> CompartmentId {
@@ -52,9 +49,11 @@ mod adopt {
         FsBlobStore::open(root).expect("open the store")
     }
 
-    fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (PathBuf, PathBuf) {
+    fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (Scratch, PathBuf) {
         let dir = fresh(name);
-        let root = dir.join("root");
+        let root = dir.made_dir(dir.join("root"));
+        dir.made_file(root.join("LAYOUT"));
+        dir.made_database(file_of(&root, at));
         let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
         assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
         drop(store);
@@ -154,7 +153,7 @@ mod adopt {
             );
             drop((store, other));
             assert_eq!(open(&root).get(at, &ContentHash::of(b"staged")), Ok(None));
-            fs::remove_dir_all(&dir).expect("remove the case's directory");
+            dir.finish();
         }
     }
 
@@ -216,7 +215,7 @@ mod adopt {
                 Ok(Some(b"logged".to_vec())),
                 "{setup}"
             );
-            fs::remove_dir_all(&dir).expect("remove the case's directory");
+            dir.finish();
         }
     }
 
@@ -278,7 +277,7 @@ mod adopt {
             Err(PortErrorKind::Refused),
             "the damaged row stays"
         );
-        fs::remove_dir_all(&dir).expect("remove the case's directory");
+        dir.finish();
     }
 
     #[test]
@@ -307,13 +306,14 @@ mod adopt {
         assert_eq!(fault.step, "begin the write", "{fault}");
         drop(store);
         assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
-        fs::remove_dir_all(&dir).expect("remove the case's directory");
+        dir.finish();
     }
 
     #[test]
     fn an_interrupted_probe_quarantines_the_handle() {
         let (at, other) = (compartment(5), compartment(6));
         let (dir, root) = stored("an_interrupted_probe", at, b"warm");
+        dir.made_database(file_of(&root, other));
         assert_eq!(open(&root).put(other, b"o"), Ok(ContentHash::of(b"o")));
         let store = open(&root);
         let mut connection = engine_open(&file_of(&root, at));
@@ -341,7 +341,7 @@ mod adopt {
         assert!(later.detail().contains("quarantined"), "{later}");
         drop(store);
         assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
-        fs::remove_dir_all(&dir).expect("remove the case's directory");
+        dir.finish();
     }
 
     #[test]
@@ -379,7 +379,7 @@ mod adopt {
                 open(&root).get(at, &ContentHash::of(b"logged")),
                 Ok(Some(b"logged".to_vec()))
             );
-            fs::remove_dir_all(&dir).expect("remove the case's directory");
+            dir.finish();
         }
     }
 }

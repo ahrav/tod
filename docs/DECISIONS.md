@@ -1069,6 +1069,24 @@ installs the commit hook, the log hook, the progress handler and an authorizer o
 payload is `Refused`. The crate
 root sets `#![forbid(unsafe_code)]`. Every other line of the replaced entry stands.
 
+### The tests remove what they made, by name
+
+By the lead's ruling, this rule replaces the ticket's words "removed before use and after success" for the
+scratch directories of every test of `crates/tod-blob-fs` that makes one. A case's directory is new: its name
+holds the case, the seed where the case draws from one, the process id, a count and the time, and `mkdir`
+makes it and fails where the name exists, so nothing is removed before use. A child process gets the
+directory's path from its parent. After success the case unlinks the files it recorded (the store's files and
+their engine files, markers, its own fixtures) and removes each directory it recorded with `rmdir`, deepest
+first and its own last. The teardown walks no tree, follows no link, changes no mode and calls no recursive
+removal: an unlink removes a name and never a link's target, and `rmdir` fails on a mount point and on a
+directory that holds an entry the case did not record. A teardown that cannot finish fails the case with the
+path it could not remove and leaves it; a failed case leaves its directory for the developer to read, and the
+build's own clean removes the scratch root. The rule takes the place of a cleanup that would detect mounts and
+links, since such a guard is judged by every form it misses, and it answers the review panel's C80 (round 1)
+and C83 and C84 (round 2). One helper, `tests/support/scratch.rs`, holds it for the unit tests and for every
+test binary, and its own tests show a link's target, a linked ancestor's other entries and a bind mount's
+contents left whole.
+
 ## SQLite record store
 
 ### `rusqlite` with the engine compiled in; five crates
