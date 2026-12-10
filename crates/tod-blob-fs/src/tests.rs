@@ -268,6 +268,28 @@ fn adopt_refuses_the_same_compartment_under_another_root() {
     fs::remove_file(&alias).expect("remove the alias");
     let memory = rusqlite::Connection::open_in_memory().expect("open a memory database");
     assert_eq!(store.adopt(at, memory), Err(OpenError::OtherFile));
+    let second_path = open(&second).path(at);
+    let foreign = |sql: &str| {
+        let connection = open_file(&second_path).expect("open the second root's file");
+        connection
+            .execute_batch(sql)
+            .expect("prepare the foreign connection");
+        store.adopt(at, connection)
+    };
+    assert_eq!(
+        foreign("BEGIN IMMEDIATE"),
+        Err(OpenError::InTransaction),
+        "a transaction is judged before the connection's file"
+    );
+    assert_eq!(
+        foreign("PRAGMA query_only = 1"),
+        Err(OpenError::OtherFile),
+        "the connection's file is judged before its settings"
+    );
+    assert_eq!(
+        foreign("PRAGMA main.locking_mode = EXCLUSIVE"),
+        Err(OpenError::OtherFile)
+    );
     assert_eq!(store.put(at, b"c"), Ok(ContentHash::of(b"c")));
     drop(store);
     assert_eq!(

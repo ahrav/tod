@@ -1326,7 +1326,17 @@ mod acceptance {
                         ))
                     })
                     .expect("make another application's database");
+                let mut damaged_foreign = edited(
+                    "damaged_foreign.db",
+                    &format!("PRAGMA application_id = {foreign}; PRAGMA user_version = 0;"),
+                );
+                damaged_foreign[100] = 0xff;
                 let fixtures = [
+                    (
+                        "a foreign application id and a damaged schema page",
+                        damaged_foreign,
+                        OpenError::Damaged { code: 11 },
+                    ),
                     (
                         "zero bytes",
                         Vec::new(),
