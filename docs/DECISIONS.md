@@ -1055,6 +1055,16 @@ a refusal.
   seed the write is dispatched at one site at least and the message at one, and each site meets both within
   seeds 0 to 63. The observer's assertions cover both operations, and the controls dispatch both.
 
+Two later rulings of the lead on 2026-12-10, on the first review round of the file, read decision 7 further.
+
+- The send case's refused rows. Decision 7 has "`writes` and `sends` hold nothing for either id"; it is read
+  through decision 2's "the destination receives nothing" as the least a row asserts. Each refused row runs on
+  ports of its own, so beside the checks under the two operations' ids it asserts that the whole send and write
+  history of each fixture destination is empty.
+- The alter-ci row of the `i8` case keeps the records decision 7 lists. A finish that also requires every
+  agent-origin `judges` link to pass is stricter than the specification, and this row does not reject it; the
+  cycle that builds oversight owes the test that tells the two apart.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

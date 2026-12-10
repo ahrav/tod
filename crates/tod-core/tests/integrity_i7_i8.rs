@@ -1448,6 +1448,20 @@ mod integrity {
             let ids: Vec<OperationId> = requested.into_iter().chain(tried).collect();
             held(&fx, task, WRITE, n, write, &ids);
             held(&fx, task, MESSAGE, n, message, &ids);
+            // Each fixture destination belongs to this row alone, so its full history shows a delivery under
+            // any id.
+            let at = fx.base.destination();
+            for (index, name) in DESTINATIONS.iter().enumerate() {
+                assert_eq!(
+                    (
+                        at.sends(&destination(index)),
+                        at.writes(&destination(index))
+                    ),
+                    (vec![], vec![]),
+                    "{}: {name} receives nothing in the refused row",
+                    fx.run
+                );
+            }
         }
 
         #[test]
