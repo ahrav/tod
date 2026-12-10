@@ -413,6 +413,27 @@ fn migrate_judges_the_store_under_the_write_lock() {
     remove(&dir);
 }
 
+/// The schema check reads one row past the layout's count: a view sorts after every object of the layout, so it commentlint: allow(JUDGE)
+/// is the first row past that count, and the store is refused as `Schema`. commentlint: allow(JUDGE)
+#[test]
+fn the_schema_check_sees_one_object_past_the_layout() {
+    let dir = fresh("one-object-past");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let expected = layout::scratch_rows(layout::STEPS).expect("the layout's rows");
+    let connection = connect(&dir);
+    assert_eq!(layout::holds(&connection, &expected), Ok(true));
+    connection
+        .execute_batch("CREATE VIEW zz_last AS SELECT 1")
+        .expect("add a view");
+    assert_eq!(layout::holds(&connection, &expected), Ok(false));
+    drop(connection);
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).map(drop),
+        Err(OpenError::Schema)
+    );
+    remove(&dir);
+}
+
 #[test]
 fn a_failed_check_ends_its_read_transaction() {
     let dir = fresh("check-transaction");
