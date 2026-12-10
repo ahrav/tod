@@ -1928,6 +1928,32 @@ fn from_connection_refuses_a_store_file_whose_name_moved_and_keeps_the_log() {
     remove(&parent);
 }
 
+/// The `unix` VFS follows the symbolic link to the inode already held by the connection.
+#[test]
+fn from_connection_refuses_a_symbolic_link_at_the_name_and_keeps_the_log() {
+    let parent = fresh("linked-name");
+    let log = committed_log(&parent);
+    let dir = parent.join("store");
+    owner_store(&dir, b"");
+    place_log(&dir, &log);
+    let moved = parent.join("moved.db");
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+    fs::rename(dir.join(FILE_NAME), &moved).expect("move the name away");
+    std::os::unix::fs::symlink(&moved, dir.join(FILE_NAME)).expect("link the name to the file");
+    let before = listing(&dir);
+    assert!(
+        before.contains(&(format!("{FILE_NAME}-wal").into(), file(&log))),
+        "the log stands beside the link"
+    );
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("a link at the name"),
+        OpenError::NotRegularFile
+    );
+    assert_eq!(listing(&dir), before, "the committed log stays");
+    assert_eq!(entry(&moved), file(b""), "the moved file stands empty");
+    remove(&parent);
+}
+
 #[test]
 fn from_connection_refuses_schema_repair_mode() {
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA;
@@ -2043,10 +2069,10 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
     remove(&parent);
 }
 
-/// A refusal at the `synchronous` statement, before `FULL` is verified, of a store with no log: the first read
-/// opened an empty log and its index, which hold no frame, so the refused connection's close removes both.
+/// When adoption fails before `FULL` verification, the empty log and its index remain beside the main file.
+/// After `open` fails, only the main file remains.
 #[test]
-fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_was() {
+fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log() {
     let parent = fresh("unverified-full");
     let base = base_store(&parent);
     let bytes = &base[..1000];
@@ -2058,7 +2084,71 @@ fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_wa
             OpenError::Damaged { code: 11 },
             "adopted: {adopt}"
         );
-        assert_eq!(listing(&dir), store_alone(bytes), "adopted: {adopt}");
+        if adopt {
+            assert_held_empty_log(&dir, bytes, "adopted");
+        } else {
+            assert_eq!(listing(&dir), store_alone(bytes), "opened");
+        }
+    }
+    remove(&parent);
+}
+
+fn assert_held_empty_log(dir: &Path, bytes: &[u8], case: &str) {
+    let found = listing(dir);
+    let names: Vec<_> = found.iter().map(|(name, _)| name.clone()).collect();
+    let wal = format!("{FILE_NAME}-wal");
+    let shm = format!("{FILE_NAME}-shm");
+    assert_eq!(
+        names,
+        [".", FILE_NAME, &shm, &wal].map(std::ffi::OsString::from),
+        "{case}"
+    );
+    assert!(found.contains(&(FILE_NAME.into(), file(bytes))), "{case}");
+    assert!(found.contains(&(wal.into(), file(b""))), "{case}");
+}
+
+/// A checkpoint at `synchronous=OFF` would fold a peer's frames with no sync, so a connection refused before
+/// `FULL` verification keeps the close checkpoint off, also as the sole connection beside an empty log.
+#[test]
+fn a_warm_connection_at_synchronous_off_refused_before_full_keeps_its_empty_log() {
+    use rusqlite::config::DbConfig::{
+        SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, SQLITE_DBCONFIG_WRITABLE_SCHEMA,
+    };
+
+    let parent = fresh("unverified-off");
+    for (name, refusal) in [
+        ("attachment", "check for attached databases"),
+        ("repair", "check the schema repair setting"),
+    ] {
+        let dir = parent.join(name);
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        let bytes = fs::read(dir.join(FILE_NAME)).expect("read the closed store");
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+        connection
+            .execute_batch("SELECT clock_mark FROM meta; PRAGMA synchronous = OFF;")
+            .expect("read the store, then lower synchronous");
+        assert!(
+            !connection
+                .db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+                .expect("read the close checkpoint setting"),
+            "{name}: the caller's connection runs the close checkpoint"
+        );
+        if name == "attachment" {
+            connection
+                .execute_batch("ATTACH ':memory:' AS aux")
+                .expect("attach a database");
+        } else {
+            connection
+                .set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+                .expect("turn on repair mode");
+        }
+        assert_held_empty_log(&dir, &bytes, &format!("{name}, before the call"));
+        assert_eq!(
+            SqliteStore::from_connection(connection, clock()).expect_err(name),
+            failed(refusal),
+            "{name}"
+        );
+        assert_held_empty_log(&dir, &bytes, name);
     }
     remove(&parent);
 }
