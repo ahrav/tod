@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::types::{FromSql, ValueRef};
+use rusqlite::types::FromSql;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use tod_core::records::CompartmentId;
 
@@ -21,6 +21,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITABLE: &str = "check that the connection writes";
 const SYNCHRONOUS: &str = "set the synchronous level";
 const SCHEMA: &str = "read the schema";
+const TEMP: &str = "check the temporary schema";
 
 impl FsBlobStore {
     pub fn adopt(
@@ -74,6 +75,13 @@ impl FsBlobStore {
         if read_only || scalar::<bool>(&connection, "PRAGMA query_only", WRITABLE)? {
             return Err(OpenError::setting(WRITABLE));
         }
+        if scalar::<bool>(
+            &connection,
+            "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)",
+            TEMP,
+        )? {
+            return Err(OpenError::setting(TEMP));
+        }
         let level = self.durability.synchronous();
         connection
             .execute_batch(&format!("PRAGMA synchronous = {level}"))
@@ -85,6 +93,9 @@ impl FsBlobStore {
             .map_err(OpenError::engine("begin the checks"))?;
         check(&guard, compartment)?;
         drop(guard);
+        if !connection.is_autocommit() {
+            return Err(OpenError::setting("end the checks"));
+        }
         state.open.insert(
             compartment,
             Compartment {
@@ -104,6 +115,7 @@ fn check(connection: &Connection, compartment: CompartmentId) -> Result<(), Open
         })
         .map_err(OpenError::engine("build the scratch layout"))?;
     let limit = i64::try_from(scratch.len() + 1).unwrap_or(i64::MAX);
+    // Schema read errors take precedence over header errors.
     let rows = schema(connection, limit).map_err(OpenError::engine(SCHEMA))?;
     let found: i64 = scalar(
         connection,
@@ -135,14 +147,11 @@ fn check(connection: &Connection, compartment: CompartmentId) -> Result<(), Open
     if rows != scratch {
         return Err(OpenError::Schema);
     }
-    let meta = connection
+    let meta: Option<bool> = connection
         .query_row(
-            "SELECT compartment FROM main.meta WHERE id = 1",
-            [],
-            |row| {
-                Ok(matches!(row.get_ref(0)?,
-                    ValueRef::Blob(bytes) if bytes == compartment.scope().to_bytes()))
-            },
+            "SELECT compartment = ?1 FROM main.meta WHERE id = 1",
+            [&compartment.scope().to_bytes()[..]],
+            |row| row.get(0),
         )
         .optional()
         .map_err(OpenError::engine("read the meta row"))?;

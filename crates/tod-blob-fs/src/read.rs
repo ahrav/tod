@@ -2,8 +2,7 @@ use rusqlite::OptionalExtension;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::error::Failure;
-use crate::write::{read_failure, settle};
+use crate::error::{Failure, read_failure, settle};
 use crate::{FsBlobStore, State};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";

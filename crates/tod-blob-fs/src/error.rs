@@ -3,6 +3,8 @@ use std::io::ErrorKind;
 
 use tod_core::port_error::{PortError, PortErrorKind};
 
+use crate::State;
+
 /// The class of an engine or filesystem error. An engine error takes the class of its primary result code,
 /// the low eight bits of its extended code.
 #[non_exhaustive]
@@ -216,6 +218,39 @@ fn failed(step: &str, class: ErrorClass, code: i32) -> String {
 pub(crate) struct Failure {
     pub(crate) error: PortError,
     pub(crate) fault: Option<Fault>,
+}
+
+const TOO_BIG: i32 = 18;
+
+/// A busy `BEGIN` leaves the handle usable, and an oversized payload is `Refused`; every other write error
+/// quarantines the handle.
+pub(crate) fn write_failure(step: &'static str, error: &rusqlite::Error) -> Failure {
+    let fault = Fault::engine(step, error);
+    match (fault.class, fault.code & 0xff) {
+        (ErrorClass::Busy, _) => fault.usable(),
+        (_, TOO_BIG) => fault.refused(),
+        _ => fault.quarantine(PortErrorKind::Unavailable),
+    }
+}
+
+/// The engine's corruption error quarantines the handle; the probe's oversized payload is `Refused`.
+pub(crate) fn read_failure(step: &'static str, error: &rusqlite::Error) -> Failure {
+    let fault = Fault::engine(step, error);
+    match (fault.class, fault.code & 0xff) {
+        (ErrorClass::Corrupt, _) => fault.quarantine(PortErrorKind::Unavailable),
+        (_, TOO_BIG) => fault.refused(),
+        _ => fault.usable(),
+    }
+}
+
+/// `settle` keeps the first fault that quarantines the handle.
+pub(crate) fn settle<T>(state: &mut State, result: Result<T, Failure>) -> Result<T, PortError> {
+    result.map_err(|failure| {
+        if let Some(fault) = failure.fault {
+            state.fault.get_or_insert(fault);
+        }
+        failure.error
+    })
 }
 
 impl From<OpenError> for Failure {

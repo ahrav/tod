@@ -2,6 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
@@ -97,6 +98,73 @@ fn adopt_refuses_a_compartment_the_handle_holds_open() {
         store.get(adopted, &ContentHash::of(b"y")),
         Ok(Some(b"y".to_vec()))
     );
+    drop(store);
+    fs::remove_dir_all(&dir).expect("remove the test's directory");
+}
+
+#[test]
+fn adopt_refuses_a_connection_it_cannot_own() {
+    let dir = fresh("adopt_refuses_a_connection_it_cannot_own");
+    let root = dir.join("root");
+    let at = compartment(5);
+    assert_eq!(
+        FsBlobStore::create(&root, Durability::Full)
+            .expect("create a store")
+            .put(at, b"z"),
+        Ok(ContentHash::of(b"z"))
+    );
+    let store = FsBlobStore::open(&root).expect("open the store");
+    let path = store.path(at);
+    let refused = |sql: &str| {
+        let connection = open_file(&path).expect("open the file");
+        connection
+            .execute_batch(sql)
+            .expect("prepare the connection");
+        store.adopt(at, connection)
+    };
+    assert_eq!(refused("BEGIN IMMEDIATE"), Err(OpenError::InTransaction));
+    assert_eq!(
+        refused("PRAGMA query_only = 1"),
+        Err(OpenError::setting("check that the connection writes"))
+    );
+    assert_eq!(
+        refused("CREATE TEMP TABLE blob (hash BLOB, data BLOB)"),
+        Err(OpenError::setting("check the temporary schema"))
+    );
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"z")),
+        Ok(Some(b"z".to_vec()))
+    );
+    drop(store);
+    fs::remove_dir_all(&dir).expect("remove the test's directory");
+}
+
+#[test]
+fn a_payload_over_the_length_limit_is_refused() {
+    let dir = fresh("a_payload_over_the_length_limit_is_refused");
+    let root = dir.join("root");
+    let at = compartment(6);
+    drop(FsBlobStore::create(&root, Durability::Full).expect("create a store"));
+    let store = FsBlobStore::open(&root).expect("open the store");
+    assert_eq!(store.put(at, b"small"), Ok(ContentHash::of(b"small")));
+    drop(store);
+    let store = FsBlobStore::open(&root).expect("open the store");
+    let connection = open_file(&store.path(at)).expect("open the file");
+    connection
+        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)
+        .expect("lower the length limit");
+    store.adopt(at, connection).expect("adopt the connection");
+    let large = vec![7; 2000];
+    let error = store
+        .put(at, &large)
+        .expect_err("an oversized payload fails");
+    assert_eq!(error.kind(), PortErrorKind::Refused, "{error}");
+    assert_eq!(
+        store.fault(),
+        None,
+        "an oversized payload quarantines nothing"
+    );
+    assert_eq!(store.put(at, b"after"), Ok(ContentHash::of(b"after")));
     drop(store);
     fs::remove_dir_all(&dir).expect("remove the test's directory");
 }

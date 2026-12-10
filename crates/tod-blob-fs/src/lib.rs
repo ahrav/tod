@@ -16,8 +16,9 @@
 //! # Order for callers
 //!
 //! A caller commits a record that names a payload hash only after `put` succeeds for that hash. A kill
-//! between the two commits can leave an unreferenced payload. Every committed record still names a stored
-//! payload.
+//! between the two commits can leave an unreferenced payload. Under [`Durability::Full`], every committed
+//! record still names a stored payload. Under [`Durability::NoSync`], an acknowledged put survives a process
+//! kill and can be lost to an operating system crash or a power loss.
 
 #![forbid(unsafe_code)]
 
@@ -110,8 +111,11 @@ impl FsBlobStore {
     /// The compartment's file name holds the 32 lowercase hex digits of the compartment's 16 bytes, most
     /// significant byte first, then `.db`.
     fn path(&self, compartment: CompartmentId) -> PathBuf {
-        let bytes = compartment.scope().to_bytes();
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        self.root.join(hex + ".db")
+        self.root.join(hex(compartment) + ".db")
     }
+}
+
+fn hex(compartment: CompartmentId) -> String {
+    let bytes = compartment.scope().to_bytes();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

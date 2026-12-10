@@ -182,7 +182,7 @@ mod acceptance {
                 name: String,
                 len: u64,
                 allocated: u64,
-                content: Vec<u8>,
+                content: ContentHash,
             }
 
             fn files(root: &Path) -> Vec<Entry> {
@@ -196,7 +196,7 @@ mod acceptance {
                             name: entry.file_name().into_string().expect("a UTF-8 name"),
                             len: found.len(),
                             allocated: found.blocks() * 512,
-                            content: fs::read(entry.path()).expect("read a root file"),
+                            content: hash_of(&fs::read(entry.path()).expect("read a root file")),
                         }
                     })
                     .collect();
@@ -204,8 +204,13 @@ mod acceptance {
                 entries
             }
 
-            fn snapshot(paths: &[PathBuf]) -> Vec<Option<Vec<u8>>> {
-                paths.iter().map(|path| fs::read(path).ok()).collect()
+            fn snapshot(paths: &[PathBuf]) -> Vec<Option<(usize, ContentHash)>> {
+                let read = |path| {
+                    fs::read(path)
+                        .ok()
+                        .map(|bytes| (bytes.len(), hash_of(&bytes)))
+                };
+                paths.iter().map(read).collect()
             }
 
             struct Running {
@@ -300,6 +305,17 @@ mod acceptance {
                 }
 
                 fn finish(self) {
+                    let end = Instant::now() + DEADLINE;
+                    loop {
+                        let left = end.saturating_duration_since(Instant::now());
+                        match self.lines.recv_timeout(left) {
+                            Ok(_) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                panic!("the child's pipe reaches its end within the deadline")
+                            }
+                        }
+                    }
                     self.reader
                         .join()
                         .expect("the reader reads the pipe to its end");
@@ -779,6 +795,7 @@ mod acceptance {
 
             #[test]
             fn refused_roots() {
+                let unmarked_name = name_of(Draws::new(5).compartment());
                 let dir = fresh_case("refused_roots");
                 let made = dir.join("made");
                 drop(create(&made));
@@ -800,10 +817,7 @@ mod acceptance {
                 fixtures.push((dir.join("file"), OpenError::NotDirectory));
                 fixtures.push((root_with("empty", None), OpenError::NoMarker));
                 let unmarked = root_with("unmarked", None);
-                owner_file(
-                    &unmarked.join(name_of(Draws::new(5).compartment())),
-                    b"rows",
-                );
+                owner_file(&unmarked.join(&unmarked_name), b"rows");
                 fixtures.push((unmarked, OpenError::NoMarker));
                 let layout_2 = b"tod-blob-fs\nlayout 2\nhash blake3\ndurability full\n";
                 fixtures.push((
@@ -960,6 +974,37 @@ mod acceptance {
                         fs::read(file_of(&scratch, other)).expect("read the other file"),
                         OpenError::Meta,
                     ),
+                    (
+                        "user_version 0 and the journal mode DELETE",
+                        edited(
+                            "v0_delete.db",
+                            "PRAGMA user_version = 0; PRAGMA journal_mode = DELETE;",
+                        ),
+                        OpenError::NoLayout,
+                    ),
+                    (
+                        "a raised layout and the journal mode DELETE",
+                        edited(
+                            "raised_delete.db",
+                            &format!(
+                                "PRAGMA user_version = {raised}; PRAGMA journal_mode = DELETE;"
+                            ),
+                        ),
+                        OpenError::NewerLayout { found: raised },
+                    ),
+                    (
+                        "the journal mode DELETE and a dropped meta table",
+                        edited(
+                            "delete_meta.db",
+                            "PRAGMA journal_mode = DELETE; DROP TABLE meta;",
+                        ),
+                        OpenError::JournalMode,
+                    ),
+                    (
+                        "a dropped blob table and the meta row deleted",
+                        edited("blob_row.db", "DROP TABLE blob; DELETE FROM meta;"),
+                        OpenError::Schema,
+                    ),
                 ];
                 let root = dir.join("root");
                 let store = create(&root);
@@ -982,6 +1027,16 @@ mod acceptance {
                         refused.detail().contains(&format!("{reason:?}")),
                         "{what}: {refused}"
                     );
+                    let case_name = dir
+                        .file_name()
+                        .expect("a name")
+                        .to_string_lossy()
+                        .into_owned();
+                    assert!(
+                        !refused.detail().contains(&*root.to_string_lossy())
+                            && !refused.detail().contains(&case_name),
+                        "{what}: the detail names no path: {refused}"
+                    );
                     assert_eq!(
                         kind(store.put(home, &payload)),
                         PortErrorKind::Refused,
@@ -1001,6 +1056,48 @@ mod acceptance {
                     assert_eq!(store.get(working, &hash_of(more)), Ok(Some(more.to_vec())));
                     fs::remove_file(&path).expect("remove the fixture");
                 }
+                owner_file(&path, &base);
+                fs::set_permissions(&path, Permissions::from_mode(0o640)).expect("set 0640");
+                let before = snapshot(&names);
+                for refused in [
+                    store.get(home, &hash).map(|_| ()),
+                    store.put(home, &payload).map(|_| ()),
+                ] {
+                    let refused = refused.expect_err("a file with a group bit is refused");
+                    assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+                    assert!(refused.detail().contains("ModeBits"), "{refused}");
+                }
+                assert_eq!(
+                    snapshot(&names),
+                    before,
+                    "a file with a group bit is unchanged"
+                );
+                fs::remove_file(&path).expect("remove the fixture");
+                fs::create_dir(&path).expect("make a directory at the compartment's name");
+                for refused in [
+                    store.get(home, &hash).map(|_| ()),
+                    store.put(home, &payload).map(|_| ()),
+                ] {
+                    let refused = refused.expect_err("a directory is refused");
+                    assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+                    assert!(refused.detail().contains("NotRegularFile"), "{refused}");
+                }
+                let mut names = vec![MARKER.to_owned(), name_of(home), name_of(working)];
+                names.sort();
+                let mut found: Vec<String> = fs::read_dir(&root)
+                    .expect("read the root")
+                    .map(|entry| {
+                        entry
+                            .expect("an entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .filter(|name| !name.ends_with("-wal") && !name.ends_with("-shm"))
+                    .collect();
+                found.sort();
+                assert_eq!(found, names, "a refused compartment builds nothing");
+                fs::remove_dir(&path).expect("remove the directory");
                 drop(store);
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
@@ -1322,6 +1419,115 @@ mod acceptance {
                     );
                 }
                 drop(store);
+                fs::remove_dir_all(&dir).expect("remove the case's directory");
+            }
+
+            #[test]
+            fn a_damaged_page_quarantines_the_writer() {
+                let mut draws = Draws::new(12);
+                let [home, second] = draws.compartments::<2>();
+                let large = draws.bytes(MIB);
+                let len = draws.within(16, 256);
+                let small = draws.bytes(len);
+                let mut offset = draws.within(10_000, MIB - 10_000);
+                let dir = fresh_case("a_damaged_page_quarantines_the_writer");
+                let root = dir.join("root");
+                {
+                    let store = create(&root);
+                    for (compartment, bytes) in [(home, &large), (home, &small), (second, &small)] {
+                        assert_eq!(store.put(compartment, bytes), Ok(hash_of(bytes)));
+                    }
+                }
+                let path = file_of(&root, home);
+                let mut file = fs::read(&path).expect("read the closed compartment file");
+                let at = loop {
+                    let window = &large[offset..offset + 64];
+                    if let Some(at) = file.windows(64).position(|bytes| bytes == window) {
+                        break at;
+                    }
+                    offset += 64;
+                };
+                let page = at - at % 1024;
+                file[page..page + 4].copy_from_slice(&[0xff; 4]);
+                fs::write(&path, &file).expect("write the damaged overflow pointer");
+                let store = open(&root);
+                let error = store
+                    .get(home, &hash_of(&large))
+                    .expect_err("a damaged page fails the read");
+                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+                let fault = store
+                    .fault()
+                    .expect("the damaged read quarantines the handle");
+                assert_eq!(fault.class, ErrorClass::Corrupt, "{fault}");
+                let later = draws.bytes(32);
+                assert_eq!(kind(store.put(second, &later)), PortErrorKind::Unavailable);
+                assert_eq!(store.get(second, &hash_of(&small)), Ok(Some(small.clone())));
+                assert_eq!(store.get(home, &hash_of(&small)), Ok(Some(small.clone())));
+                drop(store);
+                assert_eq!(
+                    open(&root).put(second, &later),
+                    Ok(hash_of(&later)),
+                    "a second handle puts"
+                );
+                fs::remove_dir_all(&dir).expect("remove the case's directory");
+            }
+
+            #[test]
+            fn a_failed_sync_is_reported() {
+                let mut draws = Draws::new(13);
+                let [home, fresh] = draws.compartments::<2>();
+                let len = draws.within(16, 256);
+                let bytes = draws.bytes(len);
+                let dir = fresh_case("a_failed_sync_is_reported");
+                let probe = dir.join("probe");
+                owner_dir(&probe);
+                fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
+                if fs::File::open(&probe).is_ok() {
+                    eprintln!(
+                        "a_failed_sync_is_reported: the process opens a directory without its read bit, so the case checks nothing"
+                    );
+                    fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
+                    fs::remove_dir_all(&dir).expect("remove the case's directory");
+                    return;
+                }
+                assert_eq!(
+                    FsBlobStore::create(&probe.join("root"), Durability::Full).map(|_| ()),
+                    Err(OpenError::Failed {
+                        step: "sync the root's parent",
+                        class: ErrorClass::Io,
+                        code: 13,
+                    })
+                );
+                fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
+                let root = dir.join("root");
+                assert_eq!(create(&root).put(home, &bytes), Ok(hash_of(&bytes)));
+                let installed = open(&root);
+                assert_eq!(
+                    installed.get(home, &hash_of(&bytes)),
+                    Ok(Some(bytes.clone()))
+                );
+                let building = open(&root);
+                fs::set_permissions(&root, Permissions::from_mode(0o300)).expect("set 0300");
+                for (store, compartment) in [(&installed, home), (&building, fresh)] {
+                    assert_eq!(
+                        kind(store.put(compartment, &bytes)),
+                        PortErrorKind::Unavailable
+                    );
+                    let fault = store
+                        .fault()
+                        .expect("a failed root sync quarantines the handle");
+                    assert_eq!(fault.step, "sync the root", "{fault}");
+                }
+                fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("set 0700");
+                assert_eq!(
+                    kind(building.put(fresh, &bytes)),
+                    PortErrorKind::Unavailable
+                );
+                assert_eq!(
+                    installed.get(home, &hash_of(&bytes)),
+                    Ok(Some(bytes.clone()))
+                );
+                drop((installed, building));
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
         }

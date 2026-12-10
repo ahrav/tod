@@ -772,7 +772,7 @@ adds the thirteen adds their files and cases and no entry.
 
 `crates/tod-blob-fs` keeps every payload as one row of a SQLite file of its compartment, under a root directory
 the adapter owns. The row holds the payload's BLAKE3 hash and its bytes, so one engine commit writes the payload
-and its index entry together, the engine's `synchronous=FULL` gives that commit one sync of the log, and a
+and its index entry together, the engine's `synchronous=FULL` syncs the log before the commit becomes visible, and a
 process kill leaves the row whole or absent. The layout of a compartment's file, verbatim:
 
 ```sql
@@ -837,13 +837,19 @@ order:
 8. It syncs the root before this handle's first put into the compartment returns. The loser of a race, and
    a handle that finds the file already there for its first put, sync the root the same way.
 
-The building writes no payload; the first put then runs as any other. A final name therefore names a complete
+The root sync follows the open of step 7 because that open creates the compartment's log file, whose directory
+entry the engine syncs with its result unchecked; the adapter's own sync of the root is checked. A builder
+killed between steps 5 and 6 leaves a private name that is a second hard link to the published file. The
+engine derives the log and shared-memory names from the path it opens, so a private name is never opened with
+the engine, and a later sweep of leftovers only unlinks them. The building writes no payload; the first put
+then runs as any other. A final name therefore names a complete
 file, and of two processes that build one compartment at once each writes into the one file the link
 published. A rename would replace a name: the second builder's rename would unlink the file the first builder
 already writes into, and the first builder's rows would be lost, which the acceptance case of two processes
 shows. A filesystem or engine error while building that is no failed sync returns `Unavailable`, removes the
-private file where it can and leaves the handle usable; a failed sync of the file or of the root returns
-`Unavailable` and quarantines the handle.
+private file where it can and leaves the handle usable; a failed sync of the file or of the root, and a sync
+failure the engine reports while it writes the private file (its extended codes for a failed file or directory
+sync), return `Unavailable` and quarantine the handle.
 
 ### A compartment's file is checked as the record store's file is
 
@@ -859,8 +865,10 @@ a schema that differs from the layout's, and a `meta` row that is missing or nam
 in `(type, name)` order, which reads every row, so damage anywhere in it is `Damaged` before any other reason;
 it keeps at most one row more than a scratch build of the layout holds. The checks run in one read transaction
 and write nothing. `adopt` refuses a connection inside a transaction or with an active statement
-(`InTransaction`), a compartment the handle already holds open (`AlreadyOpen`), and a read-only or
-`query_only` connection; it keeps the busy timeout, hooks, limits and cache size of the connection it is
+(`InTransaction`), a compartment the handle already holds open (`AlreadyOpen`), a read-only or `query_only`
+connection, and a connection whose `temp` schema holds an object, since the fixed statement texts name `blob`
+without a schema and a `temp` table or trigger would take their writes; it also refuses a connection that
+the read transaction of the checks leaves inside a transaction; it keeps the busy timeout, hooks, limits and cache size of the connection it is
 given, sets `synchronous` from the marker and reads it back, and sets no checkpoint pragma. Through `put` and
 `get` the same refusal is a `PortError` of kind `Refused`, whose detail holds the reason's name, for that
 compartment alone; a `Failed` step there is `Unavailable`. Measured on the compiled-in SQLite 3.54.1 with
@@ -918,9 +926,25 @@ that is no failed sync returns `Unavailable` and leaves the handle usable.
 
 The marker fixes the mode at `create`, and `durability()` gives it back, which the wiring of a later unit reads.
 `Full` sets `synchronous=FULL` on every connection of the handle: the engine syncs the log at each commit, one
-sync for each new payload. `NoSync` sets `synchronous=NORMAL`, under which the engine syncs at checkpoints
+log sync for each new payload, beside the header syncs of a log restart and the syncs of each checkpoint. The
+promise of a durable put rests on a local journaling filesystem whose directory sync and device flush are
+honoured. `NoSync` sets `synchronous=NORMAL`, under which the engine syncs at checkpoints
 alone; it exists for a bench of single puts, and the wiring of decision 11 refuses a store that is not `Full`.
-Each connection's setting is set and read back when its compartment's file opens.
+Each connection's setting is set and read back when its compartment's file opens. Under `NoSync` an
+acknowledged put survives a process kill and can be lost to an operating system crash or a power loss, so the
+order for callers holds under `Full` alone.
+
+### A handle's lock and its open compartments
+
+One mutex guards a handle's compartments, held through a building's syncs and through a `BEGIN IMMEDIATE` that
+can wait the 5-second busy timeout, so a put that waits on another process's writer in one compartment delays
+the handle's calls in its other compartments; a worker that needs them apart takes a handle of its own. Each
+open compartment keeps its log at the size of its largest transaction and its 32 KiB shared-memory file for
+the handle's life; `journal_size_limit` is the lever beside the page size where a reading asks for one. A
+rollback after a failed write runs through the engine's transaction guard, whose result is unchecked: where
+it fails, the quarantined handle's connection can keep its write transaction, which holds the compartment's
+write lock until the handle is dropped. A connection handed to `adopt` on a shared cache can read another
+connection's uncommitted row; the lazy open uses a private cache.
 
 ### After a failed sync inside `COMMIT`
 
