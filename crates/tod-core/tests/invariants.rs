@@ -2362,7 +2362,7 @@ mod invariant {
         };
         use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
-        use super::i5::intake_checked;
+        use super::i5::{finding_task_checked, intake_checked};
         use super::{
             Fixture, OFFSET_MAX_MS, Run, Stream, Swept, WAIT_DEADLINE_MS, Worker, arrival,
             kill_sweep, takeover, tod_seed, wait_on,
@@ -2491,7 +2491,7 @@ mod invariant {
 
         fn early_run(run: Run, skew: u64, variant: usize, by_step: bool) -> Swept {
             let fx = Fixture::new(run, skew);
-            let (finding, task, _) = fx.finding_task("finding");
+            let (finding, task, _) = finding_task_checked(&fx, "finding");
             let correlation = fx.correlation();
             let worker = fx.killable();
             // Setup uses a live handle with the worker's identity.
@@ -2731,7 +2731,7 @@ mod invariant {
             swap: bool,
         ) -> Swept {
             let fx = Fixture::new(run, skew);
-            let (_, task, _) = fx.finding_task("finding");
+            let (_, task, _) = finding_task_checked(&fx, "finding");
             // The seed selects the settled wait's correlation id, so the bystander's wait sorts before it on some
             // seeds and after it on others.
             let pair = [fx.correlation(), fx.correlation()];
@@ -2765,7 +2765,7 @@ mod invariant {
                 "{run}: {call} parks the task"
             );
             // Each settlement attempt on `task` preserves the bystander's task and wait rows and store versions.
-            let (_, bystander, _) = fx.finding_task("bystander");
+            let (_, bystander, _) = finding_task_checked(&fx, "bystander");
             let call = "claim of the bystander task";
             let bystander_lease = run.call(call, worker.kernel.claim(bystander)).ok();
             let registered = worker
@@ -2917,7 +2917,7 @@ mod invariant {
             };
             let run = Run::new(TAKEOVER, seed, variant);
             let fx = Fixture::new(run, skew);
-            let (_, task, event) = fx.finding_task("finding");
+            let (_, task, event) = finding_task_checked(&fx, "finding");
             let correlation = fx.correlation();
             let first = fx.worker();
             let lease = run
@@ -3121,15 +3121,18 @@ mod invariant {
     /// through a derived note (every cited source, transitively) and for a delegated task (every scope up to the
     /// root). A denied publish reaches no destination.
     mod i4 {
+        use std::fmt::Debug;
+
         use tod_core::ports::record_store::{Expect, Record, Transaction};
         use tod_core::records::{
             Authority, Budget, Claim, ClaimId, CompartmentId, ContentHash, Cost, EffectKind, Key,
             Note, NoteId, OperationId, OperationState, RunId, Scope, ScopeId, Statement, Subject,
             SubjectId, SubjectKind, Task, TaskId,
         };
-        use tod_core::verbs::{EffectRequest, NOTE_CHAIN_DEPTH};
-        use tod_kernel::{DenialKind, KernelError};
+        use tod_core::verbs::{EffectRequest, Lease, NOTE_CHAIN_DEPTH};
+        use tod_kernel::{DenialKind, Kernel, KernelError};
 
+        use super::i5::finding_task_checked;
         use super::{
             DESTINATIONS, Fixture, MINTED, OFFSET_MAX_MS, Run, Stream, destination, effect,
             tod_seed,
@@ -3177,7 +3180,7 @@ mod invariant {
             }
 
             /// A compartment apart from the fixture's, bounded by a root scope of its own.
-            fn compartment_apart(&self) -> Place {
+            pub(super) fn compartment_apart(&self) -> Place {
                 let id = ScopeId::mint(self.at(), self.draw()).expect(MINTED);
                 let compartment = CompartmentId::of(id);
                 let authority = Authority::empty().with_read(compartment);
@@ -3319,9 +3322,9 @@ mod invariant {
 
         /// A compartment apart from the fixture's, with the root scope that bounds it.
         #[derive(Clone, Copy)]
-        struct Place {
-            scope: ScopeId,
-            compartment: CompartmentId,
+        pub(super) struct Place {
+            pub(super) scope: ScopeId,
+            pub(super) compartment: CompartmentId,
         }
 
         /// The two compartments of an I4 case beside the fixture's: `facts` holds the fact a case revokes, and
@@ -3387,7 +3390,7 @@ mod invariant {
             let run = Run::new(DIRECT, seed, NARROWINGS[how]);
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
-            let (_, root_task, _) = fx.finding_task("finding");
+            let (_, root_task, _) = finding_task_checked(&fx, "finding");
             let depth = BYSTANDERS.len() - 1;
             let chain = fx.delegation_chain(&places.full(), root_task, depth);
             let actor = chain.levels[depth].task;
@@ -3470,7 +3473,7 @@ mod invariant {
             let run = Run::new(NOTES, seed, "a revoked fact behind a chain of notes");
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
-            let (_, delegator, _) = fx.finding_task("finding");
+            let (_, delegator, _) = finding_task_checked(&fx, "finding");
             let delegation = fx.delegation_chain(&places.full(), delegator, 1);
             let reader_level = delegation.levels[1];
             let (scope, reader_task) = (reader_level.scope, reader_level.task);
@@ -3609,7 +3612,7 @@ mod invariant {
             );
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
-            let (_, root_task, _) = fx.finding_task("finding");
+            let (_, root_task, _) = finding_task_checked(&fx, "finding");
             let chain = fx.delegation_chain(&places.full(), root_task, depth);
             let own = &chain.leaf;
             let own_row = fx.row(&Key::Scope(own.id));
@@ -3671,6 +3674,120 @@ mod invariant {
             );
         }
 
+        /// The send history and the writes of each destination of the fixture but the one of index `skip`.
+        fn histories(fx: &Fixture, skip: Option<usize>) -> impl PartialEq + Debug {
+            let to = fx.base.destination();
+            let held: Vec<_> = (0..DESTINATIONS.len())
+                .filter(|&index| Some(index) != skip)
+                .map(|index| {
+                    (
+                        index,
+                        to.sends(&destination(index)),
+                        to.writes(&destination(index)),
+                    )
+                })
+                .collect();
+            held
+        }
+
+        /// `request_effect` of `request` under `lease`, returning `want` where it is given. Directly after the
+        /// call the operation stands `Intended` with no receipt, and every destination of the fixture holds the
+        /// sends and the writes it held before the call.
+        #[track_caller]
+        fn requested(
+            fx: &Fixture,
+            (kernel, lease): (&Kernel, &Lease),
+            request: EffectRequest,
+            want: Option<OperationId>,
+            call: &str,
+        ) -> OperationId {
+            let run = fx.run;
+            let before = histories(fx, None);
+            let got = run.call(call, kernel.request_effect(lease, request));
+            let id = match want {
+                Some(want) => got.is(want),
+                None => got.ok(),
+            };
+            fx.stands(id, OperationState::Intended, call);
+            assert_eq!(
+                histories(fx, None),
+                before,
+                "{run}: {call} sends nothing and writes nothing at any destination"
+            );
+            id
+        }
+
+        /// `dispatch` of the operation `id` under `lease`, returning `want`: `Ok(Confirmed)` for an admitted
+        /// dispatch, a refusal for a denied one. Directly after an admitted dispatch the operation stands
+        /// `Confirmed` with the receipt of its one write, its destination saw exactly one more send, of `id`,
+        /// and holds exactly one more write, under `id`, and every other destination holds what it held before
+        /// the call. Directly after a denied one the operation keeps its record and its store version, and every
+        /// destination holds what it held before the call.
+        #[track_caller]
+        fn dispatched(
+            fx: &Fixture,
+            (kernel, lease): (&Kernel, &Lease),
+            id: OperationId,
+            want: Result<OperationState, KernelError>,
+            call: &str,
+        ) {
+            let run = fx.run;
+            let row = fx.row(&Key::Operation(id));
+            let Some((Record::Operation(operation), _)) = &row else {
+                panic!("{run}: no operation {id:?} stands before {call}");
+            };
+            let Some(to) =
+                (0..DESTINATIONS.len()).find(|&n| destination(n) == operation.destination)
+            else {
+                panic!("{run}: the operation of {call} names no destination of the fixture");
+            };
+            let every = histories(fx, None);
+            let elsewhere = histories(fx, Some(to));
+            let at = fx.base.destination();
+            let (sends, writes) = (at.sends(&destination(to)), at.writes(&destination(to)));
+            run.call(call, kernel.dispatch(lease, id))
+                .gives(want.clone());
+            if want == Ok(OperationState::Confirmed) {
+                fx.stands(id, OperationState::Confirmed, call);
+                let sent = [sends, vec![id]].concat();
+                assert_eq!(
+                    at.sends(&destination(to)),
+                    sent,
+                    "{run}: {call} sends the operation once at {}",
+                    DESTINATIONS[to]
+                );
+                let after = at.writes(&destination(to));
+                let added: Vec<OperationId> = after
+                    .get(writes.len()..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|write| write.operation_id())
+                    .collect();
+                assert!(
+                    after.starts_with(&writes) && added == vec![id],
+                    "{run}: {call} adds one write, under the id, at {}: {after:?}",
+                    DESTINATIONS[to]
+                );
+                assert_eq!(
+                    histories(fx, Some(to)),
+                    elsewhere,
+                    "{run}: {call} reaches no other destination"
+                );
+            } else {
+                assert!(want.is_err(), "{run}: {call} is admitted or refused");
+                assert_eq!(
+                    fx.row(&Key::Operation(id)),
+                    row,
+                    "{run}: {call} leaves the operation and its store version as they were"
+                );
+                assert_eq!(
+                    histories(fx, None),
+                    every,
+                    "{run}: {call} sends nothing and writes nothing at any destination"
+                );
+            }
+        }
+
         /// The second half of the publish case, after the actor's own scope was narrowed: `second` runs in the
         /// parent scope, outside the narrowed one, in the actor's compartment, and serves the same finding. Its
         /// request with other bytes takes the intended operation `id`, and its dispatch delivers those bytes.
@@ -3688,8 +3805,8 @@ mod invariant {
                 .call("claim of the second task", other.kernel.claim(second.task))
                 .ok();
             let call = "request_effect of the second task's comment";
-            let request = other.kernel.request_effect(&lease, effect(0, bytes));
-            run.call(call, request).is(id);
+            let handle = (&other.kernel, &lease);
+            requested(fx, handle, effect(0, bytes), Some(id), call);
             let Some((Record::Operation(replaced), _)) = fx.row(&Key::Operation(id)) else {
                 panic!("{run}: no operation stands after the second task's request");
             };
@@ -3720,8 +3837,7 @@ mod invariant {
                 "{run}: the second task's request sends nothing and the destination holds the label's write only"
             );
             let call = "dispatch of the second task's comment";
-            run.call(call, other.kernel.dispatch(&lease, id))
-                .is(OperationState::Confirmed);
+            dispatched(fx, handle, id, Ok(OperationState::Confirmed), call);
             let writes = to.writes(&destination(0));
             let held: Vec<(OperationId, &[u8])> = writes
                 .iter()
@@ -3759,7 +3875,7 @@ mod invariant {
             let run = Run::new(PUBLISH, seed, variant);
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
-            let (_, root_task, _) = fx.finding_task("finding");
+            let (_, root_task, _) = finding_task_checked(&fx, "finding");
             let chain = fx.delegation_chain(&places.full(), root_task, 2);
             let actor = chain.levels[actor_level].task;
             let kept = fx.fact(fx.scope, fx.compartment);
@@ -3770,16 +3886,13 @@ mod invariant {
                 .ok();
             let label_kind = EffectKind::new("label").expect("a valid effect kind");
             let label = EffectRequest::new(label_kind, destination(0), LABEL.to_vec());
+            let handle = (&worker.kernel, &lease);
             let call = "request_effect of a label under the grant";
-            let shown = run
-                .call(call, worker.kernel.request_effect(&lease, label))
-                .ok();
+            let shown = requested(&fx, handle, label, None, call);
             let call = "dispatch of the label under the grant";
-            run.call(call, worker.kernel.dispatch(&lease, shown))
-                .is(OperationState::Confirmed);
+            dispatched(&fx, handle, shown, Ok(OperationState::Confirmed), call);
             let call = "request_effect of the actor's comment";
-            let request = worker.kernel.request_effect(&lease, effect(0, &payload));
-            let id = run.call(call, request).ok();
+            let id = requested(&fx, handle, effect(0, &payload), None, call);
             let Some((Record::Operation(intended), _)) = fx.row(&Key::Operation(id)) else {
                 panic!("{run}: no operation stands for the actor's comment");
             };
@@ -3814,8 +3927,8 @@ mod invariant {
             );
             let call =
                 format!("dispatch of the actor's comment after the narrowing of scope {level}");
-            run.call(&call, worker.kernel.dispatch(&lease, id))
-                .refused(KernelError::Denied(DenialKind::Publish));
+            let denied = Err(KernelError::Denied(DenialKind::Publish));
+            dispatched(&fx, handle, id, denied, &call);
             assert_eq!(
                 fx.row(&Key::Operation(id)),
                 before,
@@ -3870,9 +3983,9 @@ mod invariant {
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
             DeliveryKey, Event, EventId, EventStatus, IntakeFailure, Key, Position, SourceCursor,
-            SourceId, TaskId, Timestamp,
+            SourceId, SubjectId, TaskId, Timestamp,
         };
-        use tod_core::verbs::{HealthState, IntakeHealth, Step, StepEnd};
+        use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome, Step, StepEnd};
         use tod_kernel::{Kernel, KernelError};
 
         use super::{
@@ -3985,35 +4098,93 @@ mod invariant {
 
         /// `BeforeIntake` holds the event rows with their store versions and the delivery keys through
         /// `source`'s stored cursor position before `intake`.
-        pub(super) struct BeforeIntake {
+        struct BeforeIntake {
             rows: Vec<(Record, u64)>,
             keys: Vec<DeliveryKey>,
         }
 
+        /// The stored cursor of `source`, read by the observer.
         #[track_caller]
-        pub(super) fn before_intake(fx: &Fixture, source: &SourceId) -> BeforeIntake {
+        fn cursor_of(fx: &Fixture, source: &SourceId) -> SourceCursor {
             let key = Key::SourceCursor(source.clone());
             let Some((Record::SourceCursor(cursor), _)) = fx.row(&key) else {
                 panic!("{}: the store holds no cursor for {source:?}", fx.run);
             };
+            cursor
+        }
+
+        #[track_caller]
+        fn before_intake(fx: &Fixture, source: &SourceId) -> BeforeIntake {
+            let cursor = cursor_of(fx, source);
             BeforeIntake {
                 rows: fx.rows(RecordKind::Event),
                 keys: fx.base.intake().delivered_through(source, cursor.position),
             }
         }
 
-        /// `intake_checked` repeats `intake` until a call stores zero events and counts zero duplicates, then
-        /// returns the stored events in order.
+        /// One successful `intake(source, max)` by the host, named `call`, through which every successful intake
+        /// call of the I3, I4 and I5 cases goes. Directly after the call, the position it returns is the one the
+        /// source's stored cursor holds and the one the source acknowledges, and `stored_new_events` judges the
+        /// events it adds.
+        #[track_caller]
+        fn intake_once(fx: &Fixture, source: &SourceId, max: usize, call: &str) -> IntakeOutcome {
+            let run = fx.run;
+            let before = before_intake(fx, source);
+            let outcome = run.call(call, fx.host.intake(source, max)).ok();
+            let stored = cursor_of(fx, source).position;
+            assert_eq!(
+                (outcome.position, fx.base.intake().acked(source)),
+                (stored, stored),
+                "{run}: {call} returns and acknowledges the position its source's stored cursor holds"
+            );
+            let returned = (&outcome.stored[..], outcome.position);
+            stored_new_events(fx, source, &before, returned, call);
+            outcome
+        }
+
+        /// One `intake` of `source` by the host, named `call`, that the source's failed read refuses, through
+        /// which every refused intake call of the I5 cases goes. Directly after the call the source acknowledges
+        /// the position its stored cursor holds.
+        #[track_caller]
+        fn intake_refused(fx: &Fixture, source: &SourceId, call: &str) {
+            let run = fx.run;
+            run.call(call, fx.host.intake(source, COMMIT_BOUND))
+                .refused(KernelError::SourceUnreadable);
+            assert_eq!(
+                fx.base.intake().acked(source),
+                cursor_of(fx, source).position,
+                "{run}: {call} acknowledges the position its source's stored cursor holds"
+            );
+        }
+
+        /// `intake_checked` repeats `intake` through `intake_once` until a call stores zero events and counts
+        /// zero duplicates, then returns the stored events in order.
         #[track_caller]
         pub(super) fn intake_checked(fx: &Fixture, max: usize) -> Vec<EventId> {
-            let drained = fx.drain(max, |name| {
-                let before = before_intake(fx, &fx.source);
-                let outcome = fx.run.call(name, fx.host.intake(&fx.source, max)).ok();
-                let returned = (&outcome.stored[..], outcome.position);
-                stored_new_events(fx, &fx.source, &before, returned, name);
-                Some(outcome)
-            });
+            let drained = fx.drain(max, |name| Some(intake_once(fx, &fx.source, max, name)));
             drained.unwrap_or_default()
+        }
+
+        /// `Fixture::finding_task` with its intake drained through `intake_checked`: a task made through intake
+        /// and bind from one arrival, keyed `key`, whose first subject is a new finding, with the arrival's event
+        /// bound to it.
+        #[track_caller]
+        pub(super) fn finding_task_checked(
+            fx: &Fixture,
+            key: &str,
+        ) -> (SubjectId, TaskId, EventId) {
+            let subject = fx.subject();
+            fx.push(arrival(key, "finding", vec![subject], key.as_bytes()));
+            let stored = intake_checked(fx, COMMIT_BOUND);
+            let read = fx.event_keyed(key);
+            assert_eq!(
+                stored,
+                vec![read.id],
+                "{}: intake stores the one event of {key}",
+                fx.run
+            );
+            let task = fx.bind_finding(&read, subject, "");
+            (subject, task, read.id)
         }
 
         /// `stored_new_events` checks one `intake` call on `source` against `before`. Every earlier event row
@@ -4021,7 +4192,7 @@ mod invariant {
         /// hold for the first time, from `source` and at the store's current time, and `stored` names exactly
         /// the added events.
         #[track_caller]
-        pub(super) fn stored_new_events(
+        fn stored_new_events(
             fx: &Fixture,
             source: &SourceId,
             before: &BeforeIntake,
@@ -4096,7 +4267,6 @@ mod invariant {
             prefixes: &[(Position, usize)],
         ) {
             let run = fx.run;
-            let intake = fx.base.intake();
             let bound = fx.pushes.get() + 2;
             for _ in 0..bound {
                 tally.now = tally.now.wrapping_add(gap);
@@ -4108,10 +4278,7 @@ mod invariant {
                     fx.source.as_str(),
                     tally.calls
                 );
-                let before = before_intake(fx, &fx.source);
-                let outcome = run.call(&call, fx.host.intake(&fx.source, max)).ok();
-                let returned = (&outcome.stored[..], outcome.position);
-                stored_new_events(fx, &fx.source, &before, returned, &call);
+                let outcome = intake_once(fx, &fx.source, max, &call);
                 let stored = outcome.stored.len();
                 assert!(
                     stored <= max && outcome.duplicates <= max - stored,
@@ -4124,11 +4291,6 @@ mod invariant {
                     prefixes.get(start + consumed),
                     Some(&(outcome.position, tally.duplicates + outcome.duplicates)),
                     "{run}: {call} accounts for the consumed push prefix and its repeated keys"
-                );
-                assert_eq!(
-                    (fx.cursor().position, intake.acked(&fx.source)),
-                    (outcome.position, outcome.position),
-                    "{run}: {call} stores and acknowledges the position it returns"
                 );
                 if tally.calls == 1 {
                     assert!(stored > 0, "{run}: {call} stores the first bundle");
@@ -4151,40 +4313,49 @@ mod invariant {
         }
 
         /// A second source, registered by a store commit at the store's current time, with one pending event
-        /// of its own taken in by the host.
+        /// of its own taken in by the host. With `apart` the source stands in a scope and a compartment of its
+        /// own; without it, in the fixture's, so a health answer that counts by compartment counts its event.
         #[track_caller]
-        fn peer_source(fx: &Fixture) -> (SourceId, Position) {
+        fn peer_source(fx: &Fixture, apart: bool) -> (SourceId, Position) {
             let run = fx.run;
             let peer = SourceId::new("nightly").expect("a valid source");
+            let (scope, compartment) = if apart {
+                let place = fx.compartment_apart();
+                (place.scope, place.compartment)
+            } else {
+                (fx.scope, fx.compartment)
+            };
             let cursor = SourceCursor::new(
                 peer.clone(),
                 STALE_AFTER_MS,
-                fx.scope,
-                fx.compartment,
+                scope,
+                compartment,
                 fx.store_now(),
             );
             fx.commit_new(Record::SourceCursor(cursor), "a second source");
-            let arrival = arrival("peer-0", "build", vec![], b"peer-0");
+            let pushed = b"peer-0";
+            let arrival = arrival("peer-0", "build", vec![], pushed);
             let position = fx.base.intake().push(&peer, arrival);
             let call = "intake of the second source";
-            let before = before_intake(fx, &peer);
-            let outcome = run.call(call, fx.host.intake(&peer, COMMIT_BOUND)).ok();
-            stored_new_events(
-                fx,
-                &peer,
-                &before,
-                (&outcome.stored, outcome.position),
-                call,
-            );
+            let outcome = intake_once(fx, &peer, COMMIT_BOUND, call);
             let peer_event = fx.event_keyed("peer-0");
+            let blobs = fx.base.ports().blob_store;
             assert_eq!(
                 (
                     outcome.stored,
                     peer_event.delivery_id.source(),
-                    peer_event.status
+                    peer_event.status,
+                    (peer_event.scope, peer_event.compartment),
+                    blobs.get(compartment, &peer_event.payload_hash),
                 ),
-                (vec![peer_event.id], &peer, EventStatus::Pending),
-                "{run}: {call} stores one pending event of the second source"
+                (
+                    vec![peer_event.id],
+                    &peer,
+                    EventStatus::Pending,
+                    (scope, compartment),
+                    Ok(Some(pushed.to_vec())),
+                ),
+                "{run}: {call} stores one pending event of the second source under its cursor's scope and compartment, with its bytes in that compartment"
             );
             (peer, position)
         }
@@ -4388,8 +4559,8 @@ mod invariant {
             let skew = stream.between(1, OFFSET_MAX_MS);
             let run = Run::new(QUIET, seed, "quiet checks, then a stop past the bound");
             let fx = Fixture::new(run, skew);
-            // Health reads count pending events only for the source being read.
-            peer_source(&fx);
+            // Health reads count pending events only for the source being read, though both share a compartment.
+            peer_source(&fx, false);
             let unchecked = |state: HealthState| Evidence {
                 state,
                 position: Position::START,
@@ -4418,17 +4589,7 @@ mod invariant {
                 unchecked(HealthState::Stale),
             );
             let empty = |call: &str| {
-                let before = before_intake(&fx, &fx.source);
-                let outcome = run
-                    .call(call, fx.host.intake(&fx.source, COMMIT_BOUND))
-                    .ok();
-                stored_new_events(
-                    &fx,
-                    &fx.source,
-                    &before,
-                    (&outcome.stored, outcome.position),
-                    call,
-                );
+                let outcome = intake_once(&fx, &fx.source, COMMIT_BOUND, call);
                 assert_eq!(
                     (outcome.stored, outcome.duplicates, outcome.position),
                     (vec![], 0, Position::START),
@@ -4527,8 +4688,7 @@ mod invariant {
             fx.base.intake().fail_next_reads(&fx.source, 1);
             let call = "failed empty read";
             let rows = fx.rows(RecordKind::Event);
-            run.call(call, fx.host.intake(&fx.source, COMMIT_BOUND))
-                .refused(KernelError::SourceUnreadable);
+            intake_refused(&fx, &fx.source, call);
             assert_eq!(
                 fx.rows(RecordKind::Event),
                 rows,
@@ -4579,8 +4739,9 @@ mod invariant {
             let run = Run::new(UNREADABLE, seed, "failed reads within the bound");
             let fx = Fixture::new(run, skew);
             let intake = fx.base.intake();
-            // A second source holds the store's oldest pending event, and later a failure of its own.
-            let (peer, peer_position) = peer_source(&fx);
+            // A second source, in a scope and a compartment of its own, holds the store's oldest pending event,
+            // and later a failure of its own.
+            let (peer, peer_position) = peer_source(&fx, true);
             let key = |batch: &str, n: usize| format!("{batch}-{n}");
             let mut position = Position::START;
             for n in 0..first {
@@ -4632,8 +4793,7 @@ mod invariant {
                     now - good <= STALE_AFTER_MS,
                     "{run}: {call} is within the last good check's bound"
                 );
-                run.call(&call, fx.host.intake(&fx.source, COMMIT_BOUND))
-                    .refused(KernelError::SourceUnreadable);
+                intake_refused(&fx, &fx.source, &call);
                 let cursor = fx.cursor();
                 assert_eq!(
                     (cursor.position, cursor.checked_at, intake.acked(&fx.source)),
@@ -4668,17 +4828,7 @@ mod invariant {
             now = now.wrapping_add(step);
             fx.set_store_clock(at(now));
             let call = "intake, the good read after the failures";
-            let before = before_intake(&fx, &fx.source);
-            let outcome = run
-                .call(call, fx.host.intake(&fx.source, COMMIT_BOUND))
-                .ok();
-            stored_new_events(
-                &fx,
-                &fx.source,
-                &before,
-                (&outcome.stored, outcome.position),
-                call,
-            );
+            let outcome = intake_once(&fx, &fx.source, COMMIT_BOUND, call);
             assert_eq!(
                 (outcome.stored.len(), outcome.duplicates, outcome.position),
                 (second, 0, last),
@@ -4718,8 +4868,7 @@ mod invariant {
             intake.fail_next_reads(&peer, 1);
             let call = "intake of the second source, failing";
             let rows = fx.rows(RecordKind::Event);
-            run.call(call, fx.host.intake(&peer, COMMIT_BOUND))
-                .refused(KernelError::SourceUnreadable);
+            intake_refused(&fx, &peer, call);
             assert_eq!(
                 fx.rows(RecordKind::Event),
                 rows,
