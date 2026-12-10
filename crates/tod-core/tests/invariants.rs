@@ -2175,7 +2175,7 @@ mod invariant {
             ];
             let run = Run::new(EARLY, seed, names[variant]);
             let fx = Fixture::new(run, skew);
-            let (_, task, _) = fx.finding_task();
+            let (_, task, _) = fx.finding_task("finding");
             let correlation = fx.correlation();
             let worker = fx.worker();
             let lease = run
@@ -2296,7 +2296,7 @@ mod invariant {
             let skew = stream.between(1, OFFSET_MAX_MS);
             let run = Run::new(FIRST, seed, name);
             let fx = Fixture::new(run, skew);
-            let (_, task, _) = fx.finding_task();
+            let (_, task, _) = fx.finding_task("finding");
             let correlation = fx.correlation();
             let worker = fx.worker();
             let lease = run
@@ -2374,7 +2374,7 @@ mod invariant {
             };
             let run = Run::new(TAKEOVER, seed, variant);
             let fx = Fixture::new(run, skew);
-            let (_, task, event) = fx.finding_task();
+            let (_, task, event) = fx.finding_task("finding");
             let correlation = fx.correlation();
             let first = fx.worker();
             let lease = run
@@ -2778,7 +2778,7 @@ mod invariant {
             let run = Run::new(DIRECT, seed, NARROWINGS[how]);
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
-            let (_, root_task, _) = fx.finding_task();
+            let (_, root_task, _) = fx.finding_task("finding");
             let depth = BYSTANDERS.len() - 1;
             let chain = fx.delegation_chain(&places.full(), root_task, depth);
             let actor = chain.tasks[depth];
@@ -2842,7 +2842,7 @@ mod invariant {
             let run = Run::new(NOTES, seed, "a revoked fact behind a chain of notes");
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
-            let (_, delegator, _) = fx.finding_task();
+            let (_, delegator, _) = fx.finding_task("finding");
             let delegation = fx.delegation_chain(&places.full(), delegator, 1);
             let (scope, reader_task) = (delegation.scopes[1], delegation.tasks[1]);
             // Note `hop` of a chain is `hop` citations from the note that is read, which is note 0. Each note cites
@@ -2943,7 +2943,7 @@ mod invariant {
             );
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
-            let (_, root_task, _) = fx.finding_task();
+            let (_, root_task, _) = fx.finding_task("finding");
             let chain = fx.delegation_chain(&places.full(), root_task, depth);
             let Some(own) = chain.committed.last() else {
                 panic!("{run}: the chain holds no delegated scope");
@@ -3056,7 +3056,7 @@ mod invariant {
             let run = Run::new(PUBLISH, seed, variant);
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
-            let (_, root_task, _) = fx.finding_task();
+            let (_, root_task, _) = fx.finding_task("finding");
             let chain = fx.delegation_chain(&places.full(), root_task, 2);
             let actor = chain.tasks[actor_level];
             let kept = fx.fact(fx.scope, fx.compartment);
