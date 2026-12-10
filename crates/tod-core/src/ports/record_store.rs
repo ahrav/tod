@@ -11,19 +11,30 @@ use crate::records::{
     ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
     EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion, InstructionVersion,
     IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation,
-    OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId,
-    Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
-    TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState,
-    WorkerId,
+    OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId, SchemaVersion,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
+    Task, TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait,
+    WaitState, WorkerId,
 };
 
 /// The most guards and puts that one transaction holds, counted together.
 pub const TRANSACTION_BOUND: usize = 64;
 
+/// The most records one page of a paged read returns.
+pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
+
 /// A commit that returns `Ok(())` on one handle is visible to every later read and commit on every handle of the
-/// same store. Readings of `now` that do not overlap never decrease, across handles too. A store that outlives
-/// its process makes a commit visible to any read or later commit judgment, and returns `Ok(())` for it, only
-/// once the whole commit survives a restart of that store.
+/// same store. Readings of `now` on one handle never decrease. After a commit returns `Ok(())`, every `now` call
+/// that starts later, on any handle, returns at least every reading the committing handle took before the commit.
+/// A store that outlives its process makes a commit visible to any read or later commit judgment, and returns
+/// `Ok(())` for it, only once the whole commit survives a restart of that store.
+///
+/// Each indexed read returns exactly the records of its kind whose [`index_entries`] hold the wanted entry. Its
+/// answer comes from one committed state that holds every commit completed, on any handle, before the read was
+/// called. The store checks a later transaction's guards against the state at commit time. A paged read returns
+/// the matching records whose key is greater than `after`, in key order, at most `limit` of them. `after` may
+/// name a record that has left the read. A page shorter than its limit is the last one, and a caller asks for the
+/// next page by passing the last key it got as `after`.
 pub trait RecordStore: Send + Sync {
     /// The store clock returns nondecreasing timestamps. The kernel uses that clock for every timestamp it
     /// stores.
@@ -36,9 +47,32 @@ pub trait RecordStore: Send + Sync {
     /// The records of `kind` with their store versions, in key order, read from one committed state.
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
 
+    /// `event_by_delivery` returns the least-key event whose `delivery_id` matches both the source and the key of
+    /// `delivery`, regardless of event status.
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+
+    /// The count of `Pending` events whose delivery id names `source`, and the least `created_at` among them,
+    /// both from one committed state. A source with no pending event gives a count of 0 and no time.
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError>;
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError>;
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError>;
+
     /// `commit` judges the transaction and applies its puts in one atomic step against every other commit, so each
     /// guard and put expectation still holds when the puts land. An available store returns
-    /// [`CommitError::Invalid`] when [`Transaction::is_valid`] returns `false`, then judges the guards in list
+    /// [`CommitError::Invalid`] when [`Transaction::is_valid`] returns `false` or when a put's record holds a
+    /// `schema_version` other than [`SchemaVersion::INITIAL`], then judges the guards in list
     /// order, then each put's expectation in list order, against the state before the commit, and returns the
     /// first failure. Each put stores the version [`Expect::next`] gives, so a put under `Version(u64::MAX)`
     /// conflicts even when its key holds that version. [`CommitError::Unavailable`] takes precedence over
@@ -307,7 +341,8 @@ pub enum CommitError {
     Conflict(Key),
     /// The fenced task is absent or holds a different fencing token.
     Fenced(TaskId),
-    /// [`Transaction::is_valid`] returned `false`.
+    /// [`Transaction::is_valid`] returned `false`, or a put's record holds a `schema_version` other than
+    /// [`SchemaVersion::INITIAL`].
     Invalid,
     /// The store could not take the commit, or lost the answer to a commit that may have applied, so the
     /// outcome can be unknown. A later read shows the current state and names no attempt that wrote it, and a
@@ -328,6 +363,108 @@ impl fmt::Display for CommitError {
 }
 
 impl std::error::Error for CommitError {}
+
+/// The limit of a paged read, from 1 to [`PAGE_BOUND`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PageLimit(usize);
+
+impl PageLimit {
+    #[must_use]
+    pub const fn new(limit: usize) -> Option<Self> {
+        if limit >= 1 && limit <= PAGE_BOUND {
+            Some(Self(limit))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// The pending events of one source: their count and the least `created_at` among them. A count of 0 comes with
+/// no time, and a positive count with one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingSummary {
+    count: usize,
+    oldest: Option<Timestamp>,
+}
+
+impl PendingSummary {
+    #[must_use]
+    pub const fn new(count: usize, oldest: Option<Timestamp>) -> Option<Self> {
+        if (count == 0) == oldest.is_none() {
+            Some(Self { count, oldest })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn count(self) -> usize {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn oldest(self) -> Option<Timestamp> {
+        self.oldest
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IndexEntry {
+    Delivery(DeliveryId),
+    PendingSource(SourceId),
+    PendingCorrelation(CorrelationId),
+    OpenWaitTask(TaskId),
+}
+
+/// Indexed reads use `index_entries` to determine which records match.
+#[must_use]
+pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
+    match record {
+        Record::Event(event) => {
+            let mut entries = vec![IndexEntry::Delivery(event.delivery_id.clone())];
+            if event.status == EventStatus::Pending {
+                let source = event.delivery_id.source().clone();
+                entries.push(IndexEntry::PendingSource(source));
+                entries.extend(event.correlation_id.map(IndexEntry::PendingCorrelation));
+            }
+            entries
+        }
+        Record::Wait(wait) if wait.state == WaitState::Open => {
+            vec![IndexEntry::OpenWaitTask(wait.task)]
+        }
+        Record::Wait(_)
+        | Record::Scope(_)
+        | Record::Task(_)
+        | Record::Operation(_)
+        | Record::TraceEntry(_)
+        | Record::Subject(_)
+        | Record::Link(_)
+        | Record::Claim(_)
+        | Record::SourceCursor(_)
+        | Record::Note(_) => Vec::new(),
+    }
+}
+
+fn schema_version(record: &Record) -> SchemaVersion {
+    match record {
+        Record::Scope(record) => record.schema_version,
+        Record::Event(record) => record.schema_version,
+        Record::Task(record) => record.schema_version,
+        Record::Wait(record) => record.schema_version,
+        Record::Operation(record) => record.schema_version,
+        Record::TraceEntry(record) => record.schema_version,
+        Record::Subject(record) => record.schema_version,
+        Record::Link(record) => record.schema_version,
+        Record::Claim(record) => record.schema_version,
+        Record::SourceCursor(record) => record.schema_version,
+        Record::Note(record) => record.schema_version,
+    }
+}
 
 /// One lock protects the ordered rows and the store clock. Only [`InMemoryRecordStore::advance`] and
 /// [`InMemoryRecordStore::set`] change the clock.
@@ -435,6 +572,16 @@ impl InMemoryRecordStore {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// One lock covers the whole read, so its rows come from one state.
+    fn indexed(&self, entry: &IndexEntry, after: Option<Key>, limit: usize) -> Vec<Versioned> {
+        let state = self.lock();
+        let rows = state.rows.iter().filter(|(key, row)| {
+            after.as_ref().is_none_or(|after| *key > after)
+                && index_entries(row.record()).contains(entry)
+        });
+        rows.take(limit).map(|(_, row)| row.clone()).collect()
+    }
 }
 
 impl RecordStore for InMemoryRecordStore {
@@ -450,6 +597,47 @@ impl RecordStore for InMemoryRecordStore {
         let state = self.lock();
         let rows = state.rows.iter().filter(|(key, _)| key.kind() == kind);
         Ok(rows.map(|(_, row)| row.clone()).collect())
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        let entry = IndexEntry::Delivery(delivery.clone());
+        Ok(self.indexed(&entry, None, 1).pop())
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        let entry = IndexEntry::PendingSource(source.clone());
+        let rows = self.indexed(&entry, None, usize::MAX);
+        let times = rows.iter().filter_map(|row| match row.record() {
+            Record::Event(event) => Some(event.created_at),
+            _ => None,
+        });
+        let oldest = times.min();
+        Ok(PendingSummary {
+            count: rows.len(),
+            oldest,
+        })
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let entry = IndexEntry::PendingCorrelation(correlation);
+        let after = after.map(Key::Event);
+        Ok(self.indexed(&entry, after, limit.get()))
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let entry = IndexEntry::OpenWaitTask(task);
+        let after = after.map(Key::Wait);
+        Ok(self.indexed(&entry, after, limit.get()))
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -478,6 +666,10 @@ fn judge(
     transaction: Transaction,
 ) -> Result<Vec<(Key, Versioned)>, CommitError> {
     if !transaction.is_valid() {
+        return Err(CommitError::Invalid);
+    }
+    let known = |put: &Put| schema_version(&put.record) == SchemaVersion::INITIAL;
+    if !transaction.puts.iter().all(known) {
         return Err(CommitError::Invalid);
     }
     let version = |key: &Key| rows.get(key).map(Versioned::version);
@@ -900,24 +1092,23 @@ impl Mint {
     }
 }
 
-/// `touched` preserves the record key while changing `created_at` and `schema_version`.
+/// `touched` preserves the record key while changing `created_at`.
 fn touched(record: &Record) -> Record {
     let mut record = record.clone();
-    let (created_at, schema_version) = match &mut record {
-        Record::Scope(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::Event(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::Task(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::Wait(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::Operation(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::TraceEntry(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::Subject(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::Link(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::Claim(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::SourceCursor(record) => (&mut record.created_at, &mut record.schema_version),
-        Record::Note(record) => (&mut record.created_at, &mut record.schema_version),
+    let created_at = match &mut record {
+        Record::Scope(record) => &mut record.created_at,
+        Record::Event(record) => &mut record.created_at,
+        Record::Task(record) => &mut record.created_at,
+        Record::Wait(record) => &mut record.created_at,
+        Record::Operation(record) => &mut record.created_at,
+        Record::TraceEntry(record) => &mut record.created_at,
+        Record::Subject(record) => &mut record.created_at,
+        Record::Link(record) => &mut record.created_at,
+        Record::Claim(record) => &mut record.created_at,
+        Record::SourceCursor(record) => &mut record.created_at,
+        Record::Note(record) => &mut record.created_at,
     };
     *created_at = Timestamp::from_millis(created_at.as_millis().wrapping_add(1));
-    *schema_version = schema_version.successor().expect("a later schema version");
     record
 }
 
@@ -2020,17 +2211,777 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
     }
 }
 
+/// `other` is a second handle over the same records as `store`, and `stopped` a third handle over them that
+/// refuses every commit. The suite mints every key, source, delivery key, correlation id and task id it reads by
+/// from `store`'s clock and `run`, as [`conformance`] does. Callers use a unique `run` for each call across both
+/// suites on the same store. `conformance_indexed` writes only under the minted keys, leaves its rows in the
+/// store, and runs on one thread.
+pub fn conformance_indexed(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    stopped: &dyn RecordStore,
+    run: u64,
+) {
+    let handles = [store, other, stopped].map(std::ptr::from_ref);
+    for (index, first) in handles.iter().enumerate() {
+        for second in &handles[index + 1..] {
+            let rule = "the store, the other handle and the stopped handle are three objects";
+            assert!(!std::ptr::addr_eq(*first, *second), "{rule}");
+        }
+    }
+    let mut mint = Mint::new(store.now().expect("now answers"), run);
+    event_found_by_delivery(store, other, &mut mint);
+    least_key_wins_one_delivery(store, &mut mint);
+    pending_summary_counts_one_source(store, &mut mint);
+    let events = correlation_fixture(store, &mut mint);
+    let waits = task_fixture(store, &mut mint);
+    pending_events_come_in_key_order(store, &events);
+    open_waits_come_in_key_order(store, &waits);
+    settled_records_leave_their_reads(store, &mut mint);
+    pages_hold_each_record_once(store, [&events, &waits]);
+    unknown_schema_version_is_invalid(store, &mut mint);
+    scan_orders_ids_of_two_times(store, &mut mint);
+    now_after_a_commit_on_another_handle(store, other, &mut mint);
+    stopped_handle_refuses_commits(store, stopped, &mut mint);
+}
+
+fn delivery(source: &str, key: &str) -> DeliveryId {
+    let source = SourceId::new(source).expect("a valid source");
+    DeliveryId::new(source, DeliveryKey::new(key).expect("a valid key"))
+}
+
+#[track_caller]
+fn by_delivery(store: &dyn RecordStore, delivery: &DeliveryId) -> Option<Versioned> {
+    store
+        .event_by_delivery(delivery)
+        .expect("the delivery read answers")
+}
+
+#[track_caller]
+fn summary(store: &dyn RecordStore, source: &SourceId) -> PendingSummary {
+    store
+        .pending_event_summary(source)
+        .expect("the summary answers")
+}
+
+fn summary_of(count: usize, oldest: Option<u64>) -> PendingSummary {
+    PendingSummary::new(count, oldest.map(Timestamp::from_millis)).expect("a valid summary")
+}
+
+fn page_limit(limit: usize) -> PageLimit {
+    PageLimit::new(limit).expect("a limit from 1 to the page bound")
+}
+
+fn with_schema(record: &Record, version: SchemaVersion) -> Record {
+    let mut record = record.clone();
+    let schema_version = match &mut record {
+        Record::Scope(record) => &mut record.schema_version,
+        Record::Event(record) => &mut record.schema_version,
+        Record::Task(record) => &mut record.schema_version,
+        Record::Wait(record) => &mut record.schema_version,
+        Record::Operation(record) => &mut record.schema_version,
+        Record::TraceEntry(record) => &mut record.schema_version,
+        Record::Subject(record) => &mut record.schema_version,
+        Record::Link(record) => &mut record.schema_version,
+        Record::Claim(record) => &mut record.schema_version,
+        Record::SourceCursor(record) => &mut record.schema_version,
+        Record::Note(record) => &mut record.schema_version,
+    };
+    *schema_version = version;
+    record
+}
+
+fn wait_of(mint: &mut Mint, task: TaskId, state: WaitState) -> Record {
+    let id = CorrelationId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let (trigger, cancel) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let (scope, compartment, at) = (mint.scope, mint.compartment, mint.at);
+    let mut wait = Wait::new(id, task, trigger, at, cancel, scope, compartment, at);
+    wait.state = state;
+    Record::Wait(wait)
+}
+
+/// The ids `("ab", "c")` and `("a", "bc")` join to one text, and the last two events share one delivery key
+/// under the sources ending in `"ab"` and `"a"`. Each source includes the minted stem, and each key includes the
+/// minted tail.
+fn delivery_fixture(mint: &mut Mint) -> (String, String, Vec<Event>) {
+    let (stem, tail, shared) = (mint.text(), mint.text(), mint.text());
+    let ids = [
+        ("ab", format!("c{tail}")),
+        ("a", format!("bc{tail}")),
+        ("ab", shared.clone()),
+        ("a", shared),
+    ];
+    let events = ids.map(|(source, key)| {
+        let mut event = mint.event();
+        event.delivery_id = delivery(&format!("{stem}{source}"), &key);
+        event
+    });
+    (stem, tail, events.to_vec())
+}
+
+fn event_found_by_delivery(store: &dyn RecordStore, other: &dyn RecordStore, mint: &mut Mint) {
+    let (stem, tail, events) = delivery_fixture(mint);
+    let records: Vec<Record> = events.iter().cloned().map(Record::Event).collect();
+    lands(store, put_all(&records), "the delivery read's events land");
+    for (event, record) in events.iter().zip(&records) {
+        let row = Versioned::new(record.clone(), 1);
+        let rule = "an event is found by its delivery id through the other handle after a commit";
+        assert_eq!(by_delivery(other, &event.delivery_id), Some(row), "{rule}");
+    }
+    let shared = events[2].delivery_id.key().as_str();
+    let unknown = [
+        delivery(&format!("{stem}abc"), &tail),
+        delivery(&stem, &format!("abc{tail}")),
+        delivery(&format!("{stem}a"), &format!("c{tail}")),
+        delivery(&format!("{stem}ab"), &format!("bc{tail}")),
+        delivery(&stem, shared),
+        delivery(&mint.text(), &mint.text()),
+    ];
+    for delivery in &unknown {
+        let rule = "an unknown delivery id finds no event";
+        assert_eq!(by_delivery(other, delivery), None, "{rule}");
+    }
+}
+
+fn least_key_wins_one_delivery(store: &dyn RecordStore, mint: &mut Mint) {
+    let shared = delivery(&mint.text(), &mint.text());
+    let mut events = [mint.event(), mint.event()];
+    events.sort_by_key(|event| event.id);
+    let [low, high] = events.map(|mut event| {
+        event.delivery_id = shared.clone();
+        Record::Event(event)
+    });
+    put_new(store, &high);
+    let rule = "the one event of a delivery id is found";
+    let found = Some(Versioned::new(high.clone(), 1));
+    assert_eq!(by_delivery(store, &shared), found, "{rule}");
+    let rule = "the commit that stores a second event of one delivery id applies";
+    lands(store, put(&low, Expect::Absent), rule);
+    holds(store, &low, 1, rule);
+    holds(
+        store,
+        &high,
+        1,
+        "the first event of the delivery id keeps its row",
+    );
+    let rule = "of two events with one delivery id the least key is returned";
+    let found = Some(Versioned::new(low, 1));
+    assert_eq!(by_delivery(store, &shared), found, "{rule}");
+}
+
+/// The first source's least-key pending event is newer than its oldest pending event, and its handled event is
+/// older than both, which checks that the summary takes the minimum `created_at` among pending events of the
+/// requested source. The second source's name starts with the first one's, which checks exact source matching.
+fn summary_fixture(mint: &mut Mint) -> (SourceId, SourceId, Vec<Record>) {
+    let source = mint.text();
+    let extended = format!("{source}a");
+    let plan = [
+        (&source, EventStatus::Pending, 7_000),
+        (&source, EventStatus::Pending, 3_000),
+        (&source, EventStatus::Handled, 1_000),
+        (&extended, EventStatus::Pending, 500),
+        (&extended, EventStatus::Pending, 9_000),
+    ];
+    let mut events: Vec<Event> = plan.iter().map(|_| mint.event()).collect();
+    events.sort_by_key(|event| event.id);
+    let records = events
+        .into_iter()
+        .zip(plan)
+        .map(|(mut event, (source, status, millis))| {
+            event.delivery_id = delivery(source, &mint.text());
+            event.status = status;
+            event.created_at = Timestamp::from_millis(millis);
+            Record::Event(event)
+        })
+        .collect();
+    let source_id = |text: &str| SourceId::new(text).expect("a valid source");
+    (source_id(&source), source_id(&extended), records)
+}
+
+fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
+    let (source, extended, records) = summary_fixture(mint);
+    let quiet = SourceId::new(&mint.text()).expect("a valid source");
+    let rule = "a source with no event has a count of 0 and no time";
+    assert_eq!(summary(store, &source), summary_of(0, None), "{rule}");
+    lands(store, put_all(&records), "the summary's events land");
+    let rule = "the summary counts one source's pending events with their least created_at";
+    assert_eq!(
+        summary(store, &source),
+        summary_of(2, Some(3_000)),
+        "{rule}"
+    );
+    let rule = "the summary of a source that extends another's name leaves the other's events out";
+    assert_eq!(
+        summary(store, &extended),
+        summary_of(2, Some(500)),
+        "{rule}"
+    );
+    let rule = "a source with no pending event has a count of 0 and no time";
+    assert_eq!(summary(store, &quiet), summary_of(0, None), "{rule}");
+}
+
+#[derive(Clone, Copy)]
+enum PagedRead {
+    Correlation(CorrelationId),
+    Task(TaskId),
+}
+
+impl PagedRead {
+    const fn kind(self) -> RecordKind {
+        match self {
+            Self::Correlation(_) => RecordKind::Event,
+            Self::Task(_) => RecordKind::Wait,
+        }
+    }
+
+    const fn entry(self) -> IndexEntry {
+        match self {
+            Self::Correlation(id) => IndexEntry::PendingCorrelation(id),
+            Self::Task(task) => IndexEntry::OpenWaitTask(task),
+        }
+    }
+
+    #[track_caller]
+    fn page(
+        self,
+        store: &dyn RecordStore,
+        after: Option<&Record>,
+        limit: PageLimit,
+    ) -> Vec<Versioned> {
+        let page = match (self, after) {
+            (Self::Correlation(id), None) => store.pending_events_by_correlation(id, None, limit),
+            (Self::Correlation(id), Some(Record::Event(event))) => {
+                store.pending_events_by_correlation(id, Some(event.id), limit)
+            }
+            (Self::Task(task), None) => store.open_waits_of_task(task, None, limit),
+            (Self::Task(task), Some(Record::Wait(wait))) => {
+                store.open_waits_of_task(task, Some(wait.correlation_id), limit)
+            }
+            (_, Some(record)) => panic!("a paged read returned a {:?}", record.kind()),
+        };
+        page.expect("a paged read answers")
+    }
+
+    /// `settled` moves a matching record out of the read; `false` moves it back in.
+    fn with(self, record: &Record, settled: bool) -> Record {
+        match record.clone() {
+            Record::Event(mut event) => {
+                event.status = if settled {
+                    EventStatus::Handled
+                } else {
+                    EventStatus::Pending
+                };
+                Record::Event(event)
+            }
+            Record::Wait(mut wait) => {
+                wait.state = if settled {
+                    WaitState::Completed
+                } else {
+                    WaitState::Open
+                };
+                Record::Wait(wait)
+            }
+            other => other,
+        }
+    }
+}
+
+/// One paged read's fixture: the records that match, sorted by key.
+struct Paged {
+    read: PagedRead,
+    matching: Vec<Record>,
+}
+
+/// The fixture writes matching records out of key order alongside nonmatching records, and puts the middle
+/// matching record a second time, so the read returns one record at store version 2.
+fn land_paged(
+    store: &dyn RecordStore,
+    read: PagedRead,
+    mut matching: Vec<Record>,
+    others: &[Record],
+) -> Paged {
+    assert_eq!(
+        matching.len(),
+        PAGE_BOUND + 2,
+        "the bound plus two records match"
+    );
+    matching.sort_by_key(Record::key);
+    let mut order: Vec<&Record> = others.iter().chain(matching.iter().rev()).collect();
+    let third = order.len() / 3;
+    order.rotate_left(third);
+    for batch in order.chunks(TRANSACTION_BOUND) {
+        lands(
+            store,
+            put_all(batch.iter().copied()),
+            "a paged read's fixture lands",
+        );
+    }
+    let again = &matching[PAGE_BOUND / 2];
+    lands(
+        store,
+        put(again, Expect::Version(1)),
+        "a matching record is put a second time",
+    );
+    Paged { read, matching }
+}
+
+fn correlation_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
+    let mut correlation =
+        || CorrelationId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let (id, elsewhere) = (correlation(), correlation());
+    let matching = (0..PAGE_BOUND + 2)
+        .map(|_| {
+            let mut event = mint.event();
+            event.correlation_id = Some(id);
+            Record::Event(event)
+        })
+        .collect();
+    let mut handled = mint.event();
+    (handled.correlation_id, handled.status) = (Some(id), EventStatus::Handled);
+    let mut other = mint.event();
+    other.correlation_id = Some(elsewhere);
+    let uncorrelated = mint.event();
+    let other_task = mint.task().id;
+    let Record::Wait(mut wait) = wait_of(mint, other_task, WaitState::Open) else {
+        unreachable!("wait_of builds a wait")
+    };
+    wait.correlation_id = id;
+    let others = [handled, other, uncorrelated].map(Record::Event);
+    let others = [others.as_slice(), &[Record::Wait(wait)]].concat();
+    land_paged(store, PagedRead::Correlation(id), matching, &others)
+}
+
+fn task_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
+    let task = mint.task();
+    let matching = (0..PAGE_BOUND + 2)
+        .map(|_| wait_of(mint, task.id, WaitState::Open))
+        .collect();
+    let mut others: Vec<Record> = [
+        WaitState::Completed,
+        WaitState::TimedOut,
+        WaitState::Cancelled,
+    ]
+    .into_iter()
+    .map(|state| wait_of(mint, task.id, state))
+    .collect();
+    let other_task = mint.task().id;
+    others.push(wait_of(mint, other_task, WaitState::Open));
+    let mut bound = mint.event();
+    bound.task = Some(task.id);
+    others.extend([Record::Event(bound), Record::Task(task.clone())]);
+    land_paged(store, PagedRead::Task(task.id), matching, &others)
+}
+
+#[track_caller]
+fn filtered_scan(store: &dyn RecordStore, read: PagedRead) -> Vec<Versioned> {
+    let entry = read.entry();
+    let rows = scan(store, read.kind()).into_iter();
+    rows.filter(|row| index_entries(row.record()).contains(&entry))
+        .collect()
+}
+
+/// With `settle`, the test checks that pagination resumes after a cursor record that has left the read.
+#[track_caller]
+fn read_in_pages(
+    store: &dyn RecordStore,
+    read: PagedRead,
+    limit: PageLimit,
+    settle: bool,
+) -> Vec<Versioned> {
+    let mut rows: Vec<Versioned> = Vec::new();
+    let mut settled = Vec::new();
+    let mut last: Option<Record> = None;
+    for _ in 0..=4 * PAGE_BOUND {
+        let page = read.page(store, last.as_ref(), limit);
+        let rule = "a page holds at most its limit";
+        assert!(page.len() <= limit.get(), "{rule}");
+        let mut keys = last
+            .iter()
+            .map(Record::key)
+            .chain(page.iter().map(|row| row.record().key()));
+        let first = keys.next();
+        let rule = "a page holds keys past `after`, in key order";
+        let rising = keys.try_fold(first, |previous, key| {
+            (previous < Some(key.clone())).then_some(Some(key))
+        });
+        assert!(rising.is_some(), "{rule}");
+        rows.extend(page.iter().cloned());
+        let Some(tail) = page.last().filter(|_| page.len() == limit.get()) else {
+            for (record, version) in settled {
+                let back = read.with(&record, false);
+                lands(
+                    store,
+                    put(&back, Expect::Version(version)),
+                    "a settled record moves back into the read",
+                );
+            }
+            return rows;
+        };
+        if settle {
+            let done = read.with(tail.record(), true);
+            let rule = "the last record of a page is settled before the next page";
+            lands(store, put(&done, Expect::Version(tail.version())), rule);
+            settled.push((done, tail.version() + 1));
+        }
+        last = Some(tail.record().clone());
+    }
+    panic!("a paged read ends with a page shorter than its limit");
+}
+
+#[track_caller]
+fn paged_read_equals_its_filter(store: &dyn RecordStore, paged: &Paged, name: &str) {
+    let expected = filtered_scan(store, paged.read);
+    let keys: Vec<Key> = expected.iter().map(|row| row.record().key()).collect();
+    let fixture: Vec<Key> = paged.matching.iter().map(Record::key).collect();
+    let rule =
+        format!("{name}: a filter of scan through index_entries holds the fixture's records");
+    assert_eq!(keys, fixture, "{rule}");
+    let second = expected.iter().filter(|row| row.version() == 2).count();
+    assert_eq!(
+        second, 1,
+        "{name}: one record of the read stands at store version 2"
+    );
+    let rows = read_in_pages(store, paged.read, page_limit(PAGE_BOUND), false);
+    let rule = format!("{name} come in key order and equal a filter of scan through index_entries");
+    assert_eq!(rows, expected, "{rule}");
+}
+
+fn pending_events_come_in_key_order(store: &dyn RecordStore, events: &Paged) {
+    paged_read_equals_its_filter(store, events, "pending events of a correlation id");
+}
+
+fn open_waits_come_in_key_order(store: &dyn RecordStore, waits: &Paged) {
+    paged_read_equals_its_filter(store, waits, "open waits of a task");
+}
+
+fn pages_hold_each_record_once(store: &dyn RecordStore, fixtures: [&Paged; 2]) {
+    for paged in fixtures {
+        for limit in [1, 2, PAGE_BOUND] {
+            let expected = filtered_scan(store, paged.read);
+            let rows = read_in_pages(store, paged.read, page_limit(limit), true);
+            let rule = format!(
+                "pages of {limit}, each last record settled before the next page, hold every record once"
+            );
+            assert_eq!(rows, expected, "{rule}");
+            let keys: Vec<Key> = filtered_scan(store, paged.read)
+                .iter()
+                .map(|row| row.record().key())
+                .collect();
+            let fixture: Vec<Key> = paged.matching.iter().map(Record::key).collect();
+            assert_eq!(
+                keys, fixture,
+                "every settled record moved back into the read"
+            );
+        }
+    }
+}
+
+fn settled_records_leave_their_reads(store: &dyn RecordStore, mint: &mut Mint) {
+    let source = mint.text();
+    let correlation =
+        CorrelationId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let mut event = mint.event();
+    event.delivery_id = delivery(&source, &mint.text());
+    event.correlation_id = Some(correlation);
+    let pending = Record::Event(event.clone());
+    put_new(store, &pending);
+    let source = event.delivery_id.source();
+    let read = PagedRead::Correlation(correlation);
+    let limit = page_limit(PAGE_BOUND);
+    let one = summary_of(1, Some(mint.at.as_millis()));
+    assert_eq!(
+        summary(store, source),
+        one,
+        "a pending event stands in its source's summary"
+    );
+    let rows = vec![Versioned::new(pending.clone(), 1)];
+    assert_eq!(
+        read.page(store, None, limit),
+        rows,
+        "a pending event stands in its correlation read"
+    );
+    let handled = read.with(&pending, true);
+    let missing = mint.task().id;
+    let failing = put(&handled, Expect::Version(1)).fence(missing, FencingToken::INITIAL);
+    refused(
+        store,
+        failing,
+        CommitError::Fenced(missing),
+        "a fenced mark of an event is refused",
+    );
+    let rule = "an event whose mark was refused keeps its reads";
+    assert_eq!(summary(store, source), one, "{rule}");
+    assert_eq!(read.page(store, None, limit), rows, "{rule}");
+    lands(
+        store,
+        put(&handled, Expect::Version(1)),
+        "an event is marked Handled",
+    );
+    let rule = "an event marked Handled leaves the summary in the commit that marks it";
+    assert_eq!(summary(store, source), summary_of(0, None), "{rule}");
+    let rule = "an event marked Handled leaves the correlation read in the commit that marks it";
+    assert!(read.page(store, None, limit).is_empty(), "{rule}");
+    let rule = "an event marked Handled is still found by its delivery id";
+    let found = Some(Versioned::new(handled, 2));
+    assert_eq!(by_delivery(store, &event.delivery_id), found, "{rule}");
+    let task = mint.task().id;
+    let mut waits: Vec<Record> = (0..3)
+        .map(|_| wait_of(mint, task, WaitState::Open))
+        .collect();
+    waits.sort_by_key(Record::key);
+    lands(store, put_all(&waits), "three open waits of one task land");
+    let read = PagedRead::Task(task);
+    let states = [
+        WaitState::Completed,
+        WaitState::TimedOut,
+        WaitState::Cancelled,
+    ];
+    for (index, state) in states.into_iter().enumerate() {
+        let Record::Wait(mut wait) = waits[index].clone() else {
+            unreachable!("wait_of builds a wait")
+        };
+        wait.state = state;
+        lands(
+            store,
+            put(&Record::Wait(wait), Expect::Version(1)),
+            "a wait is settled",
+        );
+        let open: Vec<Versioned> = waits[index + 1..]
+            .iter()
+            .map(|wait| Versioned::new(wait.clone(), 1))
+            .collect();
+        let rule =
+            format!("a wait settled as {state:?} leaves its read in the commit that settles it");
+        assert_eq!(read.page(store, None, limit), open, "{rule}");
+    }
+}
+
+fn unknown_schema_version_is_invalid(store: &dyn RecordStore, mint: &mut Mint) {
+    let held = Record::Subject(mint.subject());
+    put_new(store, &held);
+    let missing = mint.task().id;
+    let later = SchemaVersion::INITIAL
+        .successor()
+        .expect("a later schema version");
+    let largest = SchemaVersion::new(u64::MAX).expect("a valid schema version");
+    for kind in RecordKind::ALL {
+        let record = mint.record(kind, false);
+        for version in [later, largest] {
+            let stamped = with_schema(&record, version);
+            let fresh = Record::Task(mint.task());
+            let cases = [
+                put(&stamped, Expect::Absent),
+                put_all([&fresh, &stamped]),
+                put(&stamped, Expect::Absent).check(held.key(), Expect::Absent),
+                put(&stamped, Expect::Absent).fence(missing, FencingToken::INITIAL),
+                put(&fresh, Expect::Absent).put(stamped.clone(), Expect::Version(7)),
+            ];
+            for transaction in cases {
+                let rule = format!(
+                    "a put of a {kind:?} at {version:?} is invalid, also beside a guard that would fail"
+                );
+                refused(store, transaction, CommitError::Invalid, &rule);
+                for record in [&stamped, &fresh] {
+                    absent(store, record, "an invalid transaction applies nothing");
+                    scans_none(store, record, "an invalid transaction applies nothing");
+                }
+            }
+        }
+    }
+    let raised = with_schema(&held, later);
+    let rule = "a put that raises a held record's schema version is invalid";
+    refused(
+        store,
+        put(&raised, Expect::Version(1)),
+        CommitError::Invalid,
+        rule,
+    );
+    holds(
+        store,
+        &held,
+        1,
+        "an invalid transaction leaves the held record unchanged",
+    );
+}
+
+fn scan_orders_ids_of_two_times(store: &dyn RecordStore, mint: &mut Mint) {
+    let millis = mint.ids.as_millis();
+    let (earlier, later) = if millis == 0 {
+        (0, 1)
+    } else {
+        (millis - 1, millis)
+    };
+    let (earlier, later) = (
+        Timestamp::from_millis(earlier),
+        Timestamp::from_millis(later),
+    );
+    let (late_draw, early_draw) = (mint.draw(), mint.draw());
+    let late_subject = Subject {
+        id: SubjectId::mint(later, late_draw).expect("an id time inside the id range"),
+        ..mint.subject()
+    };
+    let early_subject = Subject {
+        id: SubjectId::mint(earlier, early_draw).expect("an id time inside the id range"),
+        ..mint.subject()
+    };
+    let late_event = Event {
+        id: EventId::mint(later, late_draw).expect("an id time inside the id range"),
+        ..mint.event()
+    };
+    let early_event = Event {
+        id: EventId::mint(earlier, early_draw).expect("an id time inside the id range"),
+        ..mint.event()
+    };
+    let pairs = [
+        (
+            Record::Subject(late_subject),
+            Record::Subject(early_subject),
+        ),
+        (Record::Event(late_event), Record::Event(early_event)),
+    ];
+    for (late, early) in pairs {
+        assert!(
+            early.key() < late.key(),
+            "an id of an earlier time sorts first"
+        );
+        put_new(store, &late);
+        put_new(store, &early);
+        let rows = scan(store, late.kind());
+        let place = |record: &Record| rows.iter().position(|row| row.record() == record);
+        let rule = "a scan returns key order for ids minted at two times, the later one put first";
+        let (early_place, late_place) = (place(&early), place(&late));
+        assert!(early_place.is_some() && late_place.is_some(), "{rule}");
+        assert!(early_place < late_place, "{rule}");
+    }
+}
+
+fn now_after_a_commit_on_another_handle(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    mint: &mut Mint,
+) {
+    for (first, second) in [(store, other), (other, store)] {
+        let before = first.now().expect("now answers");
+        put_new(first, &Record::Subject(mint.subject()));
+        let after = second.now().expect("now answers");
+        let rule = "now on the second handle after a commit through the first is not earlier than the first \
+                    handle's reading before that commit";
+        assert!(before <= after, "{rule}");
+    }
+}
+
+type Reads = (
+    Result<Option<Versioned>, PortError>,
+    Result<Vec<Versioned>, PortError>,
+    Result<Option<Versioned>, PortError>,
+    Result<PendingSummary, PortError>,
+    Result<Vec<Versioned>, PortError>,
+    Result<Vec<Versioned>, PortError>,
+);
+
+fn every_read(handle: &dyn RecordStore, held: &Key, event: &Event, task: TaskId) -> Reads {
+    let limit = page_limit(PAGE_BOUND);
+    let correlation = event
+        .correlation_id
+        .expect("the fixture's event carries a correlation id");
+    (
+        handle.get(held),
+        handle.scan(held.kind()),
+        handle.event_by_delivery(&event.delivery_id),
+        handle.pending_event_summary(event.delivery_id.source()),
+        handle.pending_events_by_correlation(correlation, None, limit),
+        handle.open_waits_of_task(task, None, limit),
+    )
+}
+
+fn stopped_handle_refuses_commits(
+    store: &dyn RecordStore,
+    stopped: &dyn RecordStore,
+    mint: &mut Mint,
+) {
+    let task = mint.task().id;
+    let mut event = mint.event();
+    event.correlation_id =
+        Some(CorrelationId::mint(mint.ids, mint.draw()).expect("an id time inside the id range"));
+    let wait = wait_of(mint, task, WaitState::Open);
+    let held_subject = mint.subject();
+    let held = Record::Subject(held_subject.clone());
+    let fixture = [Record::Event(event.clone()), wait.clone(), held.clone()];
+    lands(
+        store,
+        put_all(&fixture),
+        "the live handle commits the stopped handle's fixture",
+    );
+    let before = every_read(store, &held.key(), &event, task);
+    let rule = "the stopped handle answers every read as the live handle does";
+    assert_eq!(
+        every_read(stopped, &held.key(), &event, task),
+        before,
+        "{rule}"
+    );
+    assert!(stopped.now().is_ok(), "the stopped handle reads the clock");
+    let fresh = Record::Subject(mint.subject());
+    let missing = mint.task().id;
+    let later = SchemaVersion::INITIAL
+        .successor()
+        .expect("a later schema version");
+    let refusals = [
+        Transaction::new(),
+        Transaction::new().check(held.key(), Expect::Version(1)),
+        put(&fresh, Expect::Absent),
+        put(&with_alias(&held_subject, "stopped"), Expect::Version(1)),
+        put(&wait, Expect::Version(1)).check(held.key(), Expect::Version(1)),
+        put(&fresh, Expect::Absent).fence(missing, FencingToken::INITIAL),
+        put(&with_schema(&fresh, later), Expect::Absent),
+    ];
+    for transaction in refusals {
+        let rule = "the stopped handle refuses every commit with Unavailable";
+        refused(stopped, transaction, CommitError::Unavailable, rule);
+        let rule = "a commit the stopped handle refuses applies nothing";
+        absent(store, &fresh, rule);
+        assert_eq!(
+            every_read(store, &held.key(), &event, task),
+            before,
+            "{rule}"
+        );
+    }
+    let Record::Wait(mut settled) = wait else {
+        unreachable!("wait_of builds a wait")
+    };
+    settled.state = WaitState::Cancelled;
+    let settled = Record::Wait(settled);
+    let transaction = put(&fresh, Expect::Absent).put(settled, Expect::Version(1));
+    lands(
+        store,
+        transaction,
+        "the live handle commits beside the stopped handle",
+    );
+    let rule = "the stopped handle reads a later commit of the live handle";
+    holds(stopped, &fresh, 1, rule);
+    let limit = page_limit(PAGE_BOUND);
+    let open = stopped.open_waits_of_task(task, None, limit);
+    assert_eq!(open, Ok(Vec::new()), "{rule}");
+    assert_eq!(
+        every_read(stopped, &held.key(), &event, task),
+        every_read(store, &held.key(), &event, task),
+        "{rule}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        CommitError, Expect, InMemoryRecordStore, Key, Mint, Record, RecordKind, RecordStore,
-        Transaction, Versioned, conformance, judge,
+        CommitError, Expect, InMemoryRecordStore, IndexEntry, Key, Mint, PAGE_BOUND, PageLimit,
+        PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned, conformance,
+        conformance_indexed, index_entries, judge,
     };
     use crate::port_error::PortError;
-    use crate::records::Timestamp;
+    use crate::records::{
+        CorrelationId, DeliveryId, EventId, EventStatus, SourceId, TaskId, Timestamp, WaitState,
+    };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
     struct Scripted<'a> {
@@ -2052,6 +3003,33 @@ mod tests {
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
             self.inner.scan(kind)
+        }
+
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -2139,5 +3117,254 @@ mod tests {
             Ok(reached),
             "a put below u64::MAX reaches it"
         );
+    }
+
+    #[test]
+    fn a_page_limit_holds_1_to_the_page_bound() {
+        assert_eq!(PAGE_BOUND, 64, "the page bound is the transaction bound");
+        for refused in [0, 65] {
+            assert_eq!(
+                PageLimit::new(refused),
+                None,
+                "a limit of {refused} is refused"
+            );
+        }
+        for accepted in [1, 64] {
+            let limit = PageLimit::new(accepted).map(PageLimit::get);
+            assert_eq!(limit, Some(accepted), "a limit of {accepted} is kept");
+        }
+    }
+
+    #[test]
+    fn a_pending_summary_pairs_a_count_with_a_time() {
+        let at = Timestamp::from_millis(7);
+        let rule = "a positive count with no time is refused";
+        assert_eq!(PendingSummary::new(3, None), None, "{rule}");
+        let rule = "a count of zero with a time is refused";
+        assert_eq!(PendingSummary::new(0, Some(at)), None, "{rule}");
+        let held =
+            PendingSummary::new(3, Some(at)).map(|summary| (summary.count(), summary.oldest()));
+        assert_eq!(
+            held,
+            Some((3, Some(at))),
+            "a positive count with a time is kept"
+        );
+        let empty = PendingSummary::new(0, None).map(|summary| (summary.count(), summary.oldest()));
+        assert_eq!(
+            empty,
+            Some((0, None)),
+            "a count of zero with no time is kept"
+        );
+    }
+
+    fn index_fixture(mint: &mut Mint) -> Vec<(Record, Vec<IndexEntry>)> {
+        let Record::Event(plain) = mint.record(RecordKind::Event, false) else {
+            unreachable!("the builder builds an event")
+        };
+        let correlation = CorrelationId::mint(mint.ids, 9).expect("an id time inside the id range");
+        let delivery = || IndexEntry::Delivery(plain.delivery_id.clone());
+        let source = || IndexEntry::PendingSource(plain.delivery_id.source().clone());
+        let correlated = super::Event {
+            correlation_id: Some(correlation),
+            ..plain.clone()
+        };
+        let handled = super::Event {
+            status: EventStatus::Handled,
+            ..correlated.clone()
+        };
+        let mut fixture = vec![
+            (Record::Event(plain.clone()), vec![delivery(), source()]),
+            (
+                Record::Event(correlated),
+                vec![
+                    delivery(),
+                    source(),
+                    IndexEntry::PendingCorrelation(correlation),
+                ],
+            ),
+            (Record::Event(handled), vec![delivery()]),
+        ];
+        let Record::Wait(open) = mint.record(RecordKind::Wait, false) else {
+            unreachable!("the builder builds a wait")
+        };
+        assert_eq!(open.state, WaitState::Open, "the builder's wait is open");
+        fixture.push((
+            Record::Wait(open.clone()),
+            vec![IndexEntry::OpenWaitTask(open.task)],
+        ));
+        for state in [
+            WaitState::Completed,
+            WaitState::TimedOut,
+            WaitState::Cancelled,
+        ] {
+            let settled = super::Wait {
+                state,
+                ..open.clone()
+            };
+            fixture.push((Record::Wait(settled), Vec::new()));
+        }
+        let others = RecordKind::ALL
+            .into_iter()
+            .filter(|kind| !matches!(kind, RecordKind::Event | RecordKind::Wait));
+        for kind in others {
+            for full in [false, true] {
+                fixture.push((mint.record(kind, full), Vec::new()));
+            }
+        }
+        fixture
+    }
+
+    #[test]
+    fn index_entries_covers_every_kind_and_state() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 1);
+        let fixture = index_fixture(&mut mint);
+        let mut kinds: Vec<RecordKind> = fixture.iter().map(|(record, _)| record.kind()).collect();
+        kinds.sort();
+        kinds.dedup();
+        assert_eq!(kinds, RecordKind::ALL, "the fixture holds every kind");
+        for (record, entries) in fixture {
+            let rule = format!("the index entries of a {:?}", record.kind());
+            assert_eq!(index_entries(&record), entries, "{rule}");
+        }
+    }
+
+    fn run_indexed(store: &InMemoryRecordStore, run: u64) {
+        let (other, stopped) = (store.worker(), store.worker());
+        stopped.kill_after(0);
+        conformance_indexed(store, &other, &stopped, run);
+    }
+
+    #[test]
+    fn the_second_suite_runs_at_every_store_clock() {
+        for millis in [0, (1 << 48) - 1, 1 << 48, u64::MAX] {
+            let store = InMemoryRecordStore::new();
+            store.set(Timestamp::from_millis(millis));
+            run_indexed(&store, 1);
+            run_indexed(&store, 2);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "three objects")]
+    fn the_second_suite_refuses_one_handle_passed_twice() {
+        let store = InMemoryRecordStore::new();
+        let stopped = store.worker();
+        stopped.kill_after(0);
+        conformance_indexed(&store, &store, &stopped, 1);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        GreatestKeyOfADelivery,
+        HandledInTheSummary,
+        PagesIgnoreAfter,
+    }
+
+    /// Each fault changes one indexed read of the wrapped store, so the second suite's rule on that read fails.
+    struct Faulty<'a> {
+        inner: &'a InMemoryRecordStore,
+        fault: Fault,
+    }
+
+    impl RecordStore for Faulty<'_> {
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.inner.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.inner.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            let Fault::GreatestKeyOfADelivery = self.fault else {
+                return self.inner.event_by_delivery(delivery);
+            };
+            let entry = IndexEntry::Delivery(delivery.clone());
+            let mut rows = self.inner.scan(RecordKind::Event)?.into_iter();
+            Ok(rows.rfind(|row| index_entries(row.record()).contains(&entry)))
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            let Fault::HandledInTheSummary = self.fault else {
+                return self.inner.pending_event_summary(source);
+            };
+            let times: Vec<Timestamp> = self
+                .inner
+                .scan(RecordKind::Event)?
+                .into_iter()
+                .filter_map(|row| match row.into_record() {
+                    Record::Event(event) if event.delivery_id.source() == source => {
+                        Some(event.created_at)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let summary = PendingSummary::new(times.len(), times.iter().min().copied());
+            Ok(summary.expect("a count and a time from one list"))
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            let after = after.filter(|_| !matches!(self.fault, Fault::PagesIgnoreAfter));
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)
+        }
+    }
+
+    fn run_faulty(fault: Fault) {
+        let inner = InMemoryRecordStore::new();
+        let (other, stopped) = (inner.worker(), inner.worker());
+        stopped.kill_after(0);
+        let store = Faulty {
+            inner: &inner,
+            fault,
+        };
+        conformance_indexed(&store, &other, &stopped, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "the least key is returned")]
+    fn the_second_suite_catches_the_greatest_key_of_a_delivery() {
+        run_faulty(Fault::GreatestKeyOfADelivery);
+    }
+
+    #[test]
+    #[should_panic(expected = "pending events with their least created_at")]
+    fn the_second_suite_catches_a_handled_event_in_the_summary() {
+        run_faulty(Fault::HandledInTheSummary);
+    }
+
+    #[test]
+    #[should_panic(expected = "keys past `after`")]
+    fn the_second_suite_catches_pages_that_ignore_after() {
+        run_faulty(Fault::PagesIgnoreAfter);
+    }
+
+    #[test]
+    #[should_panic(expected = "refuses every commit with Unavailable")]
+    fn the_second_suite_catches_a_stopped_handle_that_commits() {
+        let store = InMemoryRecordStore::new();
+        conformance_indexed(&store, &store.worker(), &store.worker(), 1);
     }
 }

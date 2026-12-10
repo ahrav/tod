@@ -379,6 +379,88 @@ scan iterates in key order and a commit sees one state. Its clock changes only b
 `set(at)`, and `set` to an earlier time changes nothing, so a test moves the store's clock apart from any
 worker's and the clock still never goes back.
 
+### The record store has four indexed reads
+
+A kernel verb finds the records it needs without walking a whole kind. `RecordStore` gains four required
+methods, each named for the verb of issue #1 that will call it: `event_by_delivery(delivery)` for `intake`,
+`pending_event_summary(source)` for `intake_health`, `pending_events_by_correlation(correlation, after, limit)`
+for `register_wait` and `commit_step`, and `open_waits_of_task(task, after, limit)` for `cancel_task`. The reads
+that cycle 1 deferred with no verb to call them (operations by task, due waits, claimable tasks) wait for the
+ticket of the verb that needs them, so each read lands with its caller's shape and no read stands unused.
+
+The core's pure function `index_entries(&Record) -> Vec<IndexEntry>` is the one definition of what the reads
+find. `IndexEntry` has four variants: an event's delivery id, the source of a pending event (the source alone),
+the correlation id of a pending event, and the task of an open wait. An event yields its delivery entry in every
+status, and while `Pending` its source entry and, where it carries a correlation id, its correlation entry; a
+wait yields its task entry while `Open`; every other kind yields none, by a match that names every kind. Each
+read returns exactly the records of its kind whose entries hold the wanted entry. The in-memory adapter filters
+its rows through the function, and the SQLite adapter fills its index columns from it at every put, so the two
+adapters cannot drift apart on what a read finds.
+
+`event_by_delivery` returns the event whose delivery id equals the argument, source and key, and of two such
+events the one with the least key, since the port holds no uniqueness rule on the delivery id.
+`pending_event_summary` returns a `PendingSummary`: the count of the source's pending events and the least `created_at` among them, both
+from one state, and a count of 0 with no time for a source with none. Its constructor refuses a positive count
+with no time and a count of 0 with one. The two paged reads return the matching records whose key is greater
+than `after`, in key order, at most `limit`; `PageLimit` holds 1 to `PAGE_BOUND`, which equals the transaction
+bound of 64, so no adapter needs a rule for 0 or 65. A page shorter than its limit is the last one, and the
+caller continues by passing the last key it got as `after`, which need not name a record still in the read, so a
+caller that settles each record it reads still pages through the rest.
+
+What a read promises. Its answer comes from one committed state that holds every commit completed, on any
+handle, before the read was called. It promises nothing about the caller's later commit: the transaction's
+guards protect that commit, since the state can move between the read and the commit.
+
+The second suite function, `conformance_indexed(store, other, stopped, run)`, stands beside the first,
+public and unconditional. It takes the adapter, a second handle over the same records and a stopped handle, each
+as `&dyn RecordStore`, asserts by address that they are three objects, and mints every source, delivery key,
+correlation id and task id it reads by from the store's clock and `run`, so its rules hold on a store that
+already holds other records. A stopped handle reads the store's records and refuses every commit with
+`Unavailable`, applying nothing: the core's case passes an in-memory handle killed before its first commit, and
+the SQLite case passes a quarantined handle. The function asserts eleven rules. Seven cover the reads: an event
+found by its delivery id through the second handle and an unknown id that finds none; the least key of two events
+with one delivery id; the summary of one source; the pending events of a correlation id and the open waits of a
+task in key order, each equal to a filter of `scan` through `index_entries`; a handled event and a settled wait
+that leave their reads in the commit that settles them; and pages of 1, 2 and 64 over `PAGE_BOUND` plus two
+records with no record twice and none missed, the last record of each page settled before the next is asked
+for. One covers the stored form: a put whose record's `schema_version` is not `SchemaVersion::INITIAL` is
+`Invalid` and applies nothing, also beside a guard that would fail. Three cover gaps a real adapter exposes: a
+scan returns key order for ids minted at two times with the later one put first; a reading of `now` on the second
+handle after a commit through the first is not earlier than the first handle's reading before that commit; and
+the stopped handle refuses every commit, applies nothing and answers every read while the live handle commits.
+The twelfth rule stands in the core's case beside the two kill rules: a killed handle still answers the four
+reads. The two key-order rules take their expected values from `index_entries`, and the rules on the delivery
+read, the summary and settling state their expected values directly, so an error in the function itself fails
+the suite.
+
+### A store keeps only the schema version its binary knows
+
+This entry replaces one sentence of "The suite's fixtures hold what a lossy store would change": its words that
+the changed puts under `Version(1)` "now also raise the schema version". The suite's helper that changes a record
+before those puts now leaves `schema_version` at `SchemaVersion::INITIAL`. An adapter can store only a shape
+its binary knows: a record at a later schema version has fields this binary cannot name, so storing it would
+drop them. Both adapters therefore refuse a put whose record's `schema_version` is not the constant the record
+constructors stamp, with `CommitError::Invalid`, and apply nothing. In the in-memory adapter the check stands
+after the kill check and after `Transaction::is_valid`, which stays unchanged, and before any guard is judged,
+so the transaction's result stays one value. The rest of that entry stands.
+
+### The record store's contract with indexed reads
+
+This entry replaces in part three entries, because the indexed reads grow the port and its suite. In "The record
+store has four methods and one batch commit", the port has eight methods: `now`, `get`, `scan`, `commit` and the
+four indexed reads; and `Invalid` has one more cause, a put whose record's `schema_version` is not
+`SchemaVersion::INITIAL`. In "A port's suite asserts what the port's own methods can set up", the record store's
+suite holds twenty-six rules in two functions: the twelve of `conformance`, the eleven of `conformance_indexed`,
+and three in the core's case, the two kill rules and the killed handle's four reads. In "The record store's
+contract after review", the sentence "Readings of `now` that do not overlap never decrease, across handles too"
+gives way to a promise relative to commits alone: readings on one handle never decrease, and after a commit
+returns `Ok(())` every reading that starts later, on any handle, is at least every reading the committing handle
+took before the commit. A persistent store whose handles keep clocks of their own can keep that promise through
+the mark each commit raises, and it cannot keep the earlier one. The first suite function's rule on `now`, which
+compares readings of its two handles with no commit between them, stays as it landed; an adapter passes it with
+handles over one clock, and the second function's rule carries the promise relative to commits. The rustdoc of
+`RecordStore`, of `commit` and of `CommitError::Invalid` states the same.
+
 ### The kill is a crash at a commit boundary
 
 The in-memory store's fault control models a process crash at a commit boundary, the point the invariant cases
