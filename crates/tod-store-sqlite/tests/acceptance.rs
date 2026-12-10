@@ -124,10 +124,15 @@ mod acceptance {
                     for entry in fs::read_dir(&dir).expect("read a fixture directory") {
                         let path = entry.expect("read a directory entry").path();
                         let relative = path.strip_prefix(root).expect("under root").to_path_buf();
-                        if fs::symlink_metadata(&path).expect("stat").is_dir() {
+                        let kind = fs::symlink_metadata(&path).expect("stat").file_type();
+                        if kind.is_dir() {
                             pending.push(path);
                             entries.push((relative, None));
                         } else {
+                            assert!(
+                                kind.is_file(),
+                                "{relative:?} is a directory or a regular file"
+                            );
                             entries.push((relative, Some(fs::read(&path).expect("read a file"))));
                         }
                     }

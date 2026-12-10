@@ -139,26 +139,37 @@ impl SqliteStore {
         Ok(Self::new(connection, clock))
     }
 
-    /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir/store.db` is absent or is
+    /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
+    /// or another non-directory entry, or when `dir/store.db` is absent or is
     /// no regular file, or where an engine file beside it (the log, its shared-memory index, a rollback
     /// journal) exists as no regular file. `open` returns `ModeBits` where `dir`, `store.db` or an engine file
     /// grants a group or other permission, and `ApplicationId { found: 0 }` where `store.db` holds 0 or 1
     /// bytes.
     ///
     /// The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call and the
-    /// life of the returned handle.
+    /// life of the returned handle, and lets processes of this binary alone create or replace entries in
+    /// `dir`: `open` checks the database and sidecar paths by name, and the engine resolves those names again
+    /// when opening the files.
     ///
     /// # Errors
     ///
     /// `open` returns the first error in the order listed, then the errors of `from_connection`.
     pub fn open(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         let dir = &absolute(dir)?;
+        let directory = match fs::symlink_metadata(dir) {
+            Ok(found) if found.is_dir() => found,
+            Ok(_) => return Err(OpenError::NotRegularFile),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Err(OpenError::NotRegularFile);
+            }
+            Err(error) => return Err(OpenError::io("read the store directory's metadata")(error)),
+        };
         let path = dir.join(FILE_NAME);
         let Some(file) = regular(&path)? else {
             return Err(OpenError::NotRegularFile);
         };
-        let directory =
-            fs::metadata(dir).map_err(OpenError::io("read the store directory's metadata"))?;
         let mut mode = directory.permissions().mode() | file.permissions().mode();
         let (mut journal, mut protected) = (false, false);
         for suffix in ENGINE_FILES {
@@ -278,7 +289,7 @@ impl SqliteStore {
 /// `check` reports the first failure in validation order. On success, it returns the store's validated
 /// `user_version`.
 fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
-    let rows = layout::schema_rows(connection).map_err(OpenError::engine("read the schema"))?;
+    layout::probe(connection).map_err(OpenError::engine("read the schema"))?;
     let application_id: i64 = scalar(
         connection,
         "PRAGMA main.application_id",
@@ -316,6 +327,10 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
     }
     let expected = layout::scratch_rows(&steps[..current])
         .map_err(OpenError::engine("build the scratch layout"))?;
+    // One extra row suffices to detect an oversized schema.
+    let limit = i64::try_from(expected.len() + 1).unwrap_or(i64::MAX);
+    let rows =
+        layout::schema_rows(connection, limit).map_err(OpenError::engine("read the schema"))?;
     if rows != expected {
         return Err(OpenError::Schema);
     }

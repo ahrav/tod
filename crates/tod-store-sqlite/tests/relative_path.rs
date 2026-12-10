@@ -8,16 +8,25 @@ use std::sync::Arc;
 use tod_store_sqlite::{FILE_NAME, SqliteStore, system_clock};
 
 fn bytes(dir: &Path) -> Vec<u8> {
-    fs::read(dir.join(FILE_NAME)).expect("read a store file")
+    let path = dir.join(FILE_NAME);
+    assert!(
+        fs::symlink_metadata(&path)
+            .expect("stat a store file")
+            .is_file(),
+        "{path:?} is a regular file"
+    );
+    fs::read(path).expect("read a store file")
 }
 
 #[test]
 fn a_relative_directory_named_like_a_uri_holds_its_own_store() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("relative-path");
-    if root.exists() {
-        fs::remove_dir_all(&root).expect("remove an earlier run's directory");
-    }
-    fs::create_dir_all(&root).expect("make the test's directory");
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a time after the epoch")
+        .as_nanos();
+    let run = format!("relative-path-{}-{since}", std::process::id());
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(run);
+    fs::create_dir(&root).expect("make the test's own directory");
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("set 0700");
     std::env::set_current_dir(&root).expect("enter the test's directory");
     let clock = || -> tod_store_sqlite::HostClock { Arc::new(system_clock) };

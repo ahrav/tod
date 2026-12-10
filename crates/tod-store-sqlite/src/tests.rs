@@ -37,11 +37,10 @@ fn fresh(name: &str) -> PathBuf {
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/tod-store-sqlite-unit"
     ))
-    .join(name);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).expect("remove an earlier run's directory");
-    }
-    fs::create_dir_all(&dir).expect("make the test's directory");
+    .join(format!("{name}-{}-{}", std::process::id(), nanos()));
+    fs::create_dir_all(dir.parent().expect("the unit tests' directory"))
+        .expect("make the unit tests' directory");
+    fs::create_dir(&dir).expect("make the test's own directory");
     for owned in [dir.parent().expect("the unit tests' directory"), &dir] {
         fs::set_permissions(owned, fs::Permissions::from_mode(0o700)).expect("set 0700");
     }
@@ -50,6 +49,13 @@ fn fresh(name: &str) -> PathBuf {
 
 fn remove(dir: &std::path::Path) {
     fs::remove_dir_all(dir).expect("remove the test's directory");
+}
+
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a time after the epoch")
+        .as_nanos()
 }
 
 fn clock() -> HostClock {
@@ -67,7 +73,7 @@ type State = (Vec<layout::SchemaRow>, i64, (i64, i64, i64, i64));
 
 fn state(connection: &Connection) -> State {
     (
-        layout::schema_rows(connection).expect("schema"),
+        layout::schema_rows(connection, i64::MAX).expect("schema"),
         connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version"),

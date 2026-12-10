@@ -323,7 +323,7 @@ open on a connection the caller opened, which lets a test reach the engine's hoo
 test feature in `src/`; the checks of the path, its modes and its engine files and the busy timeout stay
 with `open` or with the caller, which chose the file. All three constructors return `OpenError`, one
 variant for each reason, checked in this order. By `open` itself, before the engine opens the file: no
-regular store file, where `store.db` is absent or is no regular file (a symbolic link included) or where
+regular store file, where the store directory is absent, a symbolic link or no directory, where `store.db` is absent or is no regular file (a symbolic link included) or where
 the log, its shared-memory index or a rollback journal beside it exists as no regular file; a group or
 other mode bit on the directory, the store file or one of those engine files; a store file of 0 or 1 bytes,
 refused as an absent application id, the answer the engine gives such a file, before the engine's close can
@@ -357,14 +357,16 @@ schema holds an object, since a `temp` table would take the place of a store tab
 layout step and a `temp` trigger fires on writes to a store table; the adapter's own statements name `main`
 as well.
 
-The first check reads the schema table, so the engine's answers "not a database" and "corrupt" from any
+The first check reads the schema table through its last row and keeps no row, so a foreign catalog of any
+size costs no memory before the application id check, and the engine's answers "not a database" and "corrupt" from any
 check are the one reason for a damaged file. Measured on the compiled-in SQLite 3.54.1: a file of 0 or 1
 bytes reads as application id 0 with no engine error and is refused as an absent application id, never
 filled; zero bytes and random bytes of 2 bytes or more, and a cut store of 2 to 23 bytes, give "not a
 database" (extended code 26); a cut store of 24 bytes or more inside its first page gives "corrupt" (11), and
 so does a store whose `meta` page holds zeros. They equal the boundaries the specification measured on
 SQLite 3.40.0. The schema check compares the rows `(type, name, tbl_name, sql)` of the schema table, in
-`(type, name)` order, with a scratch in-memory build of the layout steps up to the store's own layout number,
+`(type, name)` order, with a scratch in-memory build of the layout steps up to the store's own layout number, reading at most
+one row more than that build holds,
 so a store that holds a statistics table is refused, and the adapter runs no `ANALYZE`, `PRAGMA optimize` or
 `VACUUM`. The comparison reads each value's storage class and its bytes, so schema text in any encoding
 reaches the application id check first. The checks read the header, the schema table and one row, so their
@@ -445,7 +447,8 @@ gives its log and shared-memory files the mode of the store file. `create` names
 parent by its path twice, once to make the directory and once to sync it, and `open` reads the directory,
 the store file and its engine files by name before the engine opens the file by name again; the caller
 keeps the store directory and its ancestors in place, writable by the owner alone, for the life of the
-handle. `open` anchors a relative path at `./` before the engine sees it, since the compiled-in engine reads
+handle, and processes of this binary alone create or replace entries in the store directory, since a
+checked entry replaced between `open`'s read and the engine's open reaches the engine unchecked. `open` anchors a relative path at `./` before the engine sees it, since the compiled-in engine reads
 a name that starts with `file:` as a URI.
 
 The unit tests in `src/` keep their stores under the workspace's `target/` directory, found at compile time

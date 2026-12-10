@@ -43,10 +43,20 @@ fn cell(value: ValueRef<'_>) -> (Type, Vec<u8>) {
     (value.data_type(), bytes)
 }
 
-pub(crate) fn schema_rows(connection: &Connection) -> rusqlite::Result<Vec<SchemaRow>> {
-    let mut statement = connection
-        .prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name")?;
-    let rows = statement.query_map([], |row| {
+/// `probe` streams `main.sqlite_schema` to surface errors encountered even on the last row.
+pub(crate) fn probe(connection: &Connection) -> rusqlite::Result<()> {
+    let mut statement =
+        connection.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema")?;
+    let mut rows = statement.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+pub(crate) fn schema_rows(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<SchemaRow>> {
+    let mut statement = connection.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
+    )?;
+    let rows = statement.query_map([limit], |row| {
         Ok([
             cell(row.get_ref(0)?),
             cell(row.get_ref(1)?),
@@ -62,7 +72,7 @@ pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
     for step in steps {
         scratch.execute_batch(step)?;
     }
-    schema_rows(&scratch)
+    schema_rows(&scratch, i64::MAX)
 }
 
 /// The caller controls when changes made through `connection` commit.

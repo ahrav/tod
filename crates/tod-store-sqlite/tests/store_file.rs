@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,31 +51,52 @@ const CREATED_SCHEMA: [(&str, &str, &str, &str); 6] = [
 ];
 
 fn fresh(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("store-file-{name}"));
-    if dir.exists() {
-        fs::remove_dir_all(&dir).expect("remove an earlier run's directory");
-    }
-    fs::create_dir_all(&dir).expect("make the test's directory");
+    let run = format!("store-file-{name}-{}-{}", std::process::id(), nanos());
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(run);
+    fs::create_dir(&dir).expect("make the test's own directory");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
     dir
 }
 
-fn listing(dir: &Path) -> Vec<(String, Vec<u8>)> {
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a time after the epoch")
+        .as_nanos()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Entry {
+    File(Vec<u8>),
+    Directory,
+    Link(PathBuf),
+    Other(u32),
+}
+
+fn entry(path: &Path) -> Entry {
+    let found = fs::symlink_metadata(path).expect("stat an entry");
+    let kind = found.file_type();
+    if kind.is_file() {
+        Entry::File(fs::read(path).expect("read a file"))
+    } else if kind.is_dir() {
+        Entry::Directory
+    } else if kind.is_symlink() {
+        Entry::Link(fs::read_link(path).expect("read a link"))
+    } else {
+        Entry::Other(found.mode() & 0o170_000)
+    }
+}
+
+fn file(bytes: &[u8]) -> Entry {
+    Entry::File(bytes.to_vec())
+}
+
+fn listing(dir: &Path) -> Vec<(std::ffi::OsString, Entry)> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .expect("read the store directory")
-        .map(|entry| {
-            let path = entry.expect("read an entry").path();
-            let name = path
-                .file_name()
-                .expect("a name")
-                .to_string_lossy()
-                .into_owned();
-            let bytes = if path.is_file() {
-                fs::read(&path).expect("read a file")
-            } else {
-                Vec::new()
-            };
-            (name, bytes)
+        .map(|found| {
+            let path = found.expect("read an entry").path();
+            (path.file_name().expect("a name").to_owned(), entry(&path))
         })
         .collect();
     entries.sort();
@@ -91,7 +112,11 @@ fn clock() -> HostClock {
 }
 
 fn mode(path: &Path) -> u32 {
-    fs::metadata(path).expect("stat").permissions().mode() & 0o777
+    fs::symlink_metadata(path)
+        .expect("stat")
+        .permissions()
+        .mode()
+        & 0o777
 }
 
 #[test]
@@ -382,7 +407,7 @@ fn refusal_reason_follows_the_cut_length() {
         let refusal = SqliteStore::open(&dir, clock()).expect_err("a cut store");
         assert_eq!(refusal, expected, "cut at {cut} bytes");
         assert!(
-            listing(&dir) == [(FILE_NAME.to_owned(), base[..cut].to_vec())],
+            listing(&dir) == [(FILE_NAME.into(), file(&base[..cut]))],
             "the refusal changed the store cut at {cut} bytes"
         );
     }
@@ -516,6 +541,8 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
         .expect("link the store file");
     let file_as_dir = parent.join("file_as_dir");
     fs::write(&file_as_dir, b"").expect("write a file where the directory goes");
+    let linked_directory = parent.join("linked_directory");
+    std::os::unix::fs::symlink(&base_dir, &linked_directory).expect("link the store directory");
     let log_directory = parent.join("log_directory");
     owner_store(&log_directory, &base);
     fs::create_dir(log_directory.join(format!("{FILE_NAME}-wal"))).expect("a directory at the log");
@@ -537,6 +564,7 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     for dir in [
         &linked,
         &file_as_dir,
+        &linked_directory,
         &log_directory,
         &index_socket,
         &journal_link,
@@ -691,7 +719,7 @@ fn a_damaged_meta_page_is_damaged() {
         SqliteStore::open(&dir, clock()).expect_err("a damaged page"),
         OpenError::Damaged { code: 11 }
     );
-    assert_eq!(listing(&dir), [(FILE_NAME.to_owned(), bytes)]);
+    assert_eq!(listing(&dir), [(FILE_NAME.into(), file(&bytes))]);
     remove(&parent);
 }
 
