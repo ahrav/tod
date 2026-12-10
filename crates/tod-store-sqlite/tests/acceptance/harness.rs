@@ -1,0 +1,164 @@
+//! The parent reruns the test binary with `TOD_ACCEPTANCE_ROLE` set to the child's role. A child reports on its
+//! standard output, a pipe the parent owns, and blocks by reading its standard input to the end, so it dies with
+//! its parent. Every wait of the parent has a fixed deadline.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child as Process, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const ROLE: &str = "TOD_ACCEPTANCE_ROLE";
+/// Every protocol line holds this token; the test harness may print the child's test name before it on the
+/// same line.
+const TOKEN: &str = "@tod ";
+/// The parent uses the same 20-second timeout for every seed.
+pub const DEADLINE: Duration = Duration::from_secs(20);
+
+pub fn seed() -> u64 {
+    match std::env::var("TOD_SEED") {
+        Err(std::env::VarError::NotPresent) => 0,
+        Ok(text) => text.parse().expect("TOD_SEED must be a decimal u64"),
+        Err(error) => panic!("TOD_SEED is unreadable: {error}"),
+    }
+}
+
+pub fn role() -> Option<String> {
+    std::env::var(ROLE).ok()
+}
+
+/// SplitMix64.
+pub struct Draws(pub u64);
+
+impl Draws {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn within(&mut self, low: u64, high: u64) -> u64 {
+        low + self.next() % (high - low + 1)
+    }
+
+    pub fn below(&mut self, high: usize) -> usize {
+        usize::try_from(self.next() % high as u64).expect("a draw below a usize fits usize")
+    }
+}
+
+/// One directory for each case and seed, under `CARGO_TARGET_TMPDIR`.
+pub fn case_path(case: &str, seed: u64) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{case}-{seed}"))
+}
+
+/// `case_dir` discards any previous contents for the same case and seed.
+pub fn case_dir(case: &str, seed: u64) -> PathBuf {
+    let dir = case_path(case, seed);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove the case directory: {error}"),
+    }
+    std::fs::create_dir(&dir).expect("make the case directory");
+    dir
+}
+
+pub fn report(line: &str) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "\n{TOKEN}{line}").expect("write to the parent's pipe");
+    out.flush().expect("flush the parent's pipe");
+}
+
+/// Blocks until the parent closes the child's standard input, then ends the process.
+pub fn block() -> ! {
+    let mut rest = Vec::new();
+    let _ = std::io::stdin().lock().read_to_end(&mut rest);
+    std::process::exit(0)
+}
+
+pub struct Child {
+    process: Process,
+    lines: Receiver<String>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl Child {
+    pub fn spawn(test: &str, role: &str, seed: u64) -> Self {
+        let exe = std::env::current_exe().expect("the test binary's path");
+        let mut process = Command::new(exe)
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(ROLE, role)
+            .env("TOD_SEED", seed.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start a child");
+        let out = process.stdout.take().expect("the child's pipe");
+        let (send, lines) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if let Some(at) = line.find(TOKEN) {
+                    let _ = send.send(line[at + TOKEN.len()..].to_owned());
+                }
+            }
+        });
+        Self {
+            process,
+            lines,
+            reader: Some(reader),
+        }
+    }
+
+    /// A timeout, or a child that ends first, fails the case and names `site`.
+    pub fn line(&self, site: &str) -> String {
+        match self.lines.recv_timeout(DEADLINE) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => panic!("the child reached no line by {site} in time"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the child ended before {site}"),
+        }
+    }
+
+    fn wait(&mut self, site: &str) -> ExitStatus {
+        let end = Instant::now() + DEADLINE;
+        loop {
+            if let Some(status) = self.process.try_wait().expect("poll the child") {
+                return status;
+            }
+            assert!(Instant::now() < end, "the child ended in time at {site}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// `kill` requires that signal 9 ended the child, then reads its pipe to the end.
+    pub fn kill(mut self, site: &str) {
+        self.process.kill().expect("signal the child");
+        let status = self.wait(site);
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "signal 9 ended the child at {site}"
+        );
+        self.drain();
+    }
+
+    pub fn finish(mut self, site: &str) {
+        drop(self.process.stdin.take());
+        let status = self.wait(site);
+        assert!(
+            status.success(),
+            "the child ended cleanly after {site}: {status}"
+        );
+        self.drain();
+    }
+
+    fn drain(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("the pipe's reader ends");
+        }
+    }
+}

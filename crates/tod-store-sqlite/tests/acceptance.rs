@@ -1,3 +1,12 @@
+#[path = "acceptance/harness.rs"]
+mod harness;
+#[path = "acceptance/quarantine.rs"]
+mod quarantine;
+#[path = "acceptance/restart.rs"]
+mod restart;
+#[path = "acceptance/steps.rs"]
+mod steps;
+
 mod acceptance {
     mod p1 {
         mod store_refuses_malformed_quarantines_writer {
@@ -411,6 +420,23 @@ mod acceptance {
                 drop(store);
                 SqliteStore::open(&base_dir, clock()).expect("the closed base store opens");
                 fs::remove_dir_all(&case).expect("remove the case's directory");
+            }
+
+            #[test]
+            fn quarantines_failed_writer() {
+                crate::quarantine::case();
+            }
+
+            #[test]
+            fn restart_cost_bounded() {
+                crate::restart::case();
+            }
+        }
+
+        mod step_commits_with_resume_state {
+            #[test]
+            fn kills_at_three_sites() {
+                crate::steps::case();
             }
         }
     }

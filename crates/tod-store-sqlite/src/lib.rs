@@ -6,6 +6,7 @@
 
 mod error;
 mod layout;
+mod store;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +14,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{FromSql, ValueRef};
@@ -23,7 +24,7 @@ use rusqlite::{
 use tod_core::port_error::PortError;
 use tod_core::records::Timestamp;
 
-pub use error::{ErrorClass, OpenError};
+pub use error::{ErrorClass, Fault, OpenError, Phase};
 
 /// Each handle's `now` readings stay nondecreasing when this clock steps back. `now` calls the clock before
 /// it takes the handle's lock.
@@ -64,6 +65,11 @@ struct Inner {
     connection: Connection,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
+    /// The layout number and the form level the handle's checks found; a commit requires the `meta` row to
+    /// hold both.
+    layout: i64,
+    level: i64,
+    fault: Option<Fault>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -131,12 +137,18 @@ impl SqliteStore {
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
+        let level = layout::FORM_LEVEL;
         sync_dir(dir, "sync the store directory")?;
         sync_dir(
             dir.parent().unwrap_or(dir),
             "sync the store directory's parent",
         )?;
-        Ok(Self::new(connection, clock))
+        Ok(Self::new(
+            connection,
+            clock,
+            layout::number(layout::STEPS),
+            level,
+        ))
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
@@ -241,7 +253,7 @@ impl SqliteStore {
         )? {
             return Err(OpenError::setting(TEMPORARY));
         }
-        let current = transaction(
+        let (current, level) = transaction(
             &connection,
             TransactionBehavior::Deferred,
             "run the checks",
@@ -250,17 +262,24 @@ impl SqliteStore {
         if current < steps.len() {
             migrate(&connection, steps)?;
         }
-        Ok(Self::new(connection, clock))
+        Ok(Self::new(connection, clock, layout::number(steps), level))
     }
 
-    fn new(connection: Connection, clock: HostClock) -> Self {
+    fn new(connection: Connection, clock: HostClock, layout: i64, level: i64) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 connection,
                 last: 0,
+                layout,
+                level,
+                fault: None,
             }),
             clock,
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The store's time: the greatest of the host clock, this handle's last reading and the `meta` row's
@@ -273,7 +292,7 @@ impl SqliteStore {
     /// `Unavailable` where the clock mark is unreadable or negative. commentlint: allow(JUDGE)
     pub fn now(&self) -> Result<Timestamp, PortError> {
         let host = (self.clock)().as_millis();
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.lock();
         let mark = inner
             .connection
             .query_row("SELECT clock_mark FROM main.meta WHERE id = 1", [], |row| {
@@ -287,8 +306,8 @@ impl SqliteStore {
 }
 
 /// `check` reports the first failure in validation order. On success, it returns the store's validated
-/// `user_version`.
-fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
+/// `user_version` and its form level.
+fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, i64), OpenError> {
     layout::probe(connection).map_err(OpenError::engine("read the schema"))?;
     let application_id: i64 = scalar(
         connection,
@@ -335,15 +354,27 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
         return Err(OpenError::Schema);
     }
     let meta = connection
-        .query_row("SELECT layout FROM main.meta WHERE id = 1", [], |row| {
-            Ok(matches!(row.get_ref(0)?, ValueRef::Integer(layout) if layout == user_version))
-        })
+        .query_row(
+            "SELECT layout, form_level FROM main.meta WHERE id = 1",
+            [],
+            |row| {
+                let layout =
+                    matches!(row.get_ref(0)?, ValueRef::Integer(layout) if layout == user_version);
+                Ok(layout.then_some(row.get::<_, i64>(1)?))
+            },
+        )
         .optional()
         .map_err(OpenError::engine("read the meta row"))?;
-    if meta != Some(true) {
+    let Some(Some(level)) = meta else {
         return Err(OpenError::Meta);
+    };
+    if level > layout::FORM_LEVEL {
+        return Err(OpenError::NewerFormLevel {
+            found: level,
+            known: layout::FORM_LEVEL,
+        });
     }
-    Ok(current)
+    Ok((current, level))
 }
 
 /// `migrate` rechecks the store under the write lock, so it applies only the steps that are still pending
@@ -354,11 +385,11 @@ fn migrate(connection: &Connection, steps: &[&str]) -> Result<(), OpenError> {
         TransactionBehavior::Immediate,
         PENDING_STEPS,
         |guard| {
-            let current = check(guard, steps)?;
+            let (current, _) = check(guard, steps)?;
             if current < steps.len() {
                 layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
                 // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
-                if check(guard, steps)? != steps.len() {
+                if check(guard, steps)?.0 != steps.len() {
                     return Err(OpenError::setting(PENDING_STEPS));
                 }
             }

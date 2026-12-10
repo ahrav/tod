@@ -80,6 +80,13 @@ pub enum OpenError {
     Schema,
     /// The `meta` row is missing or names a layout other than the file's `user_version`.
     Meta,
+    /// The `meta` row's form level is above the level of the records this binary reads.
+    NewerFormLevel {
+        /// The form level the `meta` row holds.
+        found: i64,
+        /// The form level this binary reads and writes, `SchemaVersion::INITIAL`.
+        known: i64,
+    },
     /// `from_connection` received a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
     InTransaction,
     /// Any other engine or filesystem error, at a named step.
@@ -155,6 +162,10 @@ impl fmt::Display for OpenError {
             Self::Meta => {
                 f.write_str("the store file's meta row is missing or names another layout")
             }
+            Self::NewerFormLevel { found, known } => write!(
+                f,
+                "the store file's form level {found} is newer than this binary's form level {known}"
+            ),
             Self::InTransaction => f.write_str("the connection is inside a transaction"),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }
@@ -182,6 +193,107 @@ pub(crate) fn unavailable(step: &'static str) -> impl Fn(rusqlite::Error) -> Por
         PortError::new(
             PortErrorKind::Unavailable,
             &failed(step, ErrorClass::of_code(code), code),
+        )
+    }
+}
+
+/// The step of a commit or a read at which a handle met the fault that quarantined it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// `BEGIN IMMEDIATE` failed with an error of a class other than busy.
+    Begin,
+    /// Reading the `meta` row failed, or the row is missing or holds another layout or form level.
+    Meta,
+    /// A check or a fence failed in the engine, or a fence read a task body that does not decode.
+    Guard,
+    /// An insert or an update of a put failed in the engine.
+    Put,
+    /// Raising the clock mark failed in the engine.
+    ClockMark,
+    /// `COMMIT` failed; whether the transaction applied is unknown to the handle.
+    Commit,
+    /// `ROLLBACK` after a refused guard or put failed.
+    Rollback,
+    /// A read met the engine's corruption error, a body that does not decode or a row whose key differs.
+    Read,
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Begin => "begin",
+            Self::Meta => "meta row",
+            Self::Guard => "guard",
+            Self::Put => "put",
+            Self::ClockMark => "clock mark",
+            Self::Commit => "commit",
+            Self::Rollback => "rollback",
+            Self::Read => "read",
+        })
+    }
+}
+
+/// The fault that quarantined a handle: the phase, the error's class and the engine's extended code, or 0
+/// where the fault came from the stored bytes and carries no engine code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fault {
+    phase: Phase,
+    class: ErrorClass,
+    code: i32,
+}
+
+impl Fault {
+    pub(crate) fn engine(phase: Phase, error: &rusqlite::Error) -> Self {
+        let code = extended_code(error);
+        Self {
+            phase,
+            class: ErrorClass::of_code(code),
+            code,
+        }
+    }
+
+    /// Stored bytes that do not decode as their row's record.
+    pub(crate) const fn damage(phase: Phase) -> Self {
+        Self {
+            phase,
+            class: ErrorClass::Corrupt,
+            code: 0,
+        }
+    }
+
+    /// A `meta` row that another process moved to another layout or form level, or removed.
+    pub(crate) const fn moved() -> Self {
+        Self {
+            phase: Phase::Meta,
+            class: ErrorClass::Other,
+            code: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    #[must_use]
+    pub const fn class(&self) -> ErrorClass {
+        self.class
+    }
+
+    /// The engine's extended result code, or 0 for a fault found in the stored bytes.
+    #[must_use]
+    pub const fn code(&self) -> i32 {
+        self.code
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} failed: {} error, code {}",
+            self.phase, self.class, self.code
         )
     }
 }

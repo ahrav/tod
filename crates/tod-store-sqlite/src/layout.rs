@@ -6,11 +6,13 @@
 
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Transaction};
+use tod_core::records::SchemaVersion;
 
 /// The application id of a Tod record store, `0x546F6452` (`TodR`).
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
 
-const FORM_LEVEL: i64 = 1;
+/// The form level of the records this binary reads and writes, the core's `SchemaVersion::INITIAL`.
+pub(crate) const FORM_LEVEL: i64 = SchemaVersion::INITIAL.get() as i64;
 
 pub(crate) const STEPS: &[&str] = &[STEP_1];
 

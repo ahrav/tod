@@ -109,7 +109,7 @@ fn store_with_rows(name: &str) -> (PathBuf, Vec<Row>) {
         .execute_batch(
             "INSERT INTO record (kind, key, version, body) VALUES
                (1, x'01', 1, x'aa'), (2, x'0203', 4, x'bbcc'), (11, x'ff', 9, x'');
-             UPDATE meta SET clock_mark = 777, form_level = 9;",
+             UPDATE meta SET clock_mark = 777;",
         )
         .expect("insert rows");
     let held = rows(&inner.connection);
@@ -126,7 +126,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(&inner.connection), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(&inner.connection);
-    assert_eq!((user_version, meta), (2, (1, 2, 9, MARK)));
+    assert_eq!((user_version, meta), (2, (1, 2, 1, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -155,7 +155,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 1, 9, MARK));
+    assert_eq!(before.2, (1, 1, 1, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 1");
@@ -335,7 +335,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (3, (1, 3, 9, MARK)));
+    assert_eq!((moved.1, moved.2), (3, (1, 3, 1, MARK)));
     assert_eq!(migrate(&stale, &three), Ok(()));
     assert_eq!(state(&connect(&dir)), moved);
     drop(stale);
@@ -489,5 +489,97 @@ fn open_file_creates_no_file() {
         "{refusal:?}"
     );
     assert!(!path.exists());
+    remove(dir.parent().expect("the test's directory"));
+}
+
+fn subject(draw: u128) -> tod_core::ports::record_store::Record {
+    use tod_core::records::{CompartmentId, ScopeId, Subject, SubjectId, SubjectKind, Timestamp};
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+    let id = SubjectId::mint(at, draw).expect("an id time inside the id range");
+    let kind = SubjectKind::new("finding").expect("a valid label");
+    tod_core::ports::record_store::Record::Subject(Subject::new(
+        id,
+        kind,
+        scope,
+        CompartmentId::of(scope),
+        at,
+    ))
+}
+
+/// With any result, `commit` leaves the handle's connection with no transaction open and no active statement.
+#[test]
+fn every_commit_result_leaves_no_transaction_open() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    use tod_core::records::{FencingToken, TaskId, Timestamp};
+    let dir = fresh("no-open-transaction");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let held = subject(1);
+    let missing =
+        TaskId::mint(Timestamp::from_millis(1), 1).expect("an id time inside the id range");
+    let cases = [
+        (Transaction::new().put(held.clone(), Expect::Absent), Ok(())),
+        (
+            Transaction::new().put(held.clone(), Expect::Absent),
+            Err(CommitError::Conflict(held.key())),
+        ),
+        (
+            Transaction::new().check(held.key(), Expect::Version(7)),
+            Err(CommitError::Conflict(held.key())),
+        ),
+        (
+            Transaction::new().fence(missing, FencingToken::INITIAL),
+            Err(CommitError::Fenced(missing)),
+        ),
+        (
+            Transaction::new()
+                .put(held.clone(), Expect::Absent)
+                .put(held.clone(), Expect::Absent),
+            Err(CommitError::Invalid),
+        ),
+        (
+            Transaction::new()
+                .put(subject(2), Expect::Absent)
+                .put(held.clone(), Expect::Version(u64::MAX)),
+            Err(CommitError::Conflict(held.key())),
+        ),
+    ];
+    for (transaction, expected) in cases {
+        assert_eq!(store.commit(transaction), expected);
+        let inner = store.lock();
+        assert!(
+            inner.connection.is_autocommit() && !inner.connection.is_busy(),
+            "{expected:?}"
+        );
+        assert_eq!(inner.fault, None, "{expected:?} quarantines nothing");
+    }
+    assert_eq!(
+        store.get(&subject(2).key()),
+        Ok(None),
+        "a refused transaction applies nothing"
+    );
+    drop(store);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+/// A last clock reading above `i64::MAX` makes a commit `Unavailable` before `BEGIN`, and the handle stays
+/// unquarantined.
+#[test]
+fn a_reading_past_the_engine_integer_begins_nothing() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    use tod_core::records::Timestamp;
+    let dir = fresh("reading-past-i64");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let store =
+        SqliteStore::open(&dir, Arc::new(|| Timestamp::from_millis(u64::MAX))).expect("open");
+    assert_eq!(store.now(), Ok(Timestamp::from_millis(u64::MAX)));
+    let transaction = Transaction::new().put(subject(1), Expect::Absent);
+    assert_eq!(store.commit(transaction), Err(CommitError::Unavailable));
+    assert_eq!(store.fault(), None);
+    assert_eq!(store.get(&subject(1).key()), Ok(None));
+    let inner = store.lock();
+    assert!(inner.connection.is_autocommit());
+    drop(inner);
+    drop(store);
     remove(dir.parent().expect("the test's directory"));
 }

@@ -940,7 +940,7 @@ mint's reading and once at the second pass's opening.
 
 This entry replaces "Four crates, each with its layer", whose table names four crates and no more: the
 workspace holds five. `crates/tod-store-sqlite` joins the table with layer `adapter`, `publish = false`, and
-the role "the SQLite record store: the store file today, the record store port in a later unit". It depends on
+the role "the SQLite record store: the store file and the record store port over it". It depends on
 `tod-core` and `rusqlite` alone. Every other line of the replaced entry stands.
 
 `rusqlite` 0.43 (resolved 0.43.0) is declared once, in `[workspace.dependencies]`, with its default features off
@@ -1122,6 +1122,184 @@ a name that starts with `file:` as a URI.
 The unit tests in `src/` keep their stores under the workspace's `target/` directory, found at compile time
 from the crate's manifest directory, since the variable `CARGO_TARGET_TMPDIR` exists for integration tests
 alone; no code of `src/` reads an environment variable at run time.
+
+### One contract transaction is one SQL transaction
+
+`SqliteStore` implements `RecordStore`, and `commit(transaction)` runs these steps in order. Step 1 holds no lock
+and runs no engine operation: a quarantined handle returns `Unavailable`; then an invalid transaction (over 64
+entries, two puts on one key, a check on a key the same transaction puts) or a put whose record `encode` refuses
+(a `schema_version` other than `SchemaVersion::INITIAL`, or a body longer than `MAX_BODY_LEN`) returns
+`Invalid`; then each put's body and its five index columns are built, and the handle's last clock reading is
+converted to the engine's signed 64-bit integer. Step 2 is `BEGIN IMMEDIATE`. Step 3 reads the `meta` row.
+Step 4 judges the guards in list order: a check reads the key's version, a fence reads the task's body, decodes
+it and compares its `fencing_token`. Step 5 runs the puts in list order: under `Absent` an insert with
+`ON CONFLICT (kind, key) DO NOTHING`, under `Version(n)` an update of the row whose key and version match,
+which stores `n + 1`. Step 6 raises the clock mark with
+`UPDATE meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1`, which only raises it, so a handle with an
+older reading never lowers the mark. Step 7 is `COMMIT`. The puts and the mark stand in the one transaction, and
+`commit` answers only after `COMMIT` returns.
+
+| Step | Event | Result | Handle afterwards |
+|---|---|---|---|
+| 1 | The handle is quarantined | `Unavailable` | quarantined; no engine operation ran |
+| 1 | The transaction is invalid, or `encode` refuses a put | `Invalid` | usable; no lock was taken |
+| 1 | The last clock reading does not fit a signed 64-bit value | `Unavailable` | usable; nothing began |
+| 2 | Busy at `BEGIN IMMEDIATE` after the timeout | `Unavailable` | usable; `fault()` is none |
+| 2 | Any other engine error at `BEGIN IMMEDIATE` | `Unavailable` | quarantined |
+| 3 | The `meta` row is missing, or its layout or form level differs from the handle's | `Unavailable` | quarantined |
+| 4 | A check fails | `Conflict(key)` | usable |
+| 4 | A fence finds no task row or another token | `Fenced(task)` | usable |
+| 4 | A fence finds a task body that does not decode | `Unavailable` | quarantined |
+| 5 | A put changes no row, or its expected version or the next one does not fit the engine's integer | `Conflict(key)` | usable |
+| 3 to 6 | Any engine error (full, I/O, corruption, constraint, other) | `Unavailable` | quarantined |
+| 7 | `COMMIT` returns an error | `Unavailable` | quarantined; whether it applied is unknown to the handle |
+| 7 | `COMMIT` succeeds | applied | usable |
+
+A refused guard or put rolls the transaction back; a `ROLLBACK` that fails there quarantines the handle with the
+phase `rollback`. When `commit` returns, with any result, the handle's connection holds no transaction and no
+active statement, which a unit test checks for each judged result. A version above `i64::MAX` matches no stored
+row, so an expected version that does not fit is a conflict at its turn, as the in-memory adapter answers; the
+store never reaches a version that large. The guards are read after `BEGIN IMMEDIATE`, under the write lock, so
+two handles that each check the key the other puts cannot both apply; the conformance case
+`two_handles_at_once` races them for 64 rounds.
+
+The handle keeps the layout number and the form level its checks found, and step 3 requires the `meta` row to
+hold both, so a handle open across a layout step or a raise of the form level by another process is
+quarantined at its next commit and changes nothing. This replaces the sentence of "The store's clock" that the
+mark stays 0 until the unit that adds commits: every applied commit now raises the mark to the committing
+handle's last reading, so a second handle or a restarted process reads a time at least that reading.
+
+### The rollback rule
+
+After an engine error inside the transaction the adapter reads the connection's autocommit state, issues
+`ROLLBACK` only while a transaction is open, and keeps the first error as the fault. Measured on the compiled-in
+SQLite 3.54.1, as the specification measured on 3.40.0: a commit that the commit hook refuses (extended code
+531) and a store filled under `max_page_count` (code 13) leave the connection already out of its transaction,
+and a `ROLLBACK` then fails with code 1; a statement on a zeroed page (code 11) leaves the transaction open with
+the write lock held, and `ROLLBACK` then succeeds. Reading the state follows the engine either way, and the case
+`quarantines_failed_writer` shows the rollback: after the zeroed-page fault a second handle commits within its
+busy timeout.
+
+### Index columns from `index_entries`
+
+Every put writes all five index columns, set or null: `delivery`, `pending_source`, `pending_correlation` and
+`open_wait_task` from `index_entries` of the record, and `pending_since` from the event's `created_at` beside
+its source entry, so a record enters and leaves an index in the commit that changes it. The bytes are the
+delivery id's stored form, the source's text, and the 16 bytes of the correlation id and of the task id.
+`pending_since` holds a `created_at` that fits a signed 64-bit value as itself and a later one as its
+two's-complement value, since the column is `INTEGER` in a `STRICT` table. The summary therefore reads
+`min(CASE WHEN pending_since >= 0 THEN pending_since END)` and `min(pending_since)` in its one statement and
+takes the first where it is set, which is the least time compared as an unsigned value. This narrows the
+specification's resolved question, which made a `pending_since` past `i64::MAX` a commit `Unavailable`: the
+second suite function of the indexed reads stores pending events at 2^63 ms and more and compares their times
+as unsigned values, and the adapter passes that suite. Every real time is stored as itself. The ruling is asked
+of the campaign's lead.
+
+### What a read returns
+
+`get` and `scan` decode each row's body as the row's kind and check that the decoded record's key equals the
+row's key; `scan` orders by the key bytes, whose order within a kind equals the order of `Key`. Each of the four
+indexed reads is one statement that names its index (`INDEXED BY`), binds its kind code and orders by key, so it
+never walks a whole kind and a missing index fails at once; the two paged reads bind the `after` key's bytes, or
+a zero-length value where `after` is absent, since a null matches no row. A read is one statement, so it reads
+one committed state and returns no partial result. Busy past the timeout returns `Unavailable` and leaves the
+handle usable. A row whose tag is above the binary's level returns `Refused` with a detail that holds both
+levels, and a `scan` of its kind fails whole; the row quarantines nothing, since a newer binary wrote it. The
+engine's corruption error, a body that does not decode, a key that does not match, a version below 1 and a
+summary whose count and time disagree return `Unavailable` and quarantine the handle. The adapter's statements
+name the schema `main`, as its layout checks do, so a `temp` object can never stand in for a store table; the
+statement texts are otherwise those of the specification.
+
+### A failed writer is quarantined
+
+A handle whose commit met an engine error other than a busy `BEGIN`, or whose read met damage, is quarantined:
+every later commit returns `Unavailable` without an engine call, for good, and the crate exports nothing that
+sets or clears a quarantine, so a fault alone sets it. `get`, `scan`, the four reads and `now` still answer, and
+they return what other handles commit later; the quarantine of one handle stops no other handle and no other
+process. The adapter never retries a commit or a sync and never reopens its connection. `fault()` is none until
+the quarantine and then holds a `Fault`: the phase (`begin`, `meta row`, `guard`, `put`, `clock mark`, `commit`,
+`rollback` or `read`), the error's class (busy, full, I/O, corrupt, other) and the engine's extended code, which
+is 0 where the fault came from the stored bytes (a body that does not decode, a moved `meta` row). It holds no
+path and no message text. A `Conflict`, a `Fenced`, an `Invalid` and a busy start quarantine nothing. Who reads
+`fault()` in a worker loop, a durable quarantine mark and a second read connection are later work.
+
+One limit stands: after a failed sync inside `COMMIT` no live handle sees the transaction, but a later recovery
+of the file may apply it. The record store reports that as `Unavailable`, which leaves the outcome open, as the
+port's contract allows.
+
+### The suites' readings of `now` on this adapter
+
+The first suite function's rule on `now` compares readings of its two handles with no commit between them. On
+this adapter that rule holds where both handles share one host clock function, since each handle keeps its own
+last reading; the conformance case gives both handles one stepped clock. The second function's rule, a reading
+on the second handle after a commit through the first is not earlier than the first handle's reading before
+that commit, carries the adapter's own promise: the commit raised the mark to that reading, and the case runs
+it with a second handle whose host clock is fixed below the first's, so the rule passes through the stored
+mark alone. The stopped handle of the second function is a handle quarantined by a commit that the engine's
+commit hook refused, reached through `from_connection`. The case runs both functions on a fresh store with a
+second handle on the same file, then again after every handle is dropped and the store opened again, each call
+with a run number of its own.
+
+### The fourth persistent-store test drops the peer's read before the stop
+
+This entry narrows one sentence of "The record store's contract after the delta round": "it drops the writer's
+reply, lets a peer read the batch, stops the store abruptly and reopens it from its persistent state alone to
+find the whole batch at its versions." The test this adapter runs is the kill of `step_commits_with_resume_state`
+at the second site of a commit, after the commit record and before `COMMIT` returns: the writer's reply is lost,
+the process stops abruptly, and the parent reopens the store from its files alone and finds the whole batch at
+its versions. It holds no peer's read before the stop. On this engine a peer reads a commit from the log file,
+and a process kill keeps the operating system's page cache, so a read before the stop can turn no defect red:
+whatever the peer read, the reopened store reads the same pages. Whether `synchronous` holds at `FULL` is read
+back by the store file unit's test, and power loss is the deploy increment's to test. The race of two handles
+and the overlap of a scan with a commit of many rows stand in `two_handles_at_once`, and the reopen after an
+abrupt stop is the kill at each of the three sites.
+
+### The record store refuses a body past `MAX_BODY_LEN` on both adapters
+
+By the lead's ruling of 2026-12-10 this entry replaces the assignment in "A stored body is a tag and the record's
+struct" of the in-memory refusal and its suite rule to the unit of the indexed reads: the unit of SQLite
+transactions adds both. The in-memory adapter refuses, as `Invalid`, a transaction that holds a put whose
+record `encode` refuses, which covers a body longer than `MAX_BODY_LEN` beside the schema version it already
+refused; the check stands after `Transaction::is_valid` and the schema check and before any guard is judged, so
+the transaction's result stays one value. The SQLite adapter refuses the same transaction in its step 1. The
+second suite function gains one rule, which both adapters pass: a note whose body is exactly `MAX_BODY_LEN`
+bytes lands and reads back whole, and a transaction that holds a note one byte longer, before or after a fresh
+task, is `Invalid` and applies none of its puts. The suite builds the note's length exactly: subjects fill all
+but the last 140 bytes or a little more, and one cursor key, whose length varint takes two bytes, fills the rest.
+Two fault controls in the port's test module fail the rule: a store that refuses a body at the bound, and one
+that applies the other puts of a transaction with an oversized body. The record store's suite holds
+twenty-seven rules: the twelve of `conformance`, the twelve of `conformance_indexed` and the three of the core's
+case. This replaces the count of twenty-six in "The record store's contract with indexed reads".
+
+### The form level at `open`
+
+`from_connection` ends its checks with the last refusal of the store file's order: a `meta` row whose form level
+is above the binary's, `SchemaVersion::INITIAL`, is refused as `NewerFormLevel` with both numbers. It reads the
+level in the same statement as the `meta` row's layout, after the check of that row, and the handle keeps the
+level it found for step 3 of every commit. The crate's form level is now the core's constant, which replaces the
+private constant of "One table for all kinds, with index columns". Raising a lower level at `open` arrives with
+the first level 2. The store file's unit tests used a form level of 9 as a marker that a layout step keeps the
+`meta` row's other columns; that marker is now refused, so they use the clock mark alone as the marker.
+
+### The kill harness and the facts it measured
+
+The kill cases run the test binary itself as the child, with its role in `TOD_ACCEPTANCE_ROLE`, which only files
+under `tests/` read. A child installs the engine's commit hook and log hook on its own connection before
+`from_connection`, and a hook acts only while armed for the one planned commit: it writes its line and blocks
+reading its standard input, so the child dies with its parent. The log hook replaces the engine's automatic
+checkpoint on that connection, and one commit stays far below its threshold. Measured on the compiled-in SQLite
+3.54.1 on the aarch64 host: the commit hook fires once for each committed write transaction, also one that
+changed no page, and never for a read transaction or for `from_connection`'s checks; the log hook fires after
+the commit record is in the log and before `COMMIT` returns, so a kill there leaves the commit applied; and the
+autocommit states of the rollback rule hold as listed there.
+
+`restart_cost_bounded` takes N of 200 history commits of 30 records each (handled events and settled waits of
+the current state's source, correlation id and task, with ids minted in rising time order) for store A, and
+store B starts as a copy of store A's closed file and takes 9 N further commits. The opening and each of `get`
+and the four indexed reads cost the same count of engine operations on both stores within 64, and one scan of
+the event kind costs more than 640 operations more on B. On the aarch64 host one such commit takes about 3.6 ms
+in a debug build, most of it the log's sync (a 4 KiB write with its sync takes 1.9 ms on that disk), so the
+case takes about 8 seconds, above the 5-second bound for the acceptance binary; the lead is asked to rule.
 
 ## Measures
 
