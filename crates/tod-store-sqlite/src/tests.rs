@@ -482,6 +482,12 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             refusal.to_string().contains("active statement"),
             "{refusal}"
         );
+        let kept =
+            connection.db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE);
+        assert!(
+            kept.expect("read the close checkpoint setting"),
+            "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"
+        );
     }
     assert!(admit(&connection).is_ok());
     drop(connection);

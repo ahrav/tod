@@ -433,17 +433,23 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
 /// `admit` returns the main file's path, empty for a temporary or in-memory database.
 fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
     const WRITES: &str = "check that the connection writes";
-    let idle = connection.is_autocommit()
-        && !connection.is_busy()
-        && matches!(
-            connection.transaction_state(None::<&str>),
-            Ok(TransactionState::None)
-        );
-    let ready = if idle {
+    let idle = || {
+        connection.is_autocommit()
+            && !connection.is_busy()
+            && matches!(
+                connection.transaction_state(None::<&str>),
+                Ok(TransactionState::None)
+            )
+    };
+    let entered_idle = idle();
+    let ready = if entered_idle {
         writable(connection, WRITES)
     } else {
+        // A rollback that the caller's authorizer vetoes leaves a leaked backup's write transaction open, and
+        // a statement that loads the schema would commit it under autocommit. An active statement also keeps
+        // the connection from idle. Either refusal runs no further statement and keeps the close checkpoint off.
         let _ = connection.execute_batch("ROLLBACK");
-        Ok(())
+        idle().then_some(()).ok_or(OpenError::InTransaction)
     };
     // Every statement before `synchronous` leaves the schema unread, so the engine has not yet opened the
     // log, replayed a journal or deleted a log beside an empty main file.
@@ -480,7 +486,7 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .map_err(OpenError::engine("disable the close checkpoint"))?;
     }
-    if !idle {
+    if !entered_idle {
         return Err(OpenError::InTransaction);
     }
     let main = sync?;

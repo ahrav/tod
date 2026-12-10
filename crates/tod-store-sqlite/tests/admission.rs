@@ -144,6 +144,135 @@ fn early_refusals_keep_committed_wal_for_a_full_connection() {
     }
 }
 
+/// The store's main file and log, byte for byte.
+fn store_files(dir: &Path) -> [Vec<u8>; 2] {
+    ["", "-wal"].map(|suffix| {
+        fs::read(dir.join(format!("{FILE_NAME}{suffix}"))).expect("read a store file")
+    })
+}
+
+/// A store, its log and a leaked backup into its connection, kept alive across the call under test.
+struct LeakedBackup {
+    /// A connection that has read the store, so a closing connection leaves the log beside the main file.
+    peer: Connection,
+    /// The backup's source, in memory, which the leaked backup pins.
+    source: Connection,
+    /// The main file and the log before the backup starts.
+    before: [Vec<u8>; 2],
+}
+
+impl LeakedBackup {
+    /// Gives the store a committed log and starts an unfinished backup into `target`, the store's own connection
+    /// with its schema unread, then leaks the backup's handle as a caller that forgets it does. SQLite requires
+    /// that a backup's destination connection go to no other call, from any thread, until
+    /// `sqlite3_backup_finish`, and says that such a call may malfunction or deadlock on a mutex. These tests
+    /// break that requirement to observe what the compiled-in engine and `from_connection` do.
+    fn start(dir: &Path, target: &mut Connection) -> Self {
+        let peer = Connection::open(dir.join(FILE_NAME)).expect("open a peer");
+        let page: i64 = peer
+            .query_row("SELECT page_size FROM pragma_page_size, meta", [], |row| {
+                row.get(0)
+            })
+            .expect("read the page size and the store");
+        let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+        writer
+            .execute_batch("UPDATE meta SET clock_mark = 7")
+            .expect("commit to the log");
+        drop(writer);
+        let before = store_files(dir);
+        assert!(!before[1].is_empty(), "the store has a committed log");
+        // A destination in write-ahead-log mode takes pages of its own size alone; two pages of filler keep
+        // the backup unfinished after its first page, which differs from the store's first page.
+        let source = Connection::open_in_memory().expect("open the backup's source");
+        source
+            .execute_batch(&format!(
+                "PRAGMA page_size = {page}; CREATE TABLE filler (body BLOB);
+                 INSERT INTO filler VALUES (zeroblob({}));",
+                2 * page
+            ))
+            .expect("fill the source");
+        let backup = Backup::new(&source, target).expect("start a backup");
+        let step = backup.step(1).expect("copy one page");
+        assert_eq!(step, StepResult::More, "the backup stays unfinished");
+        std::mem::forget(backup);
+        assert!(
+            target.is_autocommit()
+                && !target.is_busy()
+                && target.transaction_state(None::<&str>) == Ok(TransactionState::Write),
+            "the leaked backup holds a write transaction that autocommit and busy do not show"
+        );
+        Self {
+            peer,
+            source,
+            before,
+        }
+    }
+
+    /// Compares the store's files with their state before the backup, then ends the fixture. The leaked backup
+    /// pins its source, whose close the engine answers with BUSY, and still points at the closed target, so
+    /// nothing writes through the source and its handle stays open until the process exits.
+    fn finish(self, dir: &Path) {
+        for (name, (after, before)) in ["main file", "log"]
+            .into_iter()
+            .zip(store_files(dir).iter().zip(&self.before))
+        {
+            assert!(
+                after == before,
+                "the refused store keeps its {name} byte for byte: {} bytes before, {} after",
+                before.len(),
+                after.len()
+            );
+        }
+        std::mem::forget(self.source);
+        drop(self.peer);
+    }
+}
+
+/// Installs an authorizer that answers `transactions` to each transaction action, allows every other action
+/// and records each action's text.
+fn record_actions(
+    connection: &mut Connection,
+    transactions: Authorization,
+) -> Arc<Mutex<Vec<String>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    connection
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            let text = format!("{:?}", context.action);
+            sink.lock().expect("lock the record").push(text);
+            match context.action {
+                AuthAction::Transaction { .. } => transactions,
+                _ => Authorization::Allow,
+            }
+        }))
+        .expect("install the authorizer");
+    seen
+}
+
+/// A rollback that the caller's authorizer denies or ignores leaves the backup's write transaction open, and a
+/// statement that loads the schema would commit the backup's pages under autocommit.
+#[test]
+fn from_connection_keeps_the_store_whose_backup_rollback_is_vetoed() {
+    for answer in [Authorization::Deny, Authorization::Ignore] {
+        with_store(format!("vetoed-{answer:?}"), |dir, mut target| {
+            let fixture = LeakedBackup::start(dir, &mut target);
+            let seen = record_actions(&mut target, answer);
+            assert_eq!(
+                SqliteStore::from_connection(target, Arc::new(system_clock))
+                    .expect_err("the target of a backup"),
+                OpenError::InTransaction,
+                "{answer:?}"
+            );
+            fixture.finish(dir);
+            assert_eq!(
+                *seen.lock().expect("lock the record"),
+                ["Transaction { operation: Rollback }"],
+                "{answer:?}: admission prepares ROLLBACK and no other statement"
+            );
+        });
+    }
+}
+
 /// The target of an unfinished backup whose handle is leaked holds a write transaction with autocommit on
 /// and no busy statement, so the read of the transaction state is the one check that refuses it.
 #[test]
