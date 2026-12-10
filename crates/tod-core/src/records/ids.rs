@@ -2,7 +2,6 @@
 
 use super::Timestamp;
 
-/// Bits of an id that hold the time: milliseconds since the Unix epoch, up to the year 10889.
 const TIME_BITS: u32 = 48;
 /// Bits of an id that hold the random draw.
 const DRAW_BITS: u32 = 128 - TIME_BITS;

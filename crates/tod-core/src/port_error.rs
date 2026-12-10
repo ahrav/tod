@@ -1,23 +1,23 @@
 //! The error value that every fallible port method returns, apart from the record store's commit, which
 //! returns its `CommitError`.
 
-use std::fmt::{self, Write};
+use std::fmt;
 
-/// The kind of a port's failure.
+/// The kind of a port's failure, by what the adapter knows of the call's effect.
 ///
 /// The set is open, so the core can add a kind without breaking a match in another crate. A caller outside
-/// this crate must treat a kind it does not know as `OutcomeUnknown` on a call that writes, and as a failed
-/// read on a read.
+/// this crate that acts on a failed call must treat a kind it does not know as `OutcomeUnknown` on a call that
+/// writes, and as a failed read on a read.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortErrorKind {
-    /// The call took no effect: the port was not reached, or it declined the call on a condition that can
-    /// pass, such as a rate limit.
+    /// The adapter knows the call took no effect: the port was not reached, or it declined the call on a
+    /// condition that can pass, such as a rate limit.
     Unavailable,
-    /// The port rejected the call definitively, and the call took no effect.
+    /// The adapter knows the call took no effect: the port rejected it definitively.
     Refused,
-    /// The call may or may not have taken effect: its response was lost, its request was dropped, or its
-    /// response failed validation.
+    /// The request may have left and no valid answer came back: a lost response, a dropped request, a timeout
+    /// or reset after sending, or a response that fails validation. On a read it is a failed read.
     OutcomeUnknown,
 }
 
@@ -44,7 +44,8 @@ impl PortError {
     const CUT_MARK: &str = "\u{2026}";
 
     /// `new` preserves details up to `MAX_DETAIL_LEN` bytes. For a longer detail it keeps the longest UTF-8
-    /// prefix that leaves room for the mark `\u{2026}` within the byte limit and appends the mark.
+    /// prefix that leaves room for the mark `\u{2026}` within the byte limit and appends the mark. A complete
+    /// detail can also end with that character.
     #[must_use]
     pub fn new(kind: PortErrorKind, detail: &str) -> Self {
         let detail = if detail.len() <= Self::MAX_DETAIL_LEN {
@@ -62,29 +63,43 @@ impl PortError {
         self.kind
     }
 
-    /// The detail.
+    /// The detail as `new` kept it, unescaped.
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
     }
 }
 
-/// `Display` writes the kind. For a nonempty detail, it appends `": "` followed by the detail, with the
-/// detail's control characters escaped, carriage returns and line feeds among them.
+fn escaped(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\\' | '\u{2028}'
+                | '\u{2029}'
+                | '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// `Display` uses `char::escape_default` for control characters, backslashes, Unicode line and paragraph
+/// separators, and bidirectional formatting characters in the detail.
 impl fmt::Display for PortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.kind)?;
-        if !self.detail.is_empty() {
-            f.write_str(": ")?;
-            for c in self.detail.chars() {
-                if c.is_control() {
-                    write!(f, "{}", c.escape_default())?;
-                } else {
-                    f.write_char(c)?;
-                }
-            }
+        if self.detail.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        f.write_str(": ")?;
+        let mut start = 0;
+        for (at, c) in self.detail.char_indices().filter(|&(_, c)| escaped(c)) {
+            f.write_str(&self.detail[start..at])?;
+            write!(f, "{}", c.escape_default())?;
+            start = at + c.len_utf8();
+        }
+        f.write_str(&self.detail[start..])
     }
 }
 
@@ -93,6 +108,9 @@ impl std::error::Error for PortError {}
 #[cfg(test)]
 mod tests {
     use super::{PortError, PortErrorKind};
+
+    /// The bound recorded in docs/DECISIONS.md.
+    const BOUND: usize = 1024;
 
     const KINDS: [(PortErrorKind, &str); 3] = [
         (PortErrorKind::Unavailable, "unavailable"),
@@ -103,41 +121,82 @@ mod tests {
     #[test]
     fn every_kind_is_kept_and_written() {
         for (kind, text) in KINDS {
-            let error = PortError::new(kind, "write not permitted");
+            let error = PortError::new(kind, " write not permitted ");
             assert_eq!(
                 (error.kind(), error.detail()),
-                (kind, "write not permitted")
+                (kind, " write not permitted ")
             );
-            assert_eq!(error.to_string(), format!("{text}: write not permitted"));
+            assert_eq!(error.to_string(), format!("{text}:  write not permitted "));
             assert_eq!(PortError::new(kind, "").to_string(), text);
         }
     }
 
     #[test]
-    fn display_escapes_control_characters() {
-        let error = PortError::new(PortErrorKind::Refused, "it's \"no\"\r\n\u{1b}[2J");
-        assert_eq!(error.detail(), "it's \"no\"\r\n\u{1b}[2J");
-        assert_eq!(error.to_string(), "refused: it's \"no\"\\r\\n\\u{1b}[2J");
+    fn display_escapes_control_and_layout_characters() {
+        let raw =
+            "it's \"no\"\r\n\u{1b}[2J\t\u{7f}\u{85}\u{9b} \\n \u{2028}\u{202e} caf\u{e9}\u{2026}";
+        let error = PortError::new(PortErrorKind::Refused, raw);
+        assert_eq!(error.detail(), raw);
+        assert_eq!(
+            error.to_string(),
+            "refused: it's \"no\"\\r\\n\\u{1b}[2J\\t\\u{7f}\\u{85}\\u{9b} \\\\n \\u{2028}\\u{202e} caf\u{e9}\u{2026}"
+        );
+        let line_feed = PortError::new(PortErrorKind::Refused, "a\nb").to_string();
+        assert_ne!(
+            line_feed,
+            PortError::new(PortErrorKind::Refused, "a\\nb").to_string()
+        );
     }
 
     #[test]
     fn detail_is_kept_within_its_bound() {
-        let max = PortError::MAX_DETAIL_LEN;
-        let whole = "a".repeat(max);
-        assert_eq!(
-            PortError::new(PortErrorKind::Refused, &whole).detail(),
-            whole
-        );
-        for (kind, _) in KINDS {
-            let cut = PortError::new(kind, &format!("{whole}b"));
-            assert_eq!(cut.kind(), kind);
-            assert_eq!(cut.detail(), format!("{}\u{2026}", "a".repeat(max - 3)));
+        assert_eq!(PortError::MAX_DETAIL_LEN, BOUND);
+        for whole in [
+            "a".repeat(BOUND),
+            "\u{e9}".repeat(BOUND / 2),
+            format!("{}\u{2026}", "a".repeat(BOUND - 3)),
+        ] {
+            assert_eq!(
+                PortError::new(PortErrorKind::Refused, &whole).detail(),
+                whole
+            );
         }
-        // After `ab`, each UTF-8 character starts at an even byte offset.
-        let long = format!("ab{}", "\u{e9}".repeat(max));
-        let cut = PortError::new(PortErrorKind::Unavailable, &long);
-        assert_eq!(cut.detail().len(), max - 1);
-        assert!(cut.detail().ends_with('\u{2026}'));
-        assert!(long.starts_with(cut.detail().trim_end_matches('\u{2026}')));
+        for (kind, _) in KINDS {
+            let cut = PortError::new(kind, &format!("{}b", "a".repeat(BOUND)));
+            assert_eq!(cut.kind(), kind);
+            assert_eq!(cut.detail(), format!("{}\u{2026}", "a".repeat(BOUND - 3)));
+        }
+        // 1,025 bytes in 1,022 characters; the kept prefix stops before the four-byte character.
+        let multibyte = format!("{}\u{1f600}yyy", "x".repeat(BOUND - 6));
+        assert_eq!(
+            (multibyte.len(), multibyte.chars().count()),
+            (BOUND + 1, BOUND - 2)
+        );
+        let cut = PortError::new(PortErrorKind::Unavailable, &multibyte);
+        assert_eq!(cut.detail(), format!("{}\u{2026}", "x".repeat(BOUND - 6)));
+        // The 1,021-byte budget ends one byte into `\u{e9}`, two bytes into `\u{20ac}`, or right after `\u{e9}`.
+        for (head, c, tail, kept) in [
+            (BOUND - 4, "\u{e9}", "yyy", "x".repeat(BOUND - 4)),
+            (BOUND - 5, "\u{20ac}", "yyy", "x".repeat(BOUND - 5)),
+            (
+                BOUND - 5,
+                "\u{e9}",
+                "yyyy",
+                format!("{}\u{e9}", "x".repeat(BOUND - 5)),
+            ),
+        ] {
+            let input = format!("{}{c}{tail}", "x".repeat(head));
+            assert_eq!(input.len(), BOUND + 1);
+            let cut = PortError::new(PortErrorKind::Refused, &input);
+            assert_eq!(cut.detail(), format!("{kept}\u{2026}"));
+        }
+        // After the two-byte `ab` prefix, the 1,021-byte budget ends one byte into the 510th `\u{e9}`.
+        let long = format!("ab{}", "\u{e9}".repeat(BOUND));
+        assert_eq!(long.len(), 2 * BOUND + 2);
+        let cut = PortError::new(PortErrorKind::OutcomeUnknown, &long);
+        assert_eq!(
+            cut.detail(),
+            format!("ab{}\u{2026}", "\u{e9}".repeat((BOUND - 6) / 2))
+        );
     }
 }

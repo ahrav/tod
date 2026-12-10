@@ -27,11 +27,12 @@ enum Mark {
     },
 }
 
-/// The operation id of `request` for `task`, from the compartment and the `serves` value of the task's
-/// stored record, so the id holds across attempts, workers and wordings.
+/// The operation id of `request` for `task`, from the compartment, the id and the `serves` value of the
+/// task's stored record, so the id holds across attempts, workers and wordings.
 pub(crate) fn operation_id(task: &Task, request: &EffectRequest) -> OperationId {
     OperationId::derive(
         task.compartment,
+        task.id,
         task.serves,
         &request.kind,
         &request.destination,

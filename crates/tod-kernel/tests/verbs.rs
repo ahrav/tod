@@ -1041,6 +1041,7 @@ fn a_token_that_no_claim_granted_is_refused() {
     );
     let id = OperationId::derive(
         CompartmentId::of(rig.scope),
+        task,
         Serves::Goal,
         &EffectKind::new("label").unwrap(),
         &tracker(),
