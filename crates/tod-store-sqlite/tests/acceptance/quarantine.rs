@@ -35,8 +35,7 @@ const CORRUPT: i32 = 11;
 const CROWD: u128 = 400;
 
 fn clock() -> HostClock {
-    let next = Arc::new(AtomicU64::new(AT + 1_000_000));
-    Arc::new(move || Timestamp::from_millis(next.fetch_add(1, Ordering::Relaxed)))
+    harness::stepped(AT + 1_000_000)
 }
 
 /// Records minted from the seed and a counter, so a child rebuilds the record a parent names by its number.
@@ -90,22 +89,12 @@ impl Probe {
     fn open(dir: &Path, setup: impl FnOnce(&Connection)) -> (SqliteStore, Self) {
         let mut connection = Connection::open(dir.join(FILE_NAME)).expect("the case's connection");
         setup(&connection);
-        let (armed, operations) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicU64::new(0)),
-        );
+        let armed = Arc::new(AtomicBool::new(false));
         let hook = Arc::clone(&armed);
         connection
             .commit_hook(Some(move || hook.swap(false, Ordering::SeqCst)))
             .expect("install the commit hook");
-        let counter = Arc::clone(&operations);
-        let count = move || {
-            counter.fetch_add(1, Ordering::Relaxed);
-            false
-        };
-        connection
-            .progress_handler(1, Some(count))
-            .expect("install the progress handler");
+        let operations = harness::count_operations(&mut connection);
         let store = SqliteStore::from_connection(connection, clock()).expect("a handle");
         (store, Self { armed, operations })
     }
@@ -255,7 +244,7 @@ fn after_fault(
     );
     assert_eq!(
         child.line("the child's commit"),
-        "committed true",
+        "committed true None",
         "a child process commits"
     );
     child.finish("the child's commit");
@@ -297,10 +286,9 @@ fn child(role: &str, seed: u64) {
     let dir = harness::case_path(CASE, seed).join(dir);
     let record = Mint::new(seed).subject(number.parse().expect("a record number"));
     let store = SqliteStore::open(&dir, clock()).expect("the child opens the store");
-    let landed = store
-        .commit(Transaction::new().put(record, Expect::Absent))
-        .is_ok();
-    harness::report(&format!("committed {landed}"));
+    let landed = store.commit(Transaction::new().put(record, Expect::Absent));
+    let fault = store.fault().map(|fault| fault.to_string());
+    harness::report(&format!("committed {} {fault:?}", landed.is_ok()));
 }
 
 /// The whole schedule, drawn before the first write: the refused commits after each fault, and the damaged
@@ -439,7 +427,9 @@ fn damage_a_leaf(model: &mut Model, pick: usize) {
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .expect("the page size");
     drop(connection);
-    let page = leaves[1 + pick % (leaves.len() - 3)];
+    // The last three leaves stay whole, so the appends after the fault meet no damaged sibling.
+    let index = 1 + pick % (leaves.len() - 4);
+    let page = leaves[index];
     let offset = u64::try_from((page - 1) * size).expect("a page offset");
     let zeros = vec![0; usize::try_from(size).expect("a page size")];
     let file = OpenOptions::new()
