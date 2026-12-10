@@ -1179,7 +1179,12 @@ provider's own marker.
   `PartMismatch`), each with the part's index from 0 in the whole prompt; last the length and the whole hash
   (`LengthMismatch`, `PromptHashMismatch`). Past `total_len` it reads and sums the remaining parts, so a later
   part's refusal still comes first and the length refusal states the whole sum, and it holds no more of their
-  bytes. It returns the bytes and the byte offset of each breakpoint only when every check passed. Recording and
+  bytes. It reserves room for the prompt's bytes and offsets fallibly: a reservation that fails releases them in
+  the same way, and a rebuild whose parts and length all pass then refuses as `TraceError::PromptTooLarge`, an
+  appended variant, before the whole hash. Recording holds one part at a time and applies no such limit, so a
+  small manifest that repeats a large blob records and its rebuild can be refused so; the refusal replaces an
+  abort of the process, detects only a failed reservation, and sets no prompt bound. It returns the bytes and the
+  byte offset of each breakpoint only when every check passed. Recording and
   rebuilding share one read of a part, so both see only the entry's compartment. The checks prove the references
   consistent inside that compartment and authorize no reader: the host decides who reads a prompt, and the
   gate's read check in front of a rebuild is a later unit's.

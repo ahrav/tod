@@ -32,6 +32,8 @@ impl Kernel {
     /// `total_len`; it trusts `prompt_hash`, which each rebuild proves. Then it records the manifest's bytes as
     /// `record_trace` does, with the label `request`. Like `record_trace` it is a trusted host operation with no
     /// fence: the part checks prove the references consistent in the context's compartment and authorize no one.
+    /// It holds one part at a time, so a request it records can still be refused at rebuild as
+    /// `TraceError::PromptTooLarge`.
     pub fn record_model_request(
         &self,
         context: &TraceContext,
@@ -53,7 +55,8 @@ impl Kernel {
     /// the recorded prompt's, and the breakpoint offsets match the recorded ones while the request entry, each
     /// referenced event's `payload_hash` and compartment and each referenced trace entry's `payload_ref` and
     /// compartment stay as they were committed; the length and the whole hash prove the bytes, not the boundaries
-    /// between parts.
+    /// between parts. A prompt whose bytes it cannot reserve room for is `TraceError::PromptTooLarge`, after every
+    /// part and the length are checked.
     pub fn rebuild_prompt(&self, trace: TraceId) -> Result<Prompt, KernelError> {
         Ok(self.rebuild(trace)?)
     }
