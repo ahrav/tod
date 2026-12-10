@@ -573,6 +573,16 @@ recovery that the caller ran before adoption still stands, and so does a cached 
 authorizer ignores the reset; the write oracle of the tests counts the reset as a setting, since it writes
 nothing to the file.
 
+`open` states its precondition on writable files. Its rustdoc now says what `from_connection`'s says: the
+caller gives a store whose files the engine can write. `open` reads the owner's write bit of each engine file
+and the main file's access, so a store whose log or index is read-only for a cause the owner bit does not
+show (an immutable attribute, a read-only mount) opens, since the engine opens such a file read-only, and the
+engine refuses the handle's first write. The earlier entry's refusals of an engine file without the owner's
+write bit and of a handle the engine opened read-only stand; they cover what the mode bits and the main file
+show. `open` runs no probe write for the rest, since a probe at open writes to a store that a caller may
+have opened only to read. The handle of this unit makes no write after `open`, so no test of this unit
+shows that first write refused; the record store's commit, a later unit, is the first such write.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

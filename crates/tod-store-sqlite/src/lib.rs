@@ -153,6 +153,11 @@ impl SqliteStore {
     /// `dir`: `open` checks the database and sidecar paths by name, and the engine resolves those names again
     /// when opening the files.
     ///
+    /// The caller gives a store whose files the engine can write, as for `from_connection`: `open` reads the
+    /// owner's write bit of each engine file and the main file's access. A store whose log or index is
+    /// read-only for a cause the owner bit does not show (an immutable attribute, a read-only mount) opens, since
+    /// the engine opens such a file read-only, and the engine refuses the handle's first write.
+    ///
     /// # Errors
     ///
     /// `open` returns the first error in the order listed, then the errors of `from_connection`.
@@ -221,7 +226,9 @@ impl SqliteStore {
     /// checks read the connection at adoption. The `synchronous` readback covers this connection, and on a
     /// shared cache a peer can lower the pager's sync level while the readback still reports `FULL`. The
     /// locking check reads the pager's mode, which a VFS that locks the file itself (`unix-excl`) leaves
-    /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable.
+    /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable:
+    /// a store whose log or index is read-only for a cause the owner bit does not show (an immutable attribute, a
+    /// read-only mount) opens, and the engine refuses the handle's first write.
     /// A recovery that the caller ran before adoption stands, and so does a cached schema where the caller's
     /// authorizer ignores the reset. The journal-mode check judges
     /// the mode the engine opened the file in: a rollback-mode file beside a non-empty log opens in
