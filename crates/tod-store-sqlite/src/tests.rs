@@ -1742,6 +1742,8 @@ mod adapter {
             .expect("list the store directory")
             .map(|entry| {
                 let entry = entry.expect("an entry");
+                let kind = entry.file_type().expect("an entry's own type");
+                assert!(kind.is_file(), "{:?} is a regular file", entry.file_name());
                 (
                     entry.file_name(),
                     std::fs::read(entry.path()).expect("read an entry"),
