@@ -118,23 +118,28 @@ native value is refused by a constructor, whether over its bound, empty or outsi
 to a valid value. A delivery that arrives without a key of its own has no native key to map: the intake
 adapter takes its key from a value the source gives that one delivery on every read, or fails the read and
 leaves the position and the acknowledgement where they stand, so two keyless deliveries never share a
-`DeliveryId`. The mapping keeps distinct native values of one source distinct, a mapped value never equals a
-literal value or another mapped one, and the same native value gives the same value on every read, after a
-restart and on every worker, so a repeated delivery reproduces its `DeliveryId`. A destination adapter uses the
-same mapping for delivery and lookup. The adapter never truncates, since a cut would merge distinct deliveries
-under `DeliveryId` dedupe. An intake adapter that cannot represent a delivery fails the read: it never skips the
-delivery or reports a position past it. The mapping itself is the adapter ticket's to choose. Two types join the ticket's
-list: `DeliveryKey`, the source's own key that `DeliveryId` pairs with its `SourceId`, and `Locator`, the pointer
-half of `PayloadRef`.
+`DeliveryId`. A key that the intake adapter takes for a delivery that carries none stands in the subset of valid
+keys that "Adapter mappings reserve a separate namespace" reserves for mappings, and it never equals a literal key,
+a mapped key or another delivery's taken key of its source, so `DeliveryId` dedupe never drops a distinct
+delivery; the first intake adapter's ticket shows this by a test. The mapping keeps distinct native values of one
+source distinct, a mapped value never equals a literal value or another mapped one, and the same native value
+gives the same value on every read, after a restart and on every worker, so a repeated delivery reproduces its
+`DeliveryId`. A destination adapter uses the same mapping for delivery and lookup. The adapter never truncates,
+since a cut would merge distinct deliveries under `DeliveryId` dedupe. An intake adapter that cannot represent a
+delivery fails the read: it never skips the delivery or reports a position past it. The mapping itself is the
+adapter ticket's to choose. Two types join the ticket's list: `DeliveryKey`, the source's own key that `DeliveryId`
+pairs with its `SourceId`, and `Locator`, the pointer half of `PayloadRef`.
 
 ### Adapter mappings reserve a separate namespace
 
 This qualifies the mapping rule in "Labels are short lowercase names; text types are opaque bounded text".
 An adapter that maps native values reserves a subset of valid outputs for mappings. It encodes literals in
 that subset too, so a native delivery key equal to the mapped form of a longer key still gets a distinct
-`DeliveryId`. The mapping must be stable across workers and restarts and one-to-one over the supported native
-values. If the adapter cannot meet those conditions within the bound, it fails the read without advancing
-or acknowledging the cursor.
+`DeliveryId`. A key that an intake adapter takes for a delivery that carries none stands in that subset as well,
+and it never equals a literal key, a mapped key or another delivery's taken key of its source, so dedupe can never
+drop a distinct delivery. The first intake adapter's ticket shows this by a test. The mapping must be stable
+across workers and restarts and one-to-one over the supported native values. If the adapter cannot meet those
+conditions within the bound, it fails the read without advancing or acknowledging the cursor.
 
 ### The state enums stay closed
 
@@ -173,21 +178,19 @@ gives every action a new id, and a resend under it would bypass the destination'
 
 ### Admission reuses stored operation ids across encoding versions
 
-This extends the cutover rule in "The operation id hashes four inputs and nothing else". A writer's guard set is
-every encoding version that a writer that is not fenced can admit under, whether or not that version holds an
-operation yet. A version joins the guard set of every writer that is not fenced before any writer makes it active,
-and it stays in every guard set while a writer that admits under it can run, so a guard set never shrinks on a
-rollback. A writer whose guard set lacks a version is fenced before that version becomes active, so a commit built
-from a lookup taken before the activation fails its fence. Before admitting a request, a writer resolves the inputs
-against every version of its guard set and every encoding version with retained operations. A match uses the
-stored id, including for a confirmed operation. Only an absent action gets an id in the writer's active encoding,
-and the commit that admits it settles the absence: it puts that id under `Expect::Absent` and carries a
-`Check(key, Absent)` guard on the action's id under every other version of its guard set. Two writers with
-different active encodings, during a forward cutover or a rollback, therefore cannot both admit the action: each
-commit checks the key that the other puts, so the later of the two returns `Conflict`. A writer whose commit
-returns `Conflict` resolves the inputs again and uses the stored id. The rule holds on every path that creates an
-operation, `request_effect` and `commit_step` alike. The cutover fences writers that cannot perform this lookup,
-including on rollback. Otherwise a repeat of a confirmed action could reach the destination under a second id.
+One logical action keeps one stored operation id across every encoding version of the id, on both paths that
+create an operation, a request and a delegated task, and in both directions of a version change, an upgrade and a
+rollback. Admission under any encoding version first looks for a stored operation of the same action under every
+retained encoding version and reuses its id where it finds one, a confirmed operation included; only an action
+with no stored operation takes an id in the admitting version. Two stored ids for one action must be impossible by
+the store's own records, since a repeat under a second id would pass the destination's dedupe. The ticket that
+builds a second encoding states how: what excludes overlapping admissions of one action under two versions, what a
+writer fence is beyond the lease of one task, and which id an admission takes should two stored ids of one action
+ever be found. Until that ticket, the workspace holds one encoding version, version 1, and nothing here builds a
+second. An earlier form of this entry held a cutover procedure, a guard set of versions with a writer fence and a
+drain, and review withdrew it for three gaps: a commit prepared before a version joined its writer's guard set
+landed unguarded, the store's fence holds one task's lease and never a writer, and nothing said which id the next
+request takes where two stored ids of one action are found.
 
 ### A goal-serving task's operation id takes the task's id
 
@@ -788,11 +791,16 @@ A worker's entropy stream is a function of the seed and the ordinal of its `work
 any value built from one `new` (the first worker is ordinal 0) seeds SplitMix64 with `seed + n * S` modulo
 2^64, where `S` is SplitMix64's increment `g` times 2^32. The `j`-th state of stream `n` is then
 `seed + g * (n * 2^32 + j)`; `g` is odd, so multiplying by it is a bijection modulo 2^64, and two streams never
-share a state while each takes fewer than 2^32 steps (2^31 draws) and fewer than 2^32 calls of `worker()` have
-been made on the family, dropped workers counted. Past either bound two streams can meet; neither is checked,
-since reaching one takes 2^31 draws on one worker or 2^32 store handles. SplitMix64's
-output is a bijection of its state, and a minted id keeps the low 80 bits of a draw, the draw's second output
-whole among them, so two workers that mint in one millisecond mint different ids within those bounds, for
+share an output state while each takes at most 2^32 steps (2^31 draws) and the ordinal stays below 2^32, that
+is while fewer than 2^32 calls of `worker()` have been made on the family, dropped workers counted. Both bounds
+are checked, each with checked arithmetic on a count held beside the state it guards. A worker's stream counts
+its draws beside its SplitMix64 state, and the draw past the 2^31-th panics with a message that names the bound,
+since it would repeat the next worker's first draw. The family's shared ordinal counter refuses to pass
+2^32 - 1, and the 2^32-th call of `worker()` panics with a message that names the bound, since ordinal 2^32
+would reuse the family's seed. These are in-memory fixtures for tests and the simulation, and neither
+`Entropy::next_u128` nor `worker()` has an error to return, so each bound stops the caller at the call that
+passes it. SplitMix64's output is a bijection of its state, and a minted id keeps the low 80 bits of a draw,
+the draw's second output whole among them, so two workers that mint in one millisecond mint different ids, for
 certain. The wiring names the increment as `SPLIT_MIX_INCREMENT`, a copy of the one `InMemoryEntropy` adds, and a
 unit test ties the two: a seed two increments ahead gives the second draw of the first seed. A second test pins
 the seed formula with the stride written out, for seeds 7 and `u64::MAX`, a worker's worker among them. The
