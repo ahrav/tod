@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
@@ -406,6 +407,9 @@ fn health_tells_a_checked_quiet_source_from_a_stale_or_unreadable_one() {
     // reads `Unreadable`.
     store.advance(1);
     assert_eq!(state(&rig), HealthState::Unreadable);
+    // Once the failed read is older than the bound too, the source reads `Stale`.
+    store.advance(STALE_AFTER_MS);
+    assert_eq!(state(&rig), HealthState::Stale);
     let taken = rig.kernel.intake(source, 4).unwrap();
     assert_eq!(
         (taken.stored.len(), taken.duplicates),
@@ -579,7 +583,13 @@ fn publish_is_judged_by_the_current_scopes_before_any_send() {
         Ok(OperationState::Confirmed),
         "a restored grant publishes"
     );
-    assert_eq!(rig.ports.destination().writes(&tracker()).len(), 1);
+    let writes = rig.ports.destination().writes(&tracker());
+    let held: Vec<_> = writes
+        .iter()
+        .map(|write| (write.operation_id(), write.payload()))
+        .collect();
+    assert_eq!(held, vec![(operation, &b"body"[..])]);
+    assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
 }
 
 /// A step that runs inside another port call, so a test places a peer's write between a verb's reads and its
@@ -697,12 +707,13 @@ fn an_unreached_destination_keeps_the_mark_and_a_refusal_stores_failed() {
     );
 }
 
-/// A store handle over the rig's records that runs a queued hook before each commit, last first, and after
-/// the first `get` of a named key, so a peer's write lands between a verb's reads and its commit.
+/// A store handle over the rig's records that runs a queued hook before each commit and each scan, last first,
+/// and after the first `get` of a named key, so a peer's write lands between a verb's reads and its commit.
 struct Hooked {
     inner: tod_core::ports::record_store::InMemoryRecordStore,
     before_commit: Mutex<Vec<Hook>>,
     after_get: Mutex<Vec<(Key, Hook)>>,
+    before_scan: Mutex<Vec<Hook>>,
 }
 
 impl Hooked {
@@ -711,11 +722,16 @@ impl Hooked {
             inner: rig.ports.record_store().worker(),
             before_commit: Mutex::new(vec![]),
             after_get: Mutex::new(vec![]),
+            before_scan: Mutex::new(vec![]),
         })
     }
 
     fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
         locked(&self.before_commit).push(Box::new(hook));
+    }
+
+    fn before_scan(&self, hook: impl FnOnce() + Send + 'static) {
+        locked(&self.before_scan).push(Box::new(hook));
     }
 
     fn after_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
@@ -742,6 +758,10 @@ impl RecordStore for Hooked {
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        let hook = locked(&self.before_scan).pop();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.inner.scan(kind)
     }
 
@@ -1325,6 +1345,10 @@ fn a_settlement_refuses_another_correlation_another_task_and_an_absent_event() {
             .with_task(other.task),
     );
     let missing = EventId::mint(rig.at(), rig.draw()).unwrap();
+    let offered = (
+        rig.row(&Key::Event(elsewhere)),
+        rig.row(&Key::Event(theirs)),
+    );
     let cases = [
         (elsewhere, Err(KernelError::NotCorrelated)),
         (theirs, Err(KernelError::WrongTask)),
@@ -1343,8 +1367,14 @@ fn a_settlement_refuses_another_correlation_another_task_and_an_absent_event() {
             (wait.clone(), task.clone())
         );
     }
-    assert_eq!(rig.event_status(elsewhere), EventStatus::Pending);
-    assert_eq!(rig.event_status(theirs), EventStatus::Pending);
+    let after = (
+        rig.row(&Key::Event(elsewhere)),
+        rig.row(&Key::Event(theirs)),
+    );
+    assert_eq!(
+        after, offered,
+        "the offered events and their versions stand"
+    );
     assert_eq!(rig.ports.record_store().get(&Key::Event(missing)), Ok(None));
 }
 
@@ -1627,24 +1657,19 @@ fn a_cancel_settles_every_open_wait_of_its_task_in_batches_and_no_other() {
     );
 }
 
-/// An intake over the rig's shared one that returns at most `page` deliveries a read, runs a queued hook when
-/// a read returns, and advances the store clock by `skew` inside each read.
+/// An intake over the rig's shared one that returns at most `page` deliveries a read and advances the store
+/// clock by `skew` inside each read.
 struct Paged {
     inner: Arc<dyn Intake>,
     page: usize,
     store: tod_core::ports::record_store::InMemoryRecordStore,
     skew: u64,
-    hooks: Mutex<Vec<Hook>>,
 }
 
 impl Intake for Paged {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
         let read = self.inner.read(source, after, max.min(self.page));
         self.store.advance(self.skew);
-        let hook = locked(&self.hooks).pop();
-        if let Some(hook) = hook {
-            hook();
-        }
         read
     }
 
@@ -1659,7 +1684,6 @@ fn paged(rig: &Rig, page: usize, skew: u64) -> (Arc<Paged>, Kernel) {
         page,
         store: rig.ports.record_store().worker(),
         skew,
-        hooks: Mutex::new(vec![]),
     });
     let mut ports: Ports = rig.ports.worker().ports();
     ports.intake = intake.clone();
@@ -1765,4 +1789,851 @@ fn health_reports_a_cursor_and_pending_events_of_one_state() {
         (health.position, health.pending, health.checked_at),
         (pushed, 1, Some(now))
     );
+}
+
+#[test]
+fn a_first_refusal_after_another_admitted_send_stores_unknown() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let paused = Scripted::over(&rig, vec![PortErrorKind::Refused]);
+    let holder = kernel_with(&rig, paused.clone());
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    let operation = holder.request_effect(&lease, effect).unwrap();
+    // The successor's send again is admitted and raises the version, and its call takes no effect.
+    let successor = kernel_with(&rig, Scripted::over(&rig, vec![PortErrorKind::Unavailable]));
+    let clock = rig.ports.record_store().worker();
+    let expiry = lease.expires_at;
+    locked(&paused.hooks).push(Box::new(move || {
+        clock.set(Timestamp::from_millis(expiry.as_millis() + 1));
+        let taken = successor.claim(lease.task).unwrap();
+        assert_eq!(
+            successor.dispatch(&taken, operation),
+            Err(KernelError::Unavailable)
+        );
+    }));
+    assert_eq!(
+        holder.dispatch(&lease, operation),
+        Ok(OperationState::Unknown)
+    );
+    assert_eq!(rig.operation(operation).state, OperationState::Unknown);
+    let receipt = Receipt::new("receipt-late").unwrap();
+    assert_eq!(
+        rig.kernel.record_receipt(operation, receipt),
+        Ok(OperationState::Confirmed)
+    );
+}
+
+#[test]
+fn a_finish_is_refused_while_an_operation_waits_for_its_send() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let effect = |body: &[u8]| {
+        EffectRequest::new(
+            EffectKind::new("comment").unwrap(),
+            tracker(),
+            body.to_vec(),
+        )
+    };
+    let finish = |effects| Step::new(vec![], vec![], effects, StepEnd::Finish);
+    let before = rig.row(&Key::Task(lease.task));
+    let refused = rig
+        .kernel
+        .commit_step(&lease, finish(vec![effect(b"in the finish")]));
+    assert_eq!(
+        refused,
+        Err(KernelError::IllegalTransition),
+        "its own new intent"
+    );
+    assert_eq!(rig.row(&Key::Task(lease.task)), before);
+    assert_eq!(
+        rig.ports
+            .record_store()
+            .scan(RecordKind::Operation)
+            .unwrap(),
+        vec![]
+    );
+    let operation = rig
+        .kernel
+        .request_effect(&lease, effect(b"earlier"))
+        .unwrap();
+    let refused = rig.kernel.commit_step(&lease, finish(vec![]));
+    assert_eq!(
+        refused,
+        Err(KernelError::IllegalTransition),
+        "an earlier intent"
+    );
+    assert_eq!(
+        rig.kernel.dispatch(&lease, operation),
+        Ok(OperationState::Confirmed)
+    );
+    // A repeat of the sent action is no new intent.
+    assert_eq!(
+        rig.kernel
+            .commit_step(&lease, finish(vec![effect(b"reworded")])),
+        Ok(())
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
+    // On a finished task the repeats answer from the store, and new work is refused.
+    let done = rig.row(&Key::Operation(operation));
+    assert_eq!(
+        rig.kernel.request_effect(&lease, effect(b"again")),
+        Ok(operation)
+    );
+    assert_eq!(rig.row(&Key::Operation(operation)), done);
+    let send = rig.ports.destination().sends(&tracker());
+    assert_eq!(
+        rig.kernel.dispatch(&lease, operation),
+        Ok(OperationState::Confirmed)
+    );
+    assert_eq!(
+        rig.ports.destination().sends(&tracker()),
+        send,
+        "no new send"
+    );
+}
+
+#[test]
+fn a_repeated_registration_answers_from_the_store_on_a_parked_or_woken_task() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    let request = || wait_on(correlation, START + 50);
+    let park = Step::new(vec![], vec![request()], vec![], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&lease, park), Ok(()));
+    let wait = rig.row(&Key::Wait(correlation));
+    assert_eq!(
+        rig.kernel.register_wait(&lease, request()),
+        Ok(WaitState::Open),
+        "parked"
+    );
+    let fresh = rig.correlation();
+    let refused = rig.kernel.register_wait(&lease, wait_on(fresh, START + 50));
+    assert_eq!(refused, Err(KernelError::IllegalTransition));
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    let timeout = rig.kernel.settle_wait(correlation, Settlement::Timeout);
+    assert_eq!(timeout, Ok(SettleOutcome::Settled));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Pending);
+    let settled = rig.row(&Key::Wait(correlation));
+    assert_ne!(settled, wait);
+    assert_eq!(
+        rig.kernel.register_wait(&lease, request()),
+        Ok(WaitState::TimedOut),
+        "woken"
+    );
+    assert_eq!(rig.row(&Key::Wait(correlation)), settled);
+    assert_eq!(rig.ports.record_store().get(&Key::Wait(fresh)), Ok(None));
+    // The holder's own claim of its woken task is granted at once with a raised token.
+    let again = rig.kernel.claim(lease.task).unwrap();
+    assert!(again.token > lease.token);
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+}
+
+#[test]
+fn a_finish_between_the_read_and_the_commit_refuses_a_new_wait_and_a_new_intent() {
+    for intent in [false, true] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let store = Hooked::over(&rig);
+        let kernel = kernel_on(&rig, store.clone());
+        let (finisher, held) = (rig.other_worker(), lease.clone());
+        store.before_commit(move || {
+            let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+            assert_eq!(finisher.commit_step(&held, finish), Ok(()));
+        });
+        let refused = if intent {
+            let effect = EffectRequest::new(
+                EffectKind::new("comment").unwrap(),
+                tracker(),
+                b"x".to_vec(),
+            );
+            kernel.request_effect(&lease, effect).map(|_| ())
+        } else {
+            kernel
+                .register_wait(&lease, wait_on(rig.correlation(), START + 50))
+                .map(|_| ())
+        };
+        assert_eq!(
+            refused,
+            Err(KernelError::IllegalTransition),
+            "intent: {intent}"
+        );
+        assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
+        assert_eq!(
+            rig.ports.record_store().scan(RecordKind::Wait).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            rig.ports
+                .record_store()
+                .scan(RecordKind::Operation)
+                .unwrap(),
+            vec![]
+        );
+    }
+}
+
+/// A task under `child`, whose parent is the rig's root scope, with an intended comment, the kernel over a
+/// hooked store and a scripted destination, and the lease.
+fn child_task(
+    rig: &Rig,
+    child: ScopeId,
+) -> (Lease, OperationId, Arc<Hooked>, Arc<Scripted>, Kernel) {
+    let task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    rig.put(Record::Task(Task::new(
+        task,
+        Serves::Goal,
+        child,
+        compartment,
+        rig.at(),
+    )));
+    let lease = rig.kernel.claim(task).unwrap();
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let (store, destination) = (Hooked::over(rig), Scripted::over(rig, vec![]));
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    ports.destination = destination.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    (lease, operation, store, destination, kernel)
+}
+
+/// A scope record of the rig whose publish set is empty.
+fn mute(rig: &Rig, id: ScopeId, parent: Option<ScopeId>) -> Scope {
+    let mut scope = rig.scope_record(id, parent, &[rig.scope]);
+    scope.authority = Authority::empty().with_read(CompartmentId::of(rig.scope));
+    scope
+}
+
+#[test]
+fn a_dispatch_judges_one_state_of_the_chain_before_a_lookup_or_a_denial() {
+    for held in [false, true] {
+        let rig = Rig::new();
+        let child = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        rig.put(Record::Scope(rig.scope_record(
+            child,
+            Some(rig.scope),
+            &[rig.scope],
+        )));
+        let (lease, operation, store, destination, kernel) = child_task(&rig, child);
+        // The first send leaves the operation dispatched, with its write held or not.
+        if held {
+            dispatched_with_write(&rig, &lease, operation);
+        } else {
+            let marking = kernel_with(&rig, Scripted::over(&rig, vec![PortErrorKind::Unavailable]));
+            assert_eq!(
+                marking.dispatch(&lease, operation),
+                Err(KernelError::Unavailable)
+            );
+        }
+        rig.put(Record::Scope(mute(&rig, rig.scope, None)));
+        let marked = rig.row(&Key::Operation(operation));
+        // Between the child's load and the root's, one commit takes the child's grant and restores the root's.
+        let (narrowed, widened) = (
+            mute(&rig, child, Some(rig.scope)),
+            rig.scope_record(rig.scope, None, &[rig.scope]),
+        );
+        let peer = rig.ports.record_store().worker();
+        let scope = rig.scope;
+        store.after_get(Key::Scope(child), move || {
+            let version = |key: &Key| Expect::Version(peer.get(key).unwrap().unwrap().version());
+            let swap = Transaction::new()
+                .put(Record::Scope(narrowed), version(&Key::Scope(child)))
+                .put(Record::Scope(widened), version(&Key::Scope(scope)));
+            assert_eq!(peer.commit(swap), Ok(()));
+        });
+        let denied = KernelError::Denied(DenialKind::Publish);
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Err(denied),
+            "held: {held}"
+        );
+        assert_eq!(rig.row(&Key::Operation(operation)), marked);
+        assert_eq!(destination.calls(), vec![], "no lookup and no send");
+    }
+}
+
+/// A crash after the mark and the send leaves `operation` dispatched with its write held: the dispatching
+/// handle applies the mark's commit and refuses the outcome's.
+fn dispatched_with_write(rig: &Rig, lease: &Lease, operation: OperationId) {
+    let crashing = rig.ports.worker();
+    crashing.record_store().kill_after(1);
+    let kernel = Kernel::new(
+        crashing.ports(),
+        WorkerId::mint(rig.at(), rig.draw()).unwrap(),
+    );
+    assert_eq!(
+        kernel.dispatch(lease, operation),
+        Err(KernelError::Unavailable)
+    );
+    assert_eq!(rig.operation(operation).state, OperationState::Dispatched);
+    assert_eq!(rig.ports.destination().writes(&tracker()).len(), 1);
+}
+
+#[test]
+fn a_denial_on_a_mixed_view_reads_again_and_admits_what_each_state_grants() {
+    let rig = Rig::new();
+    let (root, at) = (rig.scope, rig.at());
+    let (left, right, child) = (
+        ScopeId::mint(at, rig.draw()).unwrap(),
+        ScopeId::mint(at, rig.draw()).unwrap(),
+        ScopeId::mint(at, rig.draw()).unwrap(),
+    );
+    let reset = || {
+        for parent in [left, right] {
+            rig.put(Record::Scope(rig.scope_record(parent, Some(root), &[root])));
+        }
+        rig.put(Record::Scope(rig.scope_record(child, Some(left), &[root])));
+    };
+    reset();
+    let (lease, operation, store, destination, kernel) = child_task(&rig, child);
+    let target = rig.note(vec![]);
+    // Between the child's load and its parent's, the child moves to the right parent and the left one loses
+    // both grants: each committed state grants the read and the send.
+    let swap = || {
+        let moved = rig.scope_record(child, Some(right), &[root]);
+        let emptied = Scope {
+            authority: Authority::empty(),
+            ..rig.scope_record(left, Some(root), &[])
+        };
+        let peer = rig.ports.record_store().worker();
+        store.after_get(Key::Scope(child), move || {
+            let version = |key: &Key| Expect::Version(peer.get(key).unwrap().unwrap().version());
+            let swap = Transaction::new()
+                .put(Record::Scope(moved), version(&Key::Scope(child)))
+                .put(Record::Scope(emptied), version(&Key::Scope(left)));
+            assert_eq!(peer.commit(swap), Ok(()));
+        });
+    };
+    swap();
+    let stored = rig.row(&target).into_record();
+    assert_eq!(kernel.read(lease.task, &target), Ok(stored));
+    reset();
+    swap();
+    assert_eq!(
+        kernel.dispatch(&lease, operation),
+        Ok(OperationState::Confirmed)
+    );
+    let calls = destination.calls();
+    assert_eq!(calls.len(), 1, "one send: {calls:?}");
+}
+
+#[test]
+fn a_held_write_confirms_by_lookup_and_a_missing_one_stays_unknown() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let request = |kind: &str| {
+        let effect = EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), kind.into());
+        rig.kernel.request_effect(&lease, effect).unwrap()
+    };
+    let held = request("comment");
+    dispatched_with_write(&rig, &lease, held);
+    assert_eq!(rig.operation(held).receipt, None);
+    let counting = Scripted::over(&rig, vec![]);
+    let kernel = kernel_with(&rig, counting.clone());
+    assert_eq!(kernel.dispatch(&lease, held), Ok(OperationState::Confirmed));
+    assert_eq!(
+        counting.calls(),
+        vec![("lookup", held, vec![])],
+        "a lookup and no send"
+    );
+    assert_eq!(rig.ports.destination().sends(&tracker()), vec![held]);
+    let writes = rig.ports.destination().writes(&tracker());
+    assert_eq!(
+        rig.operation(held).receipt.as_ref(),
+        Some(writes[0].receipt())
+    );
+    // A dropped request leaves no write, and reconcile leaves the unknown outcome as it stands.
+    let dropped = request("label");
+    rig.ports.destination().drop_next_request();
+    assert_eq!(
+        rig.kernel.dispatch(&lease, dropped),
+        Ok(OperationState::Unknown)
+    );
+    let unknown = rig.row(&Key::Operation(dropped));
+    let sends = rig.ports.destination().sends(&tracker());
+    assert_eq!(rig.kernel.reconcile(dropped), Ok(OperationState::Unknown));
+    assert_eq!(rig.row(&Key::Operation(dropped)), unknown);
+    assert_eq!(
+        rig.ports.destination().sends(&tracker()),
+        sends,
+        "reconcile never sends"
+    );
+    // A send again refused after an unreached one rests in `Unknown` with no write.
+    let retried = request("assign");
+    let failing = Scripted::over(
+        &rig,
+        vec![PortErrorKind::Refused, PortErrorKind::Unavailable],
+    );
+    let kernel = kernel_with(&rig, failing);
+    assert_eq!(
+        kernel.dispatch(&lease, retried),
+        Err(KernelError::Unavailable)
+    );
+    assert_eq!(
+        kernel.dispatch(&lease, retried),
+        Ok(OperationState::Unknown)
+    );
+    assert_eq!(
+        kernel.dispatch(&lease, retried),
+        Err(KernelError::OutcomeUnknown)
+    );
+    assert_eq!(rig.kernel.reconcile(retried), Ok(OperationState::Unknown));
+    let held_ids: Vec<_> = rig
+        .ports
+        .destination()
+        .writes(&tracker())
+        .iter()
+        .map(|write| write.operation_id())
+        .collect();
+    assert_eq!(
+        held_ids,
+        vec![held],
+        "no write for the dropped or the refused operation"
+    );
+}
+
+#[test]
+fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    rig.ports.destination().lose_next_response();
+    assert_eq!(
+        rig.kernel.dispatch(&lease, operation),
+        Ok(OperationState::Unknown)
+    );
+    assert_eq!(rig.operation(operation).receipt, None);
+    let receipt = rig.ports.destination().writes(&tracker())[0]
+        .receipt()
+        .clone();
+    assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
+    let recorded = rig.kernel.record_receipt(operation, receipt.clone());
+    assert_eq!(recorded, Ok(OperationState::Confirmed));
+    let confirmed = rig.row(&Key::Operation(operation));
+    assert_eq!(rig.operation(operation).receipt, Some(receipt.clone()));
+    assert_eq!(
+        rig.kernel.record_receipt(operation, receipt),
+        Ok(OperationState::Confirmed)
+    );
+    assert_eq!(rig.row(&Key::Operation(operation)), confirmed);
+}
+
+#[test]
+fn an_outcome_that_meets_a_stored_receipt_keeps_the_receipt_and_its_version() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let store = Hooked::over(&rig);
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    rig.ports.destination().lose_next_response();
+    // The mark commits first; the peer records the held write's receipt just before the outcome's commit.
+    let (peer, destination) = (rig.other_worker(), rig.ports.ports().destination);
+    let kept = Arc::new(Mutex::new(None));
+    let row = kept.clone();
+    let reader = rig.ports.record_store().worker();
+    store.before_commit(move || {
+        let stored = reader.get(&Key::Operation(operation)).unwrap().unwrap();
+        let Record::Operation(sent) = stored.into_record() else {
+            panic!("an operation")
+        };
+        let receipt = destination.lookup(&sent).unwrap().unwrap();
+        assert_eq!(
+            peer.record_receipt(operation, receipt),
+            Ok(OperationState::Confirmed)
+        );
+        *locked(&row) = reader.get(&Key::Operation(operation)).unwrap();
+    });
+    store.before_commit(|| {});
+    assert_eq!(
+        kernel.dispatch(&lease, operation),
+        Ok(OperationState::Confirmed)
+    );
+    let after = rig
+        .ports
+        .record_store()
+        .get(&Key::Operation(operation))
+        .unwrap();
+    assert_eq!(after, *locked(&kept), "the peer's row and version stand");
+    let held = rig.ports.destination().writes(&tracker())[0]
+        .receipt()
+        .clone();
+    assert_eq!(rig.operation(operation).receipt, Some(held));
+}
+
+#[test]
+fn each_scope_of_a_three_scope_chain_can_deny_a_send() {
+    let rig = Rig::new();
+    let (root, at) = (rig.scope, rig.at());
+    let (middle, leaf) = (
+        ScopeId::mint(at, rig.draw()).unwrap(),
+        ScopeId::mint(at, rig.draw()).unwrap(),
+    );
+    rig.put(Record::Scope(rig.scope_record(middle, Some(root), &[root])));
+    rig.put(Record::Scope(rig.scope_record(leaf, Some(middle), &[root])));
+    let (lease, operation, _, _, _) = child_task(&rig, leaf);
+    let denied = KernelError::Denied(DenialKind::Publish);
+    for (scope, parent) in [(leaf, Some(middle)), (middle, Some(root)), (root, None)] {
+        rig.put(Record::Scope(mute(&rig, scope, parent)));
+        assert_eq!(
+            rig.kernel.dispatch(&lease, operation),
+            Err(denied.clone()),
+            "{scope:?}"
+        );
+        assert_eq!(rig.operation(operation).state, OperationState::Intended);
+        assert_eq!(rig.ports.destination().sends(&tracker()), vec![]);
+        rig.put(Record::Scope(rig.scope_record(scope, parent, &[root])));
+    }
+    assert_eq!(
+        rig.kernel.dispatch(&lease, operation),
+        Ok(OperationState::Confirmed)
+    );
+    assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
+}
+
+#[test]
+fn intake_asks_each_page_for_no_more_than_the_budget_left() {
+    let rig = Rig::new();
+    let (_, kernel) = paged(&rig, 2, 0);
+    let source = &rig.source;
+    let positions: Vec<_> = ["a", "b", "c", "d", "e"]
+        .into_iter()
+        .map(|key| rig.ports.intake().push(source, arrival(key)))
+        .collect();
+    let taken = kernel.intake(source, 3).unwrap();
+    assert_eq!((taken.stored.len(), taken.position), (3, positions[2]));
+    assert_eq!(rig.ports.intake().acked(source), positions[2]);
+    let rest = kernel.intake(source, 8).unwrap();
+    assert_eq!((rest.stored.len(), rest.position), (2, positions[4]));
+}
+
+#[test]
+fn a_parked_task_still_sends_the_intent_of_its_park() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    let waits = vec![wait_on(rig.correlation(), START + 50)];
+    let park = Step::new(vec![], waits, vec![effect.clone()], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&lease, park), Ok(()));
+    let refused = rig.kernel.request_effect(&lease, effect);
+    assert_eq!(
+        refused,
+        Err(KernelError::IllegalTransition),
+        "a parked task replaces no payload"
+    );
+    let stored = rig
+        .ports
+        .record_store()
+        .scan(RecordKind::Operation)
+        .unwrap();
+    let [row] = &stored[..] else {
+        panic!("one intent: {stored:?}")
+    };
+    let Record::Operation(intent) = row.record() else {
+        panic!("an operation")
+    };
+    assert_eq!(
+        rig.kernel.dispatch(&lease, intent.id),
+        Ok(OperationState::Confirmed)
+    );
+}
+
+#[test]
+fn a_failure_at_the_tick_of_a_check_is_stored_unless_another_handle_wrote_between() {
+    let rig = Rig::new();
+    let source = rig.source.clone();
+    assert!(rig.kernel.intake(&source, 8).is_ok());
+    rig.ports.intake().fail_next_reads(&source, 1);
+    assert_eq!(
+        rig.kernel.intake(&source, 8),
+        Err(KernelError::SourceUnreadable)
+    );
+    let health = rig.kernel.intake_health(&source).unwrap();
+    let now = rig.ports.record_store().now().unwrap();
+    let failed_at = health.last_failure.as_ref().map(|failure| failure.at());
+    assert_eq!(
+        (health.state, health.checked_at, failed_at),
+        (HealthState::Unreadable, Some(now), Some(now))
+    );
+    // With the clock held, a peer's good check and then a peer's failure land between a failed read and its
+    // commit; the peer's cursor row stands each time.
+    for peer_fails in [false, true] {
+        let store = Hooked::over(&rig);
+        let kernel = kernel_on(&rig, store.clone());
+        let (peer, checked) = (rig.other_worker(), source.clone());
+        let (reader, key) = (
+            rig.ports.record_store().worker(),
+            Key::SourceCursor(source.clone()),
+        );
+        let kept = Arc::new(Mutex::new(None));
+        let row = kept.clone();
+        store.before_commit(move || {
+            let _unasserted = peer.intake(&checked, 8);
+            *locked(&row) = reader.get(&key).unwrap();
+        });
+        rig.ports
+            .intake()
+            .fail_next_reads(&source, if peer_fails { 2 } else { 1 });
+        assert_eq!(
+            kernel.intake(&source, 8),
+            Err(KernelError::SourceUnreadable)
+        );
+        let cursor = rig
+            .ports
+            .record_store()
+            .get(&Key::SourceCursor(source.clone()))
+            .unwrap();
+        assert_eq!(cursor, *locked(&kept), "peer fails: {peer_fails}");
+        let state = if peer_fails {
+            HealthState::Unreadable
+        } else {
+            HealthState::Quiet
+        };
+        assert_eq!(rig.kernel.intake_health(&source).unwrap().state, state);
+    }
+}
+
+/// A blob store over the rig's shared one that advances the store clock by `skew` on each put.
+struct SlowBlobs {
+    inner: Arc<dyn BlobStore>,
+    store: tod_core::ports::record_store::InMemoryRecordStore,
+    skew: u64,
+}
+
+impl BlobStore for SlowBlobs {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        self.store.advance(self.skew);
+        self.inner.put(compartment, bytes)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.inner.get(compartment, hash)
+    }
+}
+
+#[test]
+fn a_check_is_dated_when_the_read_returns_and_its_events_after_their_payloads() {
+    let rig = Rig::new();
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.blob_store = Arc::new(SlowBlobs {
+        inner: rig.ports.ports().blob_store,
+        store: rig.ports.record_store().worker(),
+        skew: STALE_AFTER_MS + 1,
+    });
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    rig.ports.intake().push(&rig.source, arrival("a"));
+    assert_eq!(kernel.intake(&rig.source, 1).unwrap().stored.len(), 1);
+    let health = rig.kernel.intake_health(&rig.source).unwrap();
+    let staged = Timestamp::from_millis(START + STALE_AFTER_MS + 1);
+    assert_eq!(
+        (health.state, health.checked_at, health.oldest_pending_at),
+        (HealthState::Stale, Some(rig.at()), Some(staged))
+    );
+}
+
+#[test]
+fn a_step_keeps_the_last_wording_of_each_action_and_no_superseded_payload() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let effect = |kind: &str, body: &[u8]| {
+        EffectRequest::new(EffectKind::new(kind).unwrap(), tracker(), body.to_vec())
+    };
+    let (first, last) = (b"a first wording".to_vec(), b"the last wording".to_vec());
+    let effects = vec![
+        effect("comment", &first),
+        effect("label", b"a label"),
+        effect("comment", &last),
+    ];
+    let step = Step::new(vec![], vec![], effects, StepEnd::Continue);
+    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    let stored = rig
+        .ports
+        .record_store()
+        .scan(RecordKind::Operation)
+        .unwrap();
+    assert_eq!(stored.len(), 2, "one intent for each action");
+    let blobs = rig.ports.ports().blob_store;
+    let compartment = CompartmentId::of(rig.scope);
+    assert_eq!(blobs.get(compartment, &ContentHash::of(&first)), Ok(None));
+    let comment = rig
+        .kernel
+        .request_effect(&lease, effect("comment", &last))
+        .unwrap();
+    assert_eq!(rig.operation(comment).payload_hash, ContentHash::of(&last));
+    assert_eq!(
+        rig.kernel.dispatch(&lease, comment),
+        Ok(OperationState::Confirmed)
+    );
+    let writes = rig.ports.destination().writes(&tracker());
+    assert_eq!(writes[0].payload(), &last[..]);
+}
+
+#[test]
+fn a_park_with_no_open_wait_stores_no_payload() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let payload = b"a payload of a refused park".to_vec();
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        payload.clone(),
+    );
+    let park = Step::new(vec![], vec![], vec![effect], StepEnd::Park);
+    let before = rig.row(&Key::Task(lease.task));
+    assert_eq!(
+        rig.kernel.commit_step(&lease, park),
+        Err(KernelError::IllegalTransition)
+    );
+    assert_eq!(rig.row(&Key::Task(lease.task)), before);
+    let blobs = rig.ports.ports().blob_store;
+    assert_eq!(
+        blobs.get(CompartmentId::of(rig.scope), &ContentHash::of(&payload)),
+        Ok(None)
+    );
+}
+
+#[test]
+fn health_reads_its_staleness_verdict_at_the_instant_of_its_scan() {
+    let rig = Rig::new();
+    let source = rig.source.clone();
+    let event = rig.take_in(arrival("a"));
+    rig.ports.record_store().advance(STALE_AFTER_MS);
+    assert_eq!(
+        rig.kernel.intake_health(&source).unwrap().state,
+        HealthState::Busy,
+        "at the bound"
+    );
+    // Between the first clock reading and the scan, the clock passes the bound and the event is handled.
+    let store = Hooked::over(&rig);
+    let kernel = kernel_on(&rig, store.clone());
+    let clock = rig.ports.record_store().worker();
+    let handled = Event {
+        status: EventStatus::Handled,
+        ..rig.event(event)
+    };
+    let put = peer_put(&rig, Record::Event(handled));
+    store.before_scan(move || {
+        clock.advance(1);
+        put();
+    });
+    let health = kernel.intake_health(&source).unwrap();
+    assert_eq!(
+        (health.state, health.pending, health.oldest_pending_at),
+        (HealthState::Stale, 0, None)
+    );
+}
+
+#[test]
+fn reads_that_keep_changing_under_a_read_or_a_health_check_end_in_contended() {
+    // Each pass reads the root scope twice, once in the walk and once in the check, and each read of it
+    // lets a peer raise its version.
+    for (bumps, admitted) in [(14, true), (16, false)] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let target = rig.note(vec![]);
+        let store = Hooked::over(&rig);
+        let kernel = kernel_on(&rig, store.clone());
+        for _ in 0..bumps {
+            let root = rig.scope_record(rig.scope, None, &[rig.scope]);
+            store.after_get(Key::Scope(rig.scope), peer_put(&rig, Record::Scope(root)));
+        }
+        let read = kernel.read(lease.task, &target);
+        if admitted {
+            assert_eq!(read, Ok(rig.row(&target).into_record()), "{bumps} changes");
+        } else {
+            assert_eq!(read, Err(KernelError::Contended), "{bumps} changes");
+        }
+    }
+    let rig = Rig::new();
+    let store = Hooked::over(&rig);
+    let kernel = kernel_on(&rig, store.clone());
+    let key = Key::SourceCursor(rig.source.clone());
+    for _ in 0..16 {
+        let Record::SourceCursor(cursor) = rig.row(&key).into_record() else {
+            panic!("a cursor")
+        };
+        store.after_get(key.clone(), peer_put(&rig, Record::SourceCursor(cursor)));
+    }
+    let before = rig.ports.record_store().commits();
+    assert_eq!(
+        kernel.intake_health(&rig.source),
+        Err(KernelError::Contended)
+    );
+    assert_eq!(
+        rig.ports.record_store().commits(),
+        before,
+        "health itself commits nothing"
+    );
+}
+
+#[test]
+fn a_park_whose_witness_wait_it_also_puts_plans_again() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    let early = rig.take_in(arrival("early").with_correlation_id(correlation));
+    let store = Hooked::over(&rig);
+    let kernel = kernel_on(&rig, store.clone());
+    // After the step finds no wait under the id, a peer commits an open one for the same task.
+    let deadline = Timestamp::from_millis(START + 50);
+    let compartment = CompartmentId::of(rig.scope);
+    let open = Wait::new(
+        correlation,
+        lease.task,
+        Trigger::CompletionEvent,
+        deadline,
+        CancelRule::WithTask,
+        rig.scope,
+        compartment,
+        rig.at(),
+    );
+    store.after_get(Key::Wait(correlation), peer_put(&rig, Record::Wait(open)));
+    let park = Step::new(
+        vec![],
+        vec![wait_on(correlation, START + 50)],
+        vec![],
+        StepEnd::Park,
+    );
+    let stored = Arc::new(Mutex::new(None));
+    let row = stored.clone();
+    let reader = rig.ports.record_store().worker();
+    store.before_scan(move || *locked(&row) = reader.get(&Key::Wait(correlation)).unwrap());
+    assert_eq!(kernel.commit_step(&lease, park), Ok(()));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Waiting);
+    assert_eq!(
+        Some(rig.row(&Key::Wait(correlation))),
+        *locked(&stored),
+        "the peer's wait stands"
+    );
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
 }

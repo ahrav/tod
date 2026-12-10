@@ -3,10 +3,12 @@
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
 //! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
 //! batches, and `dispatch` commits its mark before the destination call and the outcome after it; an error in
-//! one phase keeps the commits of the phases before it. On `Conflict` the verb plans that transaction again
-//! from fresh reads; `ATTEMPTS` counts every plan of one transaction. A port failure ends the verb with an
-//! error. Before returning, `intake` records each failed read and `dispatch` records the destination's
-//! refusal or unknown outcome.
+//! one phase keeps the commits of the phases before it. On `Conflict`, or where the rows a verb read changed
+//! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
+//! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
+//! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
+//! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
+//! takes its place.
 
 use std::fmt;
 
@@ -26,7 +28,8 @@ mod router;
 mod tasks;
 
 /// The verb returns `KernelError::Contended` when every one of `ATTEMPTS` plans of one transaction meets
-/// `Conflict`; a verb that commits in phases gives each phase this bound.
+/// `Conflict` or finds that the rows it read changed under it; a verb that commits in phases gives each phase
+/// this bound.
 const ATTEMPTS: usize = 8;
 
 #[derive(Debug)]
@@ -58,8 +61,8 @@ pub enum KernelError {
     NotFound(Key),
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
-    /// The record's state machine rejects the requested transition, or a step names a task that is not
-    /// `Running`.
+    /// The record's state machine rejects the requested transition, a step or a new wait or intent names a task
+    /// that is not `Running`, or a finish would leave an operation unsent.
     IllegalTransition,
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
     /// a completion and its wait belong to different tasks.
@@ -100,9 +103,9 @@ impl fmt::Display for KernelError {
             Self::Unavailable => f.write_str("a port is unavailable"),
             Self::NotFound(key) => write!(f, "no record at {key:?}"),
             Self::NotDue => f.write_str("the wait's deadline is still ahead"),
-            Self::IllegalTransition => f.write_str("the state machine refuses the move"),
-            Self::WrongTask => f.write_str("the record belongs to another task"),
-            Self::NotCorrelated => f.write_str("the event carries another correlation id"),
+            Self::IllegalTransition => f.write_str("the record's state refuses the move"),
+            Self::WrongTask => f.write_str("the record is not bound to the call's task"),
+            Self::NotCorrelated => f.write_str("the event lacks the wait's correlation id"),
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
             Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
             Self::Contended => f.write_str("the records kept changing under the call"),
@@ -135,10 +138,12 @@ fn unavailable(_: PortError) -> KernelError {
     KernelError::Unavailable
 }
 
-/// What one attempt of a verb decided: a result that needs no write, or a transaction to commit first.
+/// What one attempt of a verb decided: a result that needs no write, a transaction to commit first, or a
+/// fresh attempt because the rows it read changed under it.
 enum Plan<T> {
     Done(T),
     Commit(Transaction, T),
+    Retry,
 }
 
 /// A record type that the store returns as one variant of `Record`, under keys of `KIND`.
@@ -163,9 +168,12 @@ macro_rules! stored {
 
 stored!(Scope, Event, Task, Wait, Operation, SourceCursor);
 
-fn unpack<T: Stored>(row: Versioned) -> Option<(T, u64)> {
+/// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
+/// `Unavailable`.
+fn unpack<T: Stored>(row: Versioned) -> Result<(T, u64), KernelError> {
     let version = row.version();
-    T::from_record(row.into_record()).map(|record| (record, version))
+    let record = T::from_record(row.into_record()).ok_or(KernelError::Unavailable)?;
+    Ok((record, version))
 }
 
 impl Kernel {
@@ -180,17 +188,29 @@ impl Kernel {
     /// The record at `key` with its store version, or `None` when `key` is absent. `key` is of `T::KIND`.
     fn load<T: Stored>(&self, key: &Key) -> Result<Option<(T, u64)>, KernelError> {
         debug_assert_eq!(key.kind(), T::KIND, "a load names a key of its type");
-        Ok(self.get(key)?.and_then(unpack))
+        self.get(key)?.map(unpack).transpose()
     }
 
     fn fetch<T: Stored>(&self, key: Key) -> Result<(T, u64), KernelError> {
         self.load(&key)?.ok_or(KernelError::NotFound(key))
     }
 
+    /// `true` while every key of `rows` still holds the store version read for it, `None` for an absent key.
+    /// Store versions only rise, so equal versions show that the rows held those values together at one
+    /// instant between the reads and this check.
+    fn unchanged(&self, rows: &[(Key, Option<u64>)]) -> Result<bool, KernelError> {
+        for (key, version) in rows {
+            if self.get(key)?.map(|row| row.version()) != *version {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// `scan` preserves the record store's scan order and pairs each `T` with its store version.
     fn scan<T: Stored>(&self) -> Result<Vec<(T, u64)>, KernelError> {
         let rows = self.ports.record_store.scan(T::KIND).map_err(unavailable)?;
-        Ok(rows.into_iter().filter_map(unpack).collect())
+        rows.into_iter().map(unpack).collect()
     }
 
     /// An id minted from this worker's clock and one entropy draw.
@@ -208,6 +228,7 @@ impl Kernel {
         for _ in 0..ATTEMPTS {
             match plan()? {
                 Plan::Done(value) => return Ok(value),
+                Plan::Retry => {}
                 Plan::Commit(transaction, value) => {
                     match self.ports.record_store.commit(transaction) {
                         Ok(()) => return Ok(value),

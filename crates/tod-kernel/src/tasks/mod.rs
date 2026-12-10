@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use tod_core::machines;
 use tod_core::ports::record_store::{Expect, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    CorrelationId, Event, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
+    CorrelationId, Event, EventStatus, Key, Operation, OperationId, OperationState, Task, TaskId,
+    TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest};
 
@@ -24,13 +25,19 @@ enum WaitPlan {
 
 impl Kernel {
     /// One fenced commit of the handled events, the step's waits and effect intents, and the task's next
-    /// state, so an event is marked handled together with what continues it.
+    /// state, so an event is marked handled together with what continues it. The task's move is judged before
+    /// any payload is stored, and a finish is refused while the task would keep an operation that is
+    /// `Intended` or `Dispatched`, since no claim grants a `Done` task a lease to send it.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.attempt(|| {
             let (mut task, version) = self.leased(lease)?;
+            if task.state != TaskState::Running {
+                return Err(KernelError::IllegalTransition);
+            }
             let mut events = BTreeMap::new();
             let mut transaction = Transaction::new().fence(lease.task, lease.token);
-            let (mut registered, mut opened) = (BTreeSet::new(), false);
+            let (mut registered, mut planned, mut opened) =
+                (BTreeSet::new(), BTreeSet::new(), false);
             for request in &step.waits {
                 if !registered.insert(request.correlation_id) {
                     continue;
@@ -42,6 +49,7 @@ impl Kernel {
                     events.insert(completed.id, (completed, event_version));
                 }
                 opened |= wait.state == WaitState::Open;
+                planned.insert(wait.correlation_id);
                 transaction = transaction.put(Record::Wait(wait), Expect::Absent);
             }
             for &id in &step.handled {
@@ -59,16 +67,6 @@ impl Kernel {
             for request in &step.effects {
                 requests.insert(operation_id(&task, request), request);
             }
-            for (id, request) in requests {
-                let current = self.stored_operation(id)?;
-                if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
-                    transaction = transaction.put(Record::Operation(operation), expect);
-                }
-            }
-            for (_, (event, event_version)) in events {
-                let expect = Expect::Version(event_version);
-                transaction = transaction.put(Record::Event(event), expect);
-            }
             let to = match step.then {
                 StepEnd::Continue => TaskState::Running,
                 StepEnd::Park => TaskState::Waiting,
@@ -79,11 +77,28 @@ impl Kernel {
                 && !opened
                 && let Some((correlation, wait_version)) = self.open_wait_of(task.id)?
             {
-                let expect = Expect::Version(wait_version);
-                transaction = transaction.check(Key::Wait(correlation), expect);
+                // A witness this step also puts conflicts on its `Absent` put, so the plan runs again.
+                if !planned.contains(&correlation) {
+                    let expect = Expect::Version(wait_version);
+                    transaction = transaction.check(Key::Wait(correlation), expect);
+                }
                 open_wait = true;
             }
-            task.state = machines::task(task.state, to, open_wait)?;
+            let next = machines::task(task.state, to, open_wait)?;
+            if to == TaskState::Done && self.leaves_unsent(task.id, requests.keys())? {
+                return Err(KernelError::IllegalTransition);
+            }
+            for (id, request) in requests {
+                let current = self.stored_operation(id)?;
+                if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
+                    transaction = transaction.put(Record::Operation(operation), expect);
+                }
+            }
+            for (_, (event, event_version)) in events {
+                let expect = Expect::Version(event_version);
+                transaction = transaction.put(Record::Event(event), expect);
+            }
+            task.state = next;
             let transaction = transaction.put(Record::Task(task), Expect::Version(version));
             Ok(Plan::Commit(transaction, ()))
         })
@@ -91,7 +106,7 @@ impl Kernel {
 
     /// A pending event that already carries the correlation id completes the wait in the registering commit
     /// and is marked handled there, so an early completion stays observable until then. A registered
-    /// correlation id changes nothing and returns the stored state.
+    /// correlation id changes nothing and returns the stored state; a new wait needs a `Running` task.
     pub fn register_wait(
         &self,
         lease: &Lease,
@@ -101,7 +116,10 @@ impl Kernel {
             let (task, version) = self.leased(lease)?;
             let (new, completion) = match self.plan_wait(&task, &wait)? {
                 WaitPlan::Registered(state) => return Ok(Plan::Done(state)),
-                WaitPlan::New(new, completion) => (new, completion),
+                WaitPlan::New(new, completion) if task.state == TaskState::Running => {
+                    (new, completion)
+                }
+                WaitPlan::New(..) => return Err(KernelError::IllegalTransition),
             };
             let state = new.state;
             let mut transaction = guarded(lease, version).put(Record::Wait(new), Expect::Absent);
@@ -158,12 +176,35 @@ impl Kernel {
 
     fn open_wait_of(&self, task: TaskId) -> Result<Option<(CorrelationId, u64)>, KernelError> {
         let waits = self.scan::<Wait>()?;
-        let mut open = waits
+        let open = waits
             .into_iter()
-            .filter(|(wait, _)| wait.task == task && wait.state == WaitState::Open);
-        Ok(open
-            .next()
-            .map(|(wait, version)| (wait.correlation_id, version)))
+            .find(|(wait, _)| wait.task == task && wait.state == WaitState::Open);
+        Ok(open.map(|(wait, version)| (wait.correlation_id, version)))
+    }
+
+    /// `true` when `task` holds an `Intended` or `Dispatched` operation, or one of `requested` names an
+    /// operation that is absent or still waits for its send.
+    fn leaves_unsent<'a>(
+        &self,
+        task: TaskId,
+        mut requested: impl Iterator<Item = &'a OperationId>,
+    ) -> Result<bool, KernelError> {
+        let operations = self.scan::<Operation>()?;
+        let unsent = |operation: &Operation| {
+            matches!(
+                operation.state,
+                OperationState::Intended | OperationState::Dispatched
+            )
+        };
+        let held = operations
+            .iter()
+            .any(|(operation, _)| operation.task == task && unsent(operation));
+        let settled = |id: &OperationId| {
+            operations
+                .iter()
+                .any(|(operation, _)| operation.id == *id && !unsent(operation))
+        };
+        Ok(held || requested.any(|id| !settled(id)))
     }
 
     /// One unfenced commit settles the wait under its version, marks a completion event handled and returns a

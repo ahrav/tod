@@ -47,18 +47,15 @@ impl Kernel {
         })
     }
 
-    /// `leased` returns the task with the store version from the same fetch.
+    /// `leased` returns the task with the store version from the same fetch, once the lease's token holds.
     pub(crate) fn leased(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
         let held = self.fetch::<Task>(Key::Task(lease.task))?;
-        let held = self.fenced(lease, held)?;
-        if held.0.state != TaskState::Running {
-            return Err(KernelError::IllegalTransition);
-        }
-        Ok(held)
+        self.fenced(lease, held)
     }
 
-    /// Passes `held` on while its stored token is the lease's. Otherwise the store's fence judges the lease, so
-    /// `LeaseLost` comes from its `Fenced` result.
+    /// Passes `held` on while its stored token is the lease's and a claim set its holder, and refuses a task
+    /// with no holder with `NotLeased`. Otherwise the store's fence judges the lease, so `LeaseLost` comes from
+    /// its `Fenced` result.
     pub(crate) fn fenced(
         &self,
         lease: &Lease,

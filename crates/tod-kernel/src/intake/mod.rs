@@ -8,7 +8,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
 
-use crate::{ATTEMPTS, Kernel, KernelError, Plan, unavailable};
+use crate::{Kernel, KernelError, Plan, unavailable};
 
 impl Kernel {
     /// Takes up to `max` arrivals in chunks of at most `COMMIT_BOUND`. Each chunk is one read after the stored
@@ -22,8 +22,8 @@ impl Kernel {
             let chunk = remaining.min(COMMIT_BOUND);
             let taken = match self.attempt(|| self.take_chunk(source, chunk))? {
                 Ok(taken) => taken,
-                Err(failure) => {
-                    self.attempt(|| self.store_failure(source, &failure))?;
+                Err((failure, seen)) => {
+                    self.attempt(|| self.store_failure(source, &failure, seen))?;
                     return Err(KernelError::SourceUnreadable);
                 }
             };
@@ -42,25 +42,36 @@ impl Kernel {
         }
     }
 
-    /// One read of at most `chunk` arrivals and the commit that stores them, with what the chunk stored. A
-    /// failed read plans no commit and gives the failure with the store's time after the read returned.
+    /// One read of at most `chunk` arrivals and the commit that stores them, with what the chunk stored. The
+    /// check carries a store reading taken when the read returned, and the new events one taken after their
+    /// payloads were stored. A failed read plans no commit and gives the failure, with the store's time after
+    /// the read returned and the cursor version read after it.
+    #[expect(
+        clippy::type_complexity,
+        reason = "a chunk's plan holds its outcome or its failure, and is matched at once"
+    )]
     fn take_chunk(
         &self,
         source: &SourceId,
         chunk: usize,
-    ) -> Result<Plan<Result<IntakeOutcome, IntakeFailure>>, KernelError> {
+    ) -> Result<Plan<Result<IntakeOutcome, (IntakeFailure, u64)>>, KernelError> {
         let key = Key::SourceCursor(source.clone());
-        let (mut cursor, version) = self.fetch::<SourceCursor>(key)?;
+        let (mut cursor, version) = self.fetch::<SourceCursor>(key.clone())?;
         let batch = match self.ports.intake.read(source, cursor.position, chunk) {
             Ok(batch) => batch,
-            Err(reason) => return Ok(Plan::Done(Err(IntakeFailure::new(self.now()?, reason)))),
+            Err(reason) => {
+                let failure = IntakeFailure::new(self.now()?, reason);
+                let (_, seen) = self.fetch::<SourceCursor>(key)?;
+                return Ok(Plan::Done(Err((failure, seen))));
+            }
         };
-        let mut seen: BTreeSet<_> = self
-            .scan::<Event>()?
-            .into_iter()
-            .filter(|(event, _)| event.delivery_id.source() == source)
-            .map(|(event, _)| event.delivery_id.key().clone())
-            .collect();
+        let checked_at = self.now()?;
+        let mut seen = BTreeSet::new();
+        if !batch.arrivals().is_empty() {
+            let events = self.scan::<Event>()?.into_iter().map(|(event, _)| event);
+            let ours = events.filter(|event| event.delivery_id.source() == source);
+            seen.extend(ours.map(|event| event.delivery_id.key().clone()));
+        }
         let (mut new, mut duplicates) = (Vec::new(), 0);
         for arrival in batch.arrivals() {
             if !seen.insert(arrival.key().clone()) {
@@ -89,7 +100,7 @@ impl Kernel {
             stored.push(id);
         }
         cursor.position = batch.position();
-        cursor.checked_at = Some(now);
+        cursor.checked_at = Some(checked_at);
         cursor.last_failure = None;
         let transaction = transaction.put(Record::SourceCursor(cursor), Expect::Version(version));
         let taken = IntakeOutcome::new(stored, duplicates, batch.position());
@@ -97,16 +108,20 @@ impl Kernel {
     }
 
     /// Stores `failure` on the cursor, which keeps its position, so a retry after a conflict reads the source
-    /// no second time. A cursor whose good check or stored failure is newer than `failure` keeps its evidence.
+    /// no second time. A cursor keeps its evidence when its good check or stored failure is newer than
+    /// `failure`, or as old while the cursor's version has moved past `seen`, the version read after the read.
     fn store_failure(
         &self,
         source: &SourceId,
         failure: &IntakeFailure,
+        seen: u64,
     ) -> Result<Plan<()>, KernelError> {
         let key = Key::SourceCursor(source.clone());
         let (mut cursor, version) = self.fetch::<SourceCursor>(key)?;
         let failed_at = cursor.last_failure.as_ref().map(IntakeFailure::at);
-        if cursor.checked_at.max(failed_at) > Some(failure.at()) {
+        let newest = cursor.checked_at.max(failed_at);
+        let at = Some(failure.at());
+        if newest > at || (newest == at && version != seen) {
             return Ok(Plan::Done(()));
         }
         cursor.last_failure = Some(failure.clone());
@@ -115,15 +130,24 @@ impl Kernel {
     }
 
     /// Judged inside the call from the stored cursor, the source's pending events and the store's clock, with
-    /// no commit, so every kernel handle reads one answer. The cursor is read again after the events, and a
-    /// changed cursor version starts the reads over, up to `ATTEMPTS` times, then the call returns `Contended`.
-    /// A failed read counts as a sign of life beside a good check: an outage reads `Unreadable` while failed
-    /// reads keep arriving within `stale_after_ms` of each other, and `Stale` once the newest attempt is older.
+    /// no commit, so every kernel handle reads one answer. The clock is read before and after the scan of the
+    /// events and the cursor again after both; a changed staleness verdict or cursor version starts the reads
+    /// over, and after `ATTEMPTS` such starts the call returns `Contended`. A failed read counts as a sign of
+    /// life beside a good check: an outage reads `Unreadable` while failed reads keep arriving within
+    /// `stale_after_ms` of each other, and `Stale` once the newest attempt is older.
     pub fn intake_health(&self, source: &SourceId) -> Result<IntakeHealth, KernelError> {
         let key = Key::SourceCursor(source.clone());
-        for _ in 0..ATTEMPTS {
+        self.attempt(|| {
             let (cursor, version) = self.fetch::<SourceCursor>(key.clone())?;
-            let now = self.now()?;
+            let failed_at = cursor.last_failure.as_ref().map(IntakeFailure::at);
+            let alive_at = cursor
+                .checked_at
+                .max(failed_at)
+                .unwrap_or(cursor.created_at);
+            let stale = |now: Timestamp| {
+                now.as_millis().saturating_sub(alive_at.as_millis()) > cursor.stale_after_ms
+            };
+            let before = stale(self.now()?);
             let (mut pending, mut oldest) = (0, None::<Timestamp>);
             for (event, _) in self.scan::<Event>()? {
                 if event.delivery_id.source() == source && event.status == EventStatus::Pending {
@@ -131,16 +155,11 @@ impl Kernel {
                     oldest = Some(oldest.map_or(event.created_at, |at| at.min(event.created_at)));
                 }
             }
-            if self.fetch::<SourceCursor>(key.clone())?.1 != version {
-                continue;
+            let after = stale(self.now()?);
+            if before != after || self.fetch::<SourceCursor>(key.clone())?.1 != version {
+                return Ok(Plan::Retry);
             }
-            let failed_at = cursor.last_failure.as_ref().map(IntakeFailure::at);
-            let alive_at = cursor
-                .checked_at
-                .max(failed_at)
-                .unwrap_or(cursor.created_at);
-            let silent_ms = now.as_millis().saturating_sub(alive_at.as_millis());
-            let state = if silent_ms > cursor.stale_after_ms {
+            let state = if after {
                 HealthState::Stale
             } else if cursor.last_failure.is_some() {
                 HealthState::Unreadable
@@ -153,8 +172,7 @@ impl Kernel {
             health.checked_at = cursor.checked_at;
             health.last_failure = cursor.last_failure;
             health.oldest_pending_at = oldest;
-            return Ok(health);
-        }
-        Err(KernelError::Contended)
+            Ok(Plan::Done(health))
+        })
     }
 }

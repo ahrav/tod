@@ -55,7 +55,9 @@ fn delivery_outcome(
 
 impl Kernel {
     /// Creates the operation `Intended` in a fenced commit, or returns the id the same action already has.
-    /// While the operation is `Intended` a later request replaces its task, its scope and its payload.
+    /// While the operation is `Intended` a later request replaces its task, its scope and its payload; a new
+    /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
+    /// finish that read the task before this intent conflicts and reads the task's operations again.
     pub fn request_effect(
         &self,
         lease: &Lease,
@@ -65,10 +67,21 @@ impl Kernel {
             let (task, version) = self.leased(lease)?;
             let id = operation_id(&task, &request);
             let current = self.stored_operation(id)?;
+            let open =
+                |(operation, _): &(Operation, Expect)| operation.state == OperationState::Intended;
+            if current.as_ref().is_some_and(|stored| !open(stored)) {
+                return Ok(Plan::Done(id));
+            }
+            if task.state != TaskState::Running {
+                return Err(KernelError::IllegalTransition);
+            }
             let Some((operation, expect)) = self.plan_effect(&task, &request, current)? else {
                 return Ok(Plan::Done(id));
             };
-            let transaction = guarded(lease, version).put(Record::Operation(operation), expect);
+            let transaction = Transaction::new()
+                .put(Record::Task(task), Expect::Version(version))
+                .fence(lease.task, lease.token)
+                .put(Record::Operation(operation), expect);
             Ok(Plan::Commit(transaction, id))
         })
     }
@@ -158,26 +171,31 @@ impl Kernel {
         if operation.task != task.id {
             return Err(KernelError::WrongTask);
         }
-        let marked = match operation.state {
-            OperationState::Intended => {
-                machines::operation(operation.state, OperationState::Dispatched)?
-            }
-            OperationState::Dispatched => OperationState::Dispatched,
+        let first = match operation.state {
+            OperationState::Intended => true,
+            OperationState::Dispatched => false,
             OperationState::Unknown => return Err(KernelError::OutcomeUnknown),
             OperationState::Confirmed | OperationState::Failed => {
                 return Ok(Plan::Done(Mark::Settled(operation.state)));
             }
         };
-        let denied = KernelError::Denied(DenialKind::Publish);
-        let chain = self.scope_chain(task.scope)?.ok_or(denied.clone())?;
+        let mut rows = vec![
+            (Key::Task(lease.task), Some(task_version)),
+            (Key::Operation(id), Some(version)),
+        ];
+        let chain = self.scope_chain(task.scope, &mut rows)?;
         let to = &operation.destination;
-        if !chain
-            .iter()
-            .all(|(scope, _)| scope.authority.can_publish(to))
-        {
-            return Err(denied);
+        let granted = chain.filter(|chain| {
+            chain
+                .iter()
+                .all(|(scope, _)| scope.authority.can_publish(to))
+        });
+        // A denial, and a lookup before any commit, rest on rows that held their versions together.
+        if (granted.is_none() || !first) && !self.unchanged(&rows)? {
+            return Ok(Plan::Retry);
         }
-        if operation.state == OperationState::Dispatched {
+        let chain = granted.ok_or(KernelError::Denied(DenialKind::Publish))?;
+        if !first {
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {
                 return Ok(Plan::Done(Mark::Held(receipt)));
@@ -193,8 +211,9 @@ impl Kernel {
             .get(operation.compartment, &operation.payload_hash)
             .map_err(unavailable)?
             .ok_or(KernelError::PayloadMissing)?;
-        let first = operation.state == OperationState::Intended;
-        operation.state = marked;
+        if first {
+            operation.state = machines::operation(operation.state, OperationState::Dispatched)?;
+        }
         let send = Mark::Send {
             operation: operation.clone(),
             bytes,
