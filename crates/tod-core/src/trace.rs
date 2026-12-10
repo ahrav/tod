@@ -243,8 +243,7 @@ impl Manifest {
     /// it stops at the first `read` error, so a part's refusal comes before the length and hash checks. `read`
     /// returns the verified bytes of the part its reference names: `rebuild` itself checks only the joined
     /// length and then the whole hash, which prove the prompt's bytes and leave the boundaries between parts to
-    /// `read`. It reserves room for exactly `total_len` bytes and for the offsets before the first read, and
-    /// hashes each part's bytes as it joins them while the running sum stays within `total_len`. When that
+    /// `read`. `Out::join` uses the first nonempty part's `read` buffer as the prompt buffer. When a
     /// reservation fails, or the running sum first passes `total_len`, it releases the bytes it holds, then keeps
     /// reading and summing the parts, and hashing them while the sum stays within `total_len`. A sum
     /// equal to `total_len` whose hash differs from `prompt_hash` is `TraceError::PromptHashMismatch` whether or
@@ -270,61 +269,92 @@ impl Manifest {
     }
 
     /// Reads every part in order, sums the lengths and hashes the bytes while the sum stays within `total_len`.
-    /// It reserves room for exactly `total_len` bytes and for the offsets first, holds both while the
+    /// It reserves room for the offsets before the first read. It reuses the first nonempty part's buffer for
+    /// the prompt and requests `total_len - bytes.len()` additional bytes. It holds both buffers while the
     /// reservations succeed and the sum stays within `total_len`, and releases both at the first point where
-    /// either fails. Within that room an append grows nothing, so no reservation asks for more than `total_len`
-    /// bytes.
+    /// either fails.
     fn join<F>(&self, mut read: F) -> Result<Joined, TraceError>
     where
         F: FnMut(usize, &EvidenceRef) -> Result<Vec<u8>, TraceError>,
     {
         let mut offsets = Vec::new();
-        let mut bytes = Vec::new();
-        let held = offsets.try_reserve_exact(self.breakpoints.len()).is_ok()
-            && usize::try_from(self.total_len)
-                .is_ok_and(|total| bytes.try_reserve_exact(total).is_ok());
-        let mut joined = Joined {
-            bytes: held.then_some(bytes),
-            offsets: held.then_some(offsets),
-            actual: 0,
-            hash: [0; 32],
+        let mut out = if offsets.try_reserve_exact(self.breakpoints.len()).is_ok() {
+            Out::Empty(offsets)
+        } else {
+            Out::Released
         };
+        let mut actual: u128 = 0;
         let mut hasher = blake3::Hasher::new();
         let mut breakpoints = self.breakpoints.iter().copied().peekable();
         for (index, part) in self.parts.iter().enumerate() {
             let part = read(index, part)?;
-            joined.actual += part.len() as u128;
-            let within = joined.actual <= u128::from(self.total_len);
-            if within {
+            actual += part.len() as u128;
+            out = if actual <= u128::from(self.total_len) {
                 hasher.update(&part);
-            }
-            let kept = within
-                && joined
-                    .bytes
-                    .as_mut()
-                    .is_some_and(|bytes| append(bytes, &part));
-            if !kept {
-                joined.bytes = None;
-                joined.offsets = None;
-            }
+                out.join(part, self.total_len)
+            } else {
+                Out::Released
+            };
             if breakpoints.next_if_eq(&(index as u64 + 1)).is_some()
-                && let Some(offsets) = joined.offsets.as_mut()
+                && let Some(offsets) = out.offsets()
             {
-                offsets.push(joined.actual as u64);
+                offsets.push(actual as u64);
             }
         }
-        joined.hash = *hasher.finalize().as_bytes();
-        Ok(joined)
+        let (bytes, offsets) = match out {
+            Out::Empty(offsets) => (Some(Vec::new()), Some(offsets)),
+            Out::Held(bytes, offsets) => (Some(bytes), Some(offsets)),
+            Out::Released => (None, None),
+        };
+        Ok(Joined {
+            bytes,
+            offsets,
+            actual,
+            hash: *hasher.finalize().as_bytes(),
+        })
     }
 }
 
-/// Appends `part` to `bytes` when room for it can be reserved, and says whether it did.
-fn append(bytes: &mut Vec<u8>, part: &[u8]) -> bool {
-    let room = bytes.try_reserve(part.len()).is_ok();
-    if room {
-        bytes.extend_from_slice(part);
+/// `Manifest::join` retains only the offsets until the first nonempty part, then that part's bytes and the
+/// offsets. A reservation failure or a running sum above `total_len` moves `Out` to `Released`.
+enum Out {
+    Empty(Vec<u64>),
+    Held(Vec<u8>, Vec<u64>),
+    Released,
+}
+
+impl Out {
+    /// `Manifest::join` calls `Out::join` only when the running sum, including `part`, is at most `total_len`.
+    /// `Out::join` reuses the first nonempty `part` as `bytes` and requests `total_len - bytes.len()`
+    /// additional bytes; a failed request moves `Out` to `Released`.
+    fn join(self, part: Vec<u8>, total_len: u64) -> Self {
+        match self {
+            Self::Empty(offsets) if part.is_empty() => Self::Empty(offsets),
+            Self::Empty(offsets) => {
+                let mut bytes = part;
+                let rest = usize::try_from(total_len)
+                    .ok()
+                    .and_then(|total| total.checked_sub(bytes.len()));
+                if rest.is_some_and(|rest| bytes.try_reserve_exact(rest).is_ok()) {
+                    Self::Held(bytes, offsets)
+                } else {
+                    Self::Released
+                }
+            }
+            Self::Held(mut bytes, offsets) => {
+                bytes.extend_from_slice(&part);
+                Self::Held(bytes, offsets)
+            }
+            Self::Released => Self::Released,
+        }
     }
-    room
+
+    fn offsets(&mut self) -> Option<&mut Vec<u64>> {
+        match self {
+            Self::Empty(offsets) | Self::Held(_, offsets) => Some(offsets),
+            Self::Released => None,
+        }
+    }
 }
 
 /// The parts as `Manifest::join` read them: their bytes and breakpoint offsets while the sum stayed within

@@ -1,7 +1,7 @@
 //! When the armed allocator refuses a reservation for the prompt, `Manifest::rebuild` returns
 //! `TraceError::PromptTooLarge` if every part reads and the summed length and the whole hash match the stated
-//! ones; part, length and hash refusals take precedence, and the process goes on. An append that grows
-//! infallibly aborts this binary. The rebuild asks for exactly the stated length, so a prompt of a size the
+//! ones; part, length and hash refusals take precedence, and the process goes on.
+//! The rebuild asks for exactly the stated length, so a prompt of a size the
 //! allocator grants rebuilds. The allocator is armed per thread, so each test arms only its own allocations.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -18,6 +18,8 @@ const PART: usize = 1 << 18;
 thread_local! {
     /// Whether the allocator refuses this thread's requests above `CEILING`.
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    /// When set, `ROOM` holds this thread's remaining allocation budget in bytes.
+    static ROOM: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct Ceiling;
@@ -26,17 +28,28 @@ struct Ceiling;
 // contract allows as a refusal.
 unsafe impl GlobalAlloc for Ceiling {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ARMED.try_with(Cell::get).unwrap_or(false) && layout.size() > CEILING {
-            std::ptr::null_mut()
-        } else {
-            // SAFETY: the caller upholds `alloc`'s contract for `layout`.
-            unsafe { System.alloc(layout) }
+        let room = ROOM.try_with(Cell::get).ok().flatten();
+        if ARMED.try_with(Cell::get).unwrap_or(false) && layout.size() > CEILING
+            || room.is_some_and(|room| layout.size() > room)
+        {
+            return std::ptr::null_mut();
         }
+        // SAFETY: the caller upholds `alloc`'s contract for `layout`.
+        let ptr = unsafe { System.alloc(layout) };
+        if let Some(room) = room
+            && !ptr.is_null()
+        {
+            let _ = ROOM.try_with(|cell| cell.set(Some(room - layout.size())));
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: `ptr` came from `System.alloc` through `alloc` with this `layout`.
         unsafe { System.dealloc(ptr, layout) }
+        if let Some(room) = ROOM.try_with(Cell::get).ok().flatten() {
+            let _ = ROOM.try_with(|cell| cell.set(Some(room.saturating_add(layout.size()))));
+        }
     }
 }
 
@@ -48,6 +61,14 @@ fn armed<T>(rebuild: impl FnOnce() -> T) -> T {
     ARMED.set(true);
     let out = rebuild();
     ARMED.set(false);
+    out
+}
+
+/// Runs `rebuild` with an allocation budget of `room` bytes on this thread.
+fn within_room<T>(room: usize, rebuild: impl FnOnce() -> T) -> T {
+    ROOM.set(Some(room));
+    let out = rebuild();
+    ROOM.set(None);
     out
 }
 
@@ -157,4 +178,37 @@ fn a_prompt_of_a_size_the_allocator_grants_rebuilds() {
         prompt.breakpoint_offsets(),
         &[u64::try_from(whole.len()).expect("a test offset fits u64")]
     );
+}
+
+/// The rebuild keeps the reader's buffer of the first part that holds bytes as the prompt's own and reserves
+/// only the rest, so a prompt that one part fills rebuilds with room for one copy of it and not two, behind
+/// empty parts as well.
+#[test]
+fn a_prompt_one_part_fills_rebuilds_in_room_for_one_copy() {
+    let part = vec![0xc3_u8; PART];
+    let hash = ContentHash::of(&part);
+    let stated = u64::try_from(PART).expect("a test length fits u64");
+    let empty = EvidenceRef::Blob(ContentHash::of(b""));
+    for (parts, breakpoints, offsets) in [
+        (vec![EvidenceRef::Blob(hash)], vec![1], vec![stated]),
+        (
+            vec![empty, EvidenceRef::Blob(hash)],
+            vec![1, 2],
+            vec![0, stated],
+        ),
+    ] {
+        let last = parts.len() - 1;
+        let manifest = Manifest::new(parts, breakpoints, stated, hash).expect("rising breakpoints");
+        let read = |index: usize, _: &EvidenceRef| {
+            Ok(if index == last {
+                part.clone()
+            } else {
+                Vec::new()
+            })
+        };
+        let prompt = within_room(PART + PART / 2, || manifest.rebuild(read))
+            .expect("a prompt one part fills rebuilds in room for one copy");
+        assert_eq!(prompt.bytes(), &part[..]);
+        assert_eq!(prompt.breakpoint_offsets(), &offsets[..]);
+    }
 }

@@ -1180,16 +1180,20 @@ provider's own marker.
   (`LengthMismatch`, `PromptHashMismatch`). Past `total_len` it reads and sums the remaining parts, so a later
   part's refusal still comes first and the length refusal states the whole sum, and it holds no more of their
   bytes. It hashes each part as it joins them within `total_len`, so the whole hash is judged whether or not the
-  bytes are held. Before the first read it reserves room for exactly `total_len` bytes and for the offsets,
-  fallibly, and an append within that room grows nothing, so a prompt of a size the allocator grants is never
-  refused by a doubling of the room past it. A reservation that fails releases the bytes in the same way, and a
+  bytes are held. Before the first read it reserves room for the offsets, fallibly. It keeps the reader's buffer of
+  the first nonempty part as the prompt's and then reserves room beside it for exactly the rest of `total_len`,
+  fallibly, so no request for the prompt's bytes comes before that part's read and a prompt that one part fills
+  needs one copy of it, not two; an append within that room grows nothing, so a prompt of a size the allocator
+  grants is never refused by a doubling of the room past it. The reader's own copy of each part stays
+  infallible. A reservation that fails releases the bytes in the same way, and a
   rebuild whose parts, length and whole hash all pass then refuses as `TraceError::PromptTooLarge`, an appended
   variant; a wrong hash is `PromptHashMismatch` whether or not the bytes could be held. Recording holds one part
   at a time and applies no such limit, so a small manifest that repeats a large blob records and its rebuild can
   be refused so; the refusal replaces an abort of the process and detects only a failed reservation. No bound on
   a prompt's bytes stands in this increment: the bound is set from the runner's measurements of real requests,
   in the runner's package, and decision 8 of the specification stays as published until then. A test binary
-  whose allocator refuses large requests pins the refusal, the hash's precedence and the exact reservation. It
+  whose allocator refuses large requests pins the refusal, the hash's precedence, the exact reservation and, under a
+  per-thread byte budget, that a prompt one part fills rebuilds in room for one copy of it. It
   returns the bytes and the
   byte offset of each breakpoint only when every check passed. Recording and
   rebuilding share one read of a part, so both see only the entry's compartment. The checks prove the references
