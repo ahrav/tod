@@ -845,12 +845,17 @@ specification, and none asks more of a kernel than decision 8 does.
 - The kill-cut checks of `handled_mark_shares_transaction` and `two_workers_kill_one_other_finishes` find a
   step's continuation by its fixture key, the wait's correlation id or the step's destination, whatever task the
   stored row names, and assert that the row names the step's task. A row under another task fails at the cut
-  rather than reading as absent.
+  rather than reading as absent. Each cut also reads every stored operation before it judges a step: each stands
+  at the destination of an effect step and names that step's task, and each such destination holds at most one,
+  so a row stored at another destination, or a second row at one, fails at the cut.
+- In the one-task cases of I2, `kill_around_accept_never_duplicates` and `late_receipt_settles_after_cancel`,
+  each read of the operations takes every stored operation and asserts first that each names the case's one task,
+  so a row under another task fails where it is read rather than reading as absent.
 - Every cut of the Dispatched sweep of `late_receipt_settles_after_cancel` is judged before the case picks its
-  branch: the task holds at most one operation at each of the two requested destinations and none elsewhere; an
-  absent or `Intended` first operation has no write; a `Dispatched` or `Confirmed` one has at most one write, under
-  its id and in the first wording, and the receipt its state calls for; `Unknown` and `Failed` fail; and a second
-  operation is `Intended` with no receipt.
+  branch: every stored operation names the task, which holds at most one operation at each of the two requested
+  destinations and none elsewhere; an absent or `Intended` first operation has no write; a `Dispatched` or
+  `Confirmed` one has at most one write, under its id and in the first wording, and the receipt its state calls
+  for; `Unknown` and `Failed` fail; and a second operation is `Intended` with no receipt.
 - After the completions' intake and after each settlement and dispatch of the two-workers case, each effect
   step's destination holds exactly the sends of that step's own dispatch, so a verb that delivers another step's
   operation early fails at the verb that sent it.
