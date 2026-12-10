@@ -579,6 +579,14 @@ fn a_reading_past_the_engine_integer_begins_nothing() {
     assert_eq!(store.commit(transaction), Err(CommitError::Unavailable));
     assert_eq!(store.fault(), None);
     assert_eq!(store.get(&subject(1).key()), Ok(None));
+    let twice = Transaction::new()
+        .put(subject(1), Expect::Absent)
+        .put(subject(1), Expect::Absent);
+    assert_eq!(
+        store.commit(twice),
+        Err(CommitError::Invalid),
+        "an invalid transaction is Invalid ahead of the reading that fits no engine integer"
+    );
     let inner = store.raw();
     assert!(live(&inner).is_autocommit());
     drop(inner);
@@ -668,8 +676,8 @@ fn a_commit_with_an_older_reading_keeps_the_mark() {
     remove(&dir);
 }
 
-/// A handle open across a removal of the `meta` row, a change of its layout or a raise of its form level is
-/// quarantined at its next commit with the phase `Meta`, and the commit applies nothing.
+/// A handle open across a removal of the `meta` row, or a change of its layout or its form level to a higher or a
+/// lower number, is quarantined at its next commit with the phase `Meta`, and the commit applies nothing.
 #[test]
 fn a_moved_meta_row_quarantines_an_open_handle() {
     use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
@@ -677,6 +685,8 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
         "DELETE FROM meta",
         "UPDATE meta SET layout = 2",
         "UPDATE meta SET form_level = 2",
+        "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
+        "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
     ];
     for (draw, edit) in (1..).zip(edits) {
         let dir = fresh("moved-meta");
@@ -1735,6 +1745,225 @@ mod adapter {
             (delivery, None, None, None),
             "a handled event keeps its delivery alone"
         );
+        drop(store);
+        remove(&dir);
+    }
+
+    /// An `Expect::Version` above `i64::MAX` conflicts even when its low 63 bits equal the stored version. The
+    /// companion put rolls back and the row keeps its version.
+    #[test]
+    fn an_expected_version_past_the_engine_integer_conflicts() {
+        let (dir, store) = store_with("unfit-version", subject(1));
+        for unfit in [(1 << 63) + 1, 1 << 63, u64::MAX] {
+            let update = put(subject(2)).put(subject(1), Expect::Version(unfit));
+            assert_eq!(
+                store.commit(update),
+                Err(CommitError::Conflict(subject(1).key())),
+                "a put under Version({unfit})"
+            );
+            assert_eq!(store.fault(), None, "Version({unfit}) quarantines nothing");
+        }
+        let check = Transaction::new().check(subject(1).key(), Expect::Version((1 << 63) + 1));
+        assert_eq!(
+            store.commit(check.put(subject(2), Expect::Absent)),
+            Err(CommitError::Conflict(subject(1).key())),
+            "a check under a version past the engine's integer"
+        );
+        let held = store
+            .get(&subject(1).key())
+            .expect("a read")
+            .expect("the row");
+        assert_eq!((held.version(), held.record()), (1, &subject(1)));
+        assert_eq!(
+            store.get(&subject(2).key()),
+            Ok(None),
+            "the companion put rolled back"
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    /// Each indexed read names its index in its statement. A handle that is open while a peer drops the index
+    /// returns `Unavailable` from that read.
+    #[test]
+    fn a_read_whose_index_is_missing_fails_at_once() {
+        use tod_core::ports::record_store::PageLimit;
+        let page = PageLimit::new(8).expect("a page limit");
+        let correlation = CorrelationId::mint(at(), 5).expect("an id time inside the id range");
+        let mut pending = event(1, "pending");
+        pending.correlation_id = Some(correlation);
+        let owner = task(2);
+        let open = Wait::new(
+            CorrelationId::mint(at(), 6).expect("an id time inside the id range"),
+            owner.id,
+            Trigger::CompletionEvent,
+            at(),
+            CancelRule::WithTask,
+            scope(),
+            CompartmentId::of(scope()),
+            at(),
+        );
+        type Read<'a> = &'a dyn Fn(&SqliteStore) -> Result<usize, PortErrorKind>;
+        let by_delivery: Read<'_> = &|store| {
+            let row = store.event_by_delivery(&pending.delivery_id);
+            row.map(|row| usize::from(row.is_some()))
+                .map_err(|error| error.kind())
+        };
+        let summary: Read<'_> = &|store| {
+            let summary = store.pending_event_summary(pending.delivery_id.source());
+            summary
+                .map(|summary| summary.count())
+                .map_err(|error| error.kind())
+        };
+        let by_correlation: Read<'_> = &|store| {
+            let rows = store.pending_events_by_correlation(correlation, None, page);
+            rows.map(|rows| rows.len()).map_err(|error| error.kind())
+        };
+        let by_task: Read<'_> = &|store| {
+            let rows = store.open_waits_of_task(owner.id, None, page);
+            rows.map(|rows| rows.len()).map_err(|error| error.kind())
+        };
+        let reads = [
+            ("record_delivery", by_delivery),
+            ("record_pending_source", summary),
+            ("record_pending_correlation", by_correlation),
+            ("record_open_wait_task", by_task),
+        ];
+        for (index, read) in reads {
+            let dir = fresh("missing-index");
+            let store = SqliteStore::create(&dir, clock()).expect("create");
+            let records = [
+                Record::Event(pending.clone()),
+                Record::Task(owner.clone()),
+                Record::Wait(open.clone()),
+            ];
+            let all = records.into_iter().fold(Transaction::new(), |all, record| {
+                all.put(record, Expect::Absent)
+            });
+            store.commit(all).expect("the records land");
+            assert_eq!(read(&store), Ok(1), "{index}: the read finds its one match");
+            sql(&dir, &format!("DROP INDEX {index}"));
+            assert_eq!(
+                read(&store),
+                Err(PortErrorKind::Unavailable),
+                "{index}: the read fails once its index is gone"
+            );
+            drop(store);
+            remove(&dir);
+        }
+    }
+
+    /// `MAX_BODY_LEN` bounds the body alone. A row whose every index column is set beside a body of exactly
+    /// `MAX_BODY_LEN` bytes lands by an insert and by a versioned update, and the indexed reads return it whole.
+    #[test]
+    fn a_row_with_every_index_column_set_lands_at_the_body_bound() {
+        use tod_core::ports::record_store::{PageLimit, Versioned};
+        use tod_core::records::{MAX_BODY_LEN, SubjectId, encode};
+        let source = SourceId::new(&"s".repeat(256)).expect("a source of 256 bytes");
+        let correlation = CorrelationId::mint(at(), 9).expect("an id time inside the id range");
+        let subject_id = SubjectId::mint(at(), 1).expect("an id time inside the id range");
+        let wide = |key_len: usize, subjects: usize| {
+            let key = DeliveryKey::new(&"k".repeat(key_len)).expect("a key of at most 256 bytes");
+            let mut event = event(1, "wide");
+            event.delivery_id = DeliveryId::new(source.clone(), key);
+            event.correlation_id = Some(correlation);
+            event.subjects = vec![subject_id; subjects];
+            event
+        };
+        let fits = |event: &Event| {
+            let body = encode(&Record::Event(event.clone()));
+            body.map(|body| body.len()).ok()
+        };
+        let length = |event: &Event| fits(event).expect("an event within the bound encodes");
+        let each = length(&wide(236, 1)) - length(&wide(236, 0));
+        let mut subjects = (MAX_BODY_LEN - length(&wide(236, 0)) - 8) / each;
+        while fits(&wide(236, subjects + 1)).is_some() {
+            subjects += 1;
+        }
+        let rest = MAX_BODY_LEN - length(&wide(236, subjects));
+        let pending = wide(236 + rest, subjects);
+        assert_eq!(
+            length(&pending),
+            MAX_BODY_LEN,
+            "the event's body is at the bound"
+        );
+        let dir = fresh("widest-row");
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        let store = SqliteStore::open(&dir, clock()).expect("open");
+        let key = Record::Event(pending.clone()).key();
+        assert_eq!(
+            store.commit(put(Record::Event(pending.clone()))),
+            Ok(()),
+            "the row lands"
+        );
+        let row = Some(Versioned::new(Record::Event(pending.clone()), 1));
+        assert_eq!(store.get(&key), Ok(row.clone()), "the row reads back whole");
+        assert_eq!(
+            store.event_by_delivery(&pending.delivery_id),
+            Ok(row.clone())
+        );
+        let page = PageLimit::new(8).expect("a page limit");
+        assert_eq!(
+            store.pending_events_by_correlation(correlation, None, page),
+            Ok(row.into_iter().collect())
+        );
+        let mut handled = pending;
+        handled.status = EventStatus::Handled;
+        assert_eq!(
+            length(&handled),
+            MAX_BODY_LEN,
+            "the handled body is at the bound"
+        );
+        let update = Transaction::new().put(Record::Event(handled.clone()), Expect::Version(1));
+        assert_eq!(store.commit(update), Ok(()), "the row lands again");
+        let row = Some(Versioned::new(Record::Event(handled), 2));
+        assert_eq!(store.get(&key), Ok(row));
+        assert_eq!(store.fault(), None);
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A row's `RecordKind` and key bytes together identify it. A subject and a task with equal key bytes stand
+    /// in two rows: an update of one under its version leaves the other at its version and body.
+    #[test]
+    fn a_put_changes_the_row_of_its_own_kind_alone() {
+        use tod_core::ports::record_store::Versioned;
+        use tod_core::records::Alias;
+        let owner = Record::Task(task(7));
+        let held = subject(7);
+        assert_eq!(
+            owner.key().to_bytes(),
+            held.key().to_bytes(),
+            "the two kinds' keys hold the same bytes"
+        );
+        let (dir, store) = store_with("same-key-bytes", owner.clone());
+        assert_eq!(store.commit(put(held.clone())), Ok(()), "the subject lands");
+        let Record::Subject(mut revised) = held else {
+            unreachable!("a subject");
+        };
+        revised
+            .aliases
+            .push(Alias::new("revised").expect("a valid alias"));
+        let revised = Record::Subject(revised);
+        let update = Transaction::new().put(revised.clone(), Expect::Version(1));
+        assert_eq!(store.commit(update), Ok(()), "the subject's update lands");
+        let task_row = Versioned::new(owner.clone(), 1);
+        let subject_row = Versioned::new(revised.clone(), 2);
+        assert_eq!(
+            store.get(&owner.key()),
+            Ok(Some(task_row.clone())),
+            "the task's row stays"
+        );
+        assert_eq!(store.get(&revised.key()), Ok(Some(subject_row.clone())));
+        assert_eq!(store.scan(RecordKind::Task), Ok(vec![task_row]));
+        assert_eq!(store.scan(RecordKind::Subject), Ok(vec![subject_row]));
+        let stale = Transaction::new().put(owner.clone(), Expect::Version(2));
+        assert_eq!(
+            store.commit(stale),
+            Err(CommitError::Conflict(owner.key())),
+            "the task's version is its own, not the subject's"
+        );
+        assert_eq!(store.fault(), None);
         drop(store);
         remove(&dir);
     }

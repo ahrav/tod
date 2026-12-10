@@ -10,13 +10,14 @@ mod conformance {
 
         use rusqlite::Connection;
         use tod_core::ports::record_store::{
-            CommitError, Expect, Record, RecordKind, RecordStore, Transaction, conformance,
-            conformance_indexed,
+            CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+            conformance, conformance_indexed,
         };
         use tod_core::records::{
-            CompartmentId, Key, ScopeId, Subject, SubjectId, SubjectKind, Timestamp,
+            Alias, CompartmentId, FencingToken, Key, ScopeId, Serves, Subject, SubjectId,
+            SubjectKind, Task, TaskId, Timestamp, WorkerId,
         };
-        use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
+        use tod_store_sqlite::{ErrorClass, FILE_NAME, Fault, HostClock, Phase, SqliteStore};
 
         use crate::scratch::Scratch;
 
@@ -99,17 +100,15 @@ mod conformance {
         const ROUNDS: u128 = 64;
         const BATCH: u128 = 32;
 
-        /// Two handles on two threads. In each of 64 rounds both commits start from one barrier and each checks,
-        /// under `Absent`, the key the other puts, so exactly one applies. Then one handle commits batches of 32
-        /// subjects while the other scans, and every scan holds whole batches.
-        #[test]
-        fn two_handles_at_once() {
-            let case = fresh("conformance-two-handles");
-            let dir = case.path().join("store");
-            let clock = stepped(1_700_000_000_000);
-            drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the store"));
-            let handles = [0, 1]
-                .map(|_| Arc::new(SqliteStore::open(&dir, Arc::clone(&clock)).expect("a handle")));
+        /// What one racer's commit of a round returned, with the handle's fault after it.
+        type Outcome = (Result<(), CommitError>, Option<Fault>);
+
+        /// Two handles on two threads commit `ROUNDS` rounds. Both commits of a round start from one barrier,
+        /// and each racer builds its transaction from its side and the round.
+        fn race(
+            handles: &[Arc<SqliteStore>; 2],
+            transaction: fn(u128, u128) -> Transaction,
+        ) -> [Vec<Outcome>; 2] {
             let barrier = Arc::new(Barrier::new(2));
             let racers = [0, 1].map(|side: u128| {
                 let store = Arc::clone(&handles[side as usize]);
@@ -117,11 +116,7 @@ mod conformance {
                 thread::spawn(move || {
                     let mut outcomes = Vec::new();
                     for round in 0..ROUNDS {
-                        let mine = subject(round * 2 + side);
-                        let theirs = subject(round * 2 + 1 - side);
-                        let transaction = Transaction::new()
-                            .check(theirs.key(), Expect::Absent)
-                            .put(mine, Expect::Absent);
+                        let transaction = transaction(side, round);
                         barrier.wait();
                         outcomes.push((store.commit(transaction), store.fault()));
                         barrier.wait();
@@ -147,7 +142,33 @@ mod conformance {
                 assert!(Instant::now() < end, "the racers end in time");
                 thread::sleep(Duration::from_millis(1));
             }
-            let outcomes = joined.map(|outcome| outcome.expect("a joined racer"));
+            joined.map(|outcome| outcome.expect("a joined racer"))
+        }
+
+        /// A racer's start was busy: `Unavailable` with no fault.
+        fn busy(outcome: &Outcome) -> bool {
+            outcome.0 == Err(CommitError::Unavailable) && outcome.1.is_none()
+        }
+
+        /// Two handles on two threads. In each of 64 rounds both commits start from one barrier and each checks,
+        /// under `Absent`, the key the other puts, so exactly one applies. Two more races of 64 rounds follow, on
+        /// one key and on one task's lease. Then one handle commits batches of 32 subjects while the other scans,
+        /// and every scan holds whole batches.
+        #[test]
+        fn two_handles_at_once() {
+            let case = fresh("conformance-two-handles");
+            let dir = case.path().join("store");
+            let clock = stepped(1_700_000_000_000);
+            drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the store"));
+            let handles = [0, 1]
+                .map(|_| Arc::new(SqliteStore::open(&dir, Arc::clone(&clock)).expect("a handle")));
+            let outcomes = race(&handles, |side, round| {
+                let mine = subject(round * 2 + side);
+                let theirs = subject(round * 2 + 1 - side);
+                Transaction::new()
+                    .check(theirs.key(), Expect::Absent)
+                    .put(mine, Expect::Absent)
+            });
             for round in 0..ROUNDS {
                 let keys = [0, 1].map(|side| subject(round * 2 + side).key());
                 let held = keys
@@ -172,10 +193,119 @@ mod conformance {
                     );
                 }
             }
+            one_key(&handles);
+            one_lease(&handles);
             overlap(&dir, &handles[1], &clock);
             paused_scan(&dir, &handles[0], &clock);
             drop(handles);
             case.remove();
+        }
+
+        /// The subject both racers put in the rounds `pair * 2` and `pair * 2 + 1`, with the alias of `side`.
+        fn contested(pair: u128, side: u128) -> Record {
+            let Record::Subject(mut subject) = subject((1 << 30) + pair) else {
+                unreachable!("a subject");
+            };
+            let alias = Alias::new(&format!("side {side}")).expect("a valid alias");
+            subject.aliases.push(alias);
+            Record::Subject(subject)
+        }
+
+        /// Both commits of a round put one key under one expectation: an even round puts a new key under
+        /// `Absent`, and the odd round after it puts that key under `Version(1)`. In each round exactly one
+        /// applies; the other returns `Conflict` of the key, or `Unavailable` with `fault()` none where its
+        /// start was busy. The key then holds the record of the odd round's winner at version 2.
+        fn one_key(handles: &[Arc<SqliteStore>; 2]) {
+            let outcomes = race(handles, |side, round| {
+                let expect = match round % 2 {
+                    0 => Expect::Absent,
+                    _ => Expect::Version(1),
+                };
+                Transaction::new().put(contested(round / 2, side), expect)
+            });
+            for round in 0..ROUNDS {
+                let key = contested(round / 2, 0).key();
+                let results = [&outcomes[0][round as usize], &outcomes[1][round as usize]];
+                let applied = results.iter().filter(|(result, _)| result.is_ok()).count();
+                assert_eq!(
+                    applied, 1,
+                    "exactly one put of round {round} on one key applies: {results:?}"
+                );
+                for outcome in results {
+                    let conflict = outcome.0 == Err(CommitError::Conflict(key.clone()));
+                    let rule = format!("round {round} on one key: {outcome:?}");
+                    assert!(outcome.0.is_ok() || conflict || busy(outcome), "{rule}");
+                }
+                if round % 2 == 1 {
+                    let winner = u128::from(results[1].0.is_ok());
+                    assert_eq!(
+                        handles[0].get(&key),
+                        Ok(Some(Versioned::new(contested(round / 2, winner), 2))),
+                        "the key of round {round} holds its winner's record at version 2"
+                    );
+                }
+            }
+        }
+
+        /// The task both racers claim, as `side` stores it in `round`: the token that round grants, with the
+        /// worker of `side` as its holder.
+        fn claimed(round: u128, side: u128) -> Task {
+            let at = Timestamp::from_millis(1_700_000_000_000);
+            let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+            let id = TaskId::mint(at, 1 << 31).expect("an id time inside the id range");
+            let mut task = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
+            let granted = u64::try_from(round).expect("a small round");
+            task.fencing_token = FencingToken::new(granted).expect("a token");
+            if round > 0 {
+                let holder = WorkerId::mint(at, side).expect("an id time inside the id range");
+                task.lease_holder = Some(holder);
+                task.lease_expires_at = Some(Timestamp::from_millis(1_700_000_060_000));
+            }
+            task
+        }
+
+        /// Both commits of a round claim one task's lease: each is fenced under the token the task holds and
+        /// puts the task with the next token and its own worker, under the task's version. In each round
+        /// exactly one applies; the other returns `Fenced` of the task, since its fence is judged under the
+        /// write lock, after the winner's commit, or `Unavailable` with `fault()` none where its start was busy.
+        /// The task then holds the last round's token and its winner's worker.
+        fn one_lease(handles: &[Arc<SqliteStore>; 2]) {
+            let task = claimed(0, 0);
+            handles[0]
+                .commit(Transaction::new().put(Record::Task(task.clone()), Expect::Absent))
+                .expect("the task lands");
+            let outcomes = race(handles, |side, round| {
+                let held = claimed(round, 0);
+                let version = u64::try_from(round).expect("a small round") + 1;
+                Transaction::new().fence(held.id, held.fencing_token).put(
+                    Record::Task(claimed(round + 1, side)),
+                    Expect::Version(version),
+                )
+            });
+            for round in 0..ROUNDS {
+                let results = [&outcomes[0][round as usize], &outcomes[1][round as usize]];
+                let applied = results.iter().filter(|(result, _)| result.is_ok()).count();
+                assert_eq!(
+                    applied, 1,
+                    "exactly one claim of round {round} applies: {results:?}"
+                );
+                for outcome in results {
+                    let fenced = outcome.0 == Err(CommitError::Fenced(task.id));
+                    let rule = format!("round {round} of the lease: {outcome:?}");
+                    assert!(outcome.0.is_ok() || fenced || busy(outcome), "{rule}");
+                }
+            }
+            let last = usize::try_from(ROUNDS).expect("a small count") - 1;
+            let winner = u128::from(outcomes[1][last].0.is_ok());
+            let version = u64::try_from(ROUNDS).expect("a small count") + 1;
+            assert_eq!(
+                handles[1].get(&Key::Task(task.id)),
+                Ok(Some(Versioned::new(
+                    Record::Task(claimed(ROUNDS, winner)),
+                    version
+                ))),
+                "the task holds the last round's token and its winner's worker"
+            );
         }
 
         /// Each batch's keys interleave with every other batch's in key order, so a scan that read two committed

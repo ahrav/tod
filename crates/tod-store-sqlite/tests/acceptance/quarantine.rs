@@ -193,15 +193,20 @@ fn after_fault(
     probe: &Probe,
     model: &mut Model,
     failed: &[Record],
-    expected: (Phase, ErrorClass, i32),
+    expected: ((Phase, ErrorClass, i32), &str),
     refusals: u64,
     failed_at: Option<&[(String, u64)]>,
 ) {
     let fault = store.fault().expect("the fault quarantines the handle");
     assert_eq!(
         (fault.phase(), fault.class(), fault.code()),
-        expected,
+        expected.0,
         "the fault names its phase, class and code"
+    );
+    assert_eq!(
+        fault.to_string(),
+        expected.1,
+        "the fault's text holds its phase, class and code, and no message text"
     );
     let name = model
         .dir
@@ -391,7 +396,10 @@ fn refused_by_the_hook(case: &Path, seed: u64, refusals: u64) {
         &probe,
         &mut model,
         &failed,
-        (Phase::Commit, ErrorClass::Other, COMMIT_HOOK),
+        (
+            (Phase::Commit, ErrorClass::Other, COMMIT_HOOK),
+            "commit failed: other error, code 531",
+        ),
         refusals,
         Some(&failed_at),
     );
@@ -432,7 +440,10 @@ fn filled_under_a_page_limit(case: &Path, seed: u64, refusals: u64) {
         &probe,
         &mut model,
         &failed,
-        (Phase::Put, ErrorClass::Full, FULL),
+        (
+            (Phase::Put, ErrorClass::Full, FULL),
+            "put failed: full error, code 13",
+        ),
         refusals,
         Some(&failed_at),
     );
@@ -528,11 +539,9 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
     damage_a_leaf(&mut model, pick);
     drop(SqliteStore::open(&model.dir, clock()).expect("open passes beside a damaged page"));
     let (reader, _) = Probe::open(&model.dir, |_| {});
-    let scan = reader
-        .scan(RecordKind::Subject)
-        .map_err(|error| error.kind());
+    let scan = reader.scan(RecordKind::Subject);
     assert_eq!(
-        scan,
+        scan.as_ref().map_err(|error| error.kind()),
         Err(PortErrorKind::Unavailable),
         "the scan that touches the page returns no record"
     );
@@ -544,6 +553,13 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
         (Phase::Read, ErrorClass::Corrupt),
         "{fault}"
     );
+    let detail = scan.map(drop).expect_err("the scan's error");
+    assert_eq!(
+        detail.detail(),
+        format!("read failed: corrupt error, code {}", fault.code()),
+        "the scan's detail holds the step, the class and the engine's code, and no message text"
+    );
+    assert_eq!(fault.code() & 0xff, CORRUPT, "{fault}");
     let next = reader.commit(put_all(&model.fresh(1), Expect::Absent));
     assert_eq!(
         next,
@@ -598,7 +614,10 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
         &probe,
         &mut model,
         &failed,
-        (Phase::Put, ErrorClass::Corrupt, CORRUPT),
+        (
+            (Phase::Put, ErrorClass::Corrupt, CORRUPT),
+            "put failed: corrupt error, code 11",
+        ),
         refusals,
         None,
     );

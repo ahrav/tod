@@ -77,6 +77,7 @@ struct Hooks {
     prepared: AtomicUsize,
     refuse_commit: AtomicBool,
     interrupt: AtomicBool,
+    deny_mark: AtomicBool,
 }
 
 const BEGIN: u8 = 1;
@@ -90,6 +91,16 @@ fn adopt(dir: &Path, clock: HostClock) -> (SqliteStore, Arc<Hooks>) {
     let authorizer = move |context: AuthContext<'_>| {
         if seen.counting.load(Ordering::SeqCst) {
             seen.prepared.fetch_add(1, Ordering::SeqCst);
+        }
+        let marks = matches!(
+            context.action,
+            AuthAction::Update {
+                table_name: "meta",
+                ..
+            }
+        );
+        if marks && seen.deny_mark.load(Ordering::SeqCst) {
+            return Authorization::Deny;
         }
         let target = match context.action {
             AuthAction::Transaction { operation } => match operation {
@@ -219,6 +230,53 @@ fn a_rollback_that_leaves_the_transaction_open_retires_the_connection() {
     }
 }
 
+/// An engine error inside the transaction, the clock mark's update that the authorizer denies (code 23), stands
+/// before the `ROLLBACK`. Where the `ROLLBACK` succeeds the handle is quarantined and still reads. Where the
+/// `ROLLBACK` is ignored or denied and leaves the transaction open, the handle closes its connection, a peer
+/// commits, and the fault stays the first error, the clock mark's, with the rollback's error dropped.
+#[test]
+fn a_failed_rollback_after_an_engine_error_keeps_the_first_fault() {
+    for (target, deny) in [(0, false), (ROLLBACK, false), (ROLLBACK, true)] {
+        let rule = format!("rollback target {target}, deny {deny}");
+        let dir = fresh("fault-then-rollback");
+        let (store, hooks) = adopt(&dir, clock());
+        hooks.deny_mark.store(true, Ordering::SeqCst);
+        hooks.deny.store(deny, Ordering::SeqCst);
+        hooks.target.store(target, Ordering::SeqCst);
+        assert_eq!(
+            store.commit(put(subject(2))),
+            Err(CommitError::Unavailable),
+            "{rule}"
+        );
+        hooks.deny_mark.store(false, Ordering::SeqCst);
+        peer_commits(&dir, &subject(2), subject(3), &rule);
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::ClockMark, ErrorClass::Other, 23)),
+            "{rule}: the first error stays the fault"
+        );
+        let read = store.get(&subject(3).key());
+        if target == 0 {
+            assert_eq!(
+                read.map(|row| row.is_some()),
+                Ok(true),
+                "{rule}: the quarantined handle reads the peer's commit"
+            );
+        } else {
+            let read = read.expect_err("a retired handle reads nothing");
+            assert!(read.detail().contains("closed its connection"), "{read:?}");
+        }
+        assert_eq!(store.commit(put(subject(4))), Err(CommitError::Unavailable));
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::ClockMark, ErrorClass::Other, 23)),
+            "{rule}: a later commit leaves the fault"
+        );
+        drop(store);
+        remove(&dir);
+    }
+}
+
 /// `scan` and the four indexed reads, each with its result reduced to whether it answered. commentlint: allow(JUDGE)
 fn retired_reads(store: &SqliteStore) -> [Result<(), PortError>; 5] {
     let at = Timestamp::from_millis(1_700_000_000_000);
@@ -322,6 +380,11 @@ fn an_interrupted_read_leaves_the_handle_usable() {
         .expect_err("an interrupted read");
     hooks.interrupt.store(false, Ordering::SeqCst);
     assert_eq!(read.kind(), PortErrorKind::Unavailable);
+    assert_eq!(
+        read.detail(),
+        "read failed: other error, code 9",
+        "the detail names the step, the class and the engine's code, with no message text"
+    );
     assert_eq!(store.fault(), None, "an interrupt quarantines nothing");
     assert_eq!(store.commit(put(subject(2))), Ok(()), "the handle commits");
     drop(store);
