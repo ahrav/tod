@@ -4313,7 +4313,6 @@ mod invariant {
         use std::cell::RefCell;
         use std::collections::BTreeSet;
 
-        use tod_core::port_error::PortErrorKind;
         use tod_core::ports::intake::COMMIT_BOUND;
         use tod_core::ports::record_store::{Record, RecordKind};
         use tod_core::ports::wiring::InMemoryPorts;
@@ -4993,14 +4992,14 @@ mod invariant {
 
         /// The health case derives `Known` from its calls on this source alone. Each time is a store time in
         /// milliseconds: `created` for the cursor, `checked` for the last good check, `failure` for the last
-        /// failed read with its kind, and one entry of `pending` per pending event.
+        /// failed read, and one entry of `pending` per pending event.
         struct Known {
             source: SourceId,
             compartment: CompartmentId,
             created: u64,
             bound: u64,
             checked: Option<u64>,
-            failure: Option<(u64, PortErrorKind)>,
+            failure: Option<u64>,
             position: Position,
             pending: Vec<u64>,
         }
@@ -5033,7 +5032,7 @@ mod invariant {
                     state,
                     position: self.position,
                     checked_at: self.checked.map(at),
-                    failed_at: self.failure.map(|(failed, _)| at(failed)),
+                    failed_at: self.failure.map(at),
                     pending: self.pending.len(),
                     oldest_pending_at: self.pending.iter().min().copied().map(at),
                 }
@@ -5175,13 +5174,13 @@ mod invariant {
                 (outcome, readings)
             }
 
-            /// One refused read of `source` through `intake_refused`: the source stores an `Unavailable` failure
-            /// at the store's time, as the intake's control fails a read.
+            /// One refused read of `source` through `intake_refused`: the source stores a failure at the store's
+            /// time, as the intake's control fails a read.
             #[track_caller]
             fn refused(&self, source: &SourceId, call: &str) -> Readings {
                 intake_refused(self.fx, source, call);
                 self.update(source, call, |entry, now| {
-                    entry.failure = Some((now, PortErrorKind::Unavailable));
+                    entry.failure = Some(now);
                 });
                 self.every_source_reads(&format!("after {call}"))
             }
@@ -5207,17 +5206,16 @@ mod invariant {
                     let other = (&self.other.kernel, &self.other.ports);
                     let by_other = format!("{what}, by another worker");
                     let seen = health_reads(fx, other, source, &by_other, entry.answer(run, now));
-                    let failure = |health: &IntakeHealth| {
-                        let failure = health.last_failure.as_ref();
-                        failure.map(|failure| (failure.at(), failure.reason().kind()))
-                    };
+                    let stored = cursor_of(fx, source).last_failure;
                     assert_eq!(
-                        (failure(&read), &seen),
                         (
-                            entry.failure.map(|(failed, kind)| (at(failed), kind)),
-                            &read
+                            &read.last_failure,
+                            &seen.last_failure,
+                            stored.as_ref().map(IntakeFailure::at),
+                            &seen
                         ),
-                        "{run}: intake_health {what} names the source's own failure with its kind, and another worker's handle reads the host's answer"
+                        (&stored, &stored, entry.failure.map(at), &read),
+                        "{run}: intake_health {what} reports the failure stored in the source's own cursor whole through both handles, the cursor holds the failure the script made at its store time, and another worker's handle reads the host's answer"
                     );
                     answers.push((source.clone(), read));
                 }
