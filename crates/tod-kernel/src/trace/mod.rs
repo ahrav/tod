@@ -1,3 +1,7 @@
+//! The kernel's three trace methods. Each is a host-side write or read with no fence: the host calls them,
+//! supplies each entry's task, scope and compartment in a `TraceContext`, and authorizes every read of a rebuilt
+//! prompt, since no gate check stands in front of a rebuild.
+
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{CommitError, Expect, Record, Transaction, Versioned};
 use tod_core::records::{
@@ -8,6 +12,11 @@ use tod_core::trace::{Manifest, Prompt, TraceContext, TraceError, TraceLabel, Tr
 use crate::{Kernel, KernelError};
 
 impl Kernel {
+    /// Records one trace entry of any kind label: it puts `payload`'s bytes in the blob store of the context's
+    /// compartment, or keeps a pointer as given, then mints the id, takes `created_at` from the record store's
+    /// clock and commits the entry under `Expect::Absent`. It checks nothing of a `request` entry's payload;
+    /// a rebuild checks it. A failure after the put can leave the blob unreferenced, and a commit refused as
+    /// `OutcomeUnknown` may have applied.
     pub fn record_trace(
         &self,
         context: &TraceContext,
@@ -17,30 +26,30 @@ impl Kernel {
         Ok(self.write_entry(context, kind, payload)?)
     }
 
+    /// Records a model request. Before any write it encodes the manifest within its bound and reads every part
+    /// in the context's compartment, refusing a part as a rebuild does and a summed length unequal to
+    /// `total_len`; it trusts `prompt_hash`, which each rebuild proves. Then it records the manifest's bytes as
+    /// `record_trace` does, with the label `request`.
     pub fn record_model_request(
         &self,
         context: &TraceContext,
         manifest: &Manifest,
     ) -> Result<TraceId, KernelError> {
-        Ok(self.write_request(context, manifest)?)
-    }
-
-    pub fn rebuild_prompt(&self, trace: TraceId) -> Result<Prompt, KernelError> {
-        Ok(self.rebuild(trace)?)
-    }
-
-    fn write_request(
-        &self,
-        context: &TraceContext,
-        manifest: &Manifest,
-    ) -> Result<TraceId, TraceError> {
-        let mut actual: u64 = 0;
+        let bytes = manifest.to_bytes().map_err(TraceError::MalformedManifest)?;
+        let mut actual: u128 = 0;
         for (index, part) in manifest.parts().iter().enumerate() {
-            actual += self.read_part(context.compartment, index, part)?.len() as u64;
+            actual += self.read_part(context.compartment, index, part)?.len() as u128;
         }
         manifest.check_len(actual)?;
-        let payload = TracePayload::Bytes(manifest.to_bytes());
-        self.write_entry(context, TraceLabel::Request.kind(), payload)
+        let payload = TracePayload::Bytes(bytes);
+        Ok(self.write_entry(context, TraceLabel::Request.kind(), payload)?)
+    }
+
+    /// Rebuilds a request's prompt from the stores of the entry's own compartment and returns it only when every
+    /// check passed: the entry, its manifest, each part in order, the length and the whole hash. The checks prove
+    /// the references consistent inside that compartment; the host decides who may read the prompt.
+    pub fn rebuild_prompt(&self, trace: TraceId) -> Result<Prompt, KernelError> {
+        Ok(self.rebuild(trace)?)
     }
 
     fn rebuild(&self, trace: TraceId) -> Result<Prompt, TraceError> {
@@ -52,17 +61,18 @@ impl Kernel {
         else {
             return Err(TraceError::UnknownTrace);
         };
-        let (Some(TraceLabel::Request), PayloadRef::Stored(hash)) =
-            (TraceLabel::of(&entry.kind), &entry.payload_ref)
-        else {
-            return Err(TraceError::NotARequest);
+        let hash = match entry.payload_ref {
+            PayloadRef::Stored(hash) if entry.kind.as_str() == TraceLabel::Request.as_str() => hash,
+            _ => return Err(TraceError::NotARequest),
         };
-        let bytes = self
-            .ports
-            .blob_store
-            .get(entry.compartment, hash)?
-            .ok_or(TraceError::MissingManifest)?;
-        let manifest = Manifest::from_blob(&bytes, hash).map_err(TraceError::MalformedManifest)?;
+        let manifest = {
+            let bytes = self
+                .ports
+                .blob_store
+                .get(entry.compartment, &hash)?
+                .ok_or(TraceError::MissingManifest)?;
+            Manifest::from_blob(&bytes, &hash).map_err(TraceError::MalformedManifest)?
+        };
         manifest.rebuild(|index, part| self.read_part(entry.compartment, index, part))
     }
 
@@ -148,10 +158,14 @@ impl Kernel {
     }
 }
 
+/// `Conflict`, `Fenced` and `Invalid` leave every record unchanged, so they are `Refused`. `Unavailable` can be a
+/// lost answer to a commit that applied, so it and any later result are `OutcomeUnknown`.
 fn commit_refusal(error: CommitError) -> TraceError {
     let kind = match error {
-        CommitError::Unavailable => PortErrorKind::Unavailable,
-        _ => PortErrorKind::Refused,
+        CommitError::Conflict(_) | CommitError::Fenced(_) | CommitError::Invalid => {
+            PortErrorKind::Refused
+        }
+        _ => PortErrorKind::OutcomeUnknown,
     };
     TraceError::Port(PortError::new(kind, &error.to_string()))
 }
@@ -169,15 +183,18 @@ mod tests {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
     use tod_core::ports::entropy::Entropy;
-    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::ports::record_store::{
+        CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+    };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, ModelVersion,
-        PayloadRef, RunId, ScopeId, TaskId, Timestamp, TraceEntry, TraceId, WorkerId,
+        CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, Locator,
+        ModelVersion, PayloadRef, RunId, ScopeId, TaskId, Timestamp, TraceEntry, TraceId,
+        TraceKind, WorkerId,
     };
     use tod_core::trace::{
-        MANIFEST_FORMAT, Manifest, ManifestError, TraceContext, TraceError, TraceLabel,
-        TracePayload,
+        MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError,
+        TraceLabel, TracePayload,
     };
 
     use crate::{Kernel, KernelError};
@@ -186,17 +203,18 @@ mod tests {
         Timestamp::from_millis(millis)
     }
 
+    /// A context whose compartment is bounded by a scope other than the entry's own scope.
     fn context(draw: u128) -> TraceContext {
-        let scope = ScopeId::mint(at(1), draw).expect("time 1 has ids");
-        TraceContext {
-            task: TaskId::mint(at(1), draw + 10).expect("time 1 has ids"),
-            run: RunId::mint(at(1), draw + 20).expect("time 1 has ids"),
-            cost: Cost::from_billionths(42),
-            scope,
-            compartment: CompartmentId::of(scope),
-            model_version: Some(ModelVersion::new("model-7").expect("a version")),
-            instruction_version: Some(InstructionVersion::new("rules-3").expect("a version")),
-        }
+        let mut context = TraceContext::new(
+            TaskId::mint(at(1), draw + 10).expect("time 1 has ids"),
+            RunId::mint(at(1), draw + 20).expect("time 1 has ids"),
+            Cost::from_billionths(42),
+            ScopeId::mint(at(1), draw).expect("time 1 has ids"),
+            CompartmentId::of(ScopeId::mint(at(1), draw + 30).expect("time 1 has ids")),
+        );
+        context.model_version = Some(ModelVersion::new("model-7").expect("a version"));
+        context.instruction_version = Some(InstructionVersion::new("rules-3").expect("a version"));
+        context
     }
 
     fn kernel(ports: Ports) -> Kernel {
@@ -210,6 +228,12 @@ mod tests {
         }
     }
 
+    fn bytes_of(manifest: &Manifest) -> Vec<u8> {
+        manifest
+            .to_bytes()
+            .expect("the manifest is within its bound")
+    }
+
     fn output(kernel: &Kernel, context: &TraceContext, bytes: &[u8]) -> TraceId {
         let payload = TracePayload::Bytes(bytes.to_vec());
         kernel
@@ -217,18 +241,18 @@ mod tests {
             .expect("the output is recorded")
     }
 
-    fn entry(ports: &Ports, id: TraceId) -> TraceEntry {
-        match ports
-            .record_store
-            .get(&Key::TraceEntry(id))
-            .expect("the store reads")
-        {
+    fn entry(store: &dyn RecordStore, id: TraceId) -> TraceEntry {
+        match store.get(&Key::TraceEntry(id)).expect("the store reads") {
             Some(row) => match row.into_record() {
                 Record::TraceEntry(entry) => entry,
                 other => panic!("a trace entry was expected, got {other:?}"),
             },
             None => panic!("the entry is stored"),
         }
+    }
+
+    fn entries(store: &dyn RecordStore) -> Vec<Versioned> {
+        store.scan(RecordKind::TraceEntry).expect("the store scans")
     }
 
     /// An entropy port that gives one draw every time, so two entries minted at one time share an id.
@@ -240,21 +264,37 @@ mod tests {
         }
     }
 
-    /// A blob port whose `get` returns the bytes of one hash with their last byte flipped.
+    /// A blob port over an in-memory store that counts its puts and, when armed, flips the last byte that `get`
+    /// returns for one hash, fails every put, or fails `get` for one hash.
     #[derive(Default)]
-    struct Tampered {
+    struct Faulty {
         inner: InMemoryBlobStore,
-        hash: Mutex<Option<ContentHash>>,
+        tamper: Mutex<Option<ContentHash>>,
+        fail_put: Mutex<Option<PortError>>,
+        fail_get: Mutex<Option<(ContentHash, PortError)>>,
+        puts: Mutex<usize>,
     }
 
-    impl Tampered {
+    fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl Faulty {
         fn tamper(&self, hash: ContentHash) {
-            *self.hash.lock().unwrap_or_else(PoisonError::into_inner) = Some(hash);
+            *locked(&self.tamper) = Some(hash);
+        }
+
+        fn puts(&self) -> usize {
+            *locked(&self.puts)
         }
     }
 
-    impl BlobStore for Tampered {
+    impl BlobStore for Faulty {
         fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            *locked(&self.puts) += 1;
+            if let Some(error) = locked(&self.fail_put).clone() {
+                return Err(error);
+            }
             self.inner.put(compartment, bytes)
         }
 
@@ -263,13 +303,66 @@ mod tests {
             compartment: CompartmentId,
             hash: &ContentHash,
         ) -> Result<Option<Vec<u8>>, PortError> {
+            if let Some((_, error)) = locked(&self.fail_get).as_ref().filter(|(at, _)| at == hash) {
+                return Err(error.clone());
+            }
             let mut bytes = self.inner.get(compartment, hash)?;
-            if *self.hash.lock().unwrap_or_else(PoisonError::into_inner) == Some(*hash)
+            if *locked(&self.tamper) == Some(*hash)
                 && let Some(last) = bytes.as_mut().and_then(|bytes| bytes.last_mut())
             {
                 *last ^= 1;
             }
             Ok(bytes)
+        }
+    }
+
+    /// A record port over an in-memory store that, when armed, applies a commit and then answers `Unavailable`,
+    /// fails `get` for one key, or fails `now`.
+    struct Flaky {
+        inner: Arc<dyn RecordStore>,
+        lose_reply: Mutex<bool>,
+        fail_get: Mutex<Option<Key>>,
+        fail_now: Mutex<bool>,
+    }
+
+    const READ_FAILED: &str = "the read failed";
+
+    impl Flaky {
+        fn over(inner: Arc<dyn RecordStore>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                lose_reply: Mutex::new(false),
+                fail_get: Mutex::new(None),
+                fail_now: Mutex::new(false),
+            })
+        }
+    }
+
+    impl RecordStore for Flaky {
+        fn now(&self) -> Result<Timestamp, PortError> {
+            if *locked(&self.fail_now) {
+                return Err(PortError::new(PortErrorKind::Unavailable, READ_FAILED));
+            }
+            self.inner.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            if locked(&self.fail_get).as_ref() == Some(key) {
+                return Err(PortError::new(PortErrorKind::OutcomeUnknown, READ_FAILED));
+            }
+            self.inner.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)?;
+            if *locked(&self.lose_reply) {
+                return Err(CommitError::Unavailable);
+            }
+            Ok(())
         }
     }
 
@@ -280,8 +373,9 @@ mod tests {
         memory.clock().set(at(9_000));
         let ports = memory.ports();
         let home = context(1);
+        assert_ne!(home.compartment, CompartmentId::of(home.scope));
         let id = output(&kernel(ports.clone()), &home, b"model output");
-        let stored = entry(&ports, id);
+        let stored = entry(&*ports.record_store, id);
         assert_eq!(stored.id, id);
         assert_eq!(stored.kind, TraceLabel::Output.kind());
         assert_eq!(
@@ -310,6 +404,53 @@ mod tests {
             ports.blob_store.get(home.compartment, &hash),
             Ok(Some(b"model output".to_vec()))
         );
+        // An empty output is put and read back as any other.
+        let empty = output(&kernel(ports.clone()), &home, b"");
+        let none = ContentHash::of(b"");
+        assert_eq!(
+            entry(&*ports.record_store, empty).payload_ref,
+            PayloadRef::Stored(none)
+        );
+        assert_eq!(
+            ports.blob_store.get(home.compartment, &none),
+            Ok(Some(vec![]))
+        );
+        let request = Manifest::new(vec![EvidenceRef::Trace(empty)], vec![1], 0, none)
+            .expect("one breakpoint");
+        let kernel = kernel(ports);
+        let id = kernel
+            .record_model_request(&home, &request)
+            .expect("the request is recorded");
+        let prompt = kernel.rebuild_prompt(id).expect("the prompt rebuilds");
+        assert_eq!(
+            (prompt.bytes(), prompt.breakpoint_offsets()),
+            (&[][..], &[0][..])
+        );
+    }
+
+    #[test]
+    fn a_pointer_entry_keeps_its_locator_and_hash_and_puts_nothing() {
+        let faulty = Arc::new(Faulty::default());
+        let ports = Ports {
+            blob_store: faulty.clone(),
+            ..InMemoryPorts::new(3).ports()
+        };
+        let home = context(1);
+        let locator = Locator::new("elsewhere/7").expect("a locator");
+        let hash = ContentHash::of(b"bytes held elsewhere");
+        let payload = TracePayload::Pointer {
+            locator: locator.clone(),
+            hash,
+        };
+        let id = kernel(ports.clone())
+            .record_trace(&home, TraceLabel::Output.kind(), payload)
+            .expect("the pointer entry is recorded");
+        assert_eq!(
+            entry(&*ports.record_store, id).payload_ref,
+            PayloadRef::Fetchable { locator, hash }
+        );
+        assert_eq!(faulty.puts(), 0, "a pointer entry puts no blob");
+        assert_eq!(ports.blob_store.get(home.compartment, &hash), Ok(None));
     }
 
     #[test]
@@ -328,7 +469,7 @@ mod tests {
         assert_eq!(
             error,
             TraceError::Port(PortError::new(
-                PortErrorKind::Unavailable,
+                PortErrorKind::OutcomeUnknown,
                 "record store unavailable"
             ))
         );
@@ -360,6 +501,43 @@ mod tests {
         );
     }
 
+    /// The commit lands and its answer is lost: the caller hears `OutcomeUnknown`, and the store holds the entry.
+    #[test]
+    fn a_commit_that_applies_and_answers_unavailable_is_outcome_unknown() {
+        let memory = InMemoryPorts::new(3);
+        let flaky = Flaky::over(memory.ports().record_store);
+        *locked(&flaky.lose_reply) = true;
+        let ports = Ports {
+            record_store: flaky,
+            ..memory.ports()
+        };
+        let home = context(1);
+        let error = refusal(kernel(ports).record_trace(
+            &home,
+            TraceLabel::Output.kind(),
+            TracePayload::Bytes(b"landed".to_vec()),
+        ));
+        assert_eq!(
+            error,
+            TraceError::Port(PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                "record store unavailable"
+            ))
+        );
+        assert_eq!(memory.record_store().commits(), 1, "one commit is tried");
+        let stored = entries(memory.record_store());
+        assert_eq!(stored.len(), 1, "the entry landed once");
+        let Record::TraceEntry(landed) = stored[0].record() else {
+            panic!("a trace entry is stored");
+        };
+        let hash = ContentHash::of(b"landed");
+        assert_eq!(landed.payload_ref, PayloadRef::Stored(hash));
+        assert_eq!(
+            memory.ports().blob_store.get(home.compartment, &hash),
+            Ok(Some(b"landed".to_vec()))
+        );
+    }
+
     #[test]
     fn an_id_past_the_clock_range_is_unavailable() {
         let memory = InMemoryPorts::new(3);
@@ -385,7 +563,7 @@ mod tests {
         let request = kernel
             .record_model_request(&home, &first)
             .expect("the request is recorded");
-        let whole = [b"answer".as_slice(), &first.to_bytes()].concat();
+        let whole = [b"answer".as_slice(), &bytes_of(&first)].concat();
         let second = Manifest::new(
             vec![EvidenceRef::Trace(part), EvidenceRef::Trace(request)],
             vec![1, 2],
@@ -402,11 +580,47 @@ mod tests {
     }
 
     #[test]
-    fn the_rebuild_checks_the_manifest_and_each_part_against_its_hash() {
-        let tampered = Arc::new(Tampered::default());
+    fn a_request_of_no_parts_records_and_rebuilds_empty() {
+        let kernel = kernel(InMemoryPorts::new(3).ports());
+        let home = context(1);
+        let empty = Manifest::new(vec![], vec![], 0, ContentHash::of(b"")).expect("no breakpoints");
+        let id = kernel
+            .record_model_request(&home, &empty)
+            .expect("the request is recorded");
+        let prompt = kernel.rebuild_prompt(id).expect("the prompt rebuilds");
+        assert_eq!(
+            (prompt.bytes(), prompt.breakpoint_offsets()),
+            (&[][..], &[][..])
+        );
+    }
+
+    /// The bound is checked before any part is read: the parts name nothing stored, and the refusal is the
+    /// manifest's length, with no put and no commit.
+    #[test]
+    fn a_manifest_past_its_bound_is_refused_before_any_read() {
+        let faulty = Arc::new(Faulty::default());
+        let memory = InMemoryPorts::new(3);
         let ports = Ports {
-            blob_store: tampered.clone(),
-            ..InMemoryPorts::new(3).ports()
+            blob_store: faulty.clone(),
+            ..memory.ports()
+        };
+        let parts =
+            vec![EvidenceRef::Blob(ContentHash::of(b"never put")); MAX_MANIFEST_LEN / 33 + 1];
+        let long = Manifest::new(parts, vec![], 0, ContentHash::of(b"")).expect("no breakpoints");
+        assert_eq!(
+            refusal(kernel(ports).record_model_request(&context(1), &long)),
+            TraceError::MalformedManifest(ManifestError::TooLong)
+        );
+        assert_eq!((faulty.puts(), memory.record_store().commits()), (0, 0));
+    }
+
+    #[test]
+    fn the_rebuild_checks_the_manifest_and_each_part_against_its_hash() {
+        let faulty = Arc::new(Faulty::default());
+        let memory = InMemoryPorts::new(3);
+        let ports = Ports {
+            blob_store: faulty.clone(),
+            ..memory.ports()
         };
         let kernel = kernel(ports.clone());
         let home = context(1);
@@ -414,21 +628,53 @@ mod tests {
         let parts = vec![EvidenceRef::Trace(part)];
         let manifest =
             Manifest::new(parts, vec![], 4, ContentHash::of(b"part")).expect("no breakpoints");
+        let manifest_hash = ContentHash::of(&bytes_of(&manifest));
+
+        // At recording, a part whose bytes do not match its hash is refused before any write.
+        faulty.tamper(ContentHash::of(b"part"));
+        let (puts, commits) = (faulty.puts(), memory.record_store().commits());
+        assert_eq!(
+            refusal(kernel.record_model_request(&home, &manifest)),
+            TraceError::PartMismatch(0)
+        );
+        assert_eq!(
+            (faulty.puts(), memory.record_store().commits()),
+            (puts, commits)
+        );
+        assert_eq!(
+            ports.blob_store.get(home.compartment, &manifest_hash),
+            Ok(None)
+        );
+
+        *locked(&faulty.tamper) = None;
         let request = kernel
             .record_model_request(&home, &manifest)
             .expect("the request is recorded");
-        tampered.tamper(ContentHash::of(&manifest.to_bytes()));
+        faulty.tamper(manifest_hash);
         assert_eq!(
             refusal(kernel.rebuild_prompt(request)),
             TraceError::MalformedManifest(ManifestError::NotItsHash)
         );
-        tampered.tamper(ContentHash::of(b"part"));
+        faulty.tamper(ContentHash::of(b"part"));
         assert_eq!(
             refusal(kernel.rebuild_prompt(request)),
             TraceError::PartMismatch(0)
         );
+        *locked(&faulty.tamper) = None;
 
-        let newer = [&[0x02][..], &manifest.to_bytes()[1..]].concat();
+        // Valid manifest bytes under any kind but `request` are no request.
+        for kind in [
+            TraceLabel::Checkpoint.kind(),
+            TraceKind::new("tool").expect("a label"),
+        ] {
+            let payload = TracePayload::Bytes(bytes_of(&manifest));
+            let id = kernel
+                .record_trace(&home, kind, payload)
+                .expect("the entry is recorded");
+            assert_eq!(refusal(kernel.rebuild_prompt(id)), TraceError::NotARequest);
+        }
+
+        let newer = [&[0x02][..], &bytes_of(&manifest)[1..]].concat();
         let payload = TracePayload::Bytes(newer);
         let id = kernel
             .record_trace(&home, TraceLabel::Request.kind(), payload)
@@ -458,6 +704,100 @@ mod tests {
         assert_eq!(
             refusal(kernel.rebuild_prompt(missing)),
             TraceError::MissingManifest
+        );
+    }
+
+    /// Each port failure comes back as `TraceError::Port` with the adapter's own error, and a failure before the
+    /// commit commits nothing.
+    #[test]
+    fn a_failed_read_or_put_is_the_ports_own_error() {
+        let memory = InMemoryPorts::new(3);
+        let faulty = Arc::new(Faulty::default());
+        let flaky = Flaky::over(memory.ports().record_store);
+        let ports = Ports {
+            blob_store: faulty.clone(),
+            record_store: flaky.clone(),
+            ..memory.ports()
+        };
+        let kernel = kernel(ports.clone());
+        let home = context(1);
+        let blob = ports
+            .blob_store
+            .put(home.compartment, b"head")
+            .expect("the blob store takes the blob");
+        let part = output(&kernel, &home, b"tail");
+        let manifest = Manifest::new(
+            vec![EvidenceRef::Blob(blob), EvidenceRef::Trace(part)],
+            vec![2],
+            8,
+            ContentHash::of(b"headtail"),
+        )
+        .expect("one breakpoint");
+        let request = kernel
+            .record_model_request(&home, &manifest)
+            .expect("the request is recorded");
+        let failed = PortError::new(PortErrorKind::Unavailable, "the put failed");
+        let read_failed = PortError::new(PortErrorKind::OutcomeUnknown, READ_FAILED);
+
+        let commits = memory.record_store().commits();
+        *locked(&faulty.fail_put) = Some(failed.clone());
+        let payload = TracePayload::Bytes(b"lost".to_vec());
+        let kind = TraceLabel::Output.kind();
+        assert_eq!(
+            refusal(kernel.record_trace(&home, kind, payload)),
+            TraceError::Port(failed.clone())
+        );
+        assert_eq!(
+            refusal(kernel.record_model_request(&home, &manifest)),
+            TraceError::Port(failed)
+        );
+        assert_eq!(
+            memory.record_store().commits(),
+            commits,
+            "a failed put commits nothing"
+        );
+        *locked(&faulty.fail_put) = None;
+
+        let manifest_hash = ContentHash::of(&bytes_of(&manifest));
+        for hash in [blob, ContentHash::of(b"tail"), manifest_hash] {
+            *locked(&faulty.fail_get) = Some((hash, read_failed.clone()));
+            assert_eq!(
+                refusal(kernel.rebuild_prompt(request)),
+                TraceError::Port(read_failed.clone())
+            );
+            if hash != manifest_hash {
+                assert_eq!(
+                    refusal(kernel.record_model_request(&home, &manifest)),
+                    TraceError::Port(read_failed.clone())
+                );
+            }
+        }
+        *locked(&faulty.fail_get) = None;
+
+        for key in [Key::TraceEntry(request), Key::TraceEntry(part)] {
+            *locked(&flaky.fail_get) = Some(key);
+            assert_eq!(
+                refusal(kernel.rebuild_prompt(request)),
+                TraceError::Port(read_failed.clone())
+            );
+        }
+        assert_eq!(
+            refusal(kernel.record_model_request(&home, &manifest)),
+            TraceError::Port(read_failed)
+        );
+        *locked(&flaky.fail_get) = None;
+
+        *locked(&flaky.fail_now) = true;
+        let payload = TracePayload::Bytes(b"late".to_vec());
+        let kind = TraceLabel::Output.kind();
+        assert_eq!(
+            refusal(kernel.record_trace(&home, kind, payload)),
+            TraceError::Port(PortError::new(PortErrorKind::Unavailable, READ_FAILED))
+        );
+        assert_eq!(
+            memory.record_store().commits(),
+            commits,
+            "a failed read commits nothing"
         );
     }
 }

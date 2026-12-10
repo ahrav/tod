@@ -1100,9 +1100,10 @@ Decision 8 of the package 1 specification. A model request is a `TraceEntry` of 
 changes: the nine sealed records already hold what a request needs (the task, the run, the kind label, the
 versions, the payload reference, the cost and the place), and a manifest is a payload like any other. The core
 names no provider. `crates/tod-core/src/trace.rs` holds the manifest, `TraceContext` (the values every entry
-takes from its caller), `TracePayload` (bytes or a pointer), `Prompt`, `TraceError` and `TraceLabel` with the
-three labels this unit names, `request`, `output` and `checkpoint`. Breakpoints are counts of parts; the adapter
-that speaks to a provider maps a count to that provider's own marker.
+takes from its caller, with a constructor that leaves both versions unset), `TracePayload` (bytes or a pointer),
+`Prompt`, `TraceError` and `TraceLabel` with the three labels this unit names, `request`, `output` and
+`checkpoint`. Breakpoints are counts of parts; the adapter that speaks to a provider maps a count to that
+provider's own marker.
 
 - **The manifest's fields**, in this order: `parts`, the `EvidenceRef` of each part of the whole prompt in order;
   `breakpoints`, each a count of parts after which a cached prefix ends, strictly rising from at least 1 to at
@@ -1110,43 +1111,80 @@ that speaks to a provider maps a count to that provider's own marker.
   prompt. Its bytes are the varint of its own format number, `MANIFEST_FORMAT` (1), then the `postcard` encoding of
   the four fields. The format number is the manifest's own, apart from the records' form level: a later format
   reads every earlier one, and a format above the binary's is refused as `ManifestError::NewerFormat`, carried by
-  the malformed-manifest refusal. A format of 0, a cut or trailing byte and a field that breaks the wire format are
-  `Malformed`; decoded fields pass the constructor's breakpoint checks. With at most four breakpoints a manifest
-  is at most 160 bytes plus 34 for each part: an event or trace part is 17 bytes and a blob part 33.
+  the malformed-manifest refusal. The number covers the bytes and the accepted values of the four fields and of
+  the types they embed (`EvidenceRef`, the minted ids, `ContentHash`): a change to any of them raises it in the
+  same commit, and the reader keeps a decoder for each earlier format. A format of 0, a cut or trailing byte and a
+  field that breaks the wire format are `Malformed`; decoded fields pass the constructor's breakpoint checks.
+- **The manifest's size.** With at most four breakpoints, `Manifest::to_bytes` writes at most 160 bytes plus 34
+  for each part: an event or trace part is 17 bytes and a blob part 33. That is a property of the writer:
+  `from_bytes` also reads longer, non-canonical varints of the same fields. Both stop at `MAX_MANIFEST_LEN`, 1 MiB
+  with the format number, room for about 30,000 parts and the figure of a record body's `MAX_BODY_LEN`: `to_bytes` and so
+  `record_model_request` refuse a longer manifest before any read or write, and `from_bytes` refuses longer bytes
+  after the format checks and before it decodes a field, as `ManifestError::TooLong`. The bound limits the
+  decoder's input, so a stored list of breakpoints or parts cannot grow a vector past it; it bounds neither the
+  blob read before the decode nor the rebuilt prompt. It never falls, so every manifest written under it stays
+  readable. Each request lists its whole prompt, so a session of `T` requests stores manifests and reads parts
+  in a count that grows with `T` squared; a manifest that names an earlier one as its prefix is the later remedy,
+  and a measured session size on the on-disk adapters is what would bring it in.
+- **What `record_model_request` takes.** A `TraceContext` and a `Manifest` built by `Manifest::new`, so
+  breakpoints that do not rise or pass the parts are refused as `ManifestError` before the method runs, and the
+  method checks the content: the length against the parts at recording, the whole hash at each rebuild. The
+  manifest's counts and `total_len` are `u64` under "The rules that keep stored bytes stable"; a part's index in
+  `TraceError` is `usize`, since an error value is never stored.
 - **The prompt is its parts' bytes in order.** A part's bytes are the payload of what its reference names: an
   event's `payload_hash` blob, a trace entry's `payload_ref` blob (for a request entry, its manifest bytes), or
-  the blob itself. Bytes between parts, such as role markers or separators, are blob parts. The prompt's bytes as
-  one value are stored nowhere.
+  the blob itself. Bytes between parts, such as role markers or separators, are blob parts. Recording writes no
+  concatenated prompt: a prompt of one non-empty part is that part's blob, and no recording or rebuild puts a
+  blob that holds a prompt of two non-empty parts or more.
 - **A trace entry is written once.** `record_trace` commits the entry under `Expect::Absent` and no method
   changes it later.
 - **Recording is a host-side write with no fence**, blob first and record second: `record_trace` puts the bytes in
-  the blob store of the entry's compartment, or keeps a pointer as `PayloadRef::Fetchable`, then mints the id from
-  the `Clock` and `Entropy` ports, takes `created_at` from `RecordStore::now` and commits the entry. A kill between
-  the two leaves an unreferenced blob, never an entry that names a missing blob. `record_trace` reads no task
-  record: the caller is the host, which knows the task's scope and compartment. An id that cannot be minted is
-  `TraceError::IdUnavailable`. A refused commit is `TraceError::Port`: `Unavailable` as a `PortError` of that
-  kind, any other result as a `PortError` of kind `Refused` whose detail names the result.
-- **What recording checks.** `record_model_request` reads every part before it writes anything: the part's
-  record exists in the entry's compartment, its blob is there and its bytes equal their hash; a part that names a
-  pointer entry is refused; the parts' summed length must equal `total_len`. Then it records the manifest's bytes
-  with the label `request`. It trusts the stated `prompt_hash`, which every rebuild proves, so a wrong hash is
-  recorded and its rebuild is refused. A refused request puts no blob.
+  the blob store of the entry's compartment, or keeps a pointer as `PayloadRef::Fetchable` with its locator and
+  hash as given, then mints the id from the `Clock` and `Entropy` ports, takes `created_at` from
+  `RecordStore::now` and commits the entry. A kill between the two leaves an unreferenced blob, never an entry
+  that names a missing blob. `record_trace` reads no task record: the caller is the host, which knows the task's
+  scope and compartment and supplies them together. An id that cannot be minted is `TraceError::IdUnavailable`. A
+  refused commit is `TraceError::Port`: `Conflict`, `Fenced` and `Invalid` leave every record unchanged and are a
+  `PortError` of kind `Refused` whose detail names the result; `Unavailable`, and any result the record store adds
+  later, is kind `OutcomeUnknown`, since the store documents it as possibly a lost answer to a commit that
+  applied, and `PortErrorKind::Unavailable` promises a call that took no effect. That mapping replaces the
+  ticket's `Unavailable` by the lead's ruling on the decision panel's `ask:trace-commit-kind`. Every other port
+  failure is `TraceError::Port` with the adapter's error unchanged.
+- **What recording checks.** `record_model_request` encodes the manifest within its bound and reads every part
+  before it writes anything: the part's record exists in the entry's compartment, its blob is there and its bytes
+  equal their hash; a part that names a pointer entry is refused; the parts' summed length must equal
+  `total_len`, summed so that no overflow can make it equal. Then it records the manifest's bytes with the label
+  `request`. It trusts the stated `prompt_hash`, which every rebuild proves, so a wrong hash is recorded and its
+  rebuild is refused. A request refused by these checks puts no blob and commits no record. A request refused
+  after them (an id that cannot be minted, the store's clock, the commit) can leave its manifest blob, as
+  `record_trace` can leave its payload, and a commit refused as `OutcomeUnknown` may have applied its entry.
 - **A rebuild reads one compartment.** `rebuild_prompt` reads, in order: the trace entry (absent is
   `UnknownTrace`; another kind or a pointer payload is `NotARequest`); the manifest blob in the entry's compartment
-  (absent is `MissingManifest`; bytes unequal to their hash or bytes that do not decode are `MalformedManifest`);
-  each part in order, its record (absent is `MissingPart`, a record of another compartment `ForeignPart`, a
-  pointer entry `PointerPart`) and then its blob (absent is `MissingPart`, unequal to its hash `PartMismatch`),
-  each with the part's index from 0 in the whole prompt; last the length and the whole hash (`LengthMismatch`,
-  `PromptHashMismatch`). It returns the bytes and the byte offset of each breakpoint only when every check
-  passed. Recording and rebuilding share one read of a part, so both see only the entry's compartment.
+  (absent is `MissingManifest`; bytes unequal to their hash, longer than the bound or that do not decode are
+  `MalformedManifest`); each part in order, its record (absent is `MissingPart`, a record of another compartment
+  `ForeignPart`, a pointer entry `PointerPart`) and then its blob (absent is `MissingPart`, unequal to its hash
+  `PartMismatch`), each with the part's index from 0 in the whole prompt; last the length and the whole hash
+  (`LengthMismatch`, `PromptHashMismatch`). Past `total_len` it reads and sums the remaining parts, so a later
+  part's refusal still comes first and the length refusal states the whole sum, and it holds no more of their
+  bytes. It returns the bytes and the byte offset of each breakpoint only when every check passed. Recording and
+  rebuilding share one read of a part, so both see only the entry's compartment. The checks prove the references
+  consistent inside that compartment and authorize no reader: the host decides who reads a prompt, and the
+  gate's read check in front of a rebuild is a later unit's.
+- **What the checks prove.** `PartMismatch` and `MalformedManifest(NotItsHash)` judge the bytes the blob port
+  returns. A blob adapter that checks a blob's hash itself and refuses the read gives `TraceError::Port` with no
+  part index; matching that refusal to the trace's own refusals belongs to the unit that wires the on-disk
+  adapters. The length and the whole hash prove the prompt's bytes and not the boundaries between its parts, so a
+  breakpoint's offset rests on an event's `payload_hash` and compartment, and a trace entry's `payload_ref` and
+  compartment, staying as they were committed; no kernel verb rewrites them, and a store rule that enforces it is
+  a later port change.
 - **`record_trace` writes any kind label.** The host records outputs, checkpoints of its own and other labels
   through it; a `request` entry written that way skips the recording checks, and its rebuild still checks every
   part, the length and the whole hash, so no unchecked prompt is returned. `record_model_request` is the one
   method that checks a request before it is recorded.
-- **A commit that answers `Unavailable` may have applied.** The record store's `CommitError::Unavailable` can
-  mean a lost answer, and the ticket maps it to a `PortError` of kind `Unavailable`. A host that records again
-  mints a new id, so a retry can leave a second entry of the same payload; each entry is still whole and
-  written once.
+- **A retry after `OutcomeUnknown` reads first.** A host that records again mints a new id, so a retry after a
+  commit that applied leaves a second entry of the same payload; each entry is still whole and written once. A
+  caller that retries after `OutcomeUnknown` reads the record store first. Whether a trace entry's id should be a
+  function of its content, so a retry lands on the same key, is left open for a later ticket.
 - **Kernel shape.** The three methods stand in `crates/tod-kernel/src/trace/mod.rs`, beside the fifteen verbs and
   outside the verb modules. `KernelError` gains one appended variant, `Trace(TraceError)`. The step's checkpoint is
   no trace method: it is one more put of the fenced step commit.
