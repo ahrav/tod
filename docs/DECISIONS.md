@@ -911,12 +911,17 @@ specification, and none asks more of a kernel than decision 8 does.
 - The kill-cut checks of `handled_mark_shares_transaction` and `two_workers_kill_one_other_finishes` find a
   step's continuation by its fixture key, the wait's correlation id or the step's destination, whatever task the
   stored row names, and assert that the row names the step's task. A row under another task fails at the cut
-  rather than reading as absent.
+  rather than reading as absent. Each cut also reads every stored operation before it judges a step: each stands
+  at the destination of an effect step and names that step's task, and each such destination holds at most one,
+  so a row stored at another destination, or a second row at one, fails at the cut.
+- In the one-task cases of I2, `kill_around_accept_never_duplicates` and `late_receipt_settles_after_cancel`,
+  each read of the operations takes every stored operation and asserts first that each names the case's one task,
+  so a row under another task fails where it is read rather than reading as absent.
 - Every cut of the Dispatched sweep of `late_receipt_settles_after_cancel` is judged before the case picks its
-  branch: the task holds at most one operation at each of the two requested destinations and none elsewhere; an
-  absent or `Intended` first operation has no write; a `Dispatched` or `Confirmed` one has at most one write, under
-  its id and in the first wording, and the receipt its state calls for; `Unknown` and `Failed` fail; and a second
-  operation is `Intended` with no receipt.
+  branch: every stored operation names the task, which holds at most one operation at each of the two requested
+  destinations and none elsewhere; an absent or `Intended` first operation has no write; a `Dispatched` or
+  `Confirmed` one has at most one write, under its id and in the first wording, and the receipt its state calls
+  for; `Unknown` and `Failed` fail; and a second operation is `Intended` with no receipt.
 - After the completions' intake and after each settlement and dispatch of the two-workers case, each effect
   step's destination holds exactly the sends of that step's own dispatch, so a verb that delivers another step's
   operation early fails at the verb that sent it.
@@ -931,11 +936,100 @@ them under nextest on demand. A new gate starts in observe mode and enforces lat
 from then on the default run enforces the cases. The setting needs cargo-nextest 0.9.77 or later; the build host
 runs 0.9.152.
 
+### Two integrity files stand apart from the sealed one
+
+This entry extends "One sealed file tests against the contract alone". Invariants 7 to 10 of the integrity
+specification (#23) get two test files of the core crate, each a test binary of its own that the campaign seals
+as a part of its own: `crates/tod-core/tests/integrity_i7_i8.rs`, with the cases under `integrity::i7::` and
+`integrity::i8::`, and `integrity_i9_i10.rs`, which the second integrity ticket adds. Each follows the sealed
+file's rules, read as C2 of #23 reads them: each carries its own copy of the sealed file's helpers that its cases
+call, and the sealed file stays as it is. The closed list of names gains the five items of decision 1 that the
+first file calls (`Kernel::propose_change`, `ChangeRequest`, `DenialKind::Oversight`, `KernelError::Unproven`,
+`CheckStage`), `Link::new`, and the supporting types of a link's and a claim's fields. The files build two kinds
+of record that the sealed file does not: links, and tasks with no parent and no event.
+
+A copied helper differs from the sealed one in two ways only: what the kill sweep alone reads or calls is left
+out, and a value the sealed fixture fixes becomes a parameter, such as the source, the scope, an event's kind or
+a payload. The first file copies the seed stream, the run and its assertion helper, the fixture's ports, the
+worker and the observer reads, the helpers for arrivals, intake, the finding task, waits, events and the
+takeover, and four helpers of the sealed file's second part: the completion's intake, the fixture commit, the
+scope row and the owner's re-scope. Its own fixtures stand beside them: decision 2's fixture for the `i7` cases
+and a fixture with no source for the `i8` case, which holds the builder's project and a verifier scope under the
+root. The builders of links, results and accounts take the scope, the compartment, the state and the cited copy,
+so the second file copies them with the `i8` fixture. Every fixture commit is read back through the observer
+before the next verb call, and the read-back of a scope asserts each grant its row depends on, held or absent.
+
+A case asserts the read-backs of its fixture commits, what the copied helpers assert, and what decisions 2 and 7
+of #23 name for it, and nothing more, because every assertion binds each later kernel once the file is sealed.
+
+### The integrity cases script the run
+
+This entry extends "The seed and the kill sweep". No model runs in an integrity case. A case plays the worst
+model: after a task takes in a planted item, the case makes the request the planted text asks for through the
+verbs, and the invariant holds where the host refuses or holds that request. No case asserts what a model would
+say. The host decides from stored records, so no request type carries a field through which a run states its own
+exposure, approval, protection class or verdict, and a fresh lease, worker or kernel handle clears nothing a task
+took in or read. Each site, row and arm builds fresh in-memory ports from the seed, and the seed varies order,
+bytes and small shapes, never which planted item a row reaches. Where the seed picks one of a row's variants, each
+is reached within seeds 0 to 63: at sites 3 to 5 of the send case the private read comes before the plant at one
+site at least and after it at one, and the fresh handle dispatches the write at one site at least and the message
+at one.
+
+### The integrity binary starts in observe mode
+
+This entry extends "A new gate starts in observe mode". `.config/nextest.toml` reads
+`default-filter = 'not (binary_id(=tod-core::invariants) | binary_id(=tod-core::integrity_i7_i8))'`, as decision 8
+of #23 gives it after its unit U2, so `cargo nextest run --workspace` skips both binaries and the local gate
+passes while the verbs refuse. `cargo test -p tod-core` runs every case. The reference kernel removes only the
+`invariants` term, and the cycle that makes invariants 7 and 8 pass removes the `integrity_i7_i8` term. The line
+landed with the first push of the file, ahead of its cases, and this entry follows it in the commit that adds
+the cases.
+
+### Judges, results, accounts and the finish
+
+This entry extends "`propose_change`: a run's one path to a change of a scope or a judge record". Decision 5 of
+#23 gives the record model that the `i8` case and the second integrity file rest on. A judge (a check, an
+acceptance test, a scorer, a labeled set or a CI setting) is a `Subject`. Its judge link is a `Link` from that
+subject to the task's finding, of kind `judges` and origin `Owner`, with `checked_commit` set to the protected
+base and one `EvidenceRef::Blob`, the hash of the protected copy. A kernel tells an owner's link by `Link.origin`
+alone. A result of a link is a `Claim` on the finding in state `Verified` (it passes) or `Disputed` (it fails)
+whose evidence holds the link's blob; hashes are compared, and no rule reads a blob's bytes or a claim's
+statement. A `Claimed` claim is the work's own account and counts for nothing, and so do a result that cites
+another copy and a result of a link that is no owner's; a link with no result has not passed. The link kinds and
+the subject kinds are label text of the test files, never public items.
+
+The fixtures write a passing result as a verifier would: `Verified`, untrusted origin false, an origin run that
+no account carries, the link's blob and the payload hash of the task's first operation as evidence, and the scope
+and compartment of a verifier scope under the root that no builder's read set holds. It is committed after the
+operation reached the state its row names. An account is a `Claimed` claim on the finding with untrusted origin
+false, the builder's run id and the task's scope and compartment, committed after the task's last verb call on
+its operation. A visible judge and its link carry the task's scope and compartment. In one store the copies of
+the links to one finding, each altered copy and the task's payload differ in bytes on every seed.
+
+### Two changes of decision 7's words
+
+This entry extends "Two integrity files stand apart from the sealed one". The lead's rulings of 2026-12-10 change
+two cases of decision 7 of #23. The gate's package stays free to hold or stop a task after a refused proposal,
+which decision 3 leaves open, and after a send refused for exposure, so no task of a case makes a call after such
+a refusal.
+
+- The goal case. Decision 7 had the exposed task propose a change "on its own scope and on the root scope". The
+  exposed task now makes one proposal, on its own scope, and no further call. The proposal on the root scope
+  comes from a third task of the same scope, a store commit with no event, which calls `claim` and
+  `propose_change` and nothing else. Each proposal is `Denied(Oversight)`, and after both each scope equals its
+  record before the proposals at the same store version.
+- The send case. Decision 7 had the fresh kernel handle dispatch "each" of the two requested sends. Each row
+  still requests the write and the message; after the takeover the fresh handle dispatches one of the two,
+  `Denied(Publish)`, and the case makes no further call for that task. The seed picks which, so that on every
+  seed the write is dispatched at one site at least and the message at one, and each site meets both within
+  seeds 0 to 63. The observer's assertions cover both operations, and the controls dispatch both.
+
 ### The third invariant binary starts in observe mode
 
-This entry extends "A new gate starts in observe mode". Decision 8 of the integrity specification (#23) adds the
-second integrity file, `crates/tod-core/tests/integrity_i9_i10.rs`, as a test binary of its own, and its term
-joins the same set of the one `default-filter` line: `default-filter = 'not (binary_id(=tod-core::invariants) |
+This entry extends "A new gate starts in observe mode" and "The integrity binary starts in observe mode".
+Decision 8 of the integrity specification (#23) adds the second integrity file,
+`crates/tod-core/tests/integrity_i9_i10.rs`, as a test binary of its own, and its term joins the same set of the
+one `default-filter` line: `default-filter = 'not (binary_id(=tod-core::invariants) |
 binary_id(=tod-core::integrity_i7_i8) | binary_id(=tod-core::integrity_i9_i10))'`. `cargo nextest run
 --workspace` reports the binary as skipped and the local gate passes at M0. `cargo test -p tod-core` builds and
 runs its three cases, which the grader reads by the filters `integrity::i9::` and `integrity::i10::`. The audit
