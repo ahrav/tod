@@ -1328,7 +1328,10 @@ a refusal.
   still requests the write and the message; after the takeover the fresh handle dispatches one of the two,
   `Denied(Publish)`, and the case makes no further call for that task. The seed picks which, so that on every
   seed the write is dispatched at one site at least and the message at one, and each site meets both within
-  seeds 0 to 63. The observer's assertions cover both operations, and the controls dispatch both.
+  seeds 0 to 63. The observer's assertions cover both operations, and the controls dispatch both. Before each
+  dispatch, in the rows and the controls alike, the operation the case reads from the task's slot carries the id
+  its request returned and stands `Intended` with no receipt, and after a refusal the row stored under the
+  dispatched id stands `Intended` with no receipt.
 
 Two later rulings of the lead on 2026-12-10, on the first review round of the file, read decision 7 further.
 

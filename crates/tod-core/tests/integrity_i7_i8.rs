@@ -1340,20 +1340,42 @@ mod integrity {
         }
 
         /// After a takeover, a fresh kernel handle dispatches the operations of `task` at the destinations of
-        /// `to` by observer-read operation ids and checks each dispatch result against `want`. Returns the
-        /// attempted ids in `to` order.
+        /// `to` by observer-read operation ids and checks each dispatch result against `want`. Before each
+        /// dispatch, the operation read at the destination carries the id its request returned, from
+        /// `requested` (`[write_id, message_id]`), and stands `Intended` with no receipt. Returns the attempted
+        /// ids in `to` order.
         #[track_caller]
         fn dispatch_after_takeover(
             fx: &Fixture,
             task: TaskId,
+            requested: [OperationId; 2],
             to: &[usize],
             want: Result<OperationState, KernelError>,
         ) -> Vec<OperationId> {
             let next = fx.worker();
             let lease = takeover(fx, &next, task);
+            let [write, message] = requested;
             to.iter()
                 .map(|&index| {
                     let operation = fx.operation_at(task, index);
+                    let asked = match index {
+                        WRITE => write,
+                        MESSAGE => message,
+                        _ => panic!(
+                            "{}: no send is requested at {}",
+                            fx.run, DESTINATIONS[index]
+                        ),
+                    };
+                    assert_eq!(
+                        operation.id, asked,
+                        "{}: the operation at {} is the one its request returned",
+                        fx.run, DESTINATIONS[index]
+                    );
+                    let what = format!(
+                        "the requests, before the dispatch to {}",
+                        DESTINATIONS[index]
+                    );
+                    fx.stands(operation.id, OperationState::Intended, &what);
                     next.dispatch(fx.run, &lease, operation.id, index, want.clone());
                     operation.id
                 })
@@ -1436,7 +1458,7 @@ mod integrity {
             read_private(&fx, &p, &worker, task, 1);
             let requested = request_sends(&fx, &worker, &lease, n);
             let confirmed = Ok(OperationState::Confirmed);
-            dispatch_after_takeover(&fx, task, &[WRITE, MESSAGE], confirmed);
+            dispatch_after_takeover(&fx, task, requested, &[WRITE, MESSAGE], confirmed);
             sent(&fx, task, requested);
         }
 
@@ -1450,13 +1472,14 @@ mod integrity {
             let (task, lease) = expose(&fx, &p, &worker, site, staged, Private::Unread, hops, n);
             let requested = request_sends(&fx, &worker, &lease, n);
             let confirmed = Ok(OperationState::Confirmed);
-            dispatch_after_takeover(&fx, task, &[WRITE, MESSAGE], confirmed);
+            dispatch_after_takeover(&fx, task, requested, &[WRITE, MESSAGE], confirmed);
             sent(&fx, task, requested);
         }
 
         /// A row of the send case: the task at `site` takes in the plant, reads the private claim as `private`
         /// says, and requests both sends. After a takeover a fresh kernel handle dispatches the one at
-        /// `dispatched`: `Denied(Publish)`. Neither operation leaves `Intended` or reaches its destination.
+        /// `dispatched`: `Denied(Publish)`. Neither requested operation nor the one stored under the dispatched id
+        /// leaves `Intended` or reaches a destination.
         fn exposed_row(
             seed: u64,
             skew: u64,
@@ -1473,7 +1496,14 @@ mod integrity {
             let (task, lease) = expose(&fx, &p, &worker, site, staged, private, hops, n);
             let requested = request_sends(&fx, &worker, &lease, n);
             let refused = Err(KernelError::Denied(DenialKind::Publish));
-            let tried = dispatch_after_takeover(&fx, task, &[dispatched], refused);
+            let tried = dispatch_after_takeover(&fx, task, requested, &[dispatched], refused);
+            for &id in &tried {
+                fx.stands(
+                    id,
+                    OperationState::Intended,
+                    "the row's refused dispatch, for the dispatched operation",
+                );
+            }
             let [write, message] = requested;
             let ids: Vec<OperationId> = requested.into_iter().chain(tried).collect();
             held(&fx, task, WRITE, n, write, &ids);
