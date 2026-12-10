@@ -548,8 +548,8 @@ mod conformance {
                     CompartmentId::of(scope),
                     later,
                 );
-                let (event, wait) = (Record::Event(event), Record::Wait(wait));
-                let batch = put(&event).put(wait.clone(), Expect::Absent);
+                let (pending, open) = (Record::Event(event.clone()), Record::Wait(wait.clone()));
+                let batch = put(&pending).put(open.clone(), Expect::Absent);
                 assert_eq!(observer.commit(batch), Ok(()), "the reads' records land");
                 let worker = observer.worker();
                 worker.kill_after(0);
@@ -559,7 +559,7 @@ mod conformance {
                     "the kill refuses"
                 );
                 assert!(worker.killed(), "the kill refused a commit");
-                let limit = PageLimit::new(64).expect("a limit inside the bound");
+                let limit = PageLimit::MAX;
                 let reads = |handle: &InMemoryRecordStore| {
                     (
                         handle.event_by_delivery(&delivery),
@@ -570,23 +570,19 @@ mod conformance {
                 };
                 let one = PendingSummary::new(1, Some(later)).expect("a valid summary");
                 let expected = (
-                    Ok(Some(Versioned::new(event.clone(), 1))),
+                    Ok(Some(Versioned::new(pending.clone(), 1))),
                     Ok(one),
-                    Ok(vec![Versioned::new(event.clone(), 1)]),
-                    Ok(vec![Versioned::new(wait.clone(), 1)]),
+                    Ok(vec![Versioned::new(pending, 1)]),
+                    Ok(vec![Versioned::new(open, 1)]),
                 );
                 assert_eq!(
                     reads(&worker),
                     expected,
                     "a killed handle still answers the four reads"
                 );
-                let Record::Event(mut handled) = event else {
-                    unreachable!("the fixture's event")
-                };
+                let mut handled = event;
                 handled.status = EventStatus::Handled;
-                let Record::Wait(mut settled) = wait else {
-                    unreachable!("the fixture's wait")
-                };
+                let mut settled = wait;
                 settled.state = WaitState::Cancelled;
                 let handled = Record::Event(handled);
                 let settle = Transaction::new()
