@@ -1328,8 +1328,11 @@ corrects one sort of the burst case, before the file is sealed.
   `nightly` and `weekly` fail at that millisecond, strictly after the fixture source's good check. The fixture
   source still reads `Busy` with no failure, so a health reading that takes the compartment's newest failure
   only when it is strictly newer than the queried cursor's good check fails.
-- **The burst's last scan.** The two lists of the final scan are sorted by the delivery key alone, through a
-  destructuring closure, and compared whole. An event id is compared for equality alone.
+- **The burst's last scan and the returned ids.** The two lists of the final scan are sorted by the delivery key
+  alone, through a destructuring closure, and compared whole. `stored_new_events` requires as many returned ids
+  as added events and finds each added event's id among the returned ones by equality, which holds exactly when
+  the returned ids are the added events' ids, each once. No set or sort of this part of the file orders an event
+  id, and no line reads a tuple field by `.0`.
 
 ## Measures
 

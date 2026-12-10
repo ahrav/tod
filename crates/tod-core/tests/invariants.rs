@@ -4632,12 +4632,10 @@ mod invariant {
                     other => panic!("{run}: a scan of events read {other:?}"),
                 })
                 .collect();
-            let ids: BTreeSet<EventId> = added.iter().map(|event| event.id).collect();
-            let returned: BTreeSet<EventId> = stored.iter().copied().collect();
-            assert_eq!(
-                (stored.len(), &returned),
-                (added.len(), &ids),
-                "{run}: {call} returns the id of each event it added, once"
+            let each_returned = added.iter().all(|event| stored.contains(&event.id));
+            assert!(
+                stored.len() == added.len() && each_returned,
+                "{run}: {call} returns the id of each event it added, once: it returned {stored:?} where it added {added:?}"
             );
             let keys: BTreeSet<&DeliveryKey> =
                 added.iter().map(|event| event.delivery_id.key()).collect();
