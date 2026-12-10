@@ -187,6 +187,7 @@ mod tests {
         let kind = EffectKind::new("comment").unwrap();
         let operation = OperationId::derive(
             CompartmentId::of(ScopeId::mint(at, 5).expect("a time inside the 48-bit range")),
+            task,
             Serves::Goal,
             &kind,
             &destination,

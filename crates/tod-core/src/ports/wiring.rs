@@ -264,11 +264,12 @@ mod tests {
 
         let to = DestinationId::new("tracker").unwrap();
         let effect = EffectKind::new("comment").unwrap();
-        let id = OperationId::derive(compartment, Serves::Goal, &effect, &to);
+        let task = TaskId::mint(at, 3).expect("a time inside the 48-bit range");
+        let id = OperationId::derive(compartment, task, Serves::Goal, &effect, &to);
         let payload = b"body";
         let operation = Operation::new(
             id,
-            TaskId::mint(at, 3).expect("a time inside the 48-bit range"),
+            task,
             ContentHash::of(payload),
             to.clone(),
             scope,

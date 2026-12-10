@@ -57,7 +57,10 @@ struct State {
     drop_next_request: bool,
 }
 
-/// `InMemoryDestination` retains the first write for each `operation.id` across all destination ids.
+/// `InMemoryDestination` retains the first write for each `operation.id`, one write for an id across all
+/// destination ids. A `deliver` or `lookup` whose record names another destination than the one that holds the id's
+/// write panics, after `deliver` has recorded the send and consumed every armed shot: such a record breaks the
+/// caller's rule of [`Destination`].
 #[derive(Debug, Default)]
 pub struct InMemoryDestination {
     state: Mutex<State>,
@@ -108,9 +111,15 @@ fn outcome_unknown() -> PortError {
     PortError::new(PortErrorKind::OutcomeUnknown, detail)
 }
 
-fn held(writes: &[(DestinationId, Write)], operation: OperationId) -> Option<&Write> {
-    let mut held = writes.iter().map(|(_, write)| write);
-    held.find(|write| write.operation == operation)
+fn held<'a>(writes: &'a [(DestinationId, Write)], operation: &Operation) -> Option<&'a Write> {
+    let (to, write) = writes
+        .iter()
+        .find(|(_, write)| write.operation == operation.id)?;
+    assert!(
+        *to == operation.destination,
+        "the operation id holds a write at another destination than the record names"
+    );
+    Some(write)
 }
 
 impl Destination for InMemoryDestination {
@@ -120,11 +129,13 @@ impl Destination for InMemoryDestination {
             .sends
             .push((operation.destination.clone(), operation.id));
         let lost = std::mem::take(&mut state.lose_next_response);
-        if std::mem::take(&mut state.drop_next_request) {
+        let dropped = std::mem::take(&mut state.drop_next_request);
+        let held = held(&state.writes, operation).map(|write| write.receipt.clone());
+        if dropped {
             return Err(outcome_unknown());
         }
-        let receipt = if let Some(write) = held(&state.writes, operation.id) {
-            write.receipt.clone()
+        let receipt = if let Some(receipt) = held {
+            receipt
         } else {
             let text = format!("receipt-{}", state.writes.len() + 1);
             let receipt = Receipt::new(&text).expect("receipt-<n> stays within the receipt bound");
@@ -144,7 +155,7 @@ impl Destination for InMemoryDestination {
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
         let state = self.lock();
-        Ok(held(&state.writes, operation.id).map(|write| write.receipt.clone()))
+        Ok(held(&state.writes, operation).map(|write| write.receipt.clone()))
     }
 }
 
@@ -172,7 +183,7 @@ pub fn conformance(
         Serves::Finding(SubjectId::mint(at, draw(2)).expect("time 0 lies inside the id range"));
     let operation = |kind: &str, task: TaskId, payload: &[u8]| {
         let kind = EffectKind::new(kind).expect("a valid label");
-        let id = OperationId::derive(compartment, serves, &kind, to);
+        let id = OperationId::derive(compartment, task, serves, &kind, to);
         let hash = ContentHash::of(payload);
         let mut operation = Operation::new(id, task, hash, to.clone(), scope, compartment, at);
         operation.state = OperationState::Dispatched;
