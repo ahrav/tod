@@ -1191,7 +1191,10 @@ provider's own marker.
   rebuild whose parts, length and whole hash all pass then refuses as `TraceError::PromptTooLarge`, an appended
   variant; a wrong hash is `PromptHashMismatch` whether or not the bytes could be held. Recording holds one part
   at a time and applies no such limit, so a small manifest that repeats a large blob records and its rebuild can
-  be refused so; the refusal replaces an abort of the process and detects only a failed reservation. No bound on
+  be refused so; the refusal replaces an abort of the process and detects only a failed reservation. The
+  rebuild refuses a failed reservation where it asks for one, and it promises no such refusal for any other
+  allocation, the reader's copy of a part among them, which can still abort the process. The bound on a
+  prompt's bytes, and with it that promise, belongs to the runner's package. No bound on
   a prompt's bytes stands in this increment: the bound is set from the runner's measurements of real requests,
   in the runner's package, and decision 8 of the specification stays as published until then. The rebuild
   returns the bytes and the byte offset of each breakpoint only when every check passed. Recording and
@@ -1207,8 +1210,8 @@ provider's own marker.
   binary pins the refusal after every part read and the hash's precedence over it; that the offsets' reservation
   alone refuses; that reads after the release keep each part's index and reference and end at a part's error; the
   exact reservation; and, under the byte budget, that a prompt one part fills rebuilds in room for one copy of it.
-  Each manifest refused as `PromptTooLarge` has a twin, the same manifest unarmed or one breakpoint shorter, that
-  rebuilds, so the binary shows the refusal comes from the failed reservation and from no fixed size. It shows no
+  Each manifest refused as `PromptTooLarge` has a twin, the same manifest unarmed or less one part and its
+  breakpoint, that rebuilds, so the binary shows the refusal comes from the failed reservation and from no fixed size. It shows no
   bound on a prompt's bytes, and none stands until the runner's package measures real requests and sets it.
 - **What the checks prove.** `PartMismatch` and `MalformedManifest(NotItsHash)` judge the bytes the blob port
   returns. A blob adapter that checks a blob's hash itself and refuses the read gives `TraceError::Port` with no

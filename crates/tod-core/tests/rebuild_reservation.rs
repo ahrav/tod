@@ -3,8 +3,8 @@
 //! ones; part, length and hash refusals take precedence, and the process goes on.
 //! The rebuild asks for exactly the stated length, so a prompt of a size the
 //! allocator grants rebuilds. Each manifest refused as `PromptTooLarge` has a twin, the same manifest
-//! unarmed or one breakpoint shorter, that rebuilds, so the allocator's refusal is the refusal's one cause. The allocator is armed per thread, so each test arms only its own
-//! allocations.
+//! unarmed or less one part and its breakpoint, that rebuilds, so the allocator's refusal is the refusal's one
+//! cause. The allocator is armed per thread, so each test arms only its own allocations.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
@@ -231,7 +231,8 @@ fn a_prompt_one_part_fills_rebuilds_in_room_for_one_copy() {
 }
 
 /// The offsets' reservation alone can refuse: empty parts with a breakpoint after each need more room for their
-/// offsets than the armed allocator grants, while the prompt's bytes need none. One breakpoint fewer rebuilds.
+/// offsets than the armed allocator grants, while the prompt's bytes need none. The same
+/// manifest less one part and its breakpoint rebuilds.
 #[test]
 fn a_prompt_whose_offsets_cannot_be_held_is_a_refusal_after_every_read() {
     let empty = ContentHash::of(b"");
