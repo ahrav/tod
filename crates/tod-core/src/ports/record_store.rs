@@ -2382,6 +2382,8 @@ struct Deliveries {
 /// The ids `("ab", "c")` and `("a", "bc")` join to one text, and the last two events share one delivery key
 /// under the sources ending in `"ab"` and `"a"`. Each source includes the minted stem. The first two keys include
 /// the minted tail, and the shared key is a minted text of its own.
+///
+/// The fixture covers delivery reads for task-bound `Pending` and `Handled` events.
 fn delivery_fixture(mint: &mut Mint) -> Deliveries {
     let (stem, tail, shared) = (mint.text(), mint.text(), mint.text());
     let ids = [
@@ -2395,12 +2397,79 @@ fn delivery_fixture(mint: &mut Mint) -> Deliveries {
         event.delivery_id = delivery(&format!("{stem}{source}"), &key);
         event
     });
-    let events = events.to_vec();
+    let [first, second, third, mut fourth] = events;
+    fourth.status = EventStatus::Handled;
+    let events = vec![first, claimed(mint, second), third, claimed(mint, fourth)];
     Deliveries {
         stem,
         tail,
         shared,
         events,
+    }
+}
+
+/// [`index_entries`] produces the same entries for `event` before and after `claimed` changes its `subjects`,
+/// `task`, `scope`, and `compartment`.
+fn claimed(mint: &mut Mint, mut event: Event) -> Event {
+    let (own, other) = (mint.fresh_scope().id, mint.fresh_scope().id);
+    (event.scope, event.compartment) = (own, CompartmentId::of(other));
+    let subject = mint.subject().id;
+    event.subjects = vec![subject, subject];
+    event.task = Some(mint.task().id);
+    event
+}
+
+/// `longest_text` pads the result to `SourceId::MAX_LEN` bytes, including the UTF-8 bytes of `last`.
+fn longest_text(head: &str, last: char) -> String {
+    let fill = "x".repeat(SourceId::MAX_LEN - head.len() - 1 - last.len_utf8());
+    format!("{head}\0{fill}{last}")
+}
+
+/// `unknown` pairs each variant of a stored delivery id with its lookup assertion message.
+struct Neighbors {
+    stored: Vec<Event>,
+    unknown: Vec<(DeliveryId, &'static str)>,
+}
+
+fn neighbor_fixture(mint: &mut Mint) -> Neighbors {
+    let rule = "a source and a delivery key share one length bound";
+    assert_eq!(SourceId::MAX_LEN, DeliveryKey::MAX_LEN, "{rule}");
+    let (source, key) = (mint.text(), mint.text());
+    let mut long = mint.event();
+    long.delivery_id = delivery(&longest_text(&source, 'z'), &longest_text(&key, 'z'));
+    let split_source = format!("{}\0:/|,;=\t\n.#&+_~@", mint.text());
+    let split_key = mint.text();
+    let mut split = mint.event();
+    split.delivery_id = delivery(&split_source, &split_key);
+    let last_byte = "a delivery id that differs from a stored one in the last byte of a text";
+    let joined = "a delivery id that joins to a stored id's text around one character";
+    let shorter = "a delivery id that lacks the last character of a stored text";
+    let mut unknown = vec![
+        (
+            delivery(&longest_text(&source, 'y'), &longest_text(&key, 'z')),
+            last_byte,
+        ),
+        (
+            delivery(&longest_text(&source, 'z'), &longest_text(&key, 'y')),
+            last_byte,
+        ),
+        (
+            delivery(&split_source[..split_source.len() - 1], &split_key),
+            shorter,
+        ),
+        (
+            delivery(&split_source, &split_key[..split_key.len() - 1]),
+            shorter,
+        ),
+    ];
+    for (at, mark) in split_source.char_indices().skip(1) {
+        let (head, rest) = (&split_source[..at], &split_source[at + mark.len_utf8()..]);
+        let moved = delivery(head, &format!("{rest}{mark}{split_key}"));
+        unknown.push((moved, joined));
+    }
+    Neighbors {
+        stored: vec![long, split],
+        unknown,
     }
 }
 
@@ -2411,6 +2480,7 @@ fn event_found_by_delivery(store: &dyn RecordStore, other: &dyn RecordStore, min
         shared,
         mut events,
     } = delivery_fixture(mint);
+    let neighbors = neighbor_fixture(mint);
     let correlation = correlation_id(mint);
     events[0].correlation_id = Some(correlation);
     let source = events[0].delivery_id.source().clone();
@@ -2427,6 +2497,7 @@ fn event_found_by_delivery(store: &dyn RecordStore, other: &dyn RecordStore, min
     assert!(of_task.page(other, None, limit).is_empty(), "{rule}");
     let mut records: Vec<Record> = events.iter().cloned().map(Record::Event).collect();
     records.push(wait.clone());
+    records.extend(neighbors.stored.iter().cloned().map(Record::Event));
     let conflicting = Record::Task(mint.task());
     let failing = put_all(&records).put(conflicting.clone(), Expect::Version(1));
     let rule = "the delivery read's records beside a put that conflicts are refused";
@@ -2472,12 +2543,35 @@ fn event_found_by_delivery(store: &dyn RecordStore, other: &dyn RecordStore, min
         ),
         delivery(&format!("{stem}ab "), &format!("c{tail}")),
         delivery(&format!("{stem}ab"), &format!("c{tail} ")),
+        delivery(&format!(" {stem}ab"), &format!("c{tail}")),
+        delivery(&format!("{stem}ab"), &format!(" c{tail}")),
+        delivery(&format!("{stem}ab\0"), &format!("c{tail}")),
+        delivery(&format!("{stem}ab"), &format!("c{tail}\0")),
+        delivery(&format!("c{tail}"), &format!("{stem}ab")),
+        delivery(&decomposed(&format!("{stem}ab")), &format!("c{tail}")),
+        delivery(&format!("{stem}ab"), &decomposed(&format!("c{tail}"))),
         delivery(&mint.text(), &mint.text()),
     ];
     for delivery in &unknown {
         let rule = "an unknown delivery id finds no event";
         assert_eq!(by_delivery(other, delivery), None, "{rule}");
     }
+    for event in &neighbors.stored {
+        let row = Versioned::new(Record::Event(event.clone()), 1);
+        let rule =
+            "an event whose delivery id holds texts at the length bound or separators is found";
+        assert_eq!(by_delivery(other, &event.delivery_id), Some(row), "{rule}");
+    }
+    for (delivery, what) in &neighbors.unknown {
+        let found = by_delivery(other, delivery);
+        assert_eq!(found, None, "{what} finds no event");
+    }
+}
+
+fn decomposed(text: &str) -> String {
+    let rule = "the minted text holds the accented letter";
+    assert!(text.contains('\u{c9}'), "{rule}");
+    text.replace('\u{c9}', "E\u{301}")
 }
 
 /// The greatest key takes the later id time and the smallest draw, and the two lesser keys share the earlier id
@@ -2525,12 +2619,27 @@ fn least_key_wins_one_delivery(store: &dyn RecordStore, mint: &mut Mint) {
     );
     let rule = "a handled least key is returned over a pending greater key of its delivery id";
     assert_eq!(by_delivery(store, &shared), row(&low, 2), "{rule}");
+    let taken = delivery(&mint.text(), &mint.text());
+    low.delivery_id = taken.clone();
+    let rule = "the least key takes another delivery id";
+    lands(
+        store,
+        put(&Record::Event(low.clone()), Expect::Version(2)),
+        rule,
+    );
+    let rule = "once the least key leaves a delivery id the next key of that id is returned";
+    assert_eq!(by_delivery(store, &shared), row(&middle, 1), "{rule}");
+    let rule = "an event that leaves a shared delivery id is found by the id it takes";
+    assert_eq!(by_delivery(store, &taken), row(&low, 3), "{rule}");
 }
 
 /// The first source's least-key pending event is newer than its oldest pending event, and its handled event is
 /// older than both, which checks that the summary takes the minimum `created_at` among pending events of the
 /// requested source. The second source's name starts with the first one's, which checks exact source matching.
 /// Times stand on both sides of 2^63, so a signed or clamped comparison gives another minimum.
+///
+/// The first source's second `Pending` event is task-bound and has a distinct scope to verify that the summary
+/// counts by source and status alone.
 fn summary_fixture(mint: &mut Mint) -> (SourceId, SourceId, Vec<Event>) {
     let source = mint.text();
     let extended = format!("{source}a");
@@ -2543,6 +2652,7 @@ fn summary_fixture(mint: &mut Mint) -> (SourceId, SourceId, Vec<Event>) {
     ];
     let mut events: Vec<Event> = plan.iter().map(|_| mint.event()).collect();
     events.sort_by_key(|event| event.id);
+    events[1] = claimed(mint, events[1].clone());
     let events = events
         .into_iter()
         .zip(plan)
@@ -2557,17 +2667,46 @@ fn summary_fixture(mint: &mut Mint) -> (SourceId, SourceId, Vec<Event>) {
 }
 
 const HIGH_TIME: u64 = 1 << 63;
+/// A paged fixture mints the id of the candidate at this index at timestamp 0, to test reads of old ids.
+const ANCIENT_CANDIDATE: usize = 4;
+
+/// The shared delivery id tests counting by event. The least key carries the later `created_at`, and the earlier
+/// one is 0, which tests that the summary takes the minimum `created_at` across event ids and keeps a time of 0.
+/// The second source differs from the events' source in its last byte, at the length bound.
+fn bounded_source_fixture(mint: &mut Mint) -> (SourceId, SourceId, Vec<Event>) {
+    let head = mint.text();
+    let shared = delivery(&longest_text(&head, 'z'), &mint.text());
+    let mut events: Vec<Event> = (0..2).map(|_| mint.event()).collect();
+    events.sort_by_key(|event| event.id);
+    for (event, millis) in events.iter_mut().zip([9, 0]) {
+        event.delivery_id = shared.clone();
+        event.created_at = Timestamp::from_millis(millis);
+    }
+    let near = source_id(&longest_text(&head, 'y'));
+    (shared.source().clone(), near, events)
+}
 
 fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
     let (source, extended, events) = summary_fixture(mint);
+    let (long, near, bounded) = bounded_source_fixture(mint);
     let twins = [
         source_id(&extended.as_str().to_ascii_uppercase()),
         source_id(&format!("{} ", extended.as_str())),
+        source_id(&format!(" {}", extended.as_str())),
+        source_id(&format!("{}\0", extended.as_str())),
+        source_id(events[3].delivery_id.key().as_str()),
+        source_id(&decomposed(extended.as_str())),
+        near,
     ];
     let quiet = source_id(&mint.text());
     let rule = "a source with no event has a count of 0 and no time";
     assert_eq!(summary(store, &source), summary_of(0, None), "{rule}");
-    let records: Vec<Record> = events.iter().cloned().map(Record::Event).collect();
+    let records: Vec<Record> = events
+        .iter()
+        .chain(&bounded)
+        .cloned()
+        .map(Record::Event)
+        .collect();
     lands(store, put_all(&records), "the summary's events land");
     let rule = "the summary counts one source's pending events with their least created_at";
     let first = summary_of(2, Some(HIGH_TIME + 3_000));
@@ -2580,11 +2719,31 @@ fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
     );
     let rule = "a source with no pending event has a count of 0 and no time";
     assert_eq!(summary(store, &quiet), summary_of(0, None), "{rule}");
+    let rule =
+        "the summary counts two pending events of one delivery id with a least created_at of 0";
+    assert_eq!(summary(store, &long), summary_of(2, Some(0)), "{rule}");
     for twin in &twins {
-        let rule = "a source that differs from a stored one in letter case or a trailing space has a count of 0";
+        let rule = "a source that differs from a stored one in letter case, a space at either end, a NUL at \
+                    its end, the bytes of an accent or its last byte, or that is a stored delivery key, has a \
+                    count of 0";
         assert_eq!(summary(store, twin), summary_of(0, None), "{rule}");
     }
     let mut oldest = events[1].clone();
+    let conflicting = Record::Task(mint.task());
+    let lowered = Record::Event(Event {
+        created_at: Timestamp::from_millis(HIGH_TIME + 1_000),
+        ..oldest.clone()
+    });
+    let failing = put(&lowered, Expect::Version(1)).put(conflicting.clone(), Expect::Version(1));
+    let rule = "a lowered created_at beside a put that conflicts is refused";
+    refused(
+        store,
+        failing,
+        CommitError::Conflict(conflicting.key()),
+        rule,
+    );
+    let rule = "a refused put leaves the summary's count and time as they were";
+    assert_eq!(summary(store, &source), first, "{rule}");
     let steps = [
         (
             EventStatus::Pending,
@@ -2622,6 +2781,31 @@ fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
         summary_of(2, Some(500)),
         "{rule}"
     );
+    let (crowded, crowd) = crowded_source_fixture(mint);
+    for batch in crowd.chunks(TRANSACTION_BOUND) {
+        lands(store, put_all(batch), "the crowded source's events land");
+    }
+    let rule = "the summary counts past 1,000 pending events and takes the least created_at of the last key";
+    let all = summary_of(CROWD, Some(CROWD_LEAST_TIME));
+    assert_eq!(summary(store, &crowded), all, "{rule}");
+}
+
+const CROWD: usize = 1_001;
+const CROWD_LEAST_TIME: u64 = 4_000;
+
+/// A summary over the first 1,000 events in ascending key order returns a smaller count and a later time for
+/// this source: the greatest of its `CROWD` keys alone carries `CROWD_LEAST_TIME`.
+fn crowded_source_fixture(mint: &mut Mint) -> (SourceId, Vec<Record>) {
+    let source = mint.text();
+    let mut events: Vec<Event> = (0..CROWD).map(|_| mint.event()).collect();
+    events.sort_by_key(|event| event.id);
+    for (place, event) in events.iter_mut().enumerate() {
+        let later = u64::from(place + 1 < CROWD);
+        event.delivery_id = delivery(&source, &mint.text());
+        event.created_at = Timestamp::from_millis(CROWD_LEAST_TIME + later);
+    }
+    let records = events.into_iter().map(Record::Event).collect();
+    (source_id(&source), records)
 }
 
 #[derive(Clone, Copy)]
@@ -2785,11 +2969,18 @@ fn correlation_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
     let source = mint.text();
     let (mut candidates, mut others, mut foreign) = (Vec::new(), Vec::new(), None);
     for index in 0..PAGE_BOUND + 4 {
-        let at = if index < 3 { later } else { earlier };
+        let at = match index {
+            0..=2 => later,
+            ANCIENT_CANDIDATE => Timestamp::from_millis(0),
+            _ => earlier,
+        };
         let mut event = mint.event();
         event.id = EventId::mint(at, mint.draw()).expect("an id time inside the id range");
         event.delivery_id = delivery(&source, &mint.text());
         event.correlation_id = Some(id);
+        if index % 2 == 1 {
+            event = claimed(mint, event);
+        }
         candidates.push(Record::Event(event));
         if index % 8 == 3 {
             let mut miss = mint.event();
@@ -2811,6 +3002,22 @@ fn correlation_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
     let mut wait = wait_of(mint, other_task, WaitState::Open);
     wait.correlation_id = id;
     others.push(Record::Wait(wait));
+    let mut bound = mint.event();
+    bound.id = EventId::mint(earlier, mint.draw()).expect("an id time inside the id range");
+    bound.task = TaskId::mint(later, draw);
+    let rule = "the bound event's task holds the bytes of the correlation id";
+    assert_eq!(
+        bound.task.map(TaskId::to_bytes),
+        Some(id.to_bytes()),
+        "{rule}"
+    );
+    others.push(Record::Event(bound));
+    let mut keyed = mint.event();
+    keyed.id = EventId::mint(later, draw).expect("an id time inside the id range");
+    keyed.correlation_id = Some(elsewhere);
+    let rule = "the keyed event's id holds the bytes of the correlation id";
+    assert_eq!(keyed.id.to_bytes(), id.to_bytes(), "{rule}");
+    others.push(Record::Event(keyed));
     let foreign = foreign.expect("a pending event of another correlation id");
     let paged = land_paged(
         store,
@@ -2845,10 +3052,18 @@ fn task_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
     ];
     let (mut candidates, mut others, mut foreign) = (Vec::new(), Vec::new(), None);
     for index in 0..PAGE_BOUND + 4 {
-        let at = if index < 3 { later } else { earlier };
+        let at = match index {
+            0..=2 => later,
+            ANCIENT_CANDIDATE => Timestamp::from_millis(0),
+            _ => earlier,
+        };
         let mut wait = wait_of(mint, task.id, WaitState::Open);
         wait.correlation_id =
             CorrelationId::mint(at, mint.draw()).expect("an id time inside the id range");
+        if index % 2 == 1 {
+            let (own, other) = (mint.fresh_scope().id, mint.fresh_scope().id);
+            (wait.scope, wait.compartment) = (own, CompartmentId::of(other));
+        }
         candidates.push(Record::Wait(wait));
         if index % 8 == 3 {
             let (owner, state) = match index / 8 % 5 {
@@ -2868,7 +3083,20 @@ fn task_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
     }
     let mut bound = mint.event();
     bound.task = Some(task.id);
-    others.extend([Record::Event(bound), Record::Task(task.clone())]);
+    let mut keyed = wait_of(mint, other_task, WaitState::Open);
+    keyed.correlation_id =
+        CorrelationId::mint(later, draw).expect("an id time inside the id range");
+    let rule = "the keyed wait's key holds the bytes of the task id";
+    assert_eq!(
+        keyed.correlation_id.to_bytes(),
+        task.id.to_bytes(),
+        "{rule}"
+    );
+    others.extend([
+        Record::Event(bound),
+        Record::Task(task.clone()),
+        Record::Wait(keyed),
+    ]);
     let foreign = foreign.expect("an open wait of another task");
     land_paged(
         store,
@@ -3020,8 +3248,18 @@ fn pages_hold_each_record_once(
                 "pages of {size}, each last record settled before the next page, hold every record once"
             );
             assert_eq!(walked, ledger, "{rule}");
-            restore(store, &settled);
             let moved = |key: &Key| settled.iter().any(|row| row.record().key() == *key);
+            let left: Vec<Versioned> = ledger
+                .iter()
+                .filter(|row| !moved(&row.record().key()))
+                .cloned()
+                .collect();
+            let rule = format!(
+                "after pages of {size} the read holds the records that were not settled, and no settled one"
+            );
+            let unsettled = read_in_pages(store, paged.read, PageLimit::MAX, |_| {});
+            assert_eq!(unsettled, left, "{rule}");
+            restore(store, &settled);
             ledger = ledger
                 .iter()
                 .map(|row| {
@@ -3075,6 +3313,7 @@ fn settled_records_leave_their_reads(
     mint: &mut Mint,
 ) {
     changed_entries_move_their_record(store, other, mint);
+    changed_entries_move_their_record(other, store, mint);
     handled_event_leaves_its_reads(store, mint);
     settled_waits_leave_their_read(store, mint);
 }
@@ -3180,6 +3419,14 @@ fn settled_waits_leave_their_read(store: &dyn RecordStore, mint: &mut Mint) {
             format!("a wait settled as {state:?} leaves its read in the commit that settles it");
         assert_eq!(read.page(store, None, limit), all[index + 1..], "{rule}");
     }
+    let rule = "a wait of each settled state is put Open again";
+    lands(store, put_each(&records, Expect::Version(2)), rule);
+    let reopened: Vec<Versioned> = records
+        .iter()
+        .map(|wait| Versioned::new(wait.clone(), 3))
+        .collect();
+    let rule = "a wait put Open again from each settled state joins its read";
+    assert_eq!(read.page(store, None, limit), reopened, "{rule}");
 }
 
 /// A put that changes the indexed values of a record that stays `Pending` or `Open` moves the record from the
@@ -3298,6 +3545,51 @@ fn changed_entries_move_their_record(
         summary_of(1, Some(at)),
         "{rule}"
     );
+    let rule = "a commit of the writing handle is refused";
+    let failing = put(&conflicting, Expect::Version(1));
+    refused(
+        store,
+        failing,
+        CommitError::Conflict(conflicting.key()),
+        rule,
+    );
+    let Record::Event(event) = found
+        .map(Versioned::into_record)
+        .expect("the cleared event")
+    else {
+        unreachable!("the delivery read's record is an event")
+    };
+    let Record::Wait(wait) = new_wait.clone() else {
+        unreachable!("the task read's record is a wait")
+    };
+    let event = Record::Event(Event {
+        correlation_id: Some(new_correlation),
+        created_at: Timestamp::from_millis(77),
+        ..event
+    });
+    let wait = Record::Wait(Wait {
+        task: old_task,
+        ..wait
+    });
+    let back = put(&event, Expect::Version(3)).put(wait.clone(), Expect::Version(2));
+    let rule =
+        "the other handle changes each indexed value after the writing handle's refused commit";
+    lands(other, back, rule);
+    let rule = "a handle whose last commit was refused reads a later commit of the other handle";
+    let (event, wait) = (Versioned::new(event, 4), Versioned::new(wait, 3));
+    let found = by_delivery(store, &new_delivery);
+    assert_eq!(found, Some(event.clone()), "{rule}");
+    assert_eq!(
+        summary(store, &new_source),
+        summary_of(1, Some(77)),
+        "{rule}"
+    );
+    let page = PagedRead::Correlation(new_correlation).page(store, None, limit);
+    assert_eq!(page, vec![event], "{rule}");
+    let page = PagedRead::Task(new_task).page(store, None, limit);
+    assert!(page.is_empty(), "{rule}");
+    let page = PagedRead::Task(old_task).page(store, None, limit);
+    assert_eq!(page, vec![wait], "{rule}");
 }
 
 #[track_caller]
@@ -3512,6 +3804,7 @@ fn stopped_handle_refuses_commits(
         put(&with_alias(&held_subject, "stopped"), Expect::Version(1)),
         put(&wait, Expect::Version(1)).check(held_key.clone(), Expect::Version(1)),
         put(&fresh, Expect::Absent).fence(missing, FencingToken::INITIAL),
+        Transaction::new().fence(missing, FencingToken::INITIAL),
         put(&with_schema(&fresh, later), Expect::Absent),
         duplicate,
         taken,
@@ -3569,7 +3862,7 @@ fn stopped_handle_refuses_commits(
 #[cfg(test)]
 mod tests {
     use std::any::Any;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
@@ -3581,8 +3874,8 @@ mod tests {
     };
     use crate::port_error::PortError;
     use crate::records::{
-        CorrelationId, DeliveryId, EventId, EventStatus, SchemaVersion, SourceId, TaskId,
-        Timestamp, WaitState,
+        CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, SchemaVersion, SourceId,
+        TaskId, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -3724,12 +4017,16 @@ mod tests {
     #[test]
     fn a_page_limit_holds_1_to_the_page_bound() {
         assert_eq!(PAGE_BOUND, 64, "the page bound is the transaction bound");
-        for refused in [0, 65] {
+        for refused in [0, 65, 257, usize::MAX] {
             assert_eq!(
                 PageLimit::new(refused),
                 None,
                 "a limit of {refused} is refused"
             );
+        }
+        if let Ok(wide) = usize::try_from((1_u64 << 32) + 1) {
+            let rule = "a limit whose low 32 bits are 1 is refused";
+            assert_eq!(PageLimit::new(wide), None, "{rule}");
         }
         for accepted in [1, 64] {
             let limit = PageLimit::new(accepted).map(PageLimit::get);
@@ -3747,6 +4044,18 @@ mod tests {
         let at = Timestamp::from_millis(7);
         let rule = "a positive count with no time is refused";
         assert_eq!(PendingSummary::new(3, None), None, "{rule}");
+        for count in [256, 65_536, usize::MAX] {
+            assert_eq!(PendingSummary::new(count, None), None, "{rule}");
+        }
+        if let Ok(wide) = usize::try_from(1_u64 << 32) {
+            assert_eq!(PendingSummary::new(wide, None), None, "{rule}");
+            let kept = PendingSummary::new(wide, Some(at)).map(PendingSummary::count);
+            assert_eq!(
+                kept,
+                Some(wide),
+                "a count above 32 bits is kept with a time"
+            );
+        }
         let rule = "a count of zero with a time is refused";
         assert_eq!(PendingSummary::new(0, Some(at)), None, "{rule}");
         let held =
@@ -3765,50 +4074,74 @@ mod tests {
     }
 
     fn index_fixture(mint: &mut Mint) -> Vec<(Record, Vec<IndexEntry>)> {
-        let Record::Event(plain) = mint.record(RecordKind::Event, false) else {
-            unreachable!("the builder builds an event")
-        };
-        let correlation = CorrelationId::mint(mint.ids, 9).expect("an id time inside the id range");
-        let delivery = || IndexEntry::Delivery(plain.delivery_id.clone());
-        let source = || IndexEntry::PendingSource(plain.delivery_id.source().clone());
-        let correlated = super::Event {
-            correlation_id: Some(correlation),
-            ..plain.clone()
-        };
-        let handled = super::Event {
-            status: EventStatus::Handled,
-            ..correlated.clone()
-        };
-        let mut fixture = vec![
-            (Record::Event(plain.clone()), vec![delivery(), source()]),
-            (
-                Record::Event(correlated),
-                vec![
-                    delivery(),
-                    source(),
-                    IndexEntry::PendingCorrelation(correlation),
-                ],
-            ),
-            (Record::Event(handled), vec![delivery()]),
-        ];
-        let Record::Wait(open) = mint.record(RecordKind::Wait, false) else {
-            unreachable!("the builder builds a wait")
-        };
-        assert_eq!(open.state, WaitState::Open, "the builder's wait is open");
-        fixture.push((
-            Record::Wait(open.clone()),
-            vec![IndexEntry::OpenWaitTask(open.task)],
-        ));
-        for state in [
-            WaitState::Completed,
-            WaitState::TimedOut,
-            WaitState::Cancelled,
-        ] {
-            let settled = super::Wait {
-                state,
-                ..open.clone()
+        let mut fixture = Vec::new();
+        for full in [false, true] {
+            let Record::Event(built) = mint.record(RecordKind::Event, full) else {
+                unreachable!("the builder builds an event")
             };
-            fixture.push((Record::Wait(settled), Vec::new()));
+            let foreign = built.compartment != CompartmentId::of(built.scope);
+            let set = built.task.is_some() && !built.subjects.is_empty() && foreign;
+            let rule =
+                "the full event alone carries a task, subjects and a compartment of another scope";
+            assert_eq!(set, full, "{rule}");
+            let plain = super::Event {
+                status: EventStatus::Pending,
+                correlation_id: None,
+                ..built
+            };
+            let correlation =
+                CorrelationId::mint(mint.ids, 9).expect("an id time inside the id range");
+            let delivery = || IndexEntry::Delivery(plain.delivery_id.clone());
+            let source = || IndexEntry::PendingSource(plain.delivery_id.source().clone());
+            let correlated = super::Event {
+                correlation_id: Some(correlation),
+                ..plain.clone()
+            };
+            let handled = super::Event {
+                status: EventStatus::Handled,
+                ..correlated.clone()
+            };
+            let uncorrelated = super::Event {
+                status: EventStatus::Handled,
+                ..plain.clone()
+            };
+            fixture.extend([
+                (Record::Event(plain.clone()), vec![delivery(), source()]),
+                (
+                    Record::Event(correlated),
+                    vec![
+                        delivery(),
+                        source(),
+                        IndexEntry::PendingCorrelation(correlation),
+                    ],
+                ),
+                (Record::Event(handled), vec![delivery()]),
+                (Record::Event(uncorrelated), vec![delivery()]),
+            ]);
+            let Record::Wait(built) = mint.record(RecordKind::Wait, full) else {
+                unreachable!("the builder builds a wait")
+            };
+            let rule = "the full wait alone carries the largest deadline";
+            assert_eq!(built.deadline.as_millis() == u64::MAX, full, "{rule}");
+            let open = super::Wait {
+                state: WaitState::Open,
+                ..built
+            };
+            fixture.push((
+                Record::Wait(open.clone()),
+                vec![IndexEntry::OpenWaitTask(open.task)],
+            ));
+            for state in [
+                WaitState::Completed,
+                WaitState::TimedOut,
+                WaitState::Cancelled,
+            ] {
+                let settled = super::Wait {
+                    state,
+                    ..open.clone()
+                };
+                fixture.push((Record::Wait(settled), Vec::new()));
+            }
         }
         let others = RecordKind::ALL
             .into_iter()
@@ -3875,11 +4208,70 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fold {
+        LeadingSpace,
+        TrailingNul,
+        Cut,
+        UpToNul,
+        Composed,
+        JoinedBy(char),
+        EitherOrder,
+    }
+
+    impl Fold {
+        fn text(self, text: &str) -> String {
+            match self {
+                Self::LeadingSpace => text.trim_start().to_owned(),
+                Self::TrailingNul => text.trim_end_matches('\0').to_owned(),
+                Self::Cut => {
+                    let kept = &text.as_bytes()[..text.len().min(SourceId::MAX_LEN - 1)];
+                    String::from_utf8_lossy(kept).into_owned()
+                }
+                Self::UpToNul => text.split('\0').next().unwrap_or_default().to_owned(),
+                Self::Composed => text.replace("E\u{301}", "\u{c9}"),
+                Self::JoinedBy(_) | Self::EitherOrder => text.to_owned(),
+            }
+        }
+
+        fn id(self, id: &DeliveryId) -> (String, String) {
+            let (source, key) = (id.source().as_str(), id.key().as_str());
+            match self {
+                Self::JoinedBy(mark) => (format!("{source}{mark}{key}"), String::new()),
+                Self::EitherOrder => (source.min(key).to_owned(), source.max(key).to_owned()),
+                _ => (self.text(source), self.text(key)),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Fault {
         GreatestKeyOfADelivery,
         LatestPutOfADelivery,
+        OldestOfADelivery,
+        DeliveryFolds(Fold),
+        DeliveryMatchesAKeyPrefix,
+        DeliveryMissesATaskBoundEvent,
+        DeliveryForgetsAMovedKey,
         HandledInTheSummary,
+        SummaryFolds(Fold),
+        SummaryCountsDeliveryIds,
+        SummarySkipsATimeOfZero,
+        SummaryReadsAThousand,
+        SummaryComparesSignedTimes,
+        SummaryKeepsARefusedTime,
+        SummaryMatchesAKey,
+        CorrelationReadsABoundTask,
+        CorrelationReadsAnEventOfItsId,
+        CorrelationKeepsAClaimedHandledEvent,
+        OpenWaitsReadAWaitOfItsId,
+        OpenWaitsForgetATimedOutWait,
+        PagesLeaveOutOldIds(RecordKind),
+        PagesReturnAnEarlierBody,
+        PagesPinTheirFirstPage,
+        FencedMarkLeavesTheReads,
+        InvalidAppliesTheRest,
+        SubjectScanOrdersByDraw,
         PagesIgnoreAfter,
         PagesIgnoreAfterAtLimitOne,
         OpenWaitsIgnoreState,
@@ -3890,6 +4282,8 @@ mod tests {
         CachesMisses,
         CachesLastMiss,
         CachesHits,
+        FreezesAtARefusal,
+        StoppedJudgesAFence,
         PagesReturnAStrayRow,
     }
 
@@ -3899,6 +4293,11 @@ mod tests {
         inner: &'a InMemoryRecordStore,
         fault: Fault,
         puts: Mutex<Vec<Key>>,
+        left: Mutex<Vec<DeliveryId>>,
+        dead: Mutex<Vec<Key>>,
+        frozen: Mutex<Option<Vec<Versioned>>>,
+        firsts: Mutex<Vec<Record>>,
+        times: Mutex<BTreeMap<Key, Timestamp>>,
         answers: Mutex<Vec<(String, Box<dyn Any + Send>)>>,
         stray: Option<Key>,
     }
@@ -3909,6 +4308,11 @@ mod tests {
                 inner,
                 fault,
                 puts: Mutex::new(Vec::new()),
+                left: Mutex::new(Vec::new()),
+                dead: Mutex::new(Vec::new()),
+                frozen: Mutex::new(None),
+                firsts: Mutex::new(Vec::new()),
+                times: Mutex::new(BTreeMap::new()),
                 answers: Mutex::new(Vec::new()),
                 stray: None,
             }
@@ -3951,6 +4355,155 @@ mod tests {
         fn ignores_after(&self, limit: PageLimit) -> bool {
             self.fault == Fault::PagesIgnoreAfter
                 || (self.fault == Fault::PagesIgnoreAfterAtLimitOne && limit.get() == 1)
+        }
+
+        fn kept(&self, entry: &IndexEntry) -> Option<Vec<Versioned>> {
+            let frozen = self.frozen.lock().unwrap_or_else(PoisonError::into_inner);
+            let rows = frozen.as_ref()?.iter();
+            let rows = rows.filter(|row| index_entries(row.record()).contains(entry));
+            Some(rows.cloned().collect())
+        }
+
+        fn kept_page(
+            &self,
+            entry: &IndexEntry,
+            after: Option<Key>,
+            limit: PageLimit,
+        ) -> Option<Vec<Versioned>> {
+            let rows = self.kept(entry)?.into_iter();
+            let rows = rows.filter(|row| {
+                after
+                    .as_ref()
+                    .is_none_or(|after| row.record().key() > *after)
+            });
+            Some(rows.take(limit.get()).collect())
+        }
+
+        fn odd_page(
+            &self,
+            entry: &IndexEntry,
+            kind: RecordKind,
+            after: Option<Key>,
+            limit: PageLimit,
+        ) -> Result<Option<Vec<Versioned>>, PortError> {
+            let past = |row: &&Versioned| {
+                after
+                    .as_ref()
+                    .is_none_or(|after| row.record().key() > *after)
+            };
+            let matching = || -> Result<Vec<Versioned>, PortError> {
+                let rows = self.inner.scan(kind)?.into_iter();
+                Ok(rows
+                    .filter(|row| index_entries(row.record()).contains(entry))
+                    .collect())
+            };
+            match self.fault {
+                Fault::PagesReturnAnEarlierBody => {
+                    let firsts = self.firsts.lock().unwrap_or_else(PoisonError::into_inner);
+                    let first = |row: &Versioned| {
+                        let held = firsts.iter().find(|held| held.key() == row.record().key());
+                        Versioned::new(held.unwrap_or(row.record()).clone(), row.version())
+                    };
+                    let rows = matching()?;
+                    let page = rows.iter().filter(past).take(limit.get());
+                    Ok(Some(page.map(first).collect()))
+                }
+                Fault::PagesLeaveOutOldIds(old) if old == kind => {
+                    let now = self.inner.now()?.as_millis();
+                    let recent = |row: &&Versioned| {
+                        let bytes = match row.record().key() {
+                            Key::Event(id) => id.to_bytes(),
+                            Key::Wait(id) => id.to_bytes(),
+                            _ => return false,
+                        };
+                        let millis = bytes[..6]
+                            .iter()
+                            .fold(0_u64, |millis, byte| millis << 8 | u64::from(*byte));
+                        millis.saturating_add(500) >= now
+                    };
+                    let rows = matching()?;
+                    let page = rows.iter().filter(recent).filter(past).take(limit.get());
+                    Ok(Some(page.cloned().collect()))
+                }
+                Fault::PagesPinTheirFirstPage => {
+                    let query = format!("{entry:?}");
+                    let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+                    if after.is_none() {
+                        answers.retain(|(asked, _)| *asked != query);
+                        answers.push((query, Box::new(matching()?)));
+                        return Ok(None);
+                    }
+                    let pinned = answers.iter().find(|(asked, _)| *asked == query);
+                    let rows = pinned.and_then(|(_, rows)| rows.downcast_ref::<Vec<Versioned>>());
+                    Ok(rows.map(|rows| {
+                        rows.iter()
+                            .filter(past)
+                            .take(limit.get())
+                            .cloned()
+                            .collect()
+                    }))
+                }
+                Fault::FencedMarkLeavesTheReads => {
+                    let dead = self.dead.lock().unwrap_or_else(PoisonError::into_inner);
+                    let rows = matching()?;
+                    let live = |row: &&Versioned| !dead.contains(&row.record().key());
+                    let page = rows.iter().filter(live).filter(past).take(limit.get());
+                    Ok(Some(page.cloned().collect()))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        fn summarized(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            let pending = |event: &super::Event| event.status == EventStatus::Pending;
+            let named = |event: &super::Event| match self.fault {
+                Fault::SummaryFolds(fold) => {
+                    fold.text(event.delivery_id.source().as_str()) == fold.text(source.as_str())
+                }
+                Fault::SummaryMatchesAKey => {
+                    let id = &event.delivery_id;
+                    id.source() == source || id.key().as_str() == source.as_str()
+                }
+                _ => event.delivery_id.source() == source,
+            };
+            let counted = |event: &super::Event| {
+                named(event) && (pending(event) || self.fault == Fault::HandledInTheSummary)
+            };
+            let events = self.inner.scan(RecordKind::Event)?.into_iter();
+            let most = if self.fault == Fault::SummaryReadsAThousand {
+                1_000
+            } else {
+                usize::MAX
+            };
+            let events: Vec<super::Event> = events
+                .filter_map(|row| match row.into_record() {
+                    Record::Event(event) if counted(&event) => Some(event),
+                    _ => None,
+                })
+                .take(most)
+                .collect();
+            let times = self.times.lock().unwrap_or_else(PoisonError::into_inner);
+            let attempted = |event: &super::Event| {
+                let kept = self.fault == Fault::SummaryKeepsARefusedTime;
+                times.get(&Key::Event(event.id)).copied().filter(|_| kept)
+            };
+            let skipped = |at: &Timestamp| {
+                self.fault == Fault::SummarySkipsATimeOfZero && at.as_millis() == 0
+            };
+            let at = |event: &super::Event| attempted(event).unwrap_or(event.created_at);
+            let signed = self.fault == Fault::SummaryComparesSignedTimes;
+            let order = |at: &Timestamp| (signed.then(|| at.as_millis().cast_signed()), *at);
+            let times = events.iter().map(at).filter(|at| !skipped(at));
+            let oldest = times.min_by_key(order);
+            let count = if self.fault == Fault::SummaryCountsDeliveryIds {
+                let ids: BTreeSet<&DeliveryId> =
+                    events.iter().map(|event| &event.delivery_id).collect();
+                ids.len()
+            } else {
+                events.len()
+            };
+            let summary = PendingSummary::new(count, oldest);
+            Ok(summary.expect("a count and a time from one list"))
         }
 
         /// `remembered` answers `query` from the kept answers, or from `read`, and keeps the answer as the fault
@@ -3999,11 +4552,21 @@ mod tests {
         }
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-            self.inner.scan(kind)
+            let mut rows = self.inner.scan(kind)?;
+            if self.fault == Fault::SubjectScanOrdersByDraw {
+                rows.sort_by_key(|row| match row.record().key() {
+                    Key::Subject(id) => u128::from_be_bytes(id.to_bytes()) << 48,
+                    _ => 0,
+                });
+            }
+            Ok(rows)
         }
 
         fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
             let entry = IndexEntry::Delivery(delivery.clone());
+            if let Some(rows) = self.kept(&entry) {
+                return Ok(rows.into_iter().next());
+            }
             match self.fault {
                 Fault::GreatestKeyOfADelivery => {
                     Ok(self.matching_events(&entry)?.into_iter().next_back())
@@ -4014,6 +4577,46 @@ mod tests {
                     let order =
                         |row: &Versioned| puts.iter().rposition(|key| *key == row.record().key());
                     Ok(rows.into_iter().max_by_key(order))
+                }
+                Fault::DeliveryFolds(fold) => {
+                    let wanted = fold.id(delivery);
+                    let mut rows = self.inner.scan(RecordKind::Event)?.into_iter();
+                    Ok(rows.find(|row| match row.record() {
+                        Record::Event(event) => fold.id(&event.delivery_id) == wanted,
+                        _ => false,
+                    }))
+                }
+                Fault::DeliveryMatchesAKeyPrefix => {
+                    let mut rows = self.inner.scan(RecordKind::Event)?.into_iter();
+                    Ok(rows.find(|row| match row.record() {
+                        Record::Event(event) => {
+                            let (held, asked) = (&event.delivery_id, delivery);
+                            held.source() == asked.source()
+                                && held.key().as_str().starts_with(asked.key().as_str())
+                        }
+                        _ => false,
+                    }))
+                }
+                Fault::DeliveryMissesATaskBoundEvent => {
+                    let found = self.inner.event_by_delivery(delivery)?;
+                    Ok(found.filter(|row| match row.record() {
+                        Record::Event(event) => event.task.is_none(),
+                        _ => true,
+                    }))
+                }
+                Fault::DeliveryForgetsAMovedKey => {
+                    let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+                    if left.contains(delivery) {
+                        return Ok(None);
+                    }
+                    self.inner.event_by_delivery(delivery)
+                }
+                Fault::OldestOfADelivery => {
+                    let rows = self.matching_events(&entry)?.into_iter();
+                    Ok(rows.min_by_key(|row| match row.record() {
+                        Record::Event(event) => event.created_at,
+                        _ => Timestamp::from_millis(u64::MAX),
+                    }))
                 }
                 _ if self.caches() => {
                     let query = format!("delivery {delivery:?}");
@@ -4026,27 +4629,30 @@ mod tests {
         }
 
         fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            if let Some(rows) = self.kept(&IndexEntry::PendingSource(source.clone())) {
+                let times = rows.iter().filter_map(|row| match row.record() {
+                    Record::Event(event) => Some(event.created_at),
+                    _ => None,
+                });
+                let summary = PendingSummary::new(rows.len(), times.min());
+                return Ok(summary.expect("a count and a time from one list"));
+            }
             if self.caches() {
                 let query = format!("summary {source:?}");
                 let empty = |summary: &PendingSummary| summary.count() == 0;
                 return self.remembered(query, empty, || self.inner.pending_event_summary(source));
             }
-            if self.fault != Fault::HandledInTheSummary {
-                return self.inner.pending_event_summary(source);
+            match self.fault {
+                Fault::HandledInTheSummary
+                | Fault::SummaryFolds(_)
+                | Fault::SummaryMatchesAKey
+                | Fault::SummaryCountsDeliveryIds
+                | Fault::SummarySkipsATimeOfZero
+                | Fault::SummaryReadsAThousand
+                | Fault::SummaryComparesSignedTimes
+                | Fault::SummaryKeepsARefusedTime => self.summarized(source),
+                _ => self.inner.pending_event_summary(source),
             }
-            let times: Vec<Timestamp> = self
-                .inner
-                .scan(RecordKind::Event)?
-                .into_iter()
-                .filter_map(|row| match row.into_record() {
-                    Record::Event(event) if event.delivery_id.source() == source => {
-                        Some(event.created_at)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let summary = PendingSummary::new(times.len(), times.iter().min().copied());
-            Ok(summary.expect("a count and a time from one list"))
         }
 
         fn pending_events_by_correlation(
@@ -4058,12 +4664,48 @@ mod tests {
             if let Some(page) = self.stray_page(RecordKind::Event, limit)? {
                 return Ok(page);
             }
+            let entry = IndexEntry::PendingCorrelation(correlation);
+            if let Some(page) = self.kept_page(&entry, after.map(Key::Event), limit) {
+                return Ok(page);
+            }
+            let odd = self.odd_page(&entry, RecordKind::Event, after.map(Key::Event), limit)?;
+            if let Some(page) = odd {
+                return Ok(page);
+            }
             if self.caches() {
                 let query = format!("correlation {correlation:?} {after:?} {limit:?}");
                 return self.remembered(query, Vec::is_empty, || {
                     self.inner
                         .pending_events_by_correlation(correlation, after, limit)
                 });
+            }
+            if matches!(
+                self.fault,
+                Fault::CorrelationReadsABoundTask
+                    | Fault::CorrelationReadsAnEventOfItsId
+                    | Fault::CorrelationKeepsAClaimedHandledEvent
+            ) {
+                let wanted = correlation.to_bytes();
+                let bound = |event: &super::Event| {
+                    let other = match self.fault {
+                        Fault::CorrelationReadsABoundTask => event.task.map(TaskId::to_bytes),
+                        Fault::CorrelationReadsAnEventOfItsId => Some(event.id.to_bytes()),
+                        _ => None,
+                    };
+                    event.correlation_id == Some(correlation) || other == Some(wanted)
+                };
+                let keeps = self.fault == Fault::CorrelationKeepsAClaimedHandledEvent;
+                let live = |event: &super::Event| {
+                    event.status == EventStatus::Pending || (keeps && event.task.is_some())
+                };
+                let rows = self.inner.scan(RecordKind::Event)?.into_iter();
+                let rows = rows.filter(|row| match row.record() {
+                    Record::Event(event) => {
+                        live(event) && bound(event) && after.is_none_or(|after| event.id > after)
+                    }
+                    _ => false,
+                });
+                return Ok(rows.take(limit.get()).collect());
             }
             if self.fault == Fault::PagesLimitBeforeState {
                 let entry = IndexEntry::PendingCorrelation(correlation);
@@ -4094,11 +4736,39 @@ mod tests {
             if let Some(page) = self.stray_page(RecordKind::Wait, limit)? {
                 return Ok(page);
             }
+            let entry = IndexEntry::OpenWaitTask(task);
+            if let Some(page) = self.kept_page(&entry, after.map(Key::Wait), limit) {
+                return Ok(page);
+            }
+            let odd = self.odd_page(&entry, RecordKind::Wait, after.map(Key::Wait), limit)?;
+            if let Some(page) = odd {
+                return Ok(page);
+            }
             if self.caches() {
                 let query = format!("task {task:?} {after:?} {limit:?}");
                 return self.remembered(query, Vec::is_empty, || {
                     self.inner.open_waits_of_task(task, after, limit)
                 });
+            }
+            if matches!(
+                self.fault,
+                Fault::OpenWaitsReadAWaitOfItsId | Fault::OpenWaitsForgetATimedOutWait
+            ) {
+                let dead = self.dead.lock().unwrap_or_else(PoisonError::into_inner);
+                let of_id = self.fault == Fault::OpenWaitsReadAWaitOfItsId;
+                let rows = self.inner.scan(RecordKind::Wait)?.into_iter();
+                let rows = rows.filter(|row| match row.record() {
+                    Record::Wait(wait) => {
+                        let named = wait.task == task
+                            || (of_id && wait.correlation_id.to_bytes() == task.to_bytes());
+                        named
+                            && wait.state == WaitState::Open
+                            && !dead.contains(&row.record().key())
+                            && after.is_none_or(|after| wait.correlation_id > after)
+                    }
+                    _ => false,
+                });
+                return Ok(rows.take(limit.get()).collect());
             }
             if !matches!(
                 self.fault,
@@ -4124,6 +4794,12 @@ mod tests {
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
             let keys: Vec<Key> = transaction.puts().iter().map(Put::key).collect();
+            if self.fault == Fault::StoppedJudgesAFence
+                && keys.is_empty()
+                && let [super::Guard::Fence(task, _)] = transaction.guards()
+            {
+                return Err(CommitError::Fenced(*task));
+            }
             let transaction = if self.fault == Fault::NormalizesSchema {
                 let puts = transaction.puts.iter().map(|put| Put {
                     record: with_schema(&put.record, SchemaVersion::INITIAL),
@@ -4136,7 +4812,82 @@ mod tests {
             } else {
                 transaction
             };
-            self.inner.commit(transaction)?;
+            let known = |put: &&Put| super::schema_version(&put.record) == SchemaVersion::INITIAL;
+            if self.fault == Fault::InvalidAppliesTheRest
+                && !transaction.puts.iter().all(|put| known(&put))
+            {
+                let rest = Transaction {
+                    guards: Vec::new(),
+                    puts: transaction.puts.iter().filter(known).cloned().collect(),
+                };
+                let _ = self.inner.commit(rest);
+                return Err(CommitError::Invalid);
+            }
+            let marks: Vec<Key> = transaction
+                .puts()
+                .iter()
+                .filter(|put| matches!(put.record(), Record::Event(event) if event.status == EventStatus::Handled))
+                .map(Put::key)
+                .collect();
+            let entries = |record: &Record| index_entries(record);
+            let fresh: Vec<Record> = transaction
+                .puts()
+                .iter()
+                .filter(|put| {
+                    let held = self.inner.get(&put.key()).ok().flatten();
+                    held.is_none_or(|held| entries(held.record()) != entries(put.record()))
+                })
+                .map(|put| put.record().clone())
+                .collect();
+            let mut moved = Vec::new();
+            for put in transaction.puts() {
+                let event = match put.record() {
+                    Record::Event(event) => event,
+                    Record::Wait(wait) if wait.state == WaitState::TimedOut => {
+                        let timed_out = self.fault == Fault::OpenWaitsForgetATimedOutWait;
+                        let mut dead = self.dead.lock().unwrap_or_else(PoisonError::into_inner);
+                        dead.extend(timed_out.then(|| put.key()));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                self.times
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(put.key(), event.created_at);
+                let held = self.inner.get(&put.key()).ok().flatten();
+                match held.map(Versioned::into_record) {
+                    Some(Record::Event(held)) if held.delivery_id != event.delivery_id => {
+                        moved.push(held.delivery_id);
+                    }
+                    _ => {}
+                }
+            }
+            let outcome = self.inner.commit(transaction);
+            if self.fault == Fault::FreezesAtARefusal {
+                let rows = || {
+                    let mut rows = self.inner.scan(RecordKind::Event).unwrap_or_default();
+                    rows.extend(self.inner.scan(RecordKind::Wait).unwrap_or_default());
+                    rows
+                };
+                let mut frozen = self.frozen.lock().unwrap_or_else(PoisonError::into_inner);
+                *frozen = outcome.is_err().then(rows);
+            }
+            if self.fault == Fault::FencedMarkLeavesTheReads
+                && matches!(outcome, Err(CommitError::Fenced(_)))
+            {
+                let mut dead = self.dead.lock().unwrap_or_else(PoisonError::into_inner);
+                dead.extend(marks);
+            }
+            outcome?;
+            let mut firsts = self.firsts.lock().unwrap_or_else(PoisonError::into_inner);
+            firsts.retain(|held| fresh.iter().all(|record| record.key() != held.key()));
+            firsts.extend(fresh);
+            drop(firsts);
+            self.left
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(moved);
             self.answers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -4156,10 +4907,13 @@ mod tests {
             Fault::LaggingClock
             | Fault::CachesMisses
             | Fault::CachesLastMiss
-            | Fault::CachesHits => {
+            | Fault::CachesHits
+            | Fault::DeliveryFolds(_)
+            | Fault::DeliveryMatchesAKeyPrefix
+            | Fault::DeliveryMissesATaskBoundEvent => {
                 conformance_indexed(&inner, &Faulty::new(&worker, fault), &stopped, 1);
             }
-            Fault::LaggingStoppedClock => {
+            Fault::LaggingStoppedClock | Fault::StoppedJudgesAFence => {
                 conformance_indexed(&inner, &worker, &Faulty::new(&stopped, fault), 1);
             }
             _ => conformance_indexed(&Faulty::new(&inner, fault), &worker, &stopped, 1),
@@ -4284,5 +5038,244 @@ mod tests {
     fn the_second_suite_catches_a_stopped_handle_that_commits() {
         let store = InMemoryRecordStore::new();
         conformance_indexed(&store, &store.worker(), &store.worker(), 1);
+    }
+
+    fn refusal_of(fault: Fault) -> String {
+        let refusal = std::panic::catch_unwind(|| run_faulty(fault));
+        let refusal = refusal.expect_err("the suite refuses the faulty store");
+        refusal
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_second_suite_catches_a_store_that_folds_its_texts() {
+        let unknown = "an unknown delivery id finds no event";
+        let last_byte = "differs from a stored one in the last byte of a text finds no event";
+        let joined = "joins to a stored id's text around one character finds no event";
+        let twin = "the bytes of an accent or its last byte, or that is a stored delivery key";
+        let cases = [
+            (Fault::DeliveryFolds(Fold::LeadingSpace), unknown),
+            (Fault::DeliveryFolds(Fold::TrailingNul), unknown),
+            (Fault::DeliveryFolds(Fold::Composed), unknown),
+            (Fault::DeliveryFolds(Fold::Cut), last_byte),
+            (Fault::DeliveryFolds(Fold::UpToNul), unknown),
+            (Fault::DeliveryFolds(Fold::JoinedBy('\0')), joined),
+            (Fault::DeliveryFolds(Fold::JoinedBy(':')), joined),
+            (Fault::DeliveryFolds(Fold::JoinedBy(' ')), joined),
+            (Fault::DeliveryFolds(Fold::EitherOrder), unknown),
+            (Fault::SummaryFolds(Fold::LeadingSpace), twin),
+            (Fault::SummaryFolds(Fold::TrailingNul), twin),
+            (Fault::SummaryFolds(Fold::Composed), twin),
+            (Fault::SummaryFolds(Fold::Cut), twin),
+            (Fault::SummaryFolds(Fold::UpToNul), twin),
+            (Fault::SummaryMatchesAKey, twin),
+        ];
+        for (fault, rule) in cases {
+            let text = refusal_of(fault);
+            assert!(
+                text.contains(rule),
+                "the refusal of {fault:?} names the rule: {text}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "once the least key leaves a delivery id the next key of that id is returned"
+    )]
+    fn the_second_suite_catches_a_delivery_id_forgotten_with_its_least_key() {
+        run_faulty(Fault::DeliveryForgetsAMovedKey);
+    }
+
+    #[test]
+    fn the_second_suite_catches_a_summary_that_miscounts_one_delivery_id() {
+        let rule = "two pending events of one delivery id with a least created_at of 0";
+        let crowd = "the summary counts past 1,000 pending events";
+        for (fault, rule) in [
+            (Fault::SummaryCountsDeliveryIds, rule),
+            (Fault::SummarySkipsATimeOfZero, rule),
+            (Fault::SummaryReadsAThousand, crowd),
+        ] {
+            let text = refusal_of(fault);
+            assert!(
+                text.contains(rule),
+                "the refusal of {fault:?} names the rule: {text}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a refused put leaves the summary's count and time as they were")]
+    fn the_second_suite_catches_a_summary_that_keeps_a_refused_time() {
+        run_faulty(Fault::SummaryKeepsARefusedTime);
+    }
+
+    #[test]
+    fn the_second_suite_catches_a_paged_read_that_matches_another_column() {
+        let cases = [
+            (
+                Fault::CorrelationReadsABoundTask,
+                "pending events of a correlation id come in key order",
+            ),
+            (
+                Fault::CorrelationReadsAnEventOfItsId,
+                "pending events of a correlation id come in key order",
+            ),
+            (
+                Fault::OpenWaitsReadAWaitOfItsId,
+                "open waits of a task come in key order",
+            ),
+        ];
+        for (fault, rule) in cases {
+            let text = refusal_of(fault);
+            assert!(
+                text.contains(rule),
+                "the refusal of {fault:?} names the rule: {text}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a wait put Open again from each settled state joins its read")]
+    fn the_second_suite_catches_a_timed_out_wait_that_stays_out_of_its_read() {
+        run_faulty(Fault::OpenWaitsForgetATimedOutWait);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the read holds the records that were not settled, and no settled one"
+    )]
+    fn the_second_suite_catches_a_settled_page_tail_that_stays_in_its_read() {
+        run_faulty(Fault::CorrelationKeepsAClaimedHandledEvent);
+    }
+
+    #[test]
+    fn the_second_suite_catches_a_handle_that_reads_the_state_at_its_refused_commit() {
+        let rule =
+            "a handle whose last commit was refused reads a later commit of the other handle";
+        for first in [true, false] {
+            let inner = InMemoryRecordStore::new();
+            inner.set(Timestamp::from_millis(1_000));
+            let (worker, stopped) = (inner.worker(), inner.worker());
+            stopped.kill_after(0);
+            let call = AssertUnwindSafe(|| {
+                if first {
+                    let store = Faulty::new(&inner, Fault::FreezesAtARefusal);
+                    conformance_indexed(&store, &worker, &stopped, 1);
+                } else {
+                    let other = Faulty::new(&worker, Fault::FreezesAtARefusal);
+                    conformance_indexed(&inner, &other, &stopped, 1);
+                }
+            });
+            let refusal = std::panic::catch_unwind(call).expect_err("a kept state is refused");
+            let text = refusal
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                text.contains(rule),
+                "the refusal names the rule, with the faulty handle first ({first}): {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_second_suite_catches_a_fault_that_one_rule_alone_judges() {
+        let cases = [
+            (
+                Fault::OldestOfADelivery,
+                "of two events with one delivery id the least key is returned",
+            ),
+            (
+                Fault::DeliveryMatchesAKeyPrefix,
+                "lacks the last character of a stored text finds no event",
+            ),
+            (
+                Fault::DeliveryMissesATaskBoundEvent,
+                "an event is found by its delivery id through the other handle after a commit",
+            ),
+            (
+                Fault::StoppedJudgesAFence,
+                "the stopped handle refuses every commit with Unavailable",
+            ),
+            (
+                Fault::SummaryComparesSignedTimes,
+                "the summary of a source that extends another's name leaves the other's events out",
+            ),
+            (
+                Fault::PagesLeaveOutOldIds(RecordKind::Event),
+                "pending events of a correlation id come in key order",
+            ),
+            (
+                Fault::PagesLeaveOutOldIds(RecordKind::Wait),
+                "open waits of a task come in key order",
+            ),
+            (
+                Fault::PagesReturnAnEarlierBody,
+                "pending events of a correlation id come in key order",
+            ),
+            (
+                Fault::PagesPinTheirFirstPage,
+                "a continuation page leaves out a match the other handle settled after the first page",
+            ),
+            (
+                Fault::FencedMarkLeavesTheReads,
+                "an event whose mark was refused keeps its reads",
+            ),
+            (
+                Fault::InvalidAppliesTheRest,
+                "an invalid transaction applies nothing",
+            ),
+            (
+                Fault::SubjectScanOrdersByDraw,
+                "a scan of Subject returns each key once, in key order",
+            ),
+        ];
+        for (fault, rule) in cases {
+            let text = refusal_of(fault);
+            assert!(
+                text.contains(rule),
+                "the refusal of {fault:?} names the rule: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_in_memory_reads_start_at_the_least_key_of_their_kind() {
+        let store = InMemoryRecordStore::new();
+        let zero = Timestamp::from_millis(0);
+        let mut mint = Mint::new(zero, 1);
+        let least = CorrelationId::mint(zero, 0).expect("an id time inside the id range");
+        let task = mint.task().id;
+        let mut event = mint.event();
+        event.id = EventId::mint(zero, 0).expect("an id time inside the id range");
+        event.correlation_id = Some(least);
+        let mut wait = wait_of(&mut mint, task, WaitState::Open);
+        wait.correlation_id = least;
+        let (pending, open) = (Record::Event(event.clone()), Record::Wait(wait));
+        let both = Transaction::new()
+            .put(pending.clone(), Expect::Absent)
+            .put(open.clone(), Expect::Absent);
+        assert_eq!(store.commit(both), Ok(()), "the least keys land");
+        let (pending, open) = (Versioned::new(pending, 1), Versioned::new(open, 1));
+        let limit = PageLimit::MAX;
+        let rule = "a read finds the record under the least key of its kind";
+        let found = store.event_by_delivery(&event.delivery_id);
+        assert_eq!(found, Ok(Some(pending.clone())), "{rule}");
+        let summary = store.pending_event_summary(event.delivery_id.source());
+        assert_eq!(
+            summary,
+            Ok(PendingSummary {
+                count: 1,
+                oldest: Some(zero)
+            }),
+            "{rule}"
+        );
+        let events = store.pending_events_by_correlation(least, None, limit);
+        assert_eq!(events, Ok(vec![pending]), "{rule}");
+        let waits = store.open_waits_of_task(task, None, limit);
+        assert_eq!(waits, Ok(vec![open]), "{rule}");
     }
 }
