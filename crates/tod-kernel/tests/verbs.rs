@@ -1592,7 +1592,19 @@ fn a_step_marks_its_own_event_and_parks_on_a_wait_registered_before() {
     let rig = Rig::new();
     let lease = rig.leased_task("start");
     let own = rig.take_in(arrival("own").with_task(lease.task));
-    let step = Step::new(vec![own], vec![], vec![], StepEnd::Continue);
+    // A continuing step marks an event handled only beside what continues it.
+    let alone = Step::new(vec![own], vec![], vec![], StepEnd::Continue);
+    let refused = Err(KernelError::IllegalTransition);
+    assert_eq!(rig.kernel.commit_step(&lease, alone), refused);
+    // A bound completion stays pending until its wait registers.
+    let awaited = rig.correlation();
+    let early = arrival("early").with_task(lease.task);
+    let early = rig.take_in(early.with_correlation_id(awaited));
+    let next = || EffectRequest::new(EffectKind::new("comment").unwrap(), tracker(), b"n".into());
+    let consumed = Step::new(vec![early], vec![], vec![next()], StepEnd::Continue);
+    assert_eq!(rig.kernel.commit_step(&lease, consumed), refused);
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
+    let step = Step::new(vec![own], vec![], vec![next()], StepEnd::Continue);
     assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
     assert_eq!(rig.event_status(own), EventStatus::Handled);
     // Another task's open wait gives this task nothing to park on.
@@ -1630,6 +1642,109 @@ fn a_step_marks_its_own_event_and_parks_on_a_wait_registered_before() {
         Err(KernelError::LeaseLost)
     );
     assert_eq!(rig.kernel.commit_step(&again, step()), Ok(()));
+}
+
+fn comment(body: &[u8]) -> EffectRequest {
+    EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        body.to_vec(),
+    )
+}
+
+#[test]
+fn a_continuing_step_marks_an_event_handled_only_beside_what_continues_it() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let own = |key: &str| rig.take_in(arrival(key).with_task(lease.task));
+    let alone = own("alone");
+    let before = rig.row(&Key::Task(lease.task));
+    let step = Step::new(vec![alone], vec![], vec![], StepEnd::Continue);
+    let refused = rig.kernel.commit_step(&lease, step);
+    assert_eq!(refused, Err(KernelError::IllegalTransition));
+    assert_eq!(rig.event_status(alone), EventStatus::Pending);
+    assert_eq!(
+        rig.row(&Key::Task(lease.task)),
+        before,
+        "the step wrote nothing"
+    );
+    // The same event marked beside an intent that continues it.
+    let step = Step::new(
+        vec![alone],
+        vec![],
+        vec![comment(b"next")],
+        StepEnd::Continue,
+    );
+    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(rig.event_status(alone), EventStatus::Handled);
+    // An event marked beside a wait that continues it.
+    let waited = own("waited");
+    let correlation = rig.correlation();
+    let wait = wait_on(correlation, START + 50);
+    let step = Step::new(vec![waited], vec![wait], vec![], StepEnd::Continue);
+    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(rig.event_status(waited), EventStatus::Handled);
+    assert_eq!(rig.wait(correlation).state, WaitState::Open);
+    // An event marked in a park into `Waiting` on that open wait.
+    let parked = own("parked");
+    let step = Step::new(vec![parked], vec![], vec![], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(rig.event_status(parked), EventStatus::Handled);
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Waiting);
+    // An event marked in a finish as `Done`.
+    let other = rig.leased_task("other");
+    let last = rig.take_in(arrival("last").with_task(other.task));
+    let step = Step::new(vec![last], vec![], vec![], StepEnd::Finish);
+    assert_eq!(rig.kernel.commit_step(&other, step), Ok(()));
+    assert_eq!(rig.event_status(last), EventStatus::Handled);
+    assert_eq!(rig.task(other.task).0.state, TaskState::Done);
+}
+
+#[test]
+fn a_step_marks_a_bound_completion_handled_only_beside_its_wait() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let awaited = rig.correlation();
+    let early = arrival("early").with_task(lease.task);
+    let early = rig.take_in(early.with_correlation_id(awaited));
+    let before = rig.row(&Key::Task(lease.task));
+    for then in [StepEnd::Continue, StepEnd::Finish] {
+        let step = Step::new(vec![early], vec![], vec![comment(b"next")], then);
+        let refused = rig.kernel.commit_step(&lease, step);
+        assert_eq!(refused, Err(KernelError::IllegalTransition), "{then:?}");
+    }
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
+    assert_eq!(
+        rig.row(&Key::Task(lease.task)),
+        before,
+        "the steps wrote nothing"
+    );
+    let operations = rig.ports.record_store().scan(RecordKind::Operation);
+    assert_eq!(operations.unwrap(), vec![]);
+    // The same event marked in a step that holds its wait completes that wait.
+    let wait = wait_on(awaited, START + 50);
+    let step = Step::new(vec![early], vec![wait], vec![], StepEnd::Continue);
+    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    let handled = rig.event(early);
+    assert_eq!(
+        (handled.status, handled.task),
+        (EventStatus::Handled, Some(lease.task))
+    );
+    assert_eq!(rig.wait(awaited).state, WaitState::Completed);
+    // A completion whose wait is stored before the step may be marked beside an intent.
+    let later = rig.correlation();
+    let registered = rig.kernel.register_wait(&lease, wait_on(later, START + 50));
+    assert_eq!(registered, Ok(WaitState::Open));
+    let late = arrival("late").with_task(lease.task);
+    let late = rig.take_in(late.with_correlation_id(later));
+    let step = Step::new(
+        vec![late],
+        vec![],
+        vec![comment(b"after")],
+        StepEnd::Continue,
+    );
+    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(rig.event_status(late), EventStatus::Handled);
 }
 
 #[test]

@@ -60,6 +60,14 @@ impl Kernel {
                 if event.task != Some(task.id) {
                     return Err(KernelError::WrongTask);
                 }
+                // A completion stays pending until its wait registers, so registration finds it (invariant 3).
+                if let Some(correlation) = event.correlation_id
+                    && event.status == EventStatus::Pending
+                    && !registered.contains(&correlation)
+                    && self.load::<Wait>(&Key::Wait(correlation))?.is_none()
+                {
+                    return Err(KernelError::IllegalTransition);
+                }
                 event.status = EventStatus::Handled;
                 events.insert(id, (event, event_version));
             }
@@ -72,6 +80,11 @@ impl Kernel {
                 StepEnd::Park => TaskState::Waiting,
                 StepEnd::Finish => TaskState::Done,
             };
+            // A continuing step marks an event handled in the commit of what continues it (invariant 1).
+            let continues = !step.waits.is_empty() || !step.effects.is_empty();
+            if to == TaskState::Running && !step.handled.is_empty() && !continues {
+                return Err(KernelError::IllegalTransition);
+            }
             let mut open_wait = opened;
             if to == TaskState::Waiting
                 && !opened
