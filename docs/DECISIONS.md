@@ -845,11 +845,11 @@ task that no claim has granted). Minting returns `OutOfRange` on `None` and neve
   runs again by a claim, the holder's own included, and a step on it before that claim is `IllegalTransition`.
   It then plans the step's waits, as `register_wait` does, then the handled events, then the effects, keeping
   the last request of each operation id, as `request_effect` does, then the task's move through
-  `machines::task`. A handled event that is not bound to the lease's task refuses the step with `WrongTask`. A
-  pending handled event that carries a correlation id with no wait registered, stored or in the step, refuses it
-  with `IllegalTransition`, so a completion stays pending until its wait registers and finds it (invariant 3). A
-  `Continue` step that marks an event handled holds a wait or an intent that continues it, else it is
-  `IllegalTransition` (invariant 1); a park rests on an open wait, and a finish ends the task. A
+  `machines::task`. A handled event that is not bound to the lease's task refuses the step with `WrongTask`, and
+  every other listed event is marked, by the lead's ruling on request `11-review-spec-readings`: an event bound
+  to the task and carrying a correlation id is the run's to handle, and invariant 1 is an atomicity rule, so a
+  `Continue` step with no wait and no intent marks its events in the commit of the task's own record. Whether a
+  step may handle such a completion before its wait registers is the tasks, leases and waits package's. A
   park that rests on an open wait stored before the step checks that wait's version in its commit, so a
   settlement that lands first makes the park read again and find no open wait; a witness the step itself puts
   under `Absent` takes no check, since that put conflicts and the plan runs again. The move is judged before any
