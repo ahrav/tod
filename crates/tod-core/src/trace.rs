@@ -20,6 +20,8 @@ pub enum TraceLabel {
 }
 
 impl TraceLabel {
+    pub const ALL: [Self; 3] = [Self::Request, Self::Output, Self::Checkpoint];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -39,7 +41,7 @@ impl TraceLabel {
 
     #[must_use]
     pub fn of(kind: &TraceKind) -> Option<Self> {
-        [Self::Request, Self::Output, Self::Checkpoint]
+        Self::ALL
             .into_iter()
             .find(|label| label.as_str() == kind.as_str())
     }
@@ -144,14 +146,34 @@ impl Manifest {
         if format == 0 {
             return Err(ManifestError::Malformed);
         }
-        match postcard::take_from_bytes::<stored::Manifest>(rest) {
-            Ok((stored, [])) => Self::new(
-                stored.parts,
-                stored.breakpoints,
-                stored.total_len,
-                stored.prompt_hash,
-            ),
+        match postcard::take_from_bytes::<Fields>(rest) {
+            Ok(((parts, breakpoints, total_len, prompt_hash), [])) => {
+                Self::new(parts, breakpoints, total_len, prompt_hash)
+            }
             _ => Err(ManifestError::Malformed),
+        }
+    }
+
+    /// `from_blob` returns `NotItsHash` on a `ContentHash` mismatch and reads bytes matching `hash` as
+    /// [`Manifest::from_bytes`] does.
+    pub fn from_blob(bytes: &[u8], hash: &ContentHash) -> Result<Self, ManifestError> {
+        if ContentHash::of(bytes) == *hash {
+            Self::from_bytes(bytes)
+        } else {
+            Err(ManifestError::NotItsHash)
+        }
+    }
+
+    /// `check_len` returns `TraceError::LengthMismatch` when the summed part length `actual` differs from
+    /// `total_len`.
+    pub const fn check_len(&self, actual: u64) -> Result<(), TraceError> {
+        if actual == self.total_len {
+            Ok(())
+        } else {
+            Err(TraceError::LengthMismatch {
+                stated: self.total_len,
+                actual,
+            })
         }
     }
 
@@ -168,13 +190,7 @@ impl Manifest {
             bytes.extend_from_slice(&read(index, part)?);
             ends.push(bytes.len() as u64);
         }
-        let actual = bytes.len() as u64;
-        if actual != self.total_len {
-            return Err(TraceError::LengthMismatch {
-                stated: self.total_len,
-                actual,
-            });
-        }
+        self.check_len(bytes.len() as u64)?;
         if ContentHash::of(&bytes) != self.prompt_hash {
             return Err(TraceError::PromptHashMismatch);
         }
@@ -187,15 +203,7 @@ impl Manifest {
     }
 }
 
-mod stored {
-    #[derive(serde::Deserialize)]
-    pub struct Manifest {
-        pub parts: Vec<crate::records::EvidenceRef>,
-        pub breakpoints: Vec<u64>,
-        pub total_len: u64,
-        pub prompt_hash: crate::records::ContentHash,
-    }
-}
+type Fields = (Vec<EvidenceRef>, Vec<u64>, u64, ContentHash);
 
 /// A rebuilt prompt: its bytes and, for each breakpoint, the byte offset at which its cached prefix ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,11 +222,6 @@ impl Prompt {
     pub fn breakpoint_offsets(&self) -> &[u64] {
         &self.breakpoints
     }
-
-    #[must_use]
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
-    }
 }
 
 #[non_exhaustive]
@@ -234,7 +237,9 @@ pub enum ManifestError {
 impl fmt::Display for ManifestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BreakpointsNotRising => f.write_str("the breakpoints do not rise from 1"),
+            Self::BreakpointsNotRising => {
+                f.write_str("the breakpoints do not rise strictly from at least 1")
+            }
             Self::BreakpointPastParts => f.write_str("a breakpoint passes the count of parts"),
             Self::NewerFormat { stored, reader } => write!(
                 f,
@@ -364,6 +369,16 @@ mod tests {
         assert_eq!(hex(blake3::hash(&expected).as_bytes()), GOLDEN_HASH);
         assert_eq!(hex(ContentHash::of(&bytes).as_bytes()), GOLDEN_HASH);
         assert_eq!(Manifest::from_bytes(&bytes), Ok(golden()));
+        assert_eq!(
+            Manifest::from_blob(&bytes, &ContentHash::of(&bytes)),
+            Ok(golden())
+        );
+        let mut flipped = bytes.clone();
+        flipped[1] ^= 1;
+        assert_eq!(
+            Manifest::from_blob(&flipped, &ContentHash::of(&bytes)),
+            Err(ManifestError::NotItsHash)
+        );
         assert!(
             bytes.len() <= 160 + 34 * 4,
             "the manifest stays within its bound"
@@ -457,6 +472,7 @@ mod tests {
         }
         let other = TraceKind::new("tool").expect("a lowercase label");
         assert_eq!(TraceLabel::of(&other), None);
+        assert_eq!(TraceLabel::ALL.len(), 3);
     }
 
     #[test]
@@ -473,7 +489,6 @@ mod tests {
             .expect("the parts make the prompt");
         assert_eq!(prompt.bytes(), &whole[..]);
         assert_eq!(prompt.breakpoint_offsets(), &[2, 2, 5]);
-        assert_eq!(prompt.into_bytes(), whole);
         assert_eq!(
             manifest(6, ContentHash::of(&whole)).rebuild(read),
             Err(TraceError::LengthMismatch {
@@ -485,7 +500,9 @@ mod tests {
             manifest(5, ContentHash::of(b"abc")).rebuild(read),
             Err(TraceError::PromptHashMismatch)
         );
+        let calls = std::cell::Cell::new(0);
         let failing = |index: usize, _: &EvidenceRef| {
+            calls.set(calls.get() + 1);
             if index == 2 {
                 Err(TraceError::MissingPart(index))
             } else {
@@ -496,5 +513,6 @@ mod tests {
             manifest(5, ContentHash::of(&whole)).rebuild(failing),
             Err(TraceError::MissingPart(2))
         );
+        assert_eq!(calls.get(), 3, "the rebuild stops at the first refusal");
     }
 }

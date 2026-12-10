@@ -1139,6 +1139,14 @@ that speaks to a provider maps a count to that provider's own marker.
   each with the part's index from 0 in the whole prompt; last the length and the whole hash (`LengthMismatch`,
   `PromptHashMismatch`). It returns the bytes and the byte offset of each breakpoint only when every check
   passed. Recording and rebuilding share one read of a part, so both see only the entry's compartment.
+- **`record_trace` writes any kind label.** The host records outputs, checkpoints of its own and other labels
+  through it; a `request` entry written that way skips the recording checks, and its rebuild still checks every
+  part, the length and the whole hash, so no unchecked prompt is returned. `record_model_request` is the one
+  method that checks a request before it is recorded.
+- **A commit that answers `Unavailable` may have applied.** The record store's `CommitError::Unavailable` can
+  mean a lost answer, and the ticket maps it to a `PortError` of kind `Unavailable`. A host that records again
+  mints a new id, so a retry can leave a second entry of the same payload; each entry is still whole and
+  written once.
 - **Kernel shape.** The three methods stand in `crates/tod-kernel/src/trace/mod.rs`, beside the fifteen verbs and
   outside the verb modules. `KernelError` gains one appended variant, `Trace(TraceError)`. The step's checkpoint is
   no trace method: it is one more put of the fenced step commit.
