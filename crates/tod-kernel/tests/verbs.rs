@@ -402,6 +402,10 @@ fn health_tells_a_checked_quiet_source_from_a_stale_or_unreadable_one() {
         (failed.position, rig.ports.intake().acked(source)),
         (Position::START, Position::START)
     );
+    // The failed read is the newest sign of life: past `checked_at` by more than the bound, the source still
+    // reads `Unreadable`.
+    store.advance(1);
+    assert_eq!(state(&rig), HealthState::Unreadable);
     let taken = rig.kernel.intake(source, 4).unwrap();
     assert_eq!(
         (taken.stored.len(), taken.duplicates),
@@ -1385,6 +1389,25 @@ fn intake_reports_the_source_position_and_the_oldest_pending_time() {
         (lease.expires_at, rig.task(task).0.lease_expires_at),
         (expiry, Some(expiry))
     );
+    // The event a step marks handled leaves the pending count, and another source's event never enters it.
+    let pending = |rig: &Rig| rig.kernel.intake_health(source).unwrap().pending;
+    assert_eq!(pending(&rig), 3);
+    let step = Step::new(vec![event], vec![], vec![], StepEnd::Continue);
+    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(pending(&rig), 2);
+    let other = SourceId::new("cd").unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let cursor = SourceCursor::new(
+        other.clone(),
+        STALE_AFTER_MS,
+        rig.scope,
+        compartment,
+        rig.at(),
+    );
+    rig.put(Record::SourceCursor(cursor));
+    rig.ports.intake().push(&other, arrival("elsewhere"));
+    assert_eq!(rig.kernel.intake(&other, 4).unwrap().stored.len(), 1);
+    assert_eq!(pending(&rig), 2);
 }
 
 #[test]

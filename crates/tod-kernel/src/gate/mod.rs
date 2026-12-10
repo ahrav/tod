@@ -57,7 +57,9 @@ impl Kernel {
         let (task, version) = self.load::<Task>(&Key::Task(actor))?.ok_or(DENIED)?;
         pass.rows.push((Key::Task(actor), version));
         let chain = self.scope_chain(task.scope)?.ok_or(DENIED)?;
-        let scopes = chain.iter().map(|(scope, at)| (Key::Scope(scope.id), *at));
+        let scopes = chain
+            .iter()
+            .map(|(scope, version)| (Key::Scope(scope.id), *version));
         pass.rows.extend(scopes);
         let readable = |compartment: CompartmentId| {
             chain
