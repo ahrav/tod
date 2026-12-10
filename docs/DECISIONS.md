@@ -779,10 +779,12 @@ helper, `Call`, whose message names the case, the seed, the run and the call, an
 exact variant, so `NotBuilt` meets no assertion and every case fails at its first verb call at M0. Two results
 stand unasserted: those of the killable worker in a kill run, which stops at its first error, and that of the
 dispatch that first meets an unknown outcome, whose stored `Unknown` the observer asserts instead, since decision
-8 leaves that call's return value to the reference kernel. `intake` is
-judged against what each call consumed, read through `delivered_through`: one stored event for each delivery key
-the call consumed that no earlier event holds, and every other delivery it consumed counted as a duplicate, a
-repeat inside the same chunk included, as the entry on the verbs' types defines `duplicates`.
+8 leaves that call's return value to the reference kernel. The calls of `intake` in the I1 cursor case, the
+killable worker's outside a kill run and the successor's, are each judged against what the call consumed from the
+stored position, read through `delivered_through`: one stored event for each delivery key the call consumed that
+no event held at the call, and every other delivery it consumed counted as a duplicate, a repeat inside the same
+chunk included, as the entry on the verbs' types defines `duplicates`. The fixture's other `intake` calls are
+asserted to succeed and to end by the loop rule.
 
 `tod-core` takes `tod-kernel` as a dev-dependency, a dev-dependency cycle that cargo permits, and only files
 under `crates/tod-core/tests/` name `tod_kernel`.
@@ -798,36 +800,46 @@ first handle and a kernel over it, which the run keeps alive.
 
 A kill case runs once clean to count the commits `n` of its killable worker, then once for each kill point `k` in
 `0..n`, for every seed: the seed varies the workload and leaves the kill points whole. The clean run asserts every
-verb result, its end state and at least one commit for each writing verb call. In a kill run the killable
+verb result, its end state and at least as many commits as writing verb calls. In a kill run the killable
 worker's store handle refuses every commit after its first `k`; the worker stops at its first error, its results
 stand unasserted, and the sweep asserts that the kill refused a commit. The case then chooses its branch from
 what the observer reads and hands a fresh worker with a fresh kernel only ids the observer read. A kill run's end
 state is compared by fixture keys with values written in the file. Every takeover goes through one helper: where
-the task has a holder, the store's clock moves one millisecond past the stored expiry, and the successor claims.
+the task has a holder, the store's clock moves to at least one millisecond past the stored expiry, and the
+successor claims.
 The sweep covers every commit boundary the store's kill models, and choosing the branch by observation keeps the
 file independent of how many commits a kernel makes.
 
 ### What the cases check beyond decision 11's rows
 
-The review of the file's first draft named checks a wrong kernel could slip past; each check added reads a rule
-of the specification, so none asks more of a kernel than decision 8 does.
+The two review rounds of the file's first draft named checks a wrong kernel could slip past. Most of the checks
+added restate a rule of decision 8 directly; the bullets below record the ones that needed a reading of the
+specification, and none asks more of a kernel than decision 8 does.
 
 - `cursor_after_durable_intake` draws 3 to 8 deliveries with the repeats counted, keeps one repeat inside the
-  first read at a drawn distance from its original and one across reads, and gives deliveries 0 and 1 equal bytes,
-  so an intake that dedupes by payload drops one. Every stored or acknowledged position is one the intake issued
-  for its prefix, so a cursor past the last push fails.
-- Every takeover asserts that the grant raises the stored token and that the task stores the lease; a takeover
-  after an expiry bounds the new expiry by the store's time and the lease term. I6's statement says each grant
-  raises the token.
+  first read at a drawn distance from its original and one across reads with changed bytes, whose event keeps
+  the first push's bytes, since dedupe is by delivery. Deliveries 0 and 1 carry equal bytes, so on a schedule of
+  four or more deliveries, which pushes both, an intake that dedupes by payload drops one. At each cut the stored
+  and acknowledged positions are ones the intake issued for their prefixes, the acknowledgement covers no more than
+  the stored position, the events are exactly those of the deliveries the stored position covers, and each
+  event's blob holds its bytes, so an intake that commits its events and its cursor apart fails.
+- Every takeover asserts that the grant raises the stored token and that the task stores the lease, and bounds
+  the new expiry by the store's time at the claim, read through the observer, and the lease term. I6's statement
+  says each grant raises the token. Every observer read of a task asserts that its two lease fields are both set
+  or both empty, decision 3's rule, without saying which a park or a finish leaves.
 - In `kill_around_accept_never_duplicates` the clean run's successor finds `Confirmed` and expects decision 8's
   behavior on a confirmed operation: `dispatch` returns `Confirmed` and writes nothing. Every successor repeats
   its request in a third wording and expects the same id, because one action keeps one id in every row. The
   observer reads the operation after each `dispatch` and `reconcile`, and a `dispatch` on an `Unknown` or
-  `Confirmed` operation leaves its row and version unchanged. The reconcile-first script reconciles before the
+  `Confirmed` operation leaves every record and version unchanged, as does a `reconcile` on an operation already
+  in the state it returns. A successor's request sends nothing and leaves an operation `Intended` in its wording,
+  or, once marked, as it was. The reconcile-first script reconciles before the
   takeover, from a worker that holds no lease, since `reconcile` is unfenced.
-- `stale_fence_refused` commits the new holder's first step with the store's clock past that holder's own expiry
-  and no later claim. Decision 8 says `LeaseLost` comes from the store's `Fenced` result alone, so a kernel that
-  refuses a current token on time fails, and an expired holder that no claim replaced still commits.
+- `stale_fence_refused` has the new holder commit a step, register a wait, request an effect and dispatch it
+  with the store's clock past that holder's own expiry and no later claim. Decision 8 says `LeaseLost` comes from
+  the store's `Fenced` result alone, so a kernel that refuses a current token on time fails, and an expired
+  holder that no claim replaced still commits. The stale lease is also sent through the current holder's kernel
+  handle, so a kernel that judges the fence by the worker's identity fails.
 
 ### A new gate starts in observe mode
 
