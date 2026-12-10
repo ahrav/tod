@@ -207,7 +207,8 @@ impl SqliteStore {
     /// a path), a main file of 0 or 1 bytes, a rollback journal beside the main file, exclusive main locking,
     /// and the schema repair setting (`writable_schema`). It then sets and reads back `synchronous=FULL`. A
     /// refusal up to that readback leaves close checkpointing to another connection and can leave the engine's
-    /// log and index beside the file. It then refuses a `query_only` connection, sets and reads back
+    /// log and index beside the file, as a caller's setting that skips the close checkpoint or keeps the log
+    /// does after any refusal. It then refuses a `query_only` connection, sets and reads back
     /// `read_uncommitted=OFF`, and rejects a connection whose `temp` schema contains an object. It reads the
     /// schema table, the header and the `meta` row, in that order, in one read transaction, and then refuses a
     /// store that the engine marks read-only. Where the store's layout is older than this binary's, one

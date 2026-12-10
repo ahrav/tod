@@ -402,10 +402,12 @@ file through the standard library, since closing such a descriptor drops the pro
 This changes the close policy in "What a refusal leaves unchanged" for caller-supplied connections.
 The last connection can checkpoint another worker's durable WAL frames even if it never wrote a record.
 If adoption fails before the adapter verifies `synchronous=FULL`, it preserves the WAL rather than let an
-unsynced checkpoint replace it; a refusal after the readback (`query_only`, and every reason of the checks)
-closes with the engine's checkpoint at `FULL` on the private cache the caller supplies. That refusal can leave an empty WAL and shared-memory index. A later
-connection at `FULL` can recover the committed state and clean up both files. If the caller disabled the
-close checkpoint, successful adoption preserves that setting. None of these guarantees covers a recovery
+unsynced checkpoint replace it. That refusal can leave an empty WAL and shared-memory index. A later
+connection at `FULL` can recover the committed state and clean up both files. A refusal after the readback
+(`query_only`, and every reason of the checks) closes with the engine's checkpoint at `FULL` on the private
+cache the caller supplies, except where the caller set the connection to skip the close checkpoint or to keep
+its log: such a connection keeps its log and index beside the file after a refusal, as after a successful
+adoption, which preserves both settings. None of these guarantees covers a recovery
 that the caller already triggered before passing in the connection.
 
 ### Layout steps under `user_version`
@@ -504,7 +506,8 @@ read the connection as it stands at adoption: a recovery or a schema load that t
 stands.
 
 `query_only` is judged after `synchronous=FULL` reads back, so a connection that already read the store and
-is refused for it closes with the engine's checkpoint at `FULL` and leaves a store closed cleanly as it was.
+is refused for it closes with the engine's checkpoint at `FULL` and leaves a store closed cleanly as it was,
+unless the caller set it to skip the close checkpoint or to keep its log.
 A refusal before that readback keeps the option that stops the checkpoint at close, so a refused connection
 whose sync level is unknown folds no other writer's frames into the file. Such a refusal of a connection
 that read the file, and a refusal at the `synchronous` statement itself (a damaged file, a busy lock, a
