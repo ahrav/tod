@@ -1701,6 +1701,31 @@ fn each_text_type_refuses_an_invalid_value_beside_one_at_its_bound() {
 }
 
 #[test]
+fn the_bounds_of_stored_texts_are_the_level_1_bounds() {
+    let bounds = [
+        ("EventKind", EventKind::MAX_LEN, 64),
+        ("TraceKind", TraceKind::MAX_LEN, 64),
+        ("SubjectKind", SubjectKind::MAX_LEN, 64),
+        ("LinkKind", LinkKind::MAX_LEN, 64),
+        ("EffectKind", EffectKind::MAX_LEN, 64),
+        ("SourceId", SourceId::MAX_LEN, 256),
+        ("DeliveryKey", DeliveryKey::MAX_LEN, 256),
+        ("DestinationId", DestinationId::MAX_LEN, 256),
+        ("ModelVersion", ModelVersion::MAX_LEN, 256),
+        ("InstructionVersion", InstructionVersion::MAX_LEN, 256),
+        ("CommitId", CommitId::MAX_LEN, 256),
+        ("Alias", Alias::MAX_LEN, 256),
+        ("Receipt", Receipt::MAX_LEN, 1024),
+        ("Locator", Locator::MAX_LEN, 2048),
+        ("Statement", Statement::MAX_LEN, 4096),
+        ("PortError detail", PortError::MAX_DETAIL_LEN, 1024),
+    ];
+    for (name, bound, level_1) in bounds {
+        assert_eq!(bound, level_1, "{name}");
+    }
+}
+
+#[test]
 fn each_label_type_reads_its_39_bytes_and_refuses_every_other_ascii_byte() {
     let allowed = "abcdefghijklmnopqrstuvwxyz0123456789_-.";
     assert_eq!(allowed.len(), 39);
@@ -2910,14 +2935,15 @@ fn the_bounded_output_grows_by_doubling_up_to_the_bound() {
     use super::{Bounded, MAX_BODY_LEN};
     use postcard::ser_flavors::Flavor;
     let mut output = Bounded(Vec::new());
-    let mut capacities = vec![];
-    for _ in 0..300 {
+    let (mut capacity, mut growths) = (0, vec![]);
+    for len in 1..=300 {
         assert_eq!(output.try_push(7), Ok(()));
-        if capacities.last() != Some(&output.0.capacity()) {
-            capacities.push(output.0.capacity());
+        if output.0.capacity() != capacity {
+            capacity = output.0.capacity();
+            growths.push((len, capacity));
         }
     }
-    assert_eq!(capacities, [64, 128, 256, 512]);
+    assert_eq!(growths, [(1, 64), (65, 128), (129, 256), (257, 512)]);
     assert_eq!(output.try_extend(&[7; 2000]), Ok(()));
     assert_eq!(output.0.capacity(), 2300, "a request past the double");
     while output.0.len() < MAX_BODY_LEN {
