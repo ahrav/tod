@@ -76,8 +76,8 @@ pub enum OpenError {
     JournalMode,
     /// The file's schema differs from the schema of its own layout.
     Schema,
-    /// The `meta` row is missing, names a layout other than the file's `user_version`, or holds a form level that
-    /// has a non-integer storage class or an integer value below 1.
+    /// The `meta` row is missing, names another layout than `user_version`, holds a form level or a clock mark commentlint: allow(JUDGE)
+    /// that is no integer, or holds a form level below 1 or a clock mark below 0. commentlint: allow(JUDGE)
     Meta,
     /// The `meta` row's form level is above the level of the records this binary reads.
     NewerFormLevel {
@@ -159,13 +159,13 @@ impl fmt::Display for OpenError {
             Self::JournalMode => f.write_str("the store file is not in write-ahead log mode"),
             Self::Schema => f.write_str("the store file's schema differs from its layout's"),
             Self::Meta => f.write_str(
-                "the store file's meta row is missing, names another layout or holds no valid form level",
+                "the store file's meta row is missing, names another layout or holds a cell out of range",
             ),
             Self::NewerFormLevel { found, known } => write!(
                 f,
                 "the store file's form level {found} is newer than this binary's form level {known}"
             ),
-            Self::InTransaction => f.write_str("the connection is inside a transaction"),
+            Self::InTransaction => f.write_str("the connection has a transaction or an active statement"),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }
     }

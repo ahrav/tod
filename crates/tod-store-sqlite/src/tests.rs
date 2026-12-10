@@ -3,25 +3,28 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, TransactionState};
 
 use super::{
     ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, Phase, SqliteStore, admit, check,
-    layout, migrate, open_file, system_clock, transaction,
+    check_length, hold, layout, migrate, open_file, system_clock, transaction,
 };
 
 const SECOND_STEP: &str = "ALTER TABLE record ADD COLUMN later BLOB;
 CREATE INDEX record_later ON record (later) WHERE later IS NOT NULL;";
 
-/// SQLite rejects `FAILING_STEP` when the `meta` table already exists.
-const FAILING_STEP: &str = "CREATE TABLE meta (id INTEGER PRIMARY KEY) STRICT;";
+/// The insert requires `record.later` to reach the primary-key constraint.
+const FAILING_STEP: &str = "INSERT INTO record (kind, key, version, body, later)
+SELECT kind, key, version, body, NULL FROM record;";
 
 const FREEZING_STEP: &str =
     "CREATE TRIGGER meta_frozen BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'frozen'); END;";
 
-const REPEATABLE_STEP: &str = "CREATE INDEX IF NOT EXISTS record_kind ON record (kind);";
+const REPEATABLE_STEP: &str = "CREATE INDEX IF NOT EXISTS record_kind ON record (kind);
+CREATE TABLE IF NOT EXISTS later (id INTEGER PRIMARY KEY) STRICT;";
 
-const THIRD_STEP: &str = "CREATE TABLE later (id INTEGER PRIMARY KEY) STRICT;";
+const THIRD_STEP: &str = "CREATE INDEX later_id ON later (id);";
 
 const IGNORING_STEP: &str =
     "CREATE TRIGGER meta_kept BEFORE UPDATE ON meta BEGIN SELECT RAISE(IGNORE); END;";
@@ -149,7 +152,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
         OpenError::Failed {
             step: PENDING_STEPS,
             class: ErrorClass::Other,
-            code: 1,
+            code: rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
         }
     );
     let connection = connect(&dir);
@@ -251,6 +254,18 @@ fn an_engine_code_takes_the_class_of_its_primary_code() {
         }
     );
     assert!(!engine(10).to_string().contains("an engine message"));
+    for (code, text) in [
+        (517, "a step failed: busy error, code 517"),
+        (13, "a step failed: full error, code 13"),
+        (3338, "a step failed: I/O error, code 3338"),
+        (2067, "a step failed: other error, code 2067"),
+    ] {
+        assert_eq!(engine(code).to_string(), text);
+    }
+    assert_eq!(
+        engine(267).to_string(),
+        "the store file is damaged or is no database (extended code 267)"
+    );
     let io = |code| OpenError::io("a step")(std::io::Error::from_raw_os_error(code));
     for (code, class) in [(28, ErrorClass::Full), (2, ErrorClass::Io)] {
         assert_eq!(
@@ -302,21 +317,38 @@ fn a_refused_meta_write_leaves_the_store_as_it_was() {
 
 #[test]
 fn a_refused_store_with_a_pending_step_stays_unmoved() {
-    let (dir, held) = store_with_rows("refused-pending");
-    connect(&dir)
-        .execute_batch("DROP INDEX record_delivery")
-        .expect("drop an index");
-    let before = state(&connect(&dir));
     let steps = [layout::STEPS[0], SECOND_STEP];
-    assert_eq!(
-        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a changed schema"),
-        OpenError::Schema
-    );
-    let connection = connect(&dir);
-    assert_eq!(state(&connection), before);
-    assert_eq!(rows(&connection), held);
-    drop(connection);
-    remove(&dir);
+    for (name, change) in [
+        ("refused-pending", "DROP INDEX record_delivery"),
+        (
+            "refused-pending-taken-name",
+            "CREATE INDEX record_later ON record (kind)",
+        ),
+    ] {
+        let (dir, held) = store_with_rows(name);
+        connect(&dir)
+            .execute_batch(change)
+            .expect("change the schema");
+        let before = state(&connect(&dir));
+        let assert_unchanged = || {
+            let connection = connect(&dir);
+            assert_eq!(state(&connection), before, "{change}");
+            assert_eq!(rows(&connection), held, "{change}");
+        };
+        assert_eq!(
+            SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a changed schema"),
+            OpenError::Schema,
+            "{change}"
+        );
+        assert_unchanged();
+        assert_eq!(
+            migrate(&connect(&dir), &steps, &dir.join(FILE_NAME)),
+            Err(OpenError::Schema),
+            "{change}: the checks under the write lock refuse the store before a step runs"
+        );
+        assert_unchanged();
+        remove(&dir);
+    }
 }
 
 #[test]
@@ -326,21 +358,58 @@ fn migrate_judges_the_store_under_the_write_lock() {
     let two = [layout::STEPS[0], REPEATABLE_STEP];
     drop(SqliteStore::with_steps(connect(&dir), clock(), &three).expect("move to layout 3"));
     let stale = connect(&dir);
+    let writer = connect(&dir);
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    stale
+        .busy_timeout(std::time::Duration::from_millis(1))
+        .expect("set a short timeout");
     assert_eq!(
-        migrate(&stale, &two),
+        migrate(&stale, &two, &dir.join(FILE_NAME)),
+        Err(OpenError::Failed {
+            step: PENDING_STEPS,
+            class: ErrorClass::Busy,
+            code: 5,
+        }),
+        "migrate waits for the write lock before it judges the store"
+    );
+    writer.execute_batch("ROLLBACK").expect("free the lock");
+    assert_eq!(
+        migrate(&stale, &two, &dir.join(FILE_NAME)),
         Err(OpenError::NewerLayout { found: 3, known: 2 })
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
     assert_eq!((moved.1, moved.2), (3, (1, 3, 1, MARK)));
-    let found = migrate(&stale, &three).map(|(meta, _)| (meta.layout, meta.level));
+    let data_version = || -> i64 {
+        writer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .expect("read the data version")
+    };
+    let unchanged = data_version();
+    let found =
+        migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
         Ok((3, 1)),
         "the store already at layout 3 needs no step"
     );
+    assert_eq!(
+        data_version(),
+        unchanged,
+        "a migration with nothing pending commits no write"
+    );
     assert_eq!(state(&connect(&dir)), moved);
-    drop(stale);
+    stale
+        .execute_batch("UPDATE meta SET clock_mark = clock_mark + 1")
+        .expect("commit a write");
+    assert_ne!(
+        data_version(),
+        unchanged,
+        "the data version follows another connection's commit"
+    );
+    drop((stale, writer));
     remove(&dir);
 }
 
@@ -356,7 +425,7 @@ fn a_failed_check_ends_its_read_transaction() {
         &connection,
         TransactionBehavior::Deferred,
         "run the checks",
-        |guard| check(guard, layout::STEPS),
+        |guard| check(guard, layout::STEPS, &dir.join(FILE_NAME)),
     );
     assert_eq!(refusal, Err(OpenError::ApplicationId { found: 7 }));
     assert!(connection.is_autocommit());
@@ -366,6 +435,40 @@ fn a_failed_check_ends_its_read_transaction() {
     ));
     drop(connection);
     remove(&dir);
+}
+
+/// A store file's name of 252 bytes stays within the filesystem's bound of 255, and its log's name exceeds it.
+#[test]
+fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
+    let dir = fresh("long-log-name");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join("s".repeat(252));
+    fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
+    let code = fs::symlink_metadata(super::sidecar(&main, "-wal"))
+        .expect_err("a log name past the bound")
+        .raw_os_error()
+        .expect("an operating system error");
+    let connection = connect(&dir);
+    assert_eq!(
+        check_length(&connection, &main),
+        Err(OpenError::Failed {
+            step: "check the store file's length",
+            class: ErrorClass::Io,
+            code,
+        })
+    );
+    drop(connection);
+    fs::remove_file(&main).expect("remove the long name");
+    remove(&dir);
+}
+
+#[test]
+fn attachment_lookup_error_is_not_an_absent_database() {
+    let err = String::from_utf8(vec![255]).unwrap_err().utf8_error();
+    assert_eq!(
+        super::check_attachment(Err(err.into())),
+        Err(OpenError::setting("check for attached databases"))
+    );
 }
 
 #[test]
@@ -378,9 +481,25 @@ fn admit_refuses_a_connection_with_an_active_statement() {
         let mut stepped = statement.query([]).expect("query");
         stepped.next().expect("step").expect("a row");
         assert!(connection.is_autocommit() && connection.is_busy(), "{sql}");
-        assert_eq!(admit(&connection), Err(OpenError::InTransaction), "{sql}");
+        // Each case starts with the close checkpoint on, as a caller's connection has it, and takes the hold
+        // that `from_connection` sets before `admit`.
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+            .expect("turn the close checkpoint on");
+        assert!(!hold(&connection).expect("hold the log"), "{sql}");
+        let refusal = admit(&connection).expect_err("an active statement");
+        assert_eq!(refusal, OpenError::InTransaction, "{sql}");
+        assert!(
+            refusal.to_string().contains("active statement"),
+            "{refusal}"
+        );
+        let kept = connection.db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE);
+        assert!(
+            kept.expect("read the close checkpoint setting"),
+            "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"
+        );
     }
-    assert_eq!(admit(&connection), Ok(()));
+    assert!(admit(&connection).is_ok());
     drop(connection);
     remove(&dir);
 }
@@ -430,11 +549,10 @@ fn from_connection_refuses_a_connection_with_a_temp_object() {
                 code: 0,
             }
         );
+        let connection = connect(&dir);
+        assert_eq!(state(&connection), before);
+        assert_eq!(rows(&connection), held);
     }
-    let connection = connect(&dir);
-    assert_eq!(state(&connection), before);
-    assert_eq!(rows(&connection), held);
-    drop(connection);
     remove(&dir);
 }
 
@@ -464,7 +582,7 @@ fn a_refused_commit_leaves_the_store_as_it_was() {
         .execute_batch("PRAGMA foreign_keys = ON")
         .expect("turn on foreign keys");
     assert_eq!(
-        migrate(&connection, &steps),
+        migrate(&connection, &steps, &dir.join(FILE_NAME)),
         Err(OpenError::Failed {
             step: PENDING_STEPS,
             class: ErrorClass::Other,
@@ -881,7 +999,7 @@ mod adapter {
             .execute_batch("PRAGMA locking_mode = EXCLUSIVE")
             .expect("set exclusive mode");
         let refused = SqliteStore::from_connection(exclusive, clock()).expect_err("exclusive");
-        let step = "check the locking mode";
+        let step = "check the main locking mode";
         assert_eq!(
             refused,
             crate::OpenError::Failed {
@@ -1105,8 +1223,15 @@ mod adapter {
         for (name, plant) in plants {
             let (dir, store) = store_with("damaged-mark", subject(1));
             drop(store);
-            plant(&dir);
+            // `open` refuses such a mark as `Meta`, so both handles open before the plant.
             let writer = SqliteStore::open(&dir, clock()).expect("open");
+            let reader = SqliteStore::open(&dir, clock()).expect("open");
+            plant(&dir);
+            assert_eq!(
+                SqliteStore::open(&dir, clock()).map(drop),
+                Err(crate::OpenError::Meta),
+                "{name}"
+            );
             assert_eq!(
                 writer.commit(put(subject(2))),
                 Err(CommitError::Unavailable),
@@ -1117,7 +1242,6 @@ mod adapter {
                 Some((Phase::Meta, ErrorClass::Corrupt, 0)),
                 "{name}"
             );
-            let reader = SqliteStore::open(&dir, clock()).expect("open");
             let read = reader.now().expect_err("a damaged mark");
             assert_eq!(read.kind(), PortErrorKind::Unavailable, "{name}");
             assert_eq!(
@@ -2058,5 +2182,124 @@ mod adapter {
             );
             remove(&dir);
         }
+    }
+}
+
+#[test]
+fn create_returns_a_handle_with_the_engine_settings() {
+    let dir = fresh("created-settings");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let inner = store.inner.lock().expect("lock");
+    let read = |pragma: &str| -> i64 {
+        live(&inner)
+            .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
+            .expect("read the setting")
+    };
+    assert_eq!((read("synchronous"), read("busy_timeout")), (2, 5000));
+    let mode: String = live(&inner)
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(mode, "wal");
+    drop(inner);
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
+fn two_connections_of_open_file_write_and_read_side_by_side() {
+    let dir = fresh("private-cache");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let path = dir.join(FILE_NAME);
+    let writer = open_file(&path).expect("open a writer");
+    let reader = open_file(&path).expect("open a reader");
+    let mark = || -> rusqlite::Result<i64> {
+        reader.query_row("SELECT clock_mark FROM meta", [], |row| row.get(0))
+    };
+    writer
+        .execute_batch("BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 5;")
+        .expect("stage a write");
+    assert_eq!(
+        mark(),
+        Ok(0),
+        "a reader beside a writer reads the committed row"
+    );
+    writer.execute_batch("COMMIT").expect("commit");
+    assert_eq!(mark(), Ok(5));
+    drop((writer, reader));
+    remove(&dir);
+}
+
+fn store_and_log(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    let log = match fs::read(dir.join(format!("{FILE_NAME}-wal"))) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read the log: {error}"),
+    };
+    (
+        fs::read(dir.join(FILE_NAME)).expect("read the store file"),
+        log,
+    )
+}
+
+#[test]
+fn a_refused_migration_beside_a_log_keeps_the_store_file_and_the_log() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let failed = |code| OpenError::Failed {
+        step: PENDING_STEPS,
+        class: ErrorClass::Other,
+        code,
+    };
+    let cases = [
+        (
+            "failing-step-log",
+            vec![layout::STEPS[0], SECOND_STEP, FAILING_STEP],
+            false,
+            failed(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
+        ),
+        (
+            "freezing-step-log",
+            vec![layout::STEPS[0], SECOND_STEP, FREEZING_STEP],
+            false,
+            failed(1811),
+        ),
+        (
+            "ignored-marker-log",
+            vec![layout::STEPS[0], IGNORING_STEP],
+            false,
+            OpenError::Meta,
+        ),
+        (
+            "refused-commit-log",
+            vec![layout::STEPS[0], DEFERRED_VIOLATION],
+            true,
+            failed(787),
+        ),
+    ];
+    for (name, steps, foreign_keys, expected) in cases {
+        let (dir, _) = store_with_rows(name);
+        let writer = connect(&dir);
+        writer
+            .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at close");
+        writer
+            .execute_batch("UPDATE record SET version = version + 1 WHERE kind = 1")
+            .expect("commit a frame");
+        drop(writer);
+        let before = store_and_log(&dir);
+        assert!(!before.1.is_empty(), "{name}: the log holds the commit");
+        let connection = connect(&dir);
+        if foreign_keys {
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON")
+                .expect("turn on foreign keys");
+        }
+        assert_eq!(
+            SqliteStore::with_steps(connection, clock(), &steps).expect_err(name),
+            expected,
+            "{name}"
+        );
+        assert!(store_and_log(&dir) == before, "{name}: the files changed");
+        remove(&dir);
     }
 }
