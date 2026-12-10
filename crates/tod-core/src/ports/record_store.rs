@@ -10,10 +10,11 @@ use crate::records::{
     Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
     ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
     EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion, InstructionVersion,
-    IntakeFailure, Key, Link, LinkId, LinkKind, ModelVersion, Note, NoteId, Operation, OperationId,
-    OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
-    TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation,
+    OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId,
+    Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId,
+    TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState,
+    WorkerId,
 };
 
 /// The most guards and puts that one transaction holds, counted together.
@@ -21,7 +22,8 @@ pub const TRANSACTION_BOUND: usize = 64;
 
 /// A commit that returns `Ok(())` on one handle is visible to every later read and commit on every handle of the
 /// same store. Readings of `now` that do not overlap never decrease, across handles too. A store that outlives
-/// its process returns `Ok(())` only once the whole commit survives a restart of that store.
+/// its process makes a commit visible to any read or later commit judgment, and returns `Ok(())` for it, only
+/// once the whole commit survives a restart of that store.
 pub trait RecordStore: Send + Sync {
     /// The store clock returns nondecreasing timestamps. The kernel uses that clock for every timestamp it
     /// stores.
@@ -308,8 +310,9 @@ pub enum CommitError {
     /// [`Transaction::is_valid`] returned `false`.
     Invalid,
     /// The store could not take the commit, or lost the answer to a commit that may have applied, so the
-    /// outcome can be unknown. [`InMemoryRecordStore`] leaves every record unchanged when it returns
-    /// `Unavailable`.
+    /// outcome can be unknown. A later read shows the current state and names no attempt that wrote it, and a
+    /// read that lacks the puts does not prove they never land. [`InMemoryRecordStore`] leaves every record
+    /// unchanged when it returns `Unavailable`.
     Unavailable,
 }
 
@@ -510,29 +513,46 @@ fn judge(
 /// writes only under keys it mints from `store`'s clock and `run` and leaves its rows in the store, so a caller
 /// passes a fresh `run` for each call and keeps other writers clear of those keys. It runs on one thread.
 /// Every key it mints is unused when the call starts. Its lapsed-lease case tests a deadline in the past on a
-/// store clock above 0.
+/// store clock above 0. It asserts every rule twice, the second time with the two handles exchanged. Each of
+/// the two passes stores more than 1,000 subjects and reads them back through one scan. Each reading of `now` it
+/// takes, the one its keys are minted from included, is compared with the reading before it, so a clock that
+/// goes back at any point between two of them fails the suite. It runs on every store clock: past the last
+/// millisecond an id holds, its ids carry that millisecond and its records keep the store's reading.
 pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
-    let opening = (
-        store.now().expect("now answers"),
-        other.now().expect("now answers"),
-    );
-    let mut mint = Mint::new(opening.0, run);
-    let probed = empty_reads(store, &mut mint);
-    put_under_absent(store, probed);
-    put_under_version(store, &mut mint);
-    check_guards_a_key_it_does_not_write(store, &mut mint);
-    failed_guard_applies_nothing(store, &mut mint);
-    mixed_kinds_land_together(store, &mut mint);
-    fence_passes_the_current_token_only(store, other, &mut mint);
-    unfenced_put_ignores_the_token(store, &mut mint);
-    scan_returns_one_kind_in_key_order(store, &mut mint);
-    two_handles_share_records(store, other, &mut mint);
-    invalid_transaction_is_refused(store, &mut mint);
-    now_never_goes_back(store, other, opening);
+    let mut mint = Mint::new(store.now().expect("now answers"), run);
+    let mut last = mint.at;
+    for (store, other) in [(store, other), (other, store)] {
+        let opening = (
+            store.now().expect("now answers"),
+            other.now().expect("now answers"),
+        );
+        assert!(
+            last <= opening.0,
+            "now never goes back between the suite's passes"
+        );
+        let probed = empty_reads(store, &mut mint);
+        put_under_absent(store, probed);
+        put_under_version(store, &mut mint);
+        check_guards_a_key_it_does_not_write(store, &mut mint);
+        failed_guard_applies_nothing(store, &mut mint);
+        mixed_kinds_land_together(store, &mut mint);
+        fence_passes_the_current_token_only(store, other, &mut mint);
+        unfenced_put_ignores_the_token(store, &mut mint);
+        scan_returns_one_kind_in_key_order(store, &mut mint);
+        two_handles_share_records(store, other, &mut mint);
+        invalid_transaction_is_refused(store, &mut mint);
+        last = now_never_goes_back(store, other, opening);
+    }
 }
 
+/// The last millisecond a minted id holds.
+const LAST_ID_MILLI: u64 = (1 << 48) - 1;
+
+/// `at` is the store's reading, which every fixture stores as its time. `ids` is the time the fixture ids carry:
+/// `at`, or the last millisecond an id holds when `at` lies past it, so the suite runs on every store clock.
 struct Mint {
     at: Timestamp,
+    ids: Timestamp,
     run: u64,
     draws: u16,
     scope: ScopeId,
@@ -541,10 +561,12 @@ struct Mint {
 
 impl Mint {
     fn new(at: Timestamp, run: u64) -> Self {
+        let ids = at.min(Timestamp::from_millis(LAST_ID_MILLI));
         let scope =
-            ScopeId::mint(at, u128::from(run) << 16).expect("a store time inside the id range");
+            ScopeId::mint(ids, u128::from(run) << 16).expect("an id time inside the id range");
         Self {
             at,
+            ids,
             run,
             draws: 0,
             scope,
@@ -558,39 +580,93 @@ impl Mint {
     }
 
     fn text(&mut self) -> String {
-        format!("conformance-{:x}-{:x}", self.at.as_millis(), self.draw())
+        format!(
+            "Conformance \u{c9}-{:x}-{:x}",
+            self.at.as_millis(),
+            self.draw()
+        )
+    }
+
+    fn ascii(&mut self) -> String {
+        self.text().replace('\u{c9}', "E")
     }
 
     fn label<T>(text: &str, make: impl FnOnce(&str) -> Result<T, TextError>) -> T {
         make(text).expect("a valid text")
     }
 
+    fn long<T>(head: &str, len: usize, make: impl FnOnce(&str) -> Result<T, TextError>) -> T {
+        let tail = head
+            .chars()
+            .last()
+            .expect("a head of one character or more");
+        let fill = "x".repeat(len - head.len() - tail.len_utf8());
+        Self::label(&format!("{head}{fill}{tail}"), make)
+    }
+
+    fn evidence(&mut self) -> Vec<EvidenceRef> {
+        let (event, trace) = (
+            EventId::mint(self.ids, self.draw()).expect("an id time inside the id range"),
+            TraceId::mint(self.ids, self.draw()).expect("an id time inside the id range"),
+        );
+        vec![
+            EvidenceRef::Trace(trace),
+            EvidenceRef::Event(event),
+            EvidenceRef::Blob(ContentHash::of(b"evidence")),
+            EvidenceRef::Event(event),
+        ]
+    }
+
     /// The `full` fixture uses non-default values so round-trip checks can detect fields that revert to
-    /// constructor defaults.
+    /// constructor defaults. Its scope differs from the plain fixture's, and its compartment belongs to a
+    /// third scope. Values at `u64::MAX` expose truncation to 32 bits and clamping to `i64::MAX`.
+    /// Lists that repeat an entry out of sorted order expose a dropped entry, a changed order and a set.
+    /// Texts at their length bound expose a cut text: those of 256 bytes hold ASCII alone, so they also
+    /// hold 256 characters. Upper case and `É` expose case folding and a narrower character set. A space at
+    /// each end, a line break and, in the statement, a NUL expose trimming and a text cut at a control
+    /// character.
     fn record(&mut self, kind: RecordKind, full: bool) -> Record {
-        let (at, scope, compartment) = (self.at, self.scope, self.compartment);
+        let (at, ids) = (self.at, self.ids);
+        let (scope, compartment) = if full {
+            let (own, other) = (self.fresh_scope().id, self.fresh_scope().id);
+            (own, CompartmentId::of(other))
+        } else {
+            (self.scope, self.compartment)
+        };
+        let largest = Cost::from_billionths(u64::MAX);
         match kind {
             RecordKind::Scope => {
                 let mut record = self.fresh_scope();
                 if full {
+                    record.compartment = compartment;
                     record.parent = Some(scope);
-                    record.goal_version = GoalVersion::new(2).expect("a valid version");
-                    let destination = Self::label("scope-destination", DestinationId::new);
+                    record.goal_version = GoalVersion::new(u64::MAX).expect("a valid version");
+                    let destination = Self::long(
+                        " Scope Destination\n ",
+                        DestinationId::MAX_LEN,
+                        DestinationId::new,
+                    );
                     let authority = Authority::empty().with_read(compartment);
                     record.authority = authority.with_publish(destination);
-                    record.budget = Budget::capped_at(Cost::from_billionths(9));
+                    record.budget = Budget::capped_at(largest);
                 }
                 Record::Scope(record)
             }
             RecordKind::Event => {
                 let mut event = self.event();
                 if full {
-                    event.subjects = vec![self.subject().id];
+                    (event.scope, event.compartment) = (scope, compartment);
+                    let (first, second) = (self.subject().id, self.subject().id);
+                    event.subjects = vec![second, first, second];
+                    event.kind = Self::long("conformance-", EventKind::MAX_LEN, EventKind::new);
+                    let source = Self::long(" Source\n ", SourceId::MAX_LEN, SourceId::new);
+                    let key = Self::long(&self.ascii(), DeliveryKey::MAX_LEN, DeliveryKey::new);
+                    event.delivery_id = DeliveryId::new(source, key);
                     event.status = EventStatus::Handled;
                     event.task = Some(self.task().id);
                     event.correlation_id = Some(
-                        CorrelationId::mint(at, self.draw())
-                            .expect("a store time inside the id range"),
+                        CorrelationId::mint(ids, self.draw())
+                            .expect("an id time inside the id range"),
                     );
                 }
                 Record::Event(event)
@@ -598,47 +674,56 @@ impl Mint {
             RecordKind::Task => {
                 let mut task = self.task();
                 if full {
+                    (task.scope, task.compartment) = (scope, compartment);
                     task.serves = Serves::Finding(self.subject().id);
                     task.parent_task = Some(self.task().id);
                     task.lease_holder = Some(
-                        WorkerId::mint(at, self.draw()).expect("a store time inside the id range"),
+                        WorkerId::mint(ids, self.draw()).expect("an id time inside the id range"),
                     );
                     let deadline = Timestamp::from_millis(at.as_millis().saturating_add(9));
                     task.lease_expires_at = Some(deadline);
                     task.state = TaskState::Running;
+                    task.fencing_token = token(u64::MAX);
                 }
                 Record::Task(task)
             }
             RecordKind::Wait => {
                 let id =
-                    CorrelationId::mint(at, self.draw()).expect("a store time inside the id range");
+                    CorrelationId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let (trigger, cancel) = (Trigger::CompletionEvent, CancelRule::WithTask);
                 let task = self.task().id;
                 let mut wait = Wait::new(id, task, trigger, at, cancel, scope, compartment, at);
                 if full {
                     wait.state = WaitState::Completed;
-                    wait.deadline = Timestamp::from_millis(at.as_millis().saturating_add(9));
+                    wait.deadline = Timestamp::from_millis(u64::MAX);
                 }
                 Record::Wait(wait)
             }
             RecordKind::Operation => {
                 let serves = Serves::Finding(self.subject().id);
                 let effect = Self::label("conformance", EffectKind::new);
-                let destination = Self::label("conformance", DestinationId::new);
-                let id = OperationId::derive(compartment, serves, &effect, &destination);
-                let (task, hash) = (self.task().id, ContentHash::of(b"conformance"));
+                let destination = if full {
+                    let head = " Destination\n ";
+                    Self::long(head, DestinationId::MAX_LEN, DestinationId::new)
+                } else {
+                    Self::label("conformance", DestinationId::new)
+                };
+                let task = self.task().id;
+                let id = OperationId::derive(compartment, task, serves, &effect, &destination);
+                let hash = ContentHash::of(b"conformance");
                 let mut operation =
                     Operation::new(id, task, hash, destination, scope, compartment, at);
                 if full {
-                    operation.receipt = Some(Self::label("receipt", Receipt::new));
+                    let receipt = Self::long(" Receipt \u{c9}\n ", Receipt::MAX_LEN, Receipt::new);
+                    operation.receipt = Some(receipt);
                     operation.state = OperationState::Confirmed;
                 }
                 Record::Operation(operation)
             }
             RecordKind::TraceEntry => {
                 let (id, run) = (
-                    TraceId::mint(at, self.draw()).expect("a store time inside the id range"),
-                    RunId::mint(at, self.draw()).expect("a store time inside the id range"),
+                    TraceId::mint(ids, self.draw()).expect("an id time inside the id range"),
+                    RunId::mint(ids, self.draw()).expect("an id time inside the id range"),
                 );
                 let trace_kind = Self::label("conformance", TraceKind::new);
                 let payload = PayloadRef::Stored(ContentHash::of(b"conformance"));
@@ -656,68 +741,96 @@ impl Mint {
                     at,
                 );
                 if full {
-                    entry.model_version = Some(Self::label("model", ModelVersion::new));
-                    let instructions = Self::label("instructions", InstructionVersion::new);
+                    entry.kind = Self::long("conformance-", TraceKind::MAX_LEN, TraceKind::new);
+                    let model = Self::long(" Model\n ", ModelVersion::MAX_LEN, ModelVersion::new);
+                    entry.model_version = Some(model);
+                    let instructions = Self::long(
+                        " Instructions\n ",
+                        InstructionVersion::MAX_LEN,
+                        InstructionVersion::new,
+                    );
                     entry.instruction_version = Some(instructions);
+                    entry.cost = largest;
+                    entry.payload_ref = PayloadRef::Fetchable {
+                        locator: Self::long(" Locator \u{c9}\n ", Locator::MAX_LEN, Locator::new),
+                        hash: ContentHash::of(b"fetchable"),
+                    };
                 }
                 Record::TraceEntry(entry)
             }
             RecordKind::Subject => {
                 let mut subject = self.subject();
                 if full {
-                    subject.aliases = vec![Self::label("alias", Alias::new)];
+                    (subject.scope, subject.compartment) = (scope, compartment);
+                    subject.kind = Self::long("finding-", SubjectKind::MAX_LEN, SubjectKind::new);
+                    let short = Self::label(" Alias \u{c9}\n ", Alias::new);
+                    let long = Self::long(" Alias\n ", Alias::MAX_LEN, Alias::new);
+                    subject.aliases = vec![short.clone(), long, short];
                 }
                 Record::Subject(subject)
             }
             RecordKind::Link => {
                 let (from, to) = (self.subject().id, self.subject().id);
                 let link_kind = Self::label("conformance", LinkKind::new);
-                let id = LinkId::mint(at, self.draw()).expect("a store time inside the id range");
+                let id = LinkId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let origin = Origin::Extractor;
                 let mut link = Link::new(id, from, to, link_kind, origin, scope, compartment, at);
                 if full {
                     link.origin = Origin::Owner;
-                    link.evidence = vec![EvidenceRef::Blob(ContentHash::of(b"evidence"))];
-                    link.checked_commit = Some(Self::label("commit", CommitId::new));
+                    link.kind = Self::long("conformance-", LinkKind::MAX_LEN, LinkKind::new);
+                    link.evidence = self.evidence();
+                    let commit = Self::long(" Commit\n ", CommitId::MAX_LEN, CommitId::new);
+                    link.checked_commit = Some(commit);
                 }
                 Record::Link(link)
             }
             RecordKind::Claim => {
                 let (id, subject) = (
-                    ClaimId::mint(at, self.draw()).expect("a store time inside the id range"),
+                    ClaimId::mint(ids, self.draw()).expect("an id time inside the id range"),
                     self.subject().id,
                 );
-                let statement = Self::label("conformance", Statement::new);
-                let run = RunId::mint(at, self.draw()).expect("a store time inside the id range");
+                let statement = if full {
+                    Self::long(" Statement \u{c9}\n\0 ", Statement::MAX_LEN, Statement::new)
+                } else {
+                    Self::label("conformance", Statement::new)
+                };
+                let run = RunId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let mut claim =
                     Claim::new(id, subject, statement, run, full, scope, compartment, at);
                 if full {
-                    claim.evidence = vec![EvidenceRef::Trace(
-                        TraceId::mint(at, self.draw()).expect("a store time inside the id range"),
-                    )];
+                    claim.evidence = self.evidence();
                     claim.state = ClaimState::Verified;
                 }
                 Record::Claim(claim)
             }
             RecordKind::SourceCursor => {
-                let source = SourceId::new(&self.text()).expect("a valid source");
+                let source = if full {
+                    Self::long(&self.ascii(), SourceId::MAX_LEN, SourceId::new)
+                } else {
+                    Self::label(&self.text(), SourceId::new)
+                };
                 let mut cursor = SourceCursor::new(source, 1, scope, compartment, at);
                 if full {
-                    cursor.position = Position::new(7).expect("a valid position");
-                    cursor.checked_at = Some(at);
+                    cursor.position = Position::new(u64::MAX).expect("a valid position");
+                    cursor.checked_at = Some(Timestamp::from_millis(u64::MAX));
                     let failure = PortError::new(PortErrorKind::Refused, "conformance");
-                    cursor.last_failure = Some(IntakeFailure::new(at, failure));
-                    cursor.stale_after_ms = 9;
+                    let failed_at = Timestamp::from_millis(u64::MAX - 1);
+                    cursor.last_failure = Some(IntakeFailure::new(failed_at, failure));
+                    cursor.stale_after_ms = u64::MAX;
                 }
                 Record::SourceCursor(cursor)
             }
             RecordKind::Note => {
-                let id = NoteId::mint(at, self.draw()).expect("a store time inside the id range");
+                let id = NoteId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let mut note =
                     Note::new(id, ContentHash::of(b"conformance"), scope, compartment, at);
                 if full {
-                    note.subjects = vec![self.subject().id];
-                    note.sources = vec![Key::Task(self.task().id)];
+                    let (first, second) = (self.subject().id, self.subject().id);
+                    note.subjects = vec![second, first, second];
+                    let mut sources = RecordKind::ALL.map(|kind| self.record(kind, false).key());
+                    sources.reverse();
+                    note.sources = sources.to_vec();
+                    note.sources.push(sources[0].clone());
                 }
                 Record::Note(note)
             }
@@ -725,25 +838,25 @@ impl Mint {
     }
 
     fn fresh_scope(&mut self) -> Scope {
-        let id = ScopeId::mint(self.at, self.draw()).expect("a store time inside the id range");
+        let id = ScopeId::mint(self.ids, self.draw()).expect("an id time inside the id range");
         let budget = Budget::capped_at(Cost::from_billionths(0));
         let own = CompartmentId::of(id);
         Scope::new(id, Authority::empty(), budget, own, self.at)
     }
 
     fn task(&mut self) -> Task {
-        let id = TaskId::mint(self.at, self.draw()).expect("a store time inside the id range");
+        let id = TaskId::mint(self.ids, self.draw()).expect("an id time inside the id range");
         Task::new(id, Serves::Goal, self.scope, self.compartment, self.at)
     }
 
     fn subject(&mut self) -> Subject {
-        let id = SubjectId::mint(self.at, self.draw()).expect("a store time inside the id range");
+        let id = SubjectId::mint(self.ids, self.draw()).expect("an id time inside the id range");
         let kind = SubjectKind::new("finding").expect("a valid label");
         Subject::new(id, kind, self.scope, self.compartment, self.at)
     }
 
     fn event(&mut self) -> Event {
-        let id = EventId::mint(self.at, self.draw()).expect("a store time inside the id range");
+        let id = EventId::mint(self.ids, self.draw()).expect("an id time inside the id range");
         let source = Self::label("conformance", SourceId::new);
         let key = DeliveryKey::new(&self.text()).expect("a valid key");
         let kind = Self::label("conformance", EventKind::new);
@@ -756,30 +869,101 @@ impl Mint {
     fn twins(&mut self) -> (Task, Subject) {
         let (mut task, mut subject) = (self.task(), self.subject());
         let draw = self.draw();
-        task.id = TaskId::mint(self.at, draw).expect("a store time inside the id range");
-        subject.id = SubjectId::mint(self.at, draw).expect("a store time inside the id range");
+        task.id = TaskId::mint(self.ids, draw).expect("an id time inside the id range");
+        subject.id = SubjectId::mint(self.ids, draw).expect("an id time inside the id range");
         (task, subject)
+    }
+
+    fn siblings(&mut self) -> Vec<Record> {
+        let (ids, draw) = (self.ids, self.draw());
+        let kinds = RecordKind::ALL.into_iter();
+        kinds
+            .filter_map(|kind| {
+                let mut record = self.record(kind, false);
+                match &mut record {
+                    Record::Scope(record) => record.id = ScopeId::mint(ids, draw)?,
+                    Record::Event(record) => record.id = EventId::mint(ids, draw)?,
+                    Record::Task(record) => record.id = TaskId::mint(ids, draw)?,
+                    Record::Wait(record) => {
+                        record.correlation_id = CorrelationId::mint(ids, draw)?;
+                    }
+                    Record::TraceEntry(record) => record.id = TraceId::mint(ids, draw)?,
+                    Record::Subject(record) => record.id = SubjectId::mint(ids, draw)?,
+                    Record::Link(record) => record.id = LinkId::mint(ids, draw)?,
+                    Record::Claim(record) => record.id = ClaimId::mint(ids, draw)?,
+                    Record::Note(record) => record.id = NoteId::mint(ids, draw)?,
+                    Record::Operation(_) | Record::SourceCursor(_) => return None,
+                }
+                Some(record)
+            })
+            .collect()
     }
 }
 
-/// `touched` preserves the record key while changing only `created_at`.
+/// `touched` preserves the record key while changing `created_at` and `schema_version`.
 fn touched(record: &Record) -> Record {
     let mut record = record.clone();
-    let created_at = match &mut record {
-        Record::Scope(record) => &mut record.created_at,
-        Record::Event(record) => &mut record.created_at,
-        Record::Task(record) => &mut record.created_at,
-        Record::Wait(record) => &mut record.created_at,
-        Record::Operation(record) => &mut record.created_at,
-        Record::TraceEntry(record) => &mut record.created_at,
-        Record::Subject(record) => &mut record.created_at,
-        Record::Link(record) => &mut record.created_at,
-        Record::Claim(record) => &mut record.created_at,
-        Record::SourceCursor(record) => &mut record.created_at,
-        Record::Note(record) => &mut record.created_at,
+    let (created_at, schema_version) = match &mut record {
+        Record::Scope(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Event(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Task(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Wait(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Operation(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::TraceEntry(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Subject(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Link(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Claim(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::SourceCursor(record) => (&mut record.created_at, &mut record.schema_version),
+        Record::Note(record) => (&mut record.created_at, &mut record.schema_version),
     };
     *created_at = Timestamp::from_millis(created_at.as_millis().wrapping_add(1));
+    *schema_version = schema_version.successor().expect("a later schema version");
     record
+}
+
+fn states_the_fixtures_leave_out(record: &Record) -> Vec<Record> {
+    match record.clone() {
+        Record::Task(task) => [TaskState::Waiting, TaskState::Done, TaskState::Cancelled]
+            .map(|state| {
+                Record::Task(Task {
+                    state,
+                    ..task.clone()
+                })
+            })
+            .to_vec(),
+        Record::Wait(wait) => [WaitState::TimedOut, WaitState::Cancelled]
+            .map(|state| {
+                Record::Wait(Wait {
+                    state,
+                    ..wait.clone()
+                })
+            })
+            .to_vec(),
+        Record::Operation(operation) => {
+            let states = [
+                OperationState::Dispatched,
+                OperationState::Failed,
+                OperationState::Unknown,
+            ];
+            states
+                .map(|state| {
+                    Record::Operation(Operation {
+                        state,
+                        ..operation.clone()
+                    })
+                })
+                .to_vec()
+        }
+        Record::Claim(claim) => vec![Record::Claim(Claim {
+            state: ClaimState::Disputed,
+            ..claim
+        })],
+        Record::Link(link) => vec![Record::Link(Link {
+            origin: Origin::Agent,
+            ..link
+        })],
+        _ => Vec::new(),
+    }
 }
 
 fn with_alias(subject: &Subject, alias: &str) -> Record {
@@ -907,6 +1091,9 @@ fn put_under_absent(store: &dyn RecordStore, first: Task) {
         "Absent conflicts on a held key",
     );
     holds(store, &task, 1, "a conflict changes nothing");
+    let fence = Transaction::new().fence(first.id, token(4));
+    let rule = "the fence refuses a wrong token on the first task the suite stores";
+    refused(store, fence, CommitError::Fenced(first.id), rule);
 }
 
 fn put_under_version(store: &dyn RecordStore, mint: &mut Mint) {
@@ -918,7 +1105,8 @@ fn put_under_version(store: &dyn RecordStore, mint: &mut Mint) {
     let rule = "Version(1) lands on version 1";
     lands(store, put(&second, Expect::Version(1)), rule);
     holds(store, &second, 2, "Version(n) stores n + 1");
-    for stale in [Expect::Version(1), Expect::Version(3), Expect::Absent] {
+    let wide = Expect::Version(2 | 1 << 32);
+    for stale in [Expect::Version(1), Expect::Version(3), wide, Expect::Absent] {
         let rule = format!("{stale:?} conflicts on version 2");
         refused(store, put(&held, stale), conflict.clone(), &rule);
     }
@@ -930,7 +1118,15 @@ fn put_under_version(store: &dyn RecordStore, mint: &mut Mint) {
     let rule = "a replayed Version(2) conflicts on version 3";
     refused(store, put(&second, Expect::Version(2)), conflict, rule);
     holds(store, &third, 3, "a conflict changes nothing");
-    for expect in [Expect::Version(0), Expect::Version(1)] {
+    let rule = "a put of the record the key holds lands";
+    lands(store, put(&third, Expect::Version(3)), rule);
+    holds(
+        store,
+        &third,
+        4,
+        "a put of the record the key holds stores n + 1",
+    );
+    for expect in [0, 1, u64::MAX].map(Expect::Version) {
         let probe = Record::Task(mint.task());
         let transaction = put(&probe, expect).put(held.clone(), Expect::Absent);
         let rule = format!("{expect:?} conflicts on an absent key");
@@ -942,7 +1138,7 @@ fn put_under_version(store: &dyn RecordStore, mint: &mut Mint) {
         );
         absent(store, &probe, "a conflict writes nothing");
     }
-    holds(store, &third, 3, "a conflict changes nothing");
+    holds(store, &third, 4, "a conflict changes nothing");
 }
 
 fn check_guards_a_key_it_does_not_write(store: &dyn RecordStore, mint: &mut Mint) {
@@ -967,7 +1163,8 @@ fn check_guards_a_key_it_does_not_write(store: &dyn RecordStore, mint: &mut Mint
     );
     holds(store, &checked, 1, "a guard-only commit writes nothing");
     holds(store, &written, 1, "a guard-only commit writes nothing");
-    for failing in [Expect::Version(2), Expect::Version(0), Expect::Absent] {
+    let wide = Expect::Version(1 | 1 << 32);
+    for failing in [Expect::Version(2), Expect::Version(0), wide, Expect::Absent] {
         let refusal = Record::Task(mint.task());
         let transaction = put(&refusal, Expect::Absent).check(checked.key(), failing);
         let rule = format!("a check under {failing:?} fails on version 1");
@@ -978,17 +1175,37 @@ fn check_guards_a_key_it_does_not_write(store: &dyn RecordStore, mint: &mut Mint
             &rule,
         );
         absent(store, &refusal, "a failed check stops the put");
+        let alone = Transaction::new().check(checked.key(), failing);
+        let rule = format!("a check alone under {failing:?} fails on version 1");
+        refused(store, alone, CommitError::Conflict(checked.key()), &rule);
+        let passing = Expect::Version(1);
+        for (first, second) in [(passing, failing), (failing, passing)] {
+            let refusal = Record::Task(mint.task());
+            let transaction = put(&refusal, Expect::Absent)
+                .check(checked.key(), first)
+                .check(checked.key(), second);
+            let rule = format!("two checks on one key are both judged: {first:?}, {second:?}");
+            refused(
+                store,
+                transaction,
+                CommitError::Conflict(checked.key()),
+                &rule,
+            );
+            absent(store, &refusal, "a failed check stops the put");
+        }
     }
     let (missing, refusal) = (Record::Task(mint.task()), Record::Task(mint.task()));
-    let transaction = put(&refusal, Expect::Absent).check(missing.key(), Expect::Version(0));
-    let rule = "a check under Version(0) fails on an absent key";
-    refused(
-        store,
-        transaction,
-        CommitError::Conflict(missing.key()),
-        rule,
-    );
-    absent(store, &refusal, "a failed check stops the put");
+    for expect in [0, 1, u64::MAX].map(Expect::Version) {
+        let transaction = put(&refusal, Expect::Absent).check(missing.key(), expect);
+        let rule = format!("a check under {expect:?} fails on an absent key");
+        refused(
+            store,
+            transaction,
+            CommitError::Conflict(missing.key()),
+            &rule,
+        );
+        absent(store, &refusal, "a failed check stops the put");
+    }
     let renamed = with_alias(&subject, "renamed");
     lands(
         store,
@@ -1052,6 +1269,27 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
             CommitError::Conflict(other_key.clone()),
         ),
         (
+            "a failing put under Absent before a failing put under Version",
+            put_all(&fresh)
+                .put(held.clone(), Expect::Absent)
+                .put(other_held.clone(), Expect::Version(9)),
+            CommitError::Conflict(held_key.clone()),
+        ),
+        (
+            "a failing fence before a failing check under Version",
+            put_all(&fresh)
+                .fence(missing, initial)
+                .check(held_key.clone(), Expect::Version(2)),
+            CommitError::Fenced(missing),
+        ),
+        (
+            "a failing check under Absent before a failing check under Version",
+            put_all(&fresh)
+                .check(held_key.clone(), Expect::Absent)
+                .check(other_key.clone(), Expect::Version(9)),
+            CommitError::Conflict(held_key.clone()),
+        ),
+        (
             "a failing check before a failing put listed first",
             put(&held, Expect::Version(5)).check(fresh[0].key(), Expect::Version(1)),
             CommitError::Conflict(fresh[0].key()),
@@ -1106,6 +1344,14 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
             CommitError::Fenced(held_task.id),
         ),
         (
+            "a passing check and a passing fence before a failing put",
+            put_all(&fresh)
+                .check(other_key.clone(), Expect::Version(1))
+                .fence(held_task.id, initial)
+                .put(held.clone(), Expect::Version(9)),
+            CommitError::Conflict(held_key.clone()),
+        ),
+        (
             "a passing update before a failing put",
             put_all(&fresh)
                 .put(changed.clone(), Expect::Version(1))
@@ -1120,7 +1366,24 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
             CommitError::Conflict(other_held.key()),
         ),
     ];
-    for (label, transaction, failure) in cases {
+    let filled = || {
+        (fresh.len()..TRANSACTION_BOUND - 1).fold(put_all(&fresh), |transaction, _| {
+            transaction.check(held_key.clone(), Expect::Version(1))
+        })
+    };
+    let last = [
+        (
+            "a failing check as the last entry of a transaction at the bound",
+            filled().check(other_held.key(), Expect::Absent),
+            CommitError::Conflict(other_held.key()),
+        ),
+        (
+            "a failing fence as the last entry of a transaction at the bound",
+            filled().fence(missing, initial),
+            CommitError::Fenced(missing),
+        ),
+    ];
+    for (label, transaction, failure) in cases.into_iter().chain(last) {
         let rule =
             format!("{label}: the first failure in guard order, then put order, is the result");
         refused(store, transaction, failure, &rule);
@@ -1133,6 +1396,15 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
             holds(store, record, 1, &rule);
             scans(store, record, 1, &rule);
         }
+    }
+    let batch: Vec<Record> = (1..TRANSACTION_BOUND)
+        .map(|_| Record::Subject(mint.subject()))
+        .collect();
+    let transaction = put_all(&batch).put(held.clone(), Expect::Version(9));
+    let rule = "a failing put as the last entry of a transaction of puts at the bound";
+    refused(store, transaction, CommitError::Conflict(held.key()), rule);
+    for record in &batch {
+        absent(store, record, rule);
     }
 }
 
@@ -1148,7 +1420,31 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
         pairs.push((kind, higher, lower));
     }
     pairs.sort_by_key(|(_, higher, _)| Reverse(higher.key()));
-    let transaction = put_all(pairs.iter().map(|(_, higher, _)| higher));
+    let missing = mint.task().id;
+    let every = || put_all(pairs.iter().map(|(_, higher, _)| higher));
+    let refusals = [
+        (
+            every().fence(missing, FencingToken::INITIAL),
+            CommitError::Fenced(missing),
+        ),
+        (
+            every().check(Key::Task(missing), Expect::Version(1)),
+            CommitError::Conflict(Key::Task(missing)),
+        ),
+        (
+            every().check(pairs[0].1.key(), Expect::Absent),
+            CommitError::Invalid,
+        ),
+    ];
+    for (transaction, failure) in refusals {
+        let rule = format!("{failure:?} stops the puts of every kind");
+        refused(store, transaction, failure, &rule);
+        for (_, higher, _) in &pairs {
+            absent(store, higher, &rule);
+            scans_none(store, higher, &rule);
+        }
+    }
+    let transaction = every();
     lands(
         store,
         transaction,
@@ -1194,21 +1490,60 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
     for (record, now) in records.iter().zip(&touched_rows) {
         let kind = record.kind();
-        for stale in [Expect::Version(1), Expect::Absent] {
+        let conflict = CommitError::Conflict(record.key());
+        let versions = [0, 1, 3, u64::MAX].map(Expect::Version);
+        for stale in versions.into_iter().chain([Expect::Absent]) {
             let rule = format!("{stale:?} conflicts on a {kind:?} at version 2");
-            refused(
-                store,
-                put(record, stale),
-                CommitError::Conflict(record.key()),
-                &rule,
-            );
+            refused(store, put(record, stale), conflict.clone(), &rule);
+            let check = Transaction::new().check(record.key(), stale);
+            let rule = format!("a check under {stale:?} fails on a {kind:?} at version 2");
+            refused(store, check, conflict.clone(), &rule);
+        }
+        let current = Expect::Version(2);
+        let check = Transaction::new().check(record.key(), current);
+        let rule = format!("a check under Version(2) passes on a {kind:?} at version 2");
+        lands(store, check, &rule);
+        let invalid = [
+            put(now, current).put((*record).clone(), current),
+            put(now, current).check(record.key(), current),
+        ];
+        for transaction in invalid {
+            let rule = format!("two puts, or a check and a put, on one {kind:?} key are invalid");
+            refused(store, transaction, CommitError::Invalid, &rule);
         }
         holds(
             store,
             now,
             2,
-            &format!("a conflict leaves the {kind:?} unchanged"),
+            &format!("a refused commit leaves the {kind:?} unchanged"),
         );
+    }
+    for now in &touched_rows {
+        let (kind, mut version) = (now.kind(), 2);
+        for state in states_the_fixtures_leave_out(now) {
+            let rule = format!("a {kind:?} lands in a state its fixtures leave out");
+            lands(store, put(&state, Expect::Version(version)), &rule);
+            version += 1;
+            let rule = format!("a {kind:?} keeps the state it was put in");
+            holds(store, &state, version, &rule);
+            scans(store, &state, version, &rule);
+            if let Record::Task(task) = &state {
+                let fence = Transaction::new().fence(task.id, task.fencing_token);
+                lands(store, fence, "the fence passes on a task in any state");
+                let near = task.fencing_token.get().checked_sub(1).unwrap_or(1);
+                let fence = Transaction::new().fence(task.id, token(near));
+                let rule = "the fence refuses a token beside the task's in any state";
+                refused(store, fence, CommitError::Fenced(task.id), rule);
+            }
+            for stale in [Expect::Absent, Expect::Version(version - 1)] {
+                let rule = format!("{stale:?} conflicts on a {kind:?} in any state");
+                let conflict = CommitError::Conflict(now.key());
+                refused(store, put(now, stale), conflict.clone(), &rule);
+                let check = Transaction::new().check(now.key(), stale);
+                refused(store, check, conflict, &rule);
+            }
+            holds(store, &state, version, "a conflict changes nothing");
+        }
     }
     let (task, subject) = mint.twins();
     assert_eq!(
@@ -1218,7 +1553,12 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     );
     let (task, subject) = (Record::Task(task), Record::Subject(subject));
     put_new(store, &task);
-    put_new(store, &subject);
+    let rule = "a subject key is empty beside a task of the same id bits";
+    absent(store, &subject, rule);
+    scans_none(store, &subject, rule);
+    let transaction = put(&subject, Expect::Absent).check(task.key(), Expect::Version(1));
+    let rule = "a subject lands beside a check on the task of the same id bits";
+    lands(store, transaction, rule);
     holds(
         store,
         &task,
@@ -1243,6 +1583,42 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
         1,
         "a subject scan holds the subject of shared id bits",
     );
+    let (task, subject) = mint.twins();
+    let (task, subject) = (Record::Task(task), Record::Subject(subject));
+    let rule = "a task and a subject of the same id bits land in one commit";
+    lands(store, put_all([&task, &subject]), rule);
+    holds(store, &task, 1, rule);
+    holds(store, &subject, 1, rule);
+    let (first, mut second) = (mint.event(), mint.event());
+    second.delivery_id = first.delivery_id.clone();
+    let events = [Record::Event(first), Record::Event(second)];
+    for event in &events {
+        put_new(store, event);
+    }
+    for event in &events {
+        let rule = "two events of one delivery id keep their own rows";
+        holds(store, event, 1, rule);
+    }
+    for reversed in [false, true] {
+        let mut siblings = mint.siblings();
+        assert_eq!(siblings.len(), 9, "nine kinds are keyed by an id");
+        if reversed {
+            siblings.reverse();
+        }
+        for (index, record) in siblings.iter().enumerate() {
+            for later in &siblings[index..] {
+                let rule = "a key is empty beside rows of other kinds with the same id bits";
+                absent(store, later, rule);
+                scans_none(store, later, rule);
+            }
+            put_new(store, record);
+        }
+        for record in &siblings {
+            let rule = "a row keeps its record beside rows of other kinds with the same id bits";
+            holds(store, record, 1, rule);
+            scans(store, record, 1, rule);
+        }
+    }
 }
 
 fn fence_passes_the_current_token_only(
@@ -1252,19 +1628,28 @@ fn fence_passes_the_current_token_only(
 ) {
     let mut task = mint.task();
     task.lease_holder =
-        Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
+        Some(WorkerId::mint(mint.ids, mint.draw()).expect("an id time inside the id range"));
     task.lease_expires_at = Some(Timestamp::from_millis(0));
     task.state = TaskState::Running;
     let id = task.id;
     let base = with_token(&task, 2);
     put_new(store, &base);
     let raised = with_token(&task, 3);
-    for stale in [FencingToken::INITIAL, token(1), token(3)] {
+    let far = [token(2 | 1 << 32), token(u64::MAX)];
+    for stale in [FencingToken::INITIAL, token(1), token(3), far[0], far[1]] {
         let refusal = Record::Subject(mint.subject());
         let transaction = put(&refusal, Expect::Absent).fence(id, stale);
         let rule = format!("the fence refuses token {stale:?} against token 2");
         refused(store, transaction, CommitError::Fenced(id), &rule);
         absent(store, &refusal, "a failed fence applies nothing");
+        for (first, second) in [(token(2), stale), (stale, token(2))] {
+            let transaction = put(&refusal, Expect::Absent)
+                .fence(id, first)
+                .fence(id, second);
+            let rule = format!("two fences on one task are both judged: {first:?}, {second:?}");
+            refused(store, transaction, CommitError::Fenced(id), &rule);
+            absent(store, &refusal, "a failed fence applies nothing");
+        }
     }
     let transaction = put(&raised, Expect::Version(1)).fence(id, token(3));
     let rule = "the fence judges the stored token, not the token the commit puts";
@@ -1292,6 +1677,10 @@ fn fence_passes_the_current_token_only(
         transaction,
         "a fence alone on the current token commits",
     );
+    let transaction = Transaction::new()
+        .fence(id, token(2))
+        .check(base.key(), Expect::Version(1));
+    lands(store, transaction, "a fence and a check alone commit");
     holds(
         store,
         &base,
@@ -1330,20 +1719,29 @@ fn fence_passes_the_current_token_only(
 }
 
 fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
+    for deadline in [u64::MAX, 0] {
+        unfenced_put_replaces_a_lease(store, mint, deadline);
+    }
+}
+
+fn unfenced_put_replaces_a_lease(store: &dyn RecordStore, mint: &mut Mint, deadline: u64) {
     let mut task = mint.task();
     task.lease_holder =
-        Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
-    task.lease_expires_at = Some(Timestamp::from_millis(u64::MAX));
+        Some(WorkerId::mint(mint.ids, mint.draw()).expect("an id time inside the id range"));
+    task.lease_expires_at = Some(Timestamp::from_millis(deadline));
     task.state = TaskState::Running;
     put_new(store, &with_token(&task, 6));
-    let lowered = with_token(&task, 1);
+    let mut taken = task.clone();
+    taken.lease_holder =
+        Some(WorkerId::mint(mint.ids, mint.draw()).expect("an id time inside the id range"));
+    taken.lease_expires_at = Some(Timestamp::from_millis(deadline ^ 1));
+    let lowered = with_token(&taken, 1);
     let beside = Record::Subject(mint.subject());
     let transaction = put(&lowered, Expect::Version(1)).put(beside.clone(), Expect::Absent);
-    lands(
-        store,
-        transaction,
-        "an unfenced put ignores the token of a live lease",
+    let rule = format!(
+        "an unfenced put replaces the token, holder and deadline of a lease until {deadline}"
     );
+    lands(store, transaction, &rule);
     holds(store, &lowered, 2, "the put landed");
     holds(store, &beside, 1, "the put landed");
     let refusal = Record::Subject(mint.subject());
@@ -1360,7 +1758,7 @@ fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
     );
     holds(store, &after, 1, "the fenced put landed");
     let raised = with_token(&task, 9);
-    let rule = "a single unfenced put raises the token";
+    let rule = "a single unfenced put raises the token and replaces the lease again";
     lands(store, put(&raised, Expect::Version(2)), rule);
     holds(store, &raised, 3, "the raised token is stored");
     let refusal = Record::Subject(mint.subject());
@@ -1395,7 +1793,7 @@ fn scan_returns_one_kind_in_key_order(store: &dyn RecordStore, mint: &mut Mint) 
     }
     scans(store, &task, 1, "the task scan holds the task");
     let stem = mint.text();
-    let mut cursors: Vec<Record> = ["B", "a", "b"]
+    let mut cursors: Vec<Record> = ["B", "a", "a ", "aa", "b"]
         .into_iter()
         .map(|suffix| {
             let source = SourceId::new(&format!("{stem}{suffix}")).expect("a valid source");
@@ -1404,11 +1802,18 @@ fn scan_returns_one_kind_in_key_order(store: &dyn RecordStore, mint: &mut Mint) 
         })
         .collect();
     cursors.sort_by_key(|record| Reverse(record.key()));
-    lands(store, put_all(&cursors), "cursors that differ by case land");
+    let rule = "cursors that differ by case, by length and by a space at the end land";
+    lands(store, put_all(&cursors), rule);
     for record in &cursors {
         holds(store, record, 1, "a cursor key keeps its case");
         scans(store, record, 1, "a cursor scan orders keys by their bytes");
     }
+    let source = SourceId::new(&stem).expect("a valid source");
+    let opening = SourceCursor::new(source, 1, mint.scope, mint.compartment, mint.at);
+    let opening = Record::SourceCursor(opening);
+    let rule = "a cursor key that opens the stored keys holds nothing";
+    absent(store, &opening, rule);
+    scans_none(store, &opening, rule);
 }
 
 fn two_handles_share_records(store: &dyn RecordStore, other: &dyn RecordStore, mint: &mut Mint) {
@@ -1499,7 +1904,7 @@ fn now_never_goes_back(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
     opening: (Timestamp, Timestamp),
-) {
+) -> Timestamp {
     let first = store.now().expect("now answers");
     let second = store.now().expect("now answers");
     let third = other.now().expect("now answers");
@@ -1512,6 +1917,7 @@ fn now_never_goes_back(
     assert!(first <= second, "now never goes back");
     assert!(second <= third, "now never goes back across handles");
     assert!(third <= fourth, "now never goes back across handles");
+    fourth
 }
 
 fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
@@ -1572,6 +1978,11 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
         put_all([&check_on_put])
             .check(held.key(), Expect::Absent)
             .check(check_on_put.key(), Expect::Absent),
+        put_all([&check_on_put])
+            .check(check_on_put.key(), Expect::Absent)
+            .check(held.key(), Expect::Version(1)),
+        fence(std::slice::from_ref(&check_on_put)).check(check_on_put.key(), Expect::Absent),
+        put_all(mixed.iter().chain([&duplicate, &check_on_put, &twin])),
         put_each([&held, &held_again], Expect::Version(1)),
         put(&held, Expect::Version(1)).put(held_again.clone(), Expect::Absent),
         put(&held_again, Expect::Version(1)).check(held.key(), Expect::Version(1)),
@@ -1592,17 +2003,104 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
     assert_eq!(transaction.len(), TRANSACTION_BOUND, "exactly the bound");
     let rule = "exactly the bound of guards and puts lands, a fence and a repeated check included";
     lands(store, transaction, rule);
-    for record in &full {
+    let rule = "exactly the bound of guards alone lands";
+    lands(store, checks(Transaction::new(), TRANSACTION_BOUND), rule);
+    const LARGEST_PAGE: usize = 1_000;
+    let mut many = full;
+    while many.len() <= LARGEST_PAGE {
+        let batch = subjects(TRANSACTION_BOUND);
+        lands(store, put_all(&batch), "the bound of puts alone lands");
+        many.extend(batch);
+    }
+    let rows = scan(store, RecordKind::Subject);
+    for record in &many {
         holds(store, record, 1, "the bound's puts landed");
+        let rule = "a scan returns every row of its kind, past a page of 1,000 rows";
+        assert!(rows.contains(&Versioned::new(record.clone(), 1)), "{rule}");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{CommitError, Expect, Mint, Record, Transaction, Versioned, judge};
+    use super::{
+        CommitError, Expect, InMemoryRecordStore, Key, Mint, Record, RecordKind, RecordStore,
+        Transaction, Versioned, conformance, judge,
+    };
+    use crate::port_error::PortError;
     use crate::records::Timestamp;
+
+    /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
+    struct Scripted<'a> {
+        inner: &'a InMemoryRecordStore,
+        calls: &'a AtomicUsize,
+        drop_at: usize,
+    }
+
+    impl RecordStore for Scripted<'_> {
+        fn now(&self) -> Result<Timestamp, PortError> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            let millis = if call < self.drop_at { 1_001 } else { 1_000 };
+            Ok(Timestamp::from_millis(millis))
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.inner.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)
+        }
+    }
+
+    fn run_scripted(drop_at: usize) {
+        let (inner, calls) = (InMemoryRecordStore::new(), AtomicUsize::new(0));
+        let worker = inner.worker();
+        let store = Scripted {
+            inner: &inner,
+            calls: &calls,
+            drop_at,
+        };
+        let other = Scripted {
+            inner: &worker,
+            calls: &calls,
+            drop_at,
+        };
+        conformance(&store, &other, 1);
+    }
+
+    #[test]
+    fn the_suite_passes_a_clock_that_holds_still() {
+        run_scripted(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "now never goes back")]
+    fn the_suite_compares_the_mint_reading() {
+        run_scripted(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "now never goes back")]
+    fn the_suite_compares_readings_across_its_passes() {
+        run_scripted(7);
+    }
+
+    #[test]
+    fn the_suite_runs_past_the_id_time_range() {
+        for millis in [(1 << 48) - 1, 1 << 48, u64::MAX] {
+            let store = InMemoryRecordStore::new();
+            store.set(Timestamp::from_millis(millis));
+            conformance(&store, &store.worker(), 1);
+            conformance(&store, &store.worker(), 2);
+        }
+    }
 
     #[test]
     fn a_put_at_the_largest_version_conflicts() {
@@ -1628,6 +2126,12 @@ mod tests {
             "a check needs no later version"
         );
         let below = BTreeMap::from([(held.key(), Versioned::new(held.clone(), u64::MAX - 1))]);
+        let transaction = Transaction::new().check(held.key(), Expect::Version(u64::MAX));
+        assert_eq!(
+            judge(&below, transaction),
+            Err(CommitError::Conflict(held.key())),
+            "the two largest versions stay apart"
+        );
         let transaction = Transaction::new().put(held.clone(), Expect::Version(u64::MAX - 1));
         let reached = vec![(held.key(), Versioned::new(held, u64::MAX))];
         assert_eq!(
