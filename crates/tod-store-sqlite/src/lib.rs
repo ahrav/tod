@@ -258,23 +258,28 @@ impl SqliteStore {
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
-    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. Before the
-    /// connection's first read of the file it refuses a connection inside a transaction or with an active
-    /// statement, a read-only connection, an attachment, a main file whose name is no UTF-8 (`open` takes such
-    /// a path), a main file of 0 or 1 bytes, a rollback journal beside the main file, exclusive main locking,
-    /// and the schema repair setting (`writable_schema`). It then drops the connection's cached schema with
-    /// `writable_schema = RESET`, which reads nothing of the file, and sets and reads back `synchronous=FULL`.
-    /// Before its first check it turns the connection's close checkpoint off, and the returned handle takes back
-    /// the caller's setting. A refused connection closes without the checkpoint, as `open`'s refused handle does,
-    /// except where the log reads absent or empty as the refusal returns: the connection then takes back the
-    /// caller's setting, and a caller's setting that skips the close checkpoint or keeps the log leaves the empty
-    /// log and index beside the file. `from_connection` then refuses a `query_only` connection, sets and reads commentlint: allow(JUDGE)
-    /// back `read_uncommitted=OFF` and `count_changes=OFF`, and rejects a connection whose `temp` schema commentlint: allow(JUDGE)
-    /// contains an object. commentlint: allow(JUDGE)
-    /// It reads the schema table, the header and the `meta` row, in that order, in one read transaction, and
-    /// then refuses a store that the engine marks read-only. Where the store's layout is older than this
-    /// binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the steps
-    /// still pending.
+    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. It runs its checks commentlint: allow(JUDGE)
+    /// in this order. It first turns the connection's close checkpoint off, and the returned handle takes back the commentlint: allow(JUDGE)
+    /// caller's setting. Before the connection's first read of the file it refuses a connection inside a commentlint: allow(JUDGE)
+    /// transaction or with an active statement, a read-only connection, an attachment, a main file whose name is commentlint: allow(JUDGE)
+    /// no UTF-8 (`open` takes such a path), a main file of 0 or 1 bytes, a rollback journal beside the main file, commentlint: allow(JUDGE)
+    /// a connection whose file no longer stands at its name, exclusive main locking, and the schema repair setting commentlint: allow(JUDGE)
+    /// (`writable_schema`). A connection inside a transaction or with an active statement is refused after a commentlint: allow(JUDGE)
+    /// `ROLLBACK`; where that rollback leaves the connection idle, the refusal comes after the checks up to commentlint: allow(JUDGE)
+    /// `synchronous`, and where it leaves the connection in use, no further statement runs. It then drops the commentlint: allow(JUDGE)
+    /// connection's cached schema with `writable_schema = RESET`, which reads nothing of the file, and sets and commentlint: allow(JUDGE)
+    /// reads back `synchronous=FULL`, the first statement that reads the file. It then refuses a `query_only` commentlint: allow(JUDGE)
+    /// connection, sets and reads back `read_uncommitted=OFF` and `count_changes=OFF`, and rejects a connection commentlint: allow(JUDGE)
+    /// whose `temp` schema contains an object. In one read transaction it reads the schema table, checks the main commentlint: allow(JUDGE)
+    /// file's length against its page size and page count, and reads the header and the `meta` row, in that commentlint: allow(JUDGE)
+    /// order, and it then refuses a store that the engine marks read-only. Where the store's layout is older than commentlint: allow(JUDGE)
+    /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the commentlint: allow(JUDGE)
+    /// steps still pending. commentlint: allow(JUDGE)
+    ///
+    /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where the log commentlint: allow(JUDGE)
+    /// reads absent or empty as the refusal returns: the connection then takes back the caller's setting, and a commentlint: allow(JUDGE)
+    /// caller's setting that skips the close checkpoint or keeps the log leaves the empty log and index beside the commentlint: allow(JUDGE)
+    /// file. commentlint: allow(JUDGE)
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
@@ -309,10 +314,12 @@ impl SqliteStore {
     /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its commentlint: allow(JUDGE)
     /// page count times its page size. commentlint: allow(JUDGE)
     /// Then the first reason that holds from `ApplicationId` to `NewerFormLevel`, in `OpenError`'s order. commentlint: allow(JUDGE)
-    /// `Failed` for any other engine or filesystem error, for a setting that reads back other than as set, with commentlint: allow(JUDGE)
-    /// "read the store file's metadata" where the main file's metadata reads with an error before the first read, commentlint: allow(JUDGE)
-    /// and "check that the store file stands at its name" where the connection's file no longer stands at its commentlint: allow(JUDGE)
-    /// name. commentlint: allow(JUDGE)
+    /// `Failed` for each refusal of the connection named above that has no variant of its own (a read-only or commentlint: allow(JUDGE)
+    /// `query_only` connection, an attachment, a rollback journal, exclusive locking, the schema repair setting, a commentlint: allow(JUDGE)
+    /// `temp` object), for a setting that reads back other than as set, and for any other engine or filesystem commentlint: allow(JUDGE)
+    /// error, with "read the store file's metadata" where the main file's metadata reads with an error before the commentlint: allow(JUDGE)
+    /// first read, and "check that the store file stands at its name" where the connection's file no longer commentlint: allow(JUDGE)
+    /// stands at its name. commentlint: allow(JUDGE)
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
