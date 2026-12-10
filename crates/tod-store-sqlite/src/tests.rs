@@ -13,15 +13,17 @@ use super::{
 const SECOND_STEP: &str = "ALTER TABLE record ADD COLUMN later BLOB;
 CREATE INDEX record_later ON record (later) WHERE later IS NOT NULL;";
 
-/// SQLite rejects `FAILING_STEP` when the `meta` table already exists.
-const FAILING_STEP: &str = "CREATE TABLE meta (id INTEGER PRIMARY KEY) STRICT;";
+/// The insert requires `record.later` to reach the primary-key constraint.
+const FAILING_STEP: &str = "INSERT INTO record (kind, key, version, body, later)
+SELECT kind, key, version, body, NULL FROM record;";
 
 const FREEZING_STEP: &str =
     "CREATE TRIGGER meta_frozen BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'frozen'); END;";
 
-const REPEATABLE_STEP: &str = "CREATE INDEX IF NOT EXISTS record_kind ON record (kind);";
+const REPEATABLE_STEP: &str = "CREATE INDEX IF NOT EXISTS record_kind ON record (kind);
+CREATE TABLE IF NOT EXISTS later (id INTEGER PRIMARY KEY) STRICT;";
 
-const THIRD_STEP: &str = "CREATE TABLE later (id INTEGER PRIMARY KEY) STRICT;";
+const THIRD_STEP: &str = "CREATE INDEX later_id ON later (id);";
 
 const IGNORING_STEP: &str =
     "CREATE TRIGGER meta_kept BEFORE UPDATE ON meta BEGIN SELECT RAISE(IGNORE); END;";
@@ -150,7 +152,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
         OpenError::Failed {
             step: PENDING_STEPS,
             class: ErrorClass::Other,
-            code: 1,
+            code: rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY,
         }
     );
     let connection = connect(&dir);
@@ -330,20 +332,23 @@ fn a_refused_store_with_a_pending_step_stays_unmoved() {
             .execute_batch(change)
             .expect("change the schema");
         let before = state(&connect(&dir));
+        let assert_unchanged = || {
+            let connection = connect(&dir);
+            assert_eq!(state(&connection), before, "{change}");
+            assert_eq!(rows(&connection), held, "{change}");
+        };
         assert_eq!(
             SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a changed schema"),
             OpenError::Schema,
             "{change}"
         );
+        assert_unchanged();
         assert_eq!(
             migrate(&connect(&dir), &steps),
             Err(OpenError::Schema),
             "{change}: the checks under the write lock refuse the store before a step runs"
         );
-        let connection = connect(&dir);
-        assert_eq!(state(&connection), before, "{change}");
-        assert_eq!(rows(&connection), held, "{change}");
-        drop(connection);
+        assert_unchanged();
         remove(dir.parent().expect("the test's directory"));
     }
 }
@@ -429,6 +434,15 @@ fn a_failed_check_ends_its_read_transaction() {
 }
 
 #[test]
+fn attachment_lookup_error_is_not_an_absent_database() {
+    let err = String::from_utf8(vec![255]).unwrap_err().utf8_error();
+    assert_eq!(
+        super::check_attachment(Err(err.into())),
+        Err(OpenError::setting("check for attached databases"))
+    );
+}
+
+#[test]
 fn admit_refuses_a_connection_with_an_active_statement() {
     let dir = fresh("active-statement");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
@@ -438,7 +452,12 @@ fn admit_refuses_a_connection_with_an_active_statement() {
         let mut stepped = statement.query([]).expect("query");
         stepped.next().expect("step").expect("a row");
         assert!(connection.is_autocommit() && connection.is_busy(), "{sql}");
-        assert_eq!(admit(&connection), Err(OpenError::InTransaction), "{sql}");
+        let refusal = admit(&connection).expect_err("an active statement");
+        assert_eq!(refusal, OpenError::InTransaction, "{sql}");
+        assert!(
+            refusal.to_string().contains("active statement"),
+            "{refusal}"
+        );
     }
     assert_eq!(admit(&connection), Ok(()));
     drop(connection);
@@ -490,11 +509,10 @@ fn from_connection_refuses_a_connection_with_a_temp_object() {
                 code: 0,
             }
         );
+        let connection = connect(&dir);
+        assert_eq!(state(&connection), before);
+        assert_eq!(rows(&connection), held);
     }
-    let connection = connect(&dir);
-    assert_eq!(state(&connection), before);
-    assert_eq!(rows(&connection), held);
-    drop(connection);
     remove(dir.parent().expect("the test's directory"));
 }
 

@@ -324,12 +324,23 @@ mod acceptance {
                 )
                 .and_then(|connection| {
                     connection.execute_batch("PRAGMA synchronous = FULL")?;
-                    connection.query_one("PRAGMA journal_mode = WAL", [], |row| {
+                    let mode = connection.query_one("PRAGMA journal_mode = WAL", [], |row| {
                         row.get::<_, String>(0)
                     })?;
+                    assert_eq!(mode, "wal");
+                    let objects: i64 = connection.query_one(
+                        "SELECT count(*) FROM main.sqlite_schema",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(objects, 0);
                     connection.close().map_err(|(_, error)| error)
                 })
                 .expect("leave a database with no table");
+                let db =
+                    fs::read(at("killed_no_table").join(FILE_NAME)).expect("read the WAL database");
+                assert!(db.starts_with(b"SQLite format 3\0"));
+                assert_eq!(db.get(18..20), Some(&[2, 2][..]), "WAL format on disk");
                 for (name, open) in [
                     ("killed_empty_dir", OpenError::NotRegularFile),
                     ("killed_empty_file", absent_id()),
@@ -392,9 +403,20 @@ mod acceptance {
                     let root = case.join(fixture.name);
                     let store = root.join("store");
                     let before = snapshot(&root);
+                    let assert_unchanged = |operation: &str| {
+                        let after = snapshot(&root);
+                        assert!(
+                            after == before,
+                            "{operation} changed fixture {}: {:?} became {:?}",
+                            fixture.name,
+                            lengths(&before),
+                            lengths(&after)
+                        );
+                    };
                     let refusal = SqliteStore::open(&store, clock()).expect_err(fixture.name);
                     assert_eq!(refusal, fixture.open, "open of fixture {}", fixture.name);
                     assert_no_path(&refusal, &case, &name);
+                    assert_unchanged("open");
                     if fixture.killed_create {
                         let refusal = SqliteStore::create(&store, clock()).expect_err(fixture.name);
                         assert_eq!(
@@ -404,15 +426,8 @@ mod acceptance {
                             fixture.name
                         );
                         assert_no_path(&refusal, &case, &name);
+                        assert_unchanged("create");
                     }
-                    let after = snapshot(&root);
-                    assert!(
-                        after == before,
-                        "the refusal changed fixture {}: {:?} became {:?}",
-                        fixture.name,
-                        lengths(&before),
-                        lengths(&after)
-                    );
                 }
 
                 let control = case.join("control");

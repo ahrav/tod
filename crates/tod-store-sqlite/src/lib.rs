@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::config::DbConfig;
 use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, TransactionState,
@@ -40,6 +41,7 @@ const OWNER_DIR: u32 = 0o700;
 const OWNER_FILE: u32 = 0o600;
 const FULL: i64 = 2;
 const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
+const ROLLBACK_JOURNAL: &str = "refuse a rollback journal beside the store file";
 const OPEN_FILE: &str = "open the store file";
 const PENDING_STEPS: &str = "run the pending layout steps";
 
@@ -117,7 +119,6 @@ impl SqliteStore {
             .map_err(OpenError::io("sync the store file"))?;
         drop(file);
         let connection = open_file(&path)?;
-        set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
         // `query_one` steps the statement to its end, so an error from committing the header reaches `create`.
         let mode: String = connection
             .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -156,7 +157,8 @@ impl SqliteStore {
     /// `open` returns the first error in the order listed, then the errors of `from_connection`.
     pub fn open(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         let dir = &absolute(dir)?;
-        let directory = match fs::symlink_metadata(dir) {
+        // A trailing separator makes lstat follow the final symbolic link on Unix.
+        let directory = match fs::symlink_metadata(dir.components().as_path()) {
             Ok(found) if found.is_dir() => found,
             Ok(_) => return Err(OpenError::NotRegularFile),
             Err(error)
@@ -186,22 +188,23 @@ impl SqliteStore {
             return Err(OpenError::ApplicationId { found: 0 });
         }
         if journal {
-            return Err(OpenError::setting(
-                "refuse a rollback journal beside the store file",
-            ));
+            return Err(OpenError::setting(ROLLBACK_JOURNAL));
         }
         if protected {
             return Err(OpenError::setting(OPEN_FILE));
         }
-        Self::from_connection(open_file(&path)?, clock)
+        Self::validate(open_file(&path)?, clock, layout::STEPS)
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
     /// owns the connection.
-    /// `open` runs the path, mode and engine-file checks before it calls `from_connection`. commentlint: allow(JUDGE)
+    /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
     /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. It refuses a
-    /// connection inside a transaction or with an active statement. `from_connection` then sets and reads
+    /// connection inside a transaction or with an active statement, a read-only or query-only connection,
+    /// an attachment, a rollback journal beside the main file, or exclusive main locking. The caller uses
+    /// SQLite's local filesystem VFS and keeps the main file and its directory in place. A refusal before
+    /// sync verification leaves close checkpointing to another connection. `from_connection` sets and reads
     /// back `synchronous=FULL` and `read_uncommitted=OFF`, then rejects a connection whose `temp` schema
     /// contains an object. It reads the schema table, the header and the `meta` row, in that order, in one
     /// read transaction. Where the store's layout is older than this binary's, one `BEGIN IMMEDIATE`
@@ -222,12 +225,16 @@ impl SqliteStore {
         clock: HostClock,
         steps: &[&str],
     ) -> Result<Self, OpenError> {
-        const TEMPORARY: &str = "check the temporary schema";
         admit(&connection)?;
-        if connection.db_name(2).is_ok() {
-            return Err(OpenError::setting("check for attached databases"));
-        }
-        set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        Self::validate(connection, clock, steps)
+    }
+
+    fn validate(
+        connection: Connection,
+        clock: HostClock,
+        steps: &[&str],
+    ) -> Result<Self, OpenError> {
+        const TEMPORARY: &str = "check the temporary schema";
         set_pragma(
             &connection,
             "read_uncommitted",
@@ -400,6 +407,15 @@ fn transaction<T>(
     Ok(value)
 }
 
+fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
+    const STEP: &str = "check for attached databases";
+    match name {
+        Ok(_) => Err(OpenError::setting(STEP)),
+        Err(rusqlite::Error::InvalidDatabaseIndex(2)) => Ok(()),
+        Err(error) => Err(OpenError::engine(STEP)(error)),
+    }
+}
+
 fn admit(connection: &Connection) -> Result<(), OpenError> {
     let idle = connection.is_autocommit()
         && !connection.is_busy()
@@ -407,12 +423,63 @@ fn admit(connection: &Connection) -> Result<(), OpenError> {
             connection.transaction_state(None::<&str>),
             Ok(TransactionState::None)
         );
-    if !idle {
+    let ready = if idle {
+        writable(connection, "check that the connection writes")
+    } else {
         let _ = connection.execute_batch("ROLLBACK");
-        let _ = set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS);
-        return Err(OpenError::InTransaction);
+        Ok(())
+    };
+    let sync = ready.and_then(|()| {
+        const LOCKING: &str = "check the main locking mode";
+        check_attachment(connection.db_name(2))?;
+        check_journal(connection)?;
+        if !scalar::<String>(connection, "PRAGMA main.locking_mode", LOCKING)?
+            .eq_ignore_ascii_case("normal")
+        {
+            return Err(OpenError::setting(LOCKING));
+        }
+        set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)
+    });
+    if sync.is_err() {
+        // A writer can commit and exit between refusal and close. Disabling the close checkpoint
+        // preserves its WAL frames for a connection with verified sync settings.
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(OpenError::engine("disable the close checkpoint"))?;
     }
-    writable(connection, "check that the connection writes")
+    if idle {
+        sync
+    } else {
+        Err(OpenError::InTransaction)
+    }
+}
+
+fn check_journal(connection: &Connection) -> Result<(), OpenError> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // For non-UTF-8 paths, database_list supplies the filename bytes before schema loading.
+    let bytes;
+    let path = if let Some(path) = connection.path() {
+        Path::new(path)
+    } else {
+        bytes = connection
+            .query_row("PRAGMA database_list", [], |row| {
+                Ok(row.get_ref(2)?.as_bytes()?.to_owned())
+            })
+            .map_err(OpenError::engine(ROLLBACK_JOURNAL))?;
+        Path::new(OsStr::from_bytes(&bytes))
+    };
+    if !path.as_os_str().is_empty() {
+        let mut journal = path.as_os_str().to_owned();
+        journal.push("-journal");
+        match fs::symlink_metadata(journal) {
+            Ok(_) => return Err(OpenError::setting(ROLLBACK_JOURNAL)),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(OpenError::io(ROLLBACK_JOURNAL)(error)),
+        }
+    }
+    Ok(())
 }
 
 /// The engine opens a write-protected file read-only under the read-write flag.
@@ -436,6 +503,7 @@ fn open_file(path: &Path) -> Result<Connection, OpenError> {
     connection
         .busy_timeout(BUSY_TIMEOUT)
         .map_err(OpenError::engine("set the busy timeout"))?;
+    set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
     Ok(connection)
 }
 

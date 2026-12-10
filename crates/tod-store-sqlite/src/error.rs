@@ -155,7 +155,7 @@ impl fmt::Display for OpenError {
             Self::Meta => f.write_str(
                 "the store file's meta row is missing, names another layout or holds a cell out of range",
             ),
-            Self::InTransaction => f.write_str("the connection is inside a transaction"),
+            Self::InTransaction => f.write_str("the connection has a transaction or an active statement"),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }
     }

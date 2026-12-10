@@ -297,10 +297,9 @@ first release of its line that fixes the engine's write-ahead-log reset bug, whi
 the fix as a backport does not meet it. The build host needs a C compiler, which `blake3` already needs.
 The default feature `cache` (a prepared-statement cache) stays off until a measured read needs it. The
 crate's tests take the `hooks` feature as a dev-dependency, so a test installs an authorizer on a
-connection it hands to `from_connection`; the production build keeps `bundled` alone. The tests also take
-`backup`, for one case and with no added crate: the target of an unfinished backup whose handle is leaked holds
-a write transaction with autocommit on and no busy statement, and only the read of the connection's
-transaction state refuses it, so a test that builds that connection holds the read. The crate root sets
+connection it hands to `from_connection`; the production build keeps `bundled` alone. SQLite reserves a backup's
+destination connection for the backup until it finishes. An unfinished backup therefore supplies no supported
+test case for the transaction-state check. The crate root sets
 `#![forbid(unsafe_code)]`, which covers the crate's own code; `rusqlite` and the engine hold the unsafe
 code of the binding.
 
@@ -347,10 +346,10 @@ corrupt class. No variant holds a path or the engine's message text. `OpenError`
 `#[non_exhaustive]`, so a later reason or class compiles in a caller that matches with a fallback arm.
 
 Before its checks, `from_connection` refuses a connection inside a transaction or with an active statement
-(`InTransaction`), after it rolls that transaction back and sets `synchronous=FULL` where the engine allows
-both, so the refused connection's close folds no log in at a lower level; it refuses, each as `Failed` at a
-named step, a read-only or `query_only` connection and a connection with an attached database, which would
-join the store's write transaction. It then sets and reads back `synchronous=FULL` and `read_uncommitted=OFF`
+(`InTransaction`). It refuses a read-only or `query_only` connection, an attachment, and exclusive locking
+mode. An attachment is absent only when SQLite reports that the database index does not exist. Exclusive
+mode lets one idle WAL handle lock out all other workers. The constructor checks for a rollback journal
+before any schema read can trigger recovery. It sets and reads back `synchronous=FULL` and `read_uncommitted=OFF`
 (a connection of a shared cache would otherwise read another connection's uncommitted rows), and the first
 of these statements makes the engine's first read of the file, so an engine error there names that step. On
 a shared cache every connection shares one pager and its sync level, so the promise of `synchronous=FULL`
@@ -360,9 +359,10 @@ schema holds an object, since a `temp` table would take the place of a store tab
 layout step and a `temp` trigger fires on writes to a store table; the adapter's own statements name `main`
 as well.
 
-The first check reads the schema table through its last row and keeps no row, so a foreign catalog of any
-size costs no memory before the application id check, and the engine's answers "not a database" and "corrupt" from any
-check are the one reason for a damaged file. Measured on the compiled-in SQLite 3.54.1: a file of 0 or 1
+The first check reads the schema table through its last row without collecting the rows in Rust. SQLite
+loads its own in-memory catalog before the application id check, so engine memory use grows with the schema.
+The engine's answers "not a database" and "corrupt" from any check give the same refusal reason.
+Measured on the compiled-in SQLite 3.54.1: a file of 0 or 1
 bytes reads as application id 0 with no engine error and is refused as an absent application id, never
 filled; zero bytes and random bytes of 2 bytes or more, and a cut store of 2 to 23 bytes, give "not a
 database" (extended code 26); a cut store of 24 bytes or more inside its first page gives "corrupt" (11), and
@@ -384,19 +384,26 @@ any checkpoint is.
 
 ### What a refusal leaves unchanged
 
-A refusal of `open` runs no statement that writes and creates nothing; a refusal of `from_connection` keeps
-that promise for a connection that closes with the engine's default behavior, and a connection that the
-caller set to skip the close checkpoint or keep its log can leave the engine's log and index after a
-refusal. A store that was closed cleanly with no engine file beside it keeps its directory's names, lengths
-and bytes through a refusal while no other connection has it open, which the acceptance case asserts for
+A refusal of `open` runs no SQL statement that writes. A store that was closed cleanly with no engine
+file beside it keeps its directory's names, lengths and bytes through a refusal while no other
+connection has it open, which the acceptance case asserts for
 every fixture; refused opens that overlap can leave the engine's empty log and index, which the next close
 by a sole connection removes. A store that a killed writer left with a log may have that log folded
 into the file when the refusing connection closes; its records, layout and header fields stay. A store
 closed with the engine's persistent log option keeps its log and shared-memory files at close, and a refusal
 may fold that log into the file and remove both: the promise of unchanged bytes covers stores with no engine
-file beside them. The engine option that keeps the log at close stays unused, since with it every refused
-store that had no log would gain two engine files. While a connection is open, the adapter opens no store
+file beside them. While a connection is open, the adapter opens no store
 file through the standard library, since closing such a descriptor drops the process's locks on that file.
+
+### A refused connection must not checkpoint at an unverified sync level
+
+This changes the close policy in "What a refusal leaves unchanged" for caller-supplied connections.
+The last connection can checkpoint another worker's durable WAL frames even if it never wrote a record.
+If adoption fails before the adapter verifies `synchronous=FULL`, it preserves the WAL rather than let an
+unsynced checkpoint replace it. That refusal can leave an empty WAL and shared-memory index. A later
+connection at `FULL` can recover the committed state and clean up both files. If the caller disabled the
+close checkpoint, successful adoption preserves that setting. None of these guarantees covers a recovery
+that the caller already triggered before passing in the connection.
 
 ### Layout steps under `user_version`
 
@@ -451,8 +458,9 @@ parent by its path twice, once to make the directory and once to sync it, and `o
 the store file and its engine files by name before the engine opens the file by name again; the caller
 keeps the store directory and its ancestors in place, writable by the owner alone, for the life of the
 handle, and processes of this binary alone create or replace entries in the store directory, since a
-checked entry replaced between `open`'s read and the engine's open reaches the engine unchecked. `open` anchors a relative path at `./` before the engine sees it, since the compiled-in engine reads
-a name that starts with `file:` as a URI.
+checked entry replaced between `open`'s read and the engine's open reaches the engine unchecked.
+`open` resolves a relative path against the working directory before the engine sees it, since the
+compiled-in engine reads a name that starts with `file:` as a URI.
 
 The unit tests in `src/` keep their stores under the workspace's `target/` directory, found at compile time
 from the crate's manifest directory, since the variable `CARGO_TARGET_TMPDIR` exists for integration tests

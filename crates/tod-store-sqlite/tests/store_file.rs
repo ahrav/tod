@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::backup::{Backup, StepResult};
+use rusqlite::Connection;
 use rusqlite::hooks::{AuthContext, Authorization};
-use rusqlite::{Connection, TransactionState};
 use tod_core::port_error::PortErrorKind;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
@@ -127,7 +126,7 @@ fn mode(path: &Path) -> u32 {
         .expect("stat")
         .permissions()
         .mode()
-        & 0o777
+        & 0o7777
 }
 
 #[test]
@@ -176,6 +175,8 @@ fn created_schema_equals_the_pinned_rows() {
 #[test]
 fn directory_and_every_file_are_owner_only() {
     let parent = fresh("modes");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o2700)).expect("set parent setgid");
+    assert_eq!(mode(&parent), 0o2700, "new directories inherit setgid");
     let control = parent.join("control");
     File::create(&control).expect("create the control file with no mode request");
     let umask_leaves_bits = mode(&control) & 0o077 != 0;
@@ -628,6 +629,7 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
         &file_as_dir,
         &under_a_file,
         &linked_directory,
+        &linked_directory.join(""),
         &log_directory,
         &index_socket,
         &journal_link,
@@ -1054,6 +1056,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
         "\"application_id\"",
         "\"user_version\"",
         "\"journal_mode\"",
+        "\"locking_mode\"",
         "\"query_only\"",
     ];
     actions
@@ -1093,6 +1096,22 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
     let base = fs::read(base_dir.join(FILE_NAME)).expect("read the base store");
     let open = |dir: &Path| Connection::open(dir.join(FILE_NAME)).expect("open the copy");
     for (name, sql, expected) in [
+        (
+            "foreign",
+            "PRAGMA application_id = 7",
+            OpenError::ApplicationId { found: 7 },
+        ),
+        ("no_layout", "PRAGMA user_version = 0", OpenError::NoLayout),
+        (
+            "newer_layout",
+            "PRAGMA user_version = 2",
+            OpenError::NewerLayout { found: 2, known: 1 },
+        ),
+        (
+            "rollback_mode",
+            "PRAGMA journal_mode = DELETE",
+            OpenError::JournalMode,
+        ),
         ("analyzed", "ANALYZE", OpenError::Schema),
         (
             "meta_layout_2",
@@ -1113,6 +1132,11 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
             expected
         );
         let actions = seen.lock().expect("lock the record").clone();
+        assert!(
+            writes(&actions).is_empty(),
+            "{name}: {:?}",
+            writes(&actions)
+        );
         let full = position(
             &actions,
             "Pragma",
@@ -1148,12 +1172,21 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
             "{name}: a refusal begins one transaction and rolls it back; \
              the binding reports a COMMIT as the operation Unknown"
         );
-        assert!(
-            writes(&actions).is_empty(),
-            "{name}: {:?}",
-            writes(&actions)
-        );
     }
+
+    let damaged = parent.join("damaged");
+    owner_store(&damaged, b"not a SQLite database");
+    let mut connection = open(&damaged);
+    let seen = recorder(&mut connection);
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("damaged header"),
+        OpenError::Damaged { code: 26 }
+    );
+    let actions = seen.lock().expect("lock the record");
+    assert!(
+        !actions.is_empty() && writes(&actions).is_empty(),
+        "{actions:?}"
+    );
 
     let good = parent.join("good");
     owner_store(&good, &base);
@@ -1178,34 +1211,6 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
     let written = written.lock().expect("lock the record").clone();
     assert_eq!(writes(&written).len(), 2, "{written:?}");
     drop((store, writer));
-    remove(&parent);
-}
-
-#[test]
-fn from_connection_refuses_the_target_of_a_leaked_backup_and_attempts_no_write() {
-    let parent = fresh("backup");
-    let dir = parent.join("store");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
-    let source = Connection::open(dir.join(FILE_NAME)).expect("open the source");
-    let mut target = Connection::open(parent.join("copy.db")).expect("open the target");
-    let backup = Backup::new(&source, &mut target).expect("start a backup");
-    let step = backup.step(1).expect("copy one page");
-    assert_eq!(step, StepResult::More, "the backup stays unfinished");
-    std::mem::forget(backup);
-    assert!(
-        target.is_autocommit()
-            && !target.is_busy()
-            && target.transaction_state(None::<&str>) == Ok(TransactionState::Write),
-        "the leaked backup holds a write transaction that autocommit and busy do not show"
-    );
-    let seen = recorder(&mut target);
-    assert_eq!(
-        SqliteStore::from_connection(target, clock()).expect_err("the target of a backup"),
-        OpenError::InTransaction
-    );
-    let actions = seen.lock().expect("lock the record").clone();
-    assert!(writes(&actions).is_empty(), "{:?}", writes(&actions));
-    drop(source);
     remove(&parent);
 }
 
@@ -1347,7 +1352,30 @@ fn create_writes_the_layout_in_one_transaction() {
     let parent = fresh("one-transaction");
     let dir = parent.join("store");
     let store = SqliteStore::create(&dir, clock()).expect("create");
-    let log = fs::read(dir.join(format!("{FILE_NAME}-wal"))).expect("read the log");
+    // Closing a raw descriptor in SQLite's process can release its POSIX file locks.
+    // The child reads only while the writer is idle.
+    let read_live = |name: &str| {
+        let child = Command::new("cat")
+            .arg(dir.join(name))
+            .output()
+            .expect("read the live file in another process");
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        child.stdout
+    };
+    let reference = parent.join("pristine.db");
+    Connection::open(&reference)
+        .and_then(|connection| connection.execute_batch("PRAGMA journal_mode = WAL"))
+        .expect("enable WAL on an empty reference database");
+    assert!(
+        read_live(FILE_NAME) == fs::read(reference).expect("read the closed reference"),
+        "before checkpoint the main database must match a pristine WAL database"
+    );
+    let wal = format!("{FILE_NAME}-wal");
+    let log = read_live(&wal);
     assert_eq!(
         commit_frames(&log),
         1,
@@ -1358,7 +1386,7 @@ fn create_writes_the_layout_in_one_transaction() {
     writer
         .execute("UPDATE meta SET clock_mark = 1", [])
         .expect("commit a second transaction");
-    let log = fs::read(dir.join(format!("{FILE_NAME}-wal"))).expect("read the log");
+    let log = read_live(&wal);
     assert_eq!(commit_frames(&log), 2, "the count follows a second commit");
     drop((store, writer));
     remove(&parent);
@@ -1375,6 +1403,29 @@ fn ignoring(connection: &mut Connection, start: &'static str, part: &'static str
             }
         }))
         .expect("install the authorizer");
+}
+
+#[test]
+fn adoption_preserves_the_callers_close_checkpoint_policy() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let parent = fresh("checkpoint-policy");
+    let dir = parent.join("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    for retain in [true, false] {
+        let db = Connection::open(dir.join(FILE_NAME)).expect("open the store");
+        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, retain)
+            .expect("set the caller's close policy");
+        db.execute("UPDATE meta SET clock_mark = clock_mark + 1", [])
+            .expect("commit a frame");
+        drop(SqliteStore::from_connection(db, clock()).expect("adopt"));
+        let wal = dir.join(format!("{FILE_NAME}-wal"));
+        assert_eq!(wal.try_exists().expect("check the closed WAL"), retain);
+        if retain {
+            assert!(fs::metadata(wal).expect("stat the closed WAL").len() > 0);
+        }
+    }
+    remove(&parent);
 }
 
 #[test]
@@ -1409,6 +1460,18 @@ fn from_connection_refuses_a_setting_or_a_transaction_that_took_no_effect() {
             failed(step),
             "{name}"
         );
+        if name == "synchronous" {
+            // The caller vetoed FULL. A verified FULL connection owns checkpoint and cleanup.
+            assert_eq!(
+                fs::read(dir.join(FILE_NAME)).expect("read the database"),
+                base
+            );
+            let wal = dir.join(format!("{FILE_NAME}-wal"));
+            if wal.try_exists().expect("check for a retained log") {
+                assert_eq!(fs::metadata(wal).expect("stat the log").len(), 0);
+            }
+            drop(SqliteStore::open(&dir, clock()).expect("close at FULL"));
+        }
         assert_eq!(listing(&dir), store_alone(&base), "{name}");
     }
     let dir = parent.join("control");

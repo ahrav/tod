@@ -13,4 +13,4 @@ rusqlite.workspace = true
 tod-core = { path = "../tod-core" }
 
 [dev-dependencies]
-rusqlite = { workspace = true, features = ["backup", "hooks"] }
+rusqlite = { workspace = true, features = ["hooks"] }
