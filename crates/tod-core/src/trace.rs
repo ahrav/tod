@@ -243,46 +243,62 @@ impl Manifest {
     /// it stops at the first `read` error, so a part's refusal comes before the length and hash checks. `read`
     /// returns the verified bytes of the part its reference names: `rebuild` itself checks only the joined
     /// length and then the whole hash, which prove the prompt's bytes and leave the boundaries between parts to
-    /// `read`. When the running sum first passes `total_len`, or a reservation of room for the bytes or the
-    /// offsets fails, it releases the bytes it holds, then keeps reading and summing the parts. A sum equal to
-    /// `total_len` whose bytes it released is `TraceError::PromptTooLarge`, before the whole hash is checked. When
-    /// the rebuilt bytes match `total_len` and `prompt_hash`, `rebuild` returns the prompt with the ending byte
+    /// `read`. It reserves room for exactly `total_len` bytes and for the offsets before the first read, and
+    /// hashes each part's bytes as it joins them while the running sum stays within `total_len`. When that
+    /// reservation fails, or the running sum first passes `total_len`, it releases the bytes it holds, then keeps
+    /// reading and summing the parts, and hashing them while the sum stays within `total_len`. A sum
+    /// equal to `total_len` whose hash differs from `prompt_hash` is `TraceError::PromptHashMismatch` whether or
+    /// not its bytes are held; a matching sum and hash whose bytes it released is `TraceError::PromptTooLarge`.
+    /// When the parts match `total_len` and `prompt_hash`, `rebuild` returns the prompt with the ending byte
     /// offset of each breakpoint's prefix. A failed reservation is all the refusal detects: it bounds no other
-    /// allocation, and an allocator that overcommits memory can grant a reservation the host cannot back.
+    /// allocation, and an allocator that overcommits memory can grant a reservation the host cannot back. The
+    /// rebuild sets no bound on a prompt's bytes; that bound is set from the runner's measurements of real
+    /// requests, in the runner's package.
     pub fn rebuild<F>(&self, read: F) -> Result<Prompt, TraceError>
     where
         F: FnMut(usize, &EvidenceRef) -> Result<Vec<u8>, TraceError>,
     {
         let joined = self.join(read)?;
         self.check_len(joined.actual)?;
+        if joined.hash != *self.prompt_hash.as_bytes() {
+            return Err(TraceError::PromptHashMismatch);
+        }
         let (Some(bytes), Some(breakpoints)) = (joined.bytes, joined.offsets) else {
             return Err(TraceError::PromptTooLarge);
         };
-        if ContentHash::of(&bytes) != self.prompt_hash {
-            return Err(TraceError::PromptHashMismatch);
-        }
         Ok(Prompt { bytes, breakpoints })
     }
 
-    /// Reads every part in order and sums the lengths. It holds the bytes and the offsets while the sum stays
-    /// within `total_len` and each reservation of room for them succeeds, and releases both at the first part
-    /// where either fails.
+    /// Reads every part in order, sums the lengths and hashes the bytes while the sum stays within `total_len`.
+    /// It reserves room for exactly `total_len` bytes and for the offsets first, holds both while the
+    /// reservations succeed and the sum stays within `total_len`, and releases both at the first point where
+    /// either fails. Within that room an append grows nothing, so no reservation asks for more than `total_len`
+    /// bytes.
     fn join<F>(&self, mut read: F) -> Result<Joined, TraceError>
     where
         F: FnMut(usize, &EvidenceRef) -> Result<Vec<u8>, TraceError>,
     {
         let mut offsets = Vec::new();
-        let held = offsets.try_reserve_exact(self.breakpoints.len()).is_ok();
+        let mut bytes = Vec::new();
+        let held = offsets.try_reserve_exact(self.breakpoints.len()).is_ok()
+            && usize::try_from(self.total_len)
+                .is_ok_and(|total| bytes.try_reserve_exact(total).is_ok());
         let mut joined = Joined {
-            bytes: held.then(Vec::new),
+            bytes: held.then_some(bytes),
             offsets: held.then_some(offsets),
             actual: 0,
+            hash: [0; 32],
         };
+        let mut hasher = blake3::Hasher::new();
         let mut breakpoints = self.breakpoints.iter().copied().peekable();
         for (index, part) in self.parts.iter().enumerate() {
             let part = read(index, part)?;
             joined.actual += part.len() as u128;
-            let kept = joined.actual <= u128::from(self.total_len)
+            let within = joined.actual <= u128::from(self.total_len);
+            if within {
+                hasher.update(&part);
+            }
+            let kept = within
                 && joined
                     .bytes
                     .as_mut()
@@ -297,6 +313,7 @@ impl Manifest {
                 offsets.push(joined.actual as u64);
             }
         }
+        joined.hash = *hasher.finalize().as_bytes();
         Ok(joined)
     }
 }
@@ -311,11 +328,13 @@ fn append(bytes: &mut Vec<u8>, part: &[u8]) -> bool {
 }
 
 /// The parts as `Manifest::join` read them: their bytes and breakpoint offsets while the sum stayed within
-/// `total_len` and each reservation succeeded, and the sum.
+/// `total_len` and each reservation succeeded, the sum, and the hash of the parts' bytes in order while the sum
+/// stayed within `total_len`, which is the whole prompt's hash when the sum equals it.
 struct Joined {
     bytes: Option<Vec<u8>>,
     offsets: Option<Vec<u64>>,
     actual: u128,
+    hash: [u8; 32],
 }
 
 /// The four fields of format 1 in their stored order: owned lists to read, borrowed ones to write.
@@ -416,10 +435,11 @@ pub enum TraceError {
     /// commit nothing, are `Refused`; `Unavailable` and any later result, which may have applied, are
     /// `OutcomeUnknown`.
     Port(PortError),
-    /// A rebuild: every part read and the summed length matched, but reserving room for the prompt's bytes or
-    /// its breakpoint offsets failed, so no prompt is held and its whole hash is unchecked. Recording holds one
-    /// part at a time, so a request it recorded, such as a small manifest that repeats a large blob, can be
-    /// refused so at rebuild.
+    /// A rebuild: every part read and the summed length and the whole hash matched, but reserving room for the
+    /// prompt's bytes or its breakpoint offsets failed, so no prompt is held. Recording holds one part at a time,
+    /// so a request it recorded, such as a small manifest that repeats a large blob, can be refused so at
+    /// rebuild. It stands for a failed reservation alone: no bound on a prompt's bytes stands here, and that
+    /// bound is set from the runner's measurements of real requests, in the runner's package.
     PromptTooLarge,
 }
 
@@ -850,7 +870,8 @@ mod tests {
         }
     }
 
-    /// Past `total_len`, the join releases the bytes and offsets it held and still sums every part.
+    /// Past `total_len`, the join releases the bytes and offsets it held and still sums every part; within it,
+    /// the join hashes every part.
     #[test]
     fn a_join_past_total_len_holds_no_bytes() {
         let parts: [&[u8]; 4] = [b"ab", b"", b"\xff\xfe", b"c"];
@@ -861,6 +882,9 @@ mod tests {
                 .expect("rising breakpoints");
             let joined = manifest.join(read).expect("every part reads");
             assert_eq!(joined.actual, 5);
+            if held {
+                assert_eq!(joined.hash, *ContentHash::of(&parts.concat()).as_bytes());
+            }
             assert_eq!(joined.bytes.is_some(), held);
             assert_eq!(joined.offsets.is_some(), held);
         }

@@ -1179,12 +1179,18 @@ provider's own marker.
   `PartMismatch`), each with the part's index from 0 in the whole prompt; last the length and the whole hash
   (`LengthMismatch`, `PromptHashMismatch`). Past `total_len` it reads and sums the remaining parts, so a later
   part's refusal still comes first and the length refusal states the whole sum, and it holds no more of their
-  bytes. It reserves room for the prompt's bytes and offsets fallibly: a reservation that fails releases them in
-  the same way, and a rebuild whose parts and length all pass then refuses as `TraceError::PromptTooLarge`, an
-  appended variant, before the whole hash. Recording holds one part at a time and applies no such limit, so a
-  small manifest that repeats a large blob records and its rebuild can be refused so; the refusal replaces an
-  abort of the process, detects only a failed reservation, and sets no prompt bound. A test binary whose
-  allocator refuses large requests pins it. It returns the bytes and the
+  bytes. It hashes each part as it joins them within `total_len`, so the whole hash is judged whether or not the
+  bytes are held. Before the first read it reserves room for exactly `total_len` bytes and for the offsets,
+  fallibly, and an append within that room grows nothing, so a prompt of a size the allocator grants is never
+  refused by a doubling of the room past it. A reservation that fails releases the bytes in the same way, and a
+  rebuild whose parts, length and whole hash all pass then refuses as `TraceError::PromptTooLarge`, an appended
+  variant; a wrong hash is `PromptHashMismatch` whether or not the bytes could be held. Recording holds one part
+  at a time and applies no such limit, so a small manifest that repeats a large blob records and its rebuild can
+  be refused so; the refusal replaces an abort of the process and detects only a failed reservation. No bound on
+  a prompt's bytes stands in this increment: the bound is set from the runner's measurements of real requests,
+  in the runner's package, and decision 8 of the specification stays as published until then. A test binary
+  whose allocator refuses large requests pins the refusal, the hash's precedence and the exact reservation. It
+  returns the bytes and the
   byte offset of each breakpoint only when every check passed. Recording and
   rebuilding share one read of a part, so both see only the entry's compartment. The checks prove the references
   consistent inside that compartment and authorize no reader: the host decides who reads a prompt, and the
