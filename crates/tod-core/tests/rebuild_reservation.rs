@@ -2,10 +2,12 @@
 //! `TraceError::PromptTooLarge` if every part reads and the summed length and the whole hash match the stated
 //! ones; part, length and hash refusals take precedence, and the process goes on.
 //! The rebuild asks for exactly the stated length, so a prompt of a size the
-//! allocator grants rebuilds. The allocator is armed per thread, so each test arms only its own allocations.
+//! allocator grants rebuilds. Each manifest refused as `PromptTooLarge` has a twin, the same manifest
+//! unarmed or one breakpoint shorter, that rebuilds, so the allocator's refusal is the refusal's one cause. The allocator is armed per thread, so each test arms only its own
+//! allocations.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use tod_core::records::{ContentHash, EvidenceRef};
 use tod_core::trace::{Manifest, TraceError};
@@ -108,9 +110,24 @@ fn a_prompt_the_allocator_refuses_is_a_refusal_after_every_check() {
     assert_eq!(prompt.breakpoint_offsets(), &offsets);
 
     calls.set(0);
-    let sixteen = ContentHash::of(&part.repeat(16));
+    let sixteen = part.repeat(16);
+    let sixteen_hash = ContentHash::of(&sixteen);
+    let prompt = manifest(16, 16 * PART, sixteen_hash)
+        .rebuild(reader(None))
+        .expect("unarmed, the same sixteen parts rebuild");
     assert_eq!(
-        armed(|| manifest(16, 16 * PART, sixteen).rebuild(reader(None))),
+        prompt.bytes(),
+        &sixteen[..],
+        "no cutoff below the allocator refuses the prompt"
+    );
+    let offsets = [PART, 16 * PART].map(|at| u64::try_from(at).expect("a test offset fits u64"));
+    assert_eq!(prompt.breakpoint_offsets(), &offsets);
+    assert_eq!(calls.get(), 16);
+    drop(prompt);
+
+    calls.set(0);
+    assert_eq!(
+        armed(|| manifest(16, 16 * PART, sixteen_hash).rebuild(reader(None))),
         Err(TraceError::PromptTooLarge),
         "a matching length and hash whose bytes cannot be held is refused"
     );
@@ -211,4 +228,103 @@ fn a_prompt_one_part_fills_rebuilds_in_room_for_one_copy() {
         assert_eq!(prompt.bytes(), &part[..]);
         assert_eq!(prompt.breakpoint_offsets(), &offsets[..]);
     }
+}
+
+/// The offsets' reservation alone can refuse: empty parts with a breakpoint after each need more room for their
+/// offsets than the armed allocator grants, while the prompt's bytes need none. One breakpoint fewer rebuilds.
+#[test]
+fn a_prompt_whose_offsets_cannot_be_held_is_a_refusal_after_every_read() {
+    let empty = ContentHash::of(b"");
+    let fits = CEILING / std::mem::size_of::<u64>();
+    for (count, refused) in [(fits, false), (fits + 1, true)] {
+        let last = u64::try_from(count).expect("a test count fits u64");
+        // Built before arming: the manifest's own lists pass the ceiling.
+        let manifest = Manifest::new(
+            vec![EvidenceRef::Blob(empty); count],
+            (1..=last).collect(),
+            0,
+            empty,
+        )
+        .expect("rising breakpoints");
+        let reads = Cell::new(0_usize);
+        let rebuilt = armed(|| {
+            manifest.rebuild(|_: usize, _: &EvidenceRef| {
+                reads.set(reads.get() + 1);
+                Ok(Vec::new())
+            })
+        });
+        assert_eq!(reads.get(), count, "the rebuild reads every part");
+        if refused {
+            assert_eq!(
+                rebuilt,
+                Err(TraceError::PromptTooLarge),
+                "offsets past the ceiling are refused"
+            );
+        } else {
+            let prompt = rebuilt.expect("offsets within the ceiling rebuild");
+            assert!(prompt.bytes().is_empty());
+            assert_eq!(prompt.breakpoint_offsets(), &vec![0; count][..]);
+        }
+    }
+}
+
+/// After the release the rebuild reads each part by its own index and reference, in order, and a part's error
+/// after the release and before the last part ends the reads at that part.
+#[test]
+fn reads_after_the_release_follow_the_manifest_and_stop_at_a_part_error() {
+    let parts: Vec<Vec<u8>> = (0..16_u8).map(|byte| vec![byte; PART]).collect();
+    let refs: Vec<EvidenceRef> = parts
+        .iter()
+        .map(|part| EvidenceRef::Blob(ContentHash::of(part)))
+        .collect();
+    let whole = parts.concat();
+    let stated = u64::try_from(whole.len()).expect("a test length fits u64");
+    let manifest = Manifest::new(refs.clone(), vec![16], stated, ContentHash::of(&whole))
+        .expect("rising breakpoints");
+    let expected: Vec<(usize, EvidenceRef)> = refs.iter().copied().enumerate().collect();
+    let reads = RefCell::new(Vec::with_capacity(16));
+    // The reader finds a part's bytes by the reference it is given, so a wrong reference reads wrong bytes.
+    let reader = |fails: Option<usize>| {
+        let (parts, refs, reads) = (&parts, &refs, &reads);
+        move |index: usize, part: &EvidenceRef| {
+            reads.borrow_mut().push((index, *part));
+            if Some(index) == fails {
+                return Err(TraceError::PartMismatch(index));
+            }
+            let at = refs.iter().position(|named| named == part);
+            Ok(parts[at.expect("a reference of the manifest")].clone())
+        }
+    };
+
+    let prompt = manifest
+        .rebuild(reader(None))
+        .expect("unarmed, the sixteen parts rebuild");
+    assert_eq!(prompt.bytes(), &whole[..]);
+    assert_eq!(prompt.breakpoint_offsets(), &[stated]);
+    assert_eq!(*reads.borrow(), expected);
+    drop(prompt);
+
+    // Armed, the first part's reservation of the rest fails, so the release comes before the second read.
+    reads.borrow_mut().clear();
+    assert_eq!(
+        armed(|| manifest.rebuild(reader(None))),
+        Err(TraceError::PromptTooLarge)
+    );
+    assert_eq!(
+        *reads.borrow(),
+        expected,
+        "each read past the release has its own index and reference"
+    );
+
+    reads.borrow_mut().clear();
+    assert_eq!(
+        armed(|| manifest.rebuild(reader(Some(7)))),
+        Err(TraceError::PartMismatch(7)),
+        "a part's error after the release is the refusal"
+    );
+    assert_eq!(
+        *reads.borrow(),
+        expected[..8],
+        "the reads end at the part that refused"
+    );
 }

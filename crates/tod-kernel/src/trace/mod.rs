@@ -55,8 +55,8 @@ impl Kernel {
     /// the recorded prompt's, and the breakpoint offsets match the recorded ones while the request entry, each
     /// referenced event's `payload_hash` and compartment and each referenced trace entry's `payload_ref` and
     /// compartment stay as they were committed; the length and the whole hash prove the bytes, not the boundaries
-    /// between parts. A prompt whose bytes it cannot reserve room for is `TraceError::PromptTooLarge`, after every
-    /// part and the length are checked.
+    /// between parts. A prompt for whose bytes or breakpoint offsets it cannot reserve room is
+    /// `TraceError::PromptTooLarge`, after every part, the length and the whole hash are checked.
     pub fn rebuild_prompt(&self, trace: TraceId) -> Result<Prompt, KernelError> {
         Ok(self.rebuild(trace)?)
     }

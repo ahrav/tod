@@ -254,7 +254,9 @@ returns the detail as kept, unescaped. The escaping covers `Display` alone and c
 
 `crates/tod-core/src/lib.rs` carries `#![forbid(unsafe_code)]`. The core holds pure value types and functions,
 so no part of it needs `unsafe`, and the attribute keeps it that way. It covers the code compiled as part of
-`tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks. `tod-kernel`, the other
+`tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks, and the integration test
+`crates/tod-core/tests/rebuild_reservation.rs`, a crate of its own, holds a test allocator with `unsafe` code,
+recorded in the trace entry's "The reservation test binary holds unsafe code of its own". `tod-kernel`, the other
 crate of the core layer, takes the same attribute with its first code.
 
 ### The nine records keep one plain form, frozen at the seal
@@ -1191,14 +1193,23 @@ provider's own marker.
   at a time and applies no such limit, so a small manifest that repeats a large blob records and its rebuild can
   be refused so; the refusal replaces an abort of the process and detects only a failed reservation. No bound on
   a prompt's bytes stands in this increment: the bound is set from the runner's measurements of real requests,
-  in the runner's package, and decision 8 of the specification stays as published until then. A test binary
-  whose allocator refuses large requests pins the refusal, the hash's precedence, the exact reservation and, under a
-  per-thread byte budget, that a prompt one part fills rebuilds in room for one copy of it. It
-  returns the bytes and the
-  byte offset of each breakpoint only when every check passed. Recording and
+  in the runner's package, and decision 8 of the specification stays as published until then. The rebuild
+  returns the bytes and the byte offset of each breakpoint only when every check passed. Recording and
   rebuilding share one read of a part, so both see only the entry's compartment. The checks prove the references
   consistent inside that compartment and authorize no reader: the host decides who reads a prompt, and the
   gate's read check in front of a rebuild is a later unit's.
+- **The reservation test binary holds unsafe code of its own.** `crates/tod-core/tests/rebuild_reservation.rs`
+  installs a global allocator, an `unsafe impl GlobalAlloc` that forwards to the system allocator and returns
+  null, the refusal its contract allows, for a request above a ceiling while a test arms it, or past a per-thread
+  byte budget. An integration test compiles as a crate of its own, so it stands outside the library's
+  `#![forbid(unsafe_code)]`, which still covers every line of `tod-core` itself; no other file of the workspace
+  holds `unsafe`. The allocator is how a test makes a reservation fail without exhausting the host's memory. The
+  binary pins the refusal after every part read and the hash's precedence over it; that the offsets' reservation
+  alone refuses; that reads after the release keep each part's index and reference and end at a part's error; the
+  exact reservation; and, under the byte budget, that a prompt one part fills rebuilds in room for one copy of it.
+  Each manifest refused as `PromptTooLarge` has a twin, the same manifest unarmed or one breakpoint shorter, that
+  rebuilds, so the binary shows the refusal comes from the failed reservation and from no fixed size. It shows no
+  bound on a prompt's bytes, and none stands until the runner's package measures real requests and sets it.
 - **What the checks prove.** `PartMismatch` and `MalformedManifest(NotItsHash)` judge the bytes the blob port
   returns. A blob adapter that checks a blob's hash itself and refuses the read gives `TraceError::Port` with no
   part index; matching that refusal to the trace's own refusals belongs to the unit that wires the on-disk

@@ -493,7 +493,9 @@ impl fmt::Display for TraceError {
             }
             Self::IdUnavailable => f.write_str("no trace id could be minted"),
             Self::Port(error) => write!(f, "a port failed: {error}"),
-            Self::PromptTooLarge => f.write_str("the prompt's bytes could not be held"),
+            Self::PromptTooLarge => f.write_str(
+                "room for the prompt's bytes or its breakpoint offsets could not be reserved",
+            ),
         }
     }
 }
