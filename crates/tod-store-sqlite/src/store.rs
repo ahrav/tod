@@ -3,8 +3,9 @@
 //! holds the entry the read selected it by. The pending summary uses the index alone to count matching rows and
 //! find the earliest `pending_since`. A busy `BEGIN IMMEDIATE` leaves the handle usable. Any other engine error
 //! of a commit, a transaction-control statement that leaves the transaction state as it was, or damage a read
-//! meets, makes the handle refuse every later commit. `docs/DECISIONS.md` records the rules under "SQLite
-//! record store".
+//! meets, makes the handle refuse every later commit. A last clock reading above `i64::MAX` makes every later
+//! commit on the handle return `Unavailable`; `fault()` returns `None`. `docs/DECISIONS.md` records the rules
+//! under "SQLite record store".
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, params};
@@ -521,6 +522,8 @@ impl RecordStore for SqliteStore {
     /// `CommitError::Unavailable` takes precedence over transaction validation when the handle is quarantined.
     /// An invalid transaction or a put that `encode` refuses yields `CommitError::Invalid`, which takes commentlint: allow(JUDGE)
     /// precedence over an out-of-range last reading. commentlint: allow(JUDGE)
+    /// A last reading above `i64::MAX` makes every later commit on the handle `Unavailable` with no fault, since commentlint: allow(JUDGE)
+    /// the handle's readings never decrease. commentlint: allow(JUDGE)
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let mut inner = self.raw();
         if inner.fault.is_none() {
