@@ -829,6 +829,38 @@ of the specification, so none asks more of a kernel than decision 8 does.
   and no later claim. Decision 8 says `LeaseLost` comes from the store's `Fenced` result alone, so a kernel that
   refuses a current token on time fails, and an expired holder that no claim replaced still commits.
 
+### How the cases of I3, I4 and I5 build their fixtures
+
+The ten cases of part two reuse part one's helpers and add builders for scope chains, facts, notes and delegated
+tasks, each a store commit through the setup handle. Each choice below reads a rule of decision 8 or a fixture
+condition of the ticket, so none asks more of a kernel than the specification does.
+
+- **I3.** "Readable before registration" means two reads: the observer reads the completion `Pending`, and the
+  task's own `read` of it is admitted. A `settle_wait` before registration returns `NotRegistered`, and the
+  completion stays pending. `first_settlement_wins` holds its six orders in one table with the state the first
+  settlement stores, puts the store's clock exactly at the deadline or past it, and compares the wait's record and
+  store version after each later attempt. In `takeover_settles_same_wait_once` the successor finds the wait by a
+  scan of its own store handle, reads it through its own kernel, and settles again with the same completion; the
+  observer counts the task's waits before any `read`.
+- **I4.** The fixture's root scope is granted the case's full authority by a commit that raises its goal version.
+  A delegated scope stands in the fixture's compartment; a fact (a claim of trusted origin on a subject) stands in
+  a compartment bounded by a root scope of its own. Every narrowed authority is built from `Authority::empty()`.
+  The direct case's bystanders hang beside each level of a four-level chain, and a table in the file gives which
+  of them reads after each level's narrowing. In the delegated case each task of the chain reads the fact, and a
+  task at or below the narrowed scope is the one denied. A note chain cites the next note and a drawn number of
+  records; the note that cites the fact and every note above it are denied, the notes below it still read, and
+  the control chain has the same shape with its fact in a kept compartment. In the publish case, where the actor's
+  own scope is narrowed, the second task is its delegator in the parent scope, which serves the same finding in
+  the same compartment.
+- **I5.** An `intake_health` answer is judged by its six fields. The burst's first intake call takes at most half
+  of the bundles, so at least two calls store events at two store times, and the drain binds, claims and finishes
+  each event's task with nothing open. The quiet case ends its stop with an empty good check that reads `Quiet`
+  again. The unreadable case stores a first batch by a good check, so every health reading after it counts those
+  events as pending.
+- **Later rules.** No claim has an untrusted origin; no task made by `intake` and `bind` dispatches after a read
+  of another compartment; and no assertion compares a commit count, a record count or the records of a kind
+  across a `read`, so a `read` that commits in a later package leaves every case's result as it is.
+
 ### A new gate starts in observe mode
 
 `.config/nextest.toml` sets `default-filter = 'not binary_id(=tod-core::invariants)'` under `[profile.default]`,
