@@ -346,6 +346,103 @@ The two cross-field rules are pure methods, since the fields are public and a ca
 `Scope::is_well_formed` holds when `scope` equals `id`, and `Task::is_well_formed` when `lease_holder` and
 `lease_expires_at` are both set or both empty. A constructor's output passes both.
 
+## Stored form
+
+### `serde` and `postcard` join `blake3` in the core
+
+This replaces "`blake3` is the core's one dependency": the core's `[dependencies]` now hold `blake3`, `serde` and
+`postcard`, each with its default features off. `serde` 1.0 (resolved 1.0.230, features `derive` and `alloc`)
+gives every stored type one derived, reviewed encoding, since a hand-written encoder for eleven records and their
+supporting types would take far more than a hundred lines. `postcard` 1.2 (resolved 1.2.0, feature `alloc`)
+gives that encoding a published, stable wire format, version 1.1 of its specification, with no field names and no
+map, so a body holds the field values alone in field order. `cargo tree -p tod-core -e normal,build` counts 6
+crates under `serde` (`serde_core`, `serde_derive`, `proc-macro2`, `quote`, `syn`, `unicode-ident`) and 10 under
+`postcard` (`cobs`, `thiserror`, `thiserror-impl`, and `serde` with its 6), so the core's graph grows by 11 crates,
+from 9 to 20 on the aarch64 host; the graph across every target adds the same 11. Each is licensed
+`MIT OR Apache-2.0` (`unicode-ident` adds `Unicode-3.0`), and `cargo deny check` under the campaign's policy reports
+advisories, bans, licenses and sources ok. Neither crate reads a clock, a file or the network; the core stays free
+of I/O.
+
+### A stored body is a tag and the record's struct
+
+`crates/tod-core/src/records/form.rs` defines the bytes of every record, with its cases under `records::form::`.
+`encode(&Record)` gives the varint of the record's `schema_version`, the tag, followed by the `postcard` encoding
+of the record's struct, and `decode(RecordKind, &[u8])` reads it back. The form level is `SchemaVersion::INITIAL`,
+the version every record constructor stamps; it is 1 and serves all eleven kinds, and the form adds no second
+constant. `encode` refuses a record whose `schema_version` is not the level with `FormError::NotCurrent`, so both
+adapters answer a put of such a record with `Invalid`. `decode` refuses a tag of 0 (`ZeroTag`), a tag above the
+level with `NewerThanReader` and the kind and both versions, since a read followed by a put would drop the fields
+of the newer level, a cut body (`Truncated`), a trailing byte (`TrailingBytes`), and a body whose own
+`schema_version` differs from its tag (`TagMismatch`). A lower tag will select a frozen copy of that level's shape
+and fill each later field with its default; level 1 has no lower level, so no such copy exists yet. Every accepted
+body yields a record at the current level. `FormError` is `#[non_exhaustive]`.
+
+`decode` also refuses a body that is not the one `encode` gives for the record it decodes to (`NotCanonical`). The
+wire format reads a varint with a needless byte and a set out of order or with a repeated member, and each of these
+decodes to a record whose own body differs from the stored one. Refusing them keeps one body for each record, so
+the stored bytes are a function of the value alone in both directions; the check costs one encode for each decode.
+A field whose bytes break the wire format (a varint longer than its type, an option or `bool` byte above 1, text
+outside UTF-8) gives `Malformed`, and a value its type refuses, a variant past an enum's last among them, gives
+`InvalidValue`.
+
+### Constrained types decode through their checks
+
+No refused value is built by a decode. Each constrained type decodes through its validating constructor by
+`#[serde(try_from = ..)]` above the type: the five labels and the ten bounded texts from a `String`, refused with
+their `TextError`; `SchemaVersion` and `GoalVersion` from a `u64`, refused below their start (`FencingToken`
+accepts every value); and `PortError` from its kind and detail, refused when the detail is longer than
+`PortError::MAX_DETAIL_LEN`, while a detail at the bound is kept as stored. `DeliveryId` decodes through its two
+bounded texts. A stored `Position` of 0 decodes as `Position::START`, as "Position zero is reserved for the start
+cursor" has it, so a position has no invalid stored value; a minted id, a hash and an operation id are any bytes of
+their length. Each `TryFrom` impl is public and checks what its type's `new` checks.
+
+On each of the nine sealed structs the `serde` derive is an attribute line of its own,
+`#[derive(serde::Serialize, serde::Deserialize)]`, above the unchanged line `#[derive(Debug, Clone, PartialEq, Eq)]`,
+which stays directly above the struct line that the records' seal reads; the two auxiliary records and the other
+stored types take the same line. The derives name their full paths, so `port_error.rs` gains no `use` line.
+`rustfmt.toml` sets `merge_derives = false`, since `rustfmt` otherwise merges the two lines into one. The minted ids
+and `OperationId` gain `from_bytes`, a constructor from their bytes visible in the crate alone.
+
+### Ids, hashes and keys inside a body
+
+A minted id is its 16 bytes, most significant byte first, with no length; a hash and an operation id are their 32
+bytes with no length. `postcard` would write a 128-bit integer as a varint, which takes up to 19 bytes for an id
+whose top bits hold a time, and the 16 bytes are also what the SQLite adapter's index columns hold. A `Key` inside a
+body, as in `Note.sources`, is written by the derive: its variant's number in declaration order, then its identity,
+which the variant goldens pin. The kind codes serve a store's own column and stand in no body.
+
+### Kind codes, key bytes and delivery bytes
+
+`RecordKind::code` gives the kinds the codes 1 to 11 in the order `Scope`, `Event`, `Task`, `Wait`, `Operation`,
+`TraceEntry`, `Subject`, `Link`, `Claim`, `SourceCursor`, `Note`, from an explicit table, never from declaration
+order. `Key::to_bytes` gives the identity's raw bytes, 16 for a minted id, most significant byte first, 32 for an
+operation id and the text's bytes for a source, and `Key::from_bytes(kind, bytes)` reads them back, refusing bytes
+that are no key of that kind with `NotAKey`. Within one kind the bytewise order of key bytes equals the order of
+`Key`, since both adapters return `scan` in that order; a length prefix would sort the source `b` before `aa`.
+`DeliveryId::to_bytes` gives the delivery's stored form at level 1, the source's text and then the key's text, each
+after its length as a varint; the delivery column holds these bytes, and no later level changes them.
+
+### What `decode` checks across fields
+
+Nothing beyond the tag rule. The two cross-field rules of the records, a scope's own `scope` (`Scope::is_well_formed`)
+and a task's holder and expiry (`Task::is_well_formed`), stay with the kernel, so a body that breaks one decodes as
+stored. The canonical check above compares bytes and reads no rule between fields.
+
+### The rules that keep stored bytes stable
+
+No map, float or pointer-sized integer stands in a stored type. A set such as `Authority` encodes in sorted order.
+Fields keep their order and their types. Enum variants are only appended. A record gains a field only at its end,
+with a default. Every change of stored bytes, or of the values a stored type accepts, raises the level by one in the
+same commit. Key bytes and index column bytes never change, and a new projection is a new column. A golden constant
+is never edited. The rules bind from the first store that outlives a test run, the first deployment's. Until then
+the level stays 1, and a golden changes only beside an entry of this file that says why.
+
+Three consequences follow for later shapes. A frozen copy of an old shape names only frozen types and literal
+defaults, so a later change of a live type cannot move the old bytes. No `skip`, `skip_serializing_if`, `flatten`,
+`untagged` or `tag` attribute stands on a stored type, since each makes the bytes depend on more than the field
+values in order. And `T` to `Option<T>`, an array to a list, and `u8` to a wider integer each change bytes, so each
+is a level change.
+
 ## Ports
 
 ### The record store has four methods and one batch commit

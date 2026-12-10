@@ -8,6 +8,7 @@ use std::fmt;
 /// this crate that acts on a failed call must treat a kind it does not know as `OutcomeUnknown` on a call that
 /// writes, and as a failed read on a read.
 #[non_exhaustive]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortErrorKind {
     /// The adapter knows the call took no effect: the port was not reached, or it declined the call on a
@@ -31,6 +32,8 @@ impl fmt::Display for PortErrorKind {
 }
 
 /// A port's failure: its kind and a detail for a person to read.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "(PortErrorKind, String)")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PortError {
     kind: PortErrorKind,
@@ -66,6 +69,18 @@ impl PortError {
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+}
+
+impl TryFrom<(PortErrorKind, String)> for PortError {
+    type Error = crate::records::FormError;
+
+    fn try_from((kind, detail): (PortErrorKind, String)) -> Result<Self, Self::Error> {
+        if detail.len() <= Self::MAX_DETAIL_LEN {
+            Ok(Self { kind, detail })
+        } else {
+            Err(crate::records::FormError::InvalidValue)
+        }
     }
 }
 

@@ -1,6 +1,9 @@
 //! Time, money, versions, fencing and positions.
 
+use super::FormError;
+
 /// A point in time: milliseconds since the Unix epoch.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(u64);
 
@@ -19,6 +22,7 @@ impl Timestamp {
 }
 
 /// An amount of money: a whole count of billionths of a dollar.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cost(u64);
 
@@ -37,6 +41,7 @@ impl Cost {
 }
 
 /// A spend cap.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Budget {
     cap: Cost,
@@ -59,6 +64,8 @@ impl Budget {
 macro_rules! rising_counter {
     ($($(#[$doc:meta])* $name:ident starts at $initial:literal;)+) => {$(
         $(#[$doc])*
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = "u64")]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(u64);
 
@@ -92,6 +99,14 @@ macro_rules! rising_counter {
                 }
             }
         }
+
+        impl TryFrom<u64> for $name {
+            type Error = FormError;
+
+            fn try_from(value: u64) -> Result<Self, FormError> {
+                Self::new(value).ok_or(FormError::InvalidValue)
+            }
+        }
     )+};
 }
 
@@ -106,6 +121,7 @@ rising_counter! {
 
 /// A place in a source's sequence of deliveries. The source's adapter gives it meaning and numbers its
 /// deliveries from 1; the kernel only orders and stores it.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position(u64);
 

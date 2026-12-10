@@ -16,6 +16,7 @@ const SERVES_FINDING: u8 = 1;
 /// subject id's 16 bytes, and the task's id stays out of the digest, so two tasks that serve one finding keep
 /// one id for one kind and destination. A takeover keeps the task, so the same action keeps its id across
 /// attempts, replacement workers and new wordings.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OperationId([u8; 32]);
 
@@ -60,6 +61,10 @@ impl OperationId {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 }
 

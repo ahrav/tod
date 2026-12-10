@@ -1,6 +1,7 @@
 //! The closed state enums and the one-variant trigger and cancel rule of a wait.
 
 /// The state of a wait. `Open` is the only state that settles, once, into one of the others.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaitState {
     /// Registered and not yet settled.
@@ -14,6 +15,7 @@ pub enum WaitState {
 }
 
 /// The state of an operation on a destination.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OperationState {
     /// Recorded and not yet sent.
@@ -29,6 +31,7 @@ pub enum OperationState {
 }
 
 /// The state of a claim.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClaimState {
     /// Stated and not yet checked.
@@ -40,6 +43,7 @@ pub enum ClaimState {
 }
 
 /// The state of a task.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskState {
     /// Ready to be claimed.
@@ -56,6 +60,7 @@ pub enum TaskState {
 }
 
 /// The state of an inbox event.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventStatus {
     /// Stored and not yet handled.
@@ -65,6 +70,7 @@ pub enum EventStatus {
 }
 
 /// Who stated a link.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Origin {
     /// A program that extracts links from source material.
@@ -76,6 +82,7 @@ pub enum Origin {
 }
 
 /// What settles a wait as completed.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Trigger {
     /// A completion event that carries the wait's correlation id.
@@ -83,6 +90,7 @@ pub enum Trigger {
 }
 
 /// What cancels a wait.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CancelRule {
     /// The wait is cancelled together with its task.

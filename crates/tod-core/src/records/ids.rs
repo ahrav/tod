@@ -37,6 +37,23 @@ macro_rules! minted_id {
             pub const fn to_bytes(self) -> [u8; 16] {
                 self.0.to_be_bytes()
             }
+
+            pub(crate) const fn from_bytes(bytes: [u8; 16]) -> Self {
+                Self(u128::from_be_bytes(bytes))
+            }
+        }
+
+        /// Serde represents each id as a fixed-size array of 16 bytes, most significant byte first.
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serde::Serialize::serialize(&self.to_bytes(), serializer)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                <[u8; 16] as serde::Deserialize>::deserialize(deserializer).map(Self::from_bytes)
+            }
         }
     )+};
 }
@@ -67,6 +84,7 @@ minted_id! {
 }
 
 /// The id of a compartment, derived from the id of the scope that bounds it.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CompartmentId(ScopeId);
 

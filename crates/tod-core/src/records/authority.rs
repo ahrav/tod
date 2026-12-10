@@ -6,6 +6,7 @@ use super::{CompartmentId, DestinationId};
 
 /// What a scope grants: a read set of compartments and a publish set of destinations. It starts empty and
 /// grows by its builders.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Authority {
     read: BTreeSet<CompartmentId>,

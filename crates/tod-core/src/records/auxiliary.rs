@@ -15,6 +15,7 @@ use super::{
 /// store's time of the last good check and `last_failure` the last failed read. `stale_after_ms` is the staleness
 /// bound in milliseconds: the source is stale when the store's clock is more than that past the last good check,
 /// or past `created_at` before any check.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCursor {
     pub source: SourceId,
@@ -31,6 +32,7 @@ pub struct SourceCursor {
 /// A note: a derived, rebuildable record about `subjects`, citing the records in `sources` by key, with the
 /// hash of its text in `body`. A note authorizes nothing by itself; a read of it is checked against the
 /// records it cites.
+#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub id: NoteId,
