@@ -932,20 +932,19 @@ mod invariant {
 
         use tod_core::ports::intake::COMMIT_BOUND;
         use tod_core::records::{
-            ContentHash, CorrelationId, DeliveryKey, EventId, EventStatus, OperationState,
+            ContentHash, CorrelationId, DeliveryKey, Event, EventId, EventStatus, OperationState,
             Position, SubjectId, TaskId, TaskState, WaitState,
         };
         use tod_core::verbs::{Step, StepEnd};
 
         use super::{
-            Fixture, OFFSET_MAX_MS, Run, Stream, Worker, arrival, destination, effect, kill_sweep,
-            takeover, tod_seed, wait_on,
+            Fixture, OFFSET_MAX_MS, Run, Stream, WAIT_DEADLINE_MS, Worker, arrival, destination,
+            effect, kill_sweep, takeover, tod_seed, wait_on,
         };
 
         const CURSOR: &str = "invariant::i1::cursor_after_durable_intake";
         const HANDLED: &str = "invariant::i1::handled_mark_shares_transaction";
 
-        /// The payload of every finding arrival of the handled case, equal for every event.
         const FINDING_PAYLOAD: &[u8] = b"a finding that needs a continuation";
 
         fn delivery_key(n: usize) -> DeliveryKey {
@@ -958,11 +957,6 @@ mod invariant {
             format!("the payload of delivery {}", n.max(1)).into_bytes()
         }
 
-        /// The bytes of the cross-read repeat of delivery `n`, which differ from its first push's.
-        fn changed_payload(n: usize) -> Vec<u8> {
-            format!("a changed repeat of delivery {n}").into_bytes()
-        }
-
         #[test]
         fn cursor_after_durable_intake() {
             let seed = tod_seed();
@@ -972,8 +966,6 @@ mod invariant {
             let batch = 2 + stream.index(distinct.min(3));
             let mut pushes: Vec<usize> = (0..distinct).collect();
             stream.shuffle(&mut pushes);
-            // A repeat inside the first read, next to its original or apart from it, and a repeat of a first-read
-            // delivery, with changed bytes, in a later read.
             let original = stream.index(batch - 1);
             let copy = original + 1 + stream.index(batch - 1 - original);
             pushes.insert(copy, pushes[original]);
@@ -990,8 +982,8 @@ mod invariant {
                 let mut issued = vec![fx.cursor().position];
                 for (index, &n) in pushes.iter().enumerate() {
                     let key = delivery_key(n);
-                    let bytes = if index == later {
-                        changed_payload(n)
+                    let bytes = if index == copy || index == later {
+                        format!("repeat of delivery {n} at push {index}").into_bytes()
                     } else {
                         delivery_payload(n)
                     };
@@ -1013,18 +1005,7 @@ mod invariant {
                 let want: Vec<DeliveryKey> = distinct_keys.into_iter().collect();
                 assert_eq!(held, want, "{run}: one event for each distinct delivery");
                 for event in &events {
-                    let key = event.delivery_id.key();
-                    fx.placed(event, &format!("the event of {key:?}"));
-                    let bytes = fx
-                        .base
-                        .ports()
-                        .blob_store
-                        .get(fx.compartment, &event.payload_hash);
-                    assert_eq!(
-                        bytes,
-                        Ok(first_bytes(key)),
-                        "{run}: the blob store holds the first pushed bytes of {key:?}"
-                    );
+                    pending_with_first_payload(&fx, event, &first_bytes);
                 }
                 let pushed: Vec<DeliveryKey> = pushes.iter().map(|&n| delivery_key(n)).collect();
                 let intake = fx.base.intake();
@@ -1074,6 +1055,7 @@ mod invariant {
         fn take_in(fx: &Fixture, worker: &Worker, batch: usize, issued: &[Position]) -> Option<()> {
             let run = fx.run;
             let intake = fx.base.intake();
+            let source = fx.cursor().source;
             let mut stored_keys: BTreeSet<DeliveryKey> = fx
                 .events()
                 .into_iter()
@@ -1083,7 +1065,7 @@ mod invariant {
                 let before = intake
                     .delivered_through(&fx.source, fx.cursor().position)
                     .len();
-                let outcome = worker.call(name, worker.kernel.intake(&fx.source, batch), None)?;
+                let outcome = worker.call(name, worker.kernel.intake(&source, batch), None)?;
                 if !worker.armed {
                     issued_position(fx, issued, name, outcome.position);
                     let through = intake.delivered_through(&fx.source, outcome.position);
@@ -1127,6 +1109,13 @@ mod invariant {
                         outcome.position,
                         "{run}: {name} acknowledges it"
                     );
+                    if outcome.stored.is_empty() && outcome.duplicates == 0 {
+                        assert_eq!(
+                            Some(&outcome.position),
+                            issued.last(),
+                            "{run}: {name} reports drained only after the final push"
+                        );
+                    }
                     stored_keys.extend(new);
                 }
                 Some(outcome)
@@ -1170,18 +1159,34 @@ mod invariant {
                 "{run}: the events are one for each delivery at or before the stored position"
             );
             for event in &events {
-                let key = event.delivery_id.key();
-                let bytes = fx
-                    .base
-                    .ports()
-                    .blob_store
-                    .get(fx.compartment, &event.payload_hash);
-                assert_eq!(
-                    bytes,
-                    Ok(first_bytes(key)),
-                    "{run}: at the cut the blob store holds the first pushed bytes of {key:?}"
-                );
+                pending_with_first_payload(fx, event, first_bytes);
             }
+        }
+
+        fn pending_with_first_payload(
+            fx: &Fixture,
+            event: &Event,
+            first_bytes: &dyn Fn(&DeliveryKey) -> Option<Vec<u8>>,
+        ) {
+            let key = event.delivery_id.key();
+            fx.placed(event, &format!("the event of {key:?}"));
+            assert_eq!(
+                event.status,
+                EventStatus::Pending,
+                "{}: intake leaves delivery {key:?} pending",
+                fx.run
+            );
+            let bytes = fx
+                .base
+                .ports()
+                .blob_store
+                .get(fx.compartment, &event.payload_hash);
+            assert_eq!(
+                bytes,
+                Ok(first_bytes(key)),
+                "{}: the blob store holds the first pushed bytes of {key:?}",
+                fx.run
+            );
         }
 
         fn comment(n: usize) -> Vec<u8> {
@@ -1263,11 +1268,18 @@ mod invariant {
                         handled, continued,
                         "{run}: event {n} is handled exactly when its continuation exists"
                     );
-                    if waits[n] {
-                        let parked = fx.task(task).state == TaskState::Waiting;
+                    if handled {
+                        one_continuation(&fx, n, task, waits[n].then_some(correlations[n]));
+                    } else {
                         assert_eq!(
-                            handled, parked,
-                            "{run}: event {n} is handled exactly when its task is parked"
+                            (fx.waits_of(task), fx.operations_of(task)),
+                            (vec![], vec![]),
+                            "{run}: pending event {n}'s task has no continuation"
+                        );
+                        assert_ne!(
+                            fx.task(task).state,
+                            TaskState::Waiting,
+                            "{run}: event {n}'s task cannot park before its wait exists"
                         );
                     }
                 }
@@ -1294,13 +1306,6 @@ mod invariant {
                         "{run}: event {n} ends handled"
                     );
                     assert_eq!(read.task, Some(task), "{run}: event {n} keeps its task");
-                    if waits[n] {
-                        assert_eq!(
-                            fx.task(task).state,
-                            TaskState::Waiting,
-                            "{run}: event {n}'s task ends parked"
-                        );
-                    }
                     one_continuation(&fx, n, task, waits[n].then_some(correlations[n]));
                 }
                 fx.quiet_beyond(&[]);
@@ -1353,11 +1358,25 @@ mod invariant {
                     "{run}: event {n}'s wait is open"
                 );
                 assert_eq!(
+                    held.deadline.as_millis(),
+                    WAIT_DEADLINE_MS,
+                    "{run}: event {n}'s wait keeps the requested deadline"
+                );
+                assert_eq!(
+                    fx.task(task).state,
+                    TaskState::Waiting,
+                    "{run}: event {n}'s task parks on its open wait"
+                );
+                assert_eq!(
                     operations,
                     vec![],
                     "{run}: event {n}'s task holds no operation"
                 );
             } else {
+                assert!(
+                    matches!(fx.task(task).state, TaskState::Pending | TaskState::Running),
+                    "{run}: event {n}'s continued task stays runnable"
+                );
                 let [held] = &operations[..] else {
                     panic!("{run}: event {n}'s task holds the operations {operations:?}");
                 };
@@ -1411,6 +1430,20 @@ mod invariant {
         const FIRST_WORDING: &[u8] = b"Build 41 fails in the parser tests.";
         const NEW_WORDING: &[u8] = b"The parser tests fail on build 41.";
         const LAST_WORDING: &[u8] = b"Parser tests: build 41 is red.";
+
+        /// Fields that both a new wording after dispatch and a late receipt preserve.
+        fn marked_fields(operation: &Operation) -> impl PartialEq + std::fmt::Debug + '_ {
+            (
+                operation.id,
+                operation.task,
+                &operation.destination,
+                operation.payload_hash,
+                operation.scope,
+                operation.compartment,
+                operation.created_at,
+                operation.schema_version,
+            )
+        }
 
         /// The fault the first worker's dispatch meets in the run with no kill.
         #[derive(Clone, Copy)]
@@ -1601,11 +1634,12 @@ mod invariant {
                     &before,
                     Some((Record::Operation(stored), _)) if stored.state == want
                 );
+                let whole = kept.then(|| fx.snapshot());
                 run.call(&call, next.kernel.reconcile(operation)).is(want);
-                if kept {
+                if let Some(whole) = whole {
                     assert_eq!(
-                        fx.row(&Key::Operation(operation)),
-                        before,
+                        fx.snapshot(),
+                        whole,
                         "{run}: {call} on an operation already {want:?} changes nothing"
                     );
                 }
@@ -1637,20 +1671,15 @@ mod invariant {
                 let [now] = &after[..] else {
                     panic!("{run}: {call} leaves the operations {after:?}");
                 };
-                let fixed = |operation: &Operation| {
-                    (
-                        operation.id,
-                        operation.state,
-                        operation.receipt.clone(),
-                        operation.payload_hash,
-                        operation.task,
-                        operation.scope,
-                    )
-                };
+                assert_eq!(
+                    (&now.destination, now.compartment),
+                    (&destination(0), fx.compartment),
+                    "{run}: {call} names the requested destination and compartment"
+                );
                 match before.first() {
                     Some(was) if was.state != OperationState::Intended => assert_eq!(
-                        fixed(now),
-                        fixed(was),
+                        (marked_fields(now), now.state, &now.receipt),
+                        (marked_fields(was), was.state, &was.receipt),
                         "{run}: {call} leaves the marked operation as it was"
                     ),
                     _ => assert_eq!(
@@ -1865,17 +1894,21 @@ mod invariant {
         /// changes nothing else of it; and `holder`'s dispatch of the second operation, under `lease` from before
         /// the cancel, is refused with `TaskCancelled`, leaves that operation as it was and sends nothing.
         #[track_caller]
-        fn settle_after_cancel(fx: &Fixture, finding: SubjectId, holder: &Worker, lease: &Lease) {
+        fn settle_after_cancel(
+            fx: &Fixture,
+            finding: SubjectId,
+            holder: &Worker,
+            lease: &Lease,
+            open: OperationState,
+        ) {
             let run = fx.run;
             let task = fx.task_serving(finding);
             let to = fx.base.destination();
             let sent = one_task_operation_at(fx, task, 0);
             let unsent = one_task_operation_at(fx, task, 1);
-            let open = [OperationState::Dispatched, OperationState::Unknown];
-            assert!(
-                open.contains(&sent.state),
-                "{run}: the first operation is open, not {:?}",
-                sent.state
+            assert_eq!(
+                sent.state, open,
+                "{run}: the first operation still has the selected open state before cancellation"
             );
             assert_eq!(
                 sent.receipt, None,
@@ -1936,20 +1969,15 @@ mod invariant {
                 .is(OperationState::Confirmed);
             fx.stands(sent.id, OperationState::Confirmed, call);
             let settled = one_task_operation_at(fx, task, 0);
-            let fixed = |operation: &Operation| {
-                (
-                    operation.id,
-                    operation.task,
-                    operation.destination.clone(),
-                    operation.payload_hash,
-                    operation.scope,
-                    operation.compartment,
-                )
-            };
             assert_eq!(
-                fixed(&settled),
-                fixed(&sent),
+                marked_fields(&settled),
+                marked_fields(&sent),
                 "{run}: {call} changes only the state and the receipt"
+            );
+            assert_eq!(
+                settled.receipt,
+                Some(receipt),
+                "{run}: {call} stores the late receipt"
             );
             assert_eq!(
                 fx.row(&Key::Operation(unsent.id)),
@@ -1957,24 +1985,31 @@ mod invariant {
                 "{run}: {call} leaves the second operation as it was"
             );
             let call = "dispatch of the second operation after the cancel";
+            let before = fx.snapshot();
             run.call(call, holder.kernel.dispatch(lease, unsent.id))
                 .refused(KernelError::TaskCancelled);
             assert_eq!(
-                fx.row(&Key::Operation(unsent.id)),
-                unsent_row,
-                "{run}: the refused dispatch leaves the second operation as it was"
+                fx.snapshot(),
+                before,
+                "{run}: the refused dispatch leaves every record and version unchanged"
+            );
+            let task = fx.task(task);
+            assert_eq!(
+                (task.state, task.fencing_token),
+                (TaskState::Cancelled, cancelled.fencing_token),
+                "{run}: the task stays cancelled with its post-cancel token"
             );
             assert_eq!(
-                to.sends(&destination(1)),
-                vec![],
-                "{run}: the second destination sees no send"
+                to.writes(&destination(0)),
+                writes,
+                "{run}: the first destination retains its write"
             );
             assert_eq!(
                 to.sends(&destination(0)),
                 vec![sent.id],
                 "{run}: the first destination saw one send"
             );
-            fx.quiet_beyond(&[0, 1]);
+            fx.quiet_beyond(&[0]);
         }
 
         #[test]
@@ -2008,9 +2043,9 @@ mod invariant {
                 if take_over {
                     let next = fx.worker();
                     let lease = takeover(&fx, &next, task);
-                    settle_after_cancel(&fx, finding, &next, &lease);
+                    settle_after_cancel(&fx, finding, &next, &lease, OperationState::Unknown);
                 } else {
-                    settle_after_cancel(&fx, finding, &first, &lease);
+                    settle_after_cancel(&fx, finding, &first, &lease, OperationState::Unknown);
                 }
                 return;
             }
@@ -2120,7 +2155,7 @@ mod invariant {
                     reached.set(reached.get() + 1);
                     let next = fx.worker();
                     let lease = takeover(&fx, &next, task);
-                    settle_after_cancel(&fx, finding, &next, &lease);
+                    settle_after_cancel(&fx, finding, &next, &lease, OperationState::Dispatched);
                 }
                 swept
             });
@@ -2177,16 +2212,17 @@ mod invariant {
                 .map(|&n| {
                     let (lease, to, what) = requests[n];
                     let call = format!("request_effect for {what}");
-                    (
-                        n,
-                        run.call(
+                    let id = run
+                        .call(
                             &call,
                             worker
                                 .kernel
                                 .request_effect(lease, effect(to, FIRST_WORDING)),
                         )
-                        .ok(),
-                    )
+                        .ok();
+                    fx.stands(id, OperationState::Intended, &call);
+                    fx.quiet_beyond(&[]);
+                    (n, id)
                 })
                 .collect();
             made.sort();
@@ -2209,22 +2245,43 @@ mod invariant {
                     .request_effect(lease, effect(to, FIRST_WORDING)),
             )
             .is(ids[order[0]]);
-            for (n, &(lease, _, what)) in requests.iter().enumerate() {
+            fx.quiet_beyond(&[]);
+            for &id in &ids {
+                fx.stands(
+                    id,
+                    OperationState::Intended,
+                    "the requests before any dispatch",
+                );
+                let Some((Record::Operation(intended), _)) = fx.row(&Key::Operation(id)) else {
+                    panic!("{run}: no operation {id:?} stands before any dispatch");
+                };
+                assert_eq!(
+                    intended.payload_hash,
+                    ContentHash::of(FIRST_WORDING),
+                    "{run}: the intended operation names the requested bytes"
+                );
+            }
+            let to = fx.base.destination();
+            let mut prefix = [Vec::new(), Vec::new()];
+            for (n, &(lease, target, what)) in requests.iter().enumerate() {
                 let call = format!("dispatch for {what}");
                 run.call(&call, worker.kernel.dispatch(lease, ids[n]))
                     .is(OperationState::Confirmed);
-                fx.stands(ids[n], OperationState::Confirmed, &call);
+                prefix[target].push(ids[n]);
+                assert_eq!(
+                    [to.sends(&destination(0)), to.sends(&destination(1))],
+                    prefix,
+                    "{run}: {call} adds only its own send"
+                );
+                for (i, &id) in ids.iter().enumerate() {
+                    let state = if i <= n {
+                        OperationState::Confirmed
+                    } else {
+                        OperationState::Intended
+                    };
+                    fx.stands(id, state, &call);
+                }
             }
-            for (n, &(_, _, what)) in requests.iter().enumerate() {
-                let after = format!("every dispatch, for {what}");
-                fx.stands(ids[n], OperationState::Confirmed, &after);
-            }
-            let to = fx.base.destination();
-            assert_eq!(
-                (to.sends(&destination(0)), to.sends(&destination(1))),
-                (vec![ids[0], ids[1]], vec![ids[2]]),
-                "{run}: each dispatch sends once, in dispatch order"
-            );
             assert_eq!(
                 fx.operation_at(one, 0).id,
                 ids[0],
@@ -2272,8 +2329,8 @@ mod invariant {
     mod i6 {
         use tod_core::ports::intake::COMMIT_BOUND;
         use tod_core::records::{
-            CorrelationId, EventId, EventStatus, Key, OperationState, TaskId, TaskState, Timestamp,
-            WaitState,
+            ContentHash, CorrelationId, EventId, EventStatus, Key, OperationState, TaskId,
+            TaskState, Timestamp, WaitState,
         };
         use tod_core::verbs::{LEASE_TERM_MS, SettleOutcome, Settlement, Step, StepEnd};
         use tod_kernel::KernelError;
@@ -2287,7 +2344,6 @@ mod invariant {
         const STALE: &str = "invariant::i6::stale_fence_refused";
         const EXPIRY: &str = "invariant::i6::expiry_judged_by_store_clock";
 
-        /// The payload of every step arrival after the first, equal for every step.
         const STEP_PAYLOAD: &[u8] = b"a further step of the finding";
 
         fn work(n: usize) -> Vec<u8> {
@@ -2396,6 +2452,12 @@ mod invariant {
                                 wait, want,
                                 "{run}: {when}, step {n}'s wait is the task's and completed"
                             );
+                            let done = fx.event_keyed(&format!("done-{n}"));
+                            assert_eq!(
+                                (done.status, done.correlation_id),
+                                (EventStatus::Handled, Some(correlations[n])),
+                                "{run}: {when}, step {n}'s completion is handled"
+                            );
                         } else {
                             let operation = fx.operation_at(task, n).id;
                             let what = format!("{when}, step {n}'s operation");
@@ -2501,9 +2563,23 @@ mod invariant {
                             let call = format!("settle_wait of step {n}");
                             let settled = fx.host.settle_wait(correlations[n], completion);
                             run.call(&call, settled).is(SettleOutcome::Settled);
+                            assert_eq!(
+                                fx.event(done.id).status,
+                                EventStatus::Handled,
+                                "{run}: {call} handles its completion event"
+                            );
                             routes(&sent, &call);
                         } else {
-                            let operation = fx.operation_at(task, n).id;
+                            let intended = fx.operation_at(task, n);
+                            let bytes = work(n);
+                            let what = format!("commit_step {n}, before dispatch");
+                            fx.stands(intended.id, OperationState::Intended, &what);
+                            assert_eq!(
+                                intended.payload_hash,
+                                ContentHash::of(&bytes),
+                                "{run}: {what} stores the hash of the requested bytes"
+                            );
+                            let operation = intended.id;
                             let call = format!("dispatch of step {n}");
                             run.call(&call, next.kernel.dispatch(&lease, operation))
                                 .is(OperationState::Confirmed);
@@ -2514,11 +2590,34 @@ mod invariant {
                             );
                             sent[n].push(operation);
                             routes(&sent, &call);
+                            let held = to.writes(&destination(n));
+                            let [write] = held.as_slice() else {
+                                panic!("{run}: {call} left {held:?} at the destination");
+                            };
+                            assert_eq!(
+                                (write.operation_id(), write.payload()),
+                                (operation, bytes.as_slice()),
+                                "{run}: {call} delivers the requested bytes"
+                            );
                         }
                     }
-                    for n in 0..steps {
-                        closed(n, "before the finishing step");
-                    }
+                    let all_closed = |when: &str| {
+                        let wait_steps = waits.iter().filter(|&&wait| wait).count();
+                        assert_eq!(
+                            fx.waits_of(task).len(),
+                            wait_steps,
+                            "{run}: {when}, each wait step has one wait"
+                        );
+                        assert_eq!(
+                            fx.operations_of(task).len(),
+                            steps - wait_steps,
+                            "{run}: {when}, each effect step has one operation"
+                        );
+                        for n in 0..steps {
+                            closed(n, when);
+                        }
+                    };
+                    all_closed("before the finishing step");
                     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
                     run.call(
                         "the finishing commit_step",
@@ -2530,18 +2629,7 @@ mod invariant {
                         TaskState::Done,
                         "{run}: the second worker finishes the task"
                     );
-                    let wait_steps = waits.iter().filter(|&&wait| wait).count();
-                    assert_eq!(
-                        fx.waits_of(task).len(),
-                        wait_steps,
-                        "{run}: each wait step's wait stands once"
-                    );
-                    let effect_steps = steps - wait_steps;
-                    assert_eq!(
-                        fx.operations_of(task).len(),
-                        effect_steps,
-                        "{run}: each effect step's operation once"
-                    );
+                    all_closed("after the finishing step");
                     for n in 0..steps {
                         let event = fx.event_keyed(&key_of(n));
                         assert_eq!(
@@ -2554,7 +2642,6 @@ mod invariant {
                             Some(task),
                             "{run}: step {n}'s event keeps its task"
                         );
-                        closed(n, "after the finishing step");
                     }
                     let used: Vec<usize> = (0..steps).filter(|&n| !waits[n]).collect();
                     for &n in &used {
@@ -2619,6 +2706,7 @@ mod invariant {
             let first_step = || {
                 let past = lease.expires_at.as_millis().wrapping_add(1);
                 fx.set_store_clock(Timestamp::from_millis(past));
+                next.ports.clock().set(Timestamp::from_millis(past + 1));
                 let call = "the new holder's first commit_step, past its own expiry";
                 run.call(call, next.kernel.commit_step(&lease, own_step.clone()))
                     .is(());
@@ -2703,40 +2791,40 @@ mod invariant {
             );
             fx.placed(&extra, "the further event");
             let before = fx.snapshot();
-            let (in_step, alone, by_holder) =
-                (fx.correlation(), fx.correlation(), fx.correlation());
+            let (in_step, alone) = (fx.correlation(), fx.correlation());
             let stale_step = Step::new(
                 vec![extra.id],
                 vec![wait_on(in_step), wait_on(early)],
                 vec![effect(1, b"a stale step")],
                 StepEnd::Continue,
             );
-            let refused = KernelError::LeaseLost;
-            let call = "commit_step by the stale holder";
-            run.call(call, first.kernel.commit_step(&stale, stale_step))
-                .refused(refused.clone());
-            let call = "register_wait by the stale holder";
-            run.call(call, first.kernel.register_wait(&stale, wait_on(alone)))
-                .refused(refused.clone());
-            let call = "register_wait by the stale holder for the early completion";
-            run.call(call, first.kernel.register_wait(&stale, wait_on(early)))
-                .refused(refused.clone());
-            let call = "request_effect by the stale holder";
-            let request = first
-                .kernel
-                .request_effect(&stale, effect(2, b"a stale request"));
-            run.call(call, request).refused(refused.clone());
-            let call = "request_effect by the stale holder that rewords its intended operation";
-            let request = first
-                .kernel
-                .request_effect(&stale, effect(0, b"a stale rewording"));
-            run.call(call, request).refused(refused.clone());
-            let call = "dispatch by the stale holder";
-            run.call(call, first.kernel.dispatch(&stale, operation))
-                .refused(refused.clone());
-            let call = "register_wait with the stale lease through the current holder's handle";
-            run.call(call, next.kernel.register_wait(&stale, wait_on(by_holder)))
-                .refused(refused);
+            for (handle, kernel) in [("old", &first.kernel), ("current", &next.kernel)] {
+                let call =
+                    |verb: &str| format!("{verb} with the stale lease through the {handle} holder");
+                run.call(
+                    &call("commit_step"),
+                    kernel.commit_step(&stale, stale_step.clone()),
+                )
+                .refused(KernelError::LeaseLost);
+                run.call(
+                    &call("register_wait"),
+                    kernel.register_wait(&stale, wait_on(alone)),
+                )
+                .refused(KernelError::LeaseLost);
+                run.call(
+                    &call("register_wait for the early completion"),
+                    kernel.register_wait(&stale, wait_on(early)),
+                )
+                .refused(KernelError::LeaseLost);
+                let request = kernel.request_effect(&stale, effect(2, b"a stale request"));
+                run.call(&call("request_effect"), request)
+                    .refused(KernelError::LeaseLost);
+                let request = kernel.request_effect(&stale, effect(0, b"a stale rewording"));
+                run.call(&call("request_effect rewording the intent"), request)
+                    .refused(KernelError::LeaseLost);
+                run.call(&call("dispatch"), kernel.dispatch(&stale, operation))
+                    .refused(KernelError::LeaseLost);
+            }
             assert_eq!(
                 fx.snapshot(),
                 before,
@@ -2746,10 +2834,6 @@ mod invariant {
                 ("the stale step's wait", in_step),
                 ("the stale registration's wait", alone),
                 ("the early completion's wait", early),
-                (
-                    "the wait of the stale lease through the holder's handle",
-                    by_holder,
-                ),
             ] {
                 assert_eq!(
                     fx.row(&Key::Wait(correlation)),
