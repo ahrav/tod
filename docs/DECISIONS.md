@@ -397,15 +397,15 @@ read returns exactly the records of its kind whose entries hold the wanted entry
 its rows through the function, and the SQLite adapter fills its index columns from it at every put, so the two
 adapters cannot drift apart on what a read finds.
 
-`event_by_delivery` returns the event whose delivery id equals the argument, source and key, and of two such
-events the one with the least key, since the port holds no uniqueness rule on the delivery id.
-`pending_event_summary` returns a `PendingSummary`: the count of the source's pending events and the least `created_at` among them, both
-from one state, and a count of 0 with no time for a source with none. Its constructor refuses a positive count
-with no time and a count of 0 with one. The two paged reads return the matching records whose key is greater
-than `after`, in key order, at most `limit`; `PageLimit` holds 1 to `PAGE_BOUND`, which equals the transaction
-bound of 64, so no adapter needs a rule for 0 or 65. A page shorter than its limit is the last one, and the
-caller continues by passing the last key it got as `after`, which need not name a record still in the read, so a
-caller that settles each record it reads still pages through the rest.
+`event_by_delivery` returns the event whose delivery id equals the argument, source and key, and of two such events
+the one with the least key, since the port holds no uniqueness rule on the delivery id. `pending_event_summary`
+returns a `PendingSummary`: the count of the source's pending events and the least `created_at` among them, both
+from one state, and a count of 0 with no time for a source with none. Its constructor refuses a positive count with
+no time and a count of 0 with one. The two paged reads return the matching records whose key is greater than
+`after`, in key order, at most `limit`; `PageLimit` holds 1 to `PAGE_BOUND`, which equals the transaction bound of
+64, so no adapter needs a rule for 0 or 65, and `PageLimit::MAX` is a full page. A page shorter than its limit is
+the last one, and the caller continues by passing the last key it got as `after`, which need not name a record
+still in the read, so a caller that settles each record it reads still pages through the rest.
 
 What a read promises. Its answer comes from one committed state that holds every commit completed, on any
 handle, before the read was called. It promises nothing about the caller's later commit: the transaction's
