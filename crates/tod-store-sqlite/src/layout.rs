@@ -79,11 +79,15 @@ pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
 
 /// `holds` compares `main.sqlite_schema`, in `(type, name)` order, with `expected` cell by cell from the commentlint: allow(JUDGE)
 /// engine's bytes as the cursor reaches each row, and stops at the first difference or at a row past the commentlint: allow(JUDGE)
-/// expected count. Each cell keeps its storage class. commentlint: allow(JUDGE)
+/// expected count. Each cell keeps its storage class. The statement's `LIMIT` of one row past the expected commentlint: allow(JUDGE)
+/// count bounds the rows the engine's sort keeps; the engine still scans every catalog row into that sort. commentlint: allow(JUDGE)
 pub(crate) fn holds(connection: &Connection, expected: &[SchemaRow]) -> rusqlite::Result<bool> {
-    let mut statement = connection
-        .prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name")?;
-    let mut rows = statement.query([])?;
+    let mut statement = connection.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
+    )?;
+    // One row past the expected count shows an added object.
+    let limit = i64::try_from(expected.len().saturating_add(1)).unwrap_or(i64::MAX);
+    let mut rows = statement.query([limit])?;
     let mut wanted = expected.iter();
     while let Some(row) = rows.next()? {
         let Some(cells) = wanted.next() else {
