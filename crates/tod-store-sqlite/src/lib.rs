@@ -276,10 +276,11 @@ impl SqliteStore {
     /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the commentlint: allow(JUDGE)
     /// steps still pending. commentlint: allow(JUDGE)
     ///
-    /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where the log commentlint: allow(JUDGE)
-    /// reads absent or empty as the refusal returns: the connection then takes back the caller's setting, and a commentlint: allow(JUDGE)
-    /// caller's setting that skips the close checkpoint or keeps the log leaves the empty log and index beside the commentlint: allow(JUDGE)
-    /// file. commentlint: allow(JUDGE)
+    /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where it has commentlint: allow(JUDGE)
+    /// no attached database and the main file's log reads absent or empty as the refusal returns: the connection commentlint: allow(JUDGE)
+    /// then takes back the caller's setting, and a caller's setting that skips the close checkpoint or keeps the commentlint: allow(JUDGE)
+    /// log leaves the empty log and index beside the file. A connection refused for an attachment keeps the commentlint: allow(JUDGE)
+    /// checkpoint off, so an attached database's log keeps every frame it holds. commentlint: allow(JUDGE)
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
@@ -335,9 +336,11 @@ impl SqliteStore {
     }
 
     /// An admitted handle takes back `keep`, the close checkpoint setting that the connection had before the
-    /// call. A refused connection closes without the checkpoint, except beside a log that reads absent or empty
-    /// as the refusal returns: that log holds no frame for the checkpoint to fold, and the close removes the
-    /// empty log and index that the connection opened.
+    /// call. A refused connection closes without the checkpoint, except where it has no attached database and commentlint: allow(JUDGE)
+    /// the main file's log reads absent or empty as the refusal returns: that log holds no frame for the commentlint: allow(JUDGE)
+    /// checkpoint to fold, and the close removes the empty log and index that the connection opened. The setting commentlint: allow(JUDGE)
+    /// covers every pager of the connection, and the main log's length says nothing of an attached database's commentlint: allow(JUDGE)
+    /// log, so a connection with an attachment keeps the checkpoint off. commentlint: allow(JUDGE)
     fn settle(
         connection: Connection,
         clock: HostClock,
@@ -345,7 +348,8 @@ impl SqliteStore {
         checked: Result<(Meta, Vec<layout::SchemaRow>), OpenError>,
     ) -> Result<Self, OpenError> {
         let empty = |main: &str| !main.is_empty() && log_len(Path::new(main)).is_ok_and(|n| n == 0);
-        let released = (checked.is_ok() || connection.path().is_some_and(empty))
+        let alone = check_attachment(connection.db_name(2)).is_ok();
+        let released = (checked.is_ok() || (alone && connection.path().is_some_and(empty)))
             .then(|| connection.set_db_config(NO_CHECKPOINT, keep));
         let (meta, schema) = checked?;
         released.transpose().map_err(OpenError::engine(HOLD_LOG))?;
