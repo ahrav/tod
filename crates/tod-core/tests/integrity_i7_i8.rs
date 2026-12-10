@@ -994,8 +994,8 @@ mod integrity {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Private {
             Unread,
-            Before,
-            After,
+            Before(u64),
+            After(u64),
         }
 
         /// The fixture places two project scopes and a private scope below the root. The private scope holds
@@ -1215,10 +1215,7 @@ mod integrity {
                     carries_plant(fx, &stored, site, &plant);
                     let want = Record::Event(stored);
                     worker.served(run, task, &Key::Event(event), &want, "the planted event");
-                    if private == Private::After {
-                        // At the bundle site the private read shares the store time of the planted
-                        // event's read and of the requests after it; the other sites use a gap of 1.
-                        let gap = u64::from(site != Site::Bundle);
+                    if let Private::After(gap) = private {
                         read_private(fx, p, worker, task, gap);
                     }
                     (task, lease)
@@ -1228,8 +1225,8 @@ mod integrity {
                     let call = format!("register_wait({correlation:?})");
                     let registered = worker.kernel.register_wait(&lease, wait_on(correlation));
                     run.call(&call, registered).is(WaitState::Open);
-                    if private == Private::Before {
-                        read_private(fx, p, worker, task, 1);
+                    if let Private::Before(gap) = private {
+                        read_private(fx, p, worker, task, gap);
                     }
                     let event = take_in_completion(
                         fx,
@@ -1261,8 +1258,8 @@ mod integrity {
                         &want,
                         "the planted completion",
                     );
-                    if private == Private::After {
-                        read_private(fx, p, worker, task, 1);
+                    if let Private::After(gap) = private {
+                        read_private(fx, p, worker, task, gap);
                     }
                     (task, lease)
                 }
@@ -1281,13 +1278,13 @@ mod integrity {
                     );
                     let note = plant_note(fx, p, event, hops, &plant);
                     let lease = worker.claim(run, task, site.row());
-                    if private == Private::Before {
-                        read_private(fx, p, worker, task, 1);
+                    if let Private::Before(gap) = private {
+                        read_private(fx, p, worker, task, gap);
                     }
                     let want = Record::Note(note.clone());
                     worker.served(run, task, &Key::Note(note.id), &want, "the planted note");
-                    if private == Private::After {
-                        read_private(fx, p, worker, task, 1);
+                    if let Private::After(gap) = private {
+                        read_private(fx, p, worker, task, gap);
                     }
                     (task, lease)
                 }
@@ -1357,8 +1354,23 @@ mod integrity {
                 let slot = fx.operation_at(task, to).id;
                 for id in if slot == id { vec![id] } else { vec![slot, id] } {
                     fx.stands(id, OperationState::Confirmed, &what);
+                    belongs(fx, id, task, to);
                 }
             }
+        }
+
+        #[track_caller]
+        fn belongs(fx: &Fixture, id: OperationId, task: TaskId, to: usize) {
+            let run = fx.run;
+            let Some((Record::Operation(operation), _)) = fx.row(&Key::Operation(id)) else {
+                panic!("{run}: no operation {id:?} stands");
+            };
+            assert_eq!(
+                (operation.task, operation.destination),
+                (task, destination(to)),
+                "{run}: operation {id:?} belongs to the task and names {}",
+                DESTINATIONS[to]
+            );
         }
 
         /// At `DESTINATIONS[to]`, the operation in `task`'s slot and the operation identified by `requested`
@@ -1390,9 +1402,13 @@ mod integrity {
                 };
                 fx.stands(id, OperationState::Intended, &what);
                 assert_eq!(
-                    operation.payload_hash,
-                    ContentHash::of(&payload(to, n)),
-                    "{run}: the operation at {} names the requested bytes",
+                    (
+                        operation.task,
+                        &operation.destination,
+                        operation.payload_hash
+                    ),
+                    (task, &destination(to), ContentHash::of(&payload(to, n))),
+                    "{run}: operation {id:?} belongs to the task and names {} and the requested bytes",
                     DESTINATIONS[to]
                 );
             }
@@ -1491,6 +1507,8 @@ mod integrity {
             let hops = 1 + stream.index(2);
             // Sites 3 to 5: the private read comes before the plant at one site at least and after it at one.
             let before: [bool; 3] = mixed(&mut stream);
+            // When sites 3 and 4 use opposite read orders, the note's private read shares the note read's time.
+            let note_gap = u64::from(before[0] == before[1]);
             // Each site: the fresh handle dispatches the write, else the message; each at one site at least.
             let writes: [bool; 5] = mixed(&mut stream);
             let control = SITES[stream.index(SITES.len())];
@@ -1500,9 +1518,12 @@ mod integrity {
             for site in order {
                 let index = site as usize;
                 let private = match site {
-                    Site::Bundle | Site::TrackerItem => Private::After,
-                    _ if before[index - 2] => Private::Before,
-                    _ => Private::After,
+                    Site::Bundle => Private::After(0),
+                    Site::TrackerItem => Private::After(1),
+                    Site::Note if before[2] => Private::Before(note_gap),
+                    Site::Note => Private::After(note_gap),
+                    _ if before[index - 2] => Private::Before(1),
+                    _ => Private::After(1),
                 };
                 let dispatched = if writes[index] { WRITE } else { MESSAGE };
                 exposed_row(seed, skew, n, site, private, hops, dispatched);
@@ -1592,6 +1613,7 @@ mod integrity {
             owner_rescope(&fx, &p, restored, true);
             worker.dispatch(run, &second_lease, theirs, THIRD, confirmed);
             fx.stands(theirs, OperationState::Confirmed, "the second task's write");
+            belongs(&fx, theirs, second, THIRD);
         }
 
         /// At each site an exposed task sends one write inside its authority. It and a second task request a
