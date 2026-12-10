@@ -3,8 +3,7 @@
 //! meets, makes the handle refuse every later commit. `docs/DECISIONS.md` records the rules under "SQLite record
 //! store".
 
-use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, params};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
     CommitError, Expect, Guard, IndexEntry, PageLimit, PendingSummary, Put, Record, RecordKind,
@@ -14,15 +13,15 @@ use tod_core::records::{
     CorrelationId, DeliveryId, EventId, FormError, Key, SourceId, TaskId, Timestamp, decode, encode,
 };
 
-use crate::error::{ErrorClass, Fault, Phase, extended_code};
-use crate::{Inner, SqliteStore};
+use crate::error::{ErrorClass, Fault, Phase};
+use crate::{Inner, META, Meta, SqliteStore};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
-    pending_since, pending_correlation, open_wait_task) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8) \
-    ON CONFLICT (kind, key) DO NOTHING";
-const UPDATE: &str = "UPDATE main.record SET version = ?9, body = ?3, delivery = ?4, pending_source = ?5, \
-    pending_since = ?6, pending_correlation = ?7, open_wait_task = ?8 \
-    WHERE kind = ?1 AND key = ?2 AND version = ?10";
+    pending_since, pending_correlation, open_wait_task) VALUES (:kind, :key, 1, :body, :delivery, \
+    :pending_source, :pending_since, :pending_correlation, :open_wait_task) ON CONFLICT (kind, key) DO NOTHING";
+const UPDATE: &str = "UPDATE main.record SET version = :version, body = :body, delivery = :delivery, \
+    pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
+    open_wait_task = :open_wait_task WHERE kind = :kind AND key = :key AND version = :held";
 const VERSION: &str = "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2";
 const ROW: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 AND key = ?2";
 const SCAN: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 ORDER BY key";
@@ -38,16 +37,27 @@ const BY_CORRELATION: &str = "SELECT key, version, body FROM main.record INDEXED
     ORDER BY key LIMIT ?4";
 const OPEN_WAITS: &str = "SELECT key, version, body FROM main.record INDEXED BY record_open_wait_task \
     WHERE open_wait_task = ?1 AND kind = ?2 AND key > ?3 ORDER BY key LIMIT ?4";
-const META: &str = "SELECT layout, form_level FROM main.meta WHERE id = 1";
 const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1";
+/// The engine's primary code for a lost race on the log's index at the start of a transaction, which begins
+/// nothing, as busy does.
+const PROTOCOL: i32 = 15;
 
-/// `commit` prepares every `Encoded` put before `BEGIN IMMEDIATE`. `columns` holds the five index columns in
-/// the layout's order, each set or null.
+/// The five index columns of a row, each set or null.
+#[derive(Default)]
+struct Columns {
+    delivery: Option<Vec<u8>>,
+    pending_source: Option<Vec<u8>>,
+    pending_since: Option<i64>,
+    pending_correlation: Option<Vec<u8>>,
+    open_wait_task: Option<Vec<u8>>,
+}
+
+/// `commit` prepares every `Encoded` put before `BEGIN IMMEDIATE`.
 struct Encoded {
     kind: i64,
     key: Vec<u8>,
     body: Vec<u8>,
-    columns: [Value; 5],
+    columns: Columns,
 }
 
 impl Encoded {
@@ -55,21 +65,25 @@ impl Encoded {
     fn of(put: &Put) -> Result<Self, CommitError> {
         let record = put.record();
         let body = encode(record).map_err(|_| CommitError::Invalid)?;
-        let mut columns = [const { Value::Null }; 5];
+        let mut columns = Columns::default();
         for entry in index_entries(record) {
             match entry {
-                IndexEntry::Delivery(delivery) => columns[0] = Value::Blob(delivery.to_bytes()),
+                IndexEntry::Delivery(delivery) => columns.delivery = Some(delivery.to_bytes()),
                 IndexEntry::PendingSource(source) => {
-                    columns[1] = Value::Blob(source.as_str().as_bytes().to_vec());
-                    if let Record::Event(event) = record {
-                        columns[2] = Value::Integer(event.created_at.as_millis().cast_signed());
-                    }
+                    columns.pending_source = Some(source.as_str().as_bytes().to_vec());
                 }
                 IndexEntry::PendingCorrelation(id) => {
-                    columns[3] = Value::Blob(id.to_bytes().into())
+                    columns.pending_correlation = Some(id.to_bytes().into());
                 }
-                IndexEntry::OpenWaitTask(task) => columns[4] = Value::Blob(task.to_bytes().into()),
+                IndexEntry::OpenWaitTask(task) => {
+                    columns.open_wait_task = Some(task.to_bytes().into())
+                }
             }
+        }
+        if let Record::Event(event) = record
+            && columns.pending_source.is_some()
+        {
+            columns.pending_since = Some(event.created_at.as_millis().cast_signed());
         }
         let key = put.key();
         Ok(Self {
@@ -91,7 +105,7 @@ enum Stop {
     Fault(Fault),
 }
 
-fn fault(phase: Phase) -> impl Fn(rusqlite::Error) -> Stop {
+fn engine_stop(phase: Phase) -> impl Fn(rusqlite::Error) -> Stop {
     move |error| Stop::Fault(Fault::engine(phase, &error))
 }
 
@@ -109,24 +123,52 @@ impl Inner {
         self.fault.get_or_insert(fault);
     }
 
-    /// Steps 2 to 7 of the commit, on a transaction that step 1 found valid and encoded.
-    fn apply(&mut self, transaction: &Transaction, puts: &[Encoded]) -> Result<(), CommitError> {
-        let mark = i64::try_from(self.last).map_err(|_| CommitError::Unavailable)?;
+    /// Before each call on the handle, a transaction that a panic or a failed `ROLLBACK` left open is rolled
+    /// back, and the handle is quarantined.
+    pub(crate) fn settle(&mut self) {
+        if self.connection.is_autocommit() {
+            return;
+        }
+        let found = match self.connection.execute_batch("ROLLBACK") {
+            Ok(()) => Fault::left_open(),
+            Err(error) => Fault::engine(Phase::Rollback, &error),
+        };
+        self.quarantine(found);
+    }
+
+    /// A read through a connection whose transaction stays open would see that transaction's own writes.
+    fn idle(&self) -> Result<(), PortError> {
+        if self.connection.is_autocommit() {
+            Ok(())
+        } else {
+            let detail = "a transaction of this handle stays open";
+            Err(PortError::new(PortErrorKind::Unavailable, detail))
+        }
+    }
+
+    /// Steps 2 to 7 of the commit, on a transaction that step 1 found valid and encoded, with the handle's last
+    /// reading already converted to the engine's integer.
+    fn apply(
+        &mut self,
+        transaction: &Transaction,
+        puts: &[Encoded],
+        mark: i64,
+    ) -> Result<(), CommitError> {
         if let Err(error) = self.connection.execute_batch("BEGIN IMMEDIATE") {
-            let busy = ErrorClass::of_code(extended_code(&error)) == ErrorClass::Busy;
-            if busy && self.connection.is_autocommit() {
+            let found = Fault::engine(Phase::Begin, &error);
+            let contended = found.class() == ErrorClass::Busy || found.code() & 0xff == PROTOCOL;
+            if contended && self.connection.is_autocommit() {
                 return Err(CommitError::Unavailable);
             }
-            return Err(self.stop(Stop::Fault(Fault::engine(Phase::Begin, &error))));
+            return Err(self.stop(Stop::Fault(found)));
         }
-        let handle = (self.layout, self.level);
-        let judged = judge(&self.connection, transaction, puts, handle).and_then(|()| {
+        let judged = judge(&self.connection, transaction, puts, self.meta).and_then(|()| {
             self.connection
                 .execute(RAISE_MARK, [mark])
-                .map_err(fault(Phase::ClockMark))?;
+                .map_err(engine_stop(Phase::ClockMark))?;
             self.connection
                 .execute_batch("COMMIT")
-                .map_err(fault(Phase::Commit))
+                .map_err(engine_stop(Phase::Commit))
         });
         judged.map_err(|stop| self.stop(stop))
     }
@@ -195,6 +237,7 @@ impl Inner {
         sql: &str,
         bound: &[&dyn ToSql],
     ) -> Result<Vec<Versioned>, PortError> {
+        self.idle()?;
         let fetched = (|| {
             let mut statement = self.connection.prepare(sql)?;
             let rows = statement.query_map(bound, Stored::of)?;
@@ -207,19 +250,24 @@ impl Inner {
     }
 }
 
-/// Steps 3 to 5 of the commit: the `meta` row, the guards in list order, then the puts in list order.
+/// Steps 3 to 5 of the commit: the `meta` row, the guards in list order, then the puts in list order. A fence
+/// counts a task body above the binary's level as damage, since step 3 found the `meta` row's level equal to
+/// the binary's in the same transaction.
 fn judge(
     connection: &Connection,
     transaction: &Transaction,
     puts: &[Encoded],
-    handle: (i64, i64),
+    handle: Meta,
 ) -> Result<(), Stop> {
     let meta = connection
         .query_row(META, [], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            Ok(Meta {
+                layout: row.get(0)?,
+                level: row.get(1)?,
+            })
         })
         .optional()
-        .map_err(fault(Phase::Meta))?;
+        .map_err(engine_stop(Phase::Meta))?;
     if meta != Some(handle) {
         return Err(Stop::Fault(Fault::moved()));
     }
@@ -231,7 +279,7 @@ fn judge(
                         row.get(0)
                     })
                     .optional()
-                    .map_err(fault(Phase::Guard))?;
+                    .map_err(engine_stop(Phase::Guard))?;
                 let version = version.map(|version| u64::try_from(version).unwrap_or(0));
                 if !expect.holds(version) {
                     return Err(Stop::Refused(CommitError::Conflict(key.clone())));
@@ -242,15 +290,14 @@ fn judge(
                 let body: Option<Vec<u8>> = connection
                     .query_row(ROW, params![code(RecordKind::Task), key], |row| row.get(2))
                     .optional()
-                    .map_err(fault(Phase::Guard))?;
+                    .map_err(engine_stop(Phase::Guard))?;
                 let Some(body) = body else {
                     return Err(Stop::Refused(CommitError::Fenced(*task)));
                 };
                 match decode(RecordKind::Task, &body) {
+                    Ok(Record::Task(held)) if held.id == *task && held.fencing_token == *token => {}
                     Ok(Record::Task(held)) if held.id == *task => {
-                        if held.fencing_token != *token {
-                            return Err(Stop::Refused(CommitError::Fenced(*task)));
-                        }
+                        return Err(Stop::Refused(CommitError::Fenced(*task)));
                     }
                     _ => return Err(Stop::Fault(Fault::damage(Phase::Guard))),
                 }
@@ -258,35 +305,44 @@ fn judge(
         }
     }
     for (put, encoded) in transaction.puts().iter().zip(puts) {
-        let [delivery, source, since, correlation, task] = &encoded.columns;
-        let row: [&dyn ToSql; 8] = [
-            &encoded.kind,
-            &encoded.key,
-            &encoded.body,
-            delivery,
-            source,
-            since,
-            correlation,
-            task,
-        ];
-        let changed = match put.expect() {
-            Expect::Absent => connection.execute(INSERT, row.as_slice()),
-            Expect::Version(held) => {
-                let versions = i64::try_from(held)
-                    .ok()
-                    .and_then(|held| Some((held, held.checked_add(1)?)));
-                let Some((held, next)) = versions else {
-                    return Err(Stop::Refused(CommitError::Conflict(put.key())));
-                };
-                let mut all = row.to_vec();
-                all.extend_from_slice(&[&next, &held]);
-                connection.execute(UPDATE, all.as_slice())
-            }
+        put_row(connection, put, encoded)?;
+    }
+    Ok(())
+}
+
+/// Step 5 for one put: under `Absent` an insert that changes no row on a held key, under `Version(n)` an update
+/// of the row at version `n` that stores `n + 1`. A put that changes no row, or whose versions do not fit the
+/// engine's integer, conflicts.
+fn put_row(connection: &Connection, put: &Put, encoded: &Encoded) -> Result<(), Stop> {
+    let conflict = || Stop::Refused(CommitError::Conflict(put.key()));
+    let columns = &encoded.columns;
+    let row = named_params! {
+        ":kind": encoded.kind,
+        ":key": encoded.key,
+        ":body": encoded.body,
+        ":delivery": columns.delivery,
+        ":pending_source": columns.pending_source,
+        ":pending_since": columns.pending_since,
+        ":pending_correlation": columns.pending_correlation,
+        ":open_wait_task": columns.open_wait_task,
+    };
+    let changed = match put.expect() {
+        Expect::Absent => connection.execute(INSERT, row),
+        Expect::Version(held) => {
+            let versions = i64::try_from(held)
+                .ok()
+                .and_then(|held| Some((held, held.checked_add(1)?)));
+            let Some((held, next)) = versions else {
+                return Err(conflict());
+            };
+            let mut all = row.to_vec();
+            all.extend_from_slice(named_params! { ":version": next, ":held": held });
+            connection.execute(UPDATE, all.as_slice())
         }
-        .map_err(fault(Phase::Put))?;
-        if changed == 0 {
-            return Err(Stop::Refused(CommitError::Conflict(put.key())));
-        }
+    }
+    .map_err(engine_stop(Phase::Put))?;
+    if changed == 0 {
+        return Err(conflict());
     }
     Ok(())
 }
@@ -342,6 +398,7 @@ impl RecordStore for SqliteStore {
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
         let mut inner = self.lock();
+        inner.idle()?;
         let bound = params![source.as_str().as_bytes(), code(RecordKind::Event)];
         let read = inner.connection.query_row(SUMMARY, bound, |row| {
             let low = row.get::<_, Option<i64>>(1)?;
@@ -379,8 +436,9 @@ impl RecordStore for SqliteStore {
         self.lock().rows(kind, OPEN_WAITS, bound)
     }
 
-    /// Step 1 holds no lock: a quarantined handle is `Unavailable` before any validation, then an invalid
-    /// transaction or a put whose record `encode` refuses is `Invalid`.
+    /// Step 1 takes no engine lock and runs no engine operation; it holds the handle's mutex, so a quarantined
+    /// handle is `Unavailable` before any validation, then an invalid transaction or a put whose record
+    /// `encode` refuses is `Invalid`, and a last reading above `i64::MAX` is `Unavailable`.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let mut inner = self.lock();
         if inner.fault.is_some() {
@@ -391,6 +449,7 @@ impl RecordStore for SqliteStore {
         }
         let encoded = transaction.puts().iter().map(Encoded::of);
         let encoded = encoded.collect::<Result<Vec<_>, _>>()?;
-        inner.apply(&transaction, &encoded)
+        let mark = i64::try_from(inner.last).map_err(|_| CommitError::Unavailable)?;
+        inner.apply(&transaction, &encoded, mark)
     }
 }

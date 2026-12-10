@@ -10,49 +10,20 @@ mod steps;
 mod acceptance {
     mod p1 {
         mod store_refuses_malformed_quarantines_writer {
-            use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-            use std::io::Write;
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+            use std::fs::{self, Permissions};
+            use std::os::unix::fs::PermissionsExt;
             use std::path::{Path, PathBuf};
             use std::sync::Arc;
 
             use rusqlite::Connection;
             use tod_store_sqlite::{FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
 
+            use crate::harness::{Draws, owner_dir, owner_file, seed};
+
             const TOD_APPLICATION_ID: i64 = 0x546F_6452;
             const NOT_A_DATABASE: i32 = 26;
             const CORRUPT: i32 = 11;
             const FIRST_CORRUPT_CUT: usize = 24;
-
-            fn seed() -> u64 {
-                match std::env::var("TOD_SEED") {
-                    Err(std::env::VarError::NotPresent) => 0,
-                    Ok(text) => text.parse().expect("TOD_SEED must be a decimal u64"),
-                    Err(error) => panic!("TOD_SEED is unreadable: {error}"),
-                }
-            }
-
-            /// SplitMix64.
-            struct Draws(u64);
-
-            impl Draws {
-                fn next(&mut self) -> u64 {
-                    self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                    let mut z = self.0;
-                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                    z ^ (z >> 31)
-                }
-
-                fn within(&mut self, low: u64, high: u64) -> u64 {
-                    low + self.next() % (high - low + 1)
-                }
-
-                fn size(&mut self, low: usize, high: usize) -> usize {
-                    let value = self.within(low as u64, high as u64);
-                    usize::try_from(value).expect("a fixture length fits usize")
-                }
-            }
 
             struct Schedule {
                 one_byte: u8,
@@ -93,26 +64,6 @@ mod acceptance {
 
             fn clock() -> HostClock {
                 Arc::new(system_clock)
-            }
-
-            fn owner_dir(dir: &Path) {
-                DirBuilder::new()
-                    .mode(0o700)
-                    .create(dir)
-                    .expect("make an owner-only directory");
-                fs::set_permissions(dir, Permissions::from_mode(0o700)).expect("set 0700");
-            }
-
-            fn owner_file(path: &Path, bytes: &[u8]) {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(path)
-                    .expect("create an owner-only file");
-                file.write_all(bytes).expect("write the fixture's bytes");
-                file.set_permissions(Permissions::from_mode(0o600))
-                    .expect("set 0600");
             }
 
             fn store_of(dir: &Path, bytes: &[u8]) {

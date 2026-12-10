@@ -2,13 +2,21 @@
 //! standard output, a pipe the parent owns, and blocks by reading its standard input to the end, so it dies with
 //! its parent. Every wait of the parent has a fixed deadline.
 
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child as Process, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use tod_core::records::Timestamp;
+use tod_store_sqlite::HostClock;
 
 const ROLE: &str = "TOD_ACCEPTANCE_ROLE";
 /// Every protocol line holds this token; the test harness may print the child's test name before it on the
@@ -45,9 +53,60 @@ impl Draws {
         low + self.next() % (high - low + 1)
     }
 
+    pub fn size(&mut self, low: usize, high: usize) -> usize {
+        let value = self.within(low as u64, high as u64);
+        usize::try_from(value).expect("a fixture length fits usize")
+    }
+
     pub fn below(&mut self, high: usize) -> usize {
         usize::try_from(self.next() % high as u64).expect("a draw below a usize fits usize")
     }
+}
+
+/// A host clock that starts at `start` and advances one millisecond per reading.
+pub fn stepped(start: u64) -> HostClock {
+    let next = Arc::new(AtomicU64::new(start));
+    Arc::new(move || Timestamp::from_millis(next.fetch_add(1, Ordering::Relaxed)))
+}
+
+pub fn fixed(millis: u64) -> HostClock {
+    Arc::new(move || Timestamp::from_millis(millis))
+}
+
+/// Installs a progress handler of period 1 on `connection`, so the returned counter counts every engine
+/// operation the connection runs.
+pub fn count_operations(connection: &mut Connection) -> Arc<AtomicU64> {
+    let operations = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&operations);
+    let count = move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    connection
+        .progress_handler(1, Some(count))
+        .expect("install the progress handler");
+    operations
+}
+
+pub fn owner_dir(dir: &Path) {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .expect("make an owner-only directory");
+    fs::set_permissions(dir, Permissions::from_mode(0o700)).expect("set 0700");
+}
+
+pub fn owner_file(path: &Path, bytes: &[u8]) {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("create an owner-only file");
+    file.write_all(bytes).expect("write the fixture's bytes");
+    file.set_permissions(Permissions::from_mode(0o600))
+        .expect("set 0600");
+    file.sync_all().expect("sync the fixture's file");
 }
 
 /// One directory for each case and seed, under `CARGO_TARGET_TMPDIR`.
@@ -58,12 +117,12 @@ pub fn case_path(case: &str, seed: u64) -> PathBuf {
 /// `case_dir` discards any previous contents for the same case and seed.
 pub fn case_dir(case: &str, seed: u64) -> PathBuf {
     let dir = case_path(case, seed);
-    match std::fs::remove_dir_all(&dir) {
+    match fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("remove the case directory: {error}"),
     }
-    std::fs::create_dir(&dir).expect("make the case directory");
+    fs::create_dir(&dir).expect("make the case directory");
     dir
 }
 
@@ -134,8 +193,8 @@ impl Child {
         }
     }
 
-    /// `kill` requires that signal 9 ended the child, then reads its pipe to the end.
-    pub fn kill(mut self, site: &str) {
+    /// `kill` requires that signal 9 ended the child, reads its pipe to the end, and returns 1 for the kill.
+    pub fn kill(mut self, site: &str) -> usize {
         self.process.kill().expect("signal the child");
         let status = self.wait(site);
         assert_eq!(
@@ -144,6 +203,7 @@ impl Child {
             "signal 9 ended the child at {site}"
         );
         self.drain();
+        1
     }
 
     pub fn finish(mut self, site: &str) {
@@ -159,6 +219,16 @@ impl Child {
     fn drain(&mut self) {
         if let Some(reader) = self.reader.take() {
             reader.join().expect("the pipe's reader ends");
+        }
+    }
+}
+
+/// A parent that fails between a child's start and its kill still ends the child.
+impl Drop for Child {
+    fn drop(&mut self) {
+        if let Ok(None) = self.process.try_wait() {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
         }
     }
 }

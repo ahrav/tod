@@ -1,9 +1,10 @@
 mod conformance {
     mod record_store {
         use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         use std::sync::{Arc, Barrier};
         use std::thread;
+        use std::time::{Duration, Instant};
 
         use rusqlite::Connection;
         use tod_core::ports::record_store::{
@@ -15,6 +16,8 @@ mod conformance {
         };
         use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
+        /// The writer's wait for the scanner, the same for every run.
+        const DEADLINE: Duration = Duration::from_secs(20);
         /// The extended code of a commit that the engine's commit hook refused.
         const COMMIT_HOOK: i32 = 531;
 
@@ -149,6 +152,8 @@ mod conformance {
             std::fs::remove_dir_all(&dir).expect("remove the store");
         }
 
+        /// The writer waits after each batch until two more scans have finished, so scans run while batches
+        /// commit and between them, and some scan reads a part of the batches.
         fn overlap(handles: &[Arc<SqliteStore>; 2]) {
             const BATCHES: u128 = 24;
             let first = 1 << 20;
@@ -156,8 +161,11 @@ mod conformance {
                 .map(|n| subject(first + n).key())
                 .collect();
             let writer = Arc::clone(&handles[0]);
-            let done = Arc::new(AtomicBool::new(false));
-            let finished = Arc::clone(&done);
+            let (done, scans) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let (finished, scanned) = (Arc::clone(&done), Arc::clone(&scans));
             let commits = thread::spawn(move || {
                 for batch in 0..BATCHES {
                     let records = (0..BATCH).map(|n| subject(first + batch * BATCH + n));
@@ -165,6 +173,11 @@ mod conformance {
                         transaction.put(record, Expect::Absent)
                     });
                     writer.commit(transaction).expect("a batch lands");
+                    let (after, end) = (scanned.load(Ordering::SeqCst), Instant::now() + DEADLINE);
+                    while scanned.load(Ordering::SeqCst) < after + 2 {
+                        assert!(Instant::now() < end, "the scanner keeps scanning");
+                        thread::yield_now();
+                    }
                 }
                 finished.store(true, Ordering::SeqCst);
             });
@@ -173,17 +186,19 @@ mod conformance {
                     .filter(|row| keys.contains(&row.record().key()))
                     .count()
             };
-            let mut scans = 0;
-            while !done.load(Ordering::SeqCst) || scans == 0 {
+            let mut partial = 0;
+            while !done.load(Ordering::SeqCst) {
                 let count = ours(handles[1].scan(RecordKind::Subject).expect("a scan"));
                 assert_eq!(
                     count % BATCH as usize,
                     0,
                     "a scan holds whole batches: {count}"
                 );
-                scans += 1;
+                partial += usize::from(count > 0 && count < keys.len());
+                scans.fetch_add(1, Ordering::SeqCst);
             }
             commits.join().expect("the writer ends");
+            assert!(partial > 0, "some scan read a part of the batches");
             let count = ours(handles[1].scan(RecordKind::Subject).expect("a scan"));
             assert_eq!(count, keys.len(), "every batch landed");
         }

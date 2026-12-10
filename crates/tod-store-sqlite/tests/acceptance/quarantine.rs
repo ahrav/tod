@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{
     CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
@@ -480,9 +481,12 @@ fn damaged_page(case: &Path, seed: u64, refusals: u64, pick: usize) {
     damage_a_leaf(&mut model, pick);
     drop(SqliteStore::open(&model.dir, clock()).expect("open passes beside a damaged page"));
     let (reader, _) = Probe::open(&model.dir, |_| {});
-    let scan = reader.scan(RecordKind::Subject);
-    assert!(
-        scan.is_err(),
+    let scan = reader
+        .scan(RecordKind::Subject)
+        .map_err(|error| error.kind());
+    assert_eq!(
+        scan,
+        Err(PortErrorKind::Unavailable),
         "the scan that touches the page returns no record"
     );
     let fault = reader
@@ -621,10 +625,49 @@ fn undecodable_task(case: &Path, seed: u64) {
         store.get(&key).is_err(),
         "get of the damaged task returns an error"
     );
-    let other = SqliteStore::open(&model.dir, clock()).expect("a second handle");
-    assert!(
-        other.get(&key).is_err(),
-        "get of the damaged task returns an error on another handle"
+    let (other, probe) = Probe::open(&model.dir, |_| {});
+    read_damage(&other, &probe, &key, &mut model);
+    // A row that holds another row's body: the decoded record's key differs from the row's key.
+    let records = model.fresh(2);
+    let writer = SqliteStore::open(&model.dir, clock()).expect("a handle");
+    model.commit(&writer, &records, Expect::Absent);
+    drop(writer);
+    let (moved, held) = (records[0].key(), records[1].key());
+    let connection = Connection::open(model.dir.join(FILE_NAME)).expect("the case's connection");
+    let sql = "UPDATE record SET body = (SELECT body FROM record WHERE kind = 7 AND key = ?1) \
+               WHERE kind = 7 AND key = ?2";
+    let copied = connection.execute(sql, rusqlite::params![held.to_bytes(), moved.to_bytes()]);
+    assert_eq!(copied, Ok(1), "the case copies one body onto another row");
+    drop(connection);
+    let (reader, probe) = Probe::open(&model.dir, |_| {});
+    read_damage(&reader, &probe, &moved, &mut model);
+}
+
+/// A read of a damaged row returns `Unavailable` and quarantines the handle that read it: its next commit
+/// runs no engine operation.
+fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model) {
+    let read = store.get(key).map_err(|error| error.kind());
+    assert_eq!(
+        read,
+        Err(PortErrorKind::Unavailable),
+        "a read of a damaged row"
+    );
+    let fault = store
+        .fault()
+        .expect("damage on the read path quarantines the handle");
+    let found = (fault.phase(), fault.class(), fault.code());
+    assert_eq!(found, (Phase::Read, ErrorClass::Corrupt, 0), "{fault}");
+    probe.operations.store(0, Ordering::Relaxed);
+    let next = store.commit(put_all(&model.fresh(1), Expect::Absent));
+    assert_eq!(
+        next,
+        Err(CommitError::Unavailable),
+        "the reader's next commit is refused"
+    );
+    assert_eq!(
+        probe.operations.load(Ordering::Relaxed),
+        0,
+        "with no engine operation"
     );
 }
 

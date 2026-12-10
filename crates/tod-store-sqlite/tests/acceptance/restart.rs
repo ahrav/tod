@@ -2,15 +2,14 @@
 //! after 10 N, open and answer `get` and the four indexed reads with equal results and equal counts of engine
 //! operations, within a slack of 64.
 
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use std::sync::atomic::Ordering;
 
 use rusqlite::Connection;
 use tod_core::ports::record_store::{
-    Expect, PageLimit, Record, RecordKind, RecordStore, Transaction, Versioned,
+    Expect, PageLimit, PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
     CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
@@ -22,8 +21,9 @@ use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
 use crate::harness::{self, Draws};
 
 const CASE: &str = "restart_cost_bounded";
-/// N: the commits of store A's history. Store B takes 9 N more.
-const HISTORY: usize = 200;
+/// N: the commits of store A's history. Store B takes 9 N more. The lead's ruling of 2026-12-10 sets N to 100
+/// from the measured commit rate, so the acceptance binary meets its bound of 5 seconds.
+const HISTORY: usize = 100;
 /// Each history commit holds this many records: handled events and settled waits.
 const HISTORY_RECORDS: usize = 30;
 const SLACK: u64 = 64;
@@ -116,8 +116,7 @@ impl Fixture {
 }
 
 fn stepped() -> HostClock {
-    let next = Arc::new(AtomicU64::new(AT + 1_000_000));
-    Arc::new(move || Timestamp::from_millis(next.fetch_add(1, Ordering::Relaxed)))
+    harness::stepped(AT + 1_000_000)
 }
 
 fn commit_history(dir: &Path, fixture: &mut Fixture, commits: usize) {
@@ -131,25 +130,14 @@ fn commit_history(dir: &Path, fixture: &mut Fixture, commits: usize) {
 
 /// Copies a closed store's file into a new owner-only directory.
 fn copy_store(from: &Path, to: &Path) {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(to)
-        .expect("make the copy's directory");
-    fs::set_permissions(to, Permissions::from_mode(0o700)).expect("set 0700");
-    let bytes = fs::read(from.join(FILE_NAME)).expect("read the closed store file");
     let names: Vec<_> = fs::read_dir(from)
         .expect("list the store")
         .map(|entry| entry.expect("an entry").file_name())
         .collect();
     assert_eq!(names, [FILE_NAME], "a closed store holds its file alone");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(to.join(FILE_NAME))
-        .expect("create the copy");
-    std::io::Write::write_all(&mut file, &bytes).expect("write the copy");
-    file.sync_all().expect("sync the copy");
+    harness::owner_dir(to);
+    let bytes = fs::read(from.join(FILE_NAME)).expect("read the closed store file");
+    harness::owner_file(&to.join(FILE_NAME), &bytes);
 }
 
 /// What one store answers, with the engine operations each answer cost: the open, `get` and the four indexed
@@ -159,7 +147,7 @@ struct Costed {
     answers: (
         Option<Versioned>,
         Option<Versioned>,
-        String,
+        PendingSummary,
         Vec<Versioned>,
         Vec<Versioned>,
     ),
@@ -169,15 +157,7 @@ struct Costed {
 
 fn measure(dir: &Path, fixture: &Fixture, current: &Event) -> Costed {
     let mut connection = Connection::open(dir.join(FILE_NAME)).expect("the case's connection");
-    let operations = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&operations);
-    let count = move || {
-        counter.fetch_add(1, Ordering::Relaxed);
-        false
-    };
-    connection
-        .progress_handler(1, Some(count))
-        .expect("install the progress handler");
+    let operations = harness::count_operations(&mut connection);
     let mut costs = [0; 6];
     let mut cost = |index: usize| costs[index] = operations.swap(0, Ordering::Relaxed);
     let store = SqliteStore::from_connection(connection, stepped()).expect("open the store");
@@ -208,7 +188,7 @@ fn measure(dir: &Path, fixture: &Fixture, current: &Event) -> Costed {
     assert!(!scanned.is_empty(), "the control scan reads the events");
     let scan = operations.swap(0, Ordering::Relaxed);
     Costed {
-        answers: (task, delivery, format!("{summary:?}"), events, waits),
+        answers: (task, delivery, summary, events, waits),
         costs,
         scan,
     }
@@ -240,12 +220,12 @@ pub fn case() {
         .map(|n| fixture.event(EventStatus::Pending, 500 - n))
         .collect();
     let open: Vec<Wait> = (0..3).map(|_| fixture.wait(WaitState::Open)).collect();
-    let mut state = Transaction::new().put(Record::Task(task), Expect::Absent);
+    let mut state = Transaction::new().put(Record::Task(task.clone()), Expect::Absent);
     for record in current
         .iter()
         .cloned()
         .map(Record::Event)
-        .chain(open.into_iter().map(Record::Wait))
+        .chain(open.iter().cloned().map(Record::Wait))
     {
         state = state.put(record, Expect::Absent);
     }
@@ -264,10 +244,26 @@ pub fn case() {
         measure(&b, &fixture, &current[1]),
     );
     assert_eq!(short.answers, long.answers, "both stores answer alike");
+    let row = |record: Record| Some(Versioned::new(record, 1));
+    let rows = |records: Vec<Record>| -> Vec<Versioned> {
+        let mut rows: Vec<Versioned> = records
+            .into_iter()
+            .map(|record| Versioned::new(record, 1))
+            .collect();
+        rows.sort_by_key(|row| row.record().key());
+        rows
+    };
+    let oldest = current.iter().map(|event| event.created_at).min();
+    let expected = (
+        row(Record::Task(task)),
+        row(Record::Event(current[1].clone())),
+        PendingSummary::new(current.len(), oldest).expect("a count with a time"),
+        rows(current.iter().cloned().map(Record::Event).collect()),
+        rows(open.into_iter().map(Record::Wait).collect()),
+    );
     assert_eq!(
-        short.answers.3.len(),
-        3,
-        "the correlation read finds the pending events alone"
+        short.answers, expected,
+        "the stores answer the current state"
     );
     for (index, (a, b)) in short.costs.iter().zip(long.costs).enumerate() {
         assert!(

@@ -21,9 +21,9 @@ use tod_core::records::{
     SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp,
     TraceEntry, TraceId, TraceKind, Trigger, Wait, WorkerId,
 };
-use tod_store_sqlite::{FILE_NAME, HostClock, OpenError, Phase, SqliteStore};
+use tod_store_sqlite::{FILE_NAME, OpenError, Phase, SqliteStore};
 
-use crate::harness::{self, Child, Draws};
+use crate::harness::{self, Child, Draws, fixed};
 
 const CASE: &str = "step_commits_with_resume_state";
 const TEST: &str = "acceptance::p1::step_commits_with_resume_state::kills_at_three_sites";
@@ -488,10 +488,6 @@ impl Snapshot {
     }
 }
 
-fn fixed(millis: u64) -> HostClock {
-    Arc::new(move || Timestamp::from_millis(millis))
-}
-
 fn pass_dir(case: &Path, site: u8) -> PathBuf {
     case.join(format!("site-{site}"))
 }
@@ -509,9 +505,7 @@ fn child(role: &str, seed: u64) -> ! {
     let plan = Plan::draw(seed);
     let dir = pass_dir(&harness::case_path(CASE, seed), site);
     let start = WRITER_CLOCK + 10_000 * u64::try_from(planned).expect("a small step");
-    let next = Arc::new(AtomicU64::new(start));
-    let clock: HostClock =
-        Arc::new(move || Timestamp::from_millis(next.fetch_add(1, Ordering::Relaxed)));
+    let clock = harness::stepped(start);
     if !dir.exists() {
         drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the pass's store"));
     }
@@ -586,8 +580,9 @@ struct Heard {
 }
 
 impl Heard {
-    /// Reads lines until the site, checking each acknowledgement and refusal on the way.
-    fn until_site(&mut self, child: &Child, site: u8, planned: usize) {
+    /// Reads lines until the site, checking each acknowledgement and refusal on the way, and returns 1 for the
+    /// site reached.
+    fn until_site(&mut self, child: &Child, site: u8, planned: usize) -> usize {
         let name = format!("site {site} of step {planned}");
         loop {
             let line = child.line(&name);
@@ -614,7 +609,7 @@ impl Heard {
                     assert_eq!(fired, "0", "a refused commit fires no commit hook ({name})");
                     self.refused.push(stale.to_owned());
                 }
-                ["site", reached] if reached == site.to_string() => return,
+                ["site", reached] if reached == site.to_string() => return 1,
                 _ => panic!("the child reached {name}, not {line:?}"),
             }
         }
@@ -623,7 +618,8 @@ impl Heard {
 
 /// After a kill the parent opens without create, compares the whole store with its model after `applied`
 /// steps, reads `now` from the stored mark alone, and finds the same state at a second open.
-fn check(dir: &Path, plan: &Plan, applied: usize, heard: &Heard, name: &str) {
+/// It returns the opens it made and the whole-store comparisons that passed.
+fn check(dir: &Path, plan: &Plan, applied: usize, heard: &Heard, name: &str) -> [usize; 2] {
     let store = SqliteStore::open(dir, fixed(READER_CLOCK)).expect("open the store without create");
     let state = Snapshot::read(&store, plan);
     let model = Snapshot::of_model(&plan.model(applied), plan);
@@ -644,6 +640,7 @@ fn check(dir: &Path, plan: &Plan, applied: usize, heard: &Heard, name: &str) {
         state,
         "a second open after {name} reads the same state"
     );
+    [2, 2]
 }
 
 pub fn case() {
@@ -660,11 +657,9 @@ pub fn case() {
         let mut heard = Heard::default();
         for planned in 1..=steps {
             let child = Child::spawn(TEST, &format!("step {site} {planned}"), seed);
-            heard.until_site(&child, site, planned);
-            reached += 1;
+            reached += heard.until_site(&child, site, planned);
             let name = format!("site {site} of step {planned}");
-            child.kill(&name);
-            killed += 1;
+            killed += child.kill(&name);
             let acked = heard.acked.expect("commit 0 is acknowledged");
             let expected = if site == 1 { planned - 1 } else { planned };
             let in_flight = usize::from(site == 2);
@@ -673,11 +668,11 @@ pub fn case() {
                 expected,
                 "the acknowledged steps at {name}"
             );
-            check(&dir, &plan, acked + in_flight, &heard, &name);
+            let [opens, compared] = check(&dir, &plan, acked + in_flight, &heard, &name);
             // The check found the commit in flight applied, so the next kill's model holds it.
             heard.acked = Some(acked + in_flight);
-            reopened += 1;
-            checked += 1;
+            reopened += opens / 2;
+            checked += compared / 2;
         }
         heard.refused.sort();
         assert_eq!(
@@ -686,6 +681,10 @@ pub fn case() {
             "both stale commits ran in the pass of site {site}"
         );
     }
+    assert!(
+        (4..=8).contains(&steps),
+        "a schedule holds 4 to 8 steps: {steps}"
+    );
     let planned = SITES.len() * steps;
     assert_eq!(
         [reached, killed, reopened, checked],
@@ -764,8 +763,11 @@ fn newer_tag(dir: &Path, plan: &Plan) {
         detail.contains("level 2") && detail.contains("binary's 1"),
         "both numbers: {detail}"
     );
-    assert!(
-        store.scan(RecordKind::Subject).is_err(),
+    assert_eq!(
+        store
+            .scan(RecordKind::Subject)
+            .map_err(|error| error.kind()),
+        Err(PortErrorKind::Refused),
         "a scan of the kind fails whole"
     );
     assert_eq!(store.fault(), None, "a newer tag quarantines nothing");

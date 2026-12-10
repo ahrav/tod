@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, TransactionState};
 
 use super::{
-    ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, SqliteStore, admit, check, layout,
-    migrate, open_file, system_clock, transaction,
+    ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, Phase, SqliteStore, admit, check,
+    layout, migrate, open_file, system_clock, transaction,
 };
 
 const SECOND_STEP: &str = "ALTER TABLE record ADD COLUMN later BLOB;
@@ -581,5 +581,188 @@ fn a_reading_past_the_engine_integer_begins_nothing() {
     assert!(inner.connection.is_autocommit());
     drop(inner);
     drop(store);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+/// The summary reads `pending_since` as an unsigned time across the signed boundary: 0, `i64::MAX`, 2^63 and
+/// `u64::MAX`, each the least of the source's pending times in turn.
+#[test]
+fn the_summary_takes_the_least_unsigned_time() {
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{
+        CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind, ScopeId,
+        SourceId, Timestamp,
+    };
+    let dir = fresh("unsigned-summary");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+    let source = SourceId::new("boundary").expect("a valid source");
+    let event = |draw: u128, millis: u64| {
+        let id = EventId::mint(at, draw).expect("an id time inside the id range");
+        let key = DeliveryKey::new(&format!("key-{draw}")).expect("a valid key");
+        let kind = EventKind::new("report").expect("a valid label");
+        let delivery = DeliveryId::new(source.clone(), key);
+        let created = Timestamp::from_millis(millis);
+        Record::Event(Event::new(
+            id,
+            delivery,
+            kind,
+            ContentHash::of(b"p"),
+            scope,
+            CompartmentId::of(scope),
+            created,
+        ))
+    };
+    let times = [u64::MAX, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0];
+    for (draw, millis) in (1..).zip(times) {
+        let transaction = Transaction::new().put(event(draw, millis), Expect::Absent);
+        store.commit(transaction).expect("a pending event lands");
+        let summary = store
+            .pending_event_summary(&source)
+            .expect("the summary answers");
+        let count = usize::try_from(draw).expect("a small count");
+        assert_eq!(
+            (summary.count(), summary.oldest()),
+            (count, Some(Timestamp::from_millis(millis)))
+        );
+    }
+    drop(store);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+fn fixed(millis: u64) -> HostClock {
+    Arc::new(move || tod_core::records::Timestamp::from_millis(millis))
+}
+
+fn mark(dir: &std::path::Path) -> i64 {
+    connect(dir)
+        .query_row("SELECT clock_mark FROM meta WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read the clock mark")
+}
+
+/// A commit only raises the clock mark: a handle whose last reading is below the stored mark leaves it as it
+/// stands.
+#[test]
+fn a_commit_with_an_older_reading_keeps_the_mark() {
+    use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+    use tod_core::records::Timestamp;
+    let dir = fresh("older-reading");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let behind = SqliteStore::open(&dir, fixed(5_000)).expect("a handle behind");
+    let ahead = SqliteStore::open(&dir, fixed(10_000)).expect("a handle ahead");
+    assert_eq!(behind.now(), Ok(Timestamp::from_millis(5_000)));
+    assert_eq!(ahead.now(), Ok(Timestamp::from_millis(10_000)));
+    let put = |draw| Transaction::new().put(subject(draw), Expect::Absent);
+    ahead.commit(put(1)).expect("the handle ahead commits");
+    assert_eq!(mark(&dir), 10_000);
+    behind.commit(put(2)).expect("the handle behind commits");
+    assert_eq!(mark(&dir), 10_000, "the older reading leaves the mark");
+    let reader = SqliteStore::open(&dir, fixed(1)).expect("a reader");
+    assert_eq!(reader.now(), Ok(Timestamp::from_millis(10_000)));
+    drop((behind, ahead, reader));
+    remove(dir.parent().expect("the test's directory"));
+}
+
+/// A handle open across a removal of the `meta` row, a change of its layout or a raise of its form level is
+/// quarantined at its next commit with the phase `Meta`, and the commit applies nothing.
+#[test]
+fn a_moved_meta_row_quarantines_an_open_handle() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    let edits = [
+        "DELETE FROM meta",
+        "UPDATE meta SET layout = 2",
+        "UPDATE meta SET form_level = 2",
+    ];
+    for (draw, edit) in (1..).zip(edits) {
+        let dir = fresh("moved-meta");
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        let store = SqliteStore::open(&dir, clock()).expect("open");
+        connect(&dir)
+            .execute_batch(edit)
+            .expect("edit the meta row");
+        let transaction = Transaction::new().put(subject(draw), Expect::Absent);
+        assert_eq!(
+            store.commit(transaction),
+            Err(CommitError::Unavailable),
+            "{edit}"
+        );
+        let fault = store.fault().expect("the moved row quarantines the handle");
+        assert_eq!(
+            (fault.phase(), fault.class(), fault.code()),
+            (Phase::Meta, ErrorClass::Other, 0),
+            "{edit}"
+        );
+        assert_eq!(
+            store.get(&subject(draw).key()),
+            Ok(None),
+            "{edit}: the commit applies nothing"
+        );
+        drop(store);
+        remove(dir.parent().expect("the test's directory"));
+    }
+}
+
+/// An engine error at `BEGIN IMMEDIATE` of a class other than busy quarantines the handle with the phase
+/// `Begin`: a connection set to `query_only` refuses to start a write transaction.
+#[test]
+fn a_refused_begin_quarantines_the_handle() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    let dir = fresh("refused-begin");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    store
+        .lock()
+        .connection
+        .execute_batch("PRAGMA query_only = 1")
+        .expect("set query_only");
+    let transaction = Transaction::new().put(subject(1), Expect::Absent);
+    assert_eq!(store.commit(transaction), Err(CommitError::Unavailable));
+    let fault = store
+        .fault()
+        .expect("the refused begin quarantines the handle");
+    assert_eq!(fault.phase(), Phase::Begin, "{fault}");
+    assert!(store.lock().connection.is_autocommit());
+    drop(store);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+/// A transaction left open on the handle's connection, as a panic between `BEGIN` and its end leaves it, is
+/// rolled back at the handle's next call, which quarantines the handle and frees the write lock.
+#[test]
+fn a_transaction_left_open_is_rolled_back_at_the_next_call() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    let dir = fresh("left-open");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    {
+        let inner = store.inner.lock().expect("lock");
+        inner
+            .connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("begin");
+        inner
+            .connection
+            .execute_batch("UPDATE meta SET clock_mark = 99")
+            .expect("write");
+    }
+    assert_eq!(store.get(&subject(1).key()), Ok(None), "the read answers");
+    let fault = store
+        .fault()
+        .expect("the open transaction quarantines the handle");
+    assert_eq!(
+        (fault.phase(), fault.class(), fault.code()),
+        (Phase::Rollback, ErrorClass::Other, 0)
+    );
+    assert_eq!(mark(&dir), 0, "the open transaction rolled back");
+    let other = SqliteStore::open(&dir, clock()).expect("a second handle");
+    let transaction = Transaction::new().put(subject(1), Expect::Absent);
+    assert_eq!(
+        other.commit(transaction.clone()),
+        Ok(()),
+        "the write lock is free"
+    );
+    assert_eq!(store.commit(transaction), Err(CommitError::Unavailable));
+    drop((store, other));
     remove(dir.parent().expect("the test's directory"));
 }

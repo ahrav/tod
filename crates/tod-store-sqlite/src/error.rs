@@ -213,7 +213,7 @@ pub enum Phase {
     ClockMark,
     /// `COMMIT` failed; whether the transaction applied is unknown to the handle.
     Commit,
-    /// `ROLLBACK` after a refused guard or put failed.
+    /// `ROLLBACK` after a refused guard or put failed, or a transaction stood open at the handle's next call.
     Rollback,
     /// A read met the engine's corruption error, a body that does not decode or a row whose key differs.
     Read,
@@ -262,6 +262,16 @@ impl Fault {
         }
     }
 
+    /// A transaction that a panic or a failed `ROLLBACK` left open, found and rolled back at the handle's next
+    /// call.
+    pub(crate) const fn left_open() -> Self {
+        Self {
+            phase: Phase::Rollback,
+            class: ErrorClass::Other,
+            code: 0,
+        }
+    }
+
     /// A `meta` row that another process moved to another layout or form level, or removed.
     pub(crate) const fn moved() -> Self {
         Self {
@@ -271,11 +281,13 @@ impl Fault {
         }
     }
 
+    /// The step of the commit or the read that met the fault.
     #[must_use]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
+    /// The class of the engine's error, or `Corrupt` for stored bytes that do not decode.
     #[must_use]
     pub const fn class(&self) -> ErrorClass {
         self.class

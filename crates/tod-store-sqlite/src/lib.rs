@@ -65,12 +65,20 @@ struct Inner {
     connection: Connection,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// The layout number and the form level the handle's checks found; a commit requires the `meta` row to
-    /// hold both.
-    layout: i64,
-    level: i64,
+    /// A commit requires the `meta` row to hold what the handle's checks found.
+    meta: Meta,
     fault: Option<Fault>,
 }
+
+/// The layout number and the form level of a store's `meta` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Meta {
+    layout: i64,
+    level: i64,
+}
+
+/// `check` and every commit read the `meta` row with this statement.
+const META: &str = "SELECT layout, form_level FROM main.meta WHERE id = 1";
 
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -137,18 +145,16 @@ impl SqliteStore {
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        let level = layout::FORM_LEVEL;
         sync_dir(dir, "sync the store directory")?;
         sync_dir(
             dir.parent().unwrap_or(dir),
             "sync the store directory's parent",
         )?;
-        Ok(Self::new(
-            connection,
-            clock,
-            layout::number(layout::STEPS),
-            level,
-        ))
+        let meta = Meta {
+            layout: layout::number(layout::STEPS),
+            level: layout::FORM_LEVEL,
+        };
+        Ok(Self::new(connection, clock, meta))
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
@@ -262,16 +268,16 @@ impl SqliteStore {
         if current < steps.len() {
             migrate(&connection, steps)?;
         }
-        Ok(Self::new(connection, clock, layout::number(steps), level))
+        let layout = layout::number(steps);
+        Ok(Self::new(connection, clock, Meta { layout, level }))
     }
 
-    fn new(connection: Connection, clock: HostClock, layout: i64, level: i64) -> Self {
+    fn new(connection: Connection, clock: HostClock, meta: Meta) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 connection,
                 last: 0,
-                layout,
-                level,
+                meta,
                 fault: None,
             }),
             clock,
@@ -279,7 +285,9 @@ impl SqliteStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.settle();
+        inner
     }
 
     /// The store's time: the greatest of the host clock, this handle's last reading and the `meta` row's
@@ -354,15 +362,11 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, i64), OpenEr
         return Err(OpenError::Schema);
     }
     let meta = connection
-        .query_row(
-            "SELECT layout, form_level FROM main.meta WHERE id = 1",
-            [],
-            |row| {
-                let layout =
-                    matches!(row.get_ref(0)?, ValueRef::Integer(layout) if layout == user_version);
-                Ok(layout.then_some(row.get::<_, i64>(1)?))
-            },
-        )
+        .query_row(META, [], |row| {
+            let layout =
+                matches!(row.get_ref(0)?, ValueRef::Integer(layout) if layout == user_version);
+            Ok(layout.then_some(row.get::<_, i64>(1)?))
+        })
         .optional()
         .map_err(OpenError::engine("read the meta row"))?;
     let Some(Some(level)) = meta else {

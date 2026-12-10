@@ -1125,8 +1125,9 @@ alone; no code of `src/` reads an environment variable at run time.
 
 ### One contract transaction is one SQL transaction
 
-`SqliteStore` implements `RecordStore`, and `commit(transaction)` runs these steps in order. Step 1 holds no lock
-and runs no engine operation: a quarantined handle returns `Unavailable`; then an invalid transaction (over 64
+`SqliteStore` implements `RecordStore`, and `commit(transaction)` runs these steps in order. Step 1 takes no
+engine lock and runs no engine operation, under the handle's own mutex: a quarantined handle returns
+`Unavailable`; then an invalid transaction (over 64
 entries, two puts on one key, a check on a key the same transaction puts) or a put whose record `encode` refuses
 (a `schema_version` other than `SchemaVersion::INITIAL`, or a body longer than `MAX_BODY_LEN`) returns
 `Invalid`; then each put's body and its five index columns are built, and the handle's last clock reading is
@@ -1144,12 +1145,12 @@ older reading never lowers the mark. Step 7 is `COMMIT`. The puts and the mark s
 | 1 | The handle is quarantined | `Unavailable` | quarantined; no engine operation ran |
 | 1 | The transaction is invalid, or `encode` refuses a put | `Invalid` | usable; no lock was taken |
 | 1 | The last clock reading does not fit a signed 64-bit value | `Unavailable` | usable; nothing began |
-| 2 | Busy at `BEGIN IMMEDIATE` after the timeout | `Unavailable` | usable; `fault()` is none |
+| 2 | Busy at `BEGIN IMMEDIATE` after the timeout, or the engine's lost race on the log's index (primary code 15), with no transaction begun | `Unavailable` | usable; `fault()` is none |
 | 2 | Any other engine error at `BEGIN IMMEDIATE` | `Unavailable` | quarantined |
 | 3 | The `meta` row is missing, or its layout or form level differs from the handle's | `Unavailable` | quarantined |
 | 4 | A check fails | `Conflict(key)` | usable |
 | 4 | A fence finds no task row or another token | `Fenced(task)` | usable |
-| 4 | A fence finds a task body that does not decode | `Unavailable` | quarantined |
+| 4 | A fence finds a task body that does not decode, also one above the binary's level | `Unavailable` | quarantined |
 | 5 | A put changes no row, or its expected version or the next one does not fit the engine's integer | `Conflict(key)` | usable |
 | 3 to 6 | Any engine error (full, I/O, corruption, constraint, other) | `Unavailable` | quarantined |
 | 7 | `COMMIT` returns an error | `Unavailable` | quarantined; whether it applied is unknown to the handle |
@@ -1157,7 +1158,12 @@ older reading never lowers the mark. Step 7 is `COMMIT`. The puts and the mark s
 
 A refused guard or put rolls the transaction back; a `ROLLBACK` that fails there quarantines the handle with the
 phase `rollback`. When `commit` returns, with any result, the handle's connection holds no transaction and no
-active statement, which a unit test checks for each judged result. A version above `i64::MAX` matches no stored
+active statement, which a unit test checks for each judged result. Where a panic between `BEGIN` and its end, or
+a failed `ROLLBACK`, leaves a transaction open, the handle's next call rolls it back and quarantines the handle
+with the phase `rollback`, which frees the write lock for other handles; a read refuses with `Unavailable` while
+the transaction still stands, since it would see that transaction's own writes. A fence counts a task body above
+the binary's level as damage, unlike a read: step 3 found the `meta` row's level equal to the binary's in the
+same transaction, so such a body disagrees with its own store. A version above `i64::MAX` matches no stored
 row, so an expected version that does not fit is a conflict at its turn, as the in-memory adapter answers; the
 store never reaches a version that large. The guards are read after `BEGIN IMMEDIATE`, under the write lock, so
 two handles that each check the key the other puts cannot both apply; the conformance case
@@ -1189,11 +1195,15 @@ delivery id's stored form, the source's text, and the 16 bytes of the correlatio
 `pending_since` holds a `created_at` that fits a signed 64-bit value as itself and a later one as its
 two's-complement value, since the column is `INTEGER` in a `STRICT` table. The summary therefore reads
 `min(CASE WHEN pending_since >= 0 THEN pending_since END)` and `min(pending_since)` in its one statement and
-takes the first where it is set, which is the least time compared as an unsigned value. This narrows the
-specification's resolved question, which made a `pending_since` past `i64::MAX` a commit `Unavailable`: the
-second suite function of the indexed reads stores pending events at 2^63 ms and more and compares their times
-as unsigned values, and the adapter passes that suite. Every real time is stored as itself. The ruling is asked
-of the campaign's lead.
+takes the first where it is set, which is the least time compared as an unsigned value. By the lead's ruling
+of 2026-12-10 this replaces, for `pending_since` alone, the specification's resolved question that made a
+`pending_since` past `i64::MAX` a commit `Unavailable`: the second suite function of the indexed reads stores
+pending events at 2^63 ms and more and compares their times as unsigned values, every adapter of the port passes
+that suite, and two adapters that differ on a value the port's types allow would be the difference the suite
+rules out. Every real time is stored as itself. The summary is the one statement that orders or bounds by
+`pending_since`, and a unit test reads it at the boundary: times of 0, `i64::MAX`, 2^63 and `u64::MAX`. The
+handle's clock mark keeps the resolved question's rule: a last reading above `i64::MAX` makes the commit
+`Unavailable` before `BEGIN`, so a store on a real clock writes no such time by itself.
 
 ### What a read returns
 
@@ -1293,13 +1303,15 @@ changed no page, and never for a read transaction or for `from_connection`'s che
 the commit record is in the log and before `COMMIT` returns, so a kill there leaves the commit applied; and the
 autocommit states of the rollback rule hold as listed there.
 
-`restart_cost_bounded` takes N of 200 history commits of 30 records each (handled events and settled waits of
-the current state's source, correlation id and task, with ids minted in rising time order) for store A, and
-store B starts as a copy of store A's closed file and takes 9 N further commits. The opening and each of `get`
-and the four indexed reads cost the same count of engine operations on both stores within 64, and one scan of
-the event kind costs more than 640 operations more on B. On the aarch64 host one such commit takes about 3.6 ms
-in a debug build, most of it the log's sync (a 4 KiB write with its sync takes 1.9 ms on that disk), so the
-case takes about 8 seconds, above the 5-second bound for the acceptance binary; the lead is asked to rule.
+`restart_cost_bounded` takes N history commits of 30 records each (handled events and settled waits of the
+current state's source, correlation id and task, with ids minted in rising time order) for store A, and store B
+starts as a copy of store A's closed file and takes 9 N further commits. The opening and each of `get` and the
+four indexed reads cost the same count of engine operations on both stores within 64, and one scan of the event
+kind costs at least 640 operations more on B. N is a measurement that replaces the specification's figure of
+200: on the aarch64 host one such commit takes about 3.6 ms in a debug build at `synchronous=FULL`, most of it
+the log's sync (a 4 KiB write with its sync takes 1.9 ms on that disk), so N of 200 took the case to about 8
+seconds against the 5-second bound of the acceptance binary. By the lead's ruling of 2026-12-10 N is 100; the
+store's sync mode stays as it ships, and the case adds no knob of its own.
 
 ## Measures
 

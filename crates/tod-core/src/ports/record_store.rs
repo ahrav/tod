@@ -486,6 +486,7 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
     }
 }
 
+#[cfg(test)]
 fn schema_version(record: &Record) -> SchemaVersion {
     match record {
         Record::Scope(record) => record.schema_version,
@@ -724,10 +725,7 @@ fn judge(
     if !transaction.is_valid() {
         return Err(CommitError::Invalid);
     }
-    let known = |put: &Put| schema_version(&put.record) == SchemaVersion::INITIAL;
-    if !transaction.puts.iter().all(known) {
-        return Err(CommitError::Invalid);
-    }
+    // `encode` refuses a `schema_version` other than `SchemaVersion::INITIAL` and a body past `MAX_BODY_LEN`.
     if !transaction
         .puts
         .iter()
@@ -3670,17 +3668,17 @@ fn unknown_schema_version_is_invalid(store: &dyn RecordStore, mint: &mut Mint) {
     }
 }
 
-/// A note whose stored body is `len` bytes long, `len` near `MAX_BODY_LEN`: subjects fill all but the last 140
-/// bytes or a little more, and one cursor key of 137 bytes or a little more, whose length varint takes two
-/// bytes, fills the rest.
-fn note_of_len(mint: &mut Mint, len: usize) -> Record {
+/// A note whose stored body is exactly `MAX_BODY_LEN` bytes long: subjects fill all but the last 140 bytes or a
+/// little more, and one cursor key of 137 bytes or a little more, whose length varint takes two bytes, fills the
+/// rest.
+fn longest_note(mint: &mut Mint) -> Note {
+    let len = MAX_BODY_LEN;
     let id = NoteId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
     let body = ContentHash::of(b"conformance");
     let mut note = Note::new(id, body, mint.scope, mint.compartment, mint.at);
     let length = |note: &Note| match encode(&Record::Note(note.clone())) {
         Ok(bytes) => bytes.len(),
-        Err(FormError::TooLarge) => MAX_BODY_LEN + 1,
-        Err(other) => panic!("a note encodes: {other:?}"),
+        Err(other) => panic!("a note below the bound encodes: {other:?}"),
     };
     let subject = mint.subject().id;
     let empty = length(&note);
@@ -3698,17 +3696,35 @@ fn note_of_len(mint: &mut Mint, len: usize) -> Record {
     let fill = Mint::long("c", rest - 3, SourceId::new);
     note.sources.push(Key::SourceCursor(fill));
     assert_eq!(length(&note), len, "the note's body has the wanted length");
-    Record::Note(note)
+    note
 }
 
 /// A body of exactly `MAX_BODY_LEN` bytes lands and reads back whole; a transaction that holds one a byte longer
 /// is `Invalid` and applies none of its puts.
 fn body_at_the_bound_lands(store: &dyn RecordStore, mint: &mut Mint) {
-    let longest = note_of_len(mint, MAX_BODY_LEN);
+    let note = longest_note(mint);
+    let longest = Record::Note(note.clone());
     let rule = "a record whose body is MAX_BODY_LEN bytes lands and reads back whole";
     lands(store, put(&longest, Expect::Absent), rule);
     holds(store, &longest, 1, rule);
-    let over = note_of_len(mint, MAX_BODY_LEN + 1);
+    // One more byte in the cursor key's text, whose length varint keeps its two bytes, and a fresh id of the
+    // same width make the body exactly one byte longer.
+    let mut longer = note;
+    longer.id = NoteId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let Some(Key::SourceCursor(text)) = longer.sources.pop() else {
+        panic!("the longest note ends with a cursor key");
+    };
+    let text = format!("{}c", text.as_str());
+    assert!(
+        text.len() < 1 << 14,
+        "the text's length varint keeps two bytes"
+    );
+    longer
+        .sources
+        .push(Key::SourceCursor(Mint::label(&text, SourceId::new)));
+    let over = Record::Note(longer);
+    let rule = "a body a byte past MAX_BODY_LEN is TooLarge";
+    assert_eq!(encode(&over), Err(FormError::TooLarge), "{rule}");
     let fresh = Record::Task(mint.task());
     let rule = "a transaction that holds a body a byte past MAX_BODY_LEN is invalid";
     refused(store, put_all([&fresh, &over]), CommitError::Invalid, rule);
