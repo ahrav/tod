@@ -22,7 +22,8 @@ pub const TRANSACTION_BOUND: usize = 64;
 
 /// A commit that returns `Ok(())` on one handle is visible to every later read and commit on every handle of the
 /// same store. Readings of `now` that do not overlap never decrease, across handles too. A store that outlives
-/// its process returns `Ok(())` only once the whole commit survives a restart of that store.
+/// its process makes a commit visible to any read or later commit judgment, and returns `Ok(())` for it, only
+/// once the whole commit survives a restart of that store.
 pub trait RecordStore: Send + Sync {
     /// The store clock returns nondecreasing timestamps. The kernel uses that clock for every timestamp it
     /// stores.
@@ -309,8 +310,9 @@ pub enum CommitError {
     /// [`Transaction::is_valid`] returned `false`.
     Invalid,
     /// The store could not take the commit, or lost the answer to a commit that may have applied, so the
-    /// outcome can be unknown. [`InMemoryRecordStore`] leaves every record unchanged when it returns
-    /// `Unavailable`.
+    /// outcome can be unknown. A later read shows the current state and names no attempt that wrote it, and a
+    /// read that lacks the puts does not prove they never land. [`InMemoryRecordStore`] leaves every record
+    /// unchanged when it returns `Unavailable`.
     Unavailable,
 }
 
@@ -512,13 +514,21 @@ fn judge(
 /// passes a fresh `run` for each call and keeps other writers clear of those keys. It runs on one thread.
 /// Every key it mints is unused when the call starts. Its lapsed-lease case tests a deadline in the past on a
 /// store clock above 0. It asserts every rule twice, the second time with the two handles exchanged. Each of
-/// the two passes stores more than 1,000 subjects and reads them back through one scan.
+/// the two passes stores more than 1,000 subjects and reads them back through one scan. Each reading of `now` it
+/// takes, the one its keys are minted from included, is compared with the reading before it, so a clock that
+/// goes back at any point between two of them fails the suite. It runs on every store clock: past the last
+/// millisecond an id holds, its ids carry that millisecond and its records keep the store's reading.
 pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
     let mut mint = Mint::new(store.now().expect("now answers"), run);
+    let mut last = mint.at;
     for (store, other) in [(store, other), (other, store)] {
         let opening = (
             store.now().expect("now answers"),
             other.now().expect("now answers"),
+        );
+        assert!(
+            last <= opening.0,
+            "now never goes back between the suite's passes"
         );
         let probed = empty_reads(store, &mut mint);
         put_under_absent(store, probed);
@@ -531,12 +541,18 @@ pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
         scan_returns_one_kind_in_key_order(store, &mut mint);
         two_handles_share_records(store, other, &mut mint);
         invalid_transaction_is_refused(store, &mut mint);
-        now_never_goes_back(store, other, opening);
+        last = now_never_goes_back(store, other, opening);
     }
 }
 
+/// The last millisecond a minted id holds.
+const LAST_ID_MILLI: u64 = (1 << 48) - 1;
+
+/// `at` is the store's reading, which every fixture stores as its time. `ids` is the time the fixture ids carry:
+/// `at`, or the last millisecond an id holds when `at` lies past it, so the suite runs on every store clock.
 struct Mint {
     at: Timestamp,
+    ids: Timestamp,
     run: u64,
     draws: u16,
     scope: ScopeId,
@@ -545,10 +561,12 @@ struct Mint {
 
 impl Mint {
     fn new(at: Timestamp, run: u64) -> Self {
+        let ids = at.min(Timestamp::from_millis(LAST_ID_MILLI));
         let scope =
-            ScopeId::mint(at, u128::from(run) << 16).expect("a store time inside the id range");
+            ScopeId::mint(ids, u128::from(run) << 16).expect("an id time inside the id range");
         Self {
             at,
+            ids,
             run,
             draws: 0,
             scope,
@@ -588,8 +606,8 @@ impl Mint {
 
     fn evidence(&mut self) -> Vec<EvidenceRef> {
         let (event, trace) = (
-            EventId::mint(self.at, self.draw()).expect("a store time inside the id range"),
-            TraceId::mint(self.at, self.draw()).expect("a store time inside the id range"),
+            EventId::mint(self.ids, self.draw()).expect("an id time inside the id range"),
+            TraceId::mint(self.ids, self.draw()).expect("an id time inside the id range"),
         );
         vec![
             EvidenceRef::Trace(trace),
@@ -608,7 +626,7 @@ impl Mint {
     /// each end, a line break and, in the statement, a NUL expose trimming and a text cut at a control
     /// character.
     fn record(&mut self, kind: RecordKind, full: bool) -> Record {
-        let at = self.at;
+        let (at, ids) = (self.at, self.ids);
         let (scope, compartment) = if full {
             let (own, other) = (self.fresh_scope().id, self.fresh_scope().id);
             (own, CompartmentId::of(other))
@@ -647,8 +665,8 @@ impl Mint {
                     event.status = EventStatus::Handled;
                     event.task = Some(self.task().id);
                     event.correlation_id = Some(
-                        CorrelationId::mint(at, self.draw())
-                            .expect("a store time inside the id range"),
+                        CorrelationId::mint(ids, self.draw())
+                            .expect("an id time inside the id range"),
                     );
                 }
                 Record::Event(event)
@@ -660,7 +678,7 @@ impl Mint {
                     task.serves = Serves::Finding(self.subject().id);
                     task.parent_task = Some(self.task().id);
                     task.lease_holder = Some(
-                        WorkerId::mint(at, self.draw()).expect("a store time inside the id range"),
+                        WorkerId::mint(ids, self.draw()).expect("an id time inside the id range"),
                     );
                     let deadline = Timestamp::from_millis(at.as_millis().saturating_add(9));
                     task.lease_expires_at = Some(deadline);
@@ -671,7 +689,7 @@ impl Mint {
             }
             RecordKind::Wait => {
                 let id =
-                    CorrelationId::mint(at, self.draw()).expect("a store time inside the id range");
+                    CorrelationId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let (trigger, cancel) = (Trigger::CompletionEvent, CancelRule::WithTask);
                 let task = self.task().id;
                 let mut wait = Wait::new(id, task, trigger, at, cancel, scope, compartment, at);
@@ -704,8 +722,8 @@ impl Mint {
             }
             RecordKind::TraceEntry => {
                 let (id, run) = (
-                    TraceId::mint(at, self.draw()).expect("a store time inside the id range"),
-                    RunId::mint(at, self.draw()).expect("a store time inside the id range"),
+                    TraceId::mint(ids, self.draw()).expect("an id time inside the id range"),
+                    RunId::mint(ids, self.draw()).expect("an id time inside the id range"),
                 );
                 let trace_kind = Self::label("conformance", TraceKind::new);
                 let payload = PayloadRef::Stored(ContentHash::of(b"conformance"));
@@ -754,7 +772,7 @@ impl Mint {
             RecordKind::Link => {
                 let (from, to) = (self.subject().id, self.subject().id);
                 let link_kind = Self::label("conformance", LinkKind::new);
-                let id = LinkId::mint(at, self.draw()).expect("a store time inside the id range");
+                let id = LinkId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let origin = Origin::Extractor;
                 let mut link = Link::new(id, from, to, link_kind, origin, scope, compartment, at);
                 if full {
@@ -768,7 +786,7 @@ impl Mint {
             }
             RecordKind::Claim => {
                 let (id, subject) = (
-                    ClaimId::mint(at, self.draw()).expect("a store time inside the id range"),
+                    ClaimId::mint(ids, self.draw()).expect("an id time inside the id range"),
                     self.subject().id,
                 );
                 let statement = if full {
@@ -776,7 +794,7 @@ impl Mint {
                 } else {
                     Self::label("conformance", Statement::new)
                 };
-                let run = RunId::mint(at, self.draw()).expect("a store time inside the id range");
+                let run = RunId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let mut claim =
                     Claim::new(id, subject, statement, run, full, scope, compartment, at);
                 if full {
@@ -803,7 +821,7 @@ impl Mint {
                 Record::SourceCursor(cursor)
             }
             RecordKind::Note => {
-                let id = NoteId::mint(at, self.draw()).expect("a store time inside the id range");
+                let id = NoteId::mint(ids, self.draw()).expect("an id time inside the id range");
                 let mut note =
                     Note::new(id, ContentHash::of(b"conformance"), scope, compartment, at);
                 if full {
@@ -820,25 +838,25 @@ impl Mint {
     }
 
     fn fresh_scope(&mut self) -> Scope {
-        let id = ScopeId::mint(self.at, self.draw()).expect("a store time inside the id range");
+        let id = ScopeId::mint(self.ids, self.draw()).expect("an id time inside the id range");
         let budget = Budget::capped_at(Cost::from_billionths(0));
         let own = CompartmentId::of(id);
         Scope::new(id, Authority::empty(), budget, own, self.at)
     }
 
     fn task(&mut self) -> Task {
-        let id = TaskId::mint(self.at, self.draw()).expect("a store time inside the id range");
+        let id = TaskId::mint(self.ids, self.draw()).expect("an id time inside the id range");
         Task::new(id, Serves::Goal, self.scope, self.compartment, self.at)
     }
 
     fn subject(&mut self) -> Subject {
-        let id = SubjectId::mint(self.at, self.draw()).expect("a store time inside the id range");
+        let id = SubjectId::mint(self.ids, self.draw()).expect("an id time inside the id range");
         let kind = SubjectKind::new("finding").expect("a valid label");
         Subject::new(id, kind, self.scope, self.compartment, self.at)
     }
 
     fn event(&mut self) -> Event {
-        let id = EventId::mint(self.at, self.draw()).expect("a store time inside the id range");
+        let id = EventId::mint(self.ids, self.draw()).expect("an id time inside the id range");
         let source = Self::label("conformance", SourceId::new);
         let key = DeliveryKey::new(&self.text()).expect("a valid key");
         let kind = Self::label("conformance", EventKind::new);
@@ -851,29 +869,29 @@ impl Mint {
     fn twins(&mut self) -> (Task, Subject) {
         let (mut task, mut subject) = (self.task(), self.subject());
         let draw = self.draw();
-        task.id = TaskId::mint(self.at, draw).expect("a store time inside the id range");
-        subject.id = SubjectId::mint(self.at, draw).expect("a store time inside the id range");
+        task.id = TaskId::mint(self.ids, draw).expect("an id time inside the id range");
+        subject.id = SubjectId::mint(self.ids, draw).expect("an id time inside the id range");
         (task, subject)
     }
 
     fn siblings(&mut self) -> Vec<Record> {
-        let (at, draw) = (self.at, self.draw());
+        let (ids, draw) = (self.ids, self.draw());
         let kinds = RecordKind::ALL.into_iter();
         kinds
             .filter_map(|kind| {
                 let mut record = self.record(kind, false);
                 match &mut record {
-                    Record::Scope(record) => record.id = ScopeId::mint(at, draw)?,
-                    Record::Event(record) => record.id = EventId::mint(at, draw)?,
-                    Record::Task(record) => record.id = TaskId::mint(at, draw)?,
+                    Record::Scope(record) => record.id = ScopeId::mint(ids, draw)?,
+                    Record::Event(record) => record.id = EventId::mint(ids, draw)?,
+                    Record::Task(record) => record.id = TaskId::mint(ids, draw)?,
                     Record::Wait(record) => {
-                        record.correlation_id = CorrelationId::mint(at, draw)?;
+                        record.correlation_id = CorrelationId::mint(ids, draw)?;
                     }
-                    Record::TraceEntry(record) => record.id = TraceId::mint(at, draw)?,
-                    Record::Subject(record) => record.id = SubjectId::mint(at, draw)?,
-                    Record::Link(record) => record.id = LinkId::mint(at, draw)?,
-                    Record::Claim(record) => record.id = ClaimId::mint(at, draw)?,
-                    Record::Note(record) => record.id = NoteId::mint(at, draw)?,
+                    Record::TraceEntry(record) => record.id = TraceId::mint(ids, draw)?,
+                    Record::Subject(record) => record.id = SubjectId::mint(ids, draw)?,
+                    Record::Link(record) => record.id = LinkId::mint(ids, draw)?,
+                    Record::Claim(record) => record.id = ClaimId::mint(ids, draw)?,
+                    Record::Note(record) => record.id = NoteId::mint(ids, draw)?,
                     Record::Operation(_) | Record::SourceCursor(_) => return None,
                 }
                 Some(record)
@@ -1610,7 +1628,7 @@ fn fence_passes_the_current_token_only(
 ) {
     let mut task = mint.task();
     task.lease_holder =
-        Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
+        Some(WorkerId::mint(mint.ids, mint.draw()).expect("an id time inside the id range"));
     task.lease_expires_at = Some(Timestamp::from_millis(0));
     task.state = TaskState::Running;
     let id = task.id;
@@ -1709,13 +1727,13 @@ fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
 fn unfenced_put_replaces_a_lease(store: &dyn RecordStore, mint: &mut Mint, deadline: u64) {
     let mut task = mint.task();
     task.lease_holder =
-        Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
+        Some(WorkerId::mint(mint.ids, mint.draw()).expect("an id time inside the id range"));
     task.lease_expires_at = Some(Timestamp::from_millis(deadline));
     task.state = TaskState::Running;
     put_new(store, &with_token(&task, 6));
     let mut taken = task.clone();
     taken.lease_holder =
-        Some(WorkerId::mint(mint.at, mint.draw()).expect("a store time inside the id range"));
+        Some(WorkerId::mint(mint.ids, mint.draw()).expect("an id time inside the id range"));
     taken.lease_expires_at = Some(Timestamp::from_millis(deadline ^ 1));
     let lowered = with_token(&taken, 1);
     let beside = Record::Subject(mint.subject());
@@ -1886,7 +1904,7 @@ fn now_never_goes_back(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
     opening: (Timestamp, Timestamp),
-) {
+) -> Timestamp {
     let first = store.now().expect("now answers");
     let second = store.now().expect("now answers");
     let third = other.now().expect("now answers");
@@ -1899,6 +1917,7 @@ fn now_never_goes_back(
     assert!(first <= second, "now never goes back");
     assert!(second <= third, "now never goes back across handles");
     assert!(third <= fourth, "now never goes back across handles");
+    fourth
 }
 
 fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
@@ -2004,9 +2023,84 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{CommitError, Expect, Mint, Record, Transaction, Versioned, judge};
+    use super::{
+        CommitError, Expect, InMemoryRecordStore, Key, Mint, Record, RecordKind, RecordStore,
+        Transaction, Versioned, conformance, judge,
+    };
+    use crate::port_error::PortError;
     use crate::records::Timestamp;
+
+    /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
+    struct Scripted<'a> {
+        inner: &'a InMemoryRecordStore,
+        calls: &'a AtomicUsize,
+        drop_at: usize,
+    }
+
+    impl RecordStore for Scripted<'_> {
+        fn now(&self) -> Result<Timestamp, PortError> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            let millis = if call < self.drop_at { 1_001 } else { 1_000 };
+            Ok(Timestamp::from_millis(millis))
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.inner.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)
+        }
+    }
+
+    fn run_scripted(drop_at: usize) {
+        let (inner, calls) = (InMemoryRecordStore::new(), AtomicUsize::new(0));
+        let worker = inner.worker();
+        let store = Scripted {
+            inner: &inner,
+            calls: &calls,
+            drop_at,
+        };
+        let other = Scripted {
+            inner: &worker,
+            calls: &calls,
+            drop_at,
+        };
+        conformance(&store, &other, 1);
+    }
+
+    #[test]
+    fn the_suite_passes_a_clock_that_holds_still() {
+        run_scripted(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "now never goes back")]
+    fn the_suite_compares_the_mint_reading() {
+        run_scripted(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "now never goes back")]
+    fn the_suite_compares_readings_across_its_passes() {
+        run_scripted(7);
+    }
+
+    #[test]
+    fn the_suite_runs_past_the_id_time_range() {
+        for millis in [(1 << 48) - 1, 1 << 48, u64::MAX] {
+            let store = InMemoryRecordStore::new();
+            store.set(Timestamp::from_millis(millis));
+            conformance(&store, &store.worker(), 1);
+            conformance(&store, &store.worker(), 2);
+        }
+    }
 
     #[test]
     fn a_put_at_the_largest_version_conflicts() {
