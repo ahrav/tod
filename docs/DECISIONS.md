@@ -297,7 +297,10 @@ first release of its line that fixes the engine's write-ahead-log reset bug, whi
 the fix as a backport does not meet it. The build host needs a C compiler, which `blake3` already needs.
 The default feature `cache` (a prepared-statement cache) stays off until a measured read needs it. The
 crate's tests take the `hooks` feature as a dev-dependency, so a test installs an authorizer on a
-connection it hands to `from_connection`; the production build keeps `bundled` alone. The crate root sets
+connection it hands to `from_connection`; the production build keeps `bundled` alone. The tests also take
+`backup`, for one case and with no added crate: the target of an unfinished backup whose handle is leaked holds
+a write transaction with autocommit on and no busy statement, and only the read of the connection's
+transaction state refuses it, so a test that builds that connection holds the read. The crate root sets
 `#![forbid(unsafe_code)]`, which covers the crate's own code; `rusqlite` and the engine hold the unsafe
 code of the binding.
 

@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::hooks::{AuthContext, Authorization};
+use rusqlite::{Connection, TransactionState};
 use tod_core::port_error::PortErrorKind;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
@@ -1177,6 +1178,34 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
     let written = written.lock().expect("lock the record").clone();
     assert_eq!(writes(&written).len(), 2, "{written:?}");
     drop((store, writer));
+    remove(&parent);
+}
+
+#[test]
+fn from_connection_refuses_the_target_of_a_leaked_backup_and_attempts_no_write() {
+    let parent = fresh("backup");
+    let dir = parent.join("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let source = Connection::open(dir.join(FILE_NAME)).expect("open the source");
+    let mut target = Connection::open(parent.join("copy.db")).expect("open the target");
+    let backup = Backup::new(&source, &mut target).expect("start a backup");
+    let step = backup.step(1).expect("copy one page");
+    assert_eq!(step, StepResult::More, "the backup stays unfinished");
+    std::mem::forget(backup);
+    assert!(
+        target.is_autocommit()
+            && !target.is_busy()
+            && target.transaction_state(None::<&str>) == Ok(TransactionState::Write),
+        "the leaked backup holds a write transaction that autocommit and busy do not show"
+    );
+    let seen = recorder(&mut target);
+    assert_eq!(
+        SqliteStore::from_connection(target, clock()).expect_err("the target of a backup"),
+        OpenError::InTransaction
+    );
+    let actions = seen.lock().expect("lock the record").clone();
+    assert!(writes(&actions).is_empty(), "{:?}", writes(&actions));
+    drop(source);
     remove(&parent);
 }
 
