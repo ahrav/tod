@@ -608,6 +608,31 @@ checkpoint off, where the earlier entries closed it with the engine's checkpoint
 same as for every refusal before the readback, the committed frames of another writer at a sync level the
 call has not verified.
 
+### A refused store keeps its files as they were
+
+This entry changes "What a refusal leaves unchanged", "A refused connection must not checkpoint at an
+unverified sync level", "`from_connection` judges the file before its first read" and "Four rules from the
+second delta round on the store file", by the campaign lead's ruling of 2026-12-10 on the second closing round
+of pull request 45 (its findings C3 and C7).
+
+The close policy stands before every refusal. `open` and `from_connection` read the log's metadata before the
+connection's first read of the file. Where the log holds bytes, or its metadata reads with an error, the
+connection's close checkpoint is turned off before that read, and the admitted handle takes back the setting
+that the connection had before the call (off for `open`'s own connection). A refused handle or connection then
+closes without the checkpoint, so the main file and the log keep their bytes. The earlier entries turned the
+checkpoint off only before the readback of `synchronous` and on the length check's last refusal. A refusal after
+the readback (`InTransaction` after a rollback that took effect, `query_only`, a vetoed `read_uncommitted`, a
+`temp` object, a vetoed `BEGIN` or `COMMIT`, a denied page-size read, every reason of the checks, a refused
+pending step) closed with the checkpoint at `FULL`: it folded the log into the main file and removed the log,
+and beside a main file cut inside a page it also wrote zeros past the cut. The order of the refusals stays; the
+log's metadata read refuses nothing, and an error on it is refused where it was before. Where the log is absent
+or empty, a refusal after the readback closes with the checkpoint at `FULL` as before, which removes the empty
+log and index that the refused connection opened. A refusal before the readback still leaves that empty log and
+index, which the next close by a sole connection at `FULL` removes. Tests compare the main file's bytes and the
+log's bytes before the call and after the close for the refusals of `open` and `from_connection` that the suite
+reaches beside a log that holds a commit, on a whole store and on one cut inside its last page, and for the
+refused pending steps of the unit tests; an absent log reads there as no bytes.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

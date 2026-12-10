@@ -2087,3 +2087,461 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
     );
     remove(&parent);
 }
+
+/// The main file's bytes and the log's bytes. An absent file reads as no bytes, as the engine reads an absent
+/// log; a log that held bytes before a call is compared byte for byte.
+fn store_and_log(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+    let read = |name: &str| match fs::read(dir.join(name)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read {name}: {error}"),
+    };
+    (read(FILE_NAME), read(&format!("{FILE_NAME}-wal")))
+}
+
+/// The page numbers of a log's frames up to the first frame that carries other salts.
+fn frame_pages(log: &[u8]) -> Vec<u32> {
+    let page = usize::try_from(word(log, 8)).expect("a page size");
+    log[32..]
+        .chunks_exact(24 + page)
+        .take_while(|frame| frame[8..16] == log[16..24])
+        .map(|frame| word(frame, 0))
+        .collect()
+}
+
+/// A store of 200 records closed cleanly, and the log of one commit that rewrote one record's body and that
+/// its writer kept at close. The log holds no frame of the first page or of the `meta` table, so an edit of
+/// the header, the schema or the `meta` row in the main file stands beside it.
+fn store_with_record_log(parent: &Path) -> (Vec<u8>, Vec<u8>) {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let base = marked_store(parent, "base", 200);
+    let source = parent.join("record-log-source");
+    owner_store(&source, &base);
+    let writer = Connection::open(source.join(FILE_NAME)).expect("open a writer");
+    writer
+        .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .expect("keep the log at close");
+    let meta_root: u32 = writer
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read the meta table's root page");
+    let changed = writer
+        .execute(
+            "UPDATE record SET body = CAST(x'01' || zeroblob(299) AS BLOB) WHERE kind = 1 AND key = CAST(100 AS BLOB)",
+            [],
+        )
+        .expect("rewrite one record's body");
+    assert_eq!(changed, 1, "one record rewritten");
+    drop(writer);
+    let log = fs::read(source.join(format!("{FILE_NAME}-wal"))).expect("read the log");
+    assert_eq!(commit_frames(&log), 1, "the log holds one commit");
+    let pages = frame_pages(&log);
+    assert!(
+        !pages.is_empty() && !pages.contains(&1) && !pages.contains(&meta_root),
+        "the log's frames are record pages: {pages:?}"
+    );
+    assert_eq!(
+        fs::read(source.join(FILE_NAME)).expect("read the store"),
+        base,
+        "the writer's close left the store file as it was"
+    );
+    (base, log)
+}
+
+/// The store `base` after `sql` ran on a copy that closed cleanly; the copy keeps the store's length.
+fn edited(parent: &Path, name: &str, base: &[u8], sql: &str) -> Vec<u8> {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA;
+
+    let dir = parent.join(format!("edit-{name}"));
+    owner_store(&dir, base);
+    Connection::open(dir.join(FILE_NAME))
+        .and_then(|editor| {
+            editor.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)?;
+            editor.execute_batch(sql)?;
+            editor.close().map_err(|(_, error)| error)
+        })
+        .expect("edit the copy");
+    let bytes = fs::read(dir.join(FILE_NAME)).expect("read the edited copy");
+    assert_eq!(bytes.len(), base.len(), "{name}: the edit keeps the length");
+    assert_eq!(listing(&dir), store_alone(&bytes), "{name}: closed cleanly");
+    bytes
+}
+
+/// Runs `call` on the store at `dir` and asserts its refusal, and that the main file and the log hold after
+/// the refused handle or connection closed the bytes they held before. `before` is read before the caller's
+/// connection opens, since a read of the main file through the standard library drops the locks that the
+/// process's connection holds on it.
+fn assert_refusal_keeps_the_files(
+    dir: &Path,
+    before: &(Vec<u8>, Vec<u8>),
+    refusal: Result<SqliteStore, OpenError>,
+    expected: &OpenError,
+    case: &str,
+) {
+    assert_eq!(refusal.expect_err(case), *expected, "{case}");
+    let after = store_and_log(dir);
+    assert!(
+        after.0 == before.0,
+        "{case}: the main file changed from {} to {} bytes",
+        before.0.len(),
+        after.0.len()
+    );
+    assert!(
+        after.1 == before.1,
+        "{case}: the log changed from {} to {} bytes",
+        before.1.len(),
+        after.1.len()
+    );
+}
+
+/// `opened` is the expected `open` error; `adopted` is the expected `from_connection` error, and cases that
+/// exercise `open` alone use `adopted: None`.
+struct FileCase {
+    name: &'static str,
+    store: Option<Vec<u8>>,
+    log_mode: u32,
+    store_mode: u32,
+    journal: bool,
+    opened: OpenError,
+    adopted: Option<OpenError>,
+}
+
+#[test]
+fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
+    let parent = fresh("refusals-keep-files");
+    let (base, log) = store_with_record_log(&parent);
+    let page = usize::from(u16::from_be_bytes([base[16], base[17]]));
+    let meta_root = usize::try_from(
+        Connection::open(parent.join("base").join(FILE_NAME))
+            .and_then(|reader| {
+                reader.query_row(
+                    "SELECT rootpage FROM sqlite_schema WHERE name = 'meta'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .expect("read the meta table's root page"),
+    )
+    .expect("a page number");
+    let mut zeroed_meta = base.clone();
+    zeroed_meta[(meta_root - 1) * page..meta_root * page].fill(0);
+    let mut write_version_3 = base.clone();
+    write_version_3[18] = 3;
+    let case = |name, store: Option<&[u8]>, opened, adopted| FileCase {
+        name,
+        store: store.map(<[u8]>::to_vec),
+        log_mode: 0o600,
+        store_mode: 0o600,
+        journal: false,
+        opened,
+        adopted,
+    };
+    let cases = [
+        case("absent", None, OpenError::NotRegularFile, None),
+        FileCase {
+            log_mode: 0o644,
+            ..case("log_mode_bits", Some(&base), OpenError::ModeBits, None)
+        },
+        FileCase {
+            log_mode: 0o400,
+            ..case("protected_log", Some(&base), failed(OPEN_FILE), None)
+        },
+        FileCase {
+            store_mode: 0o400,
+            ..case(
+                "read_only_store_file",
+                Some(&base),
+                failed(OPEN_FILE),
+                Some(failed(WRITES)),
+            )
+        },
+        FileCase {
+            journal: true,
+            ..case(
+                "journal",
+                Some(&base),
+                failed(JOURNAL),
+                Some(failed(JOURNAL)),
+            )
+        },
+        case(
+            "empty",
+            Some(b""),
+            OpenError::ApplicationId { found: 0 },
+            Some(OpenError::ApplicationId { found: 0 }),
+        ),
+        case(
+            "short_header",
+            Some(&base[..10]),
+            OpenError::Damaged { code: 26 },
+            Some(OpenError::Damaged { code: 26 }),
+        ),
+        case(
+            "cut_first_page",
+            Some(&base[..1000]),
+            OpenError::Damaged { code: 11 },
+            Some(OpenError::Damaged { code: 11 }),
+        ),
+        case(
+            "cut_1",
+            Some(&base[..base.len() - 1]),
+            OpenError::Damaged { code: 11 },
+            Some(OpenError::Damaged { code: 11 }),
+        ),
+        case(
+            "cut_8",
+            Some(&base[..base.len() - 8]),
+            OpenError::Damaged { code: 11 },
+            Some(OpenError::Damaged { code: 11 }),
+        ),
+        case(
+            "application_id",
+            Some(&edited(&parent, "app", &base, "PRAGMA application_id = 7")),
+            OpenError::ApplicationId { found: 7 },
+            Some(OpenError::ApplicationId { found: 7 }),
+        ),
+        case(
+            "no_layout",
+            Some(&edited(
+                &parent,
+                "no-layout",
+                &base,
+                "PRAGMA user_version = 0",
+            )),
+            OpenError::NoLayout,
+            Some(OpenError::NoLayout),
+        ),
+        case(
+            "newer_layout",
+            Some(&edited(&parent, "newer", &base, "PRAGMA user_version = 5")),
+            OpenError::NewerLayout { found: 5, known: 1 },
+            Some(OpenError::NewerLayout { found: 5, known: 1 }),
+        ),
+        case(
+            "schema",
+            Some(&edited(
+                &parent,
+                "schema",
+                &base,
+                "UPDATE sqlite_schema SET sql = replace(sql, ' WHERE delivery IS NOT NULL', '')
+                 WHERE name = 'record_delivery'",
+            )),
+            OpenError::Schema,
+            Some(OpenError::Schema),
+        ),
+        case(
+            "meta",
+            Some(&edited(&parent, "meta", &base, "DELETE FROM meta")),
+            OpenError::Meta,
+            Some(OpenError::Meta),
+        ),
+        case(
+            "damaged_meta_page",
+            Some(&zeroed_meta),
+            OpenError::Damaged { code: 11 },
+            Some(OpenError::Damaged { code: 11 }),
+        ),
+        case(
+            "write_version_3",
+            Some(&write_version_3),
+            failed(STORE_WRITES),
+            Some(failed(STORE_WRITES)),
+        ),
+    ];
+    for adopt in [false, true] {
+        let control = parent.join(format!("control-{adopt}"));
+        owner_store(&control, &base);
+        place_log(&control, &log);
+        let store = adopt_or_open(&control, adopt, lagging()).expect("the store beside its log");
+        assert_eq!(store.now().expect("a reading").as_millis(), 777);
+        drop(store);
+        assert_eq!(
+            listing(&control),
+            store_alone(&fs::read(control.join(FILE_NAME)).expect("read the store")),
+            "adopted: {adopt}: the admitted handle takes back the close checkpoint and removes the log"
+        );
+    }
+    for case in &cases {
+        for adopt in [false, true] {
+            let Some(expected) = (if adopt {
+                case.adopted.as_ref()
+            } else {
+                Some(&case.opened)
+            }) else {
+                continue;
+            };
+            let name = format!("{}, adopted: {adopt}", case.name);
+            let dir = parent.join(format!("{}-{adopt}", case.name));
+            match &case.store {
+                Some(bytes) => owner_store(&dir, bytes),
+                None => {
+                    fs::create_dir(&dir).expect("make the store directory");
+                    set_mode(&dir, 0o700);
+                }
+            }
+            place_log(&dir, &log);
+            set_mode(&dir.join(format!("{FILE_NAME}-wal")), case.log_mode);
+            if case.store.is_some() {
+                set_mode(&dir.join(FILE_NAME), case.store_mode);
+            }
+            if case.journal {
+                let journal = dir.join(format!("{FILE_NAME}-journal"));
+                fs::write(&journal, b"").expect("write a journal");
+                set_mode(&journal, 0o600);
+            }
+            let before = store_and_log(&dir);
+            assert_refusal_keeps_the_files(
+                &dir,
+                &before,
+                adopt_or_open(&dir, adopt, lagging()),
+                expected,
+                &name,
+            );
+        }
+    }
+    remove(&parent);
+}
+
+const OPEN_FILE: &str = "open the store file";
+const WRITES: &str = "check that the connection writes";
+const STORE_WRITES: &str = "check that the store file writes";
+const JOURNAL: &str = "refuse a rollback journal beside the store file";
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set a mode");
+}
+
+/// Readies the caller's connection for one refusal of `from_connection`.
+type Prepare = fn(&mut Connection);
+
+fn run(connection: &Connection, sql: &str) {
+    connection.execute_batch(sql).expect("ready the connection");
+}
+
+fn deny_page_size(connection: &mut Connection) {
+    connection
+        .authorizer(Some(|context: AuthContext<'_>| {
+            if format!("{:?}", context.action).contains("\"page_size\", pragma_value: None") {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))
+        .expect("install the authorizer");
+}
+
+#[test]
+fn a_connection_refused_before_the_length_check_keeps_a_cut_store_and_its_log() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA;
+
+    let parent = fresh("connection-refusals-keep-files");
+    let (base, log) = store_with_record_log(&parent);
+    let cases: [(&str, Prepare, OpenError); 13] = [
+        (
+            "transaction",
+            |c| run(c, "BEGIN; SELECT clock_mark FROM meta;"),
+            OpenError::InTransaction,
+        ),
+        (
+            "write",
+            |c| run(c, "BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;"),
+            OpenError::InTransaction,
+        ),
+        (
+            "attachment",
+            |c| run(c, "ATTACH ':memory:' AS other"),
+            failed("check for attached databases"),
+        ),
+        (
+            "exclusive_locking",
+            |c| run(c, "PRAGMA locking_mode = EXCLUSIVE"),
+            failed("check the main locking mode"),
+        ),
+        (
+            "repair_mode",
+            |c| {
+                c.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+                    .expect("turn on repair mode");
+            },
+            failed("check the schema repair setting"),
+        ),
+        (
+            "vetoed_synchronous",
+            |c| {
+                run(c, "PRAGMA synchronous = OFF");
+                ignoring(c, "Pragma", "\"synchronous\", pragma_value: Some");
+            },
+            failed("set synchronous to FULL"),
+        ),
+        (
+            "query_only",
+            |c| run(c, "PRAGMA query_only = ON"),
+            failed(WRITES),
+        ),
+        (
+            "warm_query_only",
+            |c| run(c, "SELECT clock_mark FROM meta; PRAGMA query_only = ON;"),
+            failed(WRITES),
+        ),
+        (
+            "vetoed_read_uncommitted",
+            |c| {
+                run(c, "PRAGMA read_uncommitted = ON");
+                ignoring(c, "Pragma", "\"read_uncommitted\", pragma_value: Some");
+            },
+            failed("turn off uncommitted reads"),
+        ),
+        (
+            "temp_object",
+            |c| run(c, "CREATE TEMP TABLE scratch (x)"),
+            failed("check the temporary schema"),
+        ),
+        (
+            "vetoed_begin",
+            |c| ignoring(c, "Transaction", "Begin"),
+            failed("run the checks"),
+        ),
+        (
+            "vetoed_commit",
+            |c| ignoring(c, "Transaction", "Unknown"),
+            failed("run the checks"),
+        ),
+        (
+            "denied_page_size",
+            deny_page_size,
+            OpenError::Failed {
+                step: "check the store file's length",
+                class: ErrorClass::Other,
+                code: 23,
+            },
+        ),
+    ];
+    for (name, prepare, expected) in cases {
+        for cut in [0, 1, 8] {
+            let case = format!("{name}, less {cut} bytes");
+            let dir = parent.join(format!("{name}-{cut}"));
+            store_beside_log(&dir, &base, cut, &log);
+            let before = store_and_log(&dir);
+            let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+            prepare(&mut connection);
+            // The length check refuses a cut store before `COMMIT`.
+            let expected = if cut > 0 && name == "vetoed_commit" {
+                OpenError::Damaged { code: 11 }
+            } else {
+                expected.clone()
+            };
+            assert_refusal_keeps_the_files(
+                &dir,
+                &before,
+                SqliteStore::from_connection(connection, lagging()),
+                &expected,
+                &case,
+            );
+        }
+    }
+    remove(&parent);
+}

@@ -647,3 +647,78 @@ fn two_connections_of_open_file_write_and_read_side_by_side() {
     drop((writer, reader));
     remove(dir.parent().expect("the test's directory"));
 }
+
+fn store_and_log(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    let log = match fs::read(dir.join(format!("{FILE_NAME}-wal"))) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read the log: {error}"),
+    };
+    (
+        fs::read(dir.join(FILE_NAME)).expect("read the store file"),
+        log,
+    )
+}
+
+#[test]
+fn a_refused_migration_beside_a_log_keeps_the_store_file_and_the_log() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let failed = |code| OpenError::Failed {
+        step: PENDING_STEPS,
+        class: ErrorClass::Other,
+        code,
+    };
+    let cases = [
+        (
+            "failing-step-log",
+            vec![layout::STEPS[0], SECOND_STEP, FAILING_STEP],
+            false,
+            failed(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
+        ),
+        (
+            "freezing-step-log",
+            vec![layout::STEPS[0], SECOND_STEP, FREEZING_STEP],
+            false,
+            failed(1811),
+        ),
+        (
+            "ignored-marker-log",
+            vec![layout::STEPS[0], IGNORING_STEP],
+            false,
+            OpenError::Meta,
+        ),
+        (
+            "refused-commit-log",
+            vec![layout::STEPS[0], DEFERRED_VIOLATION],
+            true,
+            failed(787),
+        ),
+    ];
+    for (name, steps, foreign_keys, expected) in cases {
+        let (dir, _) = store_with_rows(name);
+        let writer = connect(&dir);
+        writer
+            .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at close");
+        writer
+            .execute_batch("UPDATE record SET version = version + 1 WHERE kind = 1")
+            .expect("commit a frame");
+        drop(writer);
+        let before = store_and_log(&dir);
+        assert!(!before.1.is_empty(), "{name}: the log holds the commit");
+        let connection = connect(&dir);
+        if foreign_keys {
+            connection
+                .execute_batch("PRAGMA foreign_keys = ON")
+                .expect("turn on foreign keys");
+        }
+        assert_eq!(
+            SqliteStore::with_steps(connection, clock(), &steps).expect_err(name),
+            expected,
+            "{name}"
+        );
+        assert!(store_and_log(&dir) == before, "{name}: the files changed");
+        remove(dir.parent().expect("the test's directory"));
+    }
+}

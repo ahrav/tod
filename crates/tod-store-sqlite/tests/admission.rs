@@ -103,8 +103,8 @@ fn early_refusals_keep_committed_wal_for_a_full_connection() {
                     .unwrap();
                 drop(writer);
                 let log = dir.join(format!("{FILE_NAME}-wal"));
-                let committed = fs::metadata(&log).unwrap().len();
-                assert!(committed > 0);
+                let committed = fs::read(&log).unwrap();
+                assert!(!committed.is_empty());
                 let step = if query_only {
                     db.execute_batch("PRAGMA query_only = ON").unwrap();
                     "check that the connection writes"
@@ -123,18 +123,12 @@ fn early_refusals_keep_committed_wal_for_a_full_connection() {
                 assert!(
                     matches!(SqliteStore::from_connection(db, Arc::new(system_clock)), Err(OpenError::Failed {step: found, ..}) if found == step)
                 );
-                if query_only {
-                    // `query_only` is refused after `synchronous=FULL` reads back, so the close folds
-                    // the committed frames into the file at `FULL`.
-                    assert!(!log.exists(), "the refused connection checkpoints at FULL");
-                } else {
-                    assert_eq!(
-                        fs::metadata(log)
-                            .expect("the refused connection preserves the committed WAL")
-                            .len(),
-                        committed
-                    );
-                }
+                // `query_only` is refused after `synchronous=FULL` reads back, and the vetoed setting before
+                // it; beside a log that holds bytes, both refused connections close without the checkpoint.
+                assert_eq!(
+                    fs::read(log).expect("the refused connection preserves the committed WAL"),
+                    committed
+                );
                 let reader = Connection::open(dir.join(FILE_NAME)).unwrap();
                 reader.execute_batch("PRAGMA synchronous = FULL").unwrap();
                 assert_eq!(

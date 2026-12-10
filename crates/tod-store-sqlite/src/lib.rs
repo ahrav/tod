@@ -45,6 +45,8 @@ const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
 const ROLLBACK_JOURNAL: &str = "refuse a rollback journal beside the store file";
 const OPEN_FILE: &str = "open the store file";
 const PENDING_STEPS: &str = "run the pending layout steps";
+const HOLD_LOG: &str = "set the close checkpoint";
+const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// The system clock: milliseconds since the Unix epoch, 0 before it.
 #[must_use]
@@ -154,6 +156,9 @@ impl SqliteStore {
     /// read-only for a cause the owner bit does not show (an immutable attribute, a read-only mount) opens, since
     /// the engine opens such a file read-only, and the engine refuses the handle's first write.
     ///
+    /// Where the log holds bytes, a refusal closes without the checkpoint, so the main file and the log keep
+    /// their bytes.
+    ///
     /// # Errors
     ///
     /// `open` returns the first error in the order listed, then the errors of `from_connection`.
@@ -192,7 +197,7 @@ impl SqliteStore {
         if protected {
             return Err(OpenError::setting(OPEN_FILE));
         }
-        Self::validate(open_file(&path)?, clock, layout::STEPS, &path)
+        Self::validate(open_file(&path)?, clock, layout::STEPS, &path, false)
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -207,12 +212,14 @@ impl SqliteStore {
     /// `writable_schema = RESET`, which reads nothing of the file, and sets and reads back `synchronous=FULL`. A
     /// refusal up to that readback leaves close checkpointing to another connection and can leave the engine's
     /// log and index beside the file, as a caller's setting that skips the close checkpoint or keeps the log
-    /// does after any refusal. It then refuses a `query_only` connection, sets and reads back
-    /// `read_uncommitted=OFF`, and rejects a connection whose `temp` schema contains an object. It reads the
-    /// schema table, the header and the `meta` row, in that order, in one read transaction, and then refuses a
-    /// store that the engine marks read-only. Where the store's layout is older than this binary's, one
-    /// `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the steps still
-    /// pending.
+    /// does after any refusal. Where the log beside the main file holds bytes before `synchronous`, every
+    /// refusal closes without the checkpoint, so the main file and the log keep their bytes; the returned
+    /// handle takes back the caller's close checkpoint setting. It then refuses a `query_only` connection, sets
+    /// and reads back `read_uncommitted=OFF`, and rejects a connection whose `temp` schema contains an object.
+    /// It reads the schema table, the header and the `meta` row, in that order, in one read transaction, and
+    /// then refuses a store that the engine marks read-only. Where the store's layout is older than this
+    /// binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the steps
+    /// still pending.
     ///
     /// The caller opens the connection on SQLite's default `unix` VFS, on a private cache, without
     /// `readonly_shm` and with writable engine files, and keeps the main file and its directory in place. The
@@ -246,8 +253,8 @@ impl SqliteStore {
         clock: HostClock,
         steps: &[&str],
     ) -> Result<Self, OpenError> {
-        let main = admit(&connection)?;
-        Self::validate(connection, clock, steps, &main)
+        let (main, keep) = admit(&connection)?;
+        Self::validate(connection, clock, steps, &main, keep)
     }
 
     fn validate(
@@ -255,6 +262,7 @@ impl SqliteStore {
         clock: HostClock,
         steps: &[&str],
         main: &Path,
+        keep: bool,
     ) -> Result<Self, OpenError> {
         const TEMPORARY: &str = "check the temporary schema";
         const TEMPORARY_OBJECTS: &str = "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)";
@@ -278,6 +286,9 @@ impl SqliteStore {
         if current < steps.len() {
             migrate(&connection, steps, main)?;
         }
+        connection
+            .set_db_config(NO_CHECKPOINT, keep)
+            .map_err(OpenError::engine(HOLD_LOG))?;
         Ok(Self::new(connection, clock))
     }
 
@@ -430,8 +441,9 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
     }
 }
 
-/// `admit` returns the main file's path, empty for a temporary or in-memory database.
-fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
+/// `admit` returns the main file's path, empty for a temporary or in-memory database, and the caller's close
+/// checkpoint setting, which the admitted handle takes back.
+fn admit(connection: &Connection) -> Result<(PathBuf, bool), OpenError> {
     const WRITES: &str = "check that the connection writes";
     let idle = || {
         connection.is_autocommit()
@@ -475,26 +487,49 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
         connection
             .execute_batch("PRAGMA writable_schema = RESET")
             .map_err(OpenError::engine(REPAIR))?;
+        let keep = hold_log(connection, &main)?;
         set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
-        Ok(main)
+        Ok((main, keep))
     });
     if sync.is_err() {
         // A writer can commit and exit between refusal and close. Disabling the close checkpoint
         // preserves its WAL frames for a connection whose sync level is unverified. On a private cache,
         // which the caller supplies, a verified readback holds for the pager that checkpoints at close.
         connection
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .map_err(OpenError::engine("disable the close checkpoint"))?;
+            .set_db_config(NO_CHECKPOINT, true)
+            .map_err(OpenError::engine(HOLD_LOG))?;
     }
     if !entered_idle {
         return Err(OpenError::InTransaction);
     }
-    let main = sync?;
-    // After `synchronous=FULL` reads back, a refused connection's close checkpoints at `FULL`.
+    let admitted = sync?;
+    // After `synchronous=FULL` reads back, a refused connection's close checkpoints at `FULL` where the log
+    // held no bytes before the first read.
     if scalar::<bool>(connection, "PRAGMA query_only", WRITES)? {
         return Err(OpenError::setting(WRITES));
     }
-    Ok(main)
+    Ok(admitted)
+}
+
+/// A close checkpoint folds the log into the main file, writes zeros past a cut and removes the log. Where
+/// the log beside `main` holds bytes, or its metadata reads with an error, `hold_log` turns that checkpoint
+/// off before the connection's first read, so a refused store keeps its main file and its log as they were.
+/// It returns the setting it found.
+fn hold_log(connection: &Connection, main: &Path) -> Result<bool, OpenError> {
+    let keep = connection
+        .db_config(NO_CHECKPOINT)
+        .map_err(OpenError::engine(HOLD_LOG))?;
+    let log = !main.as_os_str().is_empty()
+        && match fs::symlink_metadata(sidecar(main, "-wal")) {
+            Ok(found) => found.len() > 0,
+            Err(error) => error.kind() != ErrorKind::NotFound,
+        };
+    if log {
+        connection
+            .set_db_config(NO_CHECKPOINT, true)
+            .map_err(OpenError::engine(HOLD_LOG))?;
+    }
+    Ok(keep)
 }
 
 fn sidecar(main: &Path, suffix: &str) -> PathBuf {
@@ -543,12 +578,6 @@ fn check_length(connection: &Connection, main: &Path) -> Result<(), OpenError> {
     if whole && (log > 0 || found.len() >= size.saturating_mul(page("PRAGMA main.page_count")?)) {
         return Ok(());
     }
-    if log > 0 {
-        // The close checkpoint would truncate the file up to the log's page count, filling the cut with zeros.
-        connection
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .map_err(OpenError::engine(STEP))?;
-    }
     Err(OpenError::Damaged { code: CORRUPT })
 }
 
@@ -569,6 +598,7 @@ fn open_file(path: &Path) -> Result<Connection, OpenError> {
         | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
     let connection =
         Connection::open_with_flags(path, flags).map_err(OpenError::engine(OPEN_FILE))?;
+    hold_log(&connection, path)?;
     writable(&connection, OPEN_FILE)?;
     connection
         .busy_timeout(BUSY_TIMEOUT)
