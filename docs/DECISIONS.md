@@ -527,7 +527,8 @@ the reason is the committed frames of another writer.
 After the schema read, and where the log beside the main file is absent or empty, the main file holds every
 page of the store: a file shorter than its page count times its page size lost its tail (the engine counts a
 part page at the end of a file as a page) and is refused as `Damaged` with the corrupt code. Beside a non-empty log the check stands
-aside, since the log can supply the missing page and recovery stays open. The check reads the length with
+aside, since under this increment's fault model, a killed process, the log holds the pages past the main file's
+end and recovery stays open. The check reads the length with
 `lstat` and runs in the read transaction and under the write lock before the pending steps run. After the
 read transaction, a store that the engine marks read-only (the header's write version above 2) is refused as
 `Failed` at "check that the store file writes", on both constructors.
@@ -562,7 +563,7 @@ this increment's fault model, a killed process: the engine writes the main file 
 inside a page is damage, and a rule that asks the log to supply the cut page would read the log's frames
 before the engine has checked them. Beside an absent or empty log the check still refuses a whole-page file
 shorter than its page count; beside a non-empty log a whole-page file shorter than its page count opens, since
-the log holds the pages past its end. A refusal of a cut beside a non-empty log turns off the close
+under this increment's fault model, a killed process, the log holds the pages past its end. A refusal of a cut beside a non-empty log turns off the close
 checkpoint, since that checkpoint would truncate the file up to the log's page count and fill the cut with
 zeros, so the next open finds the same cut; a test shows the cut and its refusal standing on a second open.
 The deploy increment looks at this rule again under power loss, where a torn write can leave a part page.
@@ -619,7 +620,9 @@ The close policy stands before every refusal. `open` and `from_connection` read 
 connection's first read of the file. Where the log holds bytes, or its metadata reads with an error, the
 connection's close checkpoint is turned off before that read, and the admitted handle takes back the setting
 that the connection had before the call (off for `open`'s own connection). A refused handle or connection then
-closes without the checkpoint, so the main file and the log keep their bytes. The earlier entries turned the
+closes without the checkpoint, so the main file keeps its bytes and the log keeps every frame it held. The promise
+reaches as far as the close policy: a refused pending step can leave in the log uncommitted frames that the
+engine's cache spilled before the step failed, which stand outside it and which recovery reads past. The earlier entries turned the
 checkpoint off only before the readback of `synchronous` and on the length check's last refusal. A refusal after
 the readback (`InTransaction` after a rollback that took effect, `query_only`, a vetoed `read_uncommitted`, a
 `temp` object, a vetoed `BEGIN` or `COMMIT`, a denied page-size read, every reason of the checks, a refused
@@ -672,7 +675,8 @@ The earlier entry read the log's metadata once, before the first read: a
 peer that committed to the log after that read and closed left the refused connection as the last one on the
 store, and that connection's close checkpoint folded the peer's frames into the main file and wrote zeros past a
 cut. A refused handle or connection now closes without the checkpoint, so the main file keeps its bytes and the
-log keeps every frame it holds, a peer's frames committed during the checks among them. A test lets a peer commit
+log keeps every frame it holds, a peer's frames committed during the checks among them; the cache spill of a
+refused pending step stands outside this, as in the entry this one changes. A test lets a peer commit
 and close while `from_connection` reads the page size of a store cut inside its last page, and compares the main
 file and the log after the refused connection closed with the bytes the peer left; at the commit before this
 change it fails, with the cut padded from 110,591 to 110,592 bytes.
@@ -718,6 +722,39 @@ for it. A test opens a connection on a 0-byte file, puts a store beside a commit
 refusal, the store and its log byte for byte as they were, the old file still empty, and the log's commit in the
 store after an `open`; without the check the call returns `ApplicationId { found: 0 }`. A replacement between the
 check and the first read still reaches the engine, so the precondition stays the caller's.
+
+### The third closing round's declines
+
+By the campaign lead's ruling of 2026-12-10 on the third closing round of pull request 45, these findings stay
+declined, each for the reason given:
+
+- C2, a whole-page rule that refuses a cut the committed log covers: the lead's ruling stands, and "A refused
+  store keeps its files as they were" states the rule and the refusal it gives such a store, which the engine's
+  tools repair.
+- C4, a page-aligned cut beside a log that holds an unrelated commit: the lead's ruling stands under this
+  increment's fault model, a killed process, and "Four rules from the second delta round on the store file" now
+  says that under that model the log holds the pages past the end.
+- C16, an authorizer that ignores the reset of the repair setting: the caller hands over a connection with no
+  authorizer of its own, as `from_connection`'s rustdoc states.
+- C11, the leaked-backup fixture reading the main file while connections hold locks: the fixture change for C10
+  takes its cause out, so both reads run while no connection in the process holds a lock on the main file.
+- C9, the active-statement test's second case reading a setting the first case left: the change for C10 turns the
+  setting back on before each case.
+- C12, no test of the log's metadata error in the close policy: `hold_log` is gone, and the refusal's read of the
+  log in its place keeps the close checkpoint off on such an error, the side that folds nothing.
+- C7, a test that a process able to write a mode 0400 file fails: the checks run as an unprivileged user, for whom
+  mode 0400 refuses the write.
+- C14, a snapshot that reads an absent store file as an empty one: the one case without a store file is refused as
+  `NotRegularFile` before any connection opens.
+- C3, no fixture with a log that covers the cut page: the whole-page rule refuses such a store whatever the log
+  covers (C2), as the fixtures with a junk log and with a committed log show.
+- C13, no test of the whole-page rule through the recheck under the write lock: the recheck calls the same length
+  check on the same path, which the tests drive on both constructors, and this unit's layout has one step.
+- C6, the moved-name test's baseline taken after the open and the rename: the connection has read nothing when the
+  baseline is taken, and the change for C5 asserts that the baseline holds the log and that the moved file stays
+  empty after the refusal.
+- C15, test authorizers that match the `Debug` text of an action: the adapter runs those statements as constants,
+  and the lead kept the pattern under the earlier ruling.
 
 ## Measures
 
