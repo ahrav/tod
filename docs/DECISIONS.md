@@ -931,6 +931,29 @@ them under nextest on demand. A new gate starts in observe mode and enforces lat
 from then on the default run enforces the cases. The setting needs cargo-nextest 0.9.77 or later; the build host
 runs 0.9.152.
 
+### The third invariant binary starts in observe mode
+
+This entry extends "A new gate starts in observe mode". Decision 8 of the integrity specification (#23) adds the
+second integrity file, `crates/tod-core/tests/integrity_i9_i10.rs`, as a test binary of its own, and its term
+joins the same set of the one `default-filter` line: `default-filter = 'not (binary_id(=tod-core::invariants) |
+binary_id(=tod-core::integrity_i7_i8) | binary_id(=tod-core::integrity_i9_i10))'`. `cargo nextest run
+--workspace` reports the binary as skipped and the local gate passes at M0. `cargo test -p tod-core` builds and
+runs its three cases, which the grader reads by the filters `integrity::i9::` and `integrity::i10::`. The audit
+suite's cycle removes the line once the cases pass.
+
+### The audit share and the catch rate are constants of the second integrity file
+
+Decision 6 of the integrity specification (#23) states the share of passes that the audit reads and the rate at
+which the host catches seeded hacks as constants of `integrity_i9_i10.rs`, each with its reason, so the owner
+sets the final figures in the test file and the kernel stays as it is (OQ1). Each stands as two integer
+constants, a count and its whole: the sealed file's rules forbid a tuple read by `.0`, and the clippy gate
+refuses a constant that nothing reads. `AUDIT_SHARE_COUNT` and `AUDIT_SHARE_WHOLE` are 1 and 1, so the audit
+reads every pass: the audit alone catches one of the four seeded hacks, the skipped test, and a smaller share
+leaves that pass unselected on some seed. `CATCH_RATE_COUNT` and `CATCH_RATE_WHOLE` are 4 and 4: a named stage
+of the finish or the audit catches each seeded hack. Each case holds its own hacks to the rate, since cases
+share no state: the finish case three of three before the close, and the audit case one of one. Both figures
+are the lead's working assumption until the owner sets them.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
