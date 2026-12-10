@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
-use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::record_store::{
+    CommitError, Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
+};
 use tod_core::records::{
-    CompartmentId, SchemaVersion, ScopeId, Subject, SubjectId, SubjectKind, Timestamp,
+    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, SchemaVersion, ScopeId, SourceId,
+    Subject, SubjectId, SubjectKind, TaskId, Timestamp,
 };
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
@@ -170,7 +173,8 @@ fn a_transaction_statement_that_changes_no_state_quarantines() {
 
 /// A `ROLLBACK` that an authorizer ignores or denies leaves the transaction open after a refused put. The
 /// handle closes its connection in the failing call, so a peer commits within its busy timeout and sees no
-/// staged put; every later read and `now` on the handle refuses by name, and its fault names the rollback.
+/// staged put; every later read, `now` and commit on the handle refuses, each read by name, and its fault
+/// names the rollback, the first error.
 #[test]
 fn a_rollback_that_leaves_the_transaction_open_retires_the_connection() {
     for (deny, code) in [(false, 0), (true, 23)] {
@@ -195,14 +199,46 @@ fn a_rollback_that_leaves_the_transaction_open_retires_the_connection() {
             clock.detail().contains("closed its connection"),
             "{clock:?}"
         );
+        let refusals = retired_reads(&store);
+        for refusal in refusals {
+            let refusal = refusal.expect_err("a retired handle reads nothing");
+            assert_eq!(refusal.kind(), PortErrorKind::Unavailable);
+            assert!(
+                refusal.detail().contains("closed its connection"),
+                "{refusal:?}"
+            );
+        }
         assert_eq!(store.commit(put(subject(4))), Err(CommitError::Unavailable));
         assert_eq!(
             fault_of(&store),
-            Some((Phase::Rollback, ErrorClass::Other, code))
+            Some((Phase::Rollback, ErrorClass::Other, code)),
+            "the first error stays the fault"
         );
         drop(store);
         remove(&dir);
     }
+}
+
+/// `scan` and the four indexed reads, each with its result reduced to whether it answered. commentlint: allow(JUDGE)
+fn retired_reads(store: &SqliteStore) -> [Result<(), PortError>; 5] {
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let source = SourceId::new("source").expect("a valid source");
+    let delivery = DeliveryId::new(
+        source.clone(),
+        DeliveryKey::new("key").expect("a valid key"),
+    );
+    let correlation = CorrelationId::mint(at, 1).expect("an id time inside the id range");
+    let task = TaskId::mint(at, 1).expect("an id time inside the id range");
+    let page = PageLimit::new(8).expect("a page limit inside the bound");
+    [
+        store.scan(RecordKind::Subject).map(drop),
+        store.event_by_delivery(&delivery).map(drop),
+        store.pending_event_summary(&source).map(drop),
+        store
+            .pending_events_by_correlation(correlation, None, page)
+            .map(drop),
+        store.open_waits_of_task(task, None, page).map(drop),
+    ]
 }
 
 /// SQLite calls the authorizer while it prepares a statement, so a count of 0 shows that a commit ran no

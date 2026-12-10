@@ -167,8 +167,9 @@ impl Inner {
         }
     }
 
-    /// Ends an open transaction. Where `ROLLBACK` leaves it open, the handle drops its connection, which ends the commentlint: allow(JUDGE)
-    /// transaction and frees the write lock in this call; every later read then refuses. commentlint: allow(JUDGE)
+    /// Ends an open transaction. Where `ROLLBACK` leaves it open, the handle closes its connection, which ends the commentlint: allow(JUDGE)
+    /// transaction and frees the write lock in this call, and holds none from then on, whatever the close commentlint: allow(JUDGE)
+    /// returns; every later call then refuses. commentlint: allow(JUDGE)
     fn roll_back(&mut self) -> Result<(), Fault> {
         let Some(connection) = &self.connection else {
             return Ok(());
@@ -181,11 +182,8 @@ impl Inner {
             Ok(()) => Fault::other(Phase::Rollback),
             Err(error) => Fault::engine(Phase::Rollback, &error),
         };
-        if !connection.is_autocommit()
-            && let Some(connection) = self.connection.take()
-            && let Err((kept, _)) = connection.close()
-        {
-            self.connection = Some(kept);
+        if !connection.is_autocommit() {
+            drop(self.connection.take().map(Connection::close));
         }
         Err(found)
     }

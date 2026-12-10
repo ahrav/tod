@@ -1397,6 +1397,23 @@ the adapter's own copies: the first check steps the schema table and keeps no ro
 schema table when it first prepares a statement, within the connection's limits, which `from_connection` keeps
 as the caller set them.
 
+### A handle whose rollback left its transaction open is retired
+
+By the ruling of the campaign's decision panel of 2026-12-10, three seats of three, this entry amends the
+specification's decision 6 for one state. Decision 6 publishes that a quarantined handle still reads; that holds
+for every quarantine but one. Where a `ROLLBACK` leaves the handle's transaction open, the adapter closes the
+connection in the failing call, and the handle holds no connection in that state and no stand-in for one. Every
+later call on that handle (`commit`, `get`, `scan`, the four indexed reads and `now`) returns `Unavailable`
+without an engine call, and `fault()` keeps the first error as the fault. The reason: a connection left inside its
+transaction holds the write lock against every other handle and process, and its reads see rows that were never
+committed, so a handle that kept it would stop the store's writers and answer reads off uncommitted rows. This
+also replaces the sentence of "One contract transaction is one SQL transaction" that a close that fails keeps the
+connection: the handle drops its connection whatever the close returns. The close fails only for a connection that
+holds an unfinalized statement, and the handle holds none when it closes; a connection that does not own its
+SQLite handle closes nothing, which `from_connection` asks its caller never to pass. The case
+`a_rollback_that_leaves_the_transaction_open_retires_the_connection` reads through each of the calls after the
+retirement.
+
 ### The tests' scratch directories are new, and teardown removes what the case made by name
 
 By the lead's ruling of 2026-12-10 this entry replaces the ticket's line "One directory for each case and seed
