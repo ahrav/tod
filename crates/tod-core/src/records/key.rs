@@ -5,6 +5,7 @@ use super::{
     TaskId, TraceId,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The identity of one record: one variant for each of the eleven records, holding the record's id, a
 /// `Wait`'s correlation id or a `SourceCursor`'s source.
 ///
