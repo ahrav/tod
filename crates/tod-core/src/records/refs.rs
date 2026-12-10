@@ -3,8 +3,8 @@
 use super::{ContentHash, EventId, Locator, SubjectId, Timestamp, TraceId};
 use crate::port_error::PortError;
 
-/// What a task serves: its scope's goal, or a finding, which is a subject of kind `finding`.
 #[derive(serde::Serialize, serde::Deserialize)]
+/// What a task serves: its scope's goal, or a finding, which is a subject of kind `finding`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Serves {
     /// The goal of the task's scope.
@@ -13,8 +13,8 @@ pub enum Serves {
     Finding(SubjectId),
 }
 
-/// A typed reference to a piece of evidence.
 #[derive(serde::Serialize, serde::Deserialize)]
+/// A typed reference to a piece of evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceRef {
     /// An inbox event.
@@ -25,8 +25,8 @@ pub enum EvidenceRef {
     Blob(ContentHash),
 }
 
-/// Where a payload's bytes are.
 #[derive(serde::Serialize, serde::Deserialize)]
+/// Where a payload's bytes are.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PayloadRef {
     /// A blob of the blob store, by the hash of its bytes.
@@ -41,8 +41,8 @@ pub enum PayloadRef {
     },
 }
 
-/// A failed intake read: the store's time of the read and why it failed.
 #[derive(serde::Serialize, serde::Deserialize)]
+/// A failed intake read: the store's time of the read and why it failed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IntakeFailure {
     at: Timestamp,

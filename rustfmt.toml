@@ -1,3 +1,0 @@
-# rustfmt keeps adjacent derive attributes apart, so the stored types keep their serde derive on a line of its
-# own above the derive line that the records' seal reads. docs/DECISIONS.md records it under "Stored form".
-merge_derives = false

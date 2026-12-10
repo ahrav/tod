@@ -83,8 +83,8 @@ minted_id! {
     NoteId;
 }
 
-/// The id of a compartment, derived from the id of the scope that bounds it.
 #[derive(serde::Serialize, serde::Deserialize)]
+/// The id of a compartment, derived from the id of the scope that bounds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CompartmentId(ScopeId);
 

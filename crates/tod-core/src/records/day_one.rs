@@ -16,13 +16,13 @@ use super::{
     Trigger, WaitState, WorkerId,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A scope: the bound of a goal, the authority it grants and the budget it may spend.
 ///
 /// `parent` is the delegator's scope and is `None` for a root scope. `authority` is what this scope grants; a
 /// task's effective authority is the intersection of the grants from its scope to the root. `budget` holds the
 /// spend cap. A scope's own `scope`
 /// field equals its `id` (see [`Scope::is_well_formed`]).
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub id: ScopeId,
@@ -36,12 +36,12 @@ pub struct Scope {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// An event: one delivery of a source.
 ///
 /// `delivery_id` is the source and the source's own key, by which a redelivery is recognized. `subjects` are
 /// the subjects the event concerns. `payload_hash` is the hash of the delivered bytes. `task` is the task the
 /// event is bound to, and `correlation_id` the wait correlation the event completes, where it carries one.
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: EventId,
@@ -58,13 +58,13 @@ pub struct Event {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A task: work that one worker at a time holds under a lease.
 ///
 /// `parent_task` is the delegating task. `serves` names the goal or the finding the task works for.
 /// `lease_holder` is the worker that holds the lease and `lease_expires_at` the store's time after which
 /// another worker may claim; the two are set together (see [`Task::is_well_formed`]). `fencing_token` rises
 /// with each grant of the lease, so a commit under an older token applies nothing.
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -80,12 +80,12 @@ pub struct Task {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A wait: a task's registered expectation of a completion event.
 ///
 /// `correlation_id` identifies the wait and is the value a completion event carries. `task` is the waiting
 /// task. `deadline` is the earliest store time at which a timeout may settle the wait while it is still open; a
 /// wait that completed before the deadline stays completed. `cancel_rule` says when the wait is cancelled.
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wait {
     pub correlation_id: CorrelationId,
@@ -100,12 +100,12 @@ pub struct Wait {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// An operation: the record of an effect from its intent to its receipt.
 ///
 /// `id` is derived from the logical action, so every attempt of one action shares it. `payload_hash` is the
 /// hash of the bytes to send, `destination` the destination that receives them, and `receipt` the
 /// destination's own reference for the accepted write.
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operation {
     pub id: OperationId,
@@ -120,12 +120,12 @@ pub struct Operation {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A trace entry: one step of a run, such as a model call or a tool call.
 ///
 /// `run` is the run that took the step and `kind` the step's label. `model_version` and
 /// `instruction_version` name the model and the instructions where the step used them. `payload_ref` points to
 /// the step's bytes and `cost` is what the step spent.
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEntry {
     pub id: TraceId,
@@ -142,8 +142,8 @@ pub struct TraceEntry {
     pub schema_version: SchemaVersion,
 }
 
-/// A subject: a thing the agent tracks, such as a failing test, under its `kind` label and its `aliases`.
 #[derive(serde::Serialize, serde::Deserialize)]
+/// A subject: a thing the agent tracks, such as a failing test, under its `kind` label and its `aliases`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
     pub id: SubjectId,
@@ -155,12 +155,12 @@ pub struct Subject {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A link between two subjects. It reads "`from` `kind` `to`": a `caused_by` link from a failure to a change
 /// says the failure was caused by the change.
 ///
 /// `origin` says who drew the link. `evidence` holds the references it rests on, and `checked_commit` the
 /// commit at which it was last checked.
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     pub id: LinkId,
@@ -176,11 +176,11 @@ pub struct Link {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A claim: a statement about a subject, made by the run `origin_run`.
 ///
 /// `evidence` holds the references the claim rests on. `untrusted_origin` is `true` for a claim drawn from
 /// untrusted input. `state` starts at `Claimed`; a claim certifies nothing until it is verified.
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
     pub id: ClaimId,

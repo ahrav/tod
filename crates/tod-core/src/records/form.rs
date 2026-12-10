@@ -16,24 +16,32 @@ use super::{
 };
 use crate::ports::record_store::{Record, RecordKind};
 
+/// The longest stored body, in bytes. `encode` refuses a record whose body would be longer, and `decode` refuses
+/// longer bytes before it reads them, so every body `encode` writes is one `decode` reads.
+pub const MAX_BODY_LEN: usize = 1 << 20;
+
 /// The failures of `encode`, `decode` and `Key::from_bytes`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormError {
+    /// `decode` reached the end of the bytes inside the tag or inside a field.
     Truncated,
     /// The body's tag is 0; levels start at 1.
     ZeroTag,
-    /// The body's tag exceeds the reader's level.
+    /// The body's tag `stored` exceeds `reader`, the reader's level, for a body read as `kind`.
     NewerThanReader {
         kind: RecordKind,
         stored: u64,
         reader: u64,
     },
+    /// `decode` read a whole body of `kind` whose own `schema_version`, `body`, is a valid version other than
+    /// its tag, `tag`. A body version of 0 is a value `SchemaVersion` refuses and gives `InvalidValue`.
     TagMismatch {
         kind: RecordKind,
         tag: u64,
         body: u64,
     },
+    /// `decode` read a whole body and bytes remain after it.
     TrailingBytes,
     /// A field's bytes break the wire format: a varint longer than its type, an option or `bool` byte above 1,
     /// or text outside UTF-8.
@@ -44,12 +52,14 @@ pub enum FormError {
     /// The body decodes to a record whose own body differs from these bytes, such as a set out of order or a
     /// varint with a needless byte.
     NotCanonical,
-    /// `encode` refuses a record whose `schema_version` differs from `SchemaVersion::INITIAL`.
-    NotCurrent {
-        kind: RecordKind,
-        version: u64,
-    },
+    /// `encode` refuses a record of `kind` whose `schema_version`, `version`, differs from
+    /// `SchemaVersion::INITIAL`.
+    NotCurrent { kind: RecordKind, version: u64 },
+    /// `Key::from_bytes` refuses bytes that are no key of the kind: an id of the wrong length, or source bytes
+    /// that are not a valid `SourceId`.
     NotAKey(RecordKind),
+    /// The body is longer than `MAX_BODY_LEN`: `encode` refuses to write it, and `decode` to read it.
+    TooLarge,
 }
 
 impl fmt::Display for FormError {
@@ -78,6 +88,7 @@ impl fmt::Display for FormError {
                 "the {kind:?} record is at schema version {version}, off the form level"
             ),
             Self::NotAKey(kind) => write!(f, "the bytes are no {kind:?} key"),
+            Self::TooLarge => write!(f, "the body is longer than {MAX_BODY_LEN} bytes"),
         }
     }
 }
@@ -101,6 +112,29 @@ fn whole<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FormError> {
     }
 }
 
+/// A `postcard` output that holds at most `MAX_BODY_LEN` bytes and fails at the first byte past the bound.
+struct Bounded(Vec<u8>);
+
+impl postcard::ser_flavors::Flavor for Bounded {
+    type Output = Vec<u8>;
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        if bytes.len() > MAX_BODY_LEN - self.0.len() {
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<Vec<u8>> {
+        Ok(self.0)
+    }
+}
+
 fn body<T: Serialize>(
     kind: RecordKind,
     version: SchemaVersion,
@@ -112,30 +146,47 @@ fn body<T: Serialize>(
             version: version.get(),
         });
     }
-    postcard::to_allocvec(&(version.get(), record)).map_err(from_postcard)
+    postcard::serialize_with_flavor(&(version.get(), record), Bounded(Vec::new())).map_err(
+        |error| match error {
+            postcard::Error::SerializeBufferFull => FormError::TooLarge,
+            other => from_postcard(other),
+        },
+    )
 }
 
 /// The stored body of `record`: its tag, then its struct. Equal records give equal bytes. A record whose
-/// `schema_version` is not `SchemaVersion::INITIAL` has no body and gives `NotCurrent`.
+/// `schema_version` is not `SchemaVersion::INITIAL` has no body and gives `NotCurrent`, and a record whose body
+/// would be longer than `MAX_BODY_LEN` gives `TooLarge`.
 pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
-    let kind = record.kind();
     match record {
-        Record::Scope(scope) => body(kind, scope.schema_version, scope),
-        Record::Event(event) => body(kind, event.schema_version, event),
-        Record::Task(task) => body(kind, task.schema_version, task),
-        Record::Wait(wait) => body(kind, wait.schema_version, wait),
-        Record::Operation(operation) => body(kind, operation.schema_version, operation),
-        Record::TraceEntry(entry) => body(kind, entry.schema_version, entry),
-        Record::Subject(subject) => body(kind, subject.schema_version, subject),
-        Record::Link(link) => body(kind, link.schema_version, link),
-        Record::Claim(claim) => body(kind, claim.schema_version, claim),
-        Record::SourceCursor(cursor) => body(kind, cursor.schema_version, cursor),
-        Record::Note(note) => body(kind, note.schema_version, note),
+        Record::Scope(r) => body(RecordKind::Scope, r.schema_version, r),
+        Record::Event(r) => body(RecordKind::Event, r.schema_version, r),
+        Record::Task(r) => body(RecordKind::Task, r.schema_version, r),
+        Record::Wait(r) => body(RecordKind::Wait, r.schema_version, r),
+        Record::Operation(r) => body(RecordKind::Operation, r.schema_version, r),
+        Record::TraceEntry(r) => body(RecordKind::TraceEntry, r.schema_version, r),
+        Record::Subject(r) => body(RecordKind::Subject, r.schema_version, r),
+        Record::Link(r) => body(RecordKind::Link, r.schema_version, r),
+        Record::Claim(r) => body(RecordKind::Claim, r.schema_version, r),
+        Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r),
+        Record::Note(r) => body(RecordKind::Note, r.schema_version, r),
     }
 }
 
-/// `decode` accepts a body only where `encode` of the decoded record gives the same bytes.
+/// The record of `kind` that `bytes` hold, read as the shape of `kind`.
+///
+/// `kind` alone selects the shape, and a body holds no kind code, so bytes written for one kind may decode as
+/// another; a store reads `kind` from its row and compares the decoded record's key with the row's key. On
+/// success the record is the one value whose `encode` gives `bytes`. The refusals: `TooLarge` for more than
+/// `MAX_BODY_LEN` bytes; `Truncated` for bytes that end inside the tag or a field; `ZeroTag` for a tag of 0;
+/// `NewerThanReader` for a tag above `SchemaVersion::INITIAL`; `Malformed` for a field whose bytes break the
+/// wire format; `InvalidValue` for a field value its type refuses; `TrailingBytes` for bytes after the body;
+/// `TagMismatch` for a whole body whose own valid `schema_version` differs from its tag; and `NotCanonical` for a
+/// body that differs from the encoding of the record it decodes to.
 pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
+    if bytes.len() > MAX_BODY_LEN {
+        return Err(FormError::TooLarge);
+    }
     let (tag, rest) = postcard::take_from_bytes::<u64>(bytes).map_err(from_postcard)?;
     let reader = SchemaVersion::INITIAL.get();
     if tag == 0 {
@@ -176,7 +227,8 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
 }
 
 impl RecordKind {
-    /// Stores persist this code in the kind column.
+    /// Stores persist this code in the kind column. A code is stored data: it never changes and is never reused,
+    /// and a new kind takes the next unused code.
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {

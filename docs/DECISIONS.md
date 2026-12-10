@@ -358,10 +358,18 @@ gives that encoding a published, stable wire format, version 1.1 of its specific
 map, so a body holds the field values alone in field order. `cargo tree -p tod-core -e normal,build` counts 6
 crates under `serde` (`serde_core`, `serde_derive`, `proc-macro2`, `quote`, `syn`, `unicode-ident`) and 10 under
 `postcard` (`cobs`, `thiserror`, `thiserror-impl`, and `serde` with its 6), so the core's graph grows by 11 crates,
-from 9 to 20 on the aarch64 host; the graph across every target adds the same 11. Each is licensed
-`MIT OR Apache-2.0` (`unicode-ident` adds `Unicode-3.0`), and `cargo deny check` under the campaign's policy reports
-advisories, bans, licenses and sources ok. Neither crate reads a clock, a file or the network; the core stays free
-of I/O.
+from 9 to 20 on the aarch64 host; the graph across every target adds the same 11. `Cargo.lock` gains 13 package
+versions: those 11, and `embedded-io` 0.4.0 and 0.6.1, which `postcard` names as optional dependencies behind
+features this workspace leaves off, so the lock file records them and no target builds them. Each of the 13 is
+licensed `MIT OR Apache-2.0` (`unicode-ident` adds `Unicode-3.0`), and `cargo deny check` under the campaign's
+policy reports advisories, bans, licenses and sources ok. Neither crate reads a clock, a file or the network; the
+core stays free of I/O.
+
+`serde_json` 1.0 (resolved 1.0.157, default features off, feature `alloc`) is a dev-dependency of the core alone:
+one test reads a `PortError` back in a format that tells a struct from a tuple, which a hand-written serializer
+would take far more than a hundred lines to give. It adds 4 crates to the test graph (`serde_json`, `itoa`,
+`memchr`, `zmij`), licensed `MIT OR Apache-2.0`, `Unlicense OR MIT` (`memchr`) and `MIT` (`zmij`), which
+`cargo deny check` accepts; no build of the core outside its tests compiles them.
 
 ### A stored body is a tag and the record's struct
 
@@ -369,41 +377,80 @@ of I/O.
 `encode(&Record)` gives the varint of the record's `schema_version`, the tag, followed by the `postcard` encoding
 of the record's struct, and `decode(RecordKind, &[u8])` reads it back. The form level is `SchemaVersion::INITIAL`,
 the version every record constructor stamps; it is 1 and serves all eleven kinds, and the form adds no second
-constant. `encode` refuses a record whose `schema_version` is not the level with `FormError::NotCurrent`, so both
-adapters answer a put of such a record with `Invalid`. `decode` refuses a tag of 0 (`ZeroTag`), a tag above the
-level with `NewerThanReader` and the kind and both versions, since a read followed by a put would drop the fields
-of the newer level, a cut body (`Truncated`), a trailing byte (`TrailingBytes`), and a body whose own
-`schema_version` differs from its tag (`TagMismatch`). A lower tag will select a frozen copy of that level's shape
-and fill each later field with its default; level 1 has no lower level, so no such copy exists yet. Every accepted
-body yields a record at the current level. `FormError` is `#[non_exhaustive]`.
+constant. `encode` refuses a record whose `schema_version` is not the level with `FormError::NotCurrent`; a store
+adapter that writes through `encode` answers a put of such a record with `Invalid`. In this change no adapter
+calls `encode` yet: the in-memory adapter and the conformance suite of the record store stay as they are, the
+SQLite adapter's unit wires `encode` into its puts, and the unit of the indexed reads changes the one suite helper
+that raises a record's version.
 
-`decode` also refuses a body that is not the one `encode` gives for the record it decodes to (`NotCanonical`). The
+`decode` refuses, in this order: bytes longer than `MAX_BODY_LEN` (`TooLarge`); bytes that end inside the tag
+(`Truncated`) or a tag varint longer than a `u64` (`Malformed`); a tag of 0 (`ZeroTag`); a tag above the level with `NewerThanReader` and the kind and both
+versions, since a read followed by a put would drop the fields of the newer level; then, while reading the
+struct, a cut body (`Truncated`), a field whose bytes break the wire format (`Malformed`) and a field value its
+type refuses (`InvalidValue`); a trailing byte (`TrailingBytes`); and last, for a body that decoded whole, a valid
+`schema_version` other than its tag (`TagMismatch`), and then a body other than the record's own (`NotCanonical`). A body
+`schema_version` of 0 is a value `SchemaVersion` refuses, so it gives `InvalidValue` while the struct is read and
+never reaches the tag comparison. A lower tag will select a frozen copy of that level's shape and fill each later
+field with its default; level 1 has no lower level, so no such copy exists yet. At level 1 every accepted body
+yields a record at the current level. `FormError` is `#[non_exhaustive]`.
+
+`decode` refuses a body that is not the one `encode` gives for the record it decodes to (`NotCanonical`). The
 wire format reads a varint with a needless byte and a set out of order or with a repeated member, and each of these
-decodes to a record whose own body differs from the stored one. Refusing them keeps one body for each record, so
-the stored bytes are a function of the value alone in both directions; the check costs one encode for each decode.
-A body of a lower level, once one exists, is compared with the encoding of its frozen value at its own level,
-before the value is filled up to the current shape.
+decodes to a record whose own body differs from the stored one. Refusing them keeps one body for each record of a
+kind at a level, so within one kind and level the stored bytes are a function of the value alone in both
+directions; the check costs one encode for each decode. A body holds no kind code: the kind comes from the store's
+row, bytes written for one kind may decode as another, and a successful decode does not establish the kind, so a
+store compares the decoded record's key with its row's key. A body of a lower level, once one exists, is compared
+with the encoding of its frozen value at its own level, before the value is filled up to the current shape.
 A field whose bytes break the wire format (a varint longer than its type, an option or `bool` byte above 1, text
 outside UTF-8) gives `Malformed`, and a value its type refuses, a variant past an enum's last among them, gives
 `InvalidValue`.
 
+### A body is at most 1 MiB
+
+`MAX_BODY_LEN` is 1,048,576 bytes. `decode` refuses longer bytes before it reads them, and `encode` writes through
+a `postcard` output that fails at the first byte past the bound, so a record whose body would be longer gives
+`TooLarge` before more than the bound is held, and every body `encode` writes is one `decode` reads. A record is
+metadata: every payload stands in the blob store by its hash, and the longest single text of a record is 4,096
+bytes, so the bound holds some 250 texts at their longest or some 60,000 ids in one list. The bound caps what one
+decode holds. A stored member of a list becomes at most about 28 bytes of heap for each stored byte, the extreme
+being a one-byte alias, two stored bytes that become a `String` and its allocation, so one decode of a body at the
+bound holds at most about 28 MiB beyond its input, plus at most 1 MiB that `serde` reserves for each list from its
+stored count, plus the re-encoded body of the canonical check. The bound is part of the stored form: lowering it
+would leave stored bodies unreadable, so it never falls, and raising it reaches every reader before any writer
+uses it, since a reader of the old bound refuses the longer bodies with `TooLarge`.
+
 ### Constrained types decode through their checks
 
-No refused value is built by a decode. Each constrained type decodes through its validating constructor by
+No refused value is built by a decode. Each constrained type decodes through a public validating conversion by
 `#[serde(try_from = ..)]` above the type: the five labels and the ten bounded texts from a `String`, refused with
-their `TextError`; `SchemaVersion` and `GoalVersion` from a `u64`, refused below their start (`FencingToken` accepts
-every value); and `PortError` from its kind and detail, refused with `TextError::TooLong` when the detail is longer
-than `PortError::MAX_DETAIL_LEN`, while a detail at the bound is kept as stored. `DeliveryId` decodes through its
-two bounded texts. A stored `Position` of 0 decodes as `Position::START`, as "Position zero is reserved for the
-start cursor" has it, so a position has no invalid stored value; a minted id, a hash and an operation id are any
-bytes of their length. Each `TryFrom` impl is public and checks what its type's `new` checks.
+their `TextError`; `SchemaVersion` and `GoalVersion` from a `u64`, refused below their start with `CounterError`
+(`FencingToken` shares the definition and accepts every value); and `PortError` from its kind and detail. The
+labels', the texts' and the counters' conversions accept exactly what their type's `new` accepts. `PortError`'s
+keeps a detail of up to `PortError::MAX_DETAIL_LEN` bytes, the empty detail and one at the bound among them, as
+stored, and refuses a longer one with `TextError::TooLong` where `PortError::new` cuts it, so a stored detail is
+read back whole or not at all. `decode` reports each refusal as `InvalidValue`. `DeliveryId` decodes through its
+two bounded texts: its own constructor checks nothing beyond them. A stored `Position` of 0 decodes as
+`Position::START`, as "Position zero is reserved for the start cursor" has it, so a position has no invalid stored
+value; a minted id, a hash and an operation id are any bytes of their length.
 
-On each of the nine sealed structs the `serde` derive is an attribute line of its own, `#[derive(serde::Serialize,
-serde::Deserialize)]`, above the unchanged line `#[derive(Debug, Clone, PartialEq, Eq)]`, which stays directly above
-the struct line that the records' seal reads; the two auxiliary records and the other stored types take the same
-line. The derives name their full paths, so `port_error.rs` gains no `use` line. `rustfmt.toml` sets `merge_derives
-= false`, since `rustfmt` otherwise merges the two lines into one. The minted ids and `OperationId` gain
-`from_bytes`, a constructor from their bytes visible in the crate alone.
+The stored types' `serde` impls serve the stored form, and each reads the shape it writes. `PortError` writes a
+struct of its two fields and reads from a private struct of the same name, fields and field order, which the
+conversion then checks; `postcard` gives the two shapes one byte sequence, and a test reads a `PortError` back
+through `serde_json`, which tells a struct from a tuple. A label, a bounded text and a counter write a newtype
+struct and read their inner value, a pair that every format with transparent newtype structs, `postcard` and
+`serde_json` among them, reads back.
+
+The `serde` derive is an attribute line of its own, `#[derive(serde::Serialize, serde::Deserialize)]`, first among
+a stored type's attributes, above its doc comment, with its `#[serde(try_from = ..)]` line, where it has one,
+directly below it. On each of the nine sealed structs the unchanged line `#[derive(Debug, Clone, PartialEq, Eq)]`
+stays directly above the struct line that the records' seal reads; the two auxiliary records and the other stored
+types take the same layout. `rustfmt` merges two adjacent derive lines into one, and the doc comment between them
+keeps them apart under its default settings, so the workspace's formatting gate stays as it is. The derives name
+their full paths, so `port_error.rs` gains no `use` line. Every stored type takes the derive except the eleven
+minted ids, whose `serde` impls are written by hand to give their 16 bytes; `CompartmentId`, `OperationId` and
+`ContentHash` take the derive. The minted ids and `OperationId` gain `from_bytes`, a constructor from their bytes
+visible in the crate alone.
 
 ### Ids, hashes and keys inside a body
 
@@ -417,12 +464,26 @@ which the variant goldens pin. The kind codes serve a store's own column and sta
 
 `RecordKind::code` gives the kinds the codes 1 to 11 in the order `Scope`, `Event`, `Task`, `Wait`, `Operation`,
 `TraceEntry`, `Subject`, `Link`, `Claim`, `SourceCursor`, `Note`, from an explicit table, never from declaration
-order. `Key::to_bytes` gives the identity's raw bytes, 16 for a minted id, most significant byte first, 32 for an
-operation id and the text's bytes for a source, and `Key::from_bytes(kind, bytes)` reads them back, refusing bytes
-that are no key of that kind with `NotAKey`. Within one kind the bytewise order of key bytes equals the order of
-`Key`, since both adapters return `scan` in that order; a length prefix would sort the source `b` before `aa`.
-`DeliveryId::to_bytes` gives the delivery's stored form at level 1, the source's text and then the key's text, each
-after its length as a varint; the delivery column holds these bytes, and no later level changes them.
+order. A kind code is stored data in every row's key: a code never changes and is never reused, and a new kind
+takes the next unused code by an explicit entry of the table. `Key::to_bytes` gives the identity's raw bytes, 16
+for a minted id, most significant byte first, 32 for an operation id and the text's bytes for a source, and
+`Key::from_bytes(kind, bytes)` reads them back, refusing bytes that are no key of that kind with `NotAKey`. Within
+one kind the bytewise order of key bytes equals the order of `Key`, since both adapters return `scan` in that
+order; a length prefix would sort the source `b` before `aa`. `DeliveryId::to_bytes` gives the delivery's stored
+form at level 1, the source's text and then the key's text, each after its length as a varint; the delivery column
+holds these bytes, and no later level changes them.
+
+### Where the stored codes are fixed
+
+This replaces the sentence of "What the other supporting values hold" that gives "the stored code of each kind,
+and a reader's handling of a code it does not know" to the first adapter that writes bytes. The core's stored form
+now fixes the codes, since every adapter and the trace manifest store the same bytes: a record kind's code is
+`RecordKind::code` above, and a `PortErrorKind` is stored as its variant's number in declaration order, pinned by
+a golden for each variant. A reader refuses a stored `PortErrorKind` number past the last variant with
+`InvalidValue`; it never reads one as `OutcomeUnknown`, which is the fallback of a caller outside the core for an
+in-memory kind it does not know, and the Rust enum stays `#[non_exhaustive]` for that caller. Once the stability
+rules bind, a new `PortErrorKind` is appended and raises the level. A store's handling of a record kind code it
+does not know stays with that store's adapter.
 
 ### What `decode` checks across fields
 
@@ -435,18 +496,28 @@ that breaks one decodes as stored. The canonical check above compares bytes and 
 No map, float or pointer-sized integer stands in a stored type. A set such as `Authority` encodes in sorted order,
 so the `Ord` of a set's member type is part of the stored form. Fields keep their order and their types. Enum
 variants are only appended; serde numbers them by declaration order, whatever discriminant they carry. A record
-gains a field only at its end, with a default. The wire format reads a struct as a fixed sequence of fields, so
-every added field is a level change, and the conversion from the frozen copy of the old shape supplies the default.
-Every change of stored bytes, or of the values a stored type accepts, raises the level by one in the same commit.
-Key bytes and index column bytes never change, and a new projection is a new column. A golden constant is never
-edited. The rules bind from the first store that outlives a test run, the first deployment's. Until then the level
-stays 1, and a golden changes only beside an entry of this file that says why.
+gains a field only at its end, after every existing field, with a default. At level 1 the four common fields end
+each record, as "The nine records keep one plain form, frozen at the seal" has it; that layout describes the level
+1 shape, and a field added later stands after `schema_version`. The wire format reads a struct as a fixed sequence
+of fields, so every added field is a level change, and the conversion from the frozen copy of the old shape
+supplies the default. Every change of stored bytes, or of the values a stored type accepts, raises the level by one
+in the same commit. Key bytes and index column bytes never change, and a new projection is a new column. The values
+a stored identity accepts, the key identities and `DeliveryId` among them, never narrow: a key, a reference in a
+body and an index column all hold the same identity, so a change that refuses an identity once accepted needs a
+migration of keys, references and index columns together, which a level raise of the body alone does not give. A
+golden constant is never edited. The rules bind from the first store that outlives a test run, the first
+deployment's. Until then the level stays 1, and a golden changes only beside an entry of this file that says why.
 
-A level raise is read before it is written. Since the level is both what the writer stamps and the highest level
-the reader takes, a binary rolled back past a raise refuses the new bodies with `NewerThanReader`; a raise
-therefore ships in two releases, the first reading the new level and writing the old one, the second writing the
-new one. The key bytes order a kind's keys; the delivery bytes serve lookups by equality alone, since their length
-prefix sorts the source `b` before `aa`.
+A level raise is read before it is written. The level is both what the writer stamps and the highest level the
+reader takes, so a binary rolled back past a raise refuses the new bodies with `NewerThanReader`. The first raise
+designs its own rollout: it splits the reader's highest level from the writer's level, replacing "the form adds no
+second constant", and it states which release raises a store's form level and how the open-time and commit-time
+checks of the store's level treat a release whose reader level is above its writer level. A release that reads a
+record at a newer level writes it back at that level or refuses the put with a named error, and never narrows it,
+so a read followed by a put drops no field.
+
+The key bytes order a kind's keys; the delivery bytes serve lookups by equality alone, since their length prefix
+sorts the source `b` before `aa`.
 
 Three consequences follow for later shapes. A frozen copy of an old shape names only frozen types and literal
 defaults, so a later change of a live type cannot move the old bytes. No `skip`, `skip_serializing_if`, `flatten`,

@@ -9,6 +9,7 @@ const SERVES_GOAL: u8 = 0;
 /// The tag byte of `Serves::Finding`, which the subject id's 16 bytes follow.
 const SERVES_FINDING: u8 = 1;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The id of one logical action on a destination: a BLAKE3 digest of five inputs, the compartment, the task's
 /// id, the task's `serves` value, the effect kind and the destination. A goal-serving task's operation id takes
 /// the task's id: where `serves` is `Goal`, the encoded field is the goal tag byte followed by the task id's 16
@@ -16,7 +17,6 @@ const SERVES_FINDING: u8 = 1;
 /// subject id's 16 bytes, and the task's id stays out of the digest, so two tasks that serve one finding keep
 /// one id for one kind and destination. A takeover keeps the task, so the same action keeps its id across
 /// attempts, replacement workers and new wordings.
-#[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OperationId([u8; 32]);
 

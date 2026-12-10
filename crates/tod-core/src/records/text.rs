@@ -7,7 +7,8 @@ use std::fmt;
 pub enum TextError {
     /// The text is empty.
     Empty,
-    /// The text is longer, in bytes, than its type's `MAX_LEN`.
+    /// The text is longer, in bytes, than its bound: its type's `MAX_LEN`, or `PortError::MAX_DETAIL_LEN` for a
+    /// stored port error's detail.
     TooLong,
     /// A label holds a byte other than a lowercase ASCII letter, a digit, `_`, `-` or `.`.
     BadLabelByte,
@@ -52,11 +53,11 @@ fn check_label(text: &str) -> Result<(), TextError> {
 /// Defines the kind labels: open sets of values, each a short lowercase name.
 macro_rules! kind_label {
     ($($(#[$doc:meta])* $name:ident;)+) => {$(
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = "String")]
         $(#[$doc])*
         ///
         /// An open label: 1 to `MAX_LEN` bytes, each a lowercase ASCII letter, a digit, `_`, `-` or `.`.
-        #[derive(serde::Serialize, serde::Deserialize)]
-        #[serde(try_from = "String")]
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
@@ -102,11 +103,11 @@ kind_label! {
 /// Defines the bounded text types: opaque text of 1 to `MAX_LEN` bytes, compared byte for byte.
 macro_rules! bounded_text {
     ($($(#[$doc:meta])* $name:ident, at most $max:literal bytes;)+) => {$(
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = "String")]
         $(#[$doc])*
         ///
         #[doc = concat!("Opaque text of 1 to ", stringify!($max), " bytes, compared byte for byte.")]
-        #[derive(serde::Serialize, serde::Deserialize)]
-        #[serde(try_from = "String")]
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
 
@@ -159,8 +160,8 @@ bounded_text! {
     Statement, at most 4096 bytes;
 }
 
-/// One delivery of a source: the source and the source's own key for the delivery.
 #[derive(serde::Serialize, serde::Deserialize)]
+/// One delivery of a source: the source and the source's own key for the delivery.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeliveryId {
     source: SourceId,
