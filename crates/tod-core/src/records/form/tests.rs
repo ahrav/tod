@@ -2661,10 +2661,10 @@ fn a_list_of_128_members_keeps_its_order_and_repeats() {
     assert_eq!(decode(RecordKind::Note, &body), Ok(note));
 }
 
-/// Indices 100 and 120 both pass 7 to `make`, placing the duplicate input beyond the first 100 members.
+/// `make` receives 7 at adjacent indices 100 and 101 and again at index 120.
 fn members_128<T>(make: impl Fn(u8) -> T) -> Vec<T> {
     (0..128u8)
-        .map(|i| make(if i == 100 { 7 } else { 127 - i }))
+        .map(|i| make(if i == 100 || i == 101 { 7 } else { 127 - i }))
         .collect()
 }
 
