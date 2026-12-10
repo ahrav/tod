@@ -19,11 +19,12 @@ impl FsBlobStore {
             settle(&mut state, read)?
         };
         match data {
-            Some(bytes) if ContentHash::of(&bytes) != *hash => Err(PortError::new(
+            None => Ok(None),
+            Some(Some(bytes)) if ContentHash::of(&bytes) == *hash => Ok(Some(bytes)),
+            Some(_) => Err(PortError::new(
                 PortErrorKind::Refused,
                 "the stored bytes do not match their hash",
             )),
-            data => Ok(data),
         }
     }
 
@@ -32,13 +33,15 @@ impl FsBlobStore {
         state: &mut State,
         compartment: CompartmentId,
         hash: &ContentHash,
-    ) -> Result<Option<Vec<u8>>, Failure> {
+    ) -> Result<Option<Option<Vec<u8>>>, Failure> {
         let Some(entry) = self.opened(state, compartment)? else {
             return Ok(None);
         };
         entry
             .connection
-            .query_row(READ, [&hash.as_bytes()[..]], |row| row.get(0))
+            .query_row(READ, [&hash.as_bytes()[..]], |row| {
+                Ok(row.get_ref(0)?.as_blob().ok().map(<[u8]>::to_vec))
+            })
             .optional()
             .map_err(|error| read_failure("read the payload", &error))
     }

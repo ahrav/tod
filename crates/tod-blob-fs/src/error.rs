@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io::ErrorKind;
 
+use rusqlite::ffi;
 use tod_core::port_error::{PortError, PortErrorKind};
 
 use crate::State;
@@ -25,12 +26,24 @@ pub enum ErrorClass {
 impl ErrorClass {
     pub(crate) const fn of_code(code: i32) -> Self {
         match code & 0xff {
-            5 | 6 => Self::Busy,
-            13 => Self::Full,
-            10 => Self::Io,
-            11 | 26 => Self::Corrupt,
+            ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED => Self::Busy,
+            ffi::SQLITE_FULL => Self::Full,
+            ffi::SQLITE_IOERR => Self::Io,
+            ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB => Self::Corrupt,
             _ => Self::Other,
         }
+    }
+}
+
+impl fmt::Display for ErrorClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "busy",
+            Self::Full => "full",
+            Self::Io => "I/O",
+            Self::Corrupt => "corrupt",
+            Self::Other => "other",
+        })
     }
 }
 
@@ -73,6 +86,10 @@ pub enum OpenError {
     InTransaction,
     /// `adopt` named a compartment whose file the handle holds open.
     AlreadyOpen,
+    /// The store refuses the connection at the named check; `adopt` and the lazy open list the checks. commentlint: allow(JUDGE)
+    Unsupported { check: &'static str },
+    /// `adopt` received a connection on a file other than the compartment's file under this root. commentlint: allow(JUDGE)
+    OtherFile,
     /// An engine or filesystem error at a named step; `code` is the engine's extended result code, the
     /// operating system's error number, or 0.
     Failed {
@@ -93,27 +110,15 @@ impl OpenError {
         }
     }
 
+    pub(crate) const fn unsupported(check: &'static str) -> Self {
+        Self::Unsupported { check }
+    }
+
     pub(crate) fn io(step: &'static str) -> impl Fn(std::io::Error) -> Self {
         move |error| {
             let (class, code) = io_class(&error);
             Self::Failed { step, class, code }
         }
-    }
-
-    pub(crate) const fn setting(step: &'static str) -> Self {
-        Self::Failed {
-            step,
-            class: ErrorClass::Other,
-            code: 0,
-        }
-    }
-
-    pub(crate) fn port(&self) -> PortError {
-        let kind = match self {
-            Self::Failed { .. } => PortErrorKind::Unavailable,
-            _ => PortErrorKind::Refused,
-        };
-        PortError::new(kind, &format!("the compartment's file: {self}"))
     }
 }
 
@@ -210,7 +215,7 @@ fn io_class(error: &std::io::Error) -> (ErrorClass, i32) {
 }
 
 fn failed(step: &str, class: ErrorClass, code: i32) -> String {
-    format!("{step} failed: {class:?} error, code {code}")
+    format!("{step} failed: {class} error, code {code}")
 }
 
 /// `Failure` carries the call's port error. When the error quarantines the handle, `Failure` also carries
@@ -220,25 +225,27 @@ pub(crate) struct Failure {
     pub(crate) fault: Option<Fault>,
 }
 
-const TOO_BIG: i32 = 18;
-
-/// A busy `BEGIN` leaves the handle usable, and an oversized payload is `Refused`; every other write error
-/// quarantines the handle.
-pub(crate) fn write_failure(step: &'static str, error: &rusqlite::Error) -> Failure {
+/// `SQLITE_TOOBIG` yields `Refused`; a busy error leaves the handle usable when `busy_usable` is true.
+/// All remaining engine errors quarantine the handle.
+pub(crate) fn write_failure(
+    step: &'static str,
+    error: &rusqlite::Error,
+    busy_usable: bool,
+) -> Failure {
     let fault = Fault::engine(step, error);
     match (fault.class, fault.code & 0xff) {
-        (ErrorClass::Busy, _) => fault.usable(),
-        (_, TOO_BIG) => fault.refused(),
+        (ErrorClass::Busy, _) if busy_usable => fault.usable(),
+        (_, ffi::SQLITE_TOOBIG) => fault.refused(),
         _ => fault.quarantine(PortErrorKind::Unavailable),
     }
 }
 
-/// The engine's corruption error quarantines the handle; the probe's oversized payload is `Refused`.
+/// An engine corruption error quarantines the handle; `SQLITE_TOOBIG` yields `Refused`.
 pub(crate) fn read_failure(step: &'static str, error: &rusqlite::Error) -> Failure {
     let fault = Fault::engine(step, error);
     match (fault.class, fault.code & 0xff) {
         (ErrorClass::Corrupt, _) => fault.quarantine(PortErrorKind::Unavailable),
-        (_, TOO_BIG) => fault.refused(),
+        (_, ffi::SQLITE_TOOBIG) => fault.refused(),
         _ => fault.usable(),
     }
 }
@@ -255,8 +262,12 @@ pub(crate) fn settle<T>(state: &mut State, result: Result<T, Failure>) -> Result
 
 impl From<OpenError> for Failure {
     fn from(error: OpenError) -> Self {
+        let kind = match error {
+            OpenError::Failed { .. } => PortErrorKind::Unavailable,
+            _ => PortErrorKind::Refused,
+        };
         Self {
-            error: error.port(),
+            error: PortError::new(kind, &format!("the compartment's file: {error}")),
             fault: None,
         }
     }

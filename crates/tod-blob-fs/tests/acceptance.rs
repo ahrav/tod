@@ -14,12 +14,13 @@ mod acceptance {
             use std::time::{Duration, Instant};
 
             use rusqlite::{Connection, OpenFlags};
-            use tod_blob_fs::{Durability, ErrorClass, FsBlobStore, MARKER, OpenError};
+            use tod_blob_fs::{Durability, ErrorClass, FsBlobStore, OpenError};
             use tod_core::port_error::{PortError, PortErrorKind};
             use tod_core::ports::blob_store::BlobStore;
             use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
             const ROLE: &str = "TOD_BLOB_FS_ROLE";
+            const MARKER: &str = "LAYOUT";
             const MODULE: &str = "acceptance::p1::repeated_payload_stored_once";
             const TOKEN: &str = "tod-blob-fs-protocol";
             const DEADLINE: Duration = Duration::from_secs(60);
@@ -93,6 +94,9 @@ mod acceptance {
 
             fn fresh_case(case: &str) -> PathBuf {
                 let dir = case_dir(case);
+                if fs::symlink_metadata(&dir).is_ok_and(|found| !found.is_dir()) {
+                    fs::remove_file(&dir).expect("remove the entry at the case's path");
+                }
                 if dir.exists() {
                     let mut pending = vec![dir.clone()];
                     while let Some(at) = pending.pop() {
@@ -180,6 +184,10 @@ mod acceptance {
                     .expect("read every row")
             }
 
+            fn model_set(payloads: &[Vec<u8>]) -> BTreeSet<&Vec<u8>> {
+                payloads.iter().collect()
+            }
+
             fn model_rows<'a>(payloads: impl IntoIterator<Item = &'a Vec<u8>>) -> Rows {
                 let distinct: BTreeSet<(Vec<u8>, usize)> = payloads
                     .into_iter()
@@ -216,10 +224,10 @@ mod acceptance {
             }
 
             fn snapshot(paths: &[PathBuf]) -> Vec<Option<(usize, ContentHash)>> {
-                let read = |path| {
-                    fs::read(path)
-                        .ok()
-                        .map(|bytes| (bytes.len(), hash_of(&bytes)))
+                let read = |path: &PathBuf| match fs::read(path) {
+                    Ok(bytes) => Some((bytes.len(), hash_of(&bytes))),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("read {path:?}: {error}"),
                 };
                 paths.iter().map(read).collect()
             }
@@ -287,7 +295,14 @@ mod acceptance {
             impl Drop for Running {
                 fn drop(&mut self) {
                     let _ = self.child.kill();
-                    let _ = self.child.wait();
+                    let end = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < end {
+                        if !matches!(self.child.try_wait(), Ok(None)) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    eprintln!("{}: the child outlived its cleanup's deadline", self.what);
                 }
             }
 
@@ -344,6 +359,13 @@ mod acceptance {
                 std::process::exit(3)
             }
 
+            fn page_size(file: &[u8]) -> usize {
+                match u16::from_be_bytes([file[16], file[17]]) {
+                    1 => 65_536,
+                    size => usize::from(size),
+                }
+            }
+
             fn hash_of(bytes: &[u8]) -> ContentHash {
                 ContentHash::of(bytes)
             }
@@ -376,10 +398,14 @@ mod acceptance {
                             draws.bytes(len)
                         })
                         .collect();
-                    let mut places: Vec<usize> = (0..count)
-                        .map(|i| if i < 3 { i } else { draws.within(0, 2) })
+                    let places: Vec<usize> = (0..count)
+                        .map(|i| match i {
+                            0 => 2,
+                            2 => 0,
+                            3 => 1,
+                            _ => draws.within(0, 2),
+                        })
                         .collect();
-                    draws.shuffle(&mut places);
                     let mut first = Vec::new();
                     for (payload, &place) in places.iter().enumerate() {
                         if place != 1 {
@@ -425,19 +451,13 @@ mod acceptance {
 
                 fn check_reads(&self, store: &FsBlobStore, root: &Path) {
                     for at in 0..2 {
-                        let held: BTreeSet<usize> = self
-                            .first
-                            .iter()
-                            .filter(|&&(place, _)| place == at)
-                            .map(|&(_, payload)| payload)
-                            .collect();
+                        let mut absent = 0;
                         for (payload, bytes) in self.payloads.iter().enumerate() {
                             let found = store.get(self.compartments[at], &hash_of(bytes));
-                            let shared = self
-                                .payloads
-                                .iter()
-                                .enumerate()
-                                .any(|(other, same)| held.contains(&other) && same == bytes);
+                            let shared = self.first.iter().any(|&(place, other)| {
+                                place == at && self.payloads[other] == *bytes
+                            });
+                            absent += usize::from(!shared);
                             let expected = shared.then(|| bytes.clone());
                             assert_eq!(
                                 found,
@@ -445,6 +465,7 @@ mod acceptance {
                                 "payload {payload} in compartment {at}: the exact bytes, or none for a hash the compartment never took"
                             );
                         }
+                        assert!(absent > 0, "compartment {at} lacks a hash the other holds");
                     }
                     let untouched = self.compartments[2];
                     for bytes in &self.payloads {
@@ -576,7 +597,7 @@ mod acceptance {
                         draws.bytes(len)
                     })
                     .collect();
-                let len = draws.within(200, 900);
+                let len = draws.within(200, 400);
                 let target = draws.bytes(len);
                 let offset = draws.within(0, len - 1);
                 let mask = u8::try_from(draws.within(1, 255)).expect("a mask fits a byte");
@@ -609,6 +630,19 @@ mod acceptance {
                     kind(store.get(home, &hash)),
                     PortErrorKind::Refused,
                     "a row whose bytes do not match the hash is refused"
+                );
+                let mut flipped = target.clone();
+                flipped[offset] ^= mask;
+                let kept: Vec<u8> = engine_open(&path)
+                    .query_row(
+                        "SELECT data FROM blob WHERE hash = ?1",
+                        [&hash.as_bytes()[..]],
+                        |row| row.get(0),
+                    )
+                    .expect("the refused row stays");
+                assert_eq!(
+                    kept, flipped,
+                    "the refusal leaves the damaged bytes as they were"
                 );
                 assert_eq!(
                     store.put(home, &target),
@@ -656,8 +690,7 @@ mod acceptance {
                 }
             }
 
-            fn killed_child(root: &Path, index: usize) -> ! {
-                let plan = kill_plan();
+            fn killed_child(root: &Path, plan: &KillPlan, index: usize) -> ! {
                 let (site, bytes) = &plan.activations[index];
                 let site = *site;
                 let store = open(root);
@@ -709,7 +742,7 @@ mod acceptance {
                 let root = case_dir(CASE).join("root");
                 if let Some(role) = role() {
                     let index = role.strip_prefix("kill:").expect("a kill role");
-                    killed_child(&root, index.parse().expect("an activation index"));
+                    killed_child(&root, &plan, index.parse().expect("an activation index"));
                 }
                 let dir = fresh_case(CASE);
                 assert_eq!(
@@ -747,6 +780,13 @@ mod acceptance {
                     }
                     let store = open(&root);
                     reopened += 1;
+                    for earlier in model_set(&held) {
+                        assert_eq!(
+                            store.get(plan.home, &hash_of(earlier)),
+                            Ok(Some(earlier.clone())),
+                            "{what}: an earlier acknowledged payload reads back whole"
+                        );
+                    }
                     let expected = (*site != 1).then(|| bytes.clone());
                     assert_eq!(
                         store.get(plan.home, &hash),
@@ -787,8 +827,10 @@ mod acceptance {
                 let mut entries = Vec::new();
                 let mut pending = vec![root.to_path_buf()];
                 while let Some(path) = pending.pop() {
-                    let Ok(found) = fs::symlink_metadata(&path) else {
-                        continue;
+                    let found = match fs::symlink_metadata(&path) {
+                        Ok(found) => found,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => panic!("stat {path:?}: {error}"),
                     };
                     let mode = found.permissions().mode();
                     if found.is_dir() {
@@ -797,7 +839,8 @@ mod acceptance {
                         }
                         entries.push((path, None, mode));
                     } else {
-                        entries.push((path.clone(), fs::read(&path).ok(), mode));
+                        let bytes = fs::read(&path).expect("read a fixture file");
+                        entries.push((path.clone(), Some(bytes), mode));
                     }
                 }
                 entries.sort();
@@ -841,13 +884,62 @@ mod acceptance {
                     let root = root_with(&format!("prefix_{len}"), Some(&marker[..len]));
                     fixtures.push((root, OpenError::Marker));
                 }
-                let group_root = root_with("group_root", Some(&marker));
-                fs::set_permissions(&group_root, Permissions::from_mode(0o750)).expect("set 0750");
-                fixtures.push((group_root, OpenError::ModeBits));
-                let group_marker = root_with("group_marker", Some(&marker));
-                fs::set_permissions(group_marker.join(MARKER), Permissions::from_mode(0o640))
-                    .expect("set 0640");
-                fixtures.push((group_marker, OpenError::ModeBits));
+                let unparsed: [(&str, &[u8], OpenError); 7] = [
+                    (
+                        "suffixed",
+                        b"tod-blob-fsx\nlayout 1\nhash blake3\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "layout_01",
+                        b"tod-blob-fs\nlayout 01\nhash blake3\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "layout_plus",
+                        b"tod-blob-fs\nlayout +1\nhash blake3\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "layout_2_junk",
+                        b"tod-blob-fs\nlayout 2\njunk",
+                        OpenError::MarkerLayout { found: 2 },
+                    ),
+                    (
+                        "durability_word",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability some\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "trailing_line",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability full\nmore\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "no_newline",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability full",
+                        OpenError::Marker,
+                    ),
+                ];
+                for (name, bytes, reason) in unparsed {
+                    fixtures.push((root_with(name, Some(bytes)), reason));
+                }
+                let marker_dir = root_with("marker_dir", None);
+                owner_dir(&marker_dir.join(MARKER));
+                fixtures.push((marker_dir, OpenError::Marker));
+                for (name, root_mode, marker_mode) in [
+                    ("group_root", 0o750, 0o600),
+                    ("other_root", 0o701, 0o600),
+                    ("group_marker", 0o700, 0o640),
+                    ("other_marker", 0o700, 0o604),
+                ] {
+                    let root = root_with(name, Some(&marker));
+                    fs::set_permissions(root.join(MARKER), Permissions::from_mode(marker_mode))
+                        .expect("set the marker's mode");
+                    fs::set_permissions(&root, Permissions::from_mode(root_mode))
+                        .expect("set the root's mode");
+                    fixtures.push((root, OpenError::ModeBits));
+                }
                 for (root, reason) in fixtures {
                     let before = tree(&root);
                     assert_eq!(
@@ -868,6 +960,68 @@ mod acceptance {
                 assert_eq!(
                     FsBlobStore::create(&full, Durability::Full).map(|_| ()),
                     Err(OpenError::PathExists)
+                );
+                let other = root_with("other", None);
+                owner_file(&other.join("note"), b"x");
+                let before = tree(&other);
+                assert_eq!(
+                    FsBlobStore::create(&other, Durability::Full).map(|_| ()),
+                    Err(OpenError::PathExists)
+                );
+                assert_eq!(
+                    tree(&other),
+                    before,
+                    "a refused create leaves the directory as it was"
+                );
+                let given = dir.join("given");
+                DirBuilder::new()
+                    .mode(0o755)
+                    .create(&given)
+                    .expect("make an empty directory");
+                fs::set_permissions(&given, Permissions::from_mode(0o755)).expect("set 0755");
+                drop(FsBlobStore::create(&given, Durability::NoSync).expect("create in it"));
+                let mode = fs::metadata(&given)
+                    .expect("stat the root")
+                    .permissions()
+                    .mode();
+                assert_eq!(
+                    mode & 0o777,
+                    0o700,
+                    "create sets the given directory's mode"
+                );
+                assert_eq!(open(&given).durability(), Durability::NoSync);
+                let link = dir.join("link");
+                std::os::unix::fs::symlink(&made, &link).expect("link to a valid root");
+                let made_before = tree(&made);
+                let mut slashed = link.clone().into_os_string();
+                slashed.push("/");
+                for path in [link.clone(), PathBuf::from(&slashed)] {
+                    assert_eq!(
+                        FsBlobStore::open(&path).map(|_| ()),
+                        Err(OpenError::NotDirectory),
+                        "{path:?}"
+                    );
+                }
+                let empty_target = root_with("empty_target", None);
+                let empty_link = dir.join("empty_link");
+                std::os::unix::fs::symlink(&empty_target, &empty_link)
+                    .expect("link to an empty directory");
+                let mut slashed = empty_link.into_os_string();
+                slashed.push("/");
+                assert_eq!(
+                    FsBlobStore::create(Path::new(&slashed), Durability::Full).map(|_| ()),
+                    Err(OpenError::PathExists)
+                );
+                assert_eq!(
+                    tree(&empty_target),
+                    vec![(empty_target.clone(), None, 0o40700)]
+                );
+                assert_eq!(tree(&made), made_before, "the link's target is unchanged");
+                let mut made_slashed = made.clone().into_os_string();
+                made_slashed.push("/");
+                assert_eq!(
+                    open(Path::new(&made_slashed)).durability(),
+                    Durability::Full
                 );
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
@@ -891,7 +1045,7 @@ mod acceptance {
                 let random_len = draws.within(2, 8192);
                 let random = draws.bytes(random_len);
                 let short_cut = draws.within(2, 23);
-                let long_cut = draws.within(24, 1023);
+                let long_draw = draws.next();
                 let foreign = loop {
                     let id = i64::from(draws.next() as u32 as i32);
                     if id != 0 && id != TOD_APPLICATION_ID {
@@ -912,6 +1066,8 @@ mod acceptance {
                 }
                 let base =
                     fs::read(file_of(&scratch, home)).expect("read a closed compartment file");
+                let page = page_size(&base) as u64;
+                let long_cut = 24 + usize::try_from(long_draw % (page - 24)).expect("a cut fits");
                 let edited = |name: &str, sql: &str| {
                     let path = dir.join(name);
                     owner_file(&path, &base);
@@ -973,6 +1129,35 @@ mod acceptance {
                     (
                         "a dropped meta table",
                         edited("meta.db", "DROP TABLE meta;"),
+                        OpenError::Schema,
+                    ),
+                    (
+                        "an added trigger",
+                        edited(
+                            "trigger.db",
+                            "CREATE TRIGGER kept AFTER INSERT ON blob BEGIN SELECT 1; END;",
+                        ),
+                        OpenError::Schema,
+                    ),
+                    (
+                        "the tables analyzed",
+                        edited("analyze.db", "ANALYZE;"),
+                        OpenError::Schema,
+                    ),
+                    (
+                        "a changed CHECK",
+                        edited(
+                            "check.db",
+                            "DROP TABLE blob; CREATE TABLE blob (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 33), data BLOB NOT NULL) STRICT;",
+                        ),
+                        OpenError::Schema,
+                    ),
+                    (
+                        "a table text past the cell bound",
+                        edited(
+                            "padded.db",
+                            &format!("CREATE TABLE pad (x /* {} */);", "p".repeat(4096)),
+                        ),
                         OpenError::Schema,
                     ),
                     (
@@ -1067,22 +1252,72 @@ mod acceptance {
                     assert_eq!(store.get(working, &hash_of(more)), Ok(Some(more.to_vec())));
                     fs::remove_file(&path).expect("remove the fixture");
                 }
-                owner_file(&path, &base);
-                fs::set_permissions(&path, Permissions::from_mode(0o640)).expect("set 0640");
-                let before = snapshot(&names);
-                for refused in [
-                    store.get(home, &hash).map(|_| ()),
-                    store.put(home, &payload).map(|_| ()),
-                ] {
-                    let refused = refused.expect_err("a file with a group bit is refused");
-                    assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
-                    assert!(refused.detail().contains("ModeBits"), "{refused}");
+                let [log, shm, journal] = [&names[1], &names[2], &names[3]];
+                type Planted<'a> = (&'a str, &'a [(&'a PathBuf, u32, &'a [u8])], &'a str);
+                let planted: [Planted<'_>; 7] = [
+                    (
+                        "a group bit on the file",
+                        &[(&path, 0o640, &base)],
+                        "ModeBits",
+                    ),
+                    (
+                        "an other bit on the file",
+                        &[(&path, 0o604, &base)],
+                        "ModeBits",
+                    ),
+                    (
+                        "a group bit on the log",
+                        &[(&path, 0o600, &base), (log, 0o640, b"")],
+                        "ModeBits",
+                    ),
+                    (
+                        "a hot journal",
+                        &[(&path, 0o600, &base), (journal, 0o600, b"\xd9\xd5")],
+                        "Unsupported",
+                    ),
+                    (
+                        "a protected log",
+                        &[(&path, 0o600, &base), (log, 0o400, b"")],
+                        "Unsupported",
+                    ),
+                    (
+                        "a protected index",
+                        &[(&path, 0o600, &base), (shm, 0o400, b"")],
+                        "Unsupported",
+                    ),
+                    (
+                        "zero bytes and a log",
+                        &[(&path, 0o600, b""), (log, 0o600, b"frames")],
+                        "ApplicationId",
+                    ),
+                ];
+                for (what, files, reason) in planted {
+                    for &(at, mode, bytes) in files {
+                        owner_file(at, bytes);
+                        fs::set_permissions(at, Permissions::from_mode(mode)).expect("set a mode");
+                    }
+                    let before = snapshot(&names);
+                    for refused in [
+                        store.get(home, &hash).map(|_| ()),
+                        store.put(home, &payload).map(|_| ()),
+                    ] {
+                        let refused = refused.expect_err("the planted state is refused");
+                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{what}: {refused}");
+                        assert!(refused.detail().contains(reason), "{what}: {refused}");
+                    }
+                    assert_eq!(snapshot(&names), before, "{what}: the files are unchanged");
+                    for &(at, _, _) in files {
+                        fs::set_permissions(at, Permissions::from_mode(0o600)).expect("set 0600");
+                        fs::remove_file(at).expect("remove the fixture");
+                    }
                 }
-                assert_eq!(
-                    snapshot(&names),
-                    before,
-                    "a file with a group bit is unchanged"
-                );
+                let target = dir.join("target.db");
+                owner_file(&target, &base);
+                owner_file(&path, &base);
+                std::os::unix::fs::symlink(&target, log).expect("link the log's name");
+                let refused = store.get(home, &hash).expect_err("a linked log is refused");
+                assert!(refused.detail().contains("NotRegularFile"), "{refused}");
+                fs::remove_file(log).expect("remove the link");
                 fs::remove_file(&path).expect("remove the fixture");
                 fs::create_dir(&path).expect("make a directory at the compartment's name");
                 for refused in [
@@ -1122,6 +1357,8 @@ mod acceptance {
                 let len = draws.within(0, 3000);
                 let payload = draws.bytes(len);
                 let hash = hash_of(&payload);
+                let sentinel_len = draws.within(1, 3000);
+                let sentinel = draws.bytes(sentinel_len);
                 let root = case_dir(CASE).join("root");
                 let templates = case_dir(CASE).join("templates");
                 let leftover =
@@ -1137,7 +1374,10 @@ mod acceptance {
                 let dir = fresh_case(CASE);
                 owner_dir(&templates);
                 let scratch = dir.join("scratch");
-                assert_eq!(create(&scratch).put(home, &payload), Ok(hash));
+                assert_eq!(
+                    create(&scratch).put(home, &sentinel),
+                    Ok(hash_of(&sentinel))
+                );
                 let tableless = templates.join("tableless");
                 Connection::open(&tableless)
                     .and_then(|connection| {
@@ -1158,12 +1398,20 @@ mod acceptance {
                 let pid = running.child.id();
                 running.succeeds();
                 let mut names = vec![MARKER.to_owned(), name_of(home)];
+                let published =
+                    fs::metadata(file_of(&root, home)).expect("stat the published file");
                 for (counter, bytes) in bytes.iter().enumerate() {
                     let path = leftover(pid, counter);
                     assert_eq!(
                         &fs::read(&path).expect("a leftover stays"),
                         bytes,
                         "{path:?}"
+                    );
+                    let found = fs::metadata(&path).expect("stat a leftover");
+                    assert_ne!(
+                        (found.dev(), found.ino()),
+                        (published.dev(), published.ino()),
+                        "{path:?} is no name of the published file"
                     );
                     names.push(
                         path.file_name()
@@ -1251,6 +1499,12 @@ mod acceptance {
                         .adopt(compartment, connection)
                         .expect("adopt a counted connection");
                 }
+                let before = operations.load(Ordering::SeqCst);
+                assert_eq!(store.get(home, &hash_of(&warm)), Ok(Some(warm.clone())));
+                assert!(
+                    operations.load(Ordering::SeqCst) > before,
+                    "the counter sees the handle's engine operations"
+                );
                 let (failed, class) = match fail {
                     Fail::Commit => (PortErrorKind::OutcomeUnknown, ErrorClass::Other),
                     Fail::PageLimit => (PortErrorKind::Unavailable, ErrorClass::Full),
@@ -1441,6 +1695,7 @@ mod acceptance {
                 let len = draws.within(16, 256);
                 let small = draws.bytes(len);
                 let mut offset = draws.within(10_000, MIB - 10_000);
+                let later = draws.bytes(32);
                 let dir = fresh_case("a_damaged_page_quarantines_the_writer");
                 let root = dir.join("root");
                 {
@@ -1458,7 +1713,7 @@ mod acceptance {
                     }
                     offset += 64;
                 };
-                let page = at - at % 1024;
+                let page = at - at % page_size(&file);
                 file[page..page + 4].copy_from_slice(&[0xff; 4]);
                 fs::write(&path, &file).expect("write the damaged overflow pointer");
                 let store = open(&root);
@@ -1470,7 +1725,6 @@ mod acceptance {
                     .fault()
                     .expect("the damaged read quarantines the handle");
                 assert_eq!(fault.class, ErrorClass::Corrupt, "{fault}");
-                let later = draws.bytes(32);
                 assert_eq!(kind(store.put(second, &later)), PortErrorKind::Unavailable);
                 assert_eq!(store.get(second, &hash_of(&small)), Ok(Some(small.clone())));
                 assert_eq!(store.get(home, &hash_of(&small)), Ok(Some(small.clone())));
@@ -1490,8 +1744,22 @@ mod acceptance {
                 let len = draws.within(16, 256);
                 let bytes = draws.bytes(len);
                 let dir = fresh_case("a_failed_sync_is_reported");
+                let moved = dir.join("moved");
+                assert_eq!(create(&moved).put(home, &bytes), Ok(hash_of(&bytes)));
+                let warmed = open(&moved);
+                assert_eq!(warmed.get(home, &hash_of(&bytes)), Ok(Some(bytes.clone())));
+                let away = dir.join("away");
+                fs::rename(&moved, &away).expect("move the root away");
+                assert_eq!(kind(warmed.put(home, &bytes)), PortErrorKind::Unavailable);
+                fs::rename(&away, &moved).expect("move the root back");
+                let fault = warmed
+                    .fault()
+                    .expect("a failed root sync quarantines the handle");
+                assert_eq!(fault.step, "sync the root", "{fault}");
+                drop(warmed);
                 let probe = dir.join("probe");
                 owner_dir(&probe);
+                // Mode 0300 denies the owner the read permission `sync_dir` needs to open `probe`.
                 fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
                 if fs::File::open(&probe).is_ok() {
                     eprintln!(
@@ -1510,6 +1778,11 @@ mod acceptance {
                     })
                 );
                 fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
+                assert_eq!(
+                    FsBlobStore::open(&probe.join("root")).map(|_| ()),
+                    Err(OpenError::NoMarker),
+                    "a create that failed before the marker's publication leaves no marker"
+                );
                 let root = dir.join("root");
                 assert_eq!(create(&root).put(home, &bytes), Ok(hash_of(&bytes)));
                 let installed = open(&root);
@@ -1539,6 +1812,11 @@ mod acceptance {
                     Ok(Some(bytes.clone()))
                 );
                 drop((installed, building));
+                assert_eq!(
+                    open(&root).get(fresh, &hash_of(&bytes)),
+                    Ok(None),
+                    "the failed first put stored no row"
+                );
                 fs::remove_dir_all(&dir).expect("remove the case's directory");
             }
         }

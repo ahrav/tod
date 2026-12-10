@@ -1,27 +1,32 @@
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::{Durability, FsBlobStore, OpenError};
 
-/// The marker's file name in the root.
-pub const MARKER: &str = "LAYOUT";
+pub(crate) const MARKER: &str = "LAYOUT";
+const PRIVATE_MARKER: &str = ".new-LAYOUT";
 
 pub(crate) const OWNER_DIR: u32 = 0o700;
 pub(crate) const OWNER_FILE: u32 = 0o600;
 const MARKER_BOUND: u64 = 64;
 
 impl FsBlobStore {
-    /// "The marker" in `docs/DECISIONS.md` describes `create`'s steps and sync points.
+    /// `create` accepts an absent path or an empty directory, and gives the root mode 0700. It writes the commentlint: allow(JUDGE)
+    /// marker under the private name `.new-LAYOUT`, syncs it and the root's parent, links it to `LAYOUT`, commentlint: allow(JUDGE)
+    /// removes the private name and syncs the root, so a root that holds `LAYOUT` has its marker's bytes and commentlint: allow(JUDGE)
+    /// its own entry behind a completed sync. "The marker" in `docs/DECISIONS.md` gives the reasons. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
-    /// `create` returns `PathExists` or `Failed` on error.
+    /// `PathExists` for a path that holds anything but an empty directory; `Failed` with the step that failed. commentlint: allow(JUDGE)
+    /// A failed call leaves the root and whatever it wrote in place, so a retry returns `PathExists`; where the commentlint: allow(JUDGE)
+    /// final root sync failed, `open` accepts the root and the marker's entry may be lost to a power loss. commentlint: allow(JUDGE)
     pub fn create(root: &Path, durability: Durability) -> Result<Self, OpenError> {
         let root = absolute(root)?;
-        let made = match DirBuilder::new().mode(OWNER_DIR).create(&root) {
-            Ok(()) => true,
+        match DirBuilder::new().mode(OWNER_DIR).create(&root) {
+            Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let empty = fs::symlink_metadata(&root).is_ok_and(|found| found.is_dir())
                     && fs::read_dir(&root)
@@ -31,17 +36,17 @@ impl FsBlobStore {
                 if !empty {
                     return Err(OpenError::PathExists);
                 }
-                false
             }
             Err(error) => return Err(OpenError::io("make the root")(error)),
-        };
+        }
         fs::set_permissions(&root, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the root's mode"))?;
+        let private = root.join(PRIVATE_MARKER);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(OWNER_FILE)
-            .open(root.join(MARKER))
+            .open(&private)
             .map_err(OpenError::io("create the marker"))?;
         file.set_permissions(Permissions::from_mode(OWNER_FILE))
             .map_err(OpenError::io("set the marker's mode"))?;
@@ -49,16 +54,16 @@ impl FsBlobStore {
             .map_err(OpenError::io("write the marker"))?;
         file.sync_all().map_err(OpenError::io("sync the marker"))?;
         drop(file);
+        sync_dir(root.parent().unwrap_or(&root))
+            .map_err(OpenError::io("sync the root's parent"))?;
+        fs::hard_link(&private, root.join(MARKER)).map_err(OpenError::io("publish the marker"))?;
+        fs::remove_file(&private).map_err(OpenError::io("remove the marker's private name"))?;
         sync_dir(&root).map_err(OpenError::io("sync the root"))?;
-        if made {
-            sync_dir(root.parent().unwrap_or(&root))
-                .map_err(OpenError::io("sync the root's parent"))?;
-        }
         Ok(Self::new(root, durability))
     }
 
-    /// `open` reads the existing store's marker. A compartment's file opens at the first call that names the
-    /// compartment.
+    /// `open` reads the existing store's marker and runs no sync. A compartment's file opens at the first commentlint: allow(JUDGE)
+    /// call that names the compartment. A path with a trailing slash names the same entry as without it. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
@@ -88,9 +93,14 @@ impl FsBlobStore {
         if found.permissions().mode() & 0o077 != 0 {
             return Err(OpenError::ModeBits);
         }
+        let file = File::open(&path).map_err(OpenError::io("read the marker"))?;
+        let opened = file.metadata().map_err(OpenError::io("read the marker"))?;
+        if (opened.dev(), opened.ino()) != (found.dev(), found.ino()) {
+            return Err(OpenError::Marker);
+        }
         let mut text = Vec::new();
-        File::open(&path)
-            .and_then(|file| file.take(MARKER_BOUND).read_to_end(&mut text))
+        file.take(MARKER_BOUND)
+            .read_to_end(&mut text)
             .map_err(OpenError::io("read the marker"))?;
         let durability = parse(&text)?;
         Ok(Self::new(root, durability))
@@ -141,7 +151,8 @@ fn parse(text: &[u8]) -> Result<Durability, OpenError> {
 }
 
 fn absolute(root: &Path) -> Result<PathBuf, OpenError> {
-    std::path::absolute(root).map_err(OpenError::io("resolve the root"))
+    let root = std::path::absolute(root).map_err(OpenError::io("resolve the root"))?;
+    Ok(root.components().collect())
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {

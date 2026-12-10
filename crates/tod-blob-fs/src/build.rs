@@ -4,12 +4,12 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ffi};
 use tod_core::port_error::PortErrorKind;
 use tod_core::records::CompartmentId;
 
 use crate::error::{Failure, Fault};
-use crate::file::{APPLICATION_ID, LAYOUT, open_file};
+use crate::file::{APPLICATION_ID, LAYOUT, open_file, sidecar};
 use crate::root::OWNER_FILE;
 use crate::{FsBlobStore, hex};
 
@@ -47,18 +47,29 @@ impl FsBlobStore {
     }
 }
 
+const CHECKPOINT: &str = "checkpoint the private file";
+const NO_LOG: &str = "check that no log file remains";
+
 fn fill(private: &Path, file: File, compartment: CompartmentId) -> Result<(), Failure> {
     file.set_permissions(Permissions::from_mode(OWNER_FILE))
         .map_err(|error| Fault::io("set the private file's mode", &error).usable())?;
     let connection = open_file(private)?;
     layout(&connection, compartment)?;
+    let (busy, frames, copied): (i64, i64, i64) = connection
+        .query_one("PRAGMA wal_checkpoint(FULL)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|error| engine(CHECKPOINT, &error))?;
+    if busy != 0 || frames != copied {
+        return Err(Fault::other(CHECKPOINT).usable());
+    }
     connection
         .close()
         .map_err(|(_, error)| engine("close the private file", &error))?;
-    let mut log = private.as_os_str().to_owned();
-    log.push("-wal");
-    if fs::symlink_metadata(&log).is_ok() {
-        return Err(Fault::other("check that no log file remains").usable());
+    match fs::symlink_metadata(sidecar(private, "-wal")) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Ok(_) => return Err(Fault::other(NO_LOG).usable()),
+        Err(error) => return Err(Fault::io(NO_LOG, &error).usable()),
     }
     file.sync_all().map_err(|error| {
         Fault::io("sync the compartment's file", &error).quarantine(PortErrorKind::Unavailable)
@@ -71,7 +82,7 @@ fn layout(connection: &Connection, compartment: CompartmentId) -> Result<(), Fai
         .execute_batch("PRAGMA page_size = 1024")
         .map_err(|error| engine("set the page size", &error))?;
     let mode: String = connection
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .map_err(|error| engine(WAL, &error))?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(Fault::other(WAL).usable());
@@ -88,11 +99,11 @@ fn layout(connection: &Connection, compartment: CompartmentId) -> Result<(), Fai
 /// A failed sync inside the engine quarantines the handle; every other engine error of the building leaves
 /// it usable.
 fn engine(step: &'static str, error: &rusqlite::Error) -> Failure {
-    const IOERR_FSYNC: i32 = 10 | (4 << 8);
-    const IOERR_DIR_FSYNC: i32 = 10 | (5 << 8);
     let fault = Fault::engine(step, error);
     match fault.code {
-        IOERR_FSYNC | IOERR_DIR_FSYNC => fault.quarantine(PortErrorKind::Unavailable),
+        ffi::SQLITE_IOERR_FSYNC | ffi::SQLITE_IOERR_DIR_FSYNC => {
+            fault.quarantine(PortErrorKind::Unavailable)
+        }
         _ => fault.usable(),
     }
 }
