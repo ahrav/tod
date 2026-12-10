@@ -254,6 +254,18 @@ fn an_engine_code_takes_the_class_of_its_primary_code() {
         }
     );
     assert!(!engine(10).to_string().contains("an engine message"));
+    for (code, text) in [
+        (517, "a step failed: busy error, code 517"),
+        (13, "a step failed: full error, code 13"),
+        (3338, "a step failed: I/O error, code 3338"),
+        (2067, "a step failed: other error, code 2067"),
+    ] {
+        assert_eq!(engine(code).to_string(), text);
+    }
+    assert_eq!(
+        engine(267).to_string(),
+        "the store file is damaged or is no database (extended code 267)"
+    );
     let io = |code| OpenError::io("a step")(std::io::Error::from_raw_os_error(code));
     for (code, class) in [(28, ErrorClass::Full), (2, ErrorClass::Io)] {
         assert_eq!(
@@ -305,21 +317,35 @@ fn a_refused_meta_write_leaves_the_store_as_it_was() {
 
 #[test]
 fn a_refused_store_with_a_pending_step_stays_unmoved() {
-    let (dir, held) = store_with_rows("refused-pending");
-    connect(&dir)
-        .execute_batch("DROP INDEX record_delivery")
-        .expect("drop an index");
-    let before = state(&connect(&dir));
     let steps = [layout::STEPS[0], SECOND_STEP];
-    assert_eq!(
-        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a changed schema"),
-        OpenError::Schema
-    );
-    let connection = connect(&dir);
-    assert_eq!(state(&connection), before);
-    assert_eq!(rows(&connection), held);
-    drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    for (name, change) in [
+        ("refused-pending", "DROP INDEX record_delivery"),
+        (
+            "refused-pending-taken-name",
+            "CREATE INDEX record_later ON record (kind)",
+        ),
+    ] {
+        let (dir, held) = store_with_rows(name);
+        connect(&dir)
+            .execute_batch(change)
+            .expect("change the schema");
+        let before = state(&connect(&dir));
+        assert_eq!(
+            SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a changed schema"),
+            OpenError::Schema,
+            "{change}"
+        );
+        assert_eq!(
+            migrate(&connect(&dir), &steps),
+            Err(OpenError::Schema),
+            "{change}: the checks under the write lock refuse the store before a step runs"
+        );
+        let connection = connect(&dir);
+        assert_eq!(state(&connection), before, "{change}");
+        assert_eq!(rows(&connection), held, "{change}");
+        drop(connection);
+        remove(dir.parent().expect("the test's directory"));
+    }
 }
 
 #[test]
@@ -329,6 +355,23 @@ fn migrate_judges_the_store_under_the_write_lock() {
     let two = [layout::STEPS[0], REPEATABLE_STEP];
     drop(SqliteStore::with_steps(connect(&dir), clock(), &three).expect("move to layout 3"));
     let stale = connect(&dir);
+    let writer = connect(&dir);
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    stale
+        .busy_timeout(std::time::Duration::from_millis(1))
+        .expect("set a short timeout");
+    assert_eq!(
+        migrate(&stale, &two),
+        Err(OpenError::Failed {
+            step: PENDING_STEPS,
+            class: ErrorClass::Busy,
+            code: 5,
+        }),
+        "migrate waits for the write lock before it judges the store"
+    );
+    writer.execute_batch("ROLLBACK").expect("free the lock");
     assert_eq!(
         migrate(&stale, &two),
         Err(OpenError::NewerLayout { found: 3, known: 2 })
@@ -336,9 +379,28 @@ fn migrate_judges_the_store_under_the_write_lock() {
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
     assert_eq!((moved.1, moved.2), (3, (1, 3, 9, MARK)));
+    let data_version = || -> i64 {
+        writer
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .expect("read the data version")
+    };
+    let unchanged = data_version();
     assert_eq!(migrate(&stale, &three), Ok(()));
+    assert_eq!(
+        data_version(),
+        unchanged,
+        "a migration with nothing pending commits no write"
+    );
     assert_eq!(state(&connect(&dir)), moved);
-    drop(stale);
+    stale
+        .execute_batch("UPDATE meta SET clock_mark = clock_mark + 1")
+        .expect("commit a write");
+    assert_ne!(
+        data_version(),
+        unchanged,
+        "the data version follows another connection's commit"
+    );
+    drop((stale, writer));
     remove(dir.parent().expect("the test's directory"));
 }
 
@@ -489,5 +551,51 @@ fn open_file_creates_no_file() {
         "{refusal:?}"
     );
     assert!(!path.exists());
+    remove(dir.parent().expect("the test's directory"));
+}
+
+#[test]
+fn create_returns_a_handle_with_the_engine_settings() {
+    let dir = fresh("created-settings");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let inner = store.inner.lock().expect("lock");
+    let read = |pragma: &str| -> i64 {
+        inner
+            .connection
+            .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
+            .expect("read the setting")
+    };
+    assert_eq!((read("synchronous"), read("busy_timeout")), (2, 5000));
+    let mode: String = inner
+        .connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(mode, "wal");
+    drop(inner);
+    drop(store);
+    remove(dir.parent().expect("the test's directory"));
+}
+
+#[test]
+fn two_connections_of_open_file_write_and_read_side_by_side() {
+    let dir = fresh("private-cache");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let path = dir.join(FILE_NAME);
+    let writer = open_file(&path).expect("open a writer");
+    let reader = open_file(&path).expect("open a reader");
+    let mark = || -> rusqlite::Result<i64> {
+        reader.query_row("SELECT clock_mark FROM meta", [], |row| row.get(0))
+    };
+    writer
+        .execute_batch("BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 5;")
+        .expect("stage a write");
+    assert_eq!(
+        mark(),
+        Ok(0),
+        "a reader beside a writer reads the committed row"
+    );
+    writer.execute_batch("COMMIT").expect("commit");
+    assert_eq!(mark(), Ok(5));
+    drop((writer, reader));
     remove(dir.parent().expect("the test's directory"));
 }

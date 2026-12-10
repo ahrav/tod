@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,8 +68,8 @@ fn nanos() -> u128 {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Entry {
-    File(Vec<u8>),
-    Directory,
+    File(u32, Vec<u8>),
+    Directory(u32),
     Link(PathBuf),
     Other(u32),
 }
@@ -77,9 +78,9 @@ fn entry(path: &Path) -> Entry {
     let found = fs::symlink_metadata(path).expect("stat an entry");
     let kind = found.file_type();
     if kind.is_file() {
-        Entry::File(fs::read(path).expect("read a file"))
+        Entry::File(mode(path), fs::read(path).expect("read a file"))
     } else if kind.is_dir() {
-        Entry::Directory
+        Entry::Directory(mode(path))
     } else if kind.is_symlink() {
         Entry::Link(fs::read_link(path).expect("read a link"))
     } else {
@@ -88,9 +89,10 @@ fn entry(path: &Path) -> Entry {
 }
 
 fn file(bytes: &[u8]) -> Entry {
-    Entry::File(bytes.to_vec())
+    Entry::File(0o600, bytes.to_vec())
 }
 
+/// Store comparisons use `.` to check the directory's own mode alongside its contents.
 fn listing(dir: &Path) -> Vec<(std::ffi::OsString, Entry)> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .expect("read the store directory")
@@ -99,8 +101,16 @@ fn listing(dir: &Path) -> Vec<(std::ffi::OsString, Entry)> {
             (path.file_name().expect("a name").to_owned(), entry(&path))
         })
         .collect();
+    entries.push((".".into(), Entry::Directory(mode(dir))));
     entries.sort();
     entries
+}
+
+fn store_alone(bytes: &[u8]) -> Vec<(std::ffi::OsString, Entry)> {
+    vec![
+        (".".into(), Entry::Directory(0o700)),
+        (FILE_NAME.into(), file(bytes)),
+    ]
 }
 
 fn remove(dir: &Path) {
@@ -171,15 +181,7 @@ fn directory_and_every_file_are_owner_only() {
     let dir = parent.join("store");
     let store = SqliteStore::create(&dir, clock()).expect("create");
     store.now().expect("read the clock");
-    assert_eq!(mode(&dir), 0o700, "the store directory");
-    let mut names = Vec::new();
-    for entry in fs::read_dir(&dir).expect("read the store directory") {
-        let entry = entry.expect("read an entry");
-        assert_eq!(mode(&entry.path()), 0o600, "{:?}", entry.file_name());
-        names.push(entry.file_name().into_string().expect("a UTF-8 name"));
-    }
-    names.sort();
-    assert_eq!(names, ["store.db", "store.db-shm", "store.db-wal"]);
+    assert_open_store_modes(&dir);
     if !umask_leaves_bits {
         eprintln!(
             "the process's umask leaves no group or other bit on the control file; \
@@ -223,6 +225,8 @@ fn system_clock_reads_milliseconds_since_the_epoch() {
         "system_clock reads outside two samples of the epoch milliseconds"
     );
 }
+
+const MARK_UNREAD: &str = "read the clock mark failed: other error, code 0";
 
 #[test]
 fn readings_hold_against_a_host_clock_that_steps_back() {
@@ -279,6 +283,7 @@ fn readings_hold_against_a_host_clock_that_steps_back() {
     host.store(99_000, Ordering::SeqCst);
     let error = store.now().expect_err("a negative mark is unavailable");
     assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    assert_eq!(error.detail(), MARK_UNREAD);
     writer
         .execute_batch("UPDATE meta SET clock_mark = 0; PRAGMA ignore_check_constraints = OFF;")
         .expect("restore the mark");
@@ -293,6 +298,17 @@ fn readings_hold_against_a_host_clock_that_steps_back() {
         .expect("delete the meta row");
     let error = store.now().expect_err("a missing mark is unavailable");
     assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    assert_eq!(error.detail(), MARK_UNREAD);
+    writer
+        .execute_batch("DROP TABLE meta")
+        .expect("drop the meta table");
+    let error = store.now().expect_err("a missing table is unavailable");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    assert_eq!(
+        error.detail(),
+        "read the clock mark failed: other error, code 1",
+        "the detail holds the step and the engine's code, and none of its message"
+    );
     drop((store, opened, writer));
     remove(dir.parent().expect("the test's directory"));
 }
@@ -407,7 +423,7 @@ fn refusal_reason_follows_the_cut_length() {
         let refusal = SqliteStore::open(&dir, clock()).expect_err("a cut store");
         assert_eq!(refusal, expected, "cut at {cut} bytes");
         assert!(
-            listing(&dir) == [(FILE_NAME.into(), file(&base[..cut]))],
+            listing(&dir) == store_alone(&base[..cut]),
             "the refusal changed the store cut at {cut} bytes"
         );
     }
@@ -512,6 +528,15 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     )
     .expect("an other bit");
     let mut mode_fixtures = vec![other_dir.clone(), other_file.clone()];
+    let shared_bit = parent.join("shared_bit");
+    owner_store(&shared_bit, &base);
+    fs::set_permissions(&shared_bit, fs::Permissions::from_mode(0o740)).expect("a group bit");
+    fs::set_permissions(
+        shared_bit.join(FILE_NAME),
+        fs::Permissions::from_mode(0o640),
+    )
+    .expect("the same group bit");
+    mode_fixtures.push(shared_bit);
     for (name, suffix, mode) in [
         ("open_log", "-wal", 0o640),
         ("open_index", "-shm", 0o604),
@@ -561,9 +586,11 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
         journal_link.join(format!("{FILE_NAME}-journal")),
     )
     .expect("a link at the journal");
+    let under_a_file = file_as_dir.join("store");
     for dir in [
         &linked,
         &file_as_dir,
+        &under_a_file,
         &linked_directory,
         &log_directory,
         &index_socket,
@@ -719,7 +746,7 @@ fn a_damaged_meta_page_is_damaged() {
         SqliteStore::open(&dir, clock()).expect_err("a damaged page"),
         OpenError::Damaged { code: 11 }
     );
-    assert_eq!(listing(&dir), [(FILE_NAME.into(), file(&bytes))]);
+    assert_eq!(listing(&dir), store_alone(&bytes));
     remove(&parent);
 }
 
@@ -1019,14 +1046,26 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
         let schema = position(&actions, "Read", "sqlite_master");
         let last_read = last_position(&actions, "Read", "");
         let rollback = position(&actions, "Transaction", "Rollback");
-        let commit = position(&actions, "Transaction", "Commit");
         assert!(
             matches!(
                 (full, uncommitted, begin, schema, last_read, rollback),
                 (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f))
                     if a < c && b < c && c < d && d <= e && e < f
-            ) && commit.is_none(),
+            ),
             "{name}: {actions:?}"
+        );
+        let transactions: Vec<_> = actions
+            .iter()
+            .filter(|action| action.starts_with("Transaction"))
+            .collect();
+        assert_eq!(
+            transactions,
+            [
+                "Transaction { operation: Begin }",
+                "Transaction { operation: Rollback }"
+            ],
+            "{name}: a refusal begins one transaction and rolls it back; \
+             the binding reports a COMMIT as the operation Unknown"
         );
         assert!(
             writes(&actions).is_empty(),
@@ -1058,5 +1097,457 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
     let written = written.lock().expect("lock the record").clone();
     assert_eq!(writes(&written).len(), 2, "{written:?}");
     drop((store, writer));
+    remove(&parent);
+}
+
+#[test]
+fn open_names_the_step_where_a_path_cannot_be_read() {
+    let parent = fresh("unreadable");
+    let base = base_store(&parent);
+    let closed = parent.join("closed");
+    fs::create_dir(&closed).expect("make a directory");
+    owner_store(&closed.join("store"), &base);
+    let unsearchable = parent.join("unsearchable");
+    owner_store(&unsearchable, &base);
+    let before = listing(&unsearchable);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("clear every bit");
+    fs::set_permissions(&unsearchable, fs::Permissions::from_mode(0o600))
+        .expect("clear the search bit");
+    let reads_through = fs::symlink_metadata(closed.join("store")).is_ok();
+    let refusals = [
+        (closed.join("store"), "read the store directory's metadata"),
+        (unsearchable.clone(), "read a store file's metadata"),
+    ]
+    .map(|(dir, step)| (SqliteStore::open(&dir, clock()).map(drop), step));
+    for dir in [&closed, &unsearchable] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    }
+    if reads_through {
+        eprintln!(
+            "the process reads through a directory without the search bit; the test asserts no refusal"
+        );
+    } else {
+        for (refusal, step) in refusals {
+            assert_eq!(
+                refusal,
+                Err(OpenError::Failed {
+                    step,
+                    class: ErrorClass::Io,
+                    code: 13,
+                })
+            );
+        }
+    }
+    assert_eq!(listing(&unsearchable), before);
+    remove(&parent);
+}
+
+const UMASK_CHILD: &str = "TOD_STORE_FILE_UMASK_CHILD";
+const UMASK_CASE: &str = "the_modes_hold_under_a_umask_that_clears_owner_bits_and_under_none";
+
+fn assert_open_store_modes(dir: &Path) {
+    assert_eq!(mode(dir), 0o700, "the store directory");
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).expect("read the store directory") {
+        let entry = entry.expect("read an entry");
+        assert_eq!(mode(&entry.path()), 0o600, "{:?}", entry.file_name());
+        names.push(entry.file_name().into_string().expect("a UTF-8 name"));
+    }
+    names.sort();
+    assert_eq!(names, ["store.db", "store.db-shm", "store.db-wal"]);
+}
+
+/// The parent runs this case again in a child process under each umask; `UMASK_CHILD` names the
+/// child's directory.
+#[test]
+fn the_modes_hold_under_a_umask_that_clears_owner_bits_and_under_none() {
+    if let Some(parent) = std::env::var_os(UMASK_CHILD) {
+        let parent = PathBuf::from(parent);
+        File::create(parent.join("control")).expect("create the control file with no mode request");
+        let store = SqliteStore::create(&parent.join("store"), clock()).expect("create");
+        store.now().expect("read the clock");
+        assert_open_store_modes(&parent.join("store"));
+        return;
+    }
+    let binary = std::env::current_exe().expect("the test binary's path");
+    for (umask, control) in [("277", 0o400), ("000", 0o666)] {
+        let parent = fresh(&format!("umask-{umask}"));
+        let child = Command::new("sh")
+            .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", umask])
+            .arg(&binary)
+            .args(["--exact", UMASK_CASE, "--test-threads", "1"])
+            .env(UMASK_CHILD, &parent)
+            .stdout(Stdio::null())
+            .output()
+            .expect("run the case under another umask");
+        assert!(
+            child.status.success(),
+            "umask {umask}: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(
+            mode(&parent.join("control")),
+            control,
+            "the child ran under umask {umask}"
+        );
+        let store = parent.join("store");
+        assert_eq!(
+            listing(&store),
+            store_alone(&fs::read(store.join(FILE_NAME)).expect("read the store")),
+            "umask {umask}: the closed store is an owner-only directory with one owner-only file"
+        );
+        remove(&parent);
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+}
+
+/// The commit frames of a write-ahead log: frames that carry the log's salts and a database size.
+/// A frame that repeats the frame before it, which the engine writes to fill a sector, counts once.
+fn commit_frames(log: &[u8]) -> usize {
+    const HEADER: usize = 32;
+    const FRAME_HEADER: usize = 24;
+    assert!(log.len() >= HEADER, "the log holds its header");
+    assert!(
+        matches!(word(log, 0), 0x377f_0682 | 0x377f_0683),
+        "the log's magic number"
+    );
+    let page = usize::try_from(word(log, 8)).expect("a page size");
+    let salts = &log[16..24];
+    let mut commits = 0;
+    let mut previous: Option<&[u8]> = None;
+    for frame in log[HEADER..].chunks_exact(FRAME_HEADER + page) {
+        if &frame[8..16] != salts {
+            break;
+        }
+        let content = (&frame[..8], &frame[FRAME_HEADER..]);
+        let repeated =
+            previous.is_some_and(|before| (&before[..8], &before[FRAME_HEADER..]) == content);
+        if word(frame, 4) != 0 && !repeated {
+            commits += 1;
+        }
+        previous = Some(frame);
+    }
+    commits
+}
+
+#[test]
+fn create_writes_the_layout_in_one_transaction() {
+    let parent = fresh("one-transaction");
+    let dir = parent.join("store");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let log = fs::read(dir.join(format!("{FILE_NAME}-wal"))).expect("read the log");
+    assert_eq!(
+        commit_frames(&log),
+        1,
+        "the log of a created store holds one commit"
+    );
+
+    let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+    writer
+        .execute("UPDATE meta SET clock_mark = 1", [])
+        .expect("commit a second transaction");
+    let log = fs::read(dir.join(format!("{FILE_NAME}-wal"))).expect("read the log");
+    assert_eq!(commit_frames(&log), 2, "the count follows a second commit");
+    drop((store, writer));
+    remove(&parent);
+}
+
+fn ignoring(connection: &mut Connection, start: &'static str, part: &'static str) {
+    connection
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            let action = format!("{:?}", context.action);
+            if action.starts_with(start) && action.contains(part) {
+                Authorization::Ignore
+            } else {
+                Authorization::Allow
+            }
+        }))
+        .expect("install the authorizer");
+}
+
+#[test]
+fn from_connection_refuses_a_setting_or_a_transaction_that_took_no_effect() {
+    let parent = fresh("no-effect");
+    let base = base_store(&parent);
+    for (name, start, part, step) in [
+        (
+            "synchronous",
+            "Pragma",
+            "\"synchronous\", pragma_value: Some",
+            "set synchronous to FULL",
+        ),
+        (
+            "read_uncommitted",
+            "Pragma",
+            "\"read_uncommitted\", pragma_value: Some",
+            "turn off uncommitted reads",
+        ),
+        ("begin", "Transaction", "Begin", "run the checks"),
+        ("commit", "Transaction", "Unknown", "run the checks"),
+    ] {
+        let dir = parent.join(name);
+        owner_store(&dir, &base);
+        let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the copy");
+        connection
+            .execute_batch("PRAGMA synchronous = OFF; PRAGMA read_uncommitted = ON;")
+            .expect("lower synchronous and allow uncommitted reads");
+        ignoring(&mut connection, start, part);
+        assert_eq!(
+            SqliteStore::from_connection(connection, clock()).expect_err(name),
+            failed(step),
+            "{name}"
+        );
+        assert_eq!(listing(&dir), store_alone(&base), "{name}");
+    }
+    let dir = parent.join("control");
+    owner_store(&dir, &base);
+    let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the copy");
+    ignoring(&mut connection, "Transaction", "Release");
+    SqliteStore::from_connection(connection, clock())
+        .expect("a hook that ignores nothing the constructor runs");
+    remove(&parent);
+}
+
+#[test]
+fn a_store_opens_while_another_connection_holds_the_write_lock() {
+    let parent = fresh("write-lock");
+    let dir = parent.join("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let path = dir.join(FILE_NAME);
+    let writer = Connection::open(&path).expect("open a writer");
+    writer
+        .execute_batch("BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 5;")
+        .expect("hold the write lock");
+    let connection = Connection::open(&path).expect("open");
+    connection
+        .busy_timeout(Duration::from_millis(1))
+        .expect("set a short timeout");
+    let epoch: HostClock = Arc::new(|| Timestamp::from_millis(0));
+    let store = SqliteStore::from_connection(connection, epoch)
+        .expect("an open with no pending step takes no write lock");
+    assert_eq!(
+        store.now().expect("read the clock").as_millis(),
+        0,
+        "the staged mark is uncommitted"
+    );
+    writer.execute_batch("COMMIT").expect("commit the mark");
+    assert_eq!(store.now().expect("read the clock").as_millis(), 5);
+    drop((store, writer));
+    remove(&parent);
+}
+
+const HISTORY: i64 = 5_000;
+const OPERATION_SLACK: u64 = 64;
+
+#[test]
+fn an_open_reads_the_schema_table_and_one_row_whatever_the_history() {
+    let parent = fresh("history");
+    let base = base_store(&parent);
+    let mut costs = Vec::new();
+    for (name, rows) in [("short", 0), ("long", HISTORY)] {
+        let dir = parent.join(name);
+        owner_store(&dir, &base);
+        let path = dir.join(FILE_NAME);
+        let filler = Connection::open(&path).expect("open the copy");
+        let held = filler
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO record (kind, key, version, body, delivery, pending_source,
+                                     pending_since, pending_correlation, open_wait_task)
+                 SELECT 1, CAST(printf('%08d', i) AS BLOB), 1, zeroblob(200), randomblob(16),
+                        x'73', i, randomblob(16), randomblob(16)
+                 FROM n WHERE ?1 > 0",
+                [rows],
+            )
+            .expect("write the history");
+        assert_eq!(i64::try_from(held).expect("a row count"), rows, "{name}");
+        filler
+            .close()
+            .map_err(|(_, error)| error)
+            .expect("close the copy");
+
+        let mut connection = Connection::open(&path).expect("open the store");
+        let seen = recorder(&mut connection);
+        let operations = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&operations);
+        connection
+            .progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    false
+                }),
+            )
+            .expect("count the engine's operations");
+        let store = SqliteStore::from_connection(connection, clock()).expect(name);
+        let opened = operations.load(Ordering::SeqCst);
+        store.now().expect("read the clock");
+        let read = operations.load(Ordering::SeqCst) - opened;
+        let actions = seen.lock().expect("lock the record").clone();
+        let foreign: Vec<_> = actions
+            .iter()
+            .filter(|action| {
+                action.starts_with("Read")
+                    && ![
+                        "sqlite_master",
+                        "sqlite_schema",
+                        "sqlite_temp_master",
+                        "meta",
+                    ]
+                    .iter()
+                    .any(|table| action.contains(&format!("table_name: \"{table}\"")))
+            })
+            .collect();
+        assert!(
+            foreign.is_empty(),
+            "{name}: an open reads the schema table and the meta row alone: {foreign:?}"
+        );
+        assert!(
+            writes(&actions).is_empty(),
+            "{name}: {:?}",
+            writes(&actions)
+        );
+        assert!(opened > 0 && read > 0, "{name}: the handler counted");
+        costs.push((opened, read));
+        drop(store);
+    }
+    let [(short_open, short_read), (long_open, long_read)] = costs[..] else {
+        panic!("two stores");
+    };
+    assert!(
+        short_open.abs_diff(long_open) <= OPERATION_SLACK
+            && short_read.abs_diff(long_read) <= OPERATION_SLACK,
+        "an open and a reading cost the same with {HISTORY} rows of history: \
+         open {short_open} and {long_open}, reading {short_read} and {long_read}"
+    );
+    assert!(
+        u64::try_from(HISTORY).expect("a row count") > 16 * OPERATION_SLACK,
+        "one walk of the history costs many times the slack"
+    );
+    remove(&parent);
+}
+
+const SCHEMA_INTERIOR_PAGE: u8 = 5;
+
+#[test]
+fn a_damaged_schema_table_is_damaged_before_a_header_reason() {
+    let parent = fresh("damaged-schema");
+    let base = base_store(&parent);
+    let page = match u16::from_be_bytes([base[16], base[17]]) {
+        1 => 65_536,
+        size => usize::from(size),
+    };
+
+    let root = parent.join("root");
+    owner_store(&root, &base);
+    Connection::open(root.join(FILE_NAME))
+        .and_then(|connection| {
+            connection.execute_batch("PRAGMA application_id = 7; PRAGMA user_version = 0;")?;
+            connection.close().map_err(|(_, error)| error)
+        })
+        .expect("a foreign id and no layout");
+    let mut bytes = fs::read(root.join(FILE_NAME)).expect("read the copy");
+    bytes[100..page].fill(0);
+    fs::write(root.join(FILE_NAME), &bytes).expect("zero the schema table's root page");
+
+    let leaf = parent.join("leaf");
+    fs::create_dir(&leaf).expect("make the store directory");
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    Connection::open(leaf.join(FILE_NAME))
+        .and_then(|connection| {
+            connection
+                .execute_batch("PRAGMA application_id = 7; PRAGMA journal_mode = WAL; BEGIN;")?;
+            for table in 0..300 {
+                connection.execute_batch(&format!(
+                    "CREATE TABLE note_{table} (id INTEGER PRIMARY KEY, text TEXT NOT NULL)"
+                ))?;
+            }
+            connection.execute_batch("COMMIT")?;
+            connection.close().map_err(|(_, error)| error)
+        })
+        .expect("make another application's database with a schema table of several pages");
+    fs::set_permissions(leaf.join(FILE_NAME), fs::Permissions::from_mode(0o600)).expect("set 0600");
+    let mut bytes = fs::read(leaf.join(FILE_NAME)).expect("read the database");
+    assert_eq!(
+        bytes[100], SCHEMA_INTERIOR_PAGE,
+        "the schema table's root is an interior page"
+    );
+    let last = usize::try_from(word(&bytes, 108)).expect("a page number");
+    assert!(
+        last > 1,
+        "the schema table's last leaf is a page of its own"
+    );
+    bytes[(last - 1) * page..last * page].fill(0);
+    fs::write(leaf.join(FILE_NAME), &bytes).expect("zero the schema table's last leaf");
+
+    for dir in [&root, &leaf] {
+        let before = listing(dir);
+        assert_eq!(
+            SqliteStore::open(dir, clock()).expect_err("a damaged schema table"),
+            OpenError::Damaged { code: 11 },
+            "{dir:?}"
+        );
+        assert_eq!(listing(dir), before, "{dir:?}");
+    }
+
+    let reread = parent.join("reread");
+    owner_store(&reread, &base);
+    let connection = Connection::open(reread.join(FILE_NAME)).expect("open the copy");
+    let tables: i64 = connection
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .expect("load the schema");
+    assert_eq!(tables, 6);
+    Connection::open(reread.join(FILE_NAME))
+        .and_then(|other| {
+            other.execute_batch(
+                "PRAGMA application_id = 7;
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = 'CREATE TABLE' WHERE name = 'meta';
+                 PRAGMA writable_schema = OFF;
+                 CREATE TABLE later (a);",
+            )?;
+            other.close().map_err(|(_, error)| error)
+        })
+        .expect("another connection damages the schema text and sets a foreign id");
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock())
+            .expect_err("a schema damaged after the connection loaded it"),
+        OpenError::Damaged { code: 11 },
+        "the first check reads the schema table again"
+    );
+    remove(&parent);
+}
+
+#[test]
+fn an_application_id_that_shares_bits_with_the_stores_is_foreign() {
+    let parent = fresh("near-id");
+    let base = base_store(&parent);
+    for found in [
+        0x546F_6453_i64,
+        0x546F_6451,
+        0x0000_6452,
+        0x546F_0000,
+        0x5400_0052,
+        -0x546F_6452,
+    ] {
+        let dir = parent.join(format!("id-{found}"));
+        owner_store(&dir, &base);
+        Connection::open(dir.join(FILE_NAME))
+            .and_then(|connection| {
+                connection.execute_batch(&format!("PRAGMA application_id = {found}"))?;
+                connection.close().map_err(|(_, error)| error)
+            })
+            .expect("set the id");
+        let before = listing(&dir);
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).expect_err("a foreign id"),
+            OpenError::ApplicationId { found },
+            "{found:#x}"
+        );
+        assert_eq!(listing(&dir), before, "{found:#x}");
+    }
     remove(&parent);
 }

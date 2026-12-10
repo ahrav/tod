@@ -117,23 +117,30 @@ mod acceptance {
                 connection.execute_batch(sql).expect("edit the copy");
             }
 
-            fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+            type Snapshot = Vec<(PathBuf, u32, Option<Vec<u8>>)>;
+
+            fn snapshot(root: &Path) -> Snapshot {
                 let mut entries = Vec::new();
                 let mut pending = vec![root.to_path_buf()];
                 while let Some(dir) = pending.pop() {
                     for entry in fs::read_dir(&dir).expect("read a fixture directory") {
                         let path = entry.expect("read a directory entry").path();
                         let relative = path.strip_prefix(root).expect("under root").to_path_buf();
-                        let kind = fs::symlink_metadata(&path).expect("stat").file_type();
+                        let found = fs::symlink_metadata(&path).expect("stat");
+                        let (kind, mode) = (found.file_type(), found.permissions().mode() & 0o7777);
                         if kind.is_dir() {
                             pending.push(path);
-                            entries.push((relative, None));
+                            entries.push((relative, mode, None));
                         } else {
                             assert!(
                                 kind.is_file(),
                                 "{relative:?} is a directory or a regular file"
                             );
-                            entries.push((relative, Some(fs::read(&path).expect("read a file"))));
+                            entries.push((
+                                relative,
+                                mode,
+                                Some(fs::read(&path).expect("read a file")),
+                            ));
                         }
                     }
                 }
@@ -337,10 +344,16 @@ mod acceptance {
                 fixtures
             }
 
-            fn lengths(entries: &[(PathBuf, Option<Vec<u8>>)]) -> Vec<(&Path, Option<usize>)> {
+            fn lengths(entries: &Snapshot) -> Vec<(&Path, String, Option<usize>)> {
                 entries
                     .iter()
-                    .map(|(path, bytes)| (path.as_path(), bytes.as_ref().map(Vec::len)))
+                    .map(|(path, mode, bytes)| {
+                        (
+                            path.as_path(),
+                            format!("{mode:o}"),
+                            bytes.as_ref().map(Vec::len),
+                        )
+                    })
                     .collect()
             }
 
