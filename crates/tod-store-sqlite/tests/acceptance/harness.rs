@@ -73,8 +73,8 @@ pub fn fixed(millis: u64) -> HostClock {
     Arc::new(move || Timestamp::from_millis(millis))
 }
 
-/// Installs a progress handler of period 1 on `connection`, so the returned counter counts every engine
-/// operation the connection runs.
+/// Installs a progress handler of period 1 on `connection`; the counter counts its callbacks, about one for each
+/// virtual-machine step the connection runs, and none of the pager's page reads or log recovery.
 pub fn count_operations(connection: &mut Connection) -> Arc<AtomicU64> {
     let operations = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&operations);
@@ -124,20 +124,7 @@ pub fn case_dir(case: &str, seed: u64) -> PathBuf {
     dir
 }
 
-/// `remove_tree` panics before deletion if it finds a mount point at or below `dir`.
-pub fn remove_tree(dir: &Path) {
-    let mounts = fs::read_to_string("/proc/self/mountinfo").expect("read the mount table");
-    let dir = fs::canonicalize(dir).expect("resolve the case directory");
-    for line in mounts.lines() {
-        let point = line.split(' ').nth(4).expect("a mount point field");
-        let point = point.replace("\\040", " ");
-        assert!(
-            !Path::new(&point).starts_with(&dir),
-            "a mount stands under the case directory: {point}"
-        );
-    }
-    fs::remove_dir_all(&dir).expect("remove the case directory");
-}
+pub use crate::cleanup::remove_tree;
 
 pub fn report(line: &str) {
     let mut out = std::io::stdout().lock();
@@ -215,7 +202,7 @@ impl Child {
             Some(9),
             "signal 9 ended the child at {site}"
         );
-        self.drain();
+        self.drain(site);
         1
     }
 
@@ -226,10 +213,24 @@ impl Child {
             status.success(),
             "the child ended cleanly after {site}: {status}"
         );
-        self.drain();
+        self.drain(site);
     }
 
-    fn drain(&mut self) {
+    /// Reads the pipe to its end within `DEADLINE`, then joins the reader that has ended.
+    fn drain(&mut self, site: &str) {
+        let end = Instant::now() + DEADLINE;
+        loop {
+            match self
+                .lines
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("the child's pipe reached its end in time at {site}")
+                }
+            }
+        }
         if let Some(reader) = self.reader.take() {
             reader.join().expect("the pipe's reader ends");
         }

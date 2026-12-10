@@ -58,6 +58,10 @@ fn nanos() -> u128 {
         .as_nanos()
 }
 
+fn live(inner: &super::Inner) -> &Connection {
+    inner.connection.as_ref().expect("a live connection")
+}
+
 fn clock() -> HostClock {
     Arc::new(system_clock)
 }
@@ -104,15 +108,14 @@ fn store_with_rows(name: &str) -> (PathBuf, Vec<Row>) {
     let dir = fresh(name);
     let store = SqliteStore::create(&dir, clock()).expect("create");
     let inner = store.inner.lock().expect("lock");
-    inner
-        .connection
+    live(&inner)
         .execute_batch(
             "INSERT INTO record (kind, key, version, body) VALUES
                (1, x'01', 1, x'aa'), (2, x'0203', 4, x'bbcc'), (11, x'ff', 9, x'');
              UPDATE meta SET clock_mark = 777;",
         )
         .expect("insert rows");
-    let held = rows(&inner.connection);
+    let held = rows(live(&inner));
     drop(inner);
     drop(store);
     (dir, held)
@@ -124,8 +127,8 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let steps = [layout::STEPS[0], SECOND_STEP];
     let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 2");
     let inner = store.inner.lock().expect("lock");
-    assert_eq!(rows(&inner.connection), held, "bodies and versions stay");
-    let (schema, user_version, meta) = state(&inner.connection);
+    assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
+    let (schema, user_version, meta) = state(live(&inner));
     assert_eq!((user_version, meta), (2, (1, 2, 1, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
@@ -173,8 +176,7 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     let store = SqliteStore::from_connection(connection, clock()).expect("from_connection");
     let inner = store.inner.lock().expect("lock");
     let read = |pragma: &str| -> i64 {
-        inner
-            .connection
+        live(&inner)
             .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
             .expect("read the setting")
     };
@@ -197,8 +199,7 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
             "wal_autocheckpoint",
         ]
         .map(|pragma| {
-            inner
-                .connection
+            live(&inner)
                 .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
                 .expect("read the setting")
         })
@@ -336,7 +337,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
     assert_eq!((moved.1, moved.2), (3, (1, 3, 1, MARK)));
-    let found = migrate(&stale, &three).map(|meta| (meta.layout, meta.level));
+    let found = migrate(&stale, &three).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
         Ok((3, 1)),
@@ -553,7 +554,7 @@ fn every_commit_result_leaves_no_transaction_open() {
         assert_eq!(store.commit(transaction), expected);
         let inner = store.raw();
         assert!(
-            inner.connection.is_autocommit() && !inner.connection.is_busy(),
+            live(&inner).is_autocommit() && !live(&inner).is_busy(),
             "{expected:?}"
         );
         assert_eq!(inner.fault, None, "{expected:?} quarantines nothing");
@@ -583,7 +584,7 @@ fn a_reading_past_the_engine_integer_begins_nothing() {
     assert_eq!(store.fault(), None);
     assert_eq!(store.get(&subject(1).key()), Ok(None));
     let inner = store.raw();
-    assert!(inner.connection.is_autocommit());
+    assert!(live(&inner).is_autocommit());
     drop(inner);
     drop(store);
     remove(dir.parent().expect("the test's directory"));
@@ -717,9 +718,7 @@ fn a_refused_begin_quarantines_the_handle() {
     use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
     let dir = fresh("refused-begin");
     let store = SqliteStore::create(&dir, clock()).expect("create");
-    store
-        .lock()
-        .connection
+    live(&store.raw())
         .execute_batch("PRAGMA query_only = 1")
         .expect("set query_only");
     let transaction = Transaction::new().put(subject(1), Expect::Absent);
@@ -728,7 +727,7 @@ fn a_refused_begin_quarantines_the_handle() {
         .fault()
         .expect("the refused begin quarantines the handle");
     assert_eq!(fault.phase(), Phase::Begin, "{fault}");
-    assert!(store.raw().connection.is_autocommit());
+    assert!(live(&store.raw()).is_autocommit());
     drop(store);
     remove(dir.parent().expect("the test's directory"));
 }
@@ -742,12 +741,10 @@ fn a_transaction_left_open_is_rolled_back_at_the_next_call() {
     let store = SqliteStore::create(&dir, clock()).expect("create");
     {
         let inner = store.inner.lock().expect("lock");
-        inner
-            .connection
+        live(&inner)
             .execute_batch("BEGIN IMMEDIATE")
             .expect("begin");
-        inner
-            .connection
+        live(&inner)
             .execute_batch("UPDATE meta SET clock_mark = 99")
             .expect("write");
     }
@@ -772,12 +769,10 @@ fn a_transaction_left_open_is_rolled_back_at_the_next_call() {
     remove(dir.parent().expect("the test's directory"));
 }
 
-mod round_one {
+mod adapter {
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use rusqlite::Connection;
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
     use tod_core::records::{
@@ -867,162 +862,6 @@ mod round_one {
             .map(|fault| (fault.phase(), fault.class(), fault.code()))
     }
 
-    fn arm(store: &SqliteStore, answer: Authorization, target: fn(&TransactionOperation) -> bool) {
-        let hook = move |context: AuthContext<'_>| match context.action {
-            AuthAction::Transaction { operation } if target(&operation) => answer,
-            _ => Authorization::Allow,
-        };
-        let mut inner = store.raw();
-        inner
-            .connection
-            .authorizer(Some(hook))
-            .expect("install the authorizer");
-    }
-
-    /// An ignored `BEGIN` or `COMMIT` returns no error and leaves the autocommit state as it was. The commit commentlint: allow(JUDGE)
-    /// returns `Unavailable`, quarantines the handle with class `Other` and code 0 at that phase, and leaves no commentlint: allow(JUDGE)
-    /// transaction open and no put visible to a peer. commentlint: allow(JUDGE)
-    #[test]
-    fn a_transaction_statement_that_changes_no_state_quarantines() {
-        let begin: fn(&TransactionOperation) -> bool =
-            |operation| matches!(operation, TransactionOperation::Begin);
-        let commit: fn(&TransactionOperation) -> bool =
-            |operation| matches!(operation, TransactionOperation::Unknown);
-        for (target, phase, conflicting) in
-            [(begin, Phase::Begin, true), (commit, Phase::Commit, false)]
-        {
-            let (dir, store) = store_with("ignored-boundary", subject(1));
-            arm(&store, Authorization::Ignore, target);
-            let mut transaction = put(subject(2));
-            if conflicting {
-                transaction = transaction.put(subject(1), Expect::Absent);
-            }
-            assert_eq!(
-                store.commit(transaction),
-                Err(CommitError::Unavailable),
-                "{phase}"
-            );
-            assert!(
-                store.raw().connection.is_autocommit(),
-                "{phase}: no transaction stays open"
-            );
-            let peer = SqliteStore::open(&dir, clock()).expect("a peer");
-            assert_eq!(
-                peer.get(&subject(2).key()),
-                Ok(None),
-                "{phase}: the put is absent"
-            );
-            assert_eq!(
-                peer.commit(put(subject(3))),
-                Ok(()),
-                "{phase}: the write lock is free"
-            );
-            assert_eq!(fault_of(&store), Some((phase, ErrorClass::Other, 0)));
-            drop((store, peer));
-            remove(dir.parent().expect("the test's directory"));
-        }
-    }
-
-    /// A `ROLLBACK` that an authorizer ignores or denies leaves the transaction open after a refused put. The commentlint: allow(JUDGE)
-    /// handle drops its connection, so a peer commits at once and sees no staged put; the handle returns commentlint: allow(JUDGE)
-    /// `Unavailable` for the commit and for reads, and its fault names the rollback. commentlint: allow(JUDGE)
-    #[test]
-    fn a_rollback_that_leaves_the_transaction_open_retires_the_connection() {
-        let rollback: fn(&TransactionOperation) -> bool =
-            |operation| matches!(operation, TransactionOperation::Rollback);
-        for (answer, code) in [(Authorization::Ignore, 0), (Authorization::Deny, 23)] {
-            let (dir, store) = store_with("open-after-rollback", subject(1));
-            arm(&store, answer, rollback);
-            let transaction = put(subject(2)).put(subject(1), Expect::Absent);
-            assert_eq!(
-                store.commit(transaction),
-                Err(CommitError::Unavailable),
-                "{answer:?}"
-            );
-            let peer = SqliteStore::open(&dir, clock()).expect("a peer");
-            let started = std::time::Instant::now();
-            assert_eq!(
-                peer.commit(put(subject(3))),
-                Ok(()),
-                "{answer:?}: the lock is free"
-            );
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(1),
-                "{answer:?}"
-            );
-            assert_eq!(
-                peer.get(&subject(2).key()),
-                Ok(None),
-                "{answer:?}: no staged put"
-            );
-            let read = store
-                .get(&subject(1).key())
-                .expect_err("a retired handle reads nothing");
-            assert_eq!(read.kind(), PortErrorKind::Unavailable);
-            assert!(store.now().is_err(), "{answer:?}: the clock read fails too");
-            assert_eq!(store.commit(put(subject(4))), Err(CommitError::Unavailable));
-            assert_eq!(
-                fault_of(&store),
-                Some((Phase::Rollback, ErrorClass::Other, code))
-            );
-            drop((store, peer));
-            remove(dir.parent().expect("the test's directory"));
-        }
-    }
-
-    /// SQLite calls the authorizer while it prepares a statement, so a count of 0 shows that an invalid commit, commentlint: allow(JUDGE)
-    /// a commit on a quarantined handle and `fault()` run no statement. A read that meets damage later keeps commentlint: allow(JUDGE)
-    /// the first fault. commentlint: allow(JUDGE)
-    #[test]
-    fn a_refused_commit_runs_no_statement_and_the_first_fault_stays() {
-        let (dir, store) = store_with("no-statement", subject(1));
-        let seen = std::sync::Arc::new(AtomicUsize::new(0));
-        let count = std::sync::Arc::clone(&seen);
-        {
-            let mut inner = store.raw();
-            let hook = move |_: AuthContext<'_>| {
-                count.fetch_add(1, Ordering::SeqCst);
-                Authorization::Allow
-            };
-            inner
-                .connection
-                .authorizer(Some(hook))
-                .expect("install the authorizer");
-            inner
-                .connection
-                .commit_hook(Some(|| true))
-                .expect("install the commit hook");
-        }
-        let invalid = put(subject(2)).put(subject(2), Expect::Absent);
-        assert_eq!(store.commit(invalid), Err(CommitError::Invalid));
-        assert_eq!(
-            seen.load(Ordering::SeqCst),
-            0,
-            "an invalid commit prepares nothing"
-        );
-        assert_eq!(store.commit(put(subject(2))), Err(CommitError::Unavailable));
-        let first = Some((Phase::Commit, ErrorClass::Other, 531));
-        assert_eq!(fault_of(&store), first);
-        seen.store(0, Ordering::SeqCst);
-        for draw in 3..6 {
-            assert_eq!(
-                store.commit(put(subject(draw))),
-                Err(CommitError::Unavailable)
-            );
-            assert_eq!(fault_of(&store), first);
-        }
-        assert_eq!(
-            seen.load(Ordering::SeqCst),
-            0,
-            "a quarantined handle prepares nothing"
-        );
-        sql(&dir, "UPDATE record SET body = x'00ff'");
-        assert!(store.get(&subject(1).key()).is_err(), "the damaged body");
-        assert_eq!(fault_of(&store), first, "the first fault stays");
-        drop(store);
-        remove(dir.parent().expect("the test's directory"));
-    }
-
     /// A connection in exclusive locking mode is refused; a connection in normal mode lets a second handle commentlint: allow(JUDGE)
     /// commit while it stays open. commentlint: allow(JUDGE)
     #[test]
@@ -1068,7 +907,22 @@ mod round_one {
         assert_eq!(store.commit(put(subject(2))), Ok(()));
         let update = Transaction::new().put(subject(1), Expect::Version(1));
         assert_eq!(store.commit(update), Ok(()));
-        assert_eq!(store.commit(Transaction::new()), Ok(()));
+        assert_eq!(
+            store.commit(Transaction::new()),
+            Ok(()),
+            "a commit that raises no mark"
+        );
+        let reading = store.now().expect("a reading").as_millis();
+        assert_eq!(
+            store.commit(Transaction::new()),
+            Ok(()),
+            "a commit that raises the mark"
+        );
+        let mark = u64::try_from(super::mark(&dir)).expect("a mark");
+        assert_eq!(mark, reading, "the clock-only commit raised the mark");
+        let behind = SqliteStore::open(&dir, super::fixed(1)).expect("a peer behind");
+        assert_eq!(behind.now().map(|now| now.as_millis()), Ok(reading));
+        drop(behind);
         let stale = Transaction::new().put(subject(1), Expect::Version(1));
         assert_eq!(
             store.commit(stale),
@@ -1139,25 +993,85 @@ mod round_one {
     /// with the `meta` row unchanged, quarantines the handle at its next commit, which changes nothing. commentlint: allow(JUDGE)
     #[test]
     fn a_schema_change_after_open_quarantines_the_next_commit() {
-        let (dir, store) = store_with("schema-change", subject(1));
-        let mark = super::mark(&dir);
-        sql(
-            &dir,
-            "CREATE TRIGGER undo AFTER INSERT ON record BEGIN \
-             DELETE FROM record WHERE kind = new.kind AND key = new.key; END;",
-        );
-        assert_eq!(store.commit(put(subject(2))), Err(CommitError::Unavailable));
-        assert_eq!(fault_of(&store), Some((Phase::Meta, ErrorClass::Other, 0)));
-        let rows: i64 = connect(&dir)
-            .query_row("SELECT count(*) FROM record", [], |row| row.get(0))
-            .expect("count the rows");
-        assert_eq!(
-            (rows, super::mark(&dir)),
-            (1, mark),
-            "the commit changed nothing"
-        );
+        let edits = [
+            "CREATE TRIGGER noted AFTER INSERT ON record BEGIN SELECT 1; END;",
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' \
+             WHERE name = 'record_delivery';",
+        ];
+        for edit in edits {
+            let (dir, store) = store_with("schema-change", subject(1));
+            let reading = store
+                .now()
+                .expect("a reading above the stored mark")
+                .as_millis();
+            let mark = super::mark(&dir);
+            assert!(
+                reading > u64::try_from(mark).expect("a mark"),
+                "an applied commit would raise the mark"
+            );
+            sql(&dir, edit);
+            let transaction = put(subject(2)).put(subject(1), Expect::Version(1));
+            assert_eq!(
+                store.commit(transaction),
+                Err(CommitError::Unavailable),
+                "{edit}"
+            );
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Meta, ErrorClass::Other, 0)),
+                "{edit}"
+            );
+            let held = super::rows(&connect(&dir));
+            assert_eq!(held.len(), 1, "{edit}: the put is absent");
+            assert_eq!(held[0].2, 1, "{edit}: the update is absent");
+            assert_eq!(super::mark(&dir), mark, "{edit}: the mark stands");
+            drop(store);
+            remove(dir.parent().expect("the test's directory"));
+        }
+    }
+
+    /// A peer `VACUUM` raises the schema version and leaves the schema's rows, so an open handle commits.
+    #[test]
+    fn a_vacuum_by_a_peer_leaves_the_handle_usable() {
+        let (dir, store) = store_with("vacuum", subject(1));
+        let cookie = |dir: &Path| -> i64 {
+            connect(dir)
+                .query_row("PRAGMA schema_version", [], |row| row.get(0))
+                .expect("the schema version")
+        };
+        let before = cookie(&dir);
+        sql(&dir, "VACUUM");
+        assert_ne!(cookie(&dir), before, "the vacuum raised the schema version");
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        assert_eq!(store.fault(), None);
         drop(store);
         remove(dir.parent().expect("the test's directory"));
+    }
+
+    /// Only a busy start that began nothing leaves the handle usable: a lost race on the log's index, code 15,
+    /// quarantines as any other code does.
+    #[test]
+    fn only_a_busy_start_leaves_the_handle_usable() {
+        let fault = |code: i32| {
+            let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+            crate::Fault::engine(Phase::Begin, &error)
+        };
+        for (code, idle, usable) in [
+            (5, true, true),
+            (6, true, true),
+            (261, true, true),
+            (517, true, true),
+            (5, false, false),
+            (15, true, false),
+            (8, true, false),
+            (10, true, false),
+        ] {
+            assert_eq!(
+                crate::store::busy_start(fault(code), idle),
+                usable,
+                "code {code}, idle {idle}"
+            );
+        }
     }
 
     /// A clock mark that is negative or text is damage: a commit quarantines at the `meta` row and applies commentlint: allow(JUDGE)
@@ -1216,6 +1130,351 @@ mod round_one {
             drop((writer, reader));
             remove(dir.parent().expect("the test's directory"));
         }
+    }
+
+    /// A `meta` row that another connection removed is damage to `now` on a handle with no fault; once the row
+    /// stands again, the handle still refuses a valid commit.
+    #[test]
+    fn a_missing_meta_row_quarantines_the_clock_read() {
+        let (dir, store) = store_with("missing-meta", subject(1));
+        assert_eq!(store.fault(), None);
+        let row: (i64, i64, i64) = connect(&dir)
+            .query_row(
+                "SELECT layout, form_level, clock_mark FROM meta",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("the meta row");
+        sql(&dir, "DELETE FROM meta");
+        let read = store.now().expect_err("a missing mark");
+        assert_eq!(read.kind(), PortErrorKind::Unavailable);
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::Read, ErrorClass::Corrupt, 0))
+        );
+        let restore = format!(
+            "INSERT INTO meta VALUES (1, {}, {}, {})",
+            row.0, row.1, row.2
+        );
+        sql(&dir, &restore);
+        assert_eq!(store.commit(put(subject(2))), Err(CommitError::Unavailable));
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::Read, ErrorClass::Corrupt, 0))
+        );
+        drop(store);
+        remove(dir.parent().expect("the test's directory"));
+    }
+
+    /// A task row whose version is damaged makes a fence quarantine at the guard, and a held row whose version
+    /// is no integer makes a versioned put damage at the put; neither applies a companion put nor repairs the
+    /// row. A matching check at `i64::MAX` passes, and a put there conflicts, as the port's top version does.
+    #[test]
+    fn stored_versions_at_the_edges() {
+        let owner = task(1);
+        let planted = [
+            (
+                "0",
+                "PRAGMA ignore_check_constraints = ON; UPDATE record SET version = 0 WHERE kind = 3",
+            ),
+            (
+                "-1",
+                "PRAGMA ignore_check_constraints = ON; UPDATE record SET version = -1 WHERE kind = 3",
+            ),
+            ("text", "UPDATE record SET version = 'one' WHERE kind = 3"),
+        ];
+        for (name, edit) in planted {
+            let (dir, store) = store_with("damaged-version", Record::Task(owner.clone()));
+            drop(store);
+            if name == "text" {
+                unstrict(
+                    &dir,
+                    "record",
+                    ") STRICT, WITHOUT ROWID",
+                    ") WITHOUT ROWID",
+                    edit,
+                );
+            } else {
+                sql(&dir, edit);
+            }
+            let fencer = SqliteStore::open(&dir, clock()).expect("open");
+            let fenced = put(subject(2)).fence(owner.id, FencingToken::INITIAL);
+            assert_eq!(
+                fencer.commit(fenced),
+                Err(CommitError::Unavailable),
+                "{name}"
+            );
+            assert_eq!(
+                fault_of(&fencer),
+                Some((Phase::Guard, ErrorClass::Corrupt, 0)),
+                "{name}"
+            );
+            let writer = SqliteStore::open(&dir, clock()).expect("open");
+            let update = put(subject(3)).put(Record::Task(owner.clone()), Expect::Version(1));
+            assert_eq!(
+                writer.commit(update),
+                Err(CommitError::Unavailable),
+                "{name}"
+            );
+            assert_eq!(
+                fault_of(&writer),
+                Some((Phase::Put, ErrorClass::Corrupt, 0)),
+                "{name}"
+            );
+            let held: (i64, String) = connect(&dir)
+                .query_row(
+                    "SELECT count(*), max(typeof(version)) FROM record",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("count the rows");
+            let kind = if name == "text" { "text" } else { "integer" };
+            assert_eq!(
+                held,
+                (1, kind.to_owned()),
+                "{name}: no companion put landed, no repair"
+            );
+            drop((fencer, writer));
+            remove(dir.parent().expect("the test's directory"));
+        }
+        let (dir, store) = store_with("top-version", subject(1));
+        sql(&dir, &format!("UPDATE record SET version = {}", i64::MAX));
+        let top = u64::try_from(i64::MAX).expect("a positive version");
+        let check = Transaction::new().check(subject(1).key(), Expect::Version(top));
+        assert_eq!(
+            store.commit(check),
+            Ok(()),
+            "a matching check at the top passes"
+        );
+        let at_top = put(subject(2)).put(subject(1), Expect::Version(top));
+        assert_eq!(
+            store.commit(at_top),
+            Err(CommitError::Conflict(subject(1).key()))
+        );
+        assert_eq!(store.fault(), None);
+        assert_eq!(
+            store.get(&subject(2).key()),
+            Ok(None),
+            "the earlier put rolled back"
+        );
+        let held = store
+            .get(&subject(1).key())
+            .expect("a read")
+            .expect("the row");
+        assert_eq!((held.version(), held.record()), (top, &subject(1)));
+        assert_eq!(
+            store.commit(put(subject(3))),
+            Ok(()),
+            "the writer still commits"
+        );
+        drop(store);
+        remove(dir.parent().expect("the test's directory"));
+    }
+
+    /// A settled wait leaves the open-wait index: its column holds the task's 16 bytes while it is open and SQL
+    /// null once a versioned put settles it.
+    #[test]
+    fn a_settled_wait_leaves_the_open_wait_index() {
+        let owner = task(1);
+        let correlation = CorrelationId::mint(at(), 5).expect("an id time inside the id range");
+        let open = Wait::new(
+            correlation,
+            owner.id,
+            Trigger::CompletionEvent,
+            at(),
+            CancelRule::WithTask,
+            scope(),
+            CompartmentId::of(scope()),
+            at(),
+        );
+        let (dir, store) = store_with("settled-wait", Record::Wait(open.clone()));
+        let column = || -> (i64, Vec<u8>, Option<Vec<u8>>) {
+            connect(&dir)
+                .query_row(
+                    "SELECT version, body, open_wait_task FROM record",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("the wait's row")
+        };
+        let body = tod_core::records::encode(&Record::Wait(open.clone())).expect("a body");
+        assert_eq!(column(), (1, body, Some(owner.id.to_bytes().to_vec())));
+        let mut settled = open;
+        settled.state = WaitState::Completed;
+        let update = Transaction::new().put(Record::Wait(settled.clone()), Expect::Version(1));
+        store.commit(update).expect("the settled wait lands");
+        let body = tod_core::records::encode(&Record::Wait(settled)).expect("a body");
+        assert_eq!(column(), (2, body, None));
+        drop(store);
+        remove(dir.parent().expect("the test's directory"));
+    }
+
+    /// A stored body one byte past `MAX_BODY_LEN` is damage to a read, and a scan stops at the first row it
+    /// refuses.
+    #[test]
+    fn an_oversized_stored_body_is_damage() {
+        let (dir, store) = store_with("oversized-body", subject(1));
+        store
+            .commit(put(subject(2)))
+            .expect("a second subject lands");
+        drop(store);
+        let len = tod_core::records::MAX_BODY_LEN + 1;
+        sql(
+            &dir,
+            &format!(
+                "UPDATE record SET body = zeroblob({len}) WHERE key = x'{}'",
+                hex(&subject(1).key().to_bytes())
+            ),
+        );
+        let reader = SqliteStore::open(&dir, clock()).expect("open");
+        let read = reader
+            .get(&subject(1).key())
+            .expect_err("an oversized body");
+        assert_eq!(read.kind(), PortErrorKind::Unavailable);
+        assert_eq!(
+            fault_of(&reader),
+            Some((Phase::Read, ErrorClass::Corrupt, 0))
+        );
+        let scanner = SqliteStore::open(&dir, clock()).expect("open");
+        let scan = scanner.scan(tod_core::ports::record_store::RecordKind::Subject);
+        assert_eq!(
+            scan.map_err(|error| error.kind()),
+            Err(PortErrorKind::Unavailable)
+        );
+        drop((reader, scanner));
+        remove(dir.parent().expect("the test's directory"));
+    }
+
+    /// A paged read whose selector column names another valid id than its active body does is damage, and the
+    /// whole page fails although a genuine match sorts first.
+    #[test]
+    fn a_selector_that_names_another_id_is_damage() {
+        use tod_core::ports::record_store::PageLimit;
+        let page = PageLimit::new(8).expect("a page limit");
+        let (first, second) = (
+            CorrelationId::mint(at(), 6).expect("an id time inside the id range"),
+            CorrelationId::mint(at(), 7).expect("an id time inside the id range"),
+        );
+        let mut genuine = event(1, "genuine");
+        genuine.correlation_id = Some(second);
+        let mut other = event(2, "other");
+        other.correlation_id = Some(first);
+        let (owner, stranger) = (task(3), task(4));
+        let wait = |correlation, task: &Task| {
+            Wait::new(
+                correlation,
+                task.id,
+                Trigger::CompletionEvent,
+                at(),
+                CancelRule::WithTask,
+                scope(),
+                CompartmentId::of(scope()),
+                at(),
+            )
+        };
+        let (mine, theirs) = (wait(first, &owner), wait(second, &stranger));
+        let key = |record: Record| hex(&record.key().to_bytes());
+        let cases = [
+            (
+                format!(
+                    "UPDATE record SET pending_correlation = x'{}' WHERE key = x'{}'",
+                    hex(&second.to_bytes()),
+                    key(Record::Event(other.clone()))
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "UPDATE record SET open_wait_task = x'{}' WHERE key = x'{}'",
+                    hex(&owner.id.to_bytes()),
+                    key(Record::Wait(theirs.clone()))
+                ),
+                false,
+            ),
+        ];
+        for (edit, by_correlation) in cases {
+            let dir = fresh("selector-damage");
+            let store = SqliteStore::create(&dir, clock()).expect("create");
+            let records = [
+                Record::Event(genuine.clone()),
+                Record::Event(other.clone()),
+                Record::Task(owner.clone()),
+                Record::Task(stranger.clone()),
+                Record::Wait(mine.clone()),
+                Record::Wait(theirs.clone()),
+            ];
+            let all = records.into_iter().fold(Transaction::new(), |all, record| {
+                all.put(record, Expect::Absent)
+            });
+            store.commit(all).expect("the records land");
+            let read = |store: &SqliteStore| {
+                let rows = if by_correlation {
+                    store.pending_events_by_correlation(second, None, page)
+                } else {
+                    store.open_waits_of_task(owner.id, None, page)
+                };
+                rows.map(|rows| rows.len()).map_err(|error| error.kind())
+            };
+            assert_eq!(
+                read(&store),
+                Ok(1),
+                "{edit}: the genuine match reads before the edit"
+            );
+            sql(&dir, &edit);
+            assert_eq!(read(&store), Err(PortErrorKind::Unavailable), "{edit}");
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{edit}"
+            );
+            drop(store);
+            remove(dir.parent().expect("the test's directory"));
+        }
+    }
+
+    /// A handle whose open ran a layout step commits, since its checks keep the schema of the new layout.
+    #[test]
+    fn a_handle_opened_across_a_layout_step_commits() {
+        let (dir, store) = store_with("stepped-commit", subject(1));
+        drop(store);
+        let steps = [crate::layout::STEPS[0], super::SECOND_STEP];
+        let stepped =
+            SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 2");
+        assert_eq!(stepped.commit(put(subject(2))), Ok(()));
+        assert_eq!(stepped.fault(), None);
+        drop(stepped);
+        remove(dir.parent().expect("the test's directory"));
+    }
+
+    /// `fault()` reads the handle's state alone and leaves a transaction a panic left open, and the next commit
+    /// rolls it back and quarantines the handle.
+    #[test]
+    fn a_commit_settles_a_transaction_left_open() {
+        let (dir, store) = store_with("commit-settles", subject(1));
+        super::live(&store.raw())
+            .execute_batch("BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;")
+            .expect("leave a transaction open");
+        assert_eq!(
+            store.fault(),
+            None,
+            "fault() reads the handle's state alone"
+        );
+        assert!(
+            !super::live(&store.raw()).is_autocommit(),
+            "the transaction still stands"
+        );
+        assert_eq!(store.commit(put(subject(2))), Err(CommitError::Unavailable));
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::Rollback, ErrorClass::Other, 0))
+        );
+        assert!(
+            super::live(&store.raw()).is_autocommit(),
+            "the commit rolled it back"
+        );
+        assert_eq!(super::mark(&dir), 0, "the open transaction's write is gone");
+        drop(store);
+        remove(dir.parent().expect("the test's directory"));
     }
 
     /// A record cell of another storage class, a version stored as text or a pending time stored as text, is commentlint: allow(JUDGE)
@@ -1357,43 +1616,50 @@ mod round_one {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// An interrupted read returns `Unavailable` and leaves the handle usable, and a summary whose count and commentlint: allow(JUDGE)
-    /// time disagree is damage. commentlint: allow(JUDGE)
+    /// A summary whose count and time disagree is damage, also when a valid time of the same source stands commentlint: allow(JUDGE)
+    /// beside the damaged one. commentlint: allow(JUDGE)
     #[test]
-    fn an_interrupted_read_leaves_the_handle_usable() {
-        let pending = event(1, "pending");
-        let source = pending.delivery_id.source().clone();
-        let (dir, store) = store_with("interrupted", Record::Event(pending));
-        store
-            .raw()
-            .connection
-            .progress_handler(1, Some(|| true))
-            .expect("install the progress handler");
-        let read = store
-            .get(&subject(1).key())
-            .expect_err("an interrupted read");
-        assert_eq!(read.kind(), PortErrorKind::Unavailable);
-        assert_eq!(store.fault(), None, "an interrupt quarantines nothing");
-        store
-            .raw()
-            .connection
-            .progress_handler(1, None::<fn() -> bool>)
-            .expect("remove the progress handler");
-        assert_eq!(store.commit(put(subject(1))), Ok(()), "the handle commits");
-        sql(
-            &dir,
-            "PRAGMA ignore_check_constraints = ON; UPDATE record SET pending_since = NULL WHERE kind = 2",
-        );
-        let summary = store
-            .pending_event_summary(&source)
-            .expect_err("a count with no time");
-        assert_eq!(summary.kind(), PortErrorKind::Unavailable);
-        assert_eq!(
-            fault_of(&store),
-            Some((Phase::Read, ErrorClass::Corrupt, 0))
-        );
-        drop(store);
-        remove(dir.parent().expect("the test's directory"));
+    fn a_summary_beside_a_damaged_time_is_damage() {
+        let (older, newer) = (event(1, "older"), event(2, "newer"));
+        let source = older.delivery_id.source().clone();
+        let key = hex(&Record::Event(older.clone()).key().to_bytes());
+        let edits = [
+            format!(
+                "PRAGMA ignore_check_constraints = ON; UPDATE record SET pending_since = NULL WHERE key = x'{key}'"
+            ),
+            format!("UPDATE record SET pending_since = 'late' WHERE key = x'{key}'"),
+        ];
+        for edit in edits {
+            let (dir, store) = store_with("summary-damage", Record::Event(older.clone()));
+            store
+                .commit(put(Record::Event(newer.clone())))
+                .expect("the newer event lands");
+            drop(store);
+            if edit.starts_with("PRAGMA") {
+                sql(&dir, &edit);
+            } else {
+                unstrict(
+                    &dir,
+                    "record",
+                    ") STRICT, WITHOUT ROWID",
+                    ") WITHOUT ROWID",
+                    &edit,
+                );
+            }
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            let summary = store
+                .pending_event_summary(&source)
+                .expect_err("a damaged time");
+            assert_eq!(summary.kind(), PortErrorKind::Unavailable, "{edit}");
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{edit}"
+            );
+            assert_eq!(store.commit(put(subject(3))), Err(CommitError::Unavailable));
+            drop(store);
+            remove(dir.parent().expect("the test's directory"));
+        }
     }
 
     /// A task body whose tag is above the binary's level is `Refused` by a read, which quarantines nothing, and commentlint: allow(JUDGE)

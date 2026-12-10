@@ -3681,17 +3681,11 @@ fn longest_note(mint: &mut Mint) -> Note {
 
 /// A body of exactly `MAX_BODY_LEN` bytes lands and reads back whole; a transaction that holds one a byte longer
 /// is `Invalid` and applies none of its puts.
-fn body_at_the_bound_lands(store: &dyn RecordStore, mint: &mut Mint) {
-    let note = longest_note(mint);
-    let longest = Record::Note(note.clone());
-    let rule = "a record whose body is MAX_BODY_LEN bytes lands and reads back whole";
-    lands(store, put(&longest, Expect::Absent), rule);
-    holds(store, &longest, 1, rule);
-    // One more byte in the cursor key's text, whose length varint keeps its two bytes, and a fresh id of the
-    // same width make the body exactly one byte longer.
-    let mut longer = note;
-    longer.id = NoteId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
-    let Some(Key::SourceCursor(text)) = longer.sources.pop() else {
+/// `note` under `id` with one more byte in its cursor key's text, whose length varint keeps its two bytes, so
+/// a note of exactly `MAX_BODY_LEN` bytes and an id of the same width give a body one byte longer.
+fn one_byte_past(mut note: Note, id: NoteId) -> Note {
+    note.id = id;
+    let Some(Key::SourceCursor(text)) = note.sources.pop() else {
         panic!("the longest note ends with a cursor key");
     };
     let text = format!("{}c", text.as_str());
@@ -3699,10 +3693,19 @@ fn body_at_the_bound_lands(store: &dyn RecordStore, mint: &mut Mint) {
         text.len() < 1 << 14,
         "the text's length varint keeps two bytes"
     );
-    longer
-        .sources
+    note.sources
         .push(Key::SourceCursor(Mint::label(&text, SourceId::new)));
-    let over = Record::Note(longer);
+    note
+}
+
+fn body_at_the_bound_lands(store: &dyn RecordStore, mint: &mut Mint) {
+    let note = longest_note(mint);
+    let longest = Record::Note(note.clone());
+    let rule = "a record whose body is MAX_BODY_LEN bytes lands and reads back whole";
+    lands(store, put(&longest, Expect::Absent), rule);
+    holds(store, &longest, 1, rule);
+    let id = NoteId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let over = Record::Note(one_byte_past(note.clone(), id));
     let rule = "a body a byte past MAX_BODY_LEN is TooLarge";
     assert_eq!(encode(&over), Err(FormError::TooLarge), "{rule}");
     let fresh = Record::Task(mint.task());
@@ -3733,7 +3736,21 @@ fn body_at_the_bound_lands(store: &dyn RecordStore, mint: &mut Mint) {
         refused(store, transaction, CommitError::Invalid, rule);
         holds(store, &longest, 1, rule);
         absent(store, &fresh, rule);
+        absent(store, &over, rule);
     }
+    let held_id = note.id;
+    let grown = Record::Note(one_byte_past(note, held_id));
+    let rule = "a matching update whose body is a byte past MAX_BODY_LEN is invalid";
+    refused(
+        store,
+        put(&grown, Expect::Version(1)),
+        CommitError::Invalid,
+        rule,
+    );
+    let beside = put(&fresh, Expect::Absent).put(grown, Expect::Version(1));
+    refused(store, beside, CommitError::Invalid, rule);
+    holds(store, &longest, 1, rule);
+    absent(store, &fresh, rule);
 }
 
 fn scan_orders_ids_of_two_times(store: &dyn RecordStore, mint: &mut Mint) {
@@ -3872,8 +3889,12 @@ fn stopped_handle_refuses_commits(
     let duplicate = put_all([&fresh, &fresh]);
     let taken = put(&held, Expect::Absent);
     let checked = Transaction::new().check(held_key.clone(), Expect::Absent);
+    let id = NoteId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let over = Record::Note(one_byte_past(longest_note(mint), id));
+    let oversized = put(&over, Expect::Absent).put(fresh.clone(), Expect::Absent);
     let rule = "the live handle judges the stopped handle's refusals";
     refused(store, duplicate.clone(), CommitError::Invalid, rule);
+    refused(store, oversized.clone(), CommitError::Invalid, rule);
     refused(
         store,
         taken.clone(),
@@ -3896,6 +3917,7 @@ fn stopped_handle_refuses_commits(
         Transaction::new().fence(missing, FencingToken::INITIAL),
         put(&with_schema(&fresh, later), Expect::Absent),
         duplicate,
+        oversized,
         taken,
         checked,
     ];
@@ -3904,6 +3926,7 @@ fn stopped_handle_refuses_commits(
         refused(stopped, transaction, CommitError::Unavailable, rule);
         let rule = "a commit the stopped handle refuses applies nothing";
         assert_eq!(every_read(store, keys, &event, task), before, "{rule}");
+        absent(store, &over, rule);
     }
     let handled = PagedRead::settled(&pending);
     let settled = Record::Wait(Wait {
@@ -4378,6 +4401,7 @@ mod tests {
         RefusesABodyAtTheBound,
         OversizedAppliesTheRest,
         JudgesGuardsBeforeSize,
+        SizesOnlyInserts,
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance_indexed` to detect. The caching
@@ -4922,6 +4946,14 @@ mod tests {
                 return Err(CommitError::Invalid);
             }
             let oversized = |put: &Put| super::encode(&put.record) == Err(FormError::TooLarge);
+            if self.fault == Fault::SizesOnlyInserts
+                && transaction
+                    .puts
+                    .iter()
+                    .any(|put| put.expect != Expect::Absent && oversized(put))
+            {
+                return Ok(());
+            }
             if self.fault == Fault::JudgesGuardsBeforeSize && transaction.puts.iter().any(oversized)
             {
                 let guards = Transaction {
@@ -5106,6 +5138,14 @@ mod tests {
     #[should_panic(expected = "a transaction with an oversized body applies none of its puts")]
     fn the_second_suite_catches_an_oversized_put_that_applies_the_rest() {
         run_faulty(Fault::OversizedAppliesTheRest);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a matching update whose body is a byte past MAX_BODY_LEN is invalid"
+    )]
+    fn the_second_suite_catches_a_store_that_sizes_only_inserts() {
+        run_faulty(Fault::SizesOnlyInserts);
     }
 
     #[test]

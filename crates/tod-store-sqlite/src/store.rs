@@ -4,7 +4,7 @@
 //! find the earliest `pending_since`. A busy `BEGIN IMMEDIATE` leaves the handle usable. Any other engine error
 //! of a commit, a transaction-control statement that leaves the transaction state as it was, or damage a read
 //! meets, makes the handle refuse every later commit. A last clock reading above `i64::MAX` makes every later
-//! commit on the handle return `Unavailable`; `fault()` returns `None`. `docs/DECISIONS.md` records the rules
+//! valid commit on the handle return `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/DECISIONS.md` records the rules
 //! under "SQLite record store".
 
 use rusqlite::types::ValueRef;
@@ -19,14 +19,15 @@ use tod_core::records::{
 };
 
 use crate::error::{ErrorClass, Fault, Phase};
-use crate::{Inner, META, Meta, SCHEMA_VERSION, SqliteStore};
+use crate::{Inner, META, Meta, SqliteStore, layout};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task) VALUES (:kind, :key, 1, :body, :delivery, \
     :pending_source, :pending_since, :pending_correlation, :open_wait_task) ON CONFLICT (kind, key) DO NOTHING";
 const UPDATE: &str = "UPDATE main.record SET version = :version, body = :body, delivery = :delivery, \
     pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
-    open_wait_task = :open_wait_task WHERE kind = :kind AND key = :key AND version = :held";
+    open_wait_task = :open_wait_task WHERE kind = :kind AND key = :key AND version = :held \
+    AND typeof(version) = 'integer'";
 const VERSION: &str = "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2";
 const ROW: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 AND key = ?2";
 const SCAN: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 ORDER BY key";
@@ -34,9 +35,11 @@ const BY_DELIVERY: &str = "SELECT key, version, body FROM main.record INDEXED BY
     WHERE delivery = ?1 AND kind = ?2 ORDER BY key LIMIT 1";
 /// `pending_since` holds a time above `i64::MAX` as its two's-complement value, so the least time is the least
 /// value of 0 or more where one exists, and the least value otherwise.
+/// A matched row whose time is no integer leaves the statement with no row.
 const SUMMARY: &str = "SELECT count(*), min(CASE WHEN pending_since >= 0 THEN pending_since END), \
     min(pending_since) FROM main.record INDEXED BY record_pending_source \
-    WHERE pending_source = ?1 AND kind = ?2";
+    WHERE pending_source = ?1 AND kind = ?2 \
+    HAVING count(*) = count(CASE WHEN typeof(pending_since) = 'integer' THEN 1 END)";
 const BY_CORRELATION: &str = "SELECT key, version, body FROM main.record INDEXED BY \
     record_pending_correlation WHERE pending_correlation = ?1 AND kind = ?2 AND key > ?3 \
     ORDER BY key LIMIT ?4";
@@ -116,8 +119,14 @@ fn boundary(connection: &Connection, idle: bool, phase: Phase) -> Result<(), Sto
     if connection.is_autocommit() == idle {
         Ok(())
     } else {
-        Err(Stop::Fault(Fault::unchanged(phase)))
+        Err(Stop::Fault(Fault::other(phase)))
     }
+}
+
+/// A `BEGIN IMMEDIATE` that failed busy and began nothing leaves the handle usable; every other failed start
+/// quarantines it.
+pub(crate) fn busy_start(found: Fault, idle: bool) -> bool {
+    found.class() == ErrorClass::Busy && idle
 }
 
 /// A read refuses a body version newer than the binary supports; stored-row damage quarantines the handle.
@@ -129,7 +138,8 @@ enum Bad {
 impl SqliteStore {
     /// `fault()` returns the first fault that quarantined the handle. A busy `BEGIN IMMEDIATE` leaves the handle
     /// usable only if SQLite remains in autocommit mode; any other engine error of a commit, or damage a read
-    /// meets, sets the fault for good.
+    /// meets, sets the fault for good. The crate's documentation lists every cause and the reads a quarantined
+    /// handle still answers.
     #[must_use]
     pub fn fault(&self) -> Option<Fault> {
         self.raw().fault
@@ -144,39 +154,50 @@ impl Inner {
     /// Each read and each commit on an unquarantined handle calls `settle` to roll back a transaction left open
     /// by a panic. `settle` quarantines the handle even when rollback succeeds.
     pub(crate) fn settle(&mut self) {
-        if !self.connection.is_autocommit() {
-            let found = self.roll_back().err().unwrap_or(Fault::left_open());
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|connection| !connection.is_autocommit())
+        {
+            let found = self
+                .roll_back()
+                .err()
+                .unwrap_or(Fault::other(Phase::Rollback));
             self.quarantine(found);
         }
     }
 
-    /// Ends an open transaction. Where `ROLLBACK` leaves it open, the handle replaces its connection with an commentlint: allow(JUDGE)
-    /// empty in-memory one: the drop ends the transaction and frees the write lock, and every later read fails. commentlint: allow(JUDGE)
+    /// Ends an open transaction. Where `ROLLBACK` leaves it open, the handle drops its connection, which ends the commentlint: allow(JUDGE)
+    /// transaction and frees the write lock in this call; every later read then refuses. commentlint: allow(JUDGE)
     fn roll_back(&mut self) -> Result<(), Fault> {
-        if self.connection.is_autocommit() {
+        let Some(connection) = &self.connection else {
+            return Ok(());
+        };
+        if connection.is_autocommit() {
             return Ok(());
         }
-        let found = match self.connection.execute_batch("ROLLBACK") {
-            Ok(()) if self.connection.is_autocommit() => return Ok(()),
-            Ok(()) => Fault::unchanged(Phase::Rollback),
+        let found = match connection.execute_batch("ROLLBACK") {
+            Ok(()) if connection.is_autocommit() => return Ok(()),
+            Ok(()) => Fault::other(Phase::Rollback),
             Err(error) => Fault::engine(Phase::Rollback, &error),
         };
-        if !self.connection.is_autocommit()
-            && let Ok(spare) = Connection::open_in_memory()
+        if !connection.is_autocommit()
+            && let Some(connection) = self.connection.take()
+            && let Err((kept, _)) = connection.close()
         {
-            drop(std::mem::replace(&mut self.connection, spare));
+            self.connection = Some(kept);
         }
         Err(found)
     }
 
     /// A read through a connection whose transaction stays open would see that transaction's own writes. commentlint: allow(JUDGE)
-    fn idle(&self) -> Result<(), PortError> {
-        if self.connection.is_autocommit() {
-            Ok(())
-        } else {
-            let detail = "a transaction of this handle stays open";
-            Err(PortError::new(PortErrorKind::Unavailable, detail))
-        }
+    fn idle(&self) -> Result<&Connection, PortError> {
+        let detail = match &self.connection {
+            Some(connection) if connection.is_autocommit() => return Ok(connection),
+            Some(_) => "a transaction of this handle stays open",
+            None => "this handle closed its connection after a rollback left its transaction open",
+        };
+        Err(PortError::new(PortErrorKind::Unavailable, detail))
     }
 
     /// `commit` validates the transaction and encodes its puts before `apply` takes the write lock.
@@ -186,25 +207,37 @@ impl Inner {
         puts: &[Encoded],
         mark: i64,
     ) -> Result<(), CommitError> {
-        if let Err(error) = self.connection.execute_batch("BEGIN IMMEDIATE") {
-            let found = Fault::engine(Phase::Begin, &error);
-            if found.class() == ErrorClass::Busy && self.connection.is_autocommit() {
-                return Err(CommitError::Unavailable);
+        let Some(connection) = &self.connection else {
+            return Err(CommitError::Unavailable);
+        };
+        let judged = match connection.execute_batch("BEGIN IMMEDIATE") {
+            Err(error) => {
+                let found = Fault::engine(Phase::Begin, &error);
+                if busy_start(found, connection.is_autocommit()) {
+                    return Err(CommitError::Unavailable);
+                }
+                Err(Stop::Fault(found))
             }
-            return Err(self.stop(Stop::Fault(found)));
-        }
-        let connection = &self.connection;
-        let judged = boundary(connection, false, Phase::Begin)
-            .and_then(|()| judge(connection, transaction.guards(), puts, self.meta))
-            .and_then(|()| {
-                connection
-                    .execute(RAISE_MARK, [mark])
-                    .map_err(engine_stop(Phase::ClockMark))?;
-                connection
-                    .execute_batch("COMMIT")
-                    .map_err(engine_stop(Phase::Commit))?;
-                boundary(connection, true, Phase::Commit)
-            });
+            Ok(()) => boundary(connection, false, Phase::Begin)
+                .and_then(|()| {
+                    judge(
+                        connection,
+                        transaction.guards(),
+                        puts,
+                        self.meta,
+                        &self.schema,
+                    )
+                })
+                .and_then(|()| {
+                    connection
+                        .execute(RAISE_MARK, [mark])
+                        .map_err(engine_stop(Phase::ClockMark))?;
+                    connection
+                        .execute_batch("COMMIT")
+                        .map_err(engine_stop(Phase::Commit))?;
+                    boundary(connection, true, Phase::Commit)
+                }),
+        };
         judged.map_err(|stop| self.stop(stop))
     }
 
@@ -224,17 +257,8 @@ impl Inner {
     /// A busy read leaves the handle usable. The engine's corruption error, a missing required row and a cell of
     /// another storage class quarantine it.
     fn read_error(&mut self, error: &rusqlite::Error) -> PortError {
-        use rusqlite::Error::{
-            FromSqlConversionFailure, IntegralValueOutOfRange, InvalidColumnType,
-            QueryReturnedNoRows,
-        };
-        if matches!(
-            error,
-            FromSqlConversionFailure(..)
-                | IntegralValueOutOfRange(..)
-                | InvalidColumnType(..)
-                | QueryReturnedNoRows
-        ) {
+        use rusqlite::Error::{InvalidColumnType, QueryReturnedNoRows};
+        if matches!(error, InvalidColumnType(..) | QueryReturnedNoRows) {
             return self.damaged();
         }
         let found = Fault::engine(Phase::Read, error);
@@ -249,19 +273,12 @@ impl Inner {
         PortError::new(PortErrorKind::Unavailable, "a stored record is damaged")
     }
 
-    /// The `meta` row's clock mark, read under the rules of the other reads. A mark that is no integer of 0 or
-    /// more is damage.
+    /// The `meta` row's clock mark, read under the rules of the other reads. A negative mark is damage.
     pub(crate) fn mark(&mut self) -> Result<u64, PortError> {
-        self.idle()?;
-        let read = self.connection.query_row(MARK, [], |row| {
-            Ok(match row.get_ref(0)? {
-                ValueRef::Integer(mark) => u64::try_from(mark).ok(),
-                _ => None,
-            })
-        });
-        match read {
-            Ok(Some(mark)) => Ok(mark),
-            Ok(None) => Err(self.damaged()),
+        let read = self.idle()?.query_row(MARK, [], |row| row.get::<_, i64>(0));
+        match read.map(u64::try_from) {
+            Ok(Ok(mark)) => Ok(mark),
+            Ok(Err(_)) => Err(self.damaged()),
             Err(error) => Err(self.read_error(&error)),
         }
     }
@@ -275,9 +292,9 @@ impl Inner {
         bound: &[&dyn ToSql],
         wanted: Option<&IndexEntry>,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.idle()?;
+        let connection = self.idle()?;
         let read = (|| -> rusqlite::Result<Result<Vec<Versioned>, Bad>> {
-            let mut statement = self.connection.prepare(sql)?;
+            let mut statement = connection.prepare(sql)?;
             let mut rows = statement.query(bound)?;
             let mut found = Vec::new();
             while let Some(row) = rows.next()? {
@@ -319,7 +336,7 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Option<&IndexEntry>) -> Resu
         }
         Err(_) => return Err(Bad::Damaged),
     };
-    let version = u64::try_from(version).ok().filter(|&version| version >= 1);
+    let version = positive(version);
     let held = wanted.is_none_or(|entry| index_entries(&record).contains(entry));
     match (Key::from_bytes(kind, key), version) {
         (Ok(key), Some(version)) if key == record.key() && held => {
@@ -329,72 +346,81 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Option<&IndexEntry>) -> Resu
     }
 }
 
-/// A fence counts a task body above the binary's level as damage: step 3 found the `meta` row's level equal to commentlint: allow(JUDGE)
-/// the binary's in the same transaction. commentlint: allow(JUDGE)
+/// A stored version is an integer of 1 or more.
+fn positive(version: i64) -> Option<u64> {
+    u64::try_from(version).ok().filter(|&version| version >= 1)
+}
+
+/// The version a key holds: `None` for a missing row, and damage at `phase` for a cell that holds no valid
+/// version.
+fn version_of(connection: &Connection, key: &Key, phase: Phase) -> Result<Option<u64>, Stop> {
+    let bound = params![key.kind().code(), key.to_bytes()];
+    let cell = connection
+        .query_row(VERSION, bound, |row| {
+            Ok(match row.get_ref(0)? {
+                ValueRef::Integer(version) => positive(version),
+                _ => None,
+            })
+        })
+        .optional()
+        .map_err(engine_stop(phase))?;
+    match cell {
+        None => Ok(None),
+        Some(Some(version)) => Ok(Some(version)),
+        Some(None) => Err(Stop::Fault(Fault::damage(phase))),
+    }
+}
+
+/// Reads the `meta` row and compares the schema's rows, requiring what the handle's checks found and a clock commentlint: allow(JUDGE)
+/// mark of 0 or more, then judges the guards in list order and runs the puts in list order. A fence counts a commentlint: allow(JUDGE)
+/// task row that `checked` refuses as damage, also a body above the binary's level, since the `meta` row read commentlint: allow(JUDGE)
+/// in this transaction holds the binary's level. commentlint: allow(JUDGE)
 fn judge(
     connection: &Connection,
     guards: &[Guard],
     puts: &[Encoded],
     handle: Meta,
+    schema: &[layout::SchemaRow],
 ) -> Result<(), Stop> {
-    let read = (|| {
-        let schema = connection.query_row(SCHEMA_VERSION, [], |row| row.get(0))?;
-        let meta = |row: &Row<'_>| {
-            let mark = matches!(row.get_ref(2)?, ValueRef::Integer(mark) if mark >= 0);
-            let (layout, level) = (row.get(0)?, row.get(1)?);
-            Ok((
-                Meta {
-                    layout,
-                    level,
-                    schema,
-                },
-                mark,
-            ))
-        };
-        connection.query_row(META, [], meta).optional()
-    })();
-    let read = read.map_err(engine_stop(Phase::Meta))?;
-    let Some((_, mark)) = read.filter(|(meta, _)| *meta == handle) else {
-        return Err(Stop::Fault(Fault::moved()));
+    let meta = |row: &Row<'_>| {
+        let mark = matches!(row.get_ref(2)?, ValueRef::Integer(mark) if mark >= 0);
+        Ok((
+            Meta {
+                layout: row.get(0)?,
+                level: row.get(1)?,
+            },
+            mark,
+        ))
     };
-    let damage = |phase| Stop::Fault(Fault::damage(phase));
+    let read = connection.query_row(META, [], meta).optional();
+    let read = read.map_err(engine_stop(Phase::Meta))?;
+    let same = layout::holds(connection, schema).map_err(engine_stop(Phase::Meta))?;
+    let Some((_, mark)) = read.filter(|(meta, _)| *meta == handle && same) else {
+        return Err(Stop::Fault(Fault::other(Phase::Meta)));
+    };
     if !mark {
-        return Err(damage(Phase::Meta));
+        return Err(Stop::Fault(Fault::damage(Phase::Meta)));
     }
     for guard in guards {
         match guard {
             Guard::Check(key, expect) => {
-                let bound = params![key.kind().code(), key.to_bytes()];
-                let version: Option<i64> = connection
-                    .query_row(VERSION, bound, |row| row.get(0))
-                    .optional()
-                    .map_err(engine_stop(Phase::Guard))?;
-                let version = version
-                    .map(|held| u64::try_from(held).ok().filter(|&held| held >= 1))
-                    .map(|held| held.ok_or_else(|| damage(Phase::Guard)))
-                    .transpose()?;
-                if !expect.holds(version) {
+                if !expect.holds(version_of(connection, key, Phase::Guard)?) {
                     return Err(Stop::Refused(CommitError::Conflict(key.clone())));
                 }
             }
             Guard::Fence(task, token) => {
                 let bound = params![RecordKind::Task.code(), Key::Task(*task).to_bytes()];
-                let body = |row: &Row<'_>| {
-                    let body = row.get_ref(2)?.as_blob().ok();
-                    Ok(body.map(|body| decode(RecordKind::Task, body)))
-                };
                 let held = connection
-                    .query_row(ROW, bound, body)
+                    .query_row(ROW, bound, |row| Ok(checked(RecordKind::Task, row, None)))
                     .optional()
                     .map_err(engine_stop(Phase::Guard))?;
                 match held {
                     None => return Err(Stop::Refused(CommitError::Fenced(*task))),
-                    Some(Some(Ok(Record::Task(held)))) if held.id == *task => {
-                        if held.fencing_token != *token {
-                            return Err(Stop::Refused(CommitError::Fenced(*task)));
-                        }
-                    }
-                    Some(_) => return Err(damage(Phase::Guard)),
+                    Some(Ok(held)) => match held.record() {
+                        Record::Task(held) if held.fencing_token == *token => {}
+                        _ => return Err(Stop::Refused(CommitError::Fenced(*task))),
+                    },
+                    Some(Err(_)) => return Err(Stop::Fault(Fault::damage(Phase::Guard))),
                 }
             }
         }
@@ -403,8 +429,9 @@ fn judge(
 }
 
 /// Under `Absent` an insert that changes no row on a held key conflicts. Under `Version(n)` an update of the commentlint: allow(JUDGE)
-/// row at version `n` stores `n + 1`; an expected version of 0, or versions past the engine's integer, match commentlint: allow(JUDGE)
-/// no stored row and conflict. commentlint: allow(JUDGE)
+/// row at version `n` stores `n + 1`; an expected version of 0 or one above `i64::MAX` matches no stored row, commentlint: allow(JUDGE)
+/// and `Version(i64::MAX)` has no successor that fits the engine's integer; each conflicts. A held row whose commentlint: allow(JUDGE)
+/// version is damaged is damage at the put. commentlint: allow(JUDGE)
 fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
     let conflict = || Stop::Refused(CommitError::Conflict(put.key.clone()));
     let (kind, columns) = (put.key.kind().code(), &put.columns);
@@ -435,6 +462,8 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
     }
     .map_err(engine_stop(Phase::Put))?;
     if changed == 0 {
+        // A held row whose version cell is damaged is damage, never a conflict. commentlint: allow(JUDGE)
+        version_of(connection, &put.key, Phase::Put)?;
         return Err(conflict());
     }
     Ok(())
@@ -457,27 +486,28 @@ impl RecordStore for SqliteStore {
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
         let kind = key.kind();
         let bound = params![kind.code(), key.to_bytes()];
-        let rows = self.lock().rows(kind, ROW, bound, None)?;
+        let rows = self.settled().rows(kind, ROW, bound, None)?;
         Ok(rows.into_iter().next())
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-        self.lock().rows(kind, SCAN, params![kind.code()], None)
+        self.settled().rows(kind, SCAN, params![kind.code()], None)
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
         let kind = RecordKind::Event;
         let bound = params![delivery.to_bytes(), kind.code()];
         let wanted = IndexEntry::Delivery(delivery.clone());
-        let rows = self.lock().rows(kind, BY_DELIVERY, bound, Some(&wanted))?;
+        let rows = self
+            .settled()
+            .rows(kind, BY_DELIVERY, bound, Some(&wanted))?;
         Ok(rows.into_iter().next())
     }
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-        let mut inner = self.lock();
-        inner.idle()?;
+        let mut inner = self.settled();
         let bound = params![source.as_str().as_bytes(), RecordKind::Event.code()];
-        let read = inner.connection.query_row(SUMMARY, bound, |row| {
+        let read = inner.idle()?.query_row(SUMMARY, bound, |row| {
             let low = row.get::<_, Option<i64>>(1)?;
             Ok((row.get::<_, i64>(0)?, low.or(row.get(2)?)))
         });
@@ -499,7 +529,8 @@ impl RecordStore for SqliteStore {
         let after = after_bytes(after.map(Key::Event));
         let bound = params![correlation.to_bytes(), kind.code(), after, limit(page)];
         let wanted = IndexEntry::PendingCorrelation(correlation);
-        self.lock().rows(kind, BY_CORRELATION, bound, Some(&wanted))
+        self.settled()
+            .rows(kind, BY_CORRELATION, bound, Some(&wanted))
     }
 
     fn open_waits_of_task(
@@ -511,7 +542,7 @@ impl RecordStore for SqliteStore {
         let kind = RecordKind::Wait;
         let after = after_bytes(after.map(Key::Wait));
         let bound = params![task.to_bytes(), kind.code(), after, limit(page)];
-        self.lock().rows(
+        self.settled().rows(
             kind,
             OPEN_WAITS,
             bound,
@@ -522,7 +553,7 @@ impl RecordStore for SqliteStore {
     /// `CommitError::Unavailable` takes precedence over transaction validation when the handle is quarantined.
     /// An invalid transaction or a put that `encode` refuses yields `CommitError::Invalid`, which takes commentlint: allow(JUDGE)
     /// precedence over an out-of-range last reading. commentlint: allow(JUDGE)
-    /// A last reading above `i64::MAX` makes every later commit on the handle `Unavailable` with no fault, since commentlint: allow(JUDGE)
+    /// A last reading above `i64::MAX` makes every later valid commit on the handle `Unavailable` with no fault, since commentlint: allow(JUDGE)
     /// the handle's readings never decrease. commentlint: allow(JUDGE)
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let mut inner = self.raw();

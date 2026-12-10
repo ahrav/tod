@@ -210,7 +210,8 @@ pub enum Phase {
     Rollback,
     /// A read met the engine's corruption error, a missing required row, a cell of another storage class, a body commentlint: allow(JUDGE)
     /// that does not decode, a row whose key or version is invalid, or a record that lacks the entry its commentlint: allow(JUDGE)
-    /// indexed read selected it by. commentlint: allow(JUDGE)
+    /// indexed read selected it by, a summary whose count and time disagree, or a clock mark that is missing, commentlint: allow(JUDGE)
+    /// negative or of another storage class. commentlint: allow(JUDGE)
     Read,
 }
 
@@ -250,7 +251,8 @@ impl Fault {
         }
     }
 
-    /// Stored bytes that do not decode as their row's record.
+    /// A stored value that fails the adapter's checks: a body that does not decode, a key, version, entry or commentlint: allow(JUDGE)
+    /// mark that is invalid, a missing required row, or a summary that disagrees with itself. commentlint: allow(JUDGE)
     pub(crate) const fn damage(phase: Phase) -> Self {
         Self {
             phase,
@@ -259,28 +261,9 @@ impl Fault {
         }
     }
 
-    /// A transaction that a panic or a failed `ROLLBACK` left open, found and rolled back at the handle's next
-    /// call.
-    pub(crate) const fn left_open() -> Self {
-        Self {
-            phase: Phase::Rollback,
-            class: ErrorClass::Other,
-            code: 0,
-        }
-    }
-
-    /// A `meta` row that another process moved to another layout or form level, or removed, or a schema that commentlint: allow(JUDGE)
-    /// changed since the handle's checks. commentlint: allow(JUDGE)
-    pub(crate) const fn moved() -> Self {
-        Self {
-            phase: Phase::Meta,
-            class: ErrorClass::Other,
-            code: 0,
-        }
-    }
-
-    /// A `BEGIN`, `COMMIT` or `ROLLBACK` that reported success and left the autocommit state unchanged. commentlint: allow(JUDGE)
-    pub(crate) const fn unchanged(phase: Phase) -> Self {
+    /// A fault with no engine error at `phase`: a transaction left open, a moved `meta` row or schema, or a commentlint: allow(JUDGE)
+    /// `BEGIN`, `COMMIT` or `ROLLBACK` that reported success and left the autocommit state unchanged. commentlint: allow(JUDGE)
+    pub(crate) const fn other(phase: Phase) -> Self {
         Self {
             phase,
             class: ErrorClass::Other,

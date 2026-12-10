@@ -216,10 +216,6 @@ fn after_fault(
             "the fault holds no path: {text}"
         );
     }
-    assert!(
-        probe.operations.load(Ordering::Relaxed) > 0,
-        "the progress handler counts this connection's operations"
-    );
     let before = lengths(&model.dir);
     if let Some(failed_at) = failed_at {
         assert_eq!(
@@ -247,9 +243,14 @@ fn after_fault(
         before,
         "the refused commits leave the file lengths unchanged"
     );
+    probe.operations.store(0, Ordering::Relaxed);
     model.reads(
         store,
         "a read off the damage through the quarantined handle equals the model",
+    );
+    assert!(
+        probe.operations.load(Ordering::Relaxed) > 0,
+        "the progress handler counts the reads of the quarantined handle"
     );
     let other = SqliteStore::open(&model.dir, clock()).expect("a second handle");
     let theirs = model.fresh(1);
@@ -438,6 +439,11 @@ fn filled_under_a_page_limit(case: &Path, seed: u64, refusals: u64) {
 /// Zeroes one leaf page of `record`, away from both ends of the table, with every connection closed, and finds
 /// the model keys on it by reading each through the case's own connection.
 fn damage_a_leaf(model: &mut Model, pick: usize) {
+    // The descriptor the zeros go through is open before the inspection, and the path names its file after it.
+    let file = OpenOptions::new()
+        .write(true)
+        .open(model.dir.join(FILE_NAME))
+        .expect("open the file");
     let connection = Connection::open(model.dir.join(FILE_NAME)).expect("the case's connection");
     let leaves: Vec<i64> = {
         let sql =
@@ -457,22 +463,18 @@ fn damage_a_leaf(model: &mut Model, pick: usize) {
     let size: i64 = connection
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .expect("the page size");
-    let inspected = fs::metadata(model.dir.join(FILE_NAME)).expect("the inspected file");
     drop(connection);
+    let inspected = fs::metadata(model.dir.join(FILE_NAME)).expect("the inspected path");
     // The last three leaves stay whole, so the appends after the fault meet no damaged sibling.
     let index = 1 + pick % (leaves.len() - 4);
     let page = leaves[index];
     let offset = u64::try_from((page - 1) * size).expect("a page offset");
     let zeros = vec![0; usize::try_from(size).expect("a page size")];
-    let file = OpenOptions::new()
-        .write(true)
-        .open(model.dir.join(FILE_NAME))
-        .expect("open the file");
     let opened = file.metadata().expect("the opened file");
     assert_eq!(
         (opened.dev(), opened.ino()),
         (inspected.dev(), inspected.ino()),
-        "the case zeroes the file it inspected"
+        "the path still names the file the descriptor held open across the inspection"
     );
     assert!(
         offset + zeros.len() as u64 <= opened.len(),
@@ -484,7 +486,7 @@ fn damage_a_leaf(model: &mut Model, pick: usize) {
     let connection = Connection::open(model.dir.join(FILE_NAME)).expect("the case's connection");
     let sql = "SELECT version FROM record WHERE kind = ?1 AND key = ?2";
     for (key, row) in &model.rows {
-        let code = i64::from(key.kind().code());
+        let code = key.kind().code();
         let read: rusqlite::Result<i64> =
             connection.query_row(sql, rusqlite::params![code, key.to_bytes()], |row| {
                 row.get(0)
@@ -720,6 +722,11 @@ fn read_damage(store: &SqliteStore, probe: &Probe, key: &Key, model: &mut Model)
         probe.operations.load(Ordering::Relaxed),
         0,
         "with no engine operation"
+    );
+    store.now().expect("the quarantined reader reads the clock");
+    assert!(
+        probe.operations.load(Ordering::Relaxed) > 0,
+        "the progress handler counts the reader's own clock read"
     );
 }
 

@@ -1,3 +1,4 @@
+mod cleanup;
 #[path = "acceptance/harness.rs"]
 mod harness;
 #[path = "acceptance/quarantine.rs"]
@@ -321,7 +322,7 @@ mod acceptance {
                 let name = format!("refuses-malformed-qz7wk-{seed}");
                 let case = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&name);
                 if case.exists() {
-                    crate::harness::remove_tree(&case);
+                    crate::cleanup::remove_tree(&case);
                 }
                 fs::create_dir_all(&case).expect("make the case's directory");
                 fs::set_permissions(&case, Permissions::from_mode(0o700)).expect("set 0700");
@@ -370,7 +371,7 @@ mod acceptance {
                 store.now().expect("the control store answers its clock");
                 drop(store);
                 SqliteStore::open(&base_dir, clock()).expect("the closed base store opens");
-                crate::harness::remove_tree(&case);
+                crate::cleanup::remove_tree(&case);
             }
 
             #[test]

@@ -3,10 +3,15 @@
 //! checks pass and any pending layout steps have run. `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the four indexed commentlint: allow(JUDGE)
-//! reads use the index columns that every put writes. A handle whose commit meets an engine error, other than a commentlint: allow(JUDGE)
-//! busy start, or whose read meets damage, is quarantined: `fault()` names the first fault, and every later commentlint: allow(JUDGE)
-//! commit on that handle returns `Unavailable`. commentlint: allow(JUDGE)
-
+//! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine commentlint: allow(JUDGE)
+//! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it commentlint: allow(JUDGE)
+//! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets commentlint: allow(JUDGE)
+//! damage; or when a call finds a transaction a panic left open. `fault()` names the first fault, `Phase` lists commentlint: allow(JUDGE)
+//! each cause, and every later commit on that handle returns `Unavailable`. A quarantined handle still reads, commentlint: allow(JUDGE)
+//! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the commentlint: allow(JUDGE)
+//! transaction open, the handle closed its connection, and every later read and `now` on it returns commentlint: allow(JUDGE)
+//! `Unavailable`; a caller reads through another handle. A read of a row above this binary's form level commentlint: allow(JUDGE)
+//! returns `Refused` and quarantines nothing. `docs/DECISIONS.md` records the rules under "SQLite record store". commentlint: allow(JUDGE)
 #![forbid(unsafe_code)]
 
 mod error;
@@ -67,11 +72,13 @@ pub struct SqliteStore {
 }
 
 struct Inner {
-    connection: Connection,
+    /// `None` once a `ROLLBACK` left the transaction open and the handle closed its connection. commentlint: allow(JUDGE)
+    connection: Option<Connection>,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row and the schema version to hold what the handle's checks found. commentlint: allow(JUDGE)
+    /// A commit requires the `meta` row and the schema to hold what the handle's checks found. commentlint: allow(JUDGE)
     meta: Meta,
+    schema: Vec<layout::SchemaRow>,
     fault: Option<Fault>,
 }
 
@@ -79,12 +86,10 @@ struct Inner {
 struct Meta {
     layout: i64,
     level: i64,
-    schema: i64,
 }
 
 /// `check` and every commit read the `meta` row with this statement.
 const META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
-const SCHEMA_VERSION: &str = "PRAGMA main.schema_version";
 
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -145,14 +150,11 @@ impl SqliteStore {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(OpenError::setting(WAL));
         }
-        let schema = transaction(
+        transaction(
             &connection,
             TransactionBehavior::Immediate,
             LAYOUT,
-            |guard| {
-                layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT))?;
-                scalar(guard, SCHEMA_VERSION, LAYOUT)
-            },
+            |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
         sync_dir(dir, "sync the store directory")?;
         sync_dir(
@@ -162,9 +164,9 @@ impl SqliteStore {
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
-            schema,
         };
-        Ok(Self::new(connection, clock, meta))
+        let schema = layout::scratch_rows(layout::STEPS).map_err(OpenError::engine(LAYOUT))?;
+        Ok(Self::new(connection, clock, meta, schema))
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
@@ -236,6 +238,11 @@ impl SqliteStore {
     /// transaction. Where the store's layout is older than this binary's, one `BEGIN IMMEDIATE` transaction commentlint: allow(JUDGE)
     /// runs the checks again under the write lock and then the steps still pending. commentlint: allow(JUDGE)
     ///
+    /// The caller passes a read-write connection on a private cache, on a VFS that lets other processes commentlint: allow(JUDGE)
+    /// share the store's write-ahead log (the default unix VFS does), that owns its SQLite handle and holds no commentlint: allow(JUDGE)
+    /// unfinalized statement: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves commentlint: allow(JUDGE)
+    /// its transaction open. `from_connection` enforces none of these; `open` meets them all. commentlint: allow(JUDGE)
+    ///  commentlint: allow(JUDGE)
     /// The handle checks that `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer commentlint: allow(JUDGE)
     /// the caller installed that answers `Ignore` or `Deny` for the store's data statements or columns is commentlint: allow(JUDGE)
     /// outside this adapter's contract: such a hook can drop a write that the engine then reports as done. commentlint: allow(JUDGE)
@@ -259,14 +266,18 @@ impl SqliteStore {
         const TEMPORARY: &str = "check the temporary schema";
         const LOCKING: &str = "check the locking mode";
         admit(&connection)?;
-        if connection.db_name(2).is_ok() {
+        set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        writable(&connection, "check that the connection writes")?;
+        if !matches!(
+            connection.db_name(2),
+            Err(rusqlite::Error::InvalidDatabaseIndex(_))
+        ) {
             return Err(OpenError::setting("check for attached databases"));
         }
         let locking: String = scalar(&connection, "PRAGMA main.locking_mode", LOCKING)?;
         if !locking.eq_ignore_ascii_case("normal") {
             return Err(OpenError::setting(LOCKING));
         }
-        set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
         set_pragma(
             &connection,
             "read_uncommitted",
@@ -281,22 +292,28 @@ impl SqliteStore {
         )? {
             return Err(OpenError::setting(TEMPORARY));
         }
-        let (current, mut meta) = transaction(
+        let (current, mut meta, mut schema) = transaction(
             &connection,
             TransactionBehavior::Deferred,
             "run the checks",
             |guard| check(guard, steps),
         )?;
         if current < steps.len() {
-            meta = migrate(&connection, steps)?;
+            (meta, schema) = migrate(&connection, steps)?;
         }
-        Ok(Self::new(connection, clock, meta))
+        Ok(Self::new(connection, clock, meta, schema))
     }
 
-    fn new(connection: Connection, clock: HostClock, meta: Meta) -> Self {
+    fn new(
+        connection: Connection,
+        clock: HostClock,
+        meta: Meta,
+        schema: Vec<layout::SchemaRow>,
+    ) -> Self {
         Self {
             inner: Mutex::new(Inner {
-                connection,
+                connection: Some(connection),
+                schema,
                 last: 0,
                 meta,
                 fault: None,
@@ -309,7 +326,7 @@ impl SqliteStore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    fn settled(&self) -> MutexGuard<'_, Inner> {
         let mut inner = self.raw();
         inner.settle();
         inner
@@ -322,11 +339,12 @@ impl SqliteStore {
     ///
     /// # Errors
     ///
-    /// `Unavailable` where the clock mark is unreadable, or while a transaction of this handle stays open. A commentlint: allow(JUDGE)
-    /// mark that has a non-integer storage class or a negative value quarantines the handle as damage. commentlint: allow(JUDGE)
+    /// `Unavailable` where the clock mark is unreadable, while a transaction of this handle stays open, or once commentlint: allow(JUDGE)
+    /// the handle closed its connection after a `ROLLBACK` left its transaction open. A missing `meta` row and commentlint: allow(JUDGE)
+    /// a mark that is negative or of another storage class quarantine the handle as damage. commentlint: allow(JUDGE)
     pub fn now(&self) -> Result<Timestamp, PortError> {
         let host = (self.clock)().as_millis();
-        let mut inner = self.lock();
+        let mut inner = self.settled();
         let mark = inner.mark()?;
         inner.last = inner.last.max(host).max(mark);
         Ok(Timestamp::from_millis(inner.last))
@@ -334,8 +352,11 @@ impl SqliteStore {
 }
 
 /// `check` reports the first failure in validation order. On success, it returns the store's validated commentlint: allow(JUDGE)
-/// `user_version` and the `meta` row's layout, its form level and the schema version. commentlint: allow(JUDGE)
-fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, Meta), OpenError> {
+/// `user_version`, the `meta` row's layout and form level, and the schema rows of that layout. commentlint: allow(JUDGE)
+fn check(
+    connection: &Connection,
+    steps: &[&str],
+) -> Result<(usize, Meta, Vec<layout::SchemaRow>), OpenError> {
     layout::probe(connection).map_err(OpenError::engine("read the schema"))?;
     let application_id: i64 = scalar(
         connection,
@@ -374,11 +395,7 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, Meta), OpenE
     }
     let expected = layout::scratch_rows(&steps[..current])
         .map_err(OpenError::engine("build the scratch layout"))?;
-    // One extra row suffices to detect an oversized schema.
-    let limit = i64::try_from(expected.len() + 1).unwrap_or(i64::MAX);
-    let rows =
-        layout::schema_rows(connection, limit).map_err(OpenError::engine("read the schema"))?;
-    if rows != expected {
+    if !layout::holds(connection, &expected).map_err(OpenError::engine("read the schema"))? {
         return Err(OpenError::Schema);
     }
     let meta = connection
@@ -403,31 +420,32 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, Meta), OpenE
             known: layout::FORM_LEVEL,
         });
     }
-    let schema = scalar(connection, SCHEMA_VERSION, "read the schema version")?;
     let meta = Meta {
         layout: user_version,
         level,
-        schema,
     };
-    Ok((current, meta))
+    Ok((current, meta, expected))
 }
 
 /// `migrate` rechecks the store under the write lock, so it applies only the steps that are still pending commentlint: allow(JUDGE)
 /// and refuses a store that another process moved past this binary's layout. commentlint: allow(JUDGE)
-fn migrate(connection: &Connection, steps: &[&str]) -> Result<Meta, OpenError> {
+fn migrate(
+    connection: &Connection,
+    steps: &[&str],
+) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
     transaction(
         connection,
         TransactionBehavior::Immediate,
         PENDING_STEPS,
         |guard| {
-            let (current, meta) = check(guard, steps)?;
+            let (current, meta, schema) = check(guard, steps)?;
             if current == steps.len() {
-                return Ok(meta);
+                return Ok((meta, schema));
             }
             layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
             // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds. commentlint: allow(JUDGE)
             match check(guard, steps)? {
-                (current, meta) if current == steps.len() => Ok(meta),
+                (current, meta, schema) if current == steps.len() => Ok((meta, schema)),
                 _ => Err(OpenError::setting(PENDING_STEPS)),
             }
         },
@@ -471,7 +489,7 @@ fn admit(connection: &Connection) -> Result<(), OpenError> {
         let _ = set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS);
         return Err(OpenError::InTransaction);
     }
-    writable(connection, "check that the connection writes")
+    Ok(())
 }
 
 /// The engine opens a write-protected file read-only under the read-write flag.

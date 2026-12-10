@@ -1,3 +1,5 @@
+mod cleanup;
+
 mod conformance {
     mod record_store {
         use std::path::{Path, PathBuf};
@@ -24,24 +26,9 @@ mod conformance {
         fn fresh(name: &str) -> PathBuf {
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
             if dir.exists() {
-                remove_tree(&dir);
+                crate::cleanup::remove_tree(&dir);
             }
             dir
-        }
-
-        /// `remove_tree` panics before deletion if it finds a mount point at or below `dir`.
-        fn remove_tree(dir: &Path) {
-            let mounts = std::fs::read_to_string("/proc/self/mountinfo").expect("the mount table");
-            let dir = std::fs::canonicalize(dir).expect("resolve the store directory");
-            for line in mounts.lines() {
-                let point = line.split(' ').nth(4).expect("a mount point field");
-                let point = point.replace("\\040", " ");
-                assert!(
-                    !Path::new(&point).starts_with(&dir),
-                    "a mount under {point}"
-                );
-            }
-            std::fs::remove_dir_all(&dir).expect("remove the store");
         }
 
         /// Both `conformance` handles share a clock that advances one millisecond per read.
@@ -96,7 +83,7 @@ mod conformance {
             drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the store"));
             suites(&dir, &clock, [1, 2]);
             suites(&dir, &clock, [3, 4]);
-            remove_tree(&dir);
+            crate::cleanup::remove_tree(&dir);
         }
 
         fn subject(draw: u128) -> Record {
@@ -139,7 +126,25 @@ mod conformance {
                     outcomes
                 })
             });
-            let outcomes = racers.map(|racer| racer.join().expect("a racer ends"));
+            // A racer that panics leaves its peer at the barrier, so the parent joins whichever racer ends first
+            // and a panic fails the case at once.
+            let mut racers = racers.map(Some);
+            let mut joined = [None, None];
+            let end = Instant::now() + DEADLINE * 4;
+            while joined.iter().any(Option::is_none) {
+                for (slot, racer) in joined.iter_mut().zip(racers.iter_mut()) {
+                    if racer.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+                        let racer = racer.take().expect("a racer still running");
+                        let outcome = racer
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                        *slot = Some(outcome);
+                    }
+                }
+                assert!(Instant::now() < end, "the racers end in time");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let outcomes = joined.map(|outcome| outcome.expect("a joined racer"));
             for round in 0..ROUNDS {
                 let keys = [0, 1].map(|side| subject(round * 2 + side).key());
                 let held = keys
@@ -165,8 +170,9 @@ mod conformance {
                 }
             }
             overlap(&dir, &handles[1], &clock);
+            paused_scan(&dir, &handles[0], &clock);
             drop(handles);
-            remove_tree(&dir);
+            crate::cleanup::remove_tree(&dir);
         }
 
         /// Each batch's keys interleave with every other batch's in key order, so a scan that read two committed
@@ -245,6 +251,87 @@ mod conformance {
             assert!(partial > 0, "some scan read a part of the batches");
             let count = ours(reader.scan(RecordKind::Subject).expect("a scan"));
             assert_eq!(count, keys.len(), "every batch landed");
+        }
+
+        /// A scan paused halfway through its rows, while a peer commits a batch that revises the first and last
+        /// subject and inserts two subjects between the race's and the overlap's, returns exactly the rows that
+        /// stood before that commit; a scan after it returns the state after it.
+        fn paused_scan(dir: &Path, writer: &SqliteStore, clock: &HostClock) {
+            let (pause_at, steps) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let (entered, inside) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let (at, counted) = (Arc::clone(&pause_at), Arc::clone(&steps));
+            let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store");
+            connection
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        let pause = at.load(Ordering::SeqCst);
+                        if pause != 0 && counted.fetch_add(1, Ordering::SeqCst) + 1 == pause {
+                            let _ = entered.send(());
+                            let _ = released.recv_timeout(DEADLINE);
+                        }
+                        false
+                    }),
+                )
+                .expect("install the progress handler");
+            let reader = Arc::new(
+                SqliteStore::from_connection(connection, Arc::clone(clock)).expect("a reader"),
+            );
+            pause_at.store(u64::MAX, Ordering::SeqCst);
+            let before = reader.scan(RecordKind::Subject).expect("a scan");
+            let total = steps.swap(0, Ordering::SeqCst);
+            pause_at.store(total / 2, Ordering::SeqCst);
+            let scanning = Arc::clone(&reader);
+            let scan =
+                thread::spawn(move || scanning.scan(RecordKind::Subject).expect("a paused scan"));
+            inside
+                .recv_timeout(DEADLINE)
+                .expect("the scan pauses halfway");
+            let revise = |row: &tod_core::ports::record_store::Versioned| {
+                let Record::Subject(mut subject) = row.record().clone() else {
+                    panic!("a subject row");
+                };
+                let alias = tod_core::records::Alias::new("revised").expect("a valid alias");
+                subject.aliases.push(alias);
+                (Record::Subject(subject), row.version())
+            };
+            let edges = [revise(&before[0]), revise(&before[before.len() - 1])];
+            let inserted = [subject(1_000), subject(1_001)];
+            let batch = edges
+                .iter()
+                .fold(Transaction::new(), |batch, (record, version)| {
+                    batch.put(record.clone(), Expect::Version(*version))
+                })
+                .put(inserted[0].clone(), Expect::Absent)
+                .put(inserted[1].clone(), Expect::Absent);
+            writer
+                .commit(batch)
+                .expect("the peer commits while the scan is paused");
+            release.send(()).expect("release the scan");
+            let paused = scan.join().expect("the paused scan ends");
+            pause_at.store(0, Ordering::SeqCst);
+            assert_eq!(
+                paused, before,
+                "the paused scan reads the state before the commit"
+            );
+            let mut after = before;
+            after[0] =
+                tod_core::ports::record_store::Versioned::new(edges[0].0.clone(), edges[0].1 + 1);
+            let last = after.len() - 1;
+            after[last] =
+                tod_core::ports::record_store::Versioned::new(edges[1].0.clone(), edges[1].1 + 1);
+            after.extend(
+                inserted
+                    .iter()
+                    .map(|record| tod_core::ports::record_store::Versioned::new(record.clone(), 1)),
+            );
+            after.sort_by_key(|row| row.record().key());
+            assert_eq!(
+                reader.scan(RecordKind::Subject).expect("a scan"),
+                after,
+                "a later scan reads the commit"
+            );
         }
     }
 }

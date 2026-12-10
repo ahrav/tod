@@ -1140,10 +1140,11 @@ which stores `n + 1`. Step 6 raises the clock mark with
 older reading never lowers the mark. Step 7 is `COMMIT`. The puts and the mark stand in the one transaction, and
 `commit` answers only after `COMMIT` returns.
 
-Step 3 also reads the header's schema version and requires the value the handle's checks found, so a schema
-change that another connection made after `open`, a trigger for one, quarantines the handle at its next
-commit; every change of the schema raises that number, and the adapter's own commits change no schema. It
-requires the clock mark to be an integer of 0 or more. `BEGIN IMMEDIATE`, `COMMIT` and `ROLLBACK` are each
+Step 3 also compares the rows of `main.sqlite_schema`, cell by cell as the cursor reaches them, with the rows
+the handle's checks validated, so a schema change that another connection made after `open`, a trigger for
+one or an edit of the stored text, quarantines the handle at its next commit, whatever the header's schema
+version holds; a `VACUUM` by a peer, which raises that version and keeps the rows, leaves the handle usable.
+It requires the clock mark to be an integer of 0 or more. `BEGIN IMMEDIATE`, `COMMIT` and `ROLLBACK` are each
 followed by a read of the autocommit state: a statement that returns no error and leaves the state as it was,
 as an authorizer that answers `Ignore` leaves it, is a fault of its phase with class `Other` and code 0, so
 no guard or put runs outside the transaction, a `COMMIT` that left the transaction open never returns `Ok`,
@@ -1153,16 +1154,17 @@ and a refusal is returned only once the transaction has ended.
 |---|---|---|---|
 | 1 | The handle is quarantined | `Unavailable` | quarantined; no engine statement ran |
 | 1 | The transaction is invalid, or `encode` refuses a put | `Invalid` | usable; no lock was taken |
-| 1 | The last clock reading does not fit a signed 64-bit value | `Unavailable` | no fault and nothing began; reads still answer, and since `now` never lowers the handle's last reading, every later commit on this handle is `Unavailable` too; a fresh handle on an in-range clock commits |
+| 1 | The last clock reading does not fit a signed 64-bit value | `Unavailable` | no fault and nothing began; reads still answer, and since `now` never lowers the handle's last reading, every later valid commit on this handle is `Unavailable` too, with `Invalid` still ahead of it; a fresh handle on an in-range clock commits |
 | 2 | Busy at `BEGIN IMMEDIATE` after the timeout, with no transaction begun | `Unavailable` | usable; `fault()` is none |
 | 2 | Any other engine error at `BEGIN IMMEDIATE`, or a `BEGIN` that left the connection in autocommit | `Unavailable` | quarantined |
-| 3 | The `meta` row is missing, its layout or form level differs from the handle's, or the schema version differs | `Unavailable` | quarantined |
+| 3 | The `meta` row is missing, its layout or form level differs from the handle's, or the schema's rows differ | `Unavailable` | quarantined |
 | 3 | The clock mark is no integer of 0 or more | `Unavailable` | quarantined |
 | 4 | A check fails | `Conflict(key)` | usable |
-| 4 | A check reads a stored version below 1 | `Unavailable` | quarantined |
+| 4 | A check or a fence reads a stored version that is no integer of 1 or more | `Unavailable` | quarantined |
 | 4 | A fence finds no task row or another token | `Fenced(task)` | usable |
 | 4 | A fence finds a task body that does not decode, also one above the binary's level | `Unavailable` | quarantined |
 | 5 | A put changes no row, or its expected version is 0, or it or the next one does not fit the engine's integer | `Conflict(key)` | usable |
+| 5 | A put that changes no row meets a held version that is no integer of 1 or more | `Unavailable` | quarantined |
 | 3 to 6 | Any engine error (full, I/O, corruption, constraint, other) | `Unavailable` | quarantined |
 | 7 | `COMMIT` returns an error | `Unavailable` | quarantined; whether it applied is unknown to the handle |
 | 7 | `COMMIT` returns no error and leaves the transaction open | `Unavailable` | quarantined; the handle rolled it back |
@@ -1170,16 +1172,21 @@ and a refusal is returned only once the transaction has ended.
 | 4, 5 | The `ROLLBACK` after a refusal fails or leaves the transaction open | `Unavailable` | quarantined; a transaction still open retires the connection |
 
 A refused guard or put rolls the transaction back; a `ROLLBACK` that fails there quarantines the handle with the
-phase `rollback`. Where `ROLLBACK` leaves the transaction open, the handle replaces its connection with an empty
-in-memory one: dropping the old connection ends the transaction and frees the write lock at once, and every
-later read and `now` on the handle returns `Unavailable`. When `commit` returns, with any result, the handle's
+phase `rollback`. Where `ROLLBACK` leaves the transaction open, the handle closes its connection in the failing
+call, which ends the transaction and frees the write lock at once, and every later read and `now` on the
+handle returns `Unavailable` with a detail that names the closed connection. This is the one case where a
+quarantined handle stops reading: a connection whose transaction stands sees its own staged writes and holds
+the write lock, and the adapter never reopens a connection. Closing frees the lock only for a connection that
+owns its SQLite handle and holds no unfinalized statement, which `from_connection` asks of its caller; a
+close that fails keeps the connection. When `commit` returns, with any result, the handle's
 connection holds no transaction and no active statement, which a unit test checks for each judged result. Where
 a panic between `BEGIN` and its end leaves a transaction open, the handle's next read, or its next commit while
 it holds no fault, rolls it back and quarantines the handle with the phase `rollback`, which frees the write
 lock for other handles; a read refuses with `Unavailable` while the transaction still stands, since it would
 see that transaction's own writes. A commit on a quarantined handle, and `fault()`, read the handle's state
-alone. A fence counts a task body above
-the binary's level as damage, unlike a read: step 3 found the `meta` row's level equal to the binary's in the
+alone. A fence reads the task row through the read path's own row check and counts every row that check
+refuses as damage, also a task body above
+the binary's level, unlike a read: step 3 found the `meta` row's level equal to the binary's in the
 same transaction, so such a body disagrees with its own store. A version above `i64::MAX` matches no stored
 row, so an expected version that does not fit is a conflict at its turn, as the in-memory adapter answers. The
 adapter's versions stop at `i64::MAX`: a put under `Version(i64::MAX)` on a row at that version conflicts,
@@ -1228,8 +1235,8 @@ handle's clock mark keeps the resolved question's rule: a last reading above `i6
 
 `get` and `scan` decode each row's body as the row's kind and check that the decoded record's key equals the
 row's key; `scan` orders by the key bytes, whose order within a kind equals the order of `Key`. Each of the four
-indexed reads is one statement that names its index (`INDEXED BY`), binds its kind code and orders by key, so it
-never walks a whole kind and a missing index fails at once; the two paged reads bind the `after` key's bytes, or
+indexed reads is one statement that names its index (`INDEXED BY`) and binds its kind code, and the three that
+return records order by key, so a read never walks a whole kind and a missing index fails at once; the two paged reads bind the `after` key's bytes, or
 a zero-length value where `after` is absent, since a null matches no row. A read is one statement, so it reads
 one committed state and returns no partial result; it decodes each row from the engine's bytes as the cursor
 reaches it and stops at the first row it refuses. Busy past the timeout, or an interrupted statement, returns
@@ -1240,8 +1247,15 @@ version below 1, a cell of another storage class, a missing required row, a reco
 its indexed read selected it by, and a summary whose count and time disagree return `Unavailable` and
 quarantine the handle. The entry check finds a row an index column names wrongly; a record whose body holds an
 entry its column lacks stays outside what a read can find. The summary counts the index columns alone and
-decodes no body. `now` reads the clock mark under the same rules, and a mark that is no integer of 0 or more
-is damage. The adapter's statements
+decodes no body; its statement adds `HAVING count(*) = count(CASE WHEN typeof(pending_since) = 'integer' THEN
+1 END)`, so a time of another storage class beside valid ones leaves no row, which is damage. A versioned put's
+`UPDATE` adds `AND typeof(version) = 'integer'`, so a damaged version is never taken for a match and repaired.
+`now` reads the clock mark under the same rules, and a missing row or a mark that is no integer of 0 or more is
+damage. The adapter copies no stored body: each row is decoded from the bytes the engine returns. The engine
+itself loads one cell of a row it steps, up to the connection's `SQLITE_LIMIT_LENGTH`, before `decode`
+applies `MAX_BODY_LEN`; a read whose cell passes that limit, or that runs out of memory, returns `Unavailable`
+and quarantines nothing. A per-cell bound below the engine's limit needs a layout that stores a body's length
+or tag apart from the body, which is a layout step. The adapter's statements
 name the schema `main`, as its layout checks do, so a `temp` object can never stand in for a store table; the
 statement texts are otherwise those of the specification.
 
@@ -1309,10 +1323,13 @@ refused; the check stands after `Transaction::is_valid` and before any guard is 
 the transaction's result stays one value. The SQLite adapter refuses the same transaction in its step 1. The
 second suite function gains one rule, which both adapters pass: a note whose body is exactly `MAX_BODY_LEN`
 bytes lands and reads back whole, and a transaction that holds a note one byte longer, before or after a fresh
-task, is `Invalid` and applies none of its puts. The suite builds the note's length exactly: subjects fill all
+task, is `Invalid` and applies none of its puts, also where the same transaction holds a failing check, a failing
+fence or a stale put, and also as a matching update of the held note; a stopped handle answers the same
+transaction `Unavailable`. The suite builds the note's length exactly: subjects fill all
 but the last 140 bytes or a little more, and one cursor key, whose length varint takes two bytes, fills the rest.
-Two fault controls in the port's test module fail the rule: a store that refuses a body at the bound, and one
-that applies the other puts of a transaction with an oversized body. The record store's suite holds
+Four fault controls in the port's test module fail the rule: a store that refuses a body at the bound, one
+that applies the other puts of a transaction with an oversized body, one that judges the guards before the
+size, and one that checks the size of inserts alone. The record store's suite holds
 twenty-seven rules: the twelve of `conformance`, the twelve of `conformance_indexed` and the three of the core's
 case. This replaces the count of twenty-six in "The record store's contract with indexed reads".
 
@@ -1339,8 +1356,11 @@ changed no page, and never for a read transaction or for `from_connection`'s che
 the commit record is in the log and before `COMMIT` returns, so a kill there leaves the commit applied; and the
 autocommit states of the rollback rule hold as listed there.
 
-`restart_cost_bounded` takes N history commits of 30 records each (handled events and settled waits of the
-current state's source, correlation id and task, with ids minted in rising time order) for store A, and store B
+`restart_cost_bounded` counts the callbacks of a progress handler of period 1, installed on the case's connection
+after it opens and before `from_connection`: about one for each virtual-machine step that connection runs, and
+none of the pager's page reads or the engine's log recovery. It takes N history commits of 30 records each (handled events and settled waits of the
+current state's source, correlation id and task, with ids minted in rising time order, and one handled event of
+each commit on the delivery id of the measured hit, so the hit's matches grow with history) for store A, and store B
 starts as a copy of store A's closed file and takes 9 N further commits. The opening, `get`, the four indexed
 reads and two misses (a `get` and a delivery read whose keys sort past the whole history) cost the same count of
 engine operations on both stores within 64, and one scan of the event kind costs at least 640 operations more on

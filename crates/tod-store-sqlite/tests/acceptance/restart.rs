@@ -1,6 +1,6 @@
 //! `restart_cost_bounded`: two stores with equal current state, store A after N commits of history and store B
-//! after 10 N, open and answer `get` and the four indexed reads with equal results and equal counts of engine
-//! operations, within a slack of 64.
+//! after 10 N, run `from_connection` and answer `get`, the four indexed reads and two misses with equal results
+//! and equal counts of progress callbacks, within a slack of 64.
 
 use std::fs;
 use std::path::Path;
@@ -39,6 +39,9 @@ struct Fixture {
     source: SourceId,
     correlation: CorrelationId,
     task: Task,
+    /// The delivery id of the measured hit, which one handled event of each history commit reuses, so the hit's
+    /// matches grow with history while its least key stays the same.
+    shared: Option<DeliveryId>,
 }
 
 impl Fixture {
@@ -107,7 +110,11 @@ impl Fixture {
             let record = if n % 3 == 2 {
                 Record::Wait(self.wait(WaitState::Completed))
             } else {
-                Record::Event(self.event(EventStatus::Handled, n as u64))
+                let mut event = self.event(EventStatus::Handled, n as u64);
+                if let (0, Some(shared)) = (n, &self.shared) {
+                    event.delivery_id = shared.clone();
+                }
+                Record::Event(event)
             };
             transaction = transaction.put(record, Expect::Absent);
         }
@@ -236,11 +243,13 @@ pub fn case() {
         source,
         correlation,
         task: task.clone(),
+        shared: None,
     };
     let current: Vec<Event> = (0..3)
         .map(|n| fixture.event(EventStatus::Pending, 500 - n))
         .collect();
     let open: Vec<Wait> = (0..3).map(|_| fixture.wait(WaitState::Open)).collect();
+    fixture.shared = Some(current[1].delivery_id.clone());
     let mut state = Transaction::new().put(Record::Task(task.clone()), Expect::Absent);
     for record in current
         .iter()

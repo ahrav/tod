@@ -711,6 +711,7 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
         [],
     );
     assert_eq!(raised, Ok(1), "the case raises the form level");
+    drop(connection);
     let transaction = Transaction::new().put(plan.extras[1].clone(), Expect::Absent);
     assert_eq!(
         store.commit(transaction),
@@ -731,6 +732,8 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
         "the refused commit applies nothing"
     );
     drop(store);
+    let names: Vec<_> = files(dir).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, [FILE_NAME], "the closed store holds its file alone");
     let before = files(dir);
     let refused = SqliteStore::open(dir, fixed(READER_CLOCK)).map(drop);
     assert_eq!(
@@ -739,12 +742,20 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
         "open refuses the raise"
     );
     assert_eq!(files(dir), before, "the refusal leaves the store as it was");
-    let text = refused.expect_err("the refusal").to_string();
-    let path = dir.to_string_lossy();
-    assert!(
-        !text.contains(path.as_ref()),
-        "the refusal holds no path: {text}"
-    );
+    let refusal = refused.expect_err("the refusal");
+    let case = harness::case_path(CASE, harness::seed());
+    let name = case
+        .file_name()
+        .expect("a case directory name")
+        .to_string_lossy()
+        .into_owned();
+    for text in [refusal.to_string(), format!("{refusal:?}")] {
+        let path = dir.to_string_lossy();
+        assert!(
+            !text.contains(path.as_ref()) && !text.contains(&name),
+            "the refusal holds no path: {text}"
+        );
+    }
 }
 
 fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
@@ -844,7 +855,7 @@ fn stored_rows(dir: &Path, plan: &Plan, applied: usize) {
     );
     let kinds: std::collections::BTreeSet<i64> = stored.iter().map(|row| row.0).collect();
     assert_eq!(kinds.len(), 11, "the store holds a row of every kind");
-    // The plan holds no pending event with a correlation id; a unit test of `src/` covers that column.
+    // After the last step no pending event holds a correlation id; a unit test of `src/` covers that column.
     for column in [0, 1, 3] {
         assert!(
             stored.iter().any(|row| row.4[column].is_some()),
