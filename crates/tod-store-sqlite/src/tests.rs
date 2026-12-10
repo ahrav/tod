@@ -336,7 +336,8 @@ fn migrate_judges_the_store_under_the_write_lock() {
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
     assert_eq!((moved.1, moved.2), (3, (1, 3, 1, MARK)));
-    assert_eq!(migrate(&stale, &three), Ok(()));
+    let found = migrate(&stale, &three).map(|meta| (meta.layout, meta.level));
+    assert_eq!(found, Ok((3, 1)), "the store already at layout 3 needs no step");
     assert_eq!(state(&connect(&dir)), moved);
     drop(stale);
     remove(dir.parent().expect("the test's directory"));

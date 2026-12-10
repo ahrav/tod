@@ -941,12 +941,14 @@ fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
 }
 
 fn writes(actions: &[String]) -> Vec<&String> {
-    let settings = ["\"synchronous\"", "\"read_uncommitted\""];
+    let settings = ["\"synchronous\"", "\"read_uncommitted\"", "\"count_changes\""];
     let reads = [
         "\"application_id\"",
         "\"user_version\"",
         "\"journal_mode\"",
         "\"query_only\"",
+        "\"locking_mode\"",
+        "\"schema_version\"",
     ];
     actions
         .iter()

@@ -1,6 +1,11 @@
 //! `create` makes a new store directory containing `store.db`. `open` requires an existing store.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass and any pending layout steps have run. `now` reads the store's clock.
+//!
+//! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the four indexed commentlint: allow(JUDGE)
+//! reads use the index columns that every put writes. A handle whose commit meets an engine error, other than a commentlint: allow(JUDGE)
+//! busy start, or whose read meets damage, is quarantined: `fault()` names the first fault, and every later commentlint: allow(JUDGE)
+//! commit on that handle returns `Unavailable`. commentlint: allow(JUDGE)
 
 #![forbid(unsafe_code)]
 
@@ -65,20 +70,21 @@ struct Inner {
     connection: Connection,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row to hold what the handle's checks found.
+    /// A commit requires the `meta` row and the schema version to hold what the handle's checks found. commentlint: allow(JUDGE)
     meta: Meta,
     fault: Option<Fault>,
 }
 
-/// The layout number and the form level of a store's `meta` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Meta {
     layout: i64,
     level: i64,
+    schema: i64,
 }
 
 /// `check` and every commit read the `meta` row with this statement.
-const META: &str = "SELECT layout, form_level FROM main.meta WHERE id = 1";
+const META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
+const SCHEMA_VERSION: &str = "PRAGMA main.schema_version";
 
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -139,11 +145,14 @@ impl SqliteStore {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(OpenError::setting(WAL));
         }
-        transaction(
+        let schema = transaction(
             &connection,
             TransactionBehavior::Immediate,
             LAYOUT,
-            |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
+            |guard| {
+                layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT))?;
+                scalar(guard, SCHEMA_VERSION, LAYOUT)
+            },
         )?;
         sync_dir(dir, "sync the store directory")?;
         sync_dir(
@@ -153,6 +162,7 @@ impl SqliteStore {
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
+            schema,
         };
         Ok(Self::new(connection, clock, meta))
     }
@@ -218,19 +228,25 @@ impl SqliteStore {
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks before it calls `from_connection`. commentlint: allow(JUDGE)
     ///
-    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. It refuses a
-    /// connection inside a transaction or with an active statement. `from_connection` then sets and reads
-    /// back `synchronous=FULL` and `read_uncommitted=OFF`, then rejects a connection whose `temp` schema
-    /// contains an object. It reads the schema table, the header and the `meta` row, in that order, in one
-    /// read transaction. Where the store's layout is older than this binary's, one `BEGIN IMMEDIATE`
-    /// transaction runs the checks again under the write lock and then the steps still pending.
+    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. It refuses a commentlint: allow(JUDGE)
+    /// connection inside a transaction or with an active statement. `from_connection` requires commentlint: allow(JUDGE)
+    /// `main.locking_mode` to be `normal` before it sets and reads back `synchronous=FULL`, commentlint: allow(JUDGE)
+    /// `read_uncommitted=OFF` and `count_changes=OFF`, then rejects a connection whose `temp` schema contains commentlint: allow(JUDGE)
+    /// an object. It reads the schema table, the header and the `meta` row, in that order, in one read commentlint: allow(JUDGE)
+    /// transaction. Where the store's layout is older than this binary's, one `BEGIN IMMEDIATE` transaction commentlint: allow(JUDGE)
+    /// runs the checks again under the write lock and then the steps still pending. commentlint: allow(JUDGE)
+    ///
+    /// The handle checks that `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer commentlint: allow(JUDGE)
+    /// the caller installed that answers `Ignore` or `Deny` for the store's data statements or columns is commentlint: allow(JUDGE)
+    /// outside this adapter's contract: such a hook can drop a write that the engine then reports as done. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
     /// `Damaged` where the engine answers "not a database" or "corrupt" at any step. commentlint: allow(JUDGE)
-    /// Then the first reason that holds from `ApplicationId` to `Meta`, in `OpenError`'s order. commentlint: allow(JUDGE)
-    /// `Failed` for any other engine error.
+    /// Then the first reason that holds from `ApplicationId` to `NewerFormLevel`, in `OpenError`'s order. commentlint: allow(JUDGE)
+    /// `Failed` for any other engine error, for a setting that reads back other than as set, and for a locking commentlint: allow(JUDGE)
+    /// mode other than normal. commentlint: allow(JUDGE)
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
         Self::with_steps(connection, clock, layout::STEPS)
     }
@@ -241,9 +257,14 @@ impl SqliteStore {
         steps: &[&str],
     ) -> Result<Self, OpenError> {
         const TEMPORARY: &str = "check the temporary schema";
+        const LOCKING: &str = "check the locking mode";
         admit(&connection)?;
         if connection.db_name(2).is_ok() {
             return Err(OpenError::setting("check for attached databases"));
+        }
+        let locking: String = scalar(&connection, "PRAGMA main.locking_mode", LOCKING)?;
+        if !locking.eq_ignore_ascii_case("normal") {
+            return Err(OpenError::setting(LOCKING));
         }
         set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
         set_pragma(
@@ -252,6 +273,7 @@ impl SqliteStore {
             0,
             "turn off uncommitted reads",
         )?;
+        set_pragma(&connection, "count_changes", 0, "turn off change counts")?;
         if scalar::<bool>(
             &connection,
             "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)",
@@ -259,17 +281,16 @@ impl SqliteStore {
         )? {
             return Err(OpenError::setting(TEMPORARY));
         }
-        let (current, level) = transaction(
+        let (current, mut meta) = transaction(
             &connection,
             TransactionBehavior::Deferred,
             "run the checks",
             |guard| check(guard, steps),
         )?;
         if current < steps.len() {
-            migrate(&connection, steps)?;
+            meta = migrate(&connection, steps)?;
         }
-        let layout = layout::number(steps);
-        Ok(Self::new(connection, clock, Meta { layout, level }))
+        Ok(Self::new(connection, clock, meta))
     }
 
     fn new(connection: Connection, clock: HostClock, meta: Meta) -> Self {
@@ -284,8 +305,12 @@ impl SqliteStore {
         }
     }
 
+    fn raw(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self.raw();
         inner.settle();
         inner
     }
@@ -297,25 +322,20 @@ impl SqliteStore {
     ///
     /// # Errors
     ///
-    /// `Unavailable` where the clock mark is unreadable or negative. commentlint: allow(JUDGE)
+    /// `Unavailable` where the clock mark is unreadable, or while a transaction of this handle stays open. A commentlint: allow(JUDGE)
+    /// mark that has a non-integer storage class or a negative value quarantines the handle as damage. commentlint: allow(JUDGE)
     pub fn now(&self) -> Result<Timestamp, PortError> {
         let host = (self.clock)().as_millis();
         let mut inner = self.lock();
-        let mark = inner
-            .connection
-            .query_row("SELECT clock_mark FROM main.meta WHERE id = 1", [], |row| {
-                let mark = row.get::<_, i64>(0)?;
-                u64::try_from(mark).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, mark))
-            })
-            .map_err(error::unavailable("read the clock mark"))?;
+        let mark = inner.mark()?;
         inner.last = inner.last.max(host).max(mark);
         Ok(Timestamp::from_millis(inner.last))
     }
 }
 
-/// `check` reports the first failure in validation order. On success, it returns the store's validated
-/// `user_version` and its form level.
-fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, i64), OpenError> {
+/// `check` reports the first failure in validation order. On success, it returns the store's validated commentlint: allow(JUDGE)
+/// `user_version` and the `meta` row's layout, its form level and the schema version. commentlint: allow(JUDGE)
+fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, Meta), OpenError> {
     layout::probe(connection).map_err(OpenError::engine("read the schema"))?;
     let application_id: i64 = scalar(
         connection,
@@ -363,9 +383,14 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, i64), OpenEr
     }
     let meta = connection
         .query_row(META, [], |row| {
-            let layout =
-                matches!(row.get_ref(0)?, ValueRef::Integer(layout) if layout == user_version);
-            Ok(layout.then_some(row.get::<_, i64>(1)?))
+            Ok(match (row.get_ref(0)?, row.get_ref(1)?) {
+                (ValueRef::Integer(layout), ValueRef::Integer(level))
+                    if layout == user_version && level >= 1 =>
+                {
+                    Some(level)
+                }
+                _ => None,
+            })
         })
         .optional()
         .map_err(OpenError::engine("read the meta row"))?;
@@ -378,26 +403,33 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<(usize, i64), OpenEr
             known: layout::FORM_LEVEL,
         });
     }
-    Ok((current, level))
+    let schema = scalar(connection, SCHEMA_VERSION, "read the schema version")?;
+    let meta = Meta {
+        layout: user_version,
+        level,
+        schema,
+    };
+    Ok((current, meta))
 }
 
-/// `migrate` rechecks the store under the write lock, so it applies only the steps that are still pending
-/// and refuses a store that another process moved past this binary's layout.
-fn migrate(connection: &Connection, steps: &[&str]) -> Result<(), OpenError> {
+/// `migrate` rechecks the store under the write lock, so it applies only the steps that are still pending commentlint: allow(JUDGE)
+/// and refuses a store that another process moved past this binary's layout. commentlint: allow(JUDGE)
+fn migrate(connection: &Connection, steps: &[&str]) -> Result<Meta, OpenError> {
     transaction(
         connection,
         TransactionBehavior::Immediate,
         PENDING_STEPS,
         |guard| {
-            let (current, _) = check(guard, steps)?;
-            if current < steps.len() {
-                layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
-                // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
-                if check(guard, steps)?.0 != steps.len() {
-                    return Err(OpenError::setting(PENDING_STEPS));
-                }
+            let (current, meta) = check(guard, steps)?;
+            if current == steps.len() {
+                return Ok(meta);
             }
-            Ok(())
+            layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
+            // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds. commentlint: allow(JUDGE)
+            match check(guard, steps)? {
+                (current, meta) if current == steps.len() => Ok(meta),
+                _ => Err(OpenError::setting(PENDING_STEPS)),
+            }
         },
     )
 }
