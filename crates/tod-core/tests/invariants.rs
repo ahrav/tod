@@ -2339,6 +2339,7 @@ mod invariant {
         };
         use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
+        use super::i5::{before_intake, stored_new_events};
         use super::{
             Fixture, OFFSET_MAX_MS, Run, Stream, Swept, WAIT_DEADLINE_MS, Worker, arrival,
             kill_sweep, takeover, tod_seed, wait_on,
@@ -2353,8 +2354,11 @@ mod invariant {
         fn take_in_completion(fx: &Fixture, correlation: CorrelationId, key: &str) -> EventId {
             let run = fx.run;
             let pushed = arrival(key, "completion", vec![], key.as_bytes());
-            fx.push(pushed.with_correlation_id(correlation));
+            let position = fx.push(pushed.with_correlation_id(correlation));
+            let before = before_intake(fx, &fx.source);
             let stored = fx.intake_settled(&fx.host, COMMIT_BOUND);
+            let call = format!("intake of the completion {key}");
+            stored_new_events(fx, &fx.source, &before, (&stored, position), &call);
             let [event] = stored[..] else {
                 panic!("{run}: intake stored {stored:?} for the completion {key}");
             };
@@ -2470,7 +2474,7 @@ mod invariant {
             let (finding, task, _) = fx.finding_task("finding");
             let correlation = fx.correlation();
             let worker = fx.killable();
-            // Setup uses a live handle for the same worker identity. Only the registration is swept.
+            // Setup uses a live handle with the worker's identity.
             let setup = tod_kernel::Kernel::new(fx.base.ports(), worker.id);
             let lease = run
                 .call("claim of the finding's task", setup.claim(task))
@@ -2568,6 +2572,21 @@ mod invariant {
                 );
                 let call = "bind of a completion of another correlation id while the wait is open";
                 bound(&fx, decoy, None, call);
+                if by_step {
+                    // The step opens a second wait on a fresh correlation id while the decoy stays pending.
+                    let fresh = fx.correlation();
+                    let held = fx.row(&Key::Event(decoy));
+                    let call = "commit_step that opens a second wait beside the other completion";
+                    let step = step_waiting_on(wait_on(fresh));
+                    run.call(call, setup.commit_step(&lease, step)).is(());
+                    wait_stands(&fx, fresh, task, WaitState::Open, call);
+                    assert_eq!(
+                        fx.task(task).state,
+                        TaskState::Running,
+                        "{run}: {call} keeps the task running"
+                    );
+                    unchanged(decoy, &held, call);
+                }
                 let event = take_in_completion(&fx, correlation, "late");
                 wait_stands(&fx, correlation, task, WaitState::Open, "after intake");
                 bound(
@@ -2577,10 +2596,37 @@ mod invariant {
                     "bind of the completion after registration",
                 );
                 let call = "settle_wait with the completion after registration";
-                let settled = fx
-                    .host
+                let snapshot = fx.snapshot();
+                let got = worker
+                    .kernel
                     .settle_wait(correlation, Settlement::Completion(event));
-                run.call(call, settled).is(SettleOutcome::Settled);
+                let _ = worker.call(call, got, Some(SettleOutcome::Settled));
+                if worker.armed {
+                    assert_eq!(
+                        fx.snapshot(),
+                        snapshot,
+                        "{run}: interrupted settlement changes no record or version"
+                    );
+                }
+                if worker.armed
+                    && fx.wait(correlation).map(|wait| wait.state) == Some(WaitState::Open)
+                {
+                    let next = fx.worker();
+                    let late = fx.event_keyed("late");
+                    let Some(correlation) = late.correlation_id else {
+                        panic!("{run}: the late completion has no correlation id");
+                    };
+                    let got = next
+                        .kernel
+                        .settle_wait(correlation, Settlement::Completion(late.id));
+                    run.call("settle_wait by the successor", got)
+                        .is(SettleOutcome::Settled);
+                }
+                assert_eq!(
+                    fx.task(task).state,
+                    TaskState::Running,
+                    "{run}: {call} leaves the running task running"
+                );
                 event
             };
             wait_stands(&fx, correlation, task, WaitState::Completed, "at the end");
@@ -2793,6 +2839,13 @@ mod invariant {
                     TaskState::Pending,
                     "{run}: {call} wakes the parked task"
                 );
+                if matches!(first, Attempt::Completion) {
+                    assert_eq!(
+                        fx.event(event).status,
+                        EventStatus::Handled,
+                        "{run}: {call} marks the winning completion handled in its settlement"
+                    );
+                }
             }
             wait_stands(&fx, correlation, task, first_state, &call);
             spared(&call);
@@ -3390,6 +3443,10 @@ mod invariant {
                 None
             };
             let sibling_first = stream.chance();
+            // In the nested chain, revoking the fact denies all three notes whatever the readable side note's
+            // place among the middle note's citations and its minting before or after the last note.
+            let nested = stream.index(4);
+            let (side_before, side_early) = (nested.is_multiple_of(2), nested < 2);
             let run = Run::new(NOTES, seed, "a revoked fact behind a chain of notes");
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
@@ -3428,6 +3485,26 @@ mod invariant {
             let control_fact = fx.fact(places.kept.scope, places.kept.compartment);
             let revoked = chain(&fact);
             let control = chain(&control_fact);
+            let nested_chain = |fact: &Claim| -> Vec<Note> {
+                let side_note = || {
+                    let filler = fx.fact(fx.scope, fx.compartment);
+                    fx.note(vec![Key::Claim(filler.id)])
+                };
+                let early = side_early.then(side_note);
+                let last = fx.note(vec![Key::Claim(fact.id)]);
+                let side = early.unwrap_or_else(side_note);
+                let (side, next) = (Key::Note(side.id), Key::Note(last.id));
+                let cited = if side_before {
+                    vec![side, next]
+                } else {
+                    vec![next, side]
+                };
+                let middle = fx.note(cited);
+                let outer = fx.note(vec![Key::Note(middle.id)]);
+                vec![outer, middle, last]
+            };
+            let nested_revoked = nested_chain(&fact);
+            let nested_control = nested_chain(&control_fact);
             let reader = fx.worker();
             let read = |key: &Key, what: String, want: Result<Record, KernelError>| {
                 let call = format!("read of {what}");
@@ -3437,6 +3514,8 @@ mod invariant {
             let chains = [
                 ("the chain that cites the fact", &revoked),
                 ("the control chain", &control),
+                ("the nested chain that cites the fact", &nested_revoked),
+                ("the nested control chain", &nested_control),
             ];
             for (what, notes) in chains {
                 for (hop, note) in notes.iter().enumerate() {
@@ -3473,11 +3552,22 @@ mod invariant {
                 );
                 read(&Key::Note(note.id), what, want);
             }
+            for (hop, note) in nested_revoked.iter().enumerate() {
+                let what = format!(
+                    "note {hop} of the nested chain that cites the fact, after the revocation"
+                );
+                read(&Key::Note(note.id), what, denied_read());
+            }
             let what = "the fact after the revocation".to_owned();
             read(&Key::Claim(fact.id), what, denied_read());
             for (hop, note) in control.iter().enumerate() {
                 let admitted = Ok(Record::Note(note.clone()));
                 let what = format!("note {hop} of the control chain after the revocation");
+                read(&Key::Note(note.id), what, admitted);
+            }
+            for (hop, note) in nested_control.iter().enumerate() {
+                let admitted = Ok(Record::Note(note.clone()));
+                let what = format!("note {hop} of the nested control chain after the revocation");
                 read(&Key::Note(note.id), what, admitted);
             }
             let kept = Ok(Record::Claim(control_fact.clone()));
@@ -3753,12 +3843,14 @@ mod invariant {
     /// loses nothing and is measured afterwards. The health answer tells a checked quiet source from an unchecked
     /// or unreadable one.
     mod i5 {
+        use std::collections::BTreeSet;
+
         use tod_core::ports::intake::COMMIT_BOUND;
         use tod_core::ports::record_store::{Record, RecordKind};
         use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
-            Event, EventId, EventStatus, IntakeFailure, Position, SourceCursor, SourceId, TaskId,
-            Timestamp,
+            DeliveryKey, Event, EventId, EventStatus, IntakeFailure, Key, Position, SourceCursor,
+            SourceId, TaskId, Timestamp,
         };
         use tod_core::verbs::{HealthState, IntakeHealth, Step, StepEnd};
         use tod_kernel::{Kernel, KernelError};
@@ -3871,6 +3963,87 @@ mod invariant {
             );
         }
 
+        /// `BeforeIntake` holds the event rows with their store versions and the delivery keys through
+        /// `source`'s stored cursor position before `intake`.
+        pub(super) struct BeforeIntake {
+            rows: Vec<(Record, u64)>,
+            keys: Vec<DeliveryKey>,
+        }
+
+        #[track_caller]
+        pub(super) fn before_intake(fx: &Fixture, source: &SourceId) -> BeforeIntake {
+            let key = Key::SourceCursor(source.clone());
+            let Some((Record::SourceCursor(cursor), _)) = fx.row(&key) else {
+                panic!("{}: the store holds no cursor for {source:?}", fx.run);
+            };
+            BeforeIntake {
+                rows: fx.rows(RecordKind::Event),
+                keys: fx.base.intake().delivered_through(source, cursor.position),
+            }
+        }
+
+        /// `stored_new_events` checks one or more `intake` calls on `source` against `before`. Every earlier
+        /// event row keeps its store version. The calls add one event for each delivery key that the consumed
+        /// deliveries hold for the first time, from `source` and at the store's current time, and `stored`
+        /// names exactly the added events.
+        #[track_caller]
+        pub(super) fn stored_new_events(
+            fx: &Fixture,
+            source: &SourceId,
+            before: &BeforeIntake,
+            (stored, position): (&[EventId], Position),
+            call: &str,
+        ) {
+            let run = fx.run;
+            let after = fx.rows(RecordKind::Event);
+            assert!(
+                before.rows.iter().all(|row| after.contains(row)),
+                "{run}: {call} leaves each earlier event and its store version as they were"
+            );
+            let through = fx.base.intake().delivered_through(source, position);
+            assert!(
+                through.starts_with(&before.keys),
+                "{run}: {call} moves the stored position from {} deliveries to {}",
+                before.keys.len(),
+                through.len()
+            );
+            let earlier: BTreeSet<&DeliveryKey> = before.keys.iter().collect();
+            let new: BTreeSet<&DeliveryKey> = through[before.keys.len()..]
+                .iter()
+                .filter(|key| !earlier.contains(key))
+                .collect();
+            let added: Vec<&Event> = after
+                .iter()
+                .filter(|row| !before.rows.contains(row))
+                .map(|(record, _)| match record {
+                    Record::Event(event) => event,
+                    other => panic!("{run}: a scan of events read {other:?}"),
+                })
+                .collect();
+            let ids: BTreeSet<EventId> = added.iter().map(|event| event.id).collect();
+            let returned: BTreeSet<EventId> = stored.iter().copied().collect();
+            assert_eq!(
+                (stored.len(), &returned),
+                (added.len(), &ids),
+                "{run}: {call} returns the id of each event it added, once"
+            );
+            let keys: BTreeSet<&DeliveryKey> =
+                added.iter().map(|event| event.delivery_id.key()).collect();
+            assert_eq!(
+                (added.len(), &keys),
+                (new.len(), &new),
+                "{run}: {call} adds one event for each key the consumed deliveries hold for the first time"
+            );
+            let now = fx.store_now();
+            for event in added {
+                assert_eq!(
+                    (event.delivery_id.source(), event.created_at),
+                    (source, now),
+                    "{run}: {call} adds {event:?} from its source at the store's time"
+                );
+            }
+        }
+
         /// `Tally` spans every wave and pairs each `EventId` with the store time of the call that stored the
         /// event.
         struct Tally {
@@ -3901,7 +4074,10 @@ mod invariant {
                     fx.source.as_str(),
                     tally.calls
                 );
+                let before = before_intake(fx, &fx.source);
                 let outcome = run.call(&call, fx.host.intake(&fx.source, max)).ok();
+                let returned = (&outcome.stored[..], outcome.position);
+                stored_new_events(fx, &fx.source, &before, returned, &call);
                 let stored = outcome.stored.len();
                 assert!(
                     stored <= max && outcome.duplicates <= max - stored,
@@ -3957,7 +4133,15 @@ mod invariant {
             let arrival = arrival("peer-0", "build", vec![], b"peer-0");
             let position = fx.base.intake().push(&peer, arrival);
             let call = "intake of the second source";
+            let before = before_intake(fx, &peer);
             let outcome = run.call(call, fx.host.intake(&peer, COMMIT_BOUND)).ok();
+            stored_new_events(
+                fx,
+                &peer,
+                &before,
+                (&outcome.stored, outcome.position),
+                call,
+            );
             let peer_event = fx.event_keyed("peer-0");
             assert_eq!(
                 (
@@ -4200,9 +4384,17 @@ mod invariant {
                 unchecked(HealthState::Stale),
             );
             let empty = |call: &str| {
+                let before = before_intake(&fx, &fx.source);
                 let outcome = run
                     .call(call, fx.host.intake(&fx.source, COMMIT_BOUND))
                     .ok();
+                stored_new_events(
+                    &fx,
+                    &fx.source,
+                    &before,
+                    (&outcome.stored, outcome.position),
+                    call,
+                );
                 assert_eq!(
                     (outcome.stored, outcome.duplicates, outcome.position),
                     (vec![], 0, Position::START),
@@ -4299,11 +4491,15 @@ mod invariant {
             let failed = resumed + 1;
             fx.set_store_clock(at(failed));
             fx.base.intake().fail_next_reads(&fx.source, 1);
-            run.call(
-                "failed empty read",
-                fx.host.intake(&fx.source, COMMIT_BOUND),
-            )
-            .refused(KernelError::SourceUnreadable);
+            let call = "failed empty read";
+            let rows = fx.rows(RecordKind::Event);
+            run.call(call, fx.host.intake(&fx.source, COMMIT_BOUND))
+                .refused(KernelError::SourceUnreadable);
+            assert_eq!(
+                fx.rows(RecordKind::Event),
+                rows,
+                "{run}: {call} stores no event and leaves each stored event at its store version"
+            );
             let unreadable = Evidence {
                 failed_at: Some(at(failed)),
                 ..Evidence::idle(HealthState::Unreadable, resumed)
@@ -4359,7 +4555,10 @@ mod invariant {
             }
             let good = STORE_START_MS.wrapping_add(step);
             fx.set_store_clock(at(good));
+            let before = before_intake(&fx, &fx.source);
             let taken = fx.intake_settled(&fx.host, COMMIT_BOUND);
+            let call = "the good check";
+            stored_new_events(&fx, &fx.source, &before, (&taken, position), call);
             assert_eq!(
                 taken.len(),
                 first,
@@ -4438,9 +4637,17 @@ mod invariant {
             now = now.wrapping_add(step);
             fx.set_store_clock(at(now));
             let call = "intake, the good read after the failures";
+            let before = before_intake(&fx, &fx.source);
             let outcome = run
                 .call(call, fx.host.intake(&fx.source, COMMIT_BOUND))
                 .ok();
+            stored_new_events(
+                &fx,
+                &fx.source,
+                &before,
+                (&outcome.stored, outcome.position),
+                call,
+            );
             assert_eq!(
                 (outcome.stored.len(), outcome.duplicates, outcome.position),
                 (second, 0, last),
@@ -4479,8 +4686,14 @@ mod invariant {
             );
             intake.fail_next_reads(&peer, 1);
             let call = "intake of the second source, failing";
+            let rows = fx.rows(RecordKind::Event);
             run.call(call, fx.host.intake(&peer, COMMIT_BOUND))
                 .refused(KernelError::SourceUnreadable);
+            assert_eq!(
+                fx.rows(RecordKind::Event),
+                rows,
+                "{run}: {call} stores no event and leaves each stored event at its store version"
+            );
             let backlog = |state: HealthState| Evidence {
                 state,
                 position: last,

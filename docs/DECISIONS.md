@@ -881,7 +881,9 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   "after" variant one stands before the registration; each registration leaves them as they were. On a drawn half
   of the seeds a "before" registration is a `commit_step` that carries the wait and ends `Continue`, since a park
   needs an open wait, and the task stays `Running`; the "after" variant registers through `register_wait` on
-  every seed. Every check of a wait also compares its deadline with the one the fixture requested. OQ2 leaves
+  every seed, and on a drawn half of the seeds a `Continue` step then opens a second wait on a fresh correlation
+  id while the other completion is pending: the new wait reads `Open`, the task stays `Running` and the other
+  completion keeps its record and store version across the step. Every check of a wait also compares its deadline with the one the fixture requested. OQ2 leaves
   open what happens to a completion that a racing registration left pending, and in which status a completion
   ends that settles no wait; no case asserts either. In the "settled before registration" variant the
   completion's `settle_wait` returns `NotRegistered` and settles no wait, the case reads it `Pending` before
@@ -889,8 +891,10 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   asserts `Handled`. `first_settlement_wins` holds its six orders in one table with the state the first settlement
   stores, puts the store's clock exactly at the deadline or past it, and compares the wait's record and store
   version after each later attempt; its task parks on the open wait first, so a first completion or timeout also
-  wakes it to `Pending`. Decision 8 makes a matching registration and a settlement each one commit, so the
-  matching registration of the "before" variants and a first completion or timeout use the shared kill sweep.
+  wakes it to `Pending`, and a winning completion reads `Handled` right after its settlement, before any later
+  attempt. Decision 8 makes a matching registration and a settlement each one commit, so the matching
+  registration of the "before" variants, the settlement of the "after" variant, whose task is `Running`, and a
+  first completion or timeout of `first_settlement_wins`, whose task is `Waiting`, use the shared kill sweep.
   Its clean run counts the worker's commits; each cut replays the same schedule on fresh ports. An interrupted
   call must preserve the observer's pre-call records and their versions. A successor recovers from the stored
   records, so a partial commit cannot disappear behind a successful retry. A losing settlement after cancellation
@@ -915,7 +919,11 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   of those slots. When another slot is available, some schedules also cite a side note containing a claim in
   the reader's compartment. After revocation, the first read targets the outermost note, before a direct read
   can reveal the fact's denial. The note that cites the fact and every note above it are denied; the notes
-  below it and the control chain of the same shape remain readable. A denied publish leaves the operation's record and
+  below it and the control chain of the same shape remain readable. A nested chain of three notes, with its own
+  control chain, stands on every seed: its middle note cites a readable side note and the last note, which cites
+  the fact, and a draw places the side note before or after the last note among the citations and mints it
+  before or after the last note, so it sorts before or after it by key. After revocation all three notes of the
+  nested chain are denied. A denied publish leaves the operation's record and
   its store version as they were, since decision 8 checks the publish set before the dispatch mark. Where the
   actor's own scope is narrowed, the second task is the actor's delegator in the parent scope, which serves the
   same finding in the same compartment; its request moves the intended operation to its own task, scope and bytes
@@ -924,7 +932,11 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   the call applies no commit on the polling handle and leaves the observer's snapshot as it was. The burst's first
   intake call takes at most half of the bundles, so at least two calls store events at two store times; a wave
   ends only at its last push. Each call's stored and duplicate counts must account for the push prefix it
-  consumed, so a later empty poll cannot make up an earlier duplicate count. Each distinct bundle has an
+  consumed, so a later empty poll cannot make up an earlier duplicate count. Around every successful intake call
+  of the three cases, and of the completions of I3, the observer's event rows show each earlier event at its
+  store version and one new event for each key the consumed deliveries hold for the first time, from the source,
+  at the store's time, under exactly the ids the call returned; a failed read leaves every event row as it was.
+  Each distinct bundle has an
   event from the registered source, with the pushed bytes in the blob store and the store time of its intake
   call. The worker handles all but the last event and the host reads `Busy` with one pending. Binding that
   event preserves its pending count and oldest time until the handling step. The quiet case registers a
