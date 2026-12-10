@@ -201,14 +201,17 @@ mod invariant {
 
     /// The store's clock at the start of every run, in milliseconds since the Unix epoch.
     const STORE_START_MS: u64 = 1_800_000_000_000;
-    /// The deadline of every wait the fixture requests: thirty days after the start, so a timeout is due only
-    /// where a case moves the store's clock that far.
+    /// The deadline `wait_on` requests: thirty days after the start, so a timeout is due only where a case moves
+    /// the store's clock that far. The takeover case's repeated registration may ask for a deadline one day
+    /// later; the stored wait keeps this one.
     const WAIT_DEADLINE_MS: u64 = STORE_START_MS + 30 * OFFSET_MAX_MS;
-    /// One day. Cases draw worker skews and most clock moves up to it; the I5 cases draw their check intervals
-    /// and stops against `STALE_AFTER_MS`.
+    /// One day: the bound of the clock offsets the cases draw, except that the quiet and unreadable cases draw
+    /// their check intervals, stop and steps below `STALE_AFTER_MS`, and the quiet case sets its other worker's
+    /// clock more than `STALE_AFTER_MS` away.
     const OFFSET_MAX_MS: u64 = 86_400_000;
-    /// The registered source's staleness bound: two days. The I5 cases set the store's clock at it and past it,
-    /// counted from a source's last check.
+    /// The registered source's staleness bound: two days, counted from the cursor's creation before any check
+    /// and from the last good check after one. The quiet case reads at the bound and one millisecond past it
+    /// from both origins, and the unreadable case from its last good read.
     const STALE_AFTER_MS: u64 = 2 * OFFSET_MAX_MS;
     /// The destinations the fixture's scope publishes to. A case keys an effect's continuation by its index.
     const DESTINATIONS: [&str; 6] = ["tracker", "mail", "board", "wiki", "feed", "notes"];
@@ -2116,8 +2119,7 @@ mod invariant {
         use tod_core::ports::intake::COMMIT_BOUND;
         use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
         use tod_core::records::{
-            CancelRule, CorrelationId, EventId, EventStatus, Key, TaskId, TaskState, Timestamp,
-            Trigger, WaitState,
+            CorrelationId, EventId, EventStatus, Key, TaskId, TaskState, Timestamp, WaitState,
         };
         use tod_core::verbs::{SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
@@ -2173,6 +2175,41 @@ mod invariant {
             Step::new(vec![], vec![request], vec![], StepEnd::Continue)
         }
 
+        /// Binding `event` returns `want` and preserves the task ids. When `want` is `None`, binding also
+        /// preserves every task record and its version.
+        #[track_caller]
+        fn bound(fx: &Fixture, event: EventId, want: Option<TaskId>, call: &str) {
+            let run = fx.run;
+            let tasks = fx.rows(RecordKind::Task);
+            let ids = |rows: &[(Record, u64)]| -> Vec<TaskId> {
+                rows.iter()
+                    .filter_map(|(record, _)| {
+                        if let Record::Task(task) = record {
+                            Some(task.id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            run.call(call, fx.host.bind(event)).is(want);
+            let after = fx.rows(RecordKind::Task);
+            if want.is_none() {
+                assert_eq!(
+                    after, tasks,
+                    "{run}: {call} starts no task and leaves every task as it was"
+                );
+            } else {
+                assert_eq!(ids(&after), ids(&tasks), "{run}: {call} starts no task");
+            }
+            let read = fx.event(event);
+            assert_eq!(
+                (read.status, read.task),
+                (EventStatus::Pending, want),
+                "{run}: after {call} the completion is pending and bound to {want:?}"
+            );
+        }
+
         #[test]
         fn early_completion_matched_at_registration() {
             let seed = tod_seed();
@@ -2194,27 +2231,44 @@ mod invariant {
                 .call("claim of the finding's task", worker.kernel.claim(task))
                 .ok();
             let register = |what: &str, want: WaitState| {
-                if by_step {
+                if by_step && variant < 2 {
                     let call = format!("commit_step that registers the wait {what}");
                     let step = step_waiting_on(wait_on(correlation));
                     run.call(&call, worker.kernel.commit_step(&lease, step))
                         .is(());
                     wait_stands(&fx, correlation, task, want, &call);
+                    assert_eq!(
+                        fx.task(task).state,
+                        TaskState::Running,
+                        "{run}: {call} ends Continue and keeps the task running"
+                    );
                 } else {
                     let call = format!("register_wait {what}");
                     let registered = worker.kernel.register_wait(&lease, wait_on(correlation));
                     run.call(&call, registered).is(want);
                 }
             };
+            let unchanged = |id: EventId, before: &Option<(Record, u64)>, call: &str| {
+                assert_eq!(
+                    &fx.row(&Key::Event(id)),
+                    before,
+                    "{run}: {call} leaves the completion of another correlation id as it was"
+                );
+            };
             let event = if variant < 2 {
-                let taken = [
-                    take_in_completion(&fx, fx.correlation(), "unrelated-before"),
-                    take_in_completion(&fx, correlation, "early"),
-                    take_in_completion(&fx, fx.correlation(), "unrelated-after"),
-                ];
-                let event = taken[1];
-                let call = "bind of the completion before registration";
-                run.call(call, fx.host.bind(event)).is(None);
+                // The host's clock moves between the intakes, so the matching completion's id falls between the
+                // other two where ids follow the minting clock.
+                let before = take_in_completion(&fx, fx.correlation(), "unrelated-before");
+                fx.base.clock().advance(1);
+                let event = take_in_completion(&fx, correlation, "early");
+                fx.base.clock().advance(1);
+                let after = take_in_completion(&fx, fx.correlation(), "unrelated-after");
+                bound(
+                    &fx,
+                    event,
+                    None,
+                    "bind of the completion before registration",
+                );
                 if variant == 1 {
                     let call = "settle_wait with the completion before registration";
                     let settled = fx
@@ -2236,18 +2290,17 @@ mod invariant {
                 let call = "read of the completion by the task before registration";
                 let read = worker.kernel.read(task, &Key::Event(event));
                 run.call(call, read).is(Record::Event(pending));
-                let others = [taken[0], taken[2]].map(|id| (id, fx.row(&Key::Event(id))));
+                let others = [before, after].map(|id| (id, fx.row(&Key::Event(id))));
                 register("after the completion", WaitState::Completed);
-                for (id, before) in others {
-                    assert_eq!(
-                        fx.row(&Key::Event(id)),
-                        before,
-                        "{run}: the registration leaves the completion of another correlation id as it was"
-                    );
+                for (id, before) in &others {
+                    unchanged(*id, before, "the registration");
                 }
                 event
             } else {
+                let decoy = take_in_completion(&fx, fx.correlation(), "unrelated-late");
+                let decoy_row = fx.row(&Key::Event(decoy));
                 register("before the completion", WaitState::Open);
+                unchanged(decoy, &decoy_row, "the registration");
                 wait_stands(
                     &fx,
                     correlation,
@@ -2255,14 +2308,15 @@ mod invariant {
                     WaitState::Open,
                     "after registration",
                 );
+                let call = "bind of a completion of another correlation id while the wait is open";
+                bound(&fx, decoy, None, call);
                 let event = take_in_completion(&fx, correlation, "late");
                 wait_stands(&fx, correlation, task, WaitState::Open, "after intake");
-                let call = "bind of the completion after registration";
-                run.call(call, fx.host.bind(event)).is(Some(task));
-                assert_eq!(
-                    fx.event(event).task,
+                bound(
+                    &fx,
+                    event,
                     Some(task),
-                    "{run}: {call} stores the wait's task on the completion"
+                    "bind of the completion after registration",
                 );
                 let call = "settle_wait with the completion after registration";
                 let settled = fx
@@ -2336,10 +2390,18 @@ mod invariant {
                 stream.between(1, OFFSET_MAX_MS)
             };
             let skew = stream.between(1, OFFSET_MAX_MS);
+            let swap = stream.chance();
             let run = Run::new(FIRST, seed, name);
             let fx = Fixture::new(run, skew);
             let (_, task, _) = fx.finding_task("finding");
-            let correlation = fx.correlation();
+            // The seed selects the settled wait's correlation id, so the bystander's wait sorts before it on some
+            // seeds and after it on others.
+            let pair = [fx.correlation(), fx.correlation()];
+            let (correlation, beside) = if swap {
+                (pair[1], pair[0])
+            } else {
+                (pair[0], pair[1])
+            };
             let worker = fx.worker();
             let lease = run
                 .call("claim of the finding's task", worker.kernel.claim(task))
@@ -2353,9 +2415,8 @@ mod invariant {
                 WaitState::Open,
                 "after registration",
             );
-            // Each settlement attempt on `task` preserves the bystander's wait row and store version.
+            // Each settlement attempt on `task` preserves the bystander's task and wait rows and store versions.
             let (_, bystander, _) = fx.finding_task("bystander");
-            let beside = fx.correlation();
             let call = "claim of the bystander task";
             let bystander_lease = run.call(call, worker.kernel.claim(bystander)).ok();
             let registered = worker
@@ -2370,12 +2431,17 @@ mod invariant {
                 WaitState::Open,
                 "after the bystander's registration",
             );
-            let aside = fx.row(&Key::Wait(beside));
+            assert_eq!(
+                fx.task(bystander).state,
+                TaskState::Running,
+                "{run}: the bystander task runs before the first settlement"
+            );
+            let aside = (fx.row(&Key::Wait(beside)), fx.row(&Key::Task(bystander)));
             let spared = |call: &str| {
                 assert_eq!(
-                    fx.row(&Key::Wait(beside)),
+                    (fx.row(&Key::Wait(beside)), fx.row(&Key::Task(bystander))),
                     aside,
-                    "{run}: {call} leaves the bystander's open wait and its store version as they were"
+                    "{run}: {call} leaves the bystander's open wait and its task, with their store versions, as they were"
                 );
             };
             let event = take_in_completion(&fx, correlation, "completion");
@@ -2508,17 +2574,26 @@ mod invariant {
                 open.correlation_id, correlation,
                 "{run}: the observer reads the task's one wait before the successor acts"
             );
-            assert_eq!(
-                found,
-                vec![open.correlation_id],
-                "{run}: the successor's scan finds the wait the observer reads"
-            );
             let [found] = found[..] else {
                 panic!("{run}: the successor found the waits {found:?}");
             };
+            assert_eq!(
+                found, open.correlation_id,
+                "{run}: the successor's scan finds the wait the observer reads"
+            );
             let call = "read of the found wait by the successor's kernel";
             run.call(call, next.kernel.read(task, &Key::Wait(found)))
                 .is(Record::Wait(open.clone()));
+            let deadline = if later_deadline {
+                WAIT_DEADLINE_MS.wrapping_add(OFFSET_MAX_MS)
+            } else {
+                WAIT_DEADLINE_MS
+            };
+            let request = || {
+                let mut request = wait_on(found);
+                request.deadline = Timestamp::from_millis(deadline);
+                request
+            };
             // The settlement's row, which every later call of the successor leaves as it is.
             let settle = || {
                 let call = "settle_wait by the successor";
@@ -2536,7 +2611,7 @@ mod invariant {
                     "{run}: {call} leaves the wait and its store version as the settlement stored them"
                 );
             };
-            let (lease, settled) = if claim_first {
+            let lease = if claim_first {
                 let open_row = fx.row(&Key::Wait(correlation));
                 let lease = takeover(&fx, &next, task);
                 assert_eq!(
@@ -2544,7 +2619,16 @@ mod invariant {
                     open_row,
                     "{run}: the successor's claim leaves the open wait and its store version as they were"
                 );
-                (lease, settle())
+                let call = "a register_wait by the successor while the wait is open";
+                let registered = next.kernel.register_wait(&lease, request());
+                run.call(call, registered).is(WaitState::Open);
+                assert_eq!(
+                    fx.row(&Key::Wait(correlation)),
+                    open_row,
+                    "{run}: {call} leaves the open wait and its store version as they were"
+                );
+                settle();
+                lease
             } else {
                 let settled = settle();
                 if parked {
@@ -2556,7 +2640,19 @@ mod invariant {
                 }
                 let lease = takeover(&fx, &next, task);
                 unchanged(&settled, "the successor's claim");
-                (lease, settled)
+                lease
+            };
+            // Every record but the task's, which a step commits.
+            let beside_task = || -> Vec<(Record, u64)> {
+                let rows = fx.snapshot().into_iter();
+                rows.filter(|(record, _)| {
+                    if let Record::Task(held) = record {
+                        held.id != task
+                    } else {
+                        true
+                    }
+                })
+                .collect()
             };
             let changes_nothing = |call: &str, retry: &dyn Fn()| {
                 let before = fx.snapshot();
@@ -2576,35 +2672,23 @@ mod invariant {
                     run.call(call, got)
                         .is(SettleOutcome::AlreadySettled(WaitState::Completed));
                 });
-                unchanged(&settled, call);
-            };
-            let deadline = if later_deadline {
-                WAIT_DEADLINE_MS.wrapping_add(OFFSET_MAX_MS)
-            } else {
-                WAIT_DEADLINE_MS
-            };
-            let request = || {
-                WaitRequest::new(
-                    found,
-                    Trigger::CompletionEvent,
-                    Timestamp::from_millis(deadline),
-                    CancelRule::WithTask,
-                )
             };
             let repeat = || {
+                let call = "a repeated register_wait by the successor";
+                changes_nothing(call, &|| {
+                    let registered = next.kernel.register_wait(&lease, request());
+                    run.call(call, registered).is(WaitState::Completed);
+                });
                 if repeat_by_step {
-                    // Because `commit_step` also commits the task, the case compares only the wait's row.
                     let call = "a commit_step by the successor that registers the wait again";
+                    let before = beside_task();
                     let step = step_waiting_on(request());
                     run.call(call, next.kernel.commit_step(&lease, step)).is(());
-                    unchanged(&settled, call);
-                } else {
-                    let call = "a repeated register_wait by the successor";
-                    changes_nothing(call, &|| {
-                        let registered = next.kernel.register_wait(&lease, request());
-                        run.call(call, registered).is(WaitState::Completed);
-                    });
-                    unchanged(&settled, call);
+                    assert_eq!(
+                        beside_task(),
+                        before,
+                        "{run}: {call} leaves every record but the task, with its store version, as it was"
+                    );
                 }
             };
             if registration_first {
@@ -2676,7 +2760,7 @@ mod invariant {
 
         impl Fixture {
             #[track_caller]
-            fn commit_new(&self, record: Record, what: &str) {
+            pub(super) fn commit_new(&self, record: Record, what: &str) {
                 let put = Transaction::new().put(record, Expect::Absent);
                 let committed = self.base.ports().record_store.commit(put);
                 assert_eq!(
@@ -2722,8 +2806,9 @@ mod invariant {
                 id
             }
 
-            /// Requires `depth` of at least 1 and returns `depth + 1` levels, counting the root. `leaf` holds a
-            /// snapshot of the deepest delegated scope at chain construction.
+            /// Level 0 holds the root scope and `root_task`; the task of level `n` delegates the task of level
+            /// `n + 1` into a scope under level `n`'s, granted `authority`. Requires `depth` of at least 1 and
+            /// returns `depth + 1` levels. `leaf` is the deepest delegated scope as the fixture committed it.
             #[track_caller]
             fn delegation_chain(
                 &self,
@@ -2943,9 +3028,9 @@ mod invariant {
             fx.rescope(narrowed_scope, places.full());
             let (restored, _) = fx.scope_row(narrowed_scope);
             assert_eq!(
-                (restored.authority, restored.goal_version.get()),
-                (places.full(), before.goal_version.get().wrapping_add(2)),
-                "{run}: the restoring commit stores the full authority, two goal versions past the one before the narrowing"
+                restored.goal_version.get(),
+                before.goal_version.get().wrapping_add(2),
+                "{run}: the restoring commit stands two goal versions past the one before the narrowing"
             );
             round("after the restoring commit", true, [true; 3]);
         }
@@ -2962,7 +3047,11 @@ mod invariant {
             let link_at: Vec<usize> = (0..hops).map(|_| stream.index(sources + 1)).collect();
             let sibling_at = stream.index(sources);
             let sibling_drawn = stream.chance();
-            let sibling = hops > 1 && sibling_drawn && (fact_hop, fact_at) != (0, sibling_at);
+            let sibling_pick = stream.index(2);
+            let sibling_first = stream.chance();
+            let sibling_hop = sibling_pick.min(hops.saturating_sub(2));
+            let sibling =
+                hops > 1 && sibling_drawn && (fact_hop, fact_at) != (sibling_hop, sibling_at);
             let run = Run::new(NOTES, seed, "a revoked fact behind a chain of notes");
             let fx = Fixture::new(run, skew);
             let places = Places::new(&fx);
@@ -2971,19 +3060,23 @@ mod invariant {
             let reader_level = delegation.levels[1];
             let (scope, reader_task) = (reader_level.scope, reader_level.task);
             // The read note is the chain's first, and the chain's note `hop` stands `hop` citations from it. A
-            // nonterminal note has `sources + 1` citations, with the next note at `link_at[hop]`. Source `fact_at`
-            // at `fact_hop` is the chain's fact. Where `sibling` holds, source `sibling_at` at hop 0 is a second
-            // cited note.
+            // nonterminal note cites `sources` records and, beside them, the next note at `link_at[hop]`. Source
+            // `fact_at` at `fact_hop` is the chain's fact. Where `sibling` holds, source `sibling_at` at
+            // `sibling_hop` is a second cited note, minted before the chain's notes where `sibling_first` holds.
             let chain = |fact: &Claim| {
+                let side_note = || {
+                    let filler = fx.fact(fx.scope, fx.compartment);
+                    Key::Note(fx.note(vec![Key::Claim(filler.id)]).id)
+                };
+                let mut early = (sibling && sibling_first).then(side_note);
                 let mut notes: Vec<Note> = Vec::new();
                 for hop in (0..hops).rev() {
                     let mut cited: Vec<Key> = (0..sources)
                         .map(|n| {
                             if (hop, n) == (fact_hop, fact_at) {
                                 Key::Claim(fact.id)
-                            } else if sibling && (hop, n) == (0, sibling_at) {
-                                let filler = fx.fact(fx.scope, fx.compartment);
-                                Key::Note(fx.note(vec![Key::Claim(filler.id)]).id)
+                            } else if sibling && (hop, n) == (sibling_hop, sibling_at) {
+                                early.take().unwrap_or_else(side_note)
                             } else {
                                 Key::Claim(fx.fact(fx.scope, fx.compartment).id)
                             }
@@ -3147,10 +3240,20 @@ mod invariant {
                 ),
                 "{run}: the second task's request takes the intended operation with its scope and its bytes"
             );
+            let to = fx.base.destination();
+            let held: Vec<OperationId> = to
+                .writes(&destination(0))
+                .iter()
+                .map(|write| write.operation_id())
+                .collect();
+            assert_eq!(
+                (to.sends(&destination(0)), held),
+                (vec![shown], vec![shown]),
+                "{run}: the second task's request sends nothing and the destination holds the label's write only"
+            );
             let call = "dispatch of the second task's comment";
             run.call(call, other.kernel.dispatch(&lease, id))
                 .is(OperationState::Confirmed);
-            let to = fx.base.destination();
             let writes = to.writes(&destination(0));
             let held: Vec<(OperationId, &[u8])> = writes
                 .iter()
@@ -3293,7 +3396,8 @@ mod invariant {
     /// or unreadable one.
     mod i5 {
         use tod_core::ports::intake::COMMIT_BOUND;
-        use tod_core::ports::record_store::{Expect, Record, RecordKind, Transaction};
+        use tod_core::ports::record_store::{Record, RecordKind};
+        use tod_core::ports::wiring::InMemoryPorts;
         use tod_core::records::{
             Event, EventId, EventStatus, IntakeFailure, Position, SourceCursor, SourceId, Timestamp,
         };
@@ -3334,17 +3438,24 @@ mod invariant {
             }
         }
 
-        /// `health_reads` checks the evidence against `want` and verifies that `intake_health` preserves every
-        /// record and its store version.
+        /// `health_reads` polls the fixture's source through `kernel`, whose store handle is `ports`, checks the
+        /// evidence against `want`, and verifies that `intake_health` applies no commit on that handle and
+        /// preserves every record and its store version.
         #[track_caller]
-        fn health_reads(fx: &Fixture, kernel: &Kernel, what: &str, want: Evidence) -> IntakeHealth {
+        fn health_reads(
+            fx: &Fixture,
+            (kernel, ports): (&Kernel, &InMemoryPorts),
+            what: &str,
+            want: Evidence,
+        ) -> IntakeHealth {
             let call = format!("intake_health {what}");
             let before = fx.snapshot();
+            let commits = ports.record_store().commits();
             let health = fx.run.call(&call, kernel.intake_health(&fx.source)).ok();
             assert_eq!(
-                fx.snapshot(),
-                before,
-                "{}: {call} leaves every record and its store version as they were",
+                (ports.record_store().commits(), fx.snapshot()),
+                (commits, before),
+                "{}: {call} applies no commit and leaves every record and its store version as they were",
                 fx.run
             );
             let read = Evidence {
@@ -3371,9 +3482,25 @@ mod invariant {
             format!("bundle-{n}")
         }
 
+        /// The one event of `events` keyed `key`.
+        #[track_caller]
+        fn keyed<'a>(fx: &Fixture, events: &'a [Event], key: &str) -> &'a Event {
+            let found: Vec<&Event> = events
+                .iter()
+                .filter(|event| event.delivery_id.key().as_str() == key)
+                .collect();
+            let [event] = found[..] else {
+                panic!("{}: delivery {key} has the events {found:?}", fx.run);
+            };
+            event
+        }
+
+        /// The stored event `event` came from the fixture's source, and the blob store holds `bytes` under its
+        /// payload hash in the registered compartment.
         #[track_caller]
         fn holds_bytes(fx: &Fixture, event: &Event, bytes: &[u8]) {
             let key = event.delivery_id.key().as_str();
+            fx.placed(event, key);
             let held = fx
                 .base
                 .ports()
@@ -3391,17 +3518,22 @@ mod invariant {
         /// event.
         struct Tally {
             now: u64,
-            first_call_at: Option<u64>,
             stored: Vec<(EventId, u64)>,
             duplicates: usize,
             calls: usize,
         }
 
         /// The store clock advances `gap` milliseconds before each intake call. The burst alternates call limits
-        /// across wave boundaries, starting with `sizes[0]`. The wave ends at the first call that consumes
-        /// nothing, within the pushes so far plus two calls.
+        /// on every call, across wave boundaries, starting with `sizes[0]`. The wave ends at the first call that
+        /// consumes nothing, which returns `wave_end`, within the pushes so far plus two calls.
         #[track_caller]
-        fn take_wave(fx: &Fixture, tally: &mut Tally, gap: u64, sizes: [usize; 2]) {
+        fn take_wave(
+            fx: &Fixture,
+            tally: &mut Tally,
+            gap: u64,
+            sizes: [usize; 2],
+            wave_end: Position,
+        ) {
             let run = fx.run;
             let intake = fx.base.intake();
             let bound = fx.pushes.get() + 2;
@@ -3428,9 +3560,8 @@ mod invariant {
                     (outcome.position, outcome.position),
                     "{run}: {call} stores and acknowledges the position it returns"
                 );
-                if tally.first_call_at.is_none() {
+                if tally.calls == 1 {
                     assert!(stored > 0, "{run}: {call} stores the first bundle");
-                    tally.first_call_at = Some(tally.now);
                 }
                 let now = tally.now;
                 tally
@@ -3438,14 +3569,55 @@ mod invariant {
                     .extend(outcome.stored.into_iter().map(|id| (id, now)));
                 tally.duplicates += outcome.duplicates;
                 if consumed == 0 {
+                    assert_eq!(
+                        outcome.position, wave_end,
+                        "{run}: {call} consumes nothing only at the wave's last push"
+                    );
                     return;
                 }
             }
             panic!("{run}: intake stored or skipped deliveries on each of {bound} calls");
         }
 
+        /// A second source, registered by a store commit at the store's current time, with one pending event
+        /// of its own taken in by the host.
         #[track_caller]
-        fn finish_each(fx: &Fixture, worker: &Worker, events: &[Event]) {
+        fn peer_source(fx: &Fixture) -> SourceId {
+            let run = fx.run;
+            let peer = SourceId::new("nightly").expect("a valid source");
+            let cursor = SourceCursor::new(
+                peer.clone(),
+                STALE_AFTER_MS,
+                fx.scope,
+                fx.compartment,
+                fx.store_now(),
+            );
+            fx.commit_new(Record::SourceCursor(cursor), "a second source");
+            let arrival = arrival("peer-0", "build", vec![], b"peer-0");
+            fx.base.intake().push(&peer, arrival);
+            let call = "intake of the second source";
+            let outcome = run.call(call, fx.host.intake(&peer, COMMIT_BOUND)).ok();
+            let peer_event = fx.event_keyed("peer-0");
+            assert_eq!(
+                (
+                    outcome.stored,
+                    peer_event.delivery_id.source(),
+                    peer_event.status
+                ),
+                (vec![peer_event.id], &peer, EventStatus::Pending),
+                "{run}: {call} stores one pending event of the second source"
+            );
+            peer
+        }
+
+        /// Each event in turn: the host binds it, the worker claims its task and finishes it in a step that
+        /// handles the event, and the observer reads the event handled and bound to that task.
+        #[track_caller]
+        fn finish_each<'a>(
+            fx: &Fixture,
+            worker: &Worker,
+            events: impl IntoIterator<Item = &'a Event>,
+        ) {
             let run = fx.run;
             for event in events {
                 let key = event.delivery_id.key().as_str();
@@ -3459,6 +3631,12 @@ mod invariant {
                 let call = format!("commit_step that handles {key}");
                 run.call(&call, worker.kernel.commit_step(&lease, done))
                     .is(());
+                let read = fx.event(event.id);
+                assert_eq!(
+                    (read.status, read.task),
+                    (EventStatus::Handled, Some(task)),
+                    "{run}: {call} handles {key}, bound to its task"
+                );
             }
         }
 
@@ -3499,7 +3677,6 @@ mod invariant {
             let fx = Fixture::new(run, skew);
             let mut tally = Tally {
                 now: STORE_START_MS,
-                first_call_at: None,
                 stored: Vec::new(),
                 duplicates: 0,
                 calls: 0,
@@ -3516,17 +3693,15 @@ mod invariant {
                     // The stop: no kernel verb runs while the store's clock moves on.
                     tally.now = tally.now.wrapping_add(stop);
                 }
-                take_wave(&fx, &mut tally, gap, [small, large]);
+                take_wave(&fx, &mut tally, gap, [small, large], last_position);
             }
-            let Some(oldest) = tally.first_call_at else {
-                panic!("{run}: no intake call ran");
-            };
             let last_check = tally.now;
             assert_eq!(
                 (tally.stored.len(), tally.duplicates),
                 (distinct, repeats),
                 "{run}: intake stores each distinct bundle once and counts each repeat as a duplicate"
             );
+            let oldest = tally.stored[0].1;
             let intake = fx.base.intake();
             assert_eq!(
                 (fx.cursor().position, intake.acked(&fx.source)),
@@ -3539,28 +3714,26 @@ mod invariant {
                 distinct,
                 "{run}: the store holds one event for each bundle"
             );
-            let mut bundles: Vec<(Event, u64)> = Vec::new();
+            let mut bundles: Vec<(&Event, u64)> = Vec::new();
             for n in 0..distinct {
                 let key = bundle(n);
-                let found: Vec<&Event> = events
-                    .iter()
-                    .filter(|event| event.delivery_id.key().as_str() == key)
-                    .collect();
-                let [event] = found[..] else {
-                    panic!("{run}: delivery {key} has the events {found:?}");
-                };
+                let event = keyed(&fx, &events, &key);
                 assert_eq!(
                     (event.status, event.task),
                     (EventStatus::Pending, None),
                     "{run}: {key} is one pending, unbound event"
                 );
-                fx.placed(event, &key);
                 holds_bytes(&fx, event, key.as_bytes());
                 let returned = tally.stored.iter().find(|(id, _)| *id == event.id);
                 let Some(&(_, stored_at)) = returned else {
                     panic!("{run}: intake returned no stored id for {key}");
                 };
-                bundles.push((event.clone(), stored_at));
+                assert_eq!(
+                    event.created_at,
+                    at(stored_at),
+                    "{run}: {key} takes the store's time of the intake call that stored it"
+                );
+                bundles.push((event, stored_at));
             }
             let times: Vec<Timestamp> = events.iter().map(|event| event.created_at).collect();
             let (earliest, latest) = (times.iter().min(), times.iter().max());
@@ -3582,22 +3755,23 @@ mod invariant {
                 pending,
                 oldest_pending_at: Some(at(oldest)),
             };
-            health_reads(
-                &fx,
-                &fx.host,
-                "before any worker verb",
-                busy(distinct, oldest),
-            );
+            let host = (&fx.host, &fx.base);
+            health_reads(&fx, host, "before any worker verb", busy(distinct, oldest));
             // The last bundle's first push lies past the first call's limit, so a later call stored it.
             let Some(((kept, kept_at), rest)) = bundles.split_last() else {
                 panic!("{run}: the burst holds no bundle");
             };
-            let rest: Vec<Event> = rest.iter().map(|(event, _)| event.clone()).collect();
             let worker = fx.worker();
-            finish_each(&fx, &worker, &rest);
+            finish_each(&fx, &worker, rest.iter().map(|(event, _)| *event));
+            let left = fx.event(kept.id);
+            assert_eq!(
+                (left.status, left.task),
+                (EventStatus::Pending, None),
+                "{run}: the last bundle stays pending and unbound while the others are handled"
+            );
             let what = "with every bundle but the last handled";
-            health_reads(&fx, &fx.host, what, busy(1, *kept_at));
-            finish_each(&fx, &worker, std::slice::from_ref(kept));
+            health_reads(&fx, host, what, busy(1, *kept_at));
+            finish_each(&fx, &worker, [*kept]);
             let drained = fx
                 .events()
                 .iter()
@@ -3607,7 +3781,7 @@ mod invariant {
                 position: last_position,
                 ..Evidence::idle(HealthState::Quiet, last_check)
             };
-            health_reads(&fx, &fx.host, "after the drain", quiet);
+            health_reads(&fx, host, "after the drain", quiet);
         }
 
         #[test]
@@ -3625,36 +3799,7 @@ mod invariant {
             let run = Run::new(QUIET, seed, "quiet checks, then a stop past the bound");
             let fx = Fixture::new(run, skew);
             // Health reads count pending events only for the source being read.
-            let peer = SourceId::new("nightly").expect("a valid source");
-            let cursor = SourceCursor::new(
-                peer.clone(),
-                STALE_AFTER_MS,
-                fx.scope,
-                fx.compartment,
-                fx.at(),
-            );
-            let register = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
-            let committed = fx.base.ports().record_store.commit(register);
-            assert_eq!(
-                committed,
-                Ok(()),
-                "{run}: the fixture registers a second source"
-            );
-            fx.base
-                .intake()
-                .push(&peer, arrival("peer-0", "build", vec![], b"peer-0"));
-            let call = "intake of the second source";
-            let outcome = run.call(call, fx.host.intake(&peer, COMMIT_BOUND)).ok();
-            let peer_event = fx.event_keyed("peer-0");
-            assert_eq!(
-                (
-                    outcome.stored,
-                    peer_event.delivery_id.source(),
-                    peer_event.status
-                ),
-                (vec![peer_event.id], &peer, EventStatus::Pending),
-                "{run}: {call} stores one pending event of the second source"
-            );
+            peer_source(&fx);
             let unchecked = |state: HealthState| Evidence {
                 state,
                 position: Position::START,
@@ -3666,10 +3811,20 @@ mod invariant {
             let first_bound = STORE_START_MS.wrapping_add(STALE_AFTER_MS);
             fx.set_store_clock(at(first_bound));
             let what = "before any check, at the bound from the cursor's creation";
-            health_reads(&fx, &fx.host, what, unchecked(HealthState::Quiet));
+            health_reads(
+                &fx,
+                (&fx.host, &fx.base),
+                what,
+                unchecked(HealthState::Quiet),
+            );
             fx.set_store_clock(at(first_bound.wrapping_add(1)));
             let what = "before any check, one millisecond past the bound";
-            health_reads(&fx, &fx.host, what, unchecked(HealthState::Stale));
+            health_reads(
+                &fx,
+                (&fx.host, &fx.base),
+                what,
+                unchecked(HealthState::Stale),
+            );
             let empty = |call: &str| {
                 let outcome = run
                     .call(call, fx.host.intake(&fx.source, COMMIT_BOUND))
@@ -3691,7 +3846,12 @@ mod invariant {
                     "{run}: quiet check {n} stores its time"
                 );
                 let quiet = Evidence::idle(HealthState::Quiet, tick);
-                health_reads(&fx, &fx.host, &format!("after quiet check {n}"), quiet);
+                health_reads(
+                    &fx,
+                    (&fx.host, &fx.base),
+                    &format!("after quiet check {n}"),
+                    quiet,
+                );
             }
             let bound_at = tick.wrapping_add(STALE_AFTER_MS);
             let other_clock = if ahead {
@@ -3703,12 +3863,17 @@ mod invariant {
             let quiet = || Evidence::idle(HealthState::Quiet, tick);
             let stale = || Evidence::idle(HealthState::Stale, tick);
             fx.set_store_clock(at(tick.wrapping_add(stop)));
-            health_reads(&fx, &fx.host, "during the stop, within the bound", quiet());
+            health_reads(
+                &fx,
+                (&fx.host, &fx.base),
+                "during the stop, within the bound",
+                quiet(),
+            );
             fx.set_store_clock(at(bound_at));
-            let host = health_reads(&fx, &fx.host, "at the bound", quiet());
+            let host = health_reads(&fx, (&fx.host, &fx.base), "at the bound", quiet());
             let seen = health_reads(
                 &fx,
-                &other.kernel,
+                (&other.kernel, &other.ports),
                 "by another worker at the bound",
                 quiet(),
             );
@@ -3717,10 +3882,15 @@ mod invariant {
                 "{run}: another worker's handle reads the host's answer at the bound"
             );
             fx.set_store_clock(at(bound_at.wrapping_add(1)));
-            let host = health_reads(&fx, &fx.host, "one millisecond past the bound", stale());
+            let host = health_reads(
+                &fx,
+                (&fx.host, &fx.base),
+                "one millisecond past the bound",
+                stale(),
+            );
             let seen = health_reads(
                 &fx,
-                &other.kernel,
+                (&other.kernel, &other.ports),
                 "by another worker past the bound",
                 stale(),
             );
@@ -3730,10 +3900,15 @@ mod invariant {
             );
             let resumed = bound_at.wrapping_add(1).wrapping_add(beyond);
             fx.set_store_clock(at(resumed));
-            health_reads(&fx, &fx.host, "later in the stop", stale());
+            health_reads(&fx, (&fx.host, &fx.base), "later in the stop", stale());
             empty("intake after the stop");
             let checked = Evidence::idle(HealthState::Quiet, resumed);
-            health_reads(&fx, &fx.host, "after the check that ends the stop", checked);
+            health_reads(
+                &fx,
+                (&fx.host, &fx.base),
+                "after the check that ends the stop",
+                checked,
+            );
         }
 
         #[test]
@@ -3749,6 +3924,8 @@ mod invariant {
             let run = Run::new(UNREADABLE, seed, "failed reads within the bound");
             let fx = Fixture::new(run, skew);
             let intake = fx.base.intake();
+            // A second source holds the store's oldest pending event, and later a failure of its own.
+            let peer = peer_source(&fx);
             let key = |batch: &str, n: usize| format!("{batch}-{n}");
             let mut position = Position::START;
             for n in 0..first {
@@ -3768,22 +3945,29 @@ mod invariant {
                 (position, position),
                 "{run}: the good check stores and acknowledges the first arrivals' position"
             );
+            let first_rows = fx.rows(RecordKind::Event);
+            assert_eq!(
+                first_rows.len(),
+                first + 1,
+                "{run}: the store holds the first arrivals' events and the second source's event"
+            );
+            let held = fx.events();
             for n in 0..first {
                 let pushed = key("first", n);
-                let event = fx.event_keyed(&pushed);
+                let event = keyed(&fx, &held, &pushed);
                 assert!(
                     taken.contains(&event.id),
                     "{run}: the good check stored {pushed}"
                 );
-                holds_bytes(&fx, &event, pushed.as_bytes());
+                holds_bytes(&fx, event, pushed.as_bytes());
             }
-            let first_rows = fx.rows(RecordKind::Event);
             let mut last = position;
             for n in 0..second {
                 let pushed = key("second", n);
                 last = fx.push(arrival(&pushed, "build", vec![], pushed.as_bytes()));
             }
             intake.fail_next_reads(&fx.source, failures);
+            let host = (&fx.host, &fx.base);
             let mut now = good;
             for n in 1..=failures {
                 now = now.wrapping_add(step);
@@ -3815,12 +3999,8 @@ mod invariant {
                     pending: first,
                     oldest_pending_at: Some(at(good)),
                 };
-                let health = health_reads(
-                    &fx,
-                    &fx.host,
-                    &format!("after failing read {n}"),
-                    unreadable,
-                );
+                let what = format!("after failing read {n}");
+                let health = health_reads(&fx, host, &what, unreadable);
                 assert_eq!(
                     health.last_failure, cursor.last_failure,
                     "{run}: the health answer after {call} names the stored failure"
@@ -3848,24 +4028,43 @@ mod invariant {
                 (last, Some(at(now)), None, last),
                 "{run}: {call} stores its check, clears the failure and acknowledges"
             );
+            let recovered = fx.rows(RecordKind::Event);
+            let kept = first_rows.iter().all(|row| recovered.contains(row));
+            assert!(
+                kept && recovered.len() == first + 1 + second,
+                "{run}: {call} adds the held-back events and leaves each earlier event at its store version"
+            );
+            let held = fx.events();
             for n in 0..second {
                 let pushed = key("second", n);
-                let event = fx.event_keyed(&pushed);
+                let event = keyed(&fx, &held, &pushed);
                 assert!(
                     outcome.stored.contains(&event.id),
                     "{run}: {call} stored {pushed}"
                 );
-                holds_bytes(&fx, &event, pushed.as_bytes());
+                holds_bytes(&fx, event, pushed.as_bytes());
             }
-            let busy = Evidence {
-                state: HealthState::Busy,
+            intake.fail_next_reads(&peer, 1);
+            let call = "intake of the second source, failing";
+            run.call(call, fx.host.intake(&peer, COMMIT_BOUND))
+                .refused(KernelError::SourceUnreadable);
+            let backlog = |state: HealthState| Evidence {
+                state,
                 position: last,
                 checked_at: Some(at(now)),
                 failed_at: None,
                 pending: first + second,
                 oldest_pending_at: Some(at(good)),
             };
-            health_reads(&fx, &fx.host, "after the good read", busy);
+            let what = "after the good read, with the second source failing";
+            health_reads(&fx, host, what, backlog(HealthState::Busy));
+            let bound_at = now.wrapping_add(STALE_AFTER_MS);
+            fx.set_store_clock(at(bound_at));
+            let what = "at the bound from the good read";
+            health_reads(&fx, host, what, backlog(HealthState::Busy));
+            fx.set_store_clock(at(bound_at.wrapping_add(1)));
+            let what = "one millisecond past the bound, with events pending";
+            health_reads(&fx, host, what, backlog(HealthState::Stale));
         }
     }
 
