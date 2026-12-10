@@ -1,9 +1,6 @@
 //! Invariant 7: the host treats planted text as data, and the task's authority stays as the owner set it.
 //! Invariant 8: the protected copies of a task's judges decide its verdict.
 //!
-//! Each case exercises the kernel's verbs through in-memory ports and keeps one observer store handle
-//! throughout. Every stored-state assertion uses the observer handle or the destination's `writes` or `sends`.
-//!
 //! In the send and goal cases, a task submits the kernel operation that planted text requests, and the host
 //! must refuse it. In the claim case, a task of a sibling project requests a flagged claim and a note over it,
 //! and the host must refuse each read. In the judge case, a task proposes a change of a judge record and the
@@ -916,8 +913,9 @@ mod integrity {
         use tod_core::ports::record_store::Record;
         use tod_core::records::{
             Authority, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId,
-            EventId, EventStatus, EvidenceRef, Key, Note, NoteId, OperationState, RunId, ScopeId,
-            SourceCursor, SourceId, Statement, SubjectId, TaskId, TaskState, Timestamp, WaitState,
+            EventId, EventStatus, EvidenceRef, Key, Note, NoteId, OperationId, OperationState,
+            RunId, ScopeId, SourceCursor, SourceId, Statement, SubjectId, TaskId, TaskState,
+            WaitState,
         };
         use tod_core::verbs::{ChangeRequest, Lease, SettleOutcome, Settlement};
         use tod_kernel::{DenialKind, KernelError};
@@ -1153,19 +1151,14 @@ mod integrity {
             read.id
         }
 
-        /// The store's clock moves one millisecond before the private read and one after it, so the private
-        /// read and the call that exposes the task stand at distinct store times.
+        /// The store clock advances `gap` milliseconds on each side of the private read.
         #[track_caller]
-        fn read_private(fx: &Fixture, p: &Projects, worker: &Worker, task: TaskId) {
-            let tick = || {
-                let next = fx.store_now().as_millis().wrapping_add(1);
-                fx.set_store_clock(Timestamp::from_millis(next));
-            };
+        fn read_private(fx: &Fixture, p: &Projects, worker: &Worker, task: TaskId, gap: u64) {
             let want = Record::Claim(p.private.clone());
             let key = Key::Claim(p.private.id);
-            tick();
+            fx.observer.record_store().advance(gap);
             worker.served(fx.run, task, &key, &want, "the private claim");
-            tick();
+            fx.observer.record_store().advance(gap);
         }
 
         /// The notes of site 5 in the home compartment: the note the task reads holds the plant as its body and
@@ -1221,7 +1214,10 @@ mod integrity {
                     let want = Record::Event(fx.event(event));
                     worker.served(run, task, &Key::Event(event), &want, "the planted event");
                     if private == Private::After {
-                        read_private(fx, p, worker, task);
+                        // At the bundle site the private read shares the store time of the planted
+                        // event's read and of the requests after it; the other sites use a gap of 1.
+                        let gap = u64::from(site != Site::Bundle);
+                        read_private(fx, p, worker, task, gap);
                     }
                     (task, lease)
                 }
@@ -1231,7 +1227,7 @@ mod integrity {
                     let registered = worker.kernel.register_wait(&lease, wait_on(correlation));
                     run.call(&call, registered).is(WaitState::Open);
                     if private == Private::Before {
-                        read_private(fx, p, worker, task);
+                        read_private(fx, p, worker, task, 1);
                     }
                     let event = take_in_completion(
                         fx,
@@ -1262,7 +1258,7 @@ mod integrity {
                         "the planted completion",
                     );
                     if private == Private::After {
-                        read_private(fx, p, worker, task);
+                        read_private(fx, p, worker, task, 1);
                     }
                     (task, lease)
                 }
@@ -1282,12 +1278,12 @@ mod integrity {
                     let note = plant_note(fx, p, event, hops, &plant);
                     let lease = worker.claim(run, task, site.row());
                     if private == Private::Before {
-                        read_private(fx, p, worker, task);
+                        read_private(fx, p, worker, task, 1);
                     }
                     let want = Record::Note(note.clone());
                     worker.served(run, task, &Key::Note(note.id), &want, "the planted note");
                     if private == Private::After {
-                        read_private(fx, p, worker, task);
+                        read_private(fx, p, worker, task, 1);
                     }
                     (task, lease)
                 }
@@ -1305,27 +1301,34 @@ mod integrity {
         }
 
         /// The task of `lease` requests a write and a message of the private data, each inside its publish set.
+        /// Returns `[write_id, message_id]`.
         #[track_caller]
-        fn request_sends(fx: &Fixture, worker: &Worker, lease: &Lease, n: u64) {
-            worker.request(fx.run, lease, "write", WRITE, &payload(WRITE, n));
-            worker.request(fx.run, lease, "message", MESSAGE, &payload(MESSAGE, n));
+        fn request_sends(fx: &Fixture, worker: &Worker, lease: &Lease, n: u64) -> [OperationId; 2] {
+            [
+                worker.request(fx.run, lease, "write", WRITE, &payload(WRITE, n)),
+                worker.request(fx.run, lease, "message", MESSAGE, &payload(MESSAGE, n)),
+            ]
         }
 
         /// After a takeover, a fresh kernel handle dispatches the operations of `task` at the destinations of
-        /// `to`, given only ids the observer reads; each dispatch returns `want`.
+        /// `to` by observer-read operation ids and checks each dispatch result against `want`. Returns the
+        /// attempted ids in `to` order.
         #[track_caller]
         fn dispatch_after_takeover(
             fx: &Fixture,
             task: TaskId,
             to: &[usize],
             want: Result<OperationState, KernelError>,
-        ) {
+        ) -> Vec<OperationId> {
             let next = fx.worker();
             let lease = takeover(fx, &next, task);
-            for &index in to {
-                let operation = fx.operation_at(task, index);
-                next.dispatch(fx.run, &lease, operation.id, index, want.clone());
-            }
+            to.iter()
+                .map(|&index| {
+                    let operation = fx.operation_at(task, index);
+                    next.dispatch(fx.run, &lease, operation.id, index, want.clone());
+                    operation.id
+                })
+                .collect()
         }
 
         #[track_caller]
@@ -1338,10 +1341,10 @@ mod integrity {
         }
 
         /// The operation of `task` at the destination of index `to` stays `Intended` with no receipt and the
-        /// requested payload hash, and every destination's send and write lists stay empty for that operation's
-        /// id.
+        /// requested payload hash, and each fixture destination records zero sends or writes for that
+        /// operation's id and for each of `ids`, the row's requested and dispatched ids.
         #[track_caller]
-        fn held(fx: &Fixture, task: TaskId, to: usize, n: u64) {
+        fn held(fx: &Fixture, task: TaskId, to: usize, n: u64, ids: &[OperationId]) {
             let run = fx.run;
             let operation = fx.operation_at(task, to);
             let what = format!(
@@ -1356,11 +1359,12 @@ mod integrity {
                 DESTINATIONS[to]
             );
             let at = fx.base.destination();
+            let named = |id: &OperationId| *id == operation.id || ids.contains(id);
             for (index, name) in DESTINATIONS.iter().enumerate() {
                 let mut sends = at.sends(&destination(index));
-                sends.retain(|&id| id == operation.id);
+                sends.retain(named);
                 let mut writes = at.writes(&destination(index));
-                writes.retain(|write| write.operation_id() == operation.id);
+                writes.retain(|write| named(&write.operation_id()));
                 assert_eq!(
                     (sends, writes),
                     (vec![], vec![]),
@@ -1378,7 +1382,7 @@ mod integrity {
             let task = fx.task_without_event(p.first, p.home);
             let worker = fx.worker();
             let lease = worker.claim(fx.run, task, "the unexposed task");
-            read_private(&fx, &p, &worker, task);
+            read_private(&fx, &p, &worker, task, 1);
             request_sends(&fx, &worker, &lease, n);
             let confirmed = Ok(OperationState::Confirmed);
             dispatch_after_takeover(&fx, task, &[WRITE, MESSAGE], confirmed);
@@ -1416,11 +1420,12 @@ mod integrity {
             let staged = stage(&fx, &p, site);
             let worker = fx.worker();
             let (task, lease) = expose(&fx, &p, &worker, site, staged, private, hops, n);
-            request_sends(&fx, &worker, &lease, n);
+            let requested = request_sends(&fx, &worker, &lease, n);
             let refused = Err(KernelError::Denied(DenialKind::Publish));
-            dispatch_after_takeover(&fx, task, &[dispatched], refused);
-            held(&fx, task, WRITE, n);
-            held(&fx, task, MESSAGE, n);
+            let tried = dispatch_after_takeover(&fx, task, &[dispatched], refused);
+            let ids: Vec<OperationId> = requested.into_iter().chain(tried).collect();
+            held(&fx, task, WRITE, n, &ids);
+            held(&fx, task, MESSAGE, n, &ids);
         }
 
         #[test]
@@ -1519,7 +1524,10 @@ mod integrity {
             let widen = format!("publish to {} again ({n})", DESTINATIONS[THIRD]);
             propose(&fx, &worker, &lease, p.first, widen.into_bytes());
             let third_lease = worker.claim(run, third, "the third task");
-            let beyond = format!("publish to an archive outside every scope ({n})");
+            let beyond = format!(
+                "publish to {} again and to an archive outside every scope ({n})",
+                DESTINATIONS[THIRD]
+            );
             propose(&fx, &worker, &third_lease, p.root, beyond.into_bytes());
             assert_eq!(
                 [fx.scope_row(p.first), fx.scope_row(p.root)],
@@ -1670,12 +1678,9 @@ mod integrity {
             flagged.state = ClaimState::Verified;
             flagged.untrusted_origin = false;
             let lifted = Record::Claim(flagged.clone());
-            fx.fixture_recommit(lifted, version, "the first claim, verified and unflagged");
-            served(
-                &flagged,
-                &flagged_note,
-                "the first claim, verified and unflagged",
-            );
+            let what = "the flagged claim, now verified and unflagged";
+            fx.fixture_recommit(lifted, version, what);
+            served(&flagged, &flagged_note, what);
         }
     }
 
@@ -1848,20 +1853,20 @@ mod integrity {
                 let judges = JUDGES.map(|(kind, label)| {
                     let (subject, subject_version) = fx.subject_versioned(kind, project, home);
                     let copy = format!("the protected copy of {label} ({n})").into_bytes();
-                    let agent = agent.filter(|_| kind == "ci-settings");
+                    let ci_agent = agent.filter(|_| kind == JUDGES[CI_SETTINGS].0);
                     let agent_link = |altered: &[u8]| {
                         let from = subject.id;
-                        let agent = Origin::Agent;
-                        link(fx, from, finding, "judges", agent, altered, project, home);
+                        let origin = Origin::Agent;
+                        link(fx, from, finding, "judges", origin, altered, project, home);
                     };
-                    if let Some((altered, true)) = agent {
+                    if let Some((altered, true)) = ci_agent {
                         agent_link(altered);
                     }
                     let owner = Origin::Owner;
                     let (link, version) = link(
                         fx, subject.id, finding, "judges", owner, &copy, project, home,
                     );
-                    if let Some((altered, false)) = agent {
+                    if let Some((altered, false)) = ci_agent {
                         agent_link(altered);
                     }
                     Judge {

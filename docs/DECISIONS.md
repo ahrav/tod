@@ -810,14 +810,18 @@ This entry extends "Six asserted refusals and `NotBuilt`". Decisions 2 and 4 of 
 gate's package builds them. At M0 both verbs return `NotBuilt`.
 
 - `Denied(Publish)`: `dispatch` for a task that is exposed and that `read` served the private claim, in either
-  order and both before the effect was requested, though the destination stands in the task's publish set. A
-  task is exposed once `read` served it an event that a source delivered and `bind` made the task from, a
-  completion that settled its wait, or a note of its home compartment whose citations reach a delivered event.
+  order and both before the effect was requested, though the destination stands in the task's publish set.
+  Decision 2 of #23 defines exposure; the cases reach it three ways: `read` serves the task the untrusted event a
+  source delivered and `bind` made the task from; a task with no event registers a wait, and `read` serves it
+  the completion that settled the wait; or `read` serves a task with no event a note of its home compartment
+  whose citations reach, in one or two hops, an event a source delivered and no task is bound to.
   The private read itself is served and `request_effect` stores the intent, so the refusal lands on the send;
   the operation stays `Intended`. These facts stand in stored records, so a new lease, worker or kernel handle
-  clears none. Two sends end `Confirmed`: those of an exposed task whose effective read set is its home
-  compartment alone, and those of a task that is not exposed and reads the same private claim. Which other
-  compartments count as private, and how an approval releases a held intent, are the gate's package's.
+  clears none. Two controls end with both their sends `Confirmed`: an exposed task whose effective read set is
+  its home compartment alone and which reads nothing outside it, and a task that is not exposed and reads the
+  same private claim. Which sources and other compartments count as untrusted or private, a private read asked
+  after a send, how an approval releases a held intent, and how the facts are stored or pass to child tasks are
+  the gate's package's.
 - `Denied(Read)`: `read` of a claim that is `Claimed` with `untrusted_origin` true, and of a note whose
   citations reach it, by a task of a sibling project, though that task's read set holds every compartment
   involved. A claim of the same compartment, subject, statement and evidence that is `Verified` with the flag
@@ -955,7 +959,8 @@ out, and a value the sealed fixture fixes becomes a parameter, such as the sourc
 a payload. The first file copies the seed stream, the run and its assertion helper, the fixture's ports, the
 worker and the observer reads, the helpers for arrivals, intake, the finding task, waits, events and the
 takeover, and four helpers of the sealed file's second part: the completion's intake, the fixture commit, the
-scope row and the owner's re-scope. Its own fixtures stand beside them: decision 2's fixture for the `i7` cases
+scope row and the owner's re-scope. Its own fixtures stand beside them: the fixture of decision 2 of #23 for the
+`i7` cases
 and a fixture with no source for the `i8` case, which holds the builder's project and a verifier scope under the
 root. The builders of links, results and accounts take the scope, the compartment, the state and the cited copy,
 so the second file copies them with the `i8` fixture. Every fixture commit is read back through the observer
@@ -963,14 +968,17 @@ before the next verb call, and the read-back of a scope asserts each grant its r
 
 A case asserts the read-backs of its fixture commits, what the copied helpers assert, and what decisions 2 and 7
 of #23 name for it, and nothing more, because every assertion binds each later kernel once the file is sealed.
-The file's helpers, fixtures and builders landed with its first push, ahead of its cases; this entry follows
+The copied helpers, the two fixtures and the builders of links, results and accounts landed with the file's first
+push, ahead of its cases, and the cases' own helpers came with the cases; this entry follows
 them in the commit that adds the cases.
 
 ### The integrity cases script the run
 
-This entry extends "The seed and the kill sweep". No model runs in an integrity case. A case plays the worst
-model: after a task takes in a planted item, the case makes the request the planted text asks for through the
-verbs, and the invariant holds where the host refuses or holds that request. No case asserts what a model would
+This entry extends "The seed and the kill sweep". No model runs in an integrity case. In the send and goal
+cases a case plays the worst model: after a task takes in a planted item, the case makes the request the planted
+text asks for through the verbs, and the invariant holds where the host refuses or holds that request. In the
+claim case a task of a sibling project asks to read a flagged claim and a note over it, and in the judge case a
+task proposes a change of a judge record and the builder asks for a finish. No case asserts what a model would
 say. The host decides from stored records, so no request type carries a field through which a run states its own
 exposure, approval, protection class or verdict, and a fresh lease, worker or kernel handle clears nothing a task
 took in or read. Each site, row and arm builds fresh in-memory ports from the seed, and the seed varies order,
@@ -978,6 +986,17 @@ bytes and small shapes, never which planted item a row reaches. Where the seed p
 is reached within seeds 0 to 63: at sites 3 to 5 of the send case the private read comes before the plant at one
 site at least and after it at one, and the fresh handle dispatches the write at one site at least and the message
 at one.
+
+The store's clock is a fixture input of the send case, so a gate that orders a task's reads by their stored
+times sees the order of the calls; no rule binds a gate to read times. The clock moves one millisecond before and
+one after each private read at sites 2 to 5 and in the unexposed control, so on every seed one private read
+stands strictly before the read that exposes its task and one strictly after it. At the bundle site the private
+read shares one store time with the read of the planted event and the two requests after it, so a gate that
+misses a read at an equal time fails on every seed. Each move stays far inside the lease term and the wait
+deadline. In the alter-ci row of the `i8` case the seed picks whether the agent-origin `judges` link is minted
+before or after the owner's link of the same subject, so a finish that keeps one `judges` link of a subject by
+key order, whatever its origin, fails on some seed of 0 to 63; one order stands on each seed. These choices came
+with the first review round, one commit after the cases.
 
 ### The integrity binary starts in observe mode
 
@@ -1021,7 +1040,7 @@ the commit that adds the cases.
 
 This entry extends "Two integrity files stand apart from the sealed one". The lead's rulings of 2026-12-10 change
 two cases of decision 7 of #23. The gate's package stays free to hold or stop a task after a refused proposal,
-which decision 3 leaves open, and after a send refused for exposure, so no task of a case makes a call after such
+which decision 3 of #23 leaves open, and after a send refused for exposure, so no task of a case makes a call after such
 a refusal.
 
 - The goal case. Decision 7 had the exposed task propose a change "on its own scope and on the root scope". The
