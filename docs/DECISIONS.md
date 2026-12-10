@@ -825,10 +825,13 @@ task that no claim has granted). Minting returns `OutOfRange` on `None` and neve
   `LEASE_TERM_MS`; a grant whose expiry would leave no later store time is refused with `OutOfRange`, so every
   lease can pass. A fenced verb reads the task first; where the stored token differs from the lease's, it
   commits the bare fence, so `LeaseLost` comes from the store's `Fenced` result and a stale holder's call writes
-  nothing. A matching token on a task with no lease holder is refused with `NotLeased`. `commit_step` acts on a
+  nothing. A matching token on a task with no lease holder, or with one of its two lease fields set alone, is
+  refused with `NotLeased`. `commit_step` acts on a
   `Running` task only, after the token check. `register_wait` and `request_effect` answer a registered
   correlation id or an operation past `Intended` from the store under any current lease, as decision 8's repeat
-  rule says, and need a `Running` task for a new wait or a new or replaced intent. `dispatch` refuses a
+  rule says, and need a `Running` task for a new wait or a new or replaced intent. Such an answer reads the task
+  again after the record and returns only where the task's version stands, so the lease and the answer held
+  together; a moved task starts the plan over, where a stale token gives `LeaseLost`. `dispatch` refuses a
   `Cancelled` task with `TaskCancelled` and acts on a task in any other state whose stored token is the lease's,
   a `Pending` task that a settlement woke among them, so an intent of a park step is still sent. The commits of
   `register_wait` and `dispatch`'s mark check the task's store version before the fence, and `request_effect`
@@ -843,6 +846,10 @@ task that no claim has granted). Minting returns `OutOfRange` on `None` and neve
   It then plans the step's waits, as `register_wait` does, then the handled events, then the effects, keeping
   the last request of each operation id, as `request_effect` does, then the task's move through
   `machines::task`. A handled event that is not bound to the lease's task refuses the step with `WrongTask`. A
+  pending handled event that carries a correlation id with no wait registered, stored or in the step, refuses it
+  with `IllegalTransition`, so a completion stays pending until its wait registers and finds it (invariant 3). A
+  `Continue` step that marks an event handled holds a wait or an intent that continues it, else it is
+  `IllegalTransition` (invariant 1); a park rests on an open wait, and a finish ends the task. A
   park that rests on an open wait stored before the step checks that wait's version in its commit, so a
   settlement that lands first makes the park read again and find no open wait; a witness the step itself puts
   under `Absent` takes no check, since that put conflicts and the plan runs again. The move is judged before any
@@ -882,7 +889,8 @@ task that no claim has granted). Minting returns `OutOfRange` on `None` and neve
   (`ask:goal-operation-id`) adds the task's id as a fifth input of `OperationId::derive` on the supporting
   types' branch; when that change reaches this branch, `operation_id` in `ledger/` passes the stored task's id.
 
-- **`dispatch`** checks the publish set of the task's effective authority before any destination call: on
+- **`dispatch`** refuses an operation whose store version leaves no room for the mark and the outcome commit
+  with `OutOfRange`. It checks the publish set of the task's effective authority before any destination call: on
   `Dispatched` it looks the write up only after that check, so a revoked grant calls the destination neither
   for a lookup nor for a send. Before a denial and before a lookup, it reads the task, the operation and each
   scope of the chain again and starts the plan over where a version changed, so both rest on rows that held
@@ -906,8 +914,8 @@ task that no claim has granted). Minting returns `OutOfRange` on `None` and neve
 - **`record_receipt`** returns `Confirmed` unchanged for a repeated receipt and refuses a receipt for an
   `Intended` or `Failed` operation with `IllegalTransition`. **`reconcile`** looks up `Dispatched` and `Unknown`
   operations only.
-- **`read`** denies a key that holds no record, a scope chain that returns to a scope it holds, and a missing
-  cited record, all as `Denied(Read)`. It follows citations through notes only; another cited record is a leaf
+- **`read`** denies a key that holds no record, a scope chain that returns to a scope it holds or holds an
+  ill-formed scope (its `scope` other than its `id`), and a missing cited record, all as `Denied(Read)`. It follows citations through notes only; another cited record is a leaf
   whose compartment it checks. A source admitted at some depth is skipped when it is reached again at that depth
   or nearer and checked again when it is reached deeper, so a chain longer than `NOTE_CHAIN_DEPTH` denies in
   every order of the sources, and the citation walk of one pass makes at most one store read for each cited key

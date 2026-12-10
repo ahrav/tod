@@ -1422,7 +1422,12 @@ fn intake_reports_the_source_position_and_the_oldest_pending_time() {
     // The event a step marks handled leaves the pending count, and another source's event never enters it.
     let pending = |rig: &Rig| rig.kernel.intake_health(source).unwrap().pending;
     assert_eq!(pending(&rig), 3);
-    let step = Step::new(vec![event], vec![], vec![], StepEnd::Continue);
+    let next = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"next".into(),
+    );
+    let step = Step::new(vec![event], vec![], vec![next], StepEnd::Continue);
     assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
     assert_eq!(pending(&rig), 2);
     let other = SourceId::new("cd").unwrap();
@@ -1587,7 +1592,19 @@ fn a_step_marks_its_own_event_and_parks_on_a_wait_registered_before() {
     let rig = Rig::new();
     let lease = rig.leased_task("start");
     let own = rig.take_in(arrival("own").with_task(lease.task));
-    let step = Step::new(vec![own], vec![], vec![], StepEnd::Continue);
+    // A continuing step marks an event handled only beside what continues it.
+    let alone = Step::new(vec![own], vec![], vec![], StepEnd::Continue);
+    let refused = Err(KernelError::IllegalTransition);
+    assert_eq!(rig.kernel.commit_step(&lease, alone), refused);
+    // A bound completion stays pending until its wait registers.
+    let awaited = rig.correlation();
+    let early = arrival("early").with_task(lease.task);
+    let early = rig.take_in(early.with_correlation_id(awaited));
+    let next = || EffectRequest::new(EffectKind::new("comment").unwrap(), tracker(), b"n".into());
+    let consumed = Step::new(vec![early], vec![], vec![next()], StepEnd::Continue);
+    assert_eq!(rig.kernel.commit_step(&lease, consumed), refused);
+    assert_eq!(rig.event_status(early), EventStatus::Pending);
+    let step = Step::new(vec![own], vec![], vec![next()], StepEnd::Continue);
     assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
     assert_eq!(rig.event_status(own), EventStatus::Handled);
     // Another task's open wait gives this task nothing to park on.
@@ -2636,4 +2653,32 @@ fn a_park_whose_witness_wait_it_also_puts_plans_again() {
         "the peer's wait stands"
     );
     assert_eq!(rig.event_status(early), EventStatus::Pending);
+}
+
+#[test]
+fn an_ill_formed_scope_or_lease_grants_nothing() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let own = Key::Task(lease.task);
+    assert!(matches!(
+        rig.kernel.read(lease.task, &own),
+        Ok(Record::Task(_))
+    ));
+    let mut misplaced = rig.scope_record(rig.scope, None, &[rig.scope]);
+    misplaced.scope = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    rig.put(Record::Scope(misplaced));
+    assert_eq!(rig.kernel.read(lease.task, &own), Err(DENIED));
+    rig.put(Record::Scope(rig.scope_record(
+        rig.scope,
+        None,
+        &[rig.scope],
+    )));
+    let (mut task, _) = rig.task(lease.task);
+    task.lease_expires_at = None;
+    rig.put(Record::Task(task));
+    let step = Step::new(vec![], vec![], vec![], StepEnd::Continue);
+    assert_eq!(
+        rig.kernel.commit_step(&lease, step),
+        Err(KernelError::NotLeased)
+    );
 }

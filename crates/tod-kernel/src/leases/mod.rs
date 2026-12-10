@@ -53,16 +53,16 @@ impl Kernel {
         self.fenced(lease, held)
     }
 
-    /// Passes `held` on while its stored token is the lease's and a claim set its holder, and refuses a task
-    /// with no holder with `NotLeased`. Otherwise the store's fence judges the lease, so `LeaseLost` comes from
-    /// its `Fenced` result.
+    /// Passes `held` on while its stored token is the lease's and a claim set its holder and expiry, and
+    /// refuses a task with no holder, or with one lease field set alone, with `NotLeased`. Otherwise the
+    /// store's fence judges the lease, so `LeaseLost` comes from its `Fenced` result.
     pub(crate) fn fenced(
         &self,
         lease: &Lease,
         held: (Task, u64),
     ) -> Result<(Task, u64), KernelError> {
         if held.0.fencing_token == lease.token {
-            if held.0.lease_holder.is_none() {
+            if held.0.lease_holder.is_none() || !held.0.is_well_formed() {
                 return Err(KernelError::NotLeased);
             }
             return Ok(held);

@@ -70,6 +70,9 @@ impl Kernel {
             let open =
                 |(operation, _): &(Operation, Expect)| operation.state == OperationState::Intended;
             if current.as_ref().is_some_and(|stored| !open(stored)) {
+                if !self.unchanged(&[(Key::Task(task.id), Some(version))])? {
+                    return Ok(Plan::Retry);
+                }
                 return Ok(Plan::Done(id));
             }
             if task.state != TaskState::Running {
@@ -170,6 +173,10 @@ impl Kernel {
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
         if operation.task != task.id {
             return Err(KernelError::WrongTask);
+        }
+        // The mark and the outcome commit each take a store version of the operation.
+        if version.checked_add(2).is_none() {
+            return Err(KernelError::OutOfRange);
         }
         let first = match operation.state {
             OperationState::Intended => true,

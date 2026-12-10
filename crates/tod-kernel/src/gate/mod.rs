@@ -118,8 +118,8 @@ impl Kernel {
     }
 
     /// The scope records from `scope` to the root with their store versions, or `None` when a scope of the
-    /// chain is absent or the chain returns to a scope it holds. `rows` gains the key and version of each scope
-    /// the walk loaded, `None` for an absent one.
+    /// chain is absent or ill-formed, or the chain returns to a scope it holds. `rows` gains the key and
+    /// version of each scope the walk loaded, `None` for an absent one.
     pub(crate) fn scope_chain(
         &self,
         scope: ScopeId,
@@ -133,7 +133,8 @@ impl Kernel {
             let key = Key::Scope(id);
             let loaded = self.load::<Scope>(&key)?;
             rows.push((key, loaded.as_ref().map(|(_, version)| *version)));
-            let Some((record, version)) = loaded else {
+            let Some((record, version)) = loaded.filter(|(record, _)| record.is_well_formed())
+            else {
                 return Ok(None);
             };
             next = record.parent;
