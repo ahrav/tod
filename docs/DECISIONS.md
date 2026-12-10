@@ -1327,7 +1327,11 @@ corrects one sort of the burst case, before the file is sealed.
 - **The failure's time.** The step draw of the unreadable case leaves one millisecond after the good read, and
   `nightly` and `weekly` fail at that millisecond, strictly after the fixture source's good check. The fixture
   source still reads `Busy` with no failure, so a health reading that takes the compartment's newest failure
-  only when it is strictly newer than the queried cursor's good check fails.
+  only when it is strictly newer than the queried cursor's good check fails. Before the fixture source's good
+  read, while it still holds its last failure, an empty good read of `nightly` through `intake_once` leaves the
+  compartment a good check newer than that failure, and the fixture source still reads `Unreadable` with its own
+  failure's time, so a health reading that reports `Unreadable` only where the failure is newer than the
+  compartment's newest good check fails.
 - **The burst's last scan and the returned ids.** The two lists of the final scan are sorted by the delivery key
   alone, through a destructuring closure, and compared whole. `stored_new_events` requires as many returned ids
   as added events and finds each added event's id among the returned ones by equality, which holds exactly when

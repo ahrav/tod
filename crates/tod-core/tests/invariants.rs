@@ -5270,6 +5270,28 @@ mod invariant {
             }
             now = now.wrapping_add(step);
             fx.set_store_clock(at(now));
+            let call = "intake of the source nightly, an empty good read beside the failing source";
+            let outcome = intake_once(&fx, (&peer, &[peer_position]), COMMIT_BOUND, call);
+            assert_eq!(
+                (outcome.stored, outcome.duplicates, outcome.position),
+                (vec![], 0, peer_position),
+                "{run}: {call} finds no arrival"
+            );
+            let behind = Evidence {
+                state: HealthState::Unreadable,
+                position,
+                checked_at: Some(at(good)),
+                failed_at: Some(at(now - step)),
+                pending: first,
+                oldest_pending_at: Some(at(good)),
+            };
+            let what = "after a sibling's good check newer than the failure";
+            let health = health_reads(&fx, host, &fx.source, what, behind);
+            assert_eq!(
+                health.last_failure,
+                fx.cursor().last_failure,
+                "{run}: the health answer after {call} names the fixture source's own stored failure"
+            );
             let call = "intake, the good read after the failures";
             let outcome = intake_once(&fx, (&fx.source, &fx.pushed()), COMMIT_BOUND, call);
             assert_eq!(
@@ -5342,13 +5364,14 @@ mod invariant {
             let peer_failed = Evidence {
                 state: HealthState::Unreadable,
                 position: peer_position,
-                checked_at: Some(at(STORE_START_MS)),
+                checked_at: Some(at(now)),
                 failed_at: Some(at(peers_failed)),
                 pending: 1,
                 oldest_pending_at: Some(at(STORE_START_MS)),
             };
             let weekly_failed = Evidence {
                 position: weekly_position,
+                checked_at: Some(at(STORE_START_MS)),
                 ..peer_failed
             };
             health_reads(&fx, host, &peer, "for the failing peer", peer_failed);
