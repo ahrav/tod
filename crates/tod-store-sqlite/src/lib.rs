@@ -156,8 +156,12 @@ impl SqliteStore {
     /// read-only for a cause the owner bit does not show (an immutable attribute, a read-only mount) opens, since
     /// the engine opens such a file read-only, and the engine refuses the handle's first write.
     ///
-    /// Where the log holds bytes, a refusal closes without the checkpoint, so the main file and the log keep
-    /// their bytes.
+    /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
+    /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
+    /// leaves the judgment of a log's frames to the engine. A killed process can leave part of a page, under a
+    /// file-size limit or with a page larger than the kernel's write unit; such a store is repaired with the
+    /// engine's tools and opens after that. Where the log holds bytes, a refusal closes without the checkpoint,
+    /// so the main file and the log keep their bytes.
     ///
     /// # Errors
     ///
@@ -229,10 +233,11 @@ impl SqliteStore {
     /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable:
     /// a store whose log or index is read-only for a cause the owner bit does not show (an immutable attribute, a
     /// read-only mount) opens, and the engine refuses the handle's first write.
-    /// A recovery that the caller ran before adoption stands, and so does a cached schema where the caller's
-    /// authorizer ignores the reset. The journal-mode check judges
-    /// the mode the engine opened the file in: a rollback-mode file beside a non-empty log opens in
-    /// write-ahead-log mode until a close removes the log.
+    /// A recovery that the caller ran before adoption stands. The caller hands over a connection with no
+    /// authorizer of its own, as the record store's transaction unit states it: an authorizer that ignores the
+    /// schema reset keeps a schema cached in repair mode. The journal-mode check judges the mode the engine
+    /// opened the file in: a rollback-mode file beside a non-empty log opens in write-ahead-log mode until a
+    /// close removes the log.
     ///
     /// # Errors
     ///
@@ -558,9 +563,10 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
 }
 
 /// A log reads as absent on `NotFound` alone, and any other error on its metadata is refused at the check's step.
-/// A killed process leaves the main file in whole pages, so a length inside a page is damage, with or without a
-/// log beside it. Where the log is absent or empty, the main file holds every page of the store, so a length
-/// short of the page count shows a file that lost its tail; the engine counts a part page at the end as a page.
+/// The engine alone judges a log's frames, so a length inside a page is refused as damage, with or without a log
+/// beside it, also where the engine's recovery could rebuild the page from the log. Where the log is absent or
+/// empty, the main file holds every page of the store, so a length short of the page count shows a file that lost
+/// its tail; the engine counts a part page at the end as a page.
 fn check_length(connection: &Connection, main: &Path) -> Result<(), OpenError> {
     const STEP: &str = "check the store file's length";
     if main.as_os_str().is_empty() {
