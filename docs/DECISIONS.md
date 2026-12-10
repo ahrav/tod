@@ -1309,6 +1309,28 @@ them under nextest on demand. A new gate starts in observe mode and enforces lat
 from then on the default run enforces the cases. The setting needs cargo-nextest 0.9.77 or later; the build host
 runs 0.9.152.
 
+### Other sources, the placed source and the failure's time
+
+This entry extends "The intake checks keep each cursor's registration" with three checks of the I5 cases and
+corrects one sort of the burst case, before the file is sealed.
+
+- **Every other source across an intake call.** Right before each intake call, `intake_once` and
+  `intake_refused` read every other source's cursor with its store version and the source's acknowledged
+  position; right after the call they require each unchanged. A call that also rewrites another source's
+  cursor, or acknowledges another source past its stored position, fails at that call. Every intake call of
+  this part of the file goes through one of the two helpers.
+- **A failure of the placed source.** The unreadable case fails one read of `weekly`, the source with a scope
+  and a compartment of its own, through `intake_refused` and within its bound, and reads its health with its
+  own evidence. The failure stands on `weekly`'s cursor under the scope and the compartment of `weekly`'s own
+  event, apart from the fixture's, so a failure commit that copies another cursor's placement onto `weekly`
+  fails.
+- **The failure's time.** The step draw of the unreadable case leaves one millisecond after the good read, and
+  `nightly` and `weekly` fail at that millisecond, strictly after the fixture source's good check. The fixture
+  source still reads `Busy` with no failure, so a health reading that takes the compartment's newest failure
+  only when it is strictly newer than the queried cursor's good check fails.
+- **The burst's last scan.** The two lists of the final scan are sorted by the delivery key alone, through a
+  destructuring closure, and compared whole. An event id is compared for equality alone.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

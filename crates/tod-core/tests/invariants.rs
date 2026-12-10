@@ -4448,6 +4448,37 @@ mod invariant {
             cursor
         }
 
+        /// `others_kept` detects store version changes even when cursor content stays equal.
+        #[track_caller]
+        fn other_sources(fx: &Fixture, source: &SourceId) -> Vec<(Record, u64, Position)> {
+            let intake = fx.base.intake();
+            fx.rows(RecordKind::SourceCursor)
+                .into_iter()
+                .filter_map(|(record, version)| {
+                    let Record::SourceCursor(cursor) = &record else {
+                        panic!("{}: a scan of cursors read {record:?}", fx.run);
+                    };
+                    let acked = intake.acked(&cursor.source);
+                    (&cursor.source != source).then_some((record, version, acked))
+                })
+                .collect()
+        }
+
+        #[track_caller]
+        fn others_kept(
+            fx: &Fixture,
+            source: &SourceId,
+            others: &[(Record, u64, Position)],
+            call: &str,
+        ) {
+            assert_eq!(
+                other_sources(fx, source),
+                others,
+                "{}: {call} leaves every other source's cursor, its store version and its acknowledgement as they were",
+                fx.run
+            );
+        }
+
         #[track_caller]
         fn before_intake(fx: &Fixture, source: &SourceId) -> BeforeIntake {
             let cursor = cursor_of(fx, source);
@@ -4479,7 +4510,9 @@ mod invariant {
                     before.cursor.position
                 );
             };
+            let others = other_sources(fx, source);
             let outcome = run.call(call, fx.host.intake(source, max)).ok();
+            others_kept(fx, source, &others, call);
             let consumed = outcome.stored.len() + outcome.duplicates;
             let Some(&endpoint) = prefixes.get(from + consumed) else {
                 panic!(
@@ -4514,8 +4547,10 @@ mod invariant {
         fn intake_refused(fx: &Fixture, source: &SourceId, call: &str) {
             let run = fx.run;
             let before = cursor_of(fx, source);
+            let others = other_sources(fx, source);
             run.call(call, fx.host.intake(source, COMMIT_BOUND))
                 .refused(KernelError::SourceUnreadable);
+            others_kept(fx, source, &others, call);
             let after = cursor_of(fx, source);
             let mut kept = before.clone();
             kept.last_failure = after.last_failure.clone();
@@ -4939,8 +4974,8 @@ mod invariant {
                     (key, event.id, event.status, event.task)
                 })
                 .collect();
-            want.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-            scanned.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+            want.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+            scanned.sort_by(|(a, ..), (b, ..)| a.cmp(b));
             assert_eq!(
                 scanned, want,
                 "{run}: the final scan holds exactly the original bundles, by delivery key and event id, each handled under the task that bound it"
@@ -5140,17 +5175,18 @@ mod invariant {
             let failures = stream.between(3, 5);
             let first = 1 + stream.index(3);
             let second = 1 + stream.index(5);
-            // Every failed read and the good read after them fall within the bound of the last good check.
-            let step = stream.between(1, STALE_AFTER_MS / (failures + 2));
+            // Every failed read and the good read after them fall within the bound of the last good check, and
+            // at least one millisecond remains after the good read for the other sources' failed reads.
+            let step = stream.between(1, (STALE_AFTER_MS - 1) / (failures + 2));
             let skew = stream.between(1, OFFSET_MAX_MS);
             let run = Run::new(UNREADABLE, seed, "failed reads within the bound");
             let fx = Fixture::new(run, skew);
             let intake = fx.base.intake();
             // Source `nightly` shares the fixture's scope and compartment. It holds the store's oldest pending
             // event and later its own failure; health readings report each source's own evidence. Source `weekly`
-            // has its own scope and compartment, where the store records its event.
+            // has its own scope and compartment, where the store records its event and later its failure.
             let (peer, peer_position) = peer_source(&fx, "nightly", false);
-            peer_source(&fx, "weekly", true);
+            let (weekly, weekly_position) = peer_source(&fx, "weekly", true);
             let key = |batch: &str, n: usize| format!("{batch}-{n}");
             let mut position = Position::START;
             for n in 0..first {
@@ -5270,14 +5306,26 @@ mod invariant {
                 );
                 holds_bytes(&fx, event, pushed.as_bytes());
             }
+            // The one-millisecond offset places the `peer` and `weekly` failures strictly after the fixture
+            // source's good read.
+            let peers_failed = now + 1;
+            fx.set_store_clock(at(peers_failed));
             assert!(
-                now - STORE_START_MS <= STALE_AFTER_MS,
-                "{run}: the peer's failed read falls within its last good check's bound"
+                peers_failed - STORE_START_MS <= STALE_AFTER_MS,
+                "{run}: the other sources' failed reads fall within their last good checks' bound"
             );
             intake.fail_next_reads(&peer, 1);
             let call = "intake of the second source, failing";
             let rows = fx.rows(RecordKind::Event);
             intake_refused(&fx, &peer, call);
+            assert_eq!(
+                fx.rows(RecordKind::Event),
+                rows,
+                "{run}: {call} stores no event and leaves each stored event at its store version"
+            );
+            intake.fail_next_reads(&weekly, 1);
+            let call = "intake of the source weekly, failing";
+            intake_refused(&fx, &weekly, call);
             assert_eq!(
                 fx.rows(RecordKind::Event),
                 rows,
@@ -5291,17 +5339,35 @@ mod invariant {
                 pending: first + second,
                 oldest_pending_at: Some(at(good)),
             };
-            let what = "after the good read, with the second source failing";
+            let what = "after the good read, with the other sources failing";
             health_reads(&fx, host, &fx.source, what, backlog(HealthState::Busy));
             let peer_failed = Evidence {
                 state: HealthState::Unreadable,
                 position: peer_position,
                 checked_at: Some(at(STORE_START_MS)),
-                failed_at: Some(at(now)),
+                failed_at: Some(at(peers_failed)),
                 pending: 1,
                 oldest_pending_at: Some(at(STORE_START_MS)),
             };
+            let weekly_failed = Evidence {
+                position: weekly_position,
+                ..peer_failed
+            };
             health_reads(&fx, host, &peer, "for the failing peer", peer_failed);
+            let what = "for the failing source weekly";
+            let health = health_reads(&fx, host, &weekly, what, weekly_failed);
+            let stored = cursor_of(&fx, &weekly);
+            let own = fx.event_keyed("weekly-0");
+            assert_eq!(
+                ((stored.scope, stored.compartment), &health.last_failure),
+                ((own.scope, own.compartment), &stored.last_failure),
+                "{run}: the health answer for weekly names the failure stored under weekly's own scope and compartment"
+            );
+            assert_ne!(
+                (stored.scope, stored.compartment),
+                (fx.scope, fx.compartment),
+                "{run}: weekly's cursor keeps a placement apart from the fixture's"
+            );
             let bound_at = now.wrapping_add(STALE_AFTER_MS);
             fx.set_store_clock(at(bound_at));
             let what = "at the bound from the good read";
