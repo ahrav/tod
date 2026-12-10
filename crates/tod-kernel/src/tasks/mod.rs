@@ -54,8 +54,8 @@ impl Kernel {
     reason = "audit stays NotBuilt through the reference kernel and reads no parameter"
 )]
 impl Kernel {
-    /// A host verb: for the closed `task`, whether its audit is due, upheld the pass or caught it. It commits
-    /// nothing; the caller's loop chooses the tasks it audits.
+    /// `Kernel::audit` reads the audit status of the `Done` `task`: due, upheld or caught. The caller's loop
+    /// selects the tasks to audit.
     pub fn audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError> {
         Err(KernelError::NotBuilt)
     }

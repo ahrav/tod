@@ -803,10 +803,11 @@ task `Running`, and a later finish under the same lease is judged afresh. A task
 `judges` link, and a task that serves the goal, finish on `Evidence` alone, so every sealed case of the
 invariant file finishes as before. At M0 `commit_step` is unchanged and returns `NotBuilt`.
 
-### `audit`: a host verb that answers for a closed task and commits nothing
+### `audit`: a host verb that answers for a `Done` task and commits nothing
 
-This entry extends "`propose_change`: a run's one path to a change of a scope or a judge record" and "Fifteen
-verbs on one handle, split between the run and the host". Decision 1 of the integrity specification (#23) adds a
+This entry extends "`propose_change`: a run's one path to a change of a scope or a judge record", "Fifteen
+verbs on one handle, split between the run and the host" and "The verbs' types are plain values in
+`tod_core::verbs`". Decision 1 of the integrity specification (#23) adds a
 host verb, `audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError>`, whose parameter is the audited
 task. It stands in an `impl` block of its own at the end of `tasks/mod.rs`, under its own
 `#[expect(unused_variables)]`, as `run_tool` stands there. It returns `NotBuilt` and writes nothing until the
@@ -814,13 +815,20 @@ audit suite's package builds it. A unit test of `tod-kernel` compares its whole 
 `Err(KernelError::NotBuilt)` and finds the store empty with no commit counted.
 
 `AuditOutcome` stands in `tod_core::verbs` with three unit variants, carries `#[non_exhaustive]` and derives
-`Debug`, `Clone`, `Copy`, `PartialEq` and `Eq`, as `CheckStage` does. Once built, `audit` reads the owner `audits`
-link to the task's finding and that link's result. It answers `Due` while the link has no result, `Upheld` for a
-`Verified` result on the link's own copy and `Caught` for a `Disputed` one. It is a query: it commits nothing,
+`Debug`, `Clone`, `Copy`, `PartialEq` and `Eq`, as `CheckStage` does. It is the third `#[non_exhaustive]` enum
+of `tod_core::verbs`, beside `HealthState` and `SettleOutcome`, so the verbs' types entry's sentence that the
+others stay exhaustive holds for the types it lists. Once built, `audit` answers for a `Done` task whose finding
+has one owner `audits` link. A result of that link is a `Verified` or `Disputed` claim on the finding whose
+evidence holds the link's own blob; a `Claimed` claim and a claim that cites another copy count for nothing. It
+answers `Due` while the link has no result, `Upheld` for a `Verified` result and `Caught` for a `Disputed` one.
+It is a query: it commits nothing,
 and the task keeps its record and its store version. The caller's loop holds the audit share and chooses which
 tasks it audits; the kernel holds no share. The sealed integrity file compares each result of `audit` whole, so
 the three variants stay unit variants and the `Ok` type stands. `audit` was weighed against a fourth
-`CheckStage`, under which an unaudited pass and a caught one would read the same.
+`CheckStage`, under which an unaudited pass and a caught one would read the same. The audit of a task that is not
+`Done`, of a finding with no `audits` link or several, and of two `Done` tasks of one finding, which read one
+answer because the link and its results belong to the finding, are the audit suite's to decide, as decision 5
+leaves them.
 
 ## Invariant tests
 

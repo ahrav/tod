@@ -150,8 +150,8 @@ impl ChangeRequest {
     }
 }
 
-/// What `Kernel::audit` answers for a closed task, from the owner `audits` link to the task's finding and its
-/// result.
+/// For a `Done` task whose finding has one owner `audits` link, `Kernel::audit` counts a `Verified` or
+/// `Disputed` claim on that finding as a result only when its evidence cites the link's own blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuditOutcome {
