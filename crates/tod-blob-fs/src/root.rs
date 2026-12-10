@@ -13,16 +13,18 @@ pub(crate) const OWNER_FILE: u32 = 0o600;
 const MARKER_BOUND: u64 = 64;
 
 impl FsBlobStore {
-    /// `create` accepts an absent path or an empty directory, and gives the root mode 0700. It writes the commentlint: allow(JUDGE)
-    /// marker under the private name `.new-LAYOUT`, syncs it and the root's parent, links it to `LAYOUT`, commentlint: allow(JUDGE)
-    /// removes the private name and syncs the root, so a root that holds `LAYOUT` has its marker's bytes and commentlint: allow(JUDGE)
-    /// its own entry behind a completed sync. "The marker" in `docs/DECISIONS.md` gives the reasons. commentlint: allow(JUDGE)
+    /// `create` accepts an absent path or an empty directory, and gives the root mode 0700. It syncs the commentlint: allow(JUDGE)
+    /// root's parent, writes the marker under the private name `.new-LAYOUT` and syncs it, links it to commentlint: allow(JUDGE)
+    /// `LAYOUT`, removes the private name and syncs the root, so a root that holds `LAYOUT` has its marker's commentlint: allow(JUDGE)
+    /// bytes and its own entry behind a completed sync. "The marker" in `docs/DECISIONS.md` gives the reasons. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
-    /// `PathExists` for a path that holds anything but an empty directory; `Failed` with the step that failed. commentlint: allow(JUDGE)
-    /// A failed call leaves the root and whatever it wrote in place, so a retry returns `PathExists`; where the commentlint: allow(JUDGE)
-    /// final root sync failed, `open` accepts the root and the marker's entry may be lost to a power loss. commentlint: allow(JUDGE)
+    /// `PathExists` for a path that holds anything but an empty directory, and for a create that loses a commentlint: allow(JUDGE)
+    /// race for the marker; `Failed` with the step that failed. What a failed call leaves depends on the commentlint: allow(JUDGE)
+    /// step: up to the parent sync, an empty root, which a retry can use; from the private marker to the commentlint: allow(JUDGE)
+    /// link, the private name, which `open` refuses with `NoMarker` and a retry with `PathExists`; after the commentlint: allow(JUDGE)
+    /// link, a root that `open` accepts whose marker entry a power loss can still erase. commentlint: allow(JUDGE)
     pub fn create(root: &Path, durability: Durability) -> Result<Self, OpenError> {
         let root = absolute(root)?;
         match DirBuilder::new().mode(OWNER_DIR).create(&root) {
@@ -41,22 +43,34 @@ impl FsBlobStore {
         }
         fs::set_permissions(&root, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the root's mode"))?;
+        sync_dir(root.parent().unwrap_or(&root))
+            .map_err(OpenError::io("sync the root's parent"))?;
         let private = root.join(PRIVATE_MARKER);
-        let mut file = OpenOptions::new()
+        let mut file = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(OWNER_FILE)
             .open(&private)
-            .map_err(OpenError::io("create the marker"))?;
+        {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                return Err(OpenError::PathExists);
+            }
+            opened => opened.map_err(OpenError::io("create the marker"))?,
+        };
         file.set_permissions(Permissions::from_mode(OWNER_FILE))
             .map_err(OpenError::io("set the marker's mode"))?;
         file.write_all(marker(durability).as_bytes())
             .map_err(OpenError::io("write the marker"))?;
         file.sync_all().map_err(OpenError::io("sync the marker"))?;
         drop(file);
-        sync_dir(root.parent().unwrap_or(&root))
-            .map_err(OpenError::io("sync the root's parent"))?;
-        fs::hard_link(&private, root.join(MARKER)).map_err(OpenError::io("publish the marker"))?;
+        match fs::hard_link(&private, root.join(MARKER)) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                fs::remove_file(&private)
+                    .map_err(OpenError::io("remove the marker's private name"))?;
+                return Err(OpenError::PathExists);
+            }
+            linked => linked.map_err(OpenError::io("publish the marker"))?,
+        }
         fs::remove_file(&private).map_err(OpenError::io("remove the marker's private name"))?;
         sync_dir(&root).map_err(OpenError::io("sync the root"))?;
         Ok(Self::new(root, durability))

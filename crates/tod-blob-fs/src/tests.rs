@@ -25,11 +25,19 @@ fn compartment(draw: u128) -> CompartmentId {
     )
 }
 
-fn synchronous(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
+fn pragma(store: &FsBlobStore, compartment: CompartmentId, name: &str) -> i64 {
     store.lock().open[&compartment]
         .connection
-        .query_row("PRAGMA synchronous", [], |row| row.get(0))
-        .expect("read the handle's synchronous setting")
+        .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+        .expect("read a setting of the handle's connection")
+}
+
+fn synchronous(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
+    pragma(store, compartment, "synchronous")
+}
+
+fn busy_timeout(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
+    pragma(store, compartment, "busy_timeout")
 }
 
 #[test]
@@ -87,7 +95,14 @@ fn adopt_refuses_a_compartment_the_handle_holds_open() {
         Ok(Some(b"y".to_vec()))
     );
     let again = open_file(&store.path(lazy)).expect("open the file");
-    assert_eq!(store.adopt(lazy, again), Err(OpenError::AlreadyOpen));
+    again
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("begin a transaction");
+    assert_eq!(
+        store.adopt(lazy, again),
+        Err(OpenError::AlreadyOpen),
+        "AlreadyOpen comes before InTransaction"
+    );
     let first = open_file(&store.path(adopted)).expect("open the file");
     store
         .adopt(adopted, first)
@@ -123,6 +138,21 @@ fn adopt_refuses_a_connection_it_cannot_own() {
         store.adopt(at, connection)
     };
     assert_eq!(refused("BEGIN IMMEDIATE"), Err(OpenError::InTransaction));
+    let active = open_file(&path).expect("open the file");
+    {
+        let mut statement = active
+            .prepare("SELECT id FROM blob")
+            .expect("prepare a read");
+        let mut rows = statement.query([]).expect("start the read");
+        assert!(rows.next().expect("step the read").is_some());
+        std::mem::forget(rows);
+        std::mem::forget(statement);
+    }
+    assert_eq!(
+        store.adopt(at, active),
+        Err(OpenError::InTransaction),
+        "a connection with an active statement"
+    );
     assert_eq!(
         refused("PRAGMA query_only = 1"),
         Err(OpenError::Unsupported {
@@ -168,6 +198,11 @@ fn a_payload_over_the_length_limit_is_refused() {
         None,
         "an oversized payload quarantines nothing"
     );
+    assert_eq!(
+        open(&root).get(at, &ContentHash::of(&large)),
+        Ok(None),
+        "an unrestricted handle finds no row"
+    );
     assert_eq!(store.put(at, b"after"), Ok(ContentHash::of(b"after")));
     drop(store);
     fs::remove_dir_all(&dir).expect("remove the test's directory");
@@ -205,10 +240,7 @@ fn adopt_refuses_the_same_compartment_under_another_root() {
     assert_eq!(store.adopt(at, aliased), Err(OpenError::OtherFile));
     fs::remove_file(&alias).expect("remove the alias");
     let memory = rusqlite::Connection::open_in_memory().expect("open a memory database");
-    assert!(matches!(
-        store.adopt(at, memory),
-        Err(OpenError::OtherFile | OpenError::Unsupported { .. })
-    ));
+    assert_eq!(store.adopt(at, memory), Err(OpenError::OtherFile));
     assert_eq!(store.put(at, b"c"), Ok(ContentHash::of(b"c")));
     drop(store);
     assert_eq!(
@@ -221,62 +253,6 @@ fn adopt_refuses_the_same_compartment_under_another_root() {
         Ok(Some(b"b".to_vec()))
     );
     fs::remove_dir_all(&dir).expect("remove the test's directory");
-}
-
-fn ignoring(
-    connection: &mut rusqlite::Connection,
-    armed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    rollback: bool,
-) {
-    use rusqlite::hooks::{AuthAction, Authorization, TransactionOperation};
-    let armed = std::sync::Arc::clone(armed);
-    connection
-        .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
-            let ignored = match context.action {
-                AuthAction::Transaction { operation } => {
-                    operation == TransactionOperation::Unknown
-                        || (rollback && operation == TransactionOperation::Rollback)
-                }
-                _ => false,
-            };
-            if ignored && armed.load(std::sync::atomic::Ordering::SeqCst) {
-                Authorization::Ignore
-            } else {
-                Authorization::Allow
-            }
-        }))
-        .expect("install the authorizer");
-}
-
-#[test]
-fn a_commit_the_engine_skips_is_no_success() {
-    for rollback in [false, true] {
-        let at = compartment(8);
-        let (dir, root) = stored(&format!("a_skipped_commit_{rollback}"), at, b"warm");
-        let store = open(&root);
-        let mut connection = open_file(&store.path(at)).expect("open the file");
-        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        ignoring(&mut connection, &armed, rollback);
-        store.adopt(at, connection).expect("adopt the connection");
-        armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        let error = store
-            .put(at, b"staged")
-            .expect_err("a skipped commit fails");
-        assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
-        let fault = store.fault().expect("the handle is quarantined");
-        assert_eq!(fault.step, "commit the payload", "{fault}");
-        assert_eq!(store.get(at, &ContentHash::of(b"staged")), Ok(None));
-        let other = open(&root);
-        assert_eq!(other.put(at, b"peer"), Ok(ContentHash::of(b"peer")));
-        assert_eq!(other.get(at, &ContentHash::of(b"staged")), Ok(None));
-        assert_eq!(
-            store.get(at, &ContentHash::of(b"peer")),
-            Ok(Some(b"peer".to_vec()))
-        );
-        drop((store, other));
-        assert_eq!(open(&root).get(at, &ContentHash::of(b"staged")), Ok(None));
-        fs::remove_dir_all(&dir).expect("remove the test's directory");
-    }
 }
 
 #[test]
@@ -302,52 +278,15 @@ fn adopt_turns_off_uncommitted_reads_on_a_shared_cache() {
     )
     .expect("stage the peer's row");
     assert_ne!(store.get(at, &hash), Ok(Some(b"uncommitted".to_vec())));
-    assert_ne!(store.put(at, b"uncommitted"), Ok(hash));
+    assert_eq!(store.fault(), None, "a locked read quarantines nothing");
+    let locked = store
+        .put(at, b"uncommitted")
+        .expect_err("the peer's row is uncommitted");
+    assert_eq!(locked.kind(), PortErrorKind::Unavailable, "{locked}");
+    assert_eq!(store.fault(), None, "a locked probe quarantines nothing");
     peer.execute_batch("ROLLBACK").expect("roll back the peer");
     drop((store, peer));
     assert_eq!(open(&root).get(at, &hash), Ok(None));
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
-}
-
-#[test]
-fn a_refused_connection_closes_at_the_markers_level() {
-    use rusqlite::hooks::{AuthAction, Authorization};
-    use std::sync::{Arc, Mutex};
-    let at = compartment(10);
-    let (dir, root) = stored("a_refused_connection_closes_at_the_markers_level", at, b"w");
-    let store = open(&root);
-    for setup in [
-        "PRAGMA synchronous = OFF; BEGIN IMMEDIATE;",
-        "PRAGMA synchronous = OFF; CREATE TEMP TABLE t (x);",
-    ] {
-        let mut connection = open_file(&store.path(at)).expect("open the file");
-        connection
-            .execute_batch(setup)
-            .expect("prepare the connection");
-        let pragmas = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&pragmas);
-        connection
-            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
-                if let AuthAction::Pragma {
-                    pragma_name,
-                    pragma_value,
-                } = context.action
-                {
-                    seen.lock()
-                        .expect("the log's lock")
-                        .push(format!("{pragma_name}={}", pragma_value.unwrap_or("")));
-                }
-                Authorization::Allow
-            }))
-            .expect("install the authorizer");
-        assert!(store.adopt(at, connection).is_err(), "{setup}");
-        let pragmas = pragmas.lock().expect("the log's lock");
-        assert!(
-            pragmas.iter().any(|pragma| pragma == "synchronous=2"),
-            "{setup}: {pragmas:?}"
-        );
-    }
-    drop(store);
     fs::remove_dir_all(&dir).expect("remove the test's directory");
 }
 
@@ -401,36 +340,45 @@ fn adopt_refuses_attached_databases_and_exclusive_locking() {
 }
 
 #[test]
-fn the_first_put_syncs_the_compartments_log() {
-    let at = compartment(12);
-    let (dir, root) = stored("the_first_put_syncs_the_compartments_log", at, b"w");
-    let store = open(&root);
-    assert_eq!(
-        store.get(at, &ContentHash::of(b"w")),
-        Ok(Some(b"w".to_vec()))
-    );
-    let log = crate::file::sidecar(&store.path(at), "-wal");
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).expect("set 0000 on the log");
-    let error = store.put(at, b"w").expect_err("the log cannot be synced");
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("set 0600 on the log");
-    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
-    let fault = store
-        .fault()
-        .expect("a failed log sync quarantines the handle");
-    assert_eq!(fault.step, "sync the compartment's log", "{fault}");
-    assert_eq!(
-        store.get(at, &ContentHash::of(b"w")),
-        Ok(Some(b"w".to_vec()))
-    );
-    drop(store);
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
-}
-
-fn busy_timeout(store: &FsBlobStore, at: CompartmentId) -> i64 {
-    store.lock().open[&at]
-        .connection
-        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
-        .expect("read the busy timeout")
+fn the_first_put_syncs_the_compartments_log_under_full_alone() {
+    for durability in [Durability::Full, Durability::NoSync] {
+        let at = compartment(12);
+        let dir = fresh(&format!("the_first_put_syncs_the_log_{durability:?}"));
+        let root = dir.join("root");
+        let created = FsBlobStore::create(&root, durability).expect("create a store");
+        assert_eq!(created.put(at, b"w"), Ok(ContentHash::of(b"w")));
+        drop(created);
+        let store = open(&root);
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"w")),
+            Ok(Some(b"w".to_vec()))
+        );
+        let log = crate::file::sidecar(&store.path(at), "-wal");
+        let aside = dir.join("log-aside");
+        fs::rename(&log, &aside).expect("move the log's name aside");
+        std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
+        let put = store.put(at, b"w");
+        fs::remove_file(&log).expect("remove the link");
+        fs::rename(&aside, &log).expect("restore the log's name");
+        if durability == Durability::Full {
+            let error = put.expect_err("a device refuses the sync");
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+            let fault = store
+                .fault()
+                .expect("a failed log sync quarantines the handle");
+            assert_eq!(fault.step, "sync the compartment's log", "{fault}");
+            assert_eq!(fault.code, 22, "{fault}");
+        } else {
+            assert_eq!(put, Ok(ContentHash::of(b"w")), "NoSync runs no log sync");
+            assert_eq!(store.fault(), None);
+        }
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"w")),
+            Ok(Some(b"w".to_vec()))
+        );
+        drop(store);
+        fs::remove_dir_all(&dir).expect("remove the test's directory");
+    }
 }
 
 #[test]
@@ -614,34 +562,19 @@ fn a_file_the_engine_opens_read_only_is_refused() {
         );
     }
     assert_eq!(store.fault(), None);
+    for suffix in ["-wal", "-shm"] {
+        assert!(
+            !crate::file::sidecar(&path, suffix).exists(),
+            "the refusal leaves no {suffix} file"
+        );
+    }
     drop(store);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
-    fs::remove_dir_all(&dir).expect("remove the test's directory");
-}
-
-#[test]
-fn a_relative_root_reaches_the_engine_as_a_path() {
-    let name = "file:tod-blob-fs-relative%79";
-    let relative = PathBuf::from(name);
-    if relative.exists() {
-        fs::remove_dir_all(&relative).expect("remove the last run's root");
-    }
-    let at = compartment(19);
-    let store = FsBlobStore::create(&relative, Durability::Full).expect("create a relative root");
-    assert_eq!(store.put(at, b"rel"), Ok(ContentHash::of(b"rel")));
-    drop(store);
-    let absolute = std::path::absolute(&relative).expect("resolve the root");
-    assert!(
-        absolute.join(crate::hex(at) + ".db").is_file(),
-        "the file stands under the root"
-    );
-    let store = FsBlobStore::open(&relative).expect("open the relative root");
     assert_eq!(
-        store.get(at, &ContentHash::of(b"rel")),
-        Ok(Some(b"rel".to_vec()))
+        open(&root).get(at, &ContentHash::of(b"r")),
+        Ok(Some(b"r".to_vec()))
     );
-    drop(store);
-    fs::remove_dir_all(&relative).expect("remove the relative root");
+    fs::remove_dir_all(&dir).expect("remove the test's directory");
 }
 
 #[test]
@@ -664,18 +597,44 @@ fn a_built_file_holds_the_tickets_layout() {
         .expect("read the journal mode");
     assert_eq!(mode, "wal");
     let mut statement = connection
-        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")
         .expect("prepare the schema read");
-    let tables: Vec<(String, String)> = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .expect("read the tables")
+    type Row = (String, String, String, Option<String>);
+    let rows: Vec<Row> = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("read the schema")
         .collect::<Result<_, _>>()
-        .expect("read every table");
+        .expect("read every schema row");
+    let row = |kind: &str, name: &str, table: &str, sql: Option<&str>| -> Row {
+        (
+            kind.to_owned(),
+            name.to_owned(),
+            table.to_owned(),
+            sql.map(str::to_owned),
+        )
+    };
     assert_eq!(
-        tables,
+        rows,
         [
-            ("blob".to_owned(), "CREATE TABLE blob (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32), data BLOB NOT NULL) STRICT".to_owned()),
-            ("meta".to_owned(), "CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment BLOB NOT NULL CHECK (length(compartment) = 16)) STRICT".to_owned()),
+            row("index", "sqlite_autoindex_blob_1", "blob", None),
+            row(
+                "table",
+                "blob",
+                "blob",
+                Some(
+                    "CREATE TABLE blob (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32), data BLOB NOT NULL) STRICT"
+                )
+            ),
+            row(
+                "table",
+                "meta",
+                "meta",
+                Some(
+                    "CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment BLOB NOT NULL CHECK (length(compartment) = 16)) STRICT"
+                )
+            ),
         ]
     );
     let meta: Vec<u8> = connection
@@ -686,5 +645,108 @@ fn a_built_file_holds_the_tickets_layout() {
     assert_eq!(meta, at.scope().to_bytes());
     drop(statement);
     drop(connection);
+    fs::remove_dir_all(&dir).expect("remove the test's directory");
+}
+
+fn rewrite_meta(path: &std::path::Path, sql: &str) {
+    let connection = rusqlite::Connection::open(path).expect("open the file for the fixture");
+    connection
+        .execute_batch("PRAGMA writable_schema = ON")
+        .expect("allow schema edits");
+    connection
+        .execute(
+            "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'meta'",
+            [sql],
+        )
+        .expect("rewrite the meta table's text");
+}
+
+#[test]
+fn a_null_meta_compartment_is_refused() {
+    const LOOSE: &str = "CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment)";
+    let strict = crate::file::LAYOUT
+        .lines()
+        .nth(1)
+        .expect("the meta table's text");
+    let strict = strict
+        .strip_suffix(';')
+        .expect("a statement ends with a semicolon");
+    let (at, other) = (compartment(21), compartment(22));
+    let (dir, root) = stored("a_null_meta_compartment_is_refused", at, b"m");
+    assert_eq!(open(&root).put(other, b"o"), Ok(ContentHash::of(b"o")));
+    let path = open(&root).path(at);
+    rewrite_meta(&path, LOOSE);
+    rusqlite::Connection::open(&path)
+        .expect("open the loosened file")
+        .execute_batch("UPDATE meta SET compartment = NULL")
+        .expect("plant a NULL compartment");
+    rewrite_meta(&path, strict);
+    let store = open(&root);
+    let connection = open_file(&path).expect("open the file");
+    assert_eq!(store.adopt(at, connection), Err(OpenError::Meta));
+    for refused in [
+        store.get(at, &ContentHash::of(b"m")).map(|_| ()),
+        store.put(at, b"n").map(|_| ()),
+    ] {
+        let refused = refused.expect_err("a NULL compartment is refused");
+        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+        assert!(refused.detail().contains("Meta"), "{refused}");
+    }
+    assert_eq!(store.fault(), None);
+    assert_eq!(
+        store.get(other, &ContentHash::of(b"o")),
+        Ok(Some(b"o".to_vec()))
+    );
+    drop(store);
+    fs::remove_dir_all(&dir).expect("remove the test's directory");
+}
+
+#[test]
+fn adopt_refuses_a_connection_whose_file_moved() {
+    let at = compartment(23);
+    let (dir, root) = stored("adopt_refuses_a_connection_whose_file_moved", at, b"old");
+    let stale = open_file(&open(&root).path(at)).expect("open the old file");
+    fs::rename(&root, dir.join("away")).expect("move the old root away");
+    assert_eq!(
+        FsBlobStore::create(&root, Durability::Full)
+            .expect("create a new root at the same path")
+            .put(at, b"new"),
+        Ok(ContentHash::of(b"new"))
+    );
+    let store = open(&root);
+    assert_eq!(store.adopt(at, stale), Err(OpenError::OtherFile));
+    drop(store);
+    let fresh = open(&root);
+    assert_eq!(
+        fresh.get(at, &ContentHash::of(b"new")),
+        Ok(Some(b"new".to_vec()))
+    );
+    assert_eq!(fresh.get(at, &ContentHash::of(b"old")), Ok(None));
+    drop(fresh);
+    fs::remove_dir_all(&dir).expect("remove the test's directory");
+}
+
+#[test]
+fn adopt_accepts_its_file_under_a_root_whose_name_is_no_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let at = compartment(24);
+    let dir = fresh("adopt_accepts_a_root_whose_name_is_no_utf8");
+    let root = dir.join(std::ffi::OsStr::from_bytes(b"root-\xff"));
+    assert_eq!(
+        FsBlobStore::create(&root, Durability::Full)
+            .expect("create a store")
+            .put(at, b"u"),
+        Ok(ContentHash::of(b"u"))
+    );
+    let store = open(&root);
+    let connection = open_file(&store.path(at)).expect("open the file");
+    store
+        .adopt(at, connection)
+        .expect("the compartment's own file adopts");
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"u")),
+        Ok(Some(b"u".to_vec()))
+    );
+    drop(store);
     fs::remove_dir_all(&dir).expect("remove the test's directory");
 }

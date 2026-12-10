@@ -55,7 +55,7 @@ pub enum OpenError {
     PathExists,
     /// `open` requires a directory at the root path.
     NotDirectory,
-    /// The root, the marker or a compartment's file has a group or other mode bit.
+    /// The root, the marker, a compartment's file or an engine file beside it has a group or other mode bit. commentlint: allow(JUDGE)
     ModeBits,
     /// `open` requires the marker `LAYOUT` in the root.
     NoMarker,
@@ -69,8 +69,8 @@ pub enum OpenError {
     NotRegularFile,
     /// The engine reads the file as damaged or as no database; `code` is the engine's extended result code.
     Damaged { code: i32 },
-    /// The file's application id must be the blob store's `0x546F6442`; `found` is 0 for a file that holds
-    /// none.
+    /// The file's application id must be the blob store's `0x546F6442`; `found` is 0 for a file that holds commentlint: allow(JUDGE)
+    /// none, a file of 0 or 1 bytes included. commentlint: allow(JUDGE)
     ApplicationId { found: i64 },
     /// The file's `user_version` is 0 or negative.
     NoLayout,

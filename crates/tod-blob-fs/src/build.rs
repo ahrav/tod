@@ -9,7 +9,7 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::records::CompartmentId;
 
 use crate::error::{Failure, Fault};
-use crate::file::{APPLICATION_ID, LAYOUT, open_file, sidecar};
+use crate::file::{APPLICATION_ID, LAYOUT, open_file, orphaned, sidecar};
 use crate::root::OWNER_FILE;
 use crate::{FsBlobStore, hex};
 
@@ -28,7 +28,15 @@ impl FsBlobStore {
                 .mode(OWNER_FILE)
                 .open(&private)
             {
-                Ok(file) => break (private, file),
+                Ok(file) => match orphaned(&private) {
+                    Ok(false) => break (private, file),
+                    Ok(true) => fs::remove_file(&private)
+                        .map_err(|error| Fault::io("remove the private name", &error).usable())?,
+                    Err(error) => {
+                        let _ = fs::remove_file(&private);
+                        return Err(Fault::io("read a private file's metadata", &error).usable());
+                    }
+                },
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(Fault::io("create a private file", &error).usable()),
             }

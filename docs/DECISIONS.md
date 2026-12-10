@@ -804,9 +804,10 @@ sweep of leftover private files, no compression and no erasure; each waits for e
 ### The marker
 
 `create(root, durability)` accepts an absent path or an empty directory. It makes the root with mode 0700, or
-sets that mode on the empty directory it was given, creates the marker new under the private name `.new-LAYOUT`
-with mode 0600, writes it whole and syncs it, syncs the root's parent, publishes the marker by a hard link to
-`LAYOUT`, removes the private name and syncs the root. This replaces the order "creates the marker `LAYOUT`,
+sets that mode on the empty directory it was given, syncs the root's parent, creates the marker new under the
+private name `.new-LAYOUT` with mode 0600, writes it whole and syncs it, publishes the marker by a hard link to
+`LAYOUT`, removes the private name and syncs the root. The review panel's second round moved the parent sync
+ahead of the private marker, so a create that fails there leaves an empty root that a retry uses. This replaces the order "creates the marker `LAYOUT`,
 syncs it, then syncs the root and, where it made the root, the root's parent", for two reasons the review panel's
 first round found. In that order `open` accepted a root whose create failed at a later sync, and of two creates
 that overlap on one path the one that won the marker could be the one that did not make the directory and so
@@ -814,9 +815,11 @@ skipped the parent sync. Now a root that holds `LAYOUT` has the marker's bytes a
 completed syncs, whichever caller made the directory; the entry `LAYOUT` itself rests on the root sync of
 `create` and, for an opener that reads it first, on the root sync before each handle's first put into a
 compartment. The parent is synced on every call, so `create` on an empty directory under a parent the caller
-cannot open fails at "sync the root's parent". A create killed or failed before the link leaves the private
-name: `open` refuses that root with `NoMarker` and `create` with `PathExists`, and the root is removed by hand.
-A failed call never removes what it wrote. The marker is four
+cannot open fails at "sync the root's parent". A create killed or failed between the private marker and the
+link leaves the private name: `open` refuses that root with `NoMarker` and `create` with `PathExists`, and the
+root is cleared by hand once no creator uses it; after the link, `open` accepts the root. A create that loses
+the race for the marker, at the private name or at the link, returns `PathExists` and removes the private name
+it made, if any; every other failed call leaves what it wrote. The marker is four
 lines, each ended by a newline: `tod-blob-fs`, `layout 1`, `hash blake3` and `durability full` or
 `durability nosync`. `open(root)` never creates: it refuses, with one `OpenError` variant each and in this
 order, a root that is absent or no directory (`NotDirectory`), a group or other mode bit on the root
@@ -839,10 +842,12 @@ order:
 
 1. It creates a new private name `.new-<pid>-<counter>.db` in the root with mode 0600, the counter counting
    from 0 in each process. A private name that exists is never opened or reused: the builder takes the next
-   counter, so a leftover of a killed building stays as it was.
+   counter, so a leftover of a killed building stays as it was. A name whose log, index or journal name holds
+   any entry counts as taken too: the builder removes the name it just made and takes the next counter, since
+   the engine would delete or truncate those files beside an empty database.
 2. Through the engine, opened without its create flag, it sets the page size to 1,024 and then the
    write-ahead log (the reverse order gives 4,096-byte pages), stepping that statement to its end so an
-   error from writing the log's header reaches the building, then runs one transaction that sets the
+   error from writing the database header the switch commits reaches the building, then runs one transaction that sets the
    application id, makes both tables, inserts the `meta` row with the compartment's 16 bytes and sets
    `user_version` 1. It runs a full checkpoint and requires it to copy every frame, so a failed sync inside
    the checkpoint reaches the building with its extended code, and closes the connection.
@@ -876,31 +881,46 @@ sync), return `Unavailable` and quarantine the handle.
 installs it as the compartment's connection; the lazy open is an engine open without the create flag, with a
 busy timeout of 5 seconds, followed by the same checks. The checks follow decision 3 of the package 1 specification (see "`create` apart from `open`; the check order;
 one reason for a damaged file"), in its order, with a `meta` row that names this compartment as the last: before the engine opens the file, by the lazy
-open, a path or an engine file beside it (the log, its shared-memory index, a rollback journal) that holds no
-regular file (`NotRegularFile`), a group or other mode bit on any of them (`ModeBits`), a file of 0 or 1 bytes
-(`ApplicationId { found: 0 }`), a rollback journal and an engine file without its owner's write bit (both
-`Unsupported`), as the record store's `open` checks its engine files; then a file the engine reads as damaged or as no database (`Damaged`), a foreign or absent application
+open, engine files beside no file (`Unsupported`, for `put` and `get` alike, after a second look at the file's
+name so a builder that published it meanwhile is found), a path or an engine file beside it (the log, its
+shared-memory index, a rollback journal) that holds no regular file (`NotRegularFile`), a group or other mode
+bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a rollback journal, a
+file or engine file without its owner's write bit, and a log or index with a second hard link (each
+`Unsupported`), as the record store's `open` checks its engine files; the compartment's file may have a second
+link, which a builder killed between steps 5 and 6 leaves. Then a file the engine reads as damaged or as no database (`Damaged`), a foreign or absent application
 id, no layout (`user_version` 0 or negative), a layout above 1, a journal mode other than the write-ahead log,
 a schema that differs from the layout's, and a `meta` row that is missing or names another compartment
 (`Meta`), so a file copied under another compartment's name is refused. The first check reads the schema table
 in `(type, name)` order, which reads every row, so damage anywhere in it is `Damaged` before any other reason;
 it keeps at most one row more than a scratch build of the layout holds, and a cell longer than 1,024 bytes
-counts as a mismatch with no copy of its text. The checks run in one read transaction, which must start, and
-write nothing. `adopt` refuses, in this order, a compartment the handle already holds open (`AlreadyOpen`) and
-a connection inside a transaction or with an active statement (`InTransaction`); it then sets `synchronous` from
-the marker and `read_uncommitted` to 0 and reads both back, so a refused connection closes at the marker's level
-and a connection on a shared cache reads no other connection's uncommitted row; then it refuses, each as
+counts as a mismatch with no copy of its text; the bound limits the adapter's copy, and the engine itself loads
+the whole catalog at the first statement that needs the schema. The `meta` check requires exactly one row. The checks run in one read transaction, which must start, and
+write nothing. `adopt` first turns off the connection's checkpoint on close through the engine's connection
+configuration, which no authorizer can block, and restores the caller's setting only once every check passed,
+so a refused connection, which `adopt` drops, leaves its log as it was whatever its synchronous level. This
+replaces the rollback and level raise of the review panel's first round, which an authorizer could turn into no
+operation. It then refuses, in this order, a compartment the handle already holds open (`AlreadyOpen`), a
+connection inside a transaction or with an active statement (`InTransaction`), and a connection whose main
+database is a file other than the compartment's file under this root (`OtherFile`): the name the engine holds,
+read as bytes, is compared by the resolved directory and the file name, so another root's file and a second
+hard link are refused, and the engine's moved-file check refuses a connection whose file name now names
+another file. These run before any setting, so a refused connection on another root's file keeps its pager's
+settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a
+connection on a shared cache reads no other connection's uncommitted row; then it refuses, each as
 `Unsupported` with the check's name, a setting read back other than it was set, a read-only or `query_only`
-connection, an attached database, a main locking mode other than normal, and a connection whose `temp` schema
-holds an object, since the fixed statement texts name `blob` without a schema and a `temp` table or trigger
-would take their writes; then a connection whose main database is a file other than the compartment's file
-under this root, compared by the resolved directory and the file name, so another root's file and a second
-hard link are refused (`OtherFile`); and a connection that the read transaction of the checks leaves inside a
-transaction. A refused connection inside a transaction is rolled back and set to the marker's level, both
-unchecked, before it is dropped. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
+connection, an attached database (any answer for the third schema slot but "no such slot"), a main locking mode
+other than normal, and a connection whose `temp` schema holds an object, since the fixed statement texts name
+`blob` without a schema and a `temp` table or trigger would take their writes; and a check transaction that does
+not start or does not end. The caller of `adopt` opens the connection on a private cache and the engine's
+default file system, finalizes its statements, and runs the lazy open's name checks itself; `adopt` states
+these duties, because a peer on a shared cache can lower the pager's level later, a file system that holds the
+file locked reads as locking mode normal, and an unfinalized statement keeps a closed connection's transaction
+alive. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
 settings of the connection it is given. Through `put` and `get` the same refusal is a `PortError` of kind
 `Refused`, whose detail holds the reason's name, for that compartment alone; a `Failed` step there is
-`Unavailable`. The record store reports these connection refusals as a `Failed` step; the blob store gives
+`Unavailable`. The engine creates a compartment's log and index under the process's umask and then sets their
+modes, so the umask keeps the owner's write bit, or the lazy open of a peer can meet a log without it in that
+moment and refuse the compartment. The record store reports these connection refusals as a `Failed` step; the blob store gives
 them a variant of their own because through the port a refusal of one compartment's file is `Refused`, and a
 refusal that a retry cannot cure belongs there. Measured on the compiled-in SQLite 3.54.1 with
 1,024-byte pages: a file of 0 bytes reads as an absent application id; random bytes, and a compartment file cut
@@ -919,7 +939,9 @@ SELECT data = ?2 FROM blob WHERE hash = ?1;
 
 An equal row is a repeat: the put takes no write lock, writes nothing and returns the hash. A probe that reads
 NULL, from a cell of another type, counts as unequal. A missing or unequal row is written by one upsert inside
-one `BEGIN IMMEDIATE` transaction:
+one `BEGIN IMMEDIATE` transaction, and the probe runs again inside that transaction before `COMMIT`: a row that
+does not hold the bytes then, since an authorizer or a trigger turned the upsert into no operation, fails the
+put and quarantines the handle:
 
 ```sql
 INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = excluded.data WHERE blob.data IS NOT excluded.data;
@@ -932,8 +954,10 @@ put therefore returns only for bytes the store can give back, and a put of
 the right bytes repairs a row whose bytes were damaged. The handle keeps no memory of what it wrote: a repeat is
 what the file holds, so a row removed by another connection is written again. A payload over the engine's
 length limit is `Refused` and quarantines nothing, whether its bind at the probe or its row at the upsert meets
-the limit. A busy `BEGIN` after the 5-second timeout is `Unavailable` and leaves the handle usable; every other
-engine error of the probe, the upsert and `COMMIT` quarantines, a busy probe included.
+the limit. A busy probe or a busy `BEGIN` after the 5-second timeout is `Unavailable` and leaves the handle
+usable, since neither has begun a write; every other engine error of the probe, the upsert, the second probe and
+`COMMIT` quarantines. This replaces the first round's "a busy probe included", which quarantined a handle for
+good on a transient lock before any write.
 
 ### `get` returns bytes only when their hash equals the key
 
@@ -944,7 +968,7 @@ repairs the row. The hash check runs after the handle's lock is released.
 
 ### The quarantine and its results
 
-Decision 6 of the package 1 specification (see the record store's quarantine entry) holds for puts: a handle whose put met an engine error other than a busy
+Decision 6 of the package 1 specification (a failed writer is quarantined) holds for puts: a handle whose put met an engine error other than a busy
 `BEGIN` or an oversized payload, or whose read met the engine's corruption error, is quarantined. Every later
 put on it, into any compartment, returns `Unavailable` before any engine or filesystem call, for good, and the
 handle keeps the first error as its fault; `get` still answers and returns what other handles and processes
@@ -952,9 +976,13 @@ put later; the detail of a quarantined put names the quarantine and the first fa
 handle stops no other handle and no other process. The adapter rolls back only while the connection is still
 inside the transaction and never retries a commit or a sync. This replaces "never reopens a connection": where
 a failed put leaves the connection inside its transaction after the engine's guard and one more `ROLLBACK`,
-the handle closes that connection, which releases the compartment's write lock, and a later `get` on the
-compartment opens the file again through the checks; that connection serves reads alone, since the handle
-puts nothing more. `fault()` is none until a quarantine; afterwards it gives the failed step, the error's class (busy,
+the handle closes that connection, which releases the compartment's write lock where the caller finalized its
+statements, records a fault for the close, so the handle is quarantined whatever the put's own error was (an
+oversized row included), and a later `get` on the compartment opens the file again through the checks; that
+connection serves reads alone, since the handle puts nothing more. A refusal or a `Failed` step of the lazy
+open leaves the handle usable for `put` as for `get`: the open has begun no write. A sync inside the engine's
+automatic checkpoint reports no result to the adapter, so its failure quarantines nothing; the log keeps the
+committed frames until a checkpoint completes its database sync. `fault()` is none until a quarantine; afterwards it gives the failed step, the error's class (busy,
 full, I/O, corrupt, other) and the engine's extended code or the operating system's error number, with no path
 and no message text. Two results are the blob store's own: an engine error from `COMMIT` is `OutcomeUnknown`,
 and a failed sync while building, or of the root before a first put returns, is `Unavailable`; both
@@ -970,12 +998,14 @@ log sync for each new payload, beside the header syncs of a log restart and the 
 promise of a durable put rests on a local journaling filesystem whose file and directory syncs and device
 flushes are honoured; the crate's tests kill processes, and a kill leaves the page cache in place, so they
 observe no power loss and no missing sync. Before a handle's first put into a compartment returns, the handle
-syncs the root and then the compartment's log through a descriptor of its own, so a row that recovery of a
+syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own, so a row that recovery of a
 killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat
 acknowledges it; a failed sync there quarantines. The log is the one engine file the adapter opens beside the
 engine, since the engine holds its locks on the database file and the shared-memory index. One limit stays:
 where an earlier sync of that log failed, the kernel can have marked its pages clean, and a new sync then
-covers nothing. `NoSync` sets `synchronous=NORMAL`, under which the engine syncs at checkpoints and when the
+covers nothing; the crate's documentation states this exception beside the order for callers, and a
+checkpoint that rewrites the recovered frames would take a write lock on every first repeat. `NoSync` skips
+the log sync, since it promises nothing after a power loss, and sets `synchronous=NORMAL`, under which the engine syncs at checkpoints and when the
 log starts or restarts, and skips the sync at each commit; it exists for a bench of single puts, and the wiring of the package 1 specification's decision 11 refuses a store that is not `Full`.
 Each connection's setting is set and read back when its compartment's file opens. Under `NoSync` an
 acknowledged put survives a process kill and can be lost to an operating system crash or a power loss, so the
@@ -989,8 +1019,10 @@ the handle's calls in its other compartments; a worker that needs them apart tak
 compartment is open its log grows to the engine's default automatic checkpoint threshold of 1,000 frames, about
 1 MiB at 1,024-byte pages, or to its largest transaction where that is larger, and is reused from its start
 after a checkpoint rather than truncated; a reader that holds a snapshot holds back that reuse, and an adopted
-connection keeps its own checkpoint settings. So with 1,024-byte pages a checkpoint, with its writes and syncs,
-runs inside a put about once for each MiB written. Its shared-memory index takes 32 KiB for each region.
+connection keeps its own checkpoint settings. The engine tries an automatic checkpoint after a commit that
+leaves the log at 1,000 frames or more, so with 1,024-byte pages and steady small puts a checkpoint, with its
+writes and syncs, runs inside a put about once for each MiB written; a reader that holds a snapshot can make it
+stop short and run again at later commits. Its shared-memory index takes 32 KiB for each region.
 `journal_size_limit` trims the retained log at an eligible reset and is the lever beside the page size where a
 reading asks for one. A connection handed to `adopt` on a shared cache shares its pager's synchronous level
 with its peers, which can lower it after `adopt` reads it back; the lazy open uses a private cache.

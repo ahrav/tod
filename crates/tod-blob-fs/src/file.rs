@@ -1,11 +1,14 @@
+use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rusqlite::config::DbConfig;
 use rusqlite::types::{FromSql, ValueRef};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, FileControl, OpenFlags, Transaction, TransactionBehavior};
 use tod_core::records::CompartmentId;
 
 use crate::{Compartment, FsBlobStore, OpenError, State};
@@ -28,42 +31,61 @@ const LOCKING: &str = "check the locking mode";
 const TEMP: &str = "check the temporary schema";
 const CHECKS: &str = "begin the checks";
 const SCHEMA: &str = "read the schema";
+const GUARD: &str = "turn off the checkpoint on close";
+const METADATA: &str = "read a compartment file's metadata";
+const ORPHANS: &str = "refuse engine files beside no file";
+const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
-    /// `adopt` runs the checks of a compartment's file on a connection the caller opened on
-    /// `<root>/<compartment, 32 hex>.db`, and installs it as the compartment's connection for the handle's
-    /// life. `adopt` drops the supplied connection on error. For a connection inside a transaction, `adopt`
-    /// first runs `ROLLBACK` and sets `synchronous` to the marker's level, both unchecked, and then returns
-    /// `InTransaction`.
+    /// `adopt` runs the checks of a compartment's file on a connection the caller opened on commentlint: allow(JUDGE)
+    /// `<root>/<compartment, 32 hex>.db`, and installs it as the compartment's connection. `adopt` turns off commentlint: allow(JUDGE)
+    /// the connection's checkpoint on close first and restores the caller's setting only on success, so a commentlint: allow(JUDGE)
+    /// refused connection, which `adopt` drops, leaves its log as it was. A failed put that leaves the commentlint: allow(JUDGE)
+    /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and commentlint: allow(JUDGE)
+    /// the next call on the compartment opens the file through the lazy open. commentlint: allow(JUDGE)
     ///
-    /// `adopt` keeps the connection's busy timeout, hooks, limits, cache size and checkpoint settings. It sets
-    /// `synchronous` from the marker and `read_uncommitted` to 0, and reads both back. The caller runs
-    /// the checks of the path, its modes and its engine files that the lazy open runs before the engine
-    /// opens a file. The connection's hooks run while the handle's lock is held, during the checks and during
-    /// each later `put` and `get`; a hook that calls or waits on any method of the same handle, `fault`
-    /// included and in any compartment, deadlocks.
+    /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint commentlint: allow(JUDGE)
+    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back. commentlint: allow(JUDGE)
+    /// The caller opens the connection on a private cache and the engine's default file system, finalizes commentlint: allow(JUDGE)
+    /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes, commentlint: allow(JUDGE)
+    /// the engine files and their link counts before the engine opens the file: a peer on a shared cache can commentlint: allow(JUDGE)
+    /// lower the pager's synchronous level after `adopt` reads it back, a file system that holds the file commentlint: allow(JUDGE)
+    /// locked reads as locking mode normal, and an unfinalized statement keeps a closed connection's commentlint: allow(JUDGE)
+    /// transaction alive. The connection's hooks run while the handle's lock is held, during the checks and commentlint: allow(JUDGE)
+    /// during each later `put` and `get`; a hook that calls or waits on any method of the same handle, commentlint: allow(JUDGE)
+    /// `fault` included and in any compartment, deadlocks, and hooks on two handles that call each other commentlint: allow(JUDGE)
+    /// can form a lock cycle. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
-    /// In this order: `AlreadyOpen`; `InTransaction` for a connection inside a transaction or with an
-    /// active statement; `Failed` when writing or reading a setting fails; `Unsupported` for a setting whose
-    /// read-back value differs from the value set, a read-only or `query_only` connection, an attached
-    /// database, a locking mode other than normal or an object in the `temp` schema; `OtherFile` for a
-    /// connection whose main database is a file other than the compartment's file under this root; then the
-    /// errors from the file checks, from `Damaged` through `Meta`.
+    /// The refusals, in the order the code runs them: `AlreadyOpen`; `InTransaction` for a connection commentlint: allow(JUDGE)
+    /// inside a transaction or with an active statement; `OtherFile` for a connection whose main database is commentlint: allow(JUDGE)
+    /// a file other than the compartment's file under this root, or has moved; `Unsupported` for a setting commentlint: allow(JUDGE)
+    /// whose read-back value differs from the value set, a read-only or `query_only` connection, an attached commentlint: allow(JUDGE)
+    /// database, a locking mode other than normal, an object in the `temp` schema, and a check transaction commentlint: allow(JUDGE)
+    /// that does not start or does not end; then the file checks, `ApplicationId` through `Meta`. An engine commentlint: allow(JUDGE)
+    /// error at any step from the first setting on is `Damaged` where the engine reads the file as damaged commentlint: allow(JUDGE)
+    /// and `Failed` otherwise. commentlint: allow(JUDGE)
     pub fn adopt(
         &self,
         compartment: CompartmentId,
         connection: Connection,
     ) -> Result<(), OpenError> {
+        let saved = connection
+            .db_config(NO_CHECKPOINT_ON_CLOSE)
+            .map_err(OpenError::engine(GUARD))?;
+        connection
+            .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
+            .map_err(OpenError::engine(GUARD))?;
         let mut state = self.lock();
         if state.open.contains_key(&compartment) {
             return Err(OpenError::AlreadyOpen);
         }
-        self.install(&mut state, compartment, connection, true)
+        self.install(&mut state, compartment, connection, Some(saved))
     }
 
-    /// Before the engine opens a compartment's file, the lazy open refuses, in this order, an entry that is
+    /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside commentlint: allow(JUDGE)
+    /// no file (`Unsupported`), an entry that is commentlint: allow(JUDGE)
     /// no regular file at the file's name or at an engine file's name (`NotRegularFile`), a group or other
     /// mode bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a
     /// rollback journal, and an engine file without its owner's write bit (both `Unsupported`).
@@ -74,15 +96,18 @@ impl FsBlobStore {
     ) -> Result<Option<&'s mut Compartment>, OpenError> {
         if !state.open.contains_key(&compartment) {
             let path = self.path(compartment);
-            let Some(file) = regular(&path)? else {
-                return Ok(None);
+            let file = match regular(&path)? {
+                Some(file) => file,
+                None if !orphaned(&path).map_err(OpenError::io(METADATA))? => return Ok(None),
+                None => regular(&path)?.ok_or(OpenError::unsupported(ORPHANS))?,
             };
             let mut mode = file.permissions().mode();
-            let (mut journal, mut protected) = (false, false);
+            let (mut journal, mut protected, mut linked) = (false, mode & 0o200 == 0, false);
             for suffix in ENGINE_FILES {
                 if let Some(found) = regular(&sidecar(&path, suffix))? {
                     mode |= found.permissions().mode();
                     protected |= found.permissions().mode() & 0o200 == 0;
+                    linked |= found.nlink() > 1;
                     journal |= suffix == "-journal";
                 }
             }
@@ -96,9 +121,12 @@ impl FsBlobStore {
                 return Err(OpenError::unsupported("refuse a rollback journal"));
             }
             if protected {
-                return Err(OpenError::unsupported("check that the engine files write"));
+                return Err(OpenError::unsupported("check that the files write"));
             }
-            self.install(state, compartment, open_file(&path)?, false)?;
+            if linked {
+                return Err(OpenError::unsupported("refuse a linked engine file"));
+            }
+            self.install(state, compartment, open_file(&path)?, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
@@ -108,23 +136,18 @@ impl FsBlobStore {
         state: &mut State,
         compartment: CompartmentId,
         connection: Connection,
-        adopted: bool,
+        saved: Option<bool>,
     ) -> Result<(), OpenError> {
-        let level = self.durability.synchronous();
         if !connection.is_autocommit() || connection.is_busy() {
-            let _ = connection.execute_batch("ROLLBACK");
-            let _ = set(
-                &connection,
-                "synchronous",
-                level,
-                "set the synchronous level",
-            );
             return Err(OpenError::InTransaction);
+        }
+        if saved.is_some() && !names_file(&connection, &self.path(compartment))? {
+            return Err(OpenError::OtherFile);
         }
         set(
             &connection,
             "synchronous",
-            level,
+            self.durability.synchronous(),
             "set the synchronous level",
         )?;
         set(
@@ -139,7 +162,10 @@ impl FsBlobStore {
         if read_only || scalar::<bool>(&connection, "PRAGMA query_only", WRITABLE)? {
             return Err(OpenError::unsupported(WRITABLE));
         }
-        if connection.db_name(2).is_ok() {
+        if !matches!(
+            connection.db_name(2),
+            Err(rusqlite::Error::InvalidDatabaseIndex(_))
+        ) {
             return Err(OpenError::unsupported("check for attached databases"));
         }
         let locking: String = scalar(&connection, "PRAGMA main.locking_mode", LOCKING)?;
@@ -153,10 +179,6 @@ impl FsBlobStore {
         )? {
             return Err(OpenError::unsupported(TEMP));
         }
-        let named = connection.path().map(Path::new).and_then(resolved);
-        if adopted && (named.is_none() || named != resolved(&self.path(compartment))) {
-            return Err(OpenError::OtherFile);
-        }
         let guard = Transaction::new_unchecked(&connection, TransactionBehavior::Deferred)
             .map_err(OpenError::engine(CHECKS))?;
         if connection.is_autocommit() {
@@ -166,6 +188,11 @@ impl FsBlobStore {
         drop(guard);
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));
+        }
+        if let Some(saved) = saved {
+            connection
+                .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved)
+                .map_err(OpenError::engine(GUARD))?;
         }
         state.open.insert(
             compartment,
@@ -217,15 +244,14 @@ fn check(connection: &Connection, compartment: CompartmentId) -> Result<(), Open
     if rows != scratch {
         return Err(OpenError::Schema);
     }
-    let meta: Option<Option<bool>> = connection
+    let meta: Option<bool> = connection
         .query_row(
-            "SELECT compartment = ?1 FROM main.meta WHERE id = 1",
+            "SELECT count(*) = 1 AND sum(id = 1 AND compartment = ?1) = 1 FROM main.meta",
             [&compartment.scope().to_bytes()[..]],
             |row| row.get(0),
         )
-        .optional()
         .map_err(OpenError::engine("read the meta row"))?;
-    if meta != Some(Some(true)) {
+    if meta != Some(true) {
         return Err(OpenError::Meta);
     }
     Ok(())
@@ -273,13 +299,48 @@ fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
         Ok(found) if found.is_file() => Ok(Some(found)),
         Ok(_) => Err(OpenError::NotRegularFile),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(OpenError::io("read a compartment file's metadata")(error)),
+        Err(error) => Err(OpenError::io(METADATA)(error)),
     }
 }
 
-fn resolved(path: &Path) -> Option<PathBuf> {
-    let parent = fs::canonicalize(path.parent()?).ok()?;
-    Some(parent.join(path.file_name()?))
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+fn names_file(connection: &Connection, expected: &Path) -> Result<bool, OpenError> {
+    let mut moved = 0;
+    let checked =
+        connection.file_control(Some(rusqlite::MAIN_DB), FileControl::HasMoved(&mut moved));
+    let name: Vec<u8> = connection
+        .query_row(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            [],
+            |row| {
+                Ok(row
+                    .get_ref(0)?
+                    .as_bytes()
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default())
+            },
+        )
+        .map_err(OpenError::engine("read the connection's file name"))?;
+    let expected = resolved(expected).map_err(OpenError::io("resolve the root"))?;
+    let found = resolved(Path::new(OsStr::from_bytes(&name)));
+    Ok(checked.is_ok() && moved == 0 && found.is_ok_and(|found| found == expected))
+}
+
+pub(crate) fn orphaned(path: &Path) -> std::io::Result<bool> {
+    for suffix in ENGINE_FILES {
+        match fs::symlink_metadata(sidecar(path, suffix)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn set(

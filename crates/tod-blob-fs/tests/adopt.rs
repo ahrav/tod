@@ -1,0 +1,316 @@
+//! These tests install engine hooks on a connection before passing it to `adopt`.
+
+mod adopt {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    use rusqlite::{Connection, OpenFlags, params};
+    use tod_blob_fs::{Durability, FsBlobStore, OpenError};
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+    fn fresh(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join("tod-blob-fs-adopt")
+            .join(name);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("remove the case's directory before use");
+        }
+        fs::create_dir_all(&dir).expect("make the case's directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
+        dir
+    }
+
+    fn compartment(draw: u128) -> CompartmentId {
+        CompartmentId::of(
+            ScopeId::mint(Timestamp::from_millis(9), draw)
+                .expect("time 9 lies inside the id range"),
+        )
+    }
+
+    fn file_of(root: &Path, at: CompartmentId) -> PathBuf {
+        let hex: String = at
+            .scope()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        root.join(hex + ".db")
+    }
+
+    fn engine_open(path: &Path) -> Connection {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .expect("open a compartment's file")
+    }
+
+    fn open(root: &Path) -> FsBlobStore {
+        FsBlobStore::open(root).expect("open the store")
+    }
+
+    fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (PathBuf, PathBuf) {
+        let dir = fresh(name);
+        let root = dir.join("root");
+        let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+        assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
+        drop(store);
+        (dir, root)
+    }
+
+    fn ignoring(
+        connection: &mut Connection,
+        armed: &Arc<AtomicBool>,
+        ignored: fn(&AuthAction<'_>) -> bool,
+    ) {
+        let armed = Arc::clone(armed);
+        connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if armed.load(Ordering::SeqCst) && ignored(&context.action) {
+                    Authorization::Ignore
+                } else {
+                    Authorization::Allow
+                }
+            }))
+            .expect("install the authorizer");
+    }
+
+    fn transaction(action: &AuthAction<'_>, operation: TransactionOperation) -> bool {
+        matches!(action, AuthAction::Transaction { operation: found } if *found == operation)
+    }
+
+    fn commit(action: &AuthAction<'_>) -> bool {
+        transaction(action, TransactionOperation::Unknown)
+    }
+
+    fn commit_and_rollback(action: &AuthAction<'_>) -> bool {
+        commit(action) || transaction(action, TransactionOperation::Rollback)
+    }
+
+    fn rollback(action: &AuthAction<'_>) -> bool {
+        transaction(action, TransactionOperation::Rollback)
+    }
+
+    fn begin(action: &AuthAction<'_>) -> bool {
+        transaction(action, TransactionOperation::Begin)
+    }
+
+    fn armed_connection(
+        path: &Path,
+        ignored: fn(&AuthAction<'_>) -> bool,
+    ) -> (Connection, Arc<AtomicBool>) {
+        let mut connection = engine_open(path);
+        let armed = Arc::new(AtomicBool::new(false));
+        ignoring(&mut connection, &armed, ignored);
+        (connection, armed)
+    }
+
+    #[test]
+    fn a_commit_the_engine_skips_is_no_success() {
+        for ignored in [commit as fn(&AuthAction<'_>) -> bool, commit_and_rollback] {
+            let at = compartment(1);
+            let (dir, root) = stored("a_commit_the_engine_skips", at, b"warm");
+            let store = open(&root);
+            let (connection, armed) = armed_connection(&file_of(&root, at), ignored);
+            store.adopt(at, connection).expect("adopt the connection");
+            armed.store(true, Ordering::SeqCst);
+            let error = store
+                .put(at, b"staged")
+                .expect_err("a skipped commit fails");
+            assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
+            let fault = store.fault().expect("the handle is quarantined");
+            assert_eq!(fault.step, "commit the payload", "{fault}");
+            assert_eq!(store.get(at, &ContentHash::of(b"staged")), Ok(None));
+            let other = open(&root);
+            assert_eq!(other.put(at, b"peer"), Ok(ContentHash::of(b"peer")));
+            assert_eq!(other.get(at, &ContentHash::of(b"staged")), Ok(None));
+            assert_eq!(
+                store.get(at, &ContentHash::of(b"peer")),
+                Ok(Some(b"peer".to_vec()))
+            );
+            drop((store, other));
+            assert_eq!(open(&root).get(at, &ContentHash::of(b"staged")), Ok(None));
+            fs::remove_dir_all(&dir).expect("remove the case's directory");
+        }
+    }
+
+    fn pragma_assignment(action: &AuthAction<'_>) -> bool {
+        matches!(
+            action,
+            AuthAction::Pragma {
+                pragma_name: "synchronous",
+                pragma_value: Some(_)
+            }
+        )
+    }
+
+    fn rollback_or_pragma(action: &AuthAction<'_>) -> bool {
+        rollback(action) || pragma_assignment(action)
+    }
+
+    #[test]
+    fn a_refused_connection_keeps_its_committed_log() {
+        for (setup, expected) in [
+            ("BEGIN IMMEDIATE;", OpenError::InTransaction),
+            (
+                "SELECT 1;",
+                OpenError::Unsupported {
+                    check: "set the synchronous level",
+                },
+            ),
+        ] {
+            let at = compartment(2);
+            let (dir, root) = stored("a_refused_connection_keeps_its_log", at, b"warm");
+            let store = open(&root);
+            let path = file_of(&root, at);
+            let (connection, armed) = armed_connection(&path, rollback_or_pragma);
+            let hash = ContentHash::of(b"logged");
+            connection
+                .execute_batch("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF;")
+                .expect("keep frames in the log");
+            connection
+                .execute(
+                    "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+                    params![&hash.as_bytes()[..], &b"logged"[..]],
+                )
+                .expect("commit a row into the log");
+            connection
+                .execute_batch(setup)
+                .expect("prepare the refusal");
+            armed.store(true, Ordering::SeqCst);
+            assert_eq!(store.adopt(at, connection), Err(expected), "{setup}");
+            let mut log = path.clone().into_os_string();
+            log.push("-wal");
+            let len = fs::metadata(&log).map_or(0, |found| found.len());
+            assert!(
+                len > 0,
+                "{setup}: the refused connection left its log, {len} bytes"
+            );
+            drop(store);
+            assert_eq!(
+                open(&root).get(at, &hash),
+                Ok(Some(b"logged".to_vec())),
+                "{setup}"
+            );
+            fs::remove_dir_all(&dir).expect("remove the case's directory");
+        }
+    }
+
+    fn insert_into_blob(action: &AuthAction<'_>) -> bool {
+        matches!(action, AuthAction::Insert { table_name: "blob" })
+    }
+
+    fn update_of_data(action: &AuthAction<'_>) -> bool {
+        matches!(
+            action,
+            AuthAction::Update {
+                table_name: "blob",
+                column_name: "data"
+            }
+        )
+    }
+
+    #[test]
+    fn an_upsert_the_engine_skips_is_no_success() {
+        let at = compartment(3);
+        let (dir, root) = stored("an_upsert_the_engine_skips", at, b"warm");
+        let store = open(&root);
+        let (connection, armed) = armed_connection(&file_of(&root, at), insert_into_blob);
+        store.adopt(at, connection).expect("adopt the connection");
+        armed.store(true, Ordering::SeqCst);
+        let error = store
+            .put(at, b"skipped")
+            .expect_err("a skipped insert fails");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        let fault = store.fault().expect("the handle is quarantined");
+        assert_eq!(fault.step, "check the written payload", "{fault}");
+        drop(store);
+        assert_eq!(open(&root).get(at, &ContentHash::of(b"skipped")), Ok(None));
+        let hash = ContentHash::of(b"warm");
+        engine_open(&file_of(&root, at))
+            .execute(
+                "UPDATE blob SET data = X'00' WHERE hash = ?1",
+                [&hash.as_bytes()[..]],
+            )
+            .expect("damage the row");
+        let store = open(&root);
+        let (connection, armed) = armed_connection(&file_of(&root, at), update_of_data);
+        store.adopt(at, connection).expect("adopt the connection");
+        armed.store(true, Ordering::SeqCst);
+        let error = store.put(at, b"warm").expect_err("a skipped repair fails");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        drop(store);
+        assert_eq!(
+            open(&root).get(at, &hash).map_err(|error| error.kind()),
+            Err(PortErrorKind::Refused),
+            "the damaged row stays"
+        );
+        fs::remove_dir_all(&dir).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn a_transaction_the_engine_skips_is_refused() {
+        let at = compartment(4);
+        let (dir, root) = stored("a_transaction_the_engine_skips", at, b"warm");
+        let store = open(&root);
+        for (ignored, check) in [
+            (begin as fn(&AuthAction<'_>) -> bool, "begin the checks"),
+            (rollback, "end the checks"),
+        ] {
+            let (connection, armed) = armed_connection(&file_of(&root, at), ignored);
+            armed.store(true, Ordering::SeqCst);
+            assert_eq!(
+                store.adopt(at, connection),
+                Err(OpenError::Unsupported { check }),
+                "{check}"
+            );
+        }
+        let (connection, armed) = armed_connection(&file_of(&root, at), begin);
+        store.adopt(at, connection).expect("adopt the connection");
+        armed.store(true, Ordering::SeqCst);
+        let error = store.put(at, b"fresh").expect_err("a skipped BEGIN fails");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        let fault = store.fault().expect("the handle is quarantined");
+        assert_eq!(fault.step, "begin the write", "{fault}");
+        drop(store);
+        assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
+        fs::remove_dir_all(&dir).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn an_interrupted_probe_quarantines_the_handle() {
+        let (at, other) = (compartment(5), compartment(6));
+        let (dir, root) = stored("an_interrupted_probe", at, b"warm");
+        assert_eq!(open(&root).put(other, b"o"), Ok(ContentHash::of(b"o")));
+        let store = open(&root);
+        let mut connection = engine_open(&file_of(&root, at));
+        let armed = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::clone(&armed);
+        connection
+            .progress_handler(1, Some(move || interrupt.swap(false, Ordering::SeqCst)))
+            .expect("install the progress handler");
+        store.adopt(at, connection).expect("adopt the connection");
+        assert_eq!(
+            store.get(other, &ContentHash::of(b"o")),
+            Ok(Some(b"o".to_vec()))
+        );
+        armed.store(true, Ordering::SeqCst);
+        let error = store
+            .put(at, b"fresh")
+            .expect_err("an interrupted probe fails");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        let fault = store.fault().expect("the handle is quarantined");
+        assert_eq!(fault.step, "probe for the payload", "{fault}");
+        let later = store
+            .put(other, b"later")
+            .expect_err("a quarantined handle puts nothing");
+        assert_eq!(later.kind(), PortErrorKind::Unavailable, "{later}");
+        assert!(later.detail().contains("quarantined"), "{later}");
+        drop(store);
+        assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
+        fs::remove_dir_all(&dir).expect("remove the case's directory");
+    }
+}

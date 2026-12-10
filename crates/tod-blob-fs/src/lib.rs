@@ -20,6 +20,9 @@
 //! journaling filesystem whose file and directory syncs and device flushes are honoured, every committed commentlint: allow(JUDGE)
 //! record still names a stored payload after a power loss. The crate's tests kill processes, and a process commentlint: allow(JUDGE)
 //! kill leaves the operating system's page cache in place. commentlint: allow(JUDGE)
+//! The promise holds for an adopted connection on a private cache and the engine's default file system, commentlint: allow(JUDGE)
+//! and with one exception: where an earlier sync of a compartment's log failed, the kernel can have commentlint: allow(JUDGE)
+//! marked the log's pages clean, and the sync before a handle's first put then covers nothing. commentlint: allow(JUDGE)
 //! Under [`Durability::NoSync`], an acknowledged put survives a process kill and can be lost to an
 //! operating system crash or a power loss.
 //!
@@ -27,12 +30,17 @@
 //!
 //! `Refused` names a compartment's file the checks refuse, with the reason's name in its detail, a payload commentlint: allow(JUDGE)
 //! over the engine's length limit, and, on `get`, stored bytes whose hash differs from the key. commentlint: allow(JUDGE)
-//! `Unavailable` names a busy `BEGIN`, a failed engine or filesystem step, and every put of a quarantined commentlint: allow(JUDGE)
-//! handle. `OutcomeUnknown` names an engine error from `COMMIT`. A handle is quarantined by the first put commentlint: allow(JUDGE)
-//! that meets an engine error other than a busy `BEGIN` or an oversized payload, by a failed sync, and by a commentlint: allow(JUDGE)
-//! read that meets the engine's corruption error: from then on each of its puts, in every compartment, commentlint: allow(JUDGE)
-//! returns `Unavailable` before any engine or filesystem call, while `get` still answers and commentlint: allow(JUDGE)
-//! [`FsBlobStore::fault`] names the first error. commentlint: allow(JUDGE)
+//! `Unavailable` names a busy probe or `BEGIN`, a failed engine or filesystem step, and every put of a commentlint: allow(JUDGE)
+//! quarantined handle. `OutcomeUnknown` names an engine error from `COMMIT` and a `COMMIT` that leaves commentlint: allow(JUDGE)
+//! its transaction open. By phase: a refusal or a `Failed` step of the lazy open, and a building error commentlint: allow(JUDGE)
+//! that is no failed sync, leave the handle usable. A handle is quarantined by an engine error of the commentlint: allow(JUDGE)
+//! probe, `BEGIN`, the upsert or `COMMIT` other than a busy probe or `BEGIN` or an oversized payload, by commentlint: allow(JUDGE)
+//! a failed sync that the adapter runs or that an engine call reports, by a connection closed inside its commentlint: allow(JUDGE)
+//! transaction, and by the engine's corruption error on a payload read. A sync inside the engine's commentlint: allow(JUDGE)
+//! automatic checkpoint reports no result, so its failure quarantines nothing; the log keeps the commentlint: allow(JUDGE)
+//! committed frames until a checkpoint completes. From the quarantine on, each put of the handle, in commentlint: allow(JUDGE)
+//! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still commentlint: allow(JUDGE)
+//! answers and [`FsBlobStore::fault`] names the first error. commentlint: allow(JUDGE)
 //!
 //! # The root's namespace
 //!
@@ -40,7 +48,8 @@
 //! for the life of a handle, and lets processes of this binary alone create or replace entries in the commentlint: allow(JUDGE)
 //! root. The handle checks entries by name and the engine resolves the same names again when it opens commentlint: allow(JUDGE)
 //! them, so an entry an outside writer replaces between the check and the open reaches the engine commentlint: allow(JUDGE)
-//! unchecked.
+//! unchecked. The process's umask keeps the owner's write bit, since the engine creates its log and commentlint: allow(JUDGE)
+//! index under the umask before it sets their modes. commentlint: allow(JUDGE)
 
 #![forbid(unsafe_code)]
 
@@ -98,7 +107,8 @@ struct State {
 
 struct Compartment {
     connection: Connection,
-    /// `synced` records whether this handle has synced the root after publication of the compartment file.
+    /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log, commentlint: allow(JUDGE)
+    /// since it opened the compartment. commentlint: allow(JUDGE)
     synced: bool,
 }
 

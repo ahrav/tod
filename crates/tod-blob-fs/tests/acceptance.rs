@@ -224,10 +224,14 @@ mod acceptance {
             }
 
             fn snapshot(paths: &[PathBuf]) -> Vec<Option<(usize, ContentHash)>> {
-                let read = |path: &PathBuf| match fs::read(path) {
-                    Ok(bytes) => Some((bytes.len(), hash_of(&bytes))),
+                let read = |path: &PathBuf| match fs::symlink_metadata(path) {
+                    Ok(found) if found.is_file() => {
+                        let bytes = fs::read(path).expect("read a fixture file");
+                        Some((bytes.len(), hash_of(&bytes)))
+                    }
+                    Ok(_) => panic!("{path:?} is no regular file"),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => panic!("read {path:?}: {error}"),
+                    Err(error) => panic!("stat {path:?}: {error}"),
                 };
                 paths.iter().map(read).collect()
             }
@@ -804,9 +808,15 @@ mod acceptance {
                     );
                     let store = open(&root);
                     assert_eq!(store.put(plan.home, bytes), Ok(hash), "{what}: a put again");
-                    assert_eq!(store.get(plan.home, &hash), Ok(Some(bytes.clone())));
-                    drop(store);
                     held.push(bytes.clone());
+                    for earlier in model_set(&held) {
+                        assert_eq!(
+                            store.get(plan.home, &hash_of(earlier)),
+                            Ok(Some(earlier.clone())),
+                            "{what}: every acknowledged payload reads back whole after the retry"
+                        );
+                    }
+                    drop(store);
                     assert_eq!(
                         rows(&root, plan.home),
                         model_rows(&held),
@@ -1254,7 +1264,12 @@ mod acceptance {
                 }
                 let [log, shm, journal] = [&names[1], &names[2], &names[3]];
                 type Planted<'a> = (&'a str, &'a [(&'a PathBuf, u32, &'a [u8])], &'a str);
-                let planted: [Planted<'_>; 7] = [
+                let planted: [Planted<'_>; 8] = [
+                    (
+                        "one byte and a log",
+                        &[(&path, 0o600, b"x"), (log, 0o600, b"frames")],
+                        "ApplicationId",
+                    ),
                     (
                         "a group bit on the file",
                         &[(&path, 0o640, &base)],
@@ -1318,7 +1333,37 @@ mod acceptance {
                 let refused = store.get(home, &hash).expect_err("a linked log is refused");
                 assert!(refused.detail().contains("NotRegularFile"), "{refused}");
                 fs::remove_file(log).expect("remove the link");
+                for sidecar in [log, shm] {
+                    fs::hard_link(&target, sidecar).expect("link a second name to another file");
+                    let before = fs::read(&target).expect("read the link's target");
+                    for refused in [
+                        store.get(home, &hash).map(|_| ()),
+                        store.put(home, &payload).map(|_| ()),
+                    ] {
+                        let refused = refused.expect_err("a hard-linked engine file is refused");
+                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+                        assert!(refused.detail().contains("linked engine file"), "{refused}");
+                    }
+                    assert_eq!(fs::read(&target).expect("read the target"), before);
+                    fs::remove_file(sidecar).expect("remove the hard link");
+                }
                 fs::remove_file(&path).expect("remove the fixture");
+                for (sidecar, bytes) in [(log, &b"frames"[..]), (shm, b""), (journal, b"\xd9\xd5")]
+                {
+                    owner_file(sidecar, bytes);
+                    let before = tree(&root);
+                    for refused in [
+                        store.get(home, &hash).map(|_| ()),
+                        store.put(home, &payload).map(|_| ()),
+                    ] {
+                        let refused =
+                            refused.expect_err("an engine file beside no file is refused");
+                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+                        assert!(refused.detail().contains("beside no file"), "{refused}");
+                    }
+                    assert_eq!(tree(&root), before, "{sidecar:?}: the root is unchanged");
+                    fs::remove_file(sidecar).expect("remove the orphan");
+                }
                 fs::create_dir(&path).expect("make a directory at the compartment's name");
                 for refused in [
                     store.get(home, &hash).map(|_| ()),
@@ -1352,6 +1397,7 @@ mod acceptance {
             fn leftovers_of_a_killed_building_stay() {
                 const CASE: &str = "leftovers_of_a_killed_building_stay";
                 const LEFTOVERS: [&str; 3] = ["empty", "tableless", "complete"];
+                const ORPHANS: [(&str, &[u8]); 2] = [("-wal", b"frames"), ("-shm", b"index")];
                 let mut draws = Draws::new(7);
                 let [home] = draws.compartments::<1>();
                 let len = draws.within(0, 3000);
@@ -1367,6 +1413,12 @@ mod acceptance {
                     for (counter, name) in LEFTOVERS.iter().enumerate() {
                         let bytes = fs::read(templates.join(name)).expect("read a template");
                         owner_file(&leftover(std::process::id(), counter), &bytes);
+                    }
+                    let orphan = leftover(std::process::id(), LEFTOVERS.len());
+                    for (suffix, bytes) in ORPHANS {
+                        let mut name = orphan.clone().into_os_string();
+                        name.push(suffix);
+                        owner_file(Path::new(&name), bytes);
                     }
                     assert_eq!(open(&root).put(home, &payload), Ok(hash));
                     return;
@@ -1413,6 +1465,18 @@ mod acceptance {
                         (published.dev(), published.ino()),
                         "{path:?} is no name of the published file"
                     );
+                    names.push(
+                        path.file_name()
+                            .expect("a name")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                for (suffix, bytes) in ORPHANS {
+                    let mut name = leftover(pid, LEFTOVERS.len()).into_os_string();
+                    name.push(suffix);
+                    let path = PathBuf::from(name);
+                    assert_eq!(fs::read(&path).expect("an orphan stays"), bytes, "{path:?}");
                     names.push(
                         path.file_name()
                             .expect("a name")
@@ -1527,6 +1591,7 @@ mod acceptance {
                         .put(compartment, bytes)
                         .expect_err("a quarantined handle puts nothing");
                     assert_eq!(error.kind(), PortErrorKind::Unavailable);
+                    assert!(error.detail().contains("quarantined"), "{error}");
                     assert_eq!(
                         operations.load(Ordering::SeqCst),
                         before,
@@ -1539,13 +1604,23 @@ mod acceptance {
                     "the quarantined handle builds no file"
                 );
                 for compartment in [home, second] {
+                    let before = operations.load(Ordering::SeqCst);
                     assert_eq!(
                         store.get(compartment, &hash_of(&warm)),
                         Ok(Some(warm.clone()))
                     );
+                    assert!(
+                        operations.load(Ordering::SeqCst) > before,
+                        "the counter sees this compartment's connection after the quarantine"
+                    );
                 }
                 assert_eq!(store.get(home, &hash_of(&failing)), Ok(None));
                 let other = open(&root);
+                assert_eq!(
+                    other.get(second, &hash_of(&later)),
+                    Ok(None),
+                    "the refused put into the second compartment stored nothing"
+                );
                 assert_eq!(
                     other.put(home, &failing),
                     Ok(hash_of(&failing)),
@@ -1729,6 +1804,7 @@ mod acceptance {
                 assert_eq!(store.get(second, &hash_of(&small)), Ok(Some(small.clone())));
                 assert_eq!(store.get(home, &hash_of(&small)), Ok(Some(small.clone())));
                 drop(store);
+                assert_eq!(open(&root).get(second, &hash_of(&later)), Ok(None));
                 assert_eq!(
                     open(&root).put(second, &later),
                     Ok(hash_of(&later)),
@@ -1759,11 +1835,13 @@ mod acceptance {
                 drop(warmed);
                 let probe = dir.join("probe");
                 owner_dir(&probe);
+                let given = probe.join("given");
+                owner_dir(&given);
                 // Mode 0300 denies the owner the read permission `sync_dir` needs to open `probe`.
                 fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
                 if fs::File::open(&probe).is_ok() {
                     eprintln!(
-                        "a_failed_sync_is_reported: the process opens a directory without its read bit, so the case checks nothing"
+                        "a_failed_sync_is_reported: the process opens a directory without its read bit, so the case skips the parent sync and the building handle's root sync; the moved-root check ran"
                     );
                     fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
                     fs::remove_dir_all(&dir).expect("remove the case's directory");
@@ -1777,12 +1855,25 @@ mod acceptance {
                         code: 13,
                     })
                 );
-                fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
                 assert_eq!(
-                    FsBlobStore::open(&probe.join("root")).map(|_| ()),
-                    Err(OpenError::NoMarker),
-                    "a create that failed before the marker's publication leaves no marker"
+                    FsBlobStore::create(&given, Durability::Full).map(|_| ()),
+                    Err(OpenError::Failed {
+                        step: "sync the root's parent",
+                        class: ErrorClass::Io,
+                        code: 13,
+                    }),
+                    "create syncs the parent of a directory it was given"
                 );
+                fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
+                for failed in [probe.join("root"), given] {
+                    assert_eq!(
+                        FsBlobStore::open(&failed).map(|_| ()),
+                        Err(OpenError::NoMarker),
+                        "a create that failed before the marker's publication leaves no marker"
+                    );
+                    drop(FsBlobStore::create(&failed, Durability::Full).expect("a retry creates"));
+                    assert_eq!(open(&failed).durability(), Durability::Full);
+                }
                 let root = dir.join("root");
                 assert_eq!(create(&root).put(home, &bytes), Ok(hash_of(&bytes)));
                 let installed = open(&root);
