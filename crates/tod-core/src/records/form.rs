@@ -164,6 +164,8 @@ pub fn decode(kind: RecordKind, bytes: &[u8]) -> Result<Record, FormError> {
     match encode(&record) {
         Ok(again) if again == bytes => Ok(record),
         Ok(_) => Err(FormError::NotCanonical),
+        // At level 1 the tag equals `SchemaVersion::INITIAL`, so `NotCurrent` means the body's own
+        // `schema_version` differs from the tag.
         Err(FormError::NotCurrent { version, .. }) => Err(FormError::TagMismatch {
             kind,
             tag,
@@ -240,8 +242,8 @@ impl Key {
 }
 
 impl DeliveryId {
-    /// The delivery's `postcard` encoding: the source's text and then the key's text, each after its length as
-    /// a varint. Stores persist these bytes in the delivery column.
+    /// Every level uses the level 1 `DeliveryId` `postcard` encoding: the source's text followed by the key's
+    /// text, each prefixed by its varint length.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let (source, key) = (self.source().as_str(), self.key().as_str());

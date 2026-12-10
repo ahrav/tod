@@ -93,7 +93,9 @@ fn operation_id() -> OperationId {
 
 fn hash(byte: u8) -> ContentHash {
     let bytes: [u8; 32] = core::array::from_fn(|i| byte.wrapping_add(i as u8));
-    whole(&bytes).expect("a hash is any 32 bytes")
+    let hash: ContentHash = whole(&bytes).expect("a hash is any 32 bytes");
+    assert_eq!(hash.as_bytes(), &bytes);
+    hash
 }
 
 fn delivery(source: &str, key: &str) -> DeliveryId {
@@ -306,7 +308,8 @@ macro_rules! goldens {
             )+
         }
 
-        const GOLDENS: &[(RecordKind, &str)] = &[$((RecordKind::$kind, $hex)),+];
+        const GOLDENS: &[(RecordKind, &str, &str)] =
+            &[$((RecordKind::$kind, stringify!($shape), $hex)),+];
     };
 }
 
@@ -395,12 +398,23 @@ goldens! {
 fn every_shape_of_every_kind_has_a_golden() {
     assert_eq!(GOLDENS.len(), 21);
     for kind in RecordKind::ALL {
-        let shapes = GOLDENS.iter().filter(|(of, _)| *of == kind).count();
-        assert_eq!(
-            shapes,
-            if kind == RecordKind::Wait { 1 } else { 2 },
-            "{kind:?}"
-        );
+        let shapes: Vec<&str> = GOLDENS
+            .iter()
+            .filter(|(of, _, _)| *of == kind)
+            .map(|(_, shape, _)| *shape)
+            .collect();
+        let expected = if kind == RecordKind::Wait {
+            vec!["plain"]
+        } else {
+            vec!["plain", "full"]
+        };
+        assert_eq!(shapes, expected, "{kind:?}");
+        assert!(options(&plain(kind)).iter().all(|set| !set), "{kind:?}");
+        if kind != RecordKind::Wait {
+            assert!(options(&full(kind)).iter().all(|set| *set), "{kind:?}");
+            assert!(lists(&full(kind)).iter().all(|len| *len == 2), "{kind:?}");
+        }
+        assert!(lists(&plain(kind)).iter().all(|len| *len == 0), "{kind:?}");
     }
 }
 
@@ -431,6 +445,25 @@ fn scope_golden_by_hand() {
         &[1],                // schema_version
     ];
     assert_eq!(encode(&full(RecordKind::Scope)), Ok(fields.concat()));
+}
+
+/// The full `SourceCursor` golden, one literal for each field in field order: a position, an optional time and
+/// a port error, which appear in no other hand-written golden.
+#[test]
+fn source_cursor_golden_by_hand() {
+    let fields: [&[u8]; 10] = [
+        &[1],                                            // tag
+        &[2, b'c', b'i'],                                // source: a bounded text with its length
+        &[9],                                            // position: a varint
+        &[1, 0x90, 0x03],                                // checked_at: Some(400)
+        &[&[1, 0x91, 0x03, 2, 4][..], b"lost"].concat(), // last_failure: Some, at 401, OutcomeUnknown, detail
+        &[0xe0, 0xd4, 0x03], // stale_after_ms: 60000 as a three-byte varint
+        b"Scope id 0000001", // scope
+        b"Compartment 0003", // compartment
+        &[0xc8, 0x01],       // created_at
+        &[1],                // schema_version
+    ];
+    assert_eq!(encode(&full(RecordKind::SourceCursor)), Ok(fields.concat()));
 }
 
 /// The full `Event` golden, one literal for each field in field order.
@@ -664,7 +697,10 @@ impl Draws {
     }
 
     fn hash(&mut self) -> ContentHash {
-        whole(&self.bytes::<32>()).expect("a hash is any 32 bytes")
+        let bytes = self.bytes::<32>();
+        let hash: ContentHash = whole(&bytes).expect("a hash is any 32 bytes");
+        assert_eq!(hash.as_bytes(), &bytes);
+        hash
     }
 
     fn label<T>(&mut self, make: impl FnOnce(&str) -> Result<T, crate::records::TextError>) -> T {
@@ -922,21 +958,167 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
     }
 }
 
-/// Whether each optional field of `record` is set, in field order.
+/// Whether each optional field of `record` is set, in field order. Each pattern names every field, so a field
+/// added to a record fails the build here until it is listed.
 fn options(record: &Record) -> Vec<bool> {
     match record {
-        Record::Scope(r) => vec![r.parent.is_some()],
-        Record::Event(r) => vec![r.task.is_some(), r.correlation_id.is_some()],
-        Record::Task(r) => vec![
-            r.parent_task.is_some(),
-            r.lease_holder.is_some(),
-            r.lease_expires_at.is_some(),
+        Record::Scope(Scope {
+            id: _,
+            parent,
+            goal_version: _,
+            authority: _,
+            budget: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![parent.is_some()],
+        Record::Event(Event {
+            id: _,
+            delivery_id: _,
+            subjects: _,
+            kind: _,
+            payload_hash: _,
+            status: _,
+            task,
+            correlation_id,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![task.is_some(), correlation_id.is_some()],
+        Record::Task(Task {
+            id: _,
+            parent_task,
+            serves: _,
+            lease_holder,
+            fencing_token: _,
+            state: _,
+            lease_expires_at,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![
+            parent_task.is_some(),
+            lease_holder.is_some(),
+            lease_expires_at.is_some(),
         ],
-        Record::Operation(r) => vec![r.receipt.is_some()],
-        Record::TraceEntry(r) => vec![r.model_version.is_some(), r.instruction_version.is_some()],
-        Record::Link(r) => vec![r.checked_commit.is_some()],
-        Record::SourceCursor(r) => vec![r.checked_at.is_some(), r.last_failure.is_some()],
-        Record::Wait(_) | Record::Subject(_) | Record::Claim(_) | Record::Note(_) => vec![],
+        Record::Wait(Wait {
+            correlation_id: _,
+            task: _,
+            trigger: _,
+            deadline: _,
+            cancel_rule: _,
+            state: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![],
+        Record::Operation(Operation {
+            id: _,
+            task: _,
+            payload_hash: _,
+            receipt,
+            state: _,
+            destination: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![receipt.is_some()],
+        Record::TraceEntry(TraceEntry {
+            id: _,
+            task: _,
+            run: _,
+            kind: _,
+            model_version,
+            instruction_version,
+            payload_ref: _,
+            cost: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![model_version.is_some(), instruction_version.is_some()],
+        Record::Subject(Subject {
+            id: _,
+            aliases: _,
+            kind: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![],
+        Record::Link(Link {
+            id: _,
+            from: _,
+            to: _,
+            kind: _,
+            origin: _,
+            evidence: _,
+            checked_commit,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![checked_commit.is_some()],
+        Record::Claim(Claim {
+            id: _,
+            subject: _,
+            statement: _,
+            origin_run: _,
+            evidence: _,
+            untrusted_origin: _,
+            state: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![],
+        Record::SourceCursor(SourceCursor {
+            source: _,
+            position: _,
+            checked_at,
+            last_failure,
+            stale_after_ms: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![checked_at.is_some(), last_failure.is_some()],
+        Record::Note(Note {
+            id: _,
+            subjects: _,
+            sources: _,
+            body: _,
+            scope: _,
+            compartment: _,
+            created_at: _,
+            schema_version: _,
+        }) => vec![],
+    }
+}
+
+/// The length of each list of `record`, with an `Authority`'s two sets counted as lists.
+fn lists(record: &Record) -> Vec<usize> {
+    match record {
+        Record::Scope(r) => {
+            let authority = stored(&r.authority);
+            let reads = authority[0] as usize;
+            vec![reads, authority[1 + 16 * reads] as usize]
+        }
+        Record::Event(r) => vec![r.subjects.len()],
+        Record::Subject(r) => vec![r.aliases.len()],
+        Record::Link(r) => vec![r.evidence.len()],
+        Record::Claim(r) => vec![r.evidence.len()],
+        Record::Note(r) => vec![r.subjects.len(), r.sources.len()],
+        Record::Task(_)
+        | Record::Wait(_)
+        | Record::Operation(_)
+        | Record::TraceEntry(_)
+        | Record::SourceCursor(_) => vec![],
     }
 }
 
@@ -991,7 +1173,7 @@ fn authority_encodes_in_sorted_order() {
 }
 
 fn golden_bodies() -> impl Iterator<Item = (RecordKind, Vec<u8>)> {
-    GOLDENS.iter().map(|&(kind, golden)| (kind, hex(golden)))
+    GOLDENS.iter().map(|&(kind, _, golden)| (kind, hex(golden)))
 }
 
 /// `bytes` with the byte at `at` replaced by `with`.
@@ -1001,6 +1183,11 @@ fn replaced(bytes: &[u8], at: usize, with: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_tag_of_zero_is_refused() {
+    for kind in RecordKind::ALL {
+        for bytes in [&[0][..], &[0, 0xff], &[0, 2, 3]] {
+            assert_eq!(decode(kind, bytes), Err(FormError::ZeroTag), "{kind:?}");
+        }
+    }
     for (kind, body) in golden_bodies() {
         assert_eq!(
             decode(kind, &replaced(&body, 0, &[0])),
@@ -1012,6 +1199,17 @@ fn a_tag_of_zero_is_refused() {
 #[test]
 fn a_tag_above_the_level_is_newer_than_the_reader() {
     let reader = SchemaVersion::INITIAL.get();
+    for kind in RecordKind::ALL {
+        for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
+            let newer = decode(kind, bytes);
+            let refused = FormError::NewerThanReader {
+                kind,
+                stored: 2,
+                reader,
+            };
+            assert_eq!(newer, Err(refused), "the tag is read before the body");
+        }
+    }
     for (kind, body) in golden_bodies() {
         for stored in [2, 128, u64::MAX] {
             let tag = postcard::to_allocvec(&stored).unwrap();
@@ -1155,8 +1353,16 @@ fn each_counter_refuses_a_value_below_its_start() {
     assert_eq!(whole::<FencingToken>(&[0]), Ok(FencingToken::INITIAL));
     let largest = stored(&u64::MAX);
     assert_eq!(
-        whole::<GoalVersion>(&largest),
-        GoalVersion::new(u64::MAX).ok_or(FormError::Malformed)
+        whole::<GoalVersion>(&largest).map(GoalVersion::get),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        whole::<SchemaVersion>(&largest).map(SchemaVersion::get),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        whole::<FencingToken>(&largest).map(FencingToken::get),
+        Ok(u64::MAX)
     );
 }
 
@@ -1251,10 +1457,12 @@ fn a_body_with_a_refused_field_value_is_refused() {
         &detail(PortError::MAX_DETAIL_LEN + 1),
     );
     assert_eq!(over, Err(FormError::InvalidValue));
-    let variant = encode(&plain(RecordKind::Wait)).unwrap();
-    let trigger_at = 1 + 16 + 16;
-    assert_eq!(variant[trigger_at], 0, "the trigger follows the two ids");
-    let unknown = replaced(&variant, trigger_at, &[1]);
+    let unknown = edited(
+        RecordKind::Wait,
+        plain,
+        b"00000006\x00\xf4\x03",
+        b"00000006\x01\xf4\x03",
+    );
     assert_eq!(
         decode(RecordKind::Wait, &unknown),
         Err(FormError::InvalidValue)
@@ -1263,23 +1471,23 @@ fn a_body_with_a_refused_field_value_is_refused() {
 
 #[test]
 fn a_body_that_breaks_the_wire_format_is_malformed() {
-    let scope = encode(&plain(RecordKind::Scope)).unwrap();
-    let parent_at = 1 + 16;
-    assert_eq!(scope[parent_at], 0, "the parent option follows the id");
+    let option = edited(
+        RecordKind::Scope,
+        plain,
+        b"0000001\x00\x01",
+        b"0000001\x02\x01",
+    );
     assert_eq!(
-        decode(RecordKind::Scope, &replaced(&scope, parent_at, &[2])),
+        decode(RecordKind::Scope, &option),
         Err(FormError::Malformed)
     );
-    let claim = encode(&plain(RecordKind::Claim)).unwrap();
-    let untrusted_at = 1 + 16 + 16 + 16 + 16 + 1;
-    assert_eq!(
-        claim[untrusted_at], 1,
-        "the flag follows the run and an empty list"
+    let flag = edited(
+        RecordKind::Claim,
+        plain,
+        b"000000010\x00\x01\x00",
+        b"000000010\x00\x02\x00",
     );
-    assert_eq!(
-        decode(RecordKind::Claim, &replaced(&claim, untrusted_at, &[2])),
-        Err(FormError::Malformed)
-    );
+    assert_eq!(decode(RecordKind::Claim, &flag), Err(FormError::Malformed));
     let utf8 = edited(
         RecordKind::Subject,
         plain,
@@ -1364,7 +1572,9 @@ fn a_body_under_another_kind_or_random_bytes_never_panics() {
             let len = d.below(300) as usize;
             let random: Vec<u8> = (0..len).map(|_| d.next() as u8).collect();
             let tagged = [&[1][..], &random].concat();
-            let (kind_of, mut body) = golden_bodies().nth(d.below(21) as usize).unwrap();
+            let (kind_of, mut body) = golden_bodies()
+                .nth(d.below(GOLDENS.len() as u64) as usize)
+                .unwrap();
             let at = d.below(body.len() as u64) as usize;
             body[at] ^= 1 << d.below(8);
             for bytes in [&random, &tagged, &body] {
@@ -1385,7 +1595,12 @@ fn a_body_under_another_kind_or_random_bytes_never_panics() {
 fn key_pair(kind: RecordKind, d: &mut Draws) -> (Key, Key) {
     let first: [u8; 32] = d.bytes();
     let mut second: [u8; 32] = d.bytes();
-    let shared = d.below(33) as usize;
+    let len = if kind == RecordKind::Operation {
+        32
+    } else {
+        16
+    };
+    let shared = d.below(len) as usize;
     second[..shared].copy_from_slice(&first[..shared]);
     let make = |bytes: &[u8; 32]| match kind {
         RecordKind::Operation => Key::Operation(OperationId::from_bytes(*bytes)),

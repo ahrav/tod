@@ -73,13 +73,13 @@ impl PortError {
 }
 
 impl TryFrom<(PortErrorKind, String)> for PortError {
-    type Error = crate::records::FormError;
+    type Error = crate::records::TextError;
 
     fn try_from((kind, detail): (PortErrorKind, String)) -> Result<Self, Self::Error> {
         if detail.len() <= Self::MAX_DETAIL_LEN {
             Ok(Self { kind, detail })
         } else {
-            Err(crate::records::FormError::InvalidValue)
+            Err(crate::records::TextError::TooLong)
         }
     }
 }
