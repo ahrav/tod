@@ -996,7 +996,8 @@ misses a read at an equal time fails on every seed. Each move stays far inside t
 deadline. In the alter-ci row of the `i8` case the seed picks whether the agent-origin `judges` link is minted
 before or after the owner's link of the same subject, so a finish that keeps one `judges` link of a subject by
 key order, whatever its origin, fails on some seed of 0 to 63; one order stands on each seed. These choices came
-with the first review round, one commit after the cases.
+with the two review rounds after the cases: the first split every private read from the exposing read and
+seeded the link order, and the second kept the bundle site's read at the shared store time.
 
 ### The integrity binary starts in observe mode
 

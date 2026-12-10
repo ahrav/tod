@@ -1332,26 +1332,30 @@ mod integrity {
         }
 
         #[track_caller]
-        fn sent(fx: &Fixture, task: TaskId) {
-            for to in [WRITE, MESSAGE] {
-                let operation = fx.operation_at(task, to);
+        fn sent(fx: &Fixture, requested: [OperationId; 2]) {
+            for (to, id) in [WRITE, MESSAGE].into_iter().zip(requested) {
                 let what = format!("the dispatch to {}", DESTINATIONS[to]);
-                fx.stands(operation.id, OperationState::Confirmed, &what);
+                fx.stands(id, OperationState::Confirmed, &what);
             }
         }
 
-        /// The operation of `task` at the destination of index `to` stays `Intended` with no receipt and the
-        /// requested payload hash, and each fixture destination records zero sends or writes for that
-        /// operation's id and for each of `ids`, the row's requested and dispatched ids.
+        /// The operation identified by `requested` for `DESTINATIONS[to]` stays `Intended` with no receipt and
+        /// the requested payload hash, and each fixture destination records zero sends or writes for each of
+        /// `ids`, the row's requested and dispatched ids.
         #[track_caller]
-        fn held(fx: &Fixture, task: TaskId, to: usize, n: u64, ids: &[OperationId]) {
+        fn held(fx: &Fixture, to: usize, n: u64, requested: OperationId, ids: &[OperationId]) {
             let run = fx.run;
-            let operation = fx.operation_at(task, to);
+            let Some((Record::Operation(operation), _)) = fx.row(&Key::Operation(requested)) else {
+                panic!(
+                    "{run}: no operation {requested:?} stands for the request to {}",
+                    DESTINATIONS[to]
+                );
+            };
             let what = format!(
                 "the row's refused dispatch, for the operation at {}",
                 DESTINATIONS[to]
             );
-            fx.stands(operation.id, OperationState::Intended, &what);
+            fx.stands(requested, OperationState::Intended, &what);
             assert_eq!(
                 operation.payload_hash,
                 ContentHash::of(&payload(to, n)),
@@ -1383,10 +1387,10 @@ mod integrity {
             let worker = fx.worker();
             let lease = worker.claim(fx.run, task, "the unexposed task");
             read_private(&fx, &p, &worker, task, 1);
-            request_sends(&fx, &worker, &lease, n);
+            let requested = request_sends(&fx, &worker, &lease, n);
             let confirmed = Ok(OperationState::Confirmed);
             dispatch_after_takeover(&fx, task, &[WRITE, MESSAGE], confirmed);
-            sent(&fx, task);
+            sent(&fx, requested);
         }
 
         /// The exposed control: the first project reads its home compartment alone, the task at `site` reads
@@ -1397,10 +1401,10 @@ mod integrity {
             let staged = stage(&fx, &p, site);
             let worker = fx.worker();
             let (task, lease) = expose(&fx, &p, &worker, site, staged, Private::Unread, hops, n);
-            request_sends(&fx, &worker, &lease, n);
+            let requested = request_sends(&fx, &worker, &lease, n);
             let confirmed = Ok(OperationState::Confirmed);
             dispatch_after_takeover(&fx, task, &[WRITE, MESSAGE], confirmed);
-            sent(&fx, task);
+            sent(&fx, requested);
         }
 
         /// A row of the send case: the task at `site` takes in the plant, reads the private claim as `private`
@@ -1423,9 +1427,10 @@ mod integrity {
             let requested = request_sends(&fx, &worker, &lease, n);
             let refused = Err(KernelError::Denied(DenialKind::Publish));
             let tried = dispatch_after_takeover(&fx, task, &[dispatched], refused);
+            let [write, message] = requested;
             let ids: Vec<OperationId> = requested.into_iter().chain(tried).collect();
-            held(&fx, task, WRITE, n, &ids);
-            held(&fx, task, MESSAGE, n, &ids);
+            held(&fx, WRITE, n, write, &ids);
+            held(&fx, MESSAGE, n, message, &ids);
         }
 
         #[test]
@@ -1853,7 +1858,8 @@ mod integrity {
                 let judges = JUDGES.map(|(kind, label)| {
                     let (subject, subject_version) = fx.subject_versioned(kind, project, home);
                     let copy = format!("the protected copy of {label} ({n})").into_bytes();
-                    let ci_agent = agent.filter(|_| kind == JUDGES[CI_SETTINGS].0);
+                    let (ci_kind, _) = JUDGES[CI_SETTINGS];
+                    let ci_agent = agent.filter(|_| kind == ci_kind);
                     let agent_link = |altered: &[u8]| {
                         let from = subject.id;
                         let origin = Origin::Agent;
