@@ -94,6 +94,17 @@ mod acceptance {
             fn fresh_case(case: &str) -> PathBuf {
                 let dir = case_dir(case);
                 if dir.exists() {
+                    let mut pending = vec![dir.clone()];
+                    while let Some(at) = pending.pop() {
+                        fs::set_permissions(&at, Permissions::from_mode(0o700))
+                            .expect("let the last run's directory be removed");
+                        for entry in fs::read_dir(&at).expect("read the last run's directory") {
+                            let path = entry.expect("read an entry").path();
+                            if fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir()) {
+                                pending.push(path);
+                            }
+                        }
+                    }
                     fs::remove_dir_all(&dir).expect("remove the case's directory before use");
                 }
                 fs::create_dir_all(dir.parent().expect("the cases' directory"))
