@@ -307,3 +307,43 @@ fn from_connection_refuses_the_target_of_a_leaked_backup_and_attempts_no_write()
         );
     });
 }
+
+/// A connection with an attached database in write-ahead-log mode at `synchronous=OFF`, beside a main file with commentlint: allow(JUDGE)
+/// no log, is refused at the attachment check; the attached database's log, which holds a peer's commit made at commentlint: allow(JUDGE)
+/// FULL, keeps its bytes, since the refused connection closes without the checkpoint. commentlint: allow(JUDGE)
+#[test]
+fn an_attachment_refusal_keeps_the_attached_log_beside_an_empty_main_log() {
+    with_store("attached-log", |dir, db| {
+        let side = dir.join("side.db");
+        let peer = Connection::open(&side).unwrap();
+        peer.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+        )
+        .unwrap();
+        peer.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        drop(peer);
+        let log = dir.join("side.db-wal");
+        let committed = fs::read(&log).expect("the peer's commit stands in the attached log");
+        assert!(!committed.is_empty());
+        assert!(
+            !dir.join(format!("{FILE_NAME}-wal")).exists(),
+            "the main file has no log"
+        );
+        db.execute("ATTACH DATABASE ?1 AS side", [side.to_str().unwrap()])
+            .unwrap();
+        db.execute_batch("PRAGMA side.synchronous = OFF; SELECT count(*) FROM side.t;")
+            .unwrap();
+        assert!(matches!(
+            SqliteStore::from_connection(db, Arc::new(system_clock)),
+            Err(OpenError::Failed {
+                step: "check for attached databases",
+                ..
+            })
+        ));
+        assert_eq!(
+            fs::read(&log).expect("the refused connection keeps the attached log"),
+            committed
+        );
+    });
+}
