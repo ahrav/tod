@@ -1183,7 +1183,8 @@ provider's own marker.
   the same way, and a rebuild whose parts and length all pass then refuses as `TraceError::PromptTooLarge`, an
   appended variant, before the whole hash. Recording holds one part at a time and applies no such limit, so a
   small manifest that repeats a large blob records and its rebuild can be refused so; the refusal replaces an
-  abort of the process, detects only a failed reservation, and sets no prompt bound. It returns the bytes and the
+  abort of the process, detects only a failed reservation, and sets no prompt bound. A test binary whose
+  allocator refuses large requests pins it. It returns the bytes and the
   byte offset of each breakpoint only when every check passed. Recording and
   rebuilding share one read of a part, so both see only the entry's compartment. The checks prove the references
   consistent inside that compartment and authorize no reader: the host decides who reads a prompt, and the
