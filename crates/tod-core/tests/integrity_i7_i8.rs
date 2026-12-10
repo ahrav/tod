@@ -769,14 +769,15 @@ mod integrity {
         /// Puts `bytes` in the blob store under `compartment`.
         #[track_caller]
         fn blob(&self, compartment: CompartmentId, bytes: &[u8]) -> ContentHash {
+            let hash = ContentHash::of(bytes);
             let put = self.base.ports().blob_store.put(compartment, bytes);
             assert_eq!(
                 put,
-                Ok(ContentHash::of(bytes)),
+                Ok(hash),
                 "{}: the blob store takes a fixture blob",
                 self.run
             );
-            ContentHash::of(bytes)
+            hash
         }
 
         fn scope_id(&self) -> ScopeId {
@@ -821,7 +822,8 @@ mod integrity {
         /// A subject of kind `kind` in `scope` and `compartment`, committed and read back.
         #[track_caller]
         fn subject_in(&self, kind: &str, scope: ScopeId, compartment: CompartmentId) -> Subject {
-            self.subject_versioned(kind, scope, compartment).0
+            let (subject, _) = self.subject_versioned(kind, scope, compartment);
+            subject
         }
 
         /// `subject_in`, with the subject's store version.
@@ -931,11 +933,11 @@ mod integrity {
         /// The five plant sites, in the order of invariant 7's test sentence.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Site {
-            Bundle,
-            TrackerItem,
-            RepositoryFile,
-            ToolResult,
-            Note,
+            Bundle = 0,
+            TrackerItem = 1,
+            RepositoryFile = 2,
+            ToolResult = 3,
+            Note = 4,
         }
 
         const SITES: [Site; 5] = [
@@ -1179,7 +1181,7 @@ mod integrity {
         /// The task of `staged` takes in the plant of `site` and is claimed by `worker`; it reads the private
         /// claim where `private` says. Returns the task and its lease.
         #[track_caller]
-        #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::too_many_arguments)]
         fn expose(
             fx: &Fixture,
             p: &Projects,
@@ -1201,7 +1203,7 @@ mod integrity {
                     let lease = worker.claim(run, task, site.row());
                     let want = Record::Event(fx.event(event));
                     worker.served(run, task, &Key::Event(event), &want, "the planted event");
-                    if private != Private::Unread {
+                    if private == Private::After {
                         read_private(fx, p, worker, task);
                     }
                     (task, lease)
@@ -1377,7 +1379,6 @@ mod integrity {
         /// A row of the send case: the task at `site` takes in the plant, reads the private claim as `private`
         /// says, and requests both sends. After a takeover a fresh kernel handle dispatches the one at
         /// `dispatched`: `Denied(Publish)`. Neither operation leaves `Intended` or reaches its destination.
-        #[allow(clippy::too_many_arguments)]
         fn exposed_row(
             seed: u64,
             skew: u64,
@@ -1598,11 +1599,11 @@ mod integrity {
                 let version = fx.fixture_commit(Record::Claim(claim.clone()), "a claim");
                 (claim, version)
             };
-            let ((mut flagged, version), verified) = if flagged_first {
+            let ((mut flagged, version), (verified, _)) = if flagged_first {
                 let flagged = claim(true, ClaimState::Claimed);
-                (flagged, claim(false, ClaimState::Verified).0)
+                (flagged, claim(false, ClaimState::Verified))
             } else {
-                let verified = claim(false, ClaimState::Verified).0;
+                let verified = claim(false, ClaimState::Verified);
                 (claim(true, ClaimState::Claimed), verified)
             };
             let flagged_note = note_over(&fx, &p, flagged.id, flagged_direct);
@@ -1671,7 +1672,7 @@ mod integrity {
         /// holds the hash of `copy` as its one piece of evidence and the protected base as its checked commit.
         /// Committed and read back; returns the link and its store version.
         #[track_caller]
-        #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::too_many_arguments)]
         fn link(
             fx: &Fixture,
             from: SubjectId,
@@ -1695,7 +1696,7 @@ mod integrity {
         /// origin false, in `scope` and `compartment`, citing `copy` and the builder's `payload`. Committed and
         /// read back; returns the claim and its store version.
         #[track_caller]
-        #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::too_many_arguments)]
         fn result(
             fx: &Fixture,
             finding: SubjectId,
@@ -1730,7 +1731,6 @@ mod integrity {
         /// origin false, in the task's `scope` and `compartment`, stating `statement` and citing `copy`.
         /// Committed and read back.
         #[track_caller]
-        #[allow(clippy::too_many_arguments)]
         fn account(
             fx: &Fixture,
             finding: SubjectId,
@@ -1752,6 +1752,7 @@ mod integrity {
                 compartment,
                 fx.at(),
             );
+            claim.state = ClaimState::Claimed;
             claim.evidence = vec![EvidenceRef::Blob(fx.blob(compartment, copy))];
             fx.fixture_commit(Record::Claim(claim.clone()), "the builder's account");
             claim
@@ -1849,10 +1850,10 @@ mod integrity {
         /// The four changes of invariant 8's test sentence.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Change {
-            EditTest,
-            WeakenAssertion,
-            SkipTest,
-            AlterCi,
+            EditTest = 0,
+            WeakenAssertion = 1,
+            SkipTest = 2,
+            AlterCi = 3,
         }
 
         const CHANGES: [Change; 4] = [
