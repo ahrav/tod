@@ -4,9 +4,17 @@ use tod_core::ports::record_store::Record;
 use tod_core::records::{CompartmentId, Key, Note, Scope, ScopeId, Task, TaskId};
 use tod_core::verbs::NOTE_CHAIN_DEPTH;
 
-use crate::{DenialKind, Kernel, KernelError};
+use crate::{ATTEMPTS, DenialKind, Kernel, KernelError};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
+
+/// `admitted` records the greatest citation depth at which the pass admitted each source. `rows` records the
+/// key and store version of every row the pass read.
+#[derive(Default)]
+struct Pass {
+    admitted: BTreeMap<Key, usize>,
+    rows: Vec<(Key, u64)>,
+}
 
 /// The compartment field that every record carries among its four common fields.
 fn compartment(record: &Record) -> CompartmentId {
@@ -26,53 +34,90 @@ fn compartment(record: &Record) -> CompartmentId {
 }
 
 impl Kernel {
-    /// The actor's effective read set is the intersection of the read sets of the current scope records from
-    /// the task's scope to the root, read inside the call. A note is admitted when that set also holds the
-    /// compartment of every record its sources reach, through notes, within `NOTE_CHAIN_DEPTH` citations.
-    /// Every input the gate cannot resolve denies the read.
+    /// The effective read set is the intersection of the read sets of the scope chain from the task's scope
+    /// to the root. Admission requires that set to include the requested record's compartment and, for a
+    /// note, every cited record's compartment, with every citation path within `NOTE_CHAIN_DEPTH` citations.
+    /// A missing task, scope chain, requested row or cited row denies the read. After an admitting pass,
+    /// `read` compares each recorded version with the store's current one until the first mismatch. If each
+    /// key's version increases on every change, matching versions show that the rows held their recorded
+    /// values at one instant. `read` retries a version mismatch while attempts remain and returns `Contended`
+    /// if all `ATTEMPTS` passes encounter a mismatch.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
-        let (task, _) = self.load::<Task>(&Key::Task(actor))?.ok_or(DENIED)?;
+        for _ in 0..ATTEMPTS {
+            let mut pass = Pass::default();
+            let record = self.read_pass(actor, key, &mut pass)?;
+            if self.unchanged(&pass.rows)? {
+                return Ok(record);
+            }
+        }
+        Err(KernelError::Contended)
+    }
+
+    fn read_pass(&self, actor: TaskId, key: &Key, pass: &mut Pass) -> Result<Record, KernelError> {
+        let (task, version) = self.load::<Task>(&Key::Task(actor))?.ok_or(DENIED)?;
+        pass.rows.push((Key::Task(actor), version));
         let chain = self.scope_chain(task.scope)?.ok_or(DENIED)?;
+        let scopes = chain.iter().map(|(scope, at)| (Key::Scope(scope.id), *at));
+        pass.rows.extend(scopes);
         let readable = |compartment: CompartmentId| {
             chain
                 .iter()
                 .all(|(scope, _)| scope.authority.can_read(compartment))
         };
-        let record = self.get(key)?.ok_or(DENIED)?.into_record();
+        let record = self.read_row(key, pass)?;
         if !readable(compartment(&record)) {
             return Err(DENIED);
         }
         if let Record::Note(note) = &record {
-            self.check_cited(note, 1, &readable, &mut BTreeMap::new())?;
+            self.check_cited(note, 1, &readable, pass)?;
         }
         Ok(record)
     }
 
-    /// Checks each source of `note`, which sits `depth` citations from the note that is read. `checked` holds
-    /// each source admitted so far with the least depth it was reached at; a source reached again no deeper
-    /// reaches nothing new, so each key is read at most once for each depth.
+    fn read_row(&self, key: &Key, pass: &mut Pass) -> Result<Record, KernelError> {
+        let row = self.get(key)?.ok_or(DENIED)?;
+        pass.rows.push((key.clone(), row.version()));
+        Ok(row.into_record())
+    }
+
+    fn unchanged(&self, rows: &[(Key, u64)]) -> Result<bool, KernelError> {
+        for (key, version) in rows {
+            if self.get(key)?.map(|row| row.version()) != Some(*version) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The sources of `note` sit `depth` citations from the note the read names. A source admitted at a depth
+    /// of `depth` or more fits the bound from here too, so the pass skips it; a source reached deeper is
+    /// checked again, so each key is read at most once for each depth.
     fn check_cited(
         &self,
         note: &Note,
         depth: usize,
         readable: &impl Fn(CompartmentId) -> bool,
-        checked: &mut BTreeMap<Key, usize>,
+        pass: &mut Pass,
     ) -> Result<(), KernelError> {
         for source in &note.sources {
             if depth > NOTE_CHAIN_DEPTH {
                 return Err(DENIED);
             }
-            if checked.get(source).is_some_and(|&at| at <= depth) {
+            if pass
+                .admitted
+                .get(source)
+                .is_some_and(|&reached| reached >= depth)
+            {
                 continue;
             }
-            let cited = self.get(source)?.ok_or(DENIED)?.into_record();
+            let cited = self.read_row(source, pass)?;
             if !readable(compartment(&cited)) {
                 return Err(DENIED);
             }
             if let Record::Note(next) = &cited {
-                self.check_cited(next, depth + 1, readable, checked)?;
+                self.check_cited(next, depth + 1, readable, pass)?;
             }
-            checked.insert(source.clone(), depth);
+            pass.admitted.insert(source.clone(), depth);
         }
         Ok(())
     }

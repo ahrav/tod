@@ -2,20 +2,29 @@ use tod_core::machines;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Task, TaskState, Timestamp,
+    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Task, TaskState,
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
+use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
 /// What `dispatch` found before any destination call.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a mark lives for one call on the stack and is matched at once"
+)]
 enum Mark {
     /// The operation's state stands, and the call returns it.
     Settled(OperationState),
     /// The destination already holds the write of a dispatched operation.
     Held(Receipt),
-    /// The fenced commit landed; the call sends `bytes` for the operation as stored.
-    Send(Operation, Vec<u8>),
+    /// `admitted` holds the version a first send's mark gives the operation, and is `None` for a send again.
+    Send {
+        operation: Operation,
+        bytes: Vec<u8>,
+        admitted: Option<u64>,
+    },
 }
 
 /// The operation id of `request` for `task`, from the compartment and the `serves` value of the task's
@@ -53,17 +62,13 @@ impl Kernel {
         request: EffectRequest,
     ) -> Result<OperationId, KernelError> {
         self.attempt(|| {
-            let (task, _) = self.leased(lease)?;
+            let (task, version) = self.leased(lease)?;
             let id = operation_id(&task, &request);
             let current = self.stored_operation(id)?;
-            let Some((operation, expect)) =
-                self.plan_effect(&task, &request, self.now()?, current)?
-            else {
+            let Some((operation, expect)) = self.plan_effect(&task, &request, current)? else {
                 return Ok(Plan::Done(id));
             };
-            let transaction = Transaction::new()
-                .fence(lease.task, lease.token)
-                .put(Record::Operation(operation), expect);
+            let transaction = guarded(lease, version).put(Record::Operation(operation), expect);
             Ok(Plan::Commit(transaction, id))
         })
     }
@@ -84,7 +89,6 @@ impl Kernel {
         &self,
         task: &Task,
         request: &EffectRequest,
-        now: Timestamp,
         current: Option<(Operation, Expect)>,
     ) -> Result<Option<(Operation, Expect)>, KernelError> {
         if current
@@ -109,6 +113,7 @@ impl Kernel {
                 let destination = request.destination.clone();
                 let (scope, compartment) = (task.scope, task.compartment);
                 let id = operation_id(task, request);
+                let now = self.now()?;
                 let new =
                     Operation::new(id, task.id, payload, destination, scope, compartment, now);
                 (new, Expect::Absent)
@@ -129,12 +134,16 @@ impl Kernel {
         match self.attempt(|| self.mark(lease, operation))? {
             Mark::Settled(state) => Ok(state),
             Mark::Held(receipt) => {
-                self.store_outcome(operation, OperationState::Confirmed, Some(receipt))
+                self.store_outcome(operation, OperationState::Confirmed, Some(receipt), None)
             }
-            Mark::Send(marked, bytes) => {
+            Mark::Send {
+                operation: marked,
+                bytes,
+                admitted,
+            } => {
                 let delivered = self.ports.destination.deliver(&marked, &bytes);
                 let (state, receipt) = delivery_outcome(delivered)?;
-                self.store_outcome(operation, state, receipt)
+                self.store_outcome(operation, state, receipt, admitted)
             }
         }
     }
@@ -144,27 +153,21 @@ impl Kernel {
         if held.0.state == TaskState::Cancelled {
             return Err(KernelError::TaskCancelled);
         }
-        let (task, _) = self.fenced(lease, held)?;
+        let (task, task_version) = self.fenced(lease, held)?;
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
         if operation.task != task.id {
             return Err(KernelError::WrongTask);
         }
         let marked = match operation.state {
-            OperationState::Intended => Some(machines::operation(
-                operation.state,
-                OperationState::Dispatched,
-            )?),
-            OperationState::Dispatched => {
-                let found = self.ports.destination.lookup(&operation);
-                if let Some(receipt) = found.map_err(unavailable)? {
-                    return Ok(Plan::Done(Mark::Held(receipt)));
-                }
-                None
+            OperationState::Intended => {
+                machines::operation(operation.state, OperationState::Dispatched)?
             }
+            OperationState::Dispatched => OperationState::Dispatched,
             OperationState::Unknown => return Err(KernelError::OutcomeUnknown),
-            settled => return Ok(Plan::Done(Mark::Settled(settled))),
+            OperationState::Confirmed | OperationState::Failed => {
+                return Ok(Plan::Done(Mark::Settled(operation.state)));
+            }
         };
-        let mut transaction = Transaction::new().fence(lease.task, lease.token);
         let denied = KernelError::Denied(DenialKind::Publish);
         let chain = self.scope_chain(task.scope)?.ok_or(denied.clone())?;
         let to = &operation.destination;
@@ -174,8 +177,15 @@ impl Kernel {
         {
             return Err(denied);
         }
-        for (scope, at) in chain {
-            transaction = transaction.check(Key::Scope(scope.id), Expect::Version(at));
+        if operation.state == OperationState::Dispatched {
+            let found = self.ports.destination.lookup(&operation);
+            if let Some(receipt) = found.map_err(unavailable)? {
+                return Ok(Plan::Done(Mark::Held(receipt)));
+            }
+        }
+        let mut transaction = guarded(lease, task_version);
+        for (scope, scope_version) in chain {
+            transaction = transaction.check(Key::Scope(scope.id), Expect::Version(scope_version));
         }
         let bytes = self
             .ports
@@ -183,35 +193,38 @@ impl Kernel {
             .get(operation.compartment, &operation.payload_hash)
             .map_err(unavailable)?
             .ok_or(KernelError::PayloadMissing)?;
-        let expect = Expect::Version(version);
-        let transaction = match marked {
-            Some(state) => {
-                operation.state = state;
-                let send = Mark::Send(operation.clone(), bytes);
-                (transaction.put(Record::Operation(operation), expect), send)
-            }
-            None => {
-                let send = Mark::Send(operation, bytes);
-                (transaction.check(Key::Operation(id), expect), send)
-            }
+        let first = operation.state == OperationState::Intended;
+        operation.state = marked;
+        let send = Mark::Send {
+            operation: operation.clone(),
+            bytes,
+            admitted: first.then(|| version.saturating_add(1)),
         };
-        Ok(Plan::Commit(transaction.0, transaction.1))
+        let put = Record::Operation(operation);
+        Ok(Plan::Commit(
+            transaction.put(put, Expect::Version(version)),
+            send,
+        ))
     }
 
     /// Stores the outcome a destination call established, under the operation's version and with no fence, as
     /// a receipt is stored. Where another handle stored an outcome first, the stored state stands whenever the
-    /// state machine refuses the move from it.
+    /// state machine refuses the move from it. A refusal stores `Failed` only for a first send whose mark
+    /// still holds the operation's version, since every other admitted send of the id can still land; it
+    /// stores `Unknown` otherwise.
     fn store_outcome(
         &self,
         id: OperationId,
         outcome: OperationState,
         receipt: Option<Receipt>,
+        admitted: Option<u64>,
     ) -> Result<OperationState, KernelError> {
         self.attempt(|| {
             let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
-            if operation.state == outcome {
-                return Ok(Plan::Done(outcome));
-            }
+            let outcome = match outcome {
+                OperationState::Failed if admitted != Some(version) => OperationState::Unknown,
+                outcome => outcome,
+            };
             let Ok(state) = machines::operation(operation.state, outcome) else {
                 return Ok(Plan::Done(operation.state));
             };
@@ -232,32 +245,27 @@ impl Kernel {
         operation: OperationId,
         receipt: Receipt,
     ) -> Result<OperationState, KernelError> {
-        self.attempt(|| {
-            let (mut stored, version) = self.fetch::<Operation>(Key::Operation(operation))?;
-            if stored.state == OperationState::Confirmed {
-                return Ok(Plan::Done(stored.state));
-            }
-            stored.state = machines::operation(stored.state, OperationState::Confirmed)?;
-            stored.receipt = Some(receipt.clone());
-            let put = Transaction::new().put(Record::Operation(stored), Expect::Version(version));
-            Ok(Plan::Commit(put, OperationState::Confirmed))
-        })
+        let confirmed = OperationState::Confirmed;
+        match self.store_outcome(operation, confirmed, Some(receipt), None)? {
+            OperationState::Confirmed => Ok(confirmed),
+            _ => Err(KernelError::IllegalTransition),
+        }
     }
 
     /// Looks the write up and never sends. A held write confirms a `Dispatched` or `Unknown` operation with its
     /// receipt; a lookup that finds none leaves the state as stored.
     pub fn reconcile(&self, operation: OperationId) -> Result<OperationState, KernelError> {
         let (stored, _) = self.fetch::<Operation>(Key::Operation(operation))?;
-        if !matches!(
-            stored.state,
-            OperationState::Dispatched | OperationState::Unknown
-        ) {
-            return Ok(stored.state);
+        match stored.state {
+            OperationState::Dispatched | OperationState::Unknown => {}
+            OperationState::Intended | OperationState::Confirmed | OperationState::Failed => {
+                return Ok(stored.state);
+            }
         }
         let found = self.ports.destination.lookup(&stored);
         match found.map_err(unavailable)? {
             Some(receipt) => {
-                self.store_outcome(operation, OperationState::Confirmed, Some(receipt))
+                self.store_outcome(operation, OperationState::Confirmed, Some(receipt), None)
             }
             None => Ok(stored.state),
         }

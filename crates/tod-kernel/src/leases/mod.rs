@@ -5,6 +5,13 @@ use tod_core::verbs::{LEASE_TERM_MS, Lease};
 
 use crate::{Kernel, KernelError, Plan, commit_error};
 
+/// A task version mismatch causes the lease's commit to conflict.
+pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
+    Transaction::new()
+        .check(Key::Task(lease.task), Expect::Version(version))
+        .fence(lease.task, lease.token)
+}
+
 impl Kernel {
     /// A lease is live while the store's clock stands at or before its expiry; another worker's claim is
     /// granted once the clock passes it. Each grant raises the fencing token.
@@ -25,7 +32,12 @@ impl Kernel {
                 .fencing_token
                 .successor()
                 .ok_or(KernelError::OutOfRange)?;
-            let expires_at = Timestamp::from_millis(now.as_millis().saturating_add(LEASE_TERM_MS));
+            let expires_at = now
+                .as_millis()
+                .checked_add(LEASE_TERM_MS)
+                .filter(|&at| at < u64::MAX)
+                .ok_or(KernelError::OutOfRange)?;
+            let expires_at = Timestamp::from_millis(expires_at);
             held.state = state;
             held.lease_holder = Some(self.worker);
             held.lease_expires_at = Some(expires_at);
@@ -35,10 +47,14 @@ impl Kernel {
         })
     }
 
-    /// The leased task with its store version, for a verb whose commit carries the lease's fence.
+    /// `leased` returns the task with the store version from the same fetch.
     pub(crate) fn leased(&self, lease: &Lease) -> Result<(Task, u64), KernelError> {
         let held = self.fetch::<Task>(Key::Task(lease.task))?;
-        self.fenced(lease, held)
+        let held = self.fenced(lease, held)?;
+        if held.0.state != TaskState::Running {
+            return Err(KernelError::IllegalTransition);
+        }
+        Ok(held)
     }
 
     /// Passes `held` on while its stored token is the lease's. Otherwise the store's fence judges the lease, so
@@ -49,6 +65,9 @@ impl Kernel {
         held: (Task, u64),
     ) -> Result<(Task, u64), KernelError> {
         if held.0.fencing_token == lease.token {
+            if held.0.lease_holder.is_none() {
+                return Err(KernelError::NotLeased);
+            }
             return Ok(held);
         }
         let fence = Transaction::new().fence(lease.task, lease.token);

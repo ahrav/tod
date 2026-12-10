@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::machines;
-use tod_core::ports::record_store::{Expect, Record, RecordKind, TRANSACTION_BOUND, Transaction};
+use tod_core::ports::record_store::{Expect, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    CorrelationId, Event, EventStatus, Key, Task, TaskId, TaskState, Timestamp, Wait, WaitState,
+    CorrelationId, Event, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, WaitRequest};
 
+use crate::leases::guarded;
 use crate::ledger::operation_id;
 use crate::{Kernel, KernelError, Plan};
 
@@ -27,7 +28,6 @@ impl Kernel {
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.attempt(|| {
             let (mut task, version) = self.leased(lease)?;
-            let now = self.now()?;
             let mut events = BTreeMap::new();
             let mut transaction = Transaction::new().fence(lease.task, lease.token);
             let (mut registered, mut opened) = (BTreeSet::new(), false);
@@ -35,17 +35,17 @@ impl Kernel {
                 if !registered.insert(request.correlation_id) {
                     continue;
                 }
-                let WaitPlan::New(wait, completion) = self.plan_wait(&task, request, now)? else {
+                let WaitPlan::New(wait, completion) = self.plan_wait(&task, request)? else {
                     continue;
                 };
-                if let Some((completed, at)) = completion {
-                    events.insert(completed.id, (completed, at));
+                if let Some((completed, event_version)) = completion {
+                    events.insert(completed.id, (completed, event_version));
                 }
                 opened |= wait.state == WaitState::Open;
                 transaction = transaction.put(Record::Wait(wait), Expect::Absent);
             }
             for &id in &step.handled {
-                let (mut event, at) = match events.remove(&id) {
+                let (mut event, event_version) = match events.remove(&id) {
                     Some(planned) => planned,
                     None => self.fetch::<Event>(Key::Event(id))?,
                 };
@@ -53,35 +53,35 @@ impl Kernel {
                     return Err(KernelError::WrongTask);
                 }
                 event.status = EventStatus::Handled;
-                events.insert(id, (event, at));
+                events.insert(id, (event, event_version));
             }
-            let mut operations = BTreeMap::new();
+            let mut requests = BTreeMap::new();
             for request in &step.effects {
-                let id = operation_id(&task, request);
-                let current = match operations.remove(&id) {
-                    Some(planned) => Some(planned),
-                    None => self.stored_operation(id)?,
-                };
-                if let Some(put) = self.plan_effect(&task, request, now, current)? {
-                    operations.insert(id, put);
+                requests.insert(operation_id(&task, request), request);
+            }
+            for (id, request) in requests {
+                let current = self.stored_operation(id)?;
+                if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
+                    transaction = transaction.put(Record::Operation(operation), expect);
                 }
             }
-            for (_, (operation, expect)) in operations {
-                transaction = transaction.put(Record::Operation(operation), expect);
-            }
-            for (_, (event, at)) in events {
-                transaction = transaction.put(Record::Event(event), Expect::Version(at));
+            for (_, (event, event_version)) in events {
+                let expect = Expect::Version(event_version);
+                transaction = transaction.put(Record::Event(event), expect);
             }
             let to = match step.then {
                 StepEnd::Continue => TaskState::Running,
                 StepEnd::Park => TaskState::Waiting,
                 StepEnd::Finish => TaskState::Done,
             };
-            let open_wait =
-                to == TaskState::Waiting && (opened || self.holds_open_wait(task.id)?);
-            // A step starts from `Running`: a parked or woken task runs again by a claim.
-            if task.state != TaskState::Running {
-                return Err(KernelError::IllegalTransition);
+            let mut open_wait = opened;
+            if to == TaskState::Waiting
+                && !opened
+                && let Some((correlation, wait_version)) = self.open_wait_of(task.id)?
+            {
+                let expect = Expect::Version(wait_version);
+                transaction = transaction.check(Key::Wait(correlation), expect);
+                open_wait = true;
             }
             task.state = machines::task(task.state, to, open_wait)?;
             let transaction = transaction.put(Record::Task(task), Expect::Version(version));
@@ -98,32 +98,28 @@ impl Kernel {
         wait: WaitRequest,
     ) -> Result<WaitState, KernelError> {
         self.attempt(|| {
-            let (task, _) = self.leased(lease)?;
-            let (new, completion) = match self.plan_wait(&task, &wait, self.now()?)? {
+            let (task, version) = self.leased(lease)?;
+            let (new, completion) = match self.plan_wait(&task, &wait)? {
                 WaitPlan::Registered(state) => return Ok(Plan::Done(state)),
                 WaitPlan::New(new, completion) => (new, completion),
             };
             let state = new.state;
-            let mut transaction = Transaction::new()
-                .fence(lease.task, lease.token)
-                .put(Record::Wait(new), Expect::Absent);
-            if let Some((event, at)) = completion {
-                transaction = transaction.put(Record::Event(event), Expect::Version(at));
+            let mut transaction = guarded(lease, version).put(Record::Wait(new), Expect::Absent);
+            if let Some((event, event_version)) = completion {
+                let expect = Expect::Version(event_version);
+                transaction = transaction.put(Record::Event(event), expect);
             }
             Ok(Plan::Commit(transaction, state))
         })
     }
 
-    fn plan_wait(
-        &self,
-        task: &Task,
-        request: &WaitRequest,
-        now: Timestamp,
-    ) -> Result<WaitPlan, KernelError> {
+    fn plan_wait(&self, task: &Task, request: &WaitRequest) -> Result<WaitPlan, KernelError> {
         let correlation = request.correlation_id;
         if let Some((stored, _)) = self.load::<Wait>(&Key::Wait(correlation))? {
             return Ok(WaitPlan::Registered(stored.state));
         }
+        let completion = self.early_completion(correlation, task.id)?;
+        let now = self.now()?;
         let mut wait = Wait::new(
             correlation,
             task.id,
@@ -134,13 +130,12 @@ impl Kernel {
             task.compartment,
             now,
         );
-        let completion = self.early_completion(correlation, task.id)?;
         let completion = match completion {
-            Some((mut event, at)) => {
+            Some((mut event, event_version)) => {
                 wait.state = machines::wait(wait.state, WaitState::Completed)?;
                 event.status = EventStatus::Handled;
                 event.task = Some(task.id);
-                Some((event, at))
+                Some((event, event_version))
             }
             None => None,
         };
@@ -153,7 +148,7 @@ impl Kernel {
         correlation: CorrelationId,
         task: TaskId,
     ) -> Result<Option<(Event, u64)>, KernelError> {
-        let events = self.scan::<Event>(RecordKind::Event)?;
+        let events = self.scan::<Event>()?;
         Ok(events.into_iter().find(|(event, _)| {
             event.correlation_id == Some(correlation)
                 && event.status == EventStatus::Pending
@@ -161,11 +156,14 @@ impl Kernel {
         }))
     }
 
-    fn holds_open_wait(&self, task: TaskId) -> Result<bool, KernelError> {
-        let waits = self.scan::<Wait>(RecordKind::Wait)?;
-        Ok(waits
-            .iter()
-            .any(|(wait, _)| wait.task == task && wait.state == WaitState::Open))
+    fn open_wait_of(&self, task: TaskId) -> Result<Option<(CorrelationId, u64)>, KernelError> {
+        let waits = self.scan::<Wait>()?;
+        let mut open = waits
+            .into_iter()
+            .filter(|(wait, _)| wait.task == task && wait.state == WaitState::Open);
+        Ok(open
+            .next()
+            .map(|(wait, version)| (wait.correlation_id, version)))
     }
 
     /// One unfenced commit settles the wait under its version, marks a completion event handled and returns a
@@ -185,7 +183,7 @@ impl Kernel {
             let mut transaction = Transaction::new();
             let to = match settlement {
                 Settlement::Completion(id) => {
-                    let (mut event, at) = self.fetch::<Event>(Key::Event(id))?;
+                    let (mut event, event_version) = self.fetch::<Event>(Key::Event(id))?;
                     if event.correlation_id != Some(correlation_id) {
                         return Err(KernelError::NotCorrelated);
                     }
@@ -195,7 +193,8 @@ impl Kernel {
                     if event.status != EventStatus::Handled || event.task.is_none() {
                         event.status = EventStatus::Handled;
                         event.task = Some(wait.task);
-                        transaction = transaction.put(Record::Event(event), Expect::Version(at));
+                        let expect = Expect::Version(event_version);
+                        transaction = transaction.put(Record::Event(event), expect);
                     }
                     WaitState::Completed
                 }
@@ -209,12 +208,15 @@ impl Kernel {
             wait.state = machines::wait(wait.state, to)?;
             let task = wait.task;
             transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
-            if let Some((mut held, at)) = self.load::<Task>(&Key::Task(task))?
-                && held.state == TaskState::Waiting
-            {
-                held.state = machines::task(held.state, TaskState::Pending, false)?;
-                transaction = transaction.put(Record::Task(held), Expect::Version(at));
-            }
+            let key = Key::Task(task);
+            transaction = match self.load::<Task>(&key)? {
+                Some((mut held, task_version)) if held.state == TaskState::Waiting => {
+                    held.state = machines::task(held.state, TaskState::Pending, false)?;
+                    transaction.put(Record::Task(held), Expect::Version(task_version))
+                }
+                Some((_, task_version)) => transaction.check(key, Expect::Version(task_version)),
+                None => transaction.check(key, Expect::Absent),
+            };
             Ok(Plan::Commit(transaction, SettleOutcome::Settled))
         })
     }
@@ -242,7 +244,7 @@ impl Kernel {
 
     /// Plans the cancel of up to `TRANSACTION_BOUND` open waits of `task`, with `true` while one is planned.
     fn cancel_open_waits(&self, task: TaskId) -> Result<Plan<bool>, KernelError> {
-        let waits = self.scan::<Wait>(RecordKind::Wait)?;
+        let waits = self.scan::<Wait>()?;
         let open = waits
             .into_iter()
             .filter(|(wait, _)| wait.task == task && wait.state == WaitState::Open)

@@ -1,6 +1,9 @@
 //! Decision 9 of the specification fixes these edges, and the kernel's verbs move every wait, operation and
-//! task through them. A write that keeps a record's state, such as a new payload of an `Intended` operation,
-//! calls none of them.
+//! task through them. Each function matches the source state exhaustively. A write that keeps a record's state
+//! calls a function only where the edge list holds that pair, as a claim or a continuing step of a running task
+//! does (`Running` to `Running`); a new payload of an `Intended` operation calls none.
+
+use std::fmt;
 
 use crate::records::{OperationState, TaskState, WaitState};
 
@@ -10,13 +13,34 @@ pub struct Refused<S> {
     pub to: S,
 }
 
+impl<S: fmt::Debug> fmt::Display for Refused<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the move from {:?} to {:?} is refused",
+            self.from, self.to
+        )
+    }
+}
+
+impl<S: fmt::Debug> std::error::Error for Refused<S> {}
+
+fn judged<S>(legal: bool, from: S, to: S) -> Result<S, Refused<S>> {
+    if legal {
+        Ok(to)
+    } else {
+        Err(Refused { from, to })
+    }
+}
+
 /// Completion, timeout and cancel settle a wait once, and the first settlement stands (invariant 3).
 pub fn wait(from: WaitState, to: WaitState) -> Result<WaitState, Refused<WaitState>> {
     use WaitState::{Cancelled, Completed, Open, TimedOut};
-    match (from, to) {
-        (Open, Completed | TimedOut | Cancelled) => Ok(to),
-        _ => Err(Refused { from, to }),
-    }
+    let legal = match from {
+        Open => matches!(to, Completed | TimedOut | Cancelled),
+        Completed | TimedOut | Cancelled => false,
+    };
+    judged(legal, from, to)
 }
 
 /// `dispatch` sends only after the move into `Dispatched`. An outcome it cannot establish rests in `Unknown`
@@ -26,11 +50,13 @@ pub fn operation(
     to: OperationState,
 ) -> Result<OperationState, Refused<OperationState>> {
     use OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};
-    match (from, to) {
-        (Intended, Dispatched) | (Dispatched, Confirmed | Failed | Unknown) => Ok(to),
-        (Unknown, Confirmed | Failed) => Ok(to),
-        _ => Err(Refused { from, to }),
-    }
+    let legal = match from {
+        Intended => matches!(to, Dispatched),
+        Dispatched => matches!(to, Confirmed | Failed | Unknown),
+        Unknown => matches!(to, Confirmed | Failed),
+        Confirmed | Failed => false,
+    };
+    judged(legal, from, to)
 }
 
 /// `open_wait` says whether the task holds an open wait once the move lands; only a park into `Waiting` reads
@@ -41,13 +67,13 @@ pub fn task(
     open_wait: bool,
 ) -> Result<TaskState, Refused<TaskState>> {
     use TaskState::{Cancelled, Done, Pending, Running, Waiting};
-    match (from, to) {
-        (Pending | Running | Waiting, Running | Cancelled)
-        | (Running, Done)
-        | (Waiting, Pending) => Ok(to),
-        (Running, Waiting) if open_wait => Ok(to),
-        _ => Err(Refused { from, to }),
-    }
+    let legal = match from {
+        Pending => matches!(to, Running | Cancelled),
+        Running => matches!(to, Running | Done | Cancelled) || (to == Waiting && open_wait),
+        Waiting => matches!(to, Running | Pending | Cancelled),
+        Done | Cancelled => false,
+    };
+    judged(legal, from, to)
 }
 
 #[cfg(test)]
@@ -113,6 +139,11 @@ mod tests {
             (Unknown, Failed),
         ];
         judge_every_pair(&OPERATIONS, &legal, operation);
+        let refused = operation(Confirmed, Failed).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the move from Confirmed to Failed is refused"
+        );
         assert!(
             operation(Unknown, Dispatched).is_err(),
             "Unknown refuses dispatch"

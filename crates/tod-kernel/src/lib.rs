@@ -1,16 +1,21 @@
 //! Tod's kernel: the verbs over the core's called ports.
 //!
-//! A verb reads what it needs through the record store, plans one transaction from those reads, and commits
-//! it. A commit that meets `Conflict` means another handle wrote first, so the verb reads again and plans
-//! anew, up to `ATTEMPTS` times. Every other failure of a port ends the verb with an error.
+//! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
+//! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
+//! batches, and `dispatch` commits its mark before the destination call and the outcome after it; an error in
+//! one phase keeps the commits of the phases before it. On `Conflict` the verb plans that transaction again
+//! from fresh reads; `ATTEMPTS` counts every plan of one transaction. A port failure ends the verb with an
+//! error. Before returning, `intake` records each failed read and `dispatch` records the destination's
+//! refusal or unknown outcome.
 
 use std::fmt;
 
 use tod_core::machines;
+use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{CommitError, Record, RecordKind, Transaction, Versioned};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Event, Key, Note, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Event, Key, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
 };
 
 mod gate;
@@ -20,7 +25,8 @@ mod ledger;
 mod router;
 mod tasks;
 
-/// The plans one verb call commits before it returns `KernelError::Contended`.
+/// The verb returns `KernelError::Contended` when every one of `ATTEMPTS` plans of one transaction meets
+/// `Conflict`; a verb that commits in phases gives each phase this bound.
 const ATTEMPTS: usize = 8;
 
 #[derive(Debug)]
@@ -52,11 +58,13 @@ pub enum KernelError {
     NotFound(Key),
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
-    /// The state machine of the record refuses the move the call asks for.
+    /// The record's state machine rejects the requested transition, or a step names a task that is not
+    /// `Running`.
     IllegalTransition,
-    /// The call names an event or an operation that belongs to a task other than the lease's.
+    /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
+    /// a completion and its wait belong to different tasks.
     WrongTask,
-    /// A completion event that carries another correlation id than the wait's.
+    /// A completion event lacks the wait's correlation id.
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
@@ -64,8 +72,11 @@ pub enum KernelError {
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
-    /// A worker's clock reads past the time range of an id, or a fencing token is at its largest value.
+    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, or a
+    /// lease expiry leaves no later store time.
     OutOfRange,
+    /// The token matches, but the task has yet to receive its first lease.
+    NotLeased,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +107,7 @@ impl fmt::Display for KernelError {
             Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
             Self::Contended => f.write_str("the records kept changing under the call"),
             Self::OutOfRange => f.write_str("a clock or a token is out of range"),
+            Self::NotLeased => f.write_str("no claim granted the lease"),
         }
     }
 }
@@ -118,8 +130,8 @@ impl<S> From<machines::Refused<S>> for KernelError {
     }
 }
 
-/// Every failure of a port read, a blob call or an intake or destination call ends the verb the same way.
-fn unavailable<E>(_: E) -> KernelError {
+/// A failed store read, blob call, intake acknowledgement or destination lookup returns `Unavailable`.
+fn unavailable(_: PortError) -> KernelError {
     KernelError::Unavailable
 }
 
@@ -129,14 +141,16 @@ enum Plan<T> {
     Commit(Transaction, T),
 }
 
-/// A record type that the store returns as one variant of `Record`.
+/// A record type that the store returns as one variant of `Record`, under keys of `KIND`.
 trait Stored: Sized {
+    const KIND: RecordKind;
     fn from_record(record: Record) -> Option<Self>;
 }
 
 macro_rules! stored {
     ($($name:ident),+) => {$(
         impl Stored for $name {
+            const KIND: RecordKind = RecordKind::$name;
             fn from_record(record: Record) -> Option<Self> {
                 match record {
                     Record::$name(inner) => Some(inner),
@@ -147,7 +161,7 @@ macro_rules! stored {
     )+};
 }
 
-stored!(Scope, Event, Task, Wait, Operation, SourceCursor, Note);
+stored!(Scope, Event, Task, Wait, Operation, SourceCursor);
 
 fn unpack<T: Stored>(row: Versioned) -> Option<(T, u64)> {
     let version = row.version();
@@ -163,8 +177,9 @@ impl Kernel {
         self.ports.record_store.get(key).map_err(unavailable)
     }
 
-    /// The record at `key` with its store version, or `None` when the key holds no record of type `T`.
+    /// The record at `key` with its store version, or `None` when `key` is absent. `key` is of `T::KIND`.
     fn load<T: Stored>(&self, key: &Key) -> Result<Option<(T, u64)>, KernelError> {
+        debug_assert_eq!(key.kind(), T::KIND, "a load names a key of its type");
         Ok(self.get(key)?.and_then(unpack))
     }
 
@@ -172,8 +187,9 @@ impl Kernel {
         self.load(&key)?.ok_or(KernelError::NotFound(key))
     }
 
-    fn scan<T: Stored>(&self, kind: RecordKind) -> Result<Vec<(T, u64)>, KernelError> {
-        let rows = self.ports.record_store.scan(kind).map_err(unavailable)?;
+    /// `scan` preserves the record store's scan order and pairs each `T` with its store version.
+    fn scan<T: Stored>(&self) -> Result<Vec<(T, u64)>, KernelError> {
+        let rows = self.ports.record_store.scan(T::KIND).map_err(unavailable)?;
         Ok(rows.into_iter().filter_map(unpack).collect())
     }
 
