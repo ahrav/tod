@@ -1370,7 +1370,8 @@ N = 200 the acceptance binary took about 8 seconds against its 5-second bound; a
 ruling, it took about 5 seconds, 4.95 to 5.86 seconds over six runs, with no margin. By the lead's ruling of
 2026-12-10 15:05 UTC, N is 50: store B takes 450 further commits, and the control still fails a restart that
 scans the history by a wide margin. At N = 50 the acceptance binary takes about 2.3 seconds for one seed (2.31 to
-2.36 seconds over six runs of seed 0, and at most 2.38 seconds a seed over the seed set). This replaces the N of 100 that this entry named before. The 30 records a
+2.36 seconds over six runs of seed 0, and at most 2.40 seconds a seed over the seed set after its first run, which
+also links the test binary). This replaces the N of 100 that this entry named before. The 30 records a
 commit, the 5-second bound and the store's sync mode stay as they ship, and the case adds no knob of its own.
 
 ### The record store's adapter after its first review
