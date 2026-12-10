@@ -1071,6 +1071,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
             .any(|write| action.starts_with(write))
                 || (action.starts_with("Pragma")
                     && !settings.iter().any(|name| action.contains(name))
+                    && !action.contains("\"writable_schema\", pragma_value: Some(\"RESET\")")
                     && !(action.contains("pragma_value: None")
                         && reads.iter().any(|name| action.contains(name))))
         })
@@ -1147,6 +1148,15 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
             &actions,
             "Pragma",
             "\"read_uncommitted\", pragma_value: Some",
+        );
+        let reset = position(
+            &actions,
+            "Pragma",
+            "\"writable_schema\", pragma_value: Some(\"RESET\")",
+        );
+        assert!(
+            matches!((reset, full), (Some(a), Some(b)) if a < b),
+            "{name}: the schema reset comes before synchronous: {actions:?}"
         );
         let begin = position(&actions, "Transaction", "Begin");
         let schema = position(&actions, "Read", "sqlite_master");
@@ -1947,6 +1957,26 @@ fn from_connection_refuses_schema_repair_mode() {
     assert_eq!(
         SqliteStore::from_connection(Connection::open(&path).expect("open"), clock())
             .expect_err("a root page past the file"),
+        OpenError::Damaged { code: 11 }
+    );
+    let warm = Connection::open(&path).expect("open");
+    warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+        .expect("turn on repair mode");
+    let objects: i64 = warm
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .expect("load the schema in repair mode");
+    assert_eq!(
+        objects, 6,
+        "repair mode loads the schema with its error suppressed"
+    );
+    assert!(
+        !warm
+            .set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, false)
+            .expect("turn off repair mode"),
+        "repair mode is off at adoption"
+    );
+    assert_eq!(
+        SqliteStore::from_connection(warm, clock()).expect_err("a schema cached in repair mode"),
         OpenError::Damaged { code: 11 }
     );
     remove(&parent);

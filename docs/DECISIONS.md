@@ -562,6 +562,17 @@ checkpoint, since that checkpoint would truncate the file up to the log's page c
 zeros, so the next open finds the same cut; a test shows the cut and its refusal standing on a second open.
 The deploy increment looks at this rule again under power loss, where a torn write can leave a part page.
 
+A schema cached in repair mode is loaded again. After the refusal of an active repair setting and before
+the `synchronous` statement, `from_connection` runs `PRAGMA writable_schema = RESET`, which turns the setting
+off and drops every cached schema of the connection without reading the file, so `synchronous` loads the
+schema again with its errors reported. The earlier entry let a schema load that the caller ran before
+adoption stand: a caller could load a damaged schema with repair mode on, turn the setting off and pass the
+connection, and every check then read the cached schema. A test passes such a warm connection, holding an
+index whose root page lies past the file, and sees it refused as `Damaged`, as a fresh connection is. A
+recovery that the caller ran before adoption still stands, and so does a cached schema where the caller's
+authorizer ignores the reset; the write oracle of the tests counts the reset as a setting, since it writes
+nothing to the file.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

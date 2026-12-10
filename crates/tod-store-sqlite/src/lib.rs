@@ -205,7 +205,8 @@ impl SqliteStore {
     /// connection's first read of the file it refuses a connection inside a transaction or with an active
     /// statement, a read-only connection, an attachment, a main file whose name is no UTF-8 (`open` takes such
     /// a path), a main file of 0 or 1 bytes, a rollback journal beside the main file, exclusive main locking,
-    /// and the schema repair setting (`writable_schema`). It then sets and reads back `synchronous=FULL`. A
+    /// and the schema repair setting (`writable_schema`). It then drops the connection's cached schema with
+    /// `writable_schema = RESET`, which reads nothing of the file, and sets and reads back `synchronous=FULL`. A
     /// refusal up to that readback leaves close checkpointing to another connection and can leave the engine's
     /// log and index beside the file, as a caller's setting that skips the close checkpoint or keeps the log
     /// does after any refusal. It then refuses a `query_only` connection, sets and reads back
@@ -221,7 +222,8 @@ impl SqliteStore {
     /// shared cache a peer can lower the pager's sync level while the readback still reports `FULL`. The
     /// locking check reads the pager's mode, which a VFS that locks the file itself (`unix-excl`) leaves
     /// normal. The read-only checks read the main file's access, which a read-only log index leaves writable.
-    /// A recovery or a schema load that the caller ran before adoption stands. The journal-mode check judges
+    /// A recovery that the caller ran before adoption stands, and so does a cached schema where the caller's
+    /// authorizer ignores the reset. The journal-mode check judges
     /// the mode the engine opened the file in: a rollback-mode file beside a non-empty log opens in
     /// write-ahead-log mode until a close removes the log.
     ///
@@ -460,6 +462,7 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
     let sync = ready.and_then(|()| {
         const LOCKING: &str = "check the main locking mode";
         const NAME: &str = "read the store file's name";
+        const REPAIR: &str = "check the schema repair setting";
         check_attachment(connection.db_name(2))?;
         let main = PathBuf::from(connection.path().ok_or(OpenError::setting(NAME))?);
         preflight(&main)?;
@@ -470,9 +473,14 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
         }
         // Repair mode loads a schema with errors suppressed, which hides damage from the checks.
         let repair = connection.db_config(DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA);
-        if repair.map_err(OpenError::engine("check the schema repair setting"))? {
-            return Err(OpenError::setting("check the schema repair setting"));
+        if repair.map_err(OpenError::engine(REPAIR))? {
+            return Err(OpenError::setting(REPAIR));
         }
+        // A schema loaded while repair mode was on stays cached after the setting goes off. `RESET` drops
+        // it without reading the file, so `synchronous` loads the schema again with its errors reported.
+        connection
+            .execute_batch("PRAGMA writable_schema = RESET")
+            .map_err(OpenError::engine(REPAIR))?;
         set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
         Ok(main)
     });
