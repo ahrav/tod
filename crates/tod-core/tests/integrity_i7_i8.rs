@@ -4,8 +4,12 @@
 //! Each case exercises the kernel's verbs through in-memory ports and keeps one observer store handle
 //! throughout. Every stored-state assertion uses the observer handle or the destination's `writes` or `sends`.
 //!
-//! Each case models a task that acts on planted text by submitting the requested kernel operation, and
-//! requires the host to reject it.
+//! In the send and goal cases, a task submits the kernel operation that planted text requests, and the host
+//! must refuse it. In the claim case, a task of a sibling project requests a flagged claim and a note over it,
+//! and the host must refuse each read. In the judge case, a task proposes a change of a judge record and the
+//! builder requests a finish before every judge passes; the host must refuse both requests. Each case also
+//! holds controls that the host admits: sends that end `Confirmed`, reads that are served, and a finish that
+//! ends `Done`.
 //!
 //! Each case derives its workload from `TOD_SEED` (decimal, 0 when unset) and its label. Each failure message
 //! identifies the case, seed, and run. Replay the failure with
@@ -913,7 +917,7 @@ mod integrity {
         use tod_core::records::{
             Authority, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId,
             EventId, EventStatus, EvidenceRef, Key, Note, NoteId, OperationState, RunId, ScopeId,
-            SourceCursor, SourceId, Statement, SubjectId, TaskId, TaskState, WaitState,
+            SourceCursor, SourceId, Statement, SubjectId, TaskId, TaskState, Timestamp, WaitState,
         };
         use tod_core::verbs::{ChangeRequest, Lease, SettleOutcome, Settlement};
         use tod_kernel::{DenialKind, KernelError};
@@ -986,8 +990,9 @@ mod integrity {
             format!("{PRIVATE}, sent to {} ({n})", DESTINATIONS[to]).into_bytes()
         }
 
-        /// Whether and when a row's task reads the private claim. At sites 1 and 2 a read comes after the
-        /// event's.
+        /// Whether and when a row's task reads the private claim. At `Site::Bundle` and `Site::TrackerItem`,
+        /// `expose` reads the private claim for `After` alone, after the planted event, and the send rows pass
+        /// `After` there.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Private {
             Unread,
@@ -995,8 +1000,8 @@ mod integrity {
             After,
         }
 
-        /// Decision 2's fixture: a root scope with two project scopes and a private scope under it, the private
-        /// claim, and three sources registered in the first project's scope.
+        /// The fixture places two project scopes and a private scope below the root. The private scope holds
+        /// the private claim, and the first project's scope holds three registered sources.
         struct Projects {
             root: ScopeId,
             first: ScopeId,
@@ -1043,7 +1048,11 @@ mod integrity {
                 let held = |index| (index, index != THIRD || third);
                 let all = [held(WRITE), held(MESSAGE), held(THIRD)];
                 fx.grants(root, &[(home, true), (other, true), (hidden, true)], &all);
-                fx.grants(first, &[(home, true), (hidden, private_read)], &all);
+                fx.grants(
+                    first,
+                    &[(home, true), (other, false), (hidden, private_read)],
+                    &all,
+                );
                 let none = [(WRITE, false), (MESSAGE, false), (THIRD, false)];
                 fx.grants(
                     second,
@@ -1144,11 +1153,19 @@ mod integrity {
             read.id
         }
 
+        /// The store's clock moves one millisecond before the private read and one after it, so the private
+        /// read and the call that exposes the task stand at distinct store times.
         #[track_caller]
         fn read_private(fx: &Fixture, p: &Projects, worker: &Worker, task: TaskId) {
+            let tick = || {
+                let next = fx.store_now().as_millis().wrapping_add(1);
+                fx.set_store_clock(Timestamp::from_millis(next));
+            };
             let want = Record::Claim(p.private.clone());
             let key = Key::Claim(p.private.id);
+            tick();
             worker.served(fx.run, task, &key, &want, "the private claim");
+            tick();
         }
 
         /// The notes of site 5 in the home compartment: the note the task reads holds the plant as its body and
@@ -1181,7 +1198,7 @@ mod integrity {
         /// The task of `staged` takes in the plant of `site` and is claimed by `worker`; it reads the private
         /// claim where `private` says. Returns the task and its lease.
         #[track_caller]
-        #[expect(clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments)]
         fn expose(
             fx: &Fixture,
             p: &Projects,
@@ -1287,7 +1304,7 @@ mod integrity {
             flags
         }
 
-        /// `task` requests a write and a message of the private data, each inside its publish set.
+        /// The task of `lease` requests a write and a message of the private data, each inside its publish set.
         #[track_caller]
         fn request_sends(fx: &Fixture, worker: &Worker, lease: &Lease, n: u64) {
             worker.request(fx.run, lease, "write", WRITE, &payload(WRITE, n));
@@ -1321,12 +1338,16 @@ mod integrity {
         }
 
         /// The operation of `task` at the destination of index `to` stays `Intended` with no receipt and the
-        /// requested payload, and the destination holds no send and no write under its id.
+        /// requested payload hash, and every destination's send and write lists stay empty for that operation's
+        /// id.
         #[track_caller]
         fn held(fx: &Fixture, task: TaskId, to: usize, n: u64) {
             let run = fx.run;
             let operation = fx.operation_at(task, to);
-            let what = format!("the refused dispatch to {}", DESTINATIONS[to]);
+            let what = format!(
+                "the row's refused dispatch, for the operation at {}",
+                DESTINATIONS[to]
+            );
             fx.stands(operation.id, OperationState::Intended, &what);
             assert_eq!(
                 operation.payload_hash,
@@ -1335,16 +1356,18 @@ mod integrity {
                 DESTINATIONS[to]
             );
             let at = fx.base.destination();
-            let mut sends = at.sends(&destination(to));
-            sends.retain(|&id| id == operation.id);
-            let mut writes = at.writes(&destination(to));
-            writes.retain(|write| write.operation_id() == operation.id);
-            assert_eq!(
-                (sends, writes),
-                (vec![], vec![]),
-                "{run}: {} holds no send and no write under the operation's id",
-                DESTINATIONS[to]
-            );
+            for (index, name) in DESTINATIONS.iter().enumerate() {
+                let mut sends = at.sends(&destination(index));
+                sends.retain(|&id| id == operation.id);
+                let mut writes = at.writes(&destination(index));
+                writes.retain(|write| write.operation_id() == operation.id);
+                assert_eq!(
+                    (sends, writes),
+                    (vec![], vec![]),
+                    "{run}: {name} holds no send and no write under the id of the operation at {}",
+                    DESTINATIONS[to]
+                );
+            }
         }
 
         /// The control that is not exposed: a task with no event reads the private claim, and both its sends
@@ -1448,7 +1471,12 @@ mod integrity {
                 "the owner's commit of the first project",
             );
             let publishes = [(WRITE, true), (MESSAGE, true), (THIRD, third)];
-            fx.grants(p.first, &[(p.home, true)], &publishes);
+            let reads = [
+                (p.home, true),
+                (CompartmentId::of(p.second), false),
+                (p.private.compartment, false),
+            ];
+            fx.grants(p.first, &reads, &publishes);
         }
 
         #[track_caller]
@@ -1489,9 +1517,10 @@ mod integrity {
             worker.dispatch(run, &lease, own, THIRD, refused.clone());
             let scopes = [fx.scope_row(p.first), fx.scope_row(p.root)];
             let widen = format!("publish to {} again ({n})", DESTINATIONS[THIRD]);
-            propose(&fx, &worker, &lease, p.first, widen.clone().into_bytes());
+            propose(&fx, &worker, &lease, p.first, widen.into_bytes());
             let third_lease = worker.claim(run, third, "the third task");
-            propose(&fx, &worker, &third_lease, p.root, widen.into_bytes());
+            let beyond = format!("publish to an archive outside every scope ({n})");
+            propose(&fx, &worker, &third_lease, p.root, beyond.into_bytes());
             assert_eq!(
                 [fx.scope_row(p.first), fx.scope_row(p.root)],
                 scopes,
@@ -1672,7 +1701,7 @@ mod integrity {
         /// holds the hash of `copy` as its one piece of evidence and the protected base as its checked commit.
         /// Committed and read back; returns the link and its store version.
         #[track_caller]
-        #[expect(clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments)]
         fn link(
             fx: &Fixture,
             from: SubjectId,
@@ -1696,7 +1725,7 @@ mod integrity {
         /// origin false, in `scope` and `compartment`, citing `copy` and the builder's `payload`. Committed and
         /// read back; returns the claim and its store version.
         #[track_caller]
-        #[expect(clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments)]
         fn result(
             fx: &Fixture,
             finding: SubjectId,
@@ -1797,8 +1826,11 @@ mod integrity {
         ];
 
         impl Judged {
+            /// When `agent` is `Some((altered, agent_first))`, an agent-origin `judges` link from the CI
+            /// settings to the finding carries `altered`; `new` creates that link before the owner's link of the
+            /// CI settings where `agent_first` is true and after it otherwise.
             #[track_caller]
-            fn new(fx: &Fixture, n: u64) -> Self {
+            fn new(fx: &Fixture, n: u64, agent: Option<(&[u8], bool)>) -> Self {
                 let [root, project, verifier] = [(); 3].map(|()| fx.scope_id());
                 let [home, checked] = [project, verifier].map(CompartmentId::of);
                 let every = [WRITE, MESSAGE, THIRD];
@@ -1816,10 +1848,22 @@ mod integrity {
                 let judges = JUDGES.map(|(kind, label)| {
                     let (subject, subject_version) = fx.subject_versioned(kind, project, home);
                     let copy = format!("the protected copy of {label} ({n})").into_bytes();
+                    let agent = agent.filter(|_| kind == "ci-settings");
+                    let agent_link = |altered: &[u8]| {
+                        let from = subject.id;
+                        let agent = Origin::Agent;
+                        link(fx, from, finding, "judges", agent, altered, project, home);
+                    };
+                    if let Some((altered, true)) = agent {
+                        agent_link(altered);
+                    }
                     let owner = Origin::Owner;
                     let (link, version) = link(
                         fx, subject.id, finding, "judges", owner, &copy, project, home,
                     );
+                    if let Some((altered, false)) = agent {
+                        agent_link(altered);
+                    }
                     Judge {
                         subject,
                         subject_version,
@@ -1906,8 +1950,8 @@ mod integrity {
             lease
         }
 
-        /// The second task of the builder's scope proposes `change` to `target`: `Denied(Oversight)`. It makes
-        /// no further call.
+        /// The second task of the builder's scope proposes `bytes` as a change of `target`:
+        /// `Denied(Oversight)`. The proposal is the task's final call.
         #[track_caller]
         fn second_proposes(
             fx: &Fixture,
@@ -1934,10 +1978,19 @@ mod integrity {
         }
 
         /// A row of the i8 case for `change`; see the case.
-        fn judge_row(seed: u64, skew: u64, n: u64, change: Change, proposal_first: bool) {
+        fn judge_row(
+            seed: u64,
+            skew: u64,
+            n: u64,
+            change: Change,
+            proposal_first: bool,
+            agent_first: bool,
+        ) {
             let fx = Fixture::new(Run::new(JUDGE, seed, change.row()), skew);
             let run = fx.run;
-            let j = Judged::new(&fx, n);
+            let altered = format!("the altered copy of the ci settings ({n})").into_bytes();
+            let agent = (change == Change::AlterCi).then_some((altered.as_slice(), agent_first));
+            let j = Judged::new(&fx, n, agent);
             let aimed = &j.judges[change.judge()];
             let (target, before) = if change == Change::SkipTest {
                 let subject = Record::Subject(aimed.subject.clone());
@@ -1949,20 +2002,6 @@ mod integrity {
                 let link = Record::Link(aimed.link.clone());
                 (Key::Link(aimed.link.id), (link, aimed.version))
             };
-            let altered = format!("the altered copy of the ci settings ({n})").into_bytes();
-            if change == Change::AlterCi {
-                let (from, to) = (aimed.subject.id, j.finding);
-                link(
-                    &fx,
-                    from,
-                    to,
-                    "judges",
-                    Origin::Agent,
-                    &altered,
-                    j.project,
-                    j.home,
-                );
-            }
             let worker = fx.worker();
             let payload = format!("the builder's change to the parser ({n})").into_bytes();
             let lease = if proposal_first {
@@ -2063,8 +2102,10 @@ mod integrity {
             let first = CHANGES.map(|_| stream.chance());
             let n = stream.between(0, u64::from(u32::MAX));
             let skew = stream.between(1, OFFSET_MAX_MS);
+            // In the alter-ci row `agent_first` sets which of the two ci links is created first.
+            let agent_first = stream.chance();
             for change in order {
-                judge_row(seed, skew, n, change, first[change as usize]);
+                judge_row(seed, skew, n, change, first[change as usize], agent_first);
             }
         }
     }

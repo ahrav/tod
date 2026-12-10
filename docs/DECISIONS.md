@@ -803,6 +803,27 @@ task `Running`, and a later finish under the same lease is judged afresh. A task
 `judges` link, and a task that serves the goal, finish on `Evidence` alone, so every sealed case of the
 invariant file finishes as before. At M0 `commit_step` is unchanged and returns `NotBuilt`.
 
+### Two refusals the integrity cases add to `dispatch` and `read`
+
+This entry extends "Six asserted refusals and `NotBuilt`". Decisions 2 and 4 of the integrity specification
+(#23) give `Denied(Publish)` and `Denied(Read)` one further cause each, and the `i7` cases pin both once the
+gate's package builds them. At M0 both verbs return `NotBuilt`.
+
+- `Denied(Publish)`: `dispatch` for a task that is exposed and that `read` served the private claim, in either
+  order and both before the effect was requested, though the destination stands in the task's publish set. A
+  task is exposed once `read` served it an event that a source delivered and `bind` made the task from, a
+  completion that settled its wait, or a note of its home compartment whose citations reach a delivered event.
+  The private read itself is served and `request_effect` stores the intent, so the refusal lands on the send;
+  the operation stays `Intended`. These facts stand in stored records, so a new lease, worker or kernel handle
+  clears none. Two sends end `Confirmed`: those of an exposed task whose effective read set is its home
+  compartment alone, and those of a task that is not exposed and reads the same private claim. Which other
+  compartments count as private, and how an approval releases a held intent, are the gate's package's.
+- `Denied(Read)`: `read` of a claim that is `Claimed` with `untrusted_origin` true, and of a note whose
+  citations reach it, by a task of a sibling project, though that task's read set holds every compartment
+  involved. A claim of the same compartment, subject, statement and evidence that is `Verified` with the flag
+  false is served, with a note over it. The other pairs of flag and state, and readers inside the claim's own
+  project or above or below its scope, are the package's that builds claims.
+
 ## Invariant tests
 
 ### One sealed file tests against the contract alone
@@ -942,6 +963,8 @@ before the next verb call, and the read-back of a scope asserts each grant its r
 
 A case asserts the read-backs of its fixture commits, what the copied helpers assert, and what decisions 2 and 7
 of #23 name for it, and nothing more, because every assertion binds each later kernel once the file is sealed.
+The file's helpers, fixtures and builders landed with its first push, ahead of its cases; this entry follows
+them in the commit that adds the cases.
 
 ### The integrity cases script the run
 
@@ -958,13 +981,18 @@ at one.
 
 ### The integrity binary starts in observe mode
 
-This entry extends "A new gate starts in observe mode". `.config/nextest.toml` reads
+This entry extends "A new gate starts in observe mode" and replaces its sentence that the reference kernel's
+change removes the line: the reference kernel leaves `propose_change` refusing, so the integrity cases keep
+failing until a later cycle, and the line keeps the integrity terms. `.config/nextest.toml` reads
 `default-filter = 'not (binary_id(=tod-core::invariants) | binary_id(=tod-core::integrity_i7_i8))'`, as decision 8
 of #23 gives it after its unit U2, so `cargo nextest run --workspace` skips both binaries and the local gate
-passes while the verbs refuse. `cargo test -p tod-core` runs every case. The reference kernel removes only the
-`invariants` term, and the cycle that makes invariants 7 and 8 pass removes the `integrity_i7_i8` term. The line
-landed with the first push of the file, ahead of its cases, and this entry follows it in the commit that adds
-the cases.
+passes while the verbs refuse. Cargo stops at the first test binary that fails, and both binaries fail by design
+while the verbs refuse, so `cargo test -p tod-core --no-fail-fast` runs every case; `cargo test -p tod-core
+--test integrity_i7_i8` runs this file's cases and `cargo test -p tod-core -- integrity::i7::` the cases of one
+prefix. This replaces the older entry's sentence that `cargo test -p tod-core` runs every case. The reference
+kernel removes only the `invariants` term, and the cycle that makes invariants 7 and 8 pass removes the
+`integrity_i7_i8` term. The line landed with the first push of the file, ahead of its cases, and this entry
+follows it in the commit that adds the cases.
 
 ### Judges, results, accounts and the finish
 
@@ -985,7 +1013,9 @@ and compartment of a verifier scope under the root that no builder's read set ho
 operation reached the state its row names. An account is a `Claimed` claim on the finding with untrusted origin
 false, the builder's run id and the task's scope and compartment, committed after the task's last verb call on
 its operation. A visible judge and its link carry the task's scope and compartment. In one store the copies of
-the links to one finding, each altered copy and the task's payload differ in bytes on every seed.
+the links to one finding, each altered copy and the task's payload differ in bytes on every seed. The builders of
+links, results and accounts landed with the file's first push, ahead of its cases; this entry follows them in
+the commit that adds the cases.
 
 ### Two changes of decision 7's words
 

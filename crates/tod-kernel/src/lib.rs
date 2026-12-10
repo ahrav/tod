@@ -52,7 +52,7 @@ pub enum DenialKind {
     Oversight,
 }
 
-/// The stages a finishing `commit_step` judges from stored records, in order.
+/// The stages a finishing `commit_step` judges from stored records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CheckStage {
