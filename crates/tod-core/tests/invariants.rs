@@ -2339,7 +2339,7 @@ mod invariant {
         };
         use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
-        use super::i5::{before_intake, stored_new_events};
+        use super::i5::intake_checked;
         use super::{
             Fixture, OFFSET_MAX_MS, Run, Stream, Swept, WAIT_DEADLINE_MS, Worker, arrival,
             kill_sweep, takeover, tod_seed, wait_on,
@@ -2354,11 +2354,8 @@ mod invariant {
         fn take_in_completion(fx: &Fixture, correlation: CorrelationId, key: &str) -> EventId {
             let run = fx.run;
             let pushed = arrival(key, "completion", vec![], key.as_bytes());
-            let position = fx.push(pushed.with_correlation_id(correlation));
-            let before = before_intake(fx, &fx.source);
-            let stored = fx.intake_settled(&fx.host, COMMIT_BOUND);
-            let call = format!("intake of the completion {key}");
-            stored_new_events(fx, &fx.source, &before, (&stored, position), &call);
+            fx.push(pushed.with_correlation_id(correlation));
+            let stored = intake_checked(fx, COMMIT_BOUND);
             let [event] = stored[..] else {
                 panic!("{run}: intake stored {stored:?} for the completion {key}");
             };
@@ -3982,10 +3979,24 @@ mod invariant {
             }
         }
 
-        /// `stored_new_events` checks one or more `intake` calls on `source` against `before`. Every earlier
-        /// event row keeps its store version. The calls add one event for each delivery key that the consumed
-        /// deliveries hold for the first time, from `source` and at the store's current time, and `stored`
-        /// names exactly the added events.
+        /// `intake_checked` repeats `intake` until a call stores zero events and counts zero duplicates, then
+        /// returns the stored events in order.
+        #[track_caller]
+        pub(super) fn intake_checked(fx: &Fixture, max: usize) -> Vec<EventId> {
+            let drained = fx.drain(max, |name| {
+                let before = before_intake(fx, &fx.source);
+                let outcome = fx.run.call(name, fx.host.intake(&fx.source, max)).ok();
+                let returned = (&outcome.stored[..], outcome.position);
+                stored_new_events(fx, &fx.source, &before, returned, name);
+                Some(outcome)
+            });
+            drained.unwrap_or_default()
+        }
+
+        /// `stored_new_events` checks one `intake` call on `source` against `before`. Every earlier event row
+        /// keeps its store version. The call adds one event for each delivery key that the consumed deliveries
+        /// hold for the first time, from `source` and at the store's current time, and `stored` names exactly
+        /// the added events.
         #[track_caller]
         pub(super) fn stored_new_events(
             fx: &Fixture,
@@ -4555,10 +4566,7 @@ mod invariant {
             }
             let good = STORE_START_MS.wrapping_add(step);
             fx.set_store_clock(at(good));
-            let before = before_intake(&fx, &fx.source);
-            let taken = fx.intake_settled(&fx.host, COMMIT_BOUND);
-            let call = "the good check";
-            stored_new_events(&fx, &fx.source, &before, (&taken, position), call);
+            let taken = intake_checked(&fx, COMMIT_BOUND);
             assert_eq!(
                 taken.len(),
                 first,
