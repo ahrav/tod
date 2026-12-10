@@ -263,6 +263,108 @@ crate of the core layer, takes the same attribute with its first code.
 
 ## Invariant tests
 
+## SQLite record store
+
+### `rusqlite` with the engine compiled in; five crates
+
+This entry replaces "Four crates, each with its layer", whose table names four crates and no more: the
+workspace holds five. `crates/tod-store-sqlite` joins the table with layer `adapter`, `publish = false`, and
+the role "the SQLite record store: the store file today, the record store port in a later unit". It depends on
+`tod-core` and `rusqlite` alone. Every other line of the replaced entry stands.
+
+`rusqlite` 0.43 (resolved 0.43.0) is declared once, in `[workspace.dependencies]`, with its default features off
+and `bundled` on, to give the record store a maintained, safe interface to SQLite; a binding of the engine's
+C interface would take far more than a hundred lines and its own `unsafe` code. `cargo tree -p rusqlite -e
+normal,build` counts 10 crates under it on the aarch64 host: `bitflags`, `fallible-iterator`,
+`fallible-streaming-iterator`, `libsqlite3-sys`, `smallvec`, and the build dependencies `cc`,
+`find-msvc-tools`, `shlex`, `pkg-config` and `vcpkg`; `cc`, `find-msvc-tools` and `shlex` were in the graph
+already under `blake3`, so the lock file gains 8 crates with `rusqlite` itself. Each is licensed MIT, or MIT
+or Apache-2.0 (`rusqlite` and `libsqlite3-sys` are MIT); the compiled-in SQLite source is in the public domain.
+`cargo deny check` under the campaign's policy reports advisories, bans, licenses and sources ok, and
+`cargo machete` finds no unused dependency.
+
+`bundled` compiles SQLite 3.54.1 into the binary, so every build, test and bench host runs the same engine
+version with the same compile options, whatever the host's system library holds, and the store relies on
+engine behavior that a test pins: the refusal answers by file length below and the `STRICT` tables. A test
+asserts that the linked engine is at least 3.51.3. The build host needs a C compiler, which `blake3` already
+needs. The default feature `cache` (a prepared-statement cache) stays off until a measured read needs it.
+
+### One table for all kinds, with index columns
+
+The layout's first step makes one `record` table for all eleven kinds, keyed by `(kind, key)`, `STRICT` and
+`WITHOUT ROWID`, and a one-row `meta` table that holds the layout number, the form level and the clock mark.
+The five nullable columns of `record` carry what the indexed reads of a later unit search, and each of the
+four partial indexes tests only whether its column is set, so an index holds the working set alone and the
+layout names no kind code. One table keeps a transaction over records of several kinds one engine
+transaction over one b-tree, and a new kind needs no layout step. The application id is `0x546F6452`
+(1416586322); `user_version` is the layout number.
+
+### `create` apart from `open`; the check order; one reason for a damaged file
+
+`create(dir, clock)` makes a store and refuses a path that exists; `open(dir, clock)` opens the store file
+read-write without the engine's create flag, so `open` never creates and a damaged or foreign file is never
+mistaken for an empty store. `from_connection(connection, clock)` runs the same checks on a connection the
+caller opened, which lets a test reach the engine's hooks and page limit with no test feature in `src/`. All
+three constructors return `OpenError`, one variant for each reason, checked in this order: no regular store
+file and a group or other mode bit (by `open` itself, before the engine opens the file); a damaged file or no
+database; a foreign or absent application id; no layout (`user_version` 0); a layout above the binary's; a
+journal mode other than the write-ahead log; a schema that differs from the layout's own; a missing `meta`
+row or one whose layout differs from `user_version`. One variant each covers a path that exists (`create`)
+and a connection inside a transaction, and one covers any other engine or filesystem error, with its class
+(busy, full, I/O, corrupt, other, from the engine's primary code) and its extended code. No variant holds a
+path or the engine's message text.
+
+The first check reads the schema table, so the engine's answers "not a database" and "corrupt" from any
+check are the one reason for a damaged file. Measured on the compiled-in SQLite 3.54.1: a file of 0 or 1
+bytes reads as application id 0 with no engine error and is refused as an absent application id, never
+filled; zero bytes and random bytes of 2 bytes or more, and a cut store of 2 to 23 bytes, give "not a
+database" (extended code 26); a cut store of 24 bytes or more inside its first page gives "corrupt" (11).
+They equal the boundaries the specification measured on SQLite 3.40.0. The schema check compares the rows
+`(type, name, tbl_name, sql)` of the schema table, in `(type, name)` order, with a scratch in-memory build of
+the layout steps up to the store's own layout number, so a store that holds a statistics table is refused,
+and the adapter runs no `ANALYZE`, `PRAGMA optimize` or `VACUUM`. The checks read the header, the schema
+table and one row, so the work of `open` stays the same as history grows.
+
+### What a refusal leaves unchanged
+
+A refusal runs no statement that writes and creates nothing. A store that was closed cleanly keeps its
+directory's names, lengths and bytes through a refusal, which the acceptance case asserts for every fixture.
+A store that a killed writer left with a log may have that log folded into the file when the refusing
+connection closes; its records, layout and header fields stay. The engine option that keeps the log at close
+stays unused, since with it every refused store that had no log would gain two engine files. While a
+connection is open, the adapter opens no store file through the standard library, since closing such a
+descriptor drops the process's locks on that file.
+
+### Layout steps under `user_version`
+
+The layout moves by ordered SQL steps in Rust source; the layout number is the count of steps a store has
+run, and `user_version` and `meta.layout` both hold it. `create` runs every step in its one transaction.
+`open` runs the pending steps in one transaction that also sets `user_version` and the `meta` row, so a step
+that fails leaves the schema, `user_version` and the `meta` row as they were. A binary refuses a store whose
+layout is above its own. A landed step's text is never edited, and a step only adds a table, a column or an
+index; a later projection arrives as an added column, a partial index and a bounded backfill outside `open`.
+The runner takes its step list as a parameter, so a unit test passes a second step of its own and the crate
+gains no public item for it.
+
+### The store's clock
+
+`now` returns the greatest of three values: the host's clock, the handle's last reading, and the
+`clock_mark` of the `meta` row, which `now` reads with one statement. Readings on one handle are
+nondecreasing whatever the host clock returns, and a mark that another process wrote raises every later
+reading. `now` returns `Unavailable` when the mark cannot be read. Every constructor takes the host clock as
+an `Arc<dyn Fn() -> Timestamp + Send + Sync>`, a plain function value, and the crate exports
+`system_clock`, the function the wiring passes. Raising the mark inside each commit belongs to the unit that
+adds commits.
+
+### One host, and the compiled-in engine alone on a live store
+
+Every process that opens a store runs on the host that holds its files, on a local filesystem: the
+write-ahead log needs memory shared between the processes. Only the engine compiled into the workspace opens
+a live store, so no second engine version or build of other options reads or writes the file while a Tod
+process holds it. A store directory has mode 0700 and each file in it 0600 whatever the process's umask:
+`create` sets both modes explicitly, and the engine gives its log and shared-memory files the mode of the
+store file.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
