@@ -1,0 +1,13 @@
+[package]
+name = "tod-store-sqlite"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's SQLite record store: the store file, created once, opened without creating, refused by a named reason when it is not this binary's own, moved forward by ordered layout steps, and the store's clock."
+
+[package.metadata.tod]
+layer = "adapter"
+
+[dependencies]
+rusqlite.workspace = true
+tod-core = { path = "../tod-core" }

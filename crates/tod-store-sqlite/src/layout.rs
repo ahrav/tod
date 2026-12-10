@@ -1,0 +1,86 @@
+//! The layout number is the count of steps a store has run; `user_version` and `meta.layout` both hold it.
+//! Keep the SQL of a landed step unchanged: a store that has run a step skips it at `open`. Put each schema
+//! change in a new step.
+
+use rusqlite::Connection;
+
+/// The application id of a Tod record store, `0x546F6452` (`TodR`).
+pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
+
+const FORM_LEVEL: i64 = 1;
+
+pub(crate) const STEPS: &[&str] = &[STEP_1];
+
+const STEP_1: &str = "\
+CREATE TABLE record (
+  kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1), body BLOB NOT NULL,
+  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
+  PRIMARY KEY (kind, key),
+  CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
+  CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX record_delivery ON record (delivery) WHERE delivery IS NOT NULL;
+CREATE INDEX record_pending_source ON record (pending_source, pending_since) WHERE pending_source IS NOT NULL;
+CREATE INDEX record_pending_correlation ON record (pending_correlation) WHERE pending_correlation IS NOT NULL;
+CREATE INDEX record_open_wait_task ON record (open_wait_task) WHERE open_wait_task IS NOT NULL;
+CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), layout INTEGER NOT NULL CHECK (layout >= 1),
+  form_level INTEGER NOT NULL CHECK (form_level >= 1), clock_mark INTEGER NOT NULL CHECK (clock_mark >= 0)) STRICT;
+";
+
+/// `(type, name, tbl_name, sql)`
+pub(crate) type SchemaRow = (String, String, String, Option<String>);
+
+pub(crate) fn schema_rows(connection: &Connection) -> rusqlite::Result<Vec<SchemaRow>> {
+    let mut statement = connection
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
+    rows.collect()
+}
+
+pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
+    let scratch = Connection::open_in_memory()?;
+    for step in steps {
+        scratch.execute_batch(step)?;
+    }
+    schema_rows(&scratch)
+}
+
+/// `run` applies `steps[from..]` and sets `user_version` and `meta.layout` to `steps.len()` in one
+/// `BEGIN IMMEDIATE` transaction. From 0 the transaction first sets the application id, and it inserts the
+/// `meta` row `(1, layout, 1, 0)`. If `run_inside` returns an error and the transaction remains open, `run`
+/// issues `ROLLBACK`.
+pub(crate) fn run(connection: &Connection, steps: &[&str], from: usize) -> rusqlite::Result<()> {
+    connection.execute_batch("BEGIN IMMEDIATE")?;
+    let result = run_inside(connection, steps, from);
+    if result.is_err() && !connection.is_autocommit() {
+        let _ = connection.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+fn run_inside(connection: &Connection, steps: &[&str], from: usize) -> rusqlite::Result<()> {
+    let layout = number(steps)?;
+    if from == 0 {
+        connection.execute_batch(&format!("PRAGMA application_id = {APPLICATION_ID}"))?;
+    }
+    for step in &steps[from..] {
+        connection.execute_batch(step)?;
+    }
+    if from == 0 {
+        connection.execute(
+            "INSERT INTO meta (id, layout, form_level, clock_mark) VALUES (1, ?1, ?2, 0)",
+            [layout, FORM_LEVEL],
+        )?;
+    } else {
+        connection.execute("UPDATE meta SET layout = ?1 WHERE id = 1", [layout])?;
+    }
+    connection.execute_batch(&format!("PRAGMA user_version = {layout}"))?;
+    connection.execute_batch("COMMIT")
+}
+
+/// The layout number that `steps` reach.
+pub(crate) fn number(steps: &[&str]) -> rusqlite::Result<i64> {
+    i64::try_from(steps.len()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+}
