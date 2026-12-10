@@ -3,10 +3,11 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::{Connection, TransactionState};
 use tod_store_sqlite::{FILE_NAME, OpenError, SqliteStore, system_clock};
 
 fn with_store(name: impl AsRef<OsStr>, test: impl FnOnce(&Path, Connection)) {
@@ -141,4 +142,44 @@ fn early_refusals_keep_committed_wal_for_a_full_connection() {
             },
         );
     }
+}
+
+/// The target of an unfinished backup whose handle is leaked holds a write transaction with autocommit on
+/// and no busy statement, so the read of the transaction state is the one check that refuses it.
+#[test]
+fn the_target_of_a_leaked_backup_is_refused_and_attempts_no_write() {
+    with_store("backup", |dir, source| {
+        let mut target = Connection::open(dir.join("copy.db")).expect("open the backup's target");
+        let backup = Backup::new(&source, &mut target).expect("start a backup");
+        let step = backup.step(1).expect("copy one page");
+        assert_eq!(step, StepResult::More, "the backup stays unfinished");
+        std::mem::forget(backup);
+        assert!(
+            target.is_autocommit()
+                && !target.is_busy()
+                && target.transaction_state(None::<&str>) == Ok(TransactionState::Write),
+            "the leaked backup holds a write transaction that autocommit and busy do not show"
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        target
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                sink.lock()
+                    .expect("lock the record")
+                    .push(format!("{:?}", context.action));
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        assert_eq!(
+            SqliteStore::from_connection(target, Arc::new(system_clock))
+                .expect_err("the target of a backup"),
+            OpenError::InTransaction
+        );
+        assert_eq!(
+            *seen.lock().expect("lock the record"),
+            ["Transaction { operation: Rollback }"],
+            "the refusal rolls the backup's transaction back and attempts no write"
+        );
+        drop(source);
+    });
 }

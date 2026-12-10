@@ -297,9 +297,13 @@ first release of its line that fixes the engine's write-ahead-log reset bug, whi
 the fix as a backport does not meet it. The build host needs a C compiler, which `blake3` already needs.
 The default feature `cache` (a prepared-statement cache) stays off until a measured read needs it. The
 crate's tests take the `hooks` feature as a dev-dependency, so a test installs an authorizer on a
-connection it hands to `from_connection`; the production build keeps `bundled` alone. SQLite reserves a backup's
-destination connection for the backup until it finishes. An unfinished backup therefore supplies no supported
-test case for the transaction-state check. The crate root sets
+connection it hands to `from_connection`; the production build keeps `bundled` alone. By the lead's ruling on
+the defect probe's report, the tests also take `backup`, with no added crate, for one case: the target of an
+unfinished backup whose handle is leaked holds a write transaction with autocommit on and no busy statement,
+and only the read of the connection's transaction state refuses it. The ticket's "`hooks` alone for tests" is
+widened by that one feature and no further, and a build without tests keeps `bundled` alone. SQLite leaves
+the use of a backup's target connection before the backup finishes without a defined result, so that test
+pins what the compiled-in engine does with a connection a caller can still hand to `from_connection`. The crate root sets
 `#![forbid(unsafe_code)]`, which covers the crate's own code; `rusqlite` and the engine hold the unsafe
 code of the binding.
 
