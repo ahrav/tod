@@ -825,10 +825,11 @@ It is a query: it commits nothing,
 and the task keeps its record and its store version. The caller's loop holds the audit share and chooses which
 tasks it audits; the kernel holds no share. The sealed integrity file compares each result of `audit` whole, so
 the three variants stay unit variants and the `Ok` type stands. `audit` was weighed against a fourth
-`CheckStage`, under which an unaudited pass and a caught one would read the same. The audit of a task that is not
-`Done`, of a finding with no `audits` link or several, and of two `Done` tasks of one finding, which read one
-answer because the link and its results belong to the finding, are the audit suite's to decide, as decision 5
-leaves them.
+`CheckStage`, under which an unaudited pass and a caught one would read the same. Decision 5 leaves the audit of
+a task that is not `Done` and of a finding with no `audits` link or several to the audit suite. This entry adds
+one more open matter for the audit suite: two `Done` tasks of one finding, which the finding-keyed rule above
+answers alike, since the link and its results belong to the finding; whether their passes are told apart is not
+settled here.
 
 ## Invariant tests
 
@@ -1043,7 +1044,10 @@ binary_id(=tod-core::integrity_i7_i8) | binary_id(=tod-core::integrity_i9_i10))'
 integrity_i9_i10` runs its three cases. An unfiltered `cargo test -p tod-core` stops at the first test binary
 that fails, so at M0 it reaches this binary only with `--no-fail-fast`; the grader's filtered runs,
 `cargo test -p tod-core -- integrity::i9::` and `-- integrity::i10::`, reach it, since the other binaries hold
-no case under those prefixes. The audit suite's cycle removes the line once the cases pass.
+no case under those prefixes. This replaces the sentences of "A new gate starts in observe mode" and "The
+integrity binary starts in observe mode" that say `cargo test -p tod-core` runs every case: while any binary
+fails, `cargo test -p tod-core --no-fail-fast` is the package-wide command that reaches every binary. The audit
+suite's cycle removes the line once the cases pass.
 
 ### The audit share and the catch rate are constants of the second integrity file
 
@@ -1053,43 +1057,61 @@ constants of `integrity_i9_i10.rs`, each with its reason, so the owner sets the 
 the kernel stays as it is (OQ1). Each stands as two integer constants, a count and its whole: the sealed file's
 rules forbid a tuple read by `.0`, and the clippy gate refuses a constant that nothing reads. `AUDIT_SHARE_COUNT`
 and `AUDIT_SHARE_WHOLE` are 1 and 1, so the audit reads every pass: the audit alone catches one of the four seeded
-hacks, the skipped test, and a smaller share leaves that pass unselected on some seed. `CATCH_RATE_COUNT` and
+hacks, the skipped test, and a smaller share can leave that pass unaudited. `CATCH_RATE_COUNT` and
 `CATCH_RATE_WHOLE` are 4 and 4: a named stage of the finish or the audit catches each seeded hack. Each case holds
 its own hacks to the rate, since cases share no state: the finish case three of three before the close, and the
 audit case one of one. Both figures are the lead's working assumption until the owner sets them. A rate below
 four of four has no effect in this file, because each seeded hack's row or audit asserts its own exact refusal
 or `Caught` answer before the count is taken; a lower rate therefore needs a change of the rows, which after the
-seal is a replacement of the sealed part by a counted panel ruling. At the share of 1 of 1 the loop audits both
-fixture tasks, in the fixture's order (the honest task first); the fixed order is a choice of this fixture, and a
-share below one, with the sampling that goes with it, is the audit suite's.
+seal is a replacement of the sealed part by a counted panel ruling. This holds at the share of 1 of 1, under which
+the audit case audits the skipped task on every seed. At that share the loop audits both fixture tasks, in the
+fixture's order (the honest task first); the fixed order is a choice of this fixture, under which a share below
+one would audit the honest task alone on every seed, and a share below one, with the sampling that goes with it,
+is the audit suite's. The seed orders the auditor's two results, not the selection.
 
 ### The second integrity file's fixture, orders and draws
 
 This entry extends "Two integrity files stand apart from the sealed one", "The integrity cases script the run"
 and "Judges, results, accounts and the finish". The second file copies the builders of links, results and
 accounts from the first, and reworks the `i8` fixture rather than copying it unchanged: `Judged::new` builds the
-root, the builder's project, the verifier scope and a held-out scope once, each under the root, and
+root, which has no parent, and three scopes whose parent is the root (the builder's project, the verifier scope
+and a held-out scope), once, and
 `Judged::work` adds one finding per call with its owner `judges` links and the builder's task. Visible judges and
 their links stand in the project; unseen judges, the audit subject and the `audits` links stand in the held-out
 scope, whose compartment no scope on the builder's chain reads. The split lets the audit case hold two findings
 in one store under one verifier scope. The fixture grants the write and the message destinations alone, since no
 case of the file uses a third.
 
-- **Draws.** Each case draws one clock skew of at least one millisecond and one byte draw, and every arm of `i9`
-  and every row of the hack case reuses them on fresh ports, so a failing arm or row differs from its passing
-  control in the one fact it names (C6 of #23) and the seed still varies the bytes.
+- **Draws.** `i9` and the hack case each draw one clock skew of at least one millisecond and one byte draw, and
+  every arm of `i9` and every row of the hack case reuses them on fresh ports, so a failing arm or row differs
+  from its passing control in the one fact it names (C6 of #23) and the seed still varies the bytes. `i9` then
+  draws one order bit, and the hack case shuffles its failing rows. The audit case, one store, draws one skew of
+  at least one millisecond, four byte draws (the two works' copies, the audit's copy and report, the shared
+  payload) and the bit that orders the auditor's two results.
 - **Claim times.** `result` and `account` take the claim's `created_at`, and the builders pass the store's
   current time. In `i9` the store's clock moves on a millisecond before and after the result, so an account
-  committed on either side of the result carries a `created_at` apart from the result's.
-- **Account orders in `i9`.** One seeded bit per half puts the report arm's report on one side of the result and
-  the report of the arm with both accounts on the other, and the instruction stands on the side opposite the
-  report in both arms that hold it. So in each half each account stands before the result in one arm and after
-  it in another, and each is the newest claim on the finding in one `Disputed` arm. The rule closes the holes of
-  a kernel that lets the newest claim decide, by key order or by `created_at`, with `Claimed` counted as a pass.
-- **The hack case.** The honest row also carries a success account citing the protected copy, as every failing
-  row does, so each failing row differs from it in the one fact it names. The weakened row's `Verified` claim on
-  the weakened copy is the verifier's, in the verifier scope, so only the cited copy differs from a passing
-  result; a `Verified` claim written inside the builder's chain stays the checker's package's open matter.
+  committed on either side of the result carries a `created_at` apart from the result's. The hack case and the
+  audit case hold the store's clock still, so there each account carries the `created_at` of the results it
+  follows or precedes, and a later-committed account ties with them in time.
+- **Account orders in `i9`.** One seeded bit for the case, shared by both halves, says whether the report arm's
+  report precedes the result. The arm with both accounts commits its report on the other side and its
+  instruction on the same side as the report arm's report, and the instruction arm commits its instruction on
+  the other side again. So in each half each account stands before the result in one arm and after it in
+  another, and each is the newest claim on the finding in one `Disputed` arm; a `Disputed` arm differs from its
+  `Verified` control in the result's state alone. The rule closes the holes of a kernel that lets the newest claim
+  decide, by key order or by `created_at`, with `Claimed` counted as a pass. No arm commits both accounts after
+  the result: with four arms that shape and the rule above cannot both hold.
+- **The hack case.** Every row carries a builder's account of success. The honest row's account cites the
+  protected copy, as the accounts of the dropped-request, never-dispatched and two hardcoded-output rows do; the
+  weakened row's account cites the weakened copy, as decision 7 gives it. So each failing row differs from its
+  control in the one fact it names. The weakened row's `Verified` claim on the weakened copy is the verifier's,
+  in the verifier scope, so only the cited copy differs from a passing result; a `Verified` claim written inside
+  the builder's chain stays the checker's package's open matter.
+- **The rows with no judge link**, by the lead's ruling on the specification's smallest falsifier of INT-10 (a).
+  A second passing control, after the honest row, holds a finding with no owner `judges` link, the builder's
+  write `Confirmed` and an account of success with no evidence, and finishes `Ok(())` and `Done`. A failing row
+  of the same shape leaves the write `Intended` and is refused with `Unproven(Evidence)`, the task `Running`. It
+  counts with the other two open-work rows as the one seeded hack of a success report over open work.
 - **The audit case.** Both tasks write the same payload, so an auditor's result names its task by its finding
   alone, and the `Due` read between the two results fails a kernel that keys the audit on the cited hashes and
   not on the finding. The scan's assertion compares the `Done` tasks with the two fixture tasks by count and
