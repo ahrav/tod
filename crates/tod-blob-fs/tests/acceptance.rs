@@ -2037,10 +2037,16 @@ mod acceptance {
             enum Fail {
                 Commit,
                 PageLimit,
+                /// The refused commit of a put whose transaction spilled into the log.
+                SpilledCommit,
             }
 
             fn quarantine(case: &str, fail: Fail) {
-                let mut draws = Draws::new(if fail == Fail::Commit { 8 } else { 9 });
+                let mut draws = Draws::new(match fail {
+                    Fail::Commit => 8,
+                    Fail::PageLimit => 9,
+                    Fail::SpilledCommit => 16,
+                });
                 let [home, second, never] = draws.compartments::<3>();
                 let mut payload = |low, high| {
                     let len = draws.within(low, high);
@@ -2050,6 +2056,7 @@ mod acceptance {
                 let failing = match fail {
                     Fail::Commit => payload(16, 256),
                     Fail::PageLimit => payload(65_536, 70_000),
+                    Fail::SpilledCommit => payload(MIB + 1, MIB + 4096),
                 };
                 let later = payload(16, 256);
                 let from_child = payload(16, 256);
@@ -2079,7 +2086,12 @@ mod acceptance {
                             }),
                         )
                         .expect("install the progress handler");
-                    if compartment == home && fail == Fail::Commit {
+                    if compartment == home && fail == Fail::SpilledCommit {
+                        connection
+                            .execute_batch("PRAGMA cache_size = 4")
+                            .expect("shrink the page cache");
+                    }
+                    if compartment == home && fail != Fail::PageLimit {
                         let armed = AtomicBool::new(true);
                         connection
                             .commit_hook(Some(move || armed.swap(false, Ordering::SeqCst)))
@@ -2108,7 +2120,7 @@ mod acceptance {
                     "the counter sees the handle's engine operations"
                 );
                 let (failed, class, step, code) = match fail {
-                    Fail::Commit => (
+                    Fail::Commit | Fail::SpilledCommit => (
                         PortErrorKind::OutcomeUnknown,
                         ErrorClass::Other,
                         "commit the payload",
@@ -2127,6 +2139,14 @@ mod acceptance {
                 assert_eq!(first.kind(), failed, "{first}");
                 let fault = store.fault().expect("the handle names its fault");
                 assert_eq!(fault.class, class, "{fault}");
+                if fail == Fail::SpilledCommit {
+                    let log = &engine_files(&file_of(&root, home))[1];
+                    let log_len = fs::metadata(log).map_or(0, |found| found.len());
+                    assert!(
+                        log_len >= (MIB / 2) as u64,
+                        "the refused transaction spilled {log_len} bytes into the log"
+                    );
+                }
                 assert_eq!(
                     (fault.step, fault.code),
                     (step, code),
@@ -2234,6 +2254,14 @@ mod acceptance {
             #[test]
             fn quarantine_after_a_refused_commit() {
                 quarantine("quarantine_after_a_refused_commit", Fail::Commit);
+            }
+
+            #[test]
+            fn quarantine_after_a_refused_commit_of_a_spilled_put() {
+                quarantine(
+                    "quarantine_after_a_refused_commit_of_a_spilled_put",
+                    Fail::SpilledCommit,
+                );
             }
 
             #[test]

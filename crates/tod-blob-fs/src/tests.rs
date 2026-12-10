@@ -572,7 +572,12 @@ fn a_cell_of_another_type_is_refused_and_repaired() {
     let strict = strict
         .strip_suffix(';')
         .expect("a statement ends with a semicolon");
-    for (name, cell) in [("null", "NULL"), ("text", "'text'"), ("integer", "7")] {
+    for (name, cell) in [
+        ("null", "NULL"),
+        ("text", "'text'"),
+        ("integer", "7"),
+        ("same", "'payload same'"),
+    ] {
         let at = compartment(17);
         let (dir, root) = stored(&format!("a_cell_of_another_type_{name}"), at, b"other");
         let bytes = format!("payload {name}").into_bytes();
