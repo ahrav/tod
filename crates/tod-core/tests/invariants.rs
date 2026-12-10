@@ -19,10 +19,11 @@ mod invariant {
     use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
-        Authority, Budget, CancelRule, CompartmentId, CorrelationId, Cost, DeliveryKey,
-        DestinationId, EffectKind, Event, EventId, EventKind, Key, Operation, OperationId,
-        OperationState, Position, Scope, ScopeId, Serves, SourceCursor, SourceId, Subject,
-        SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WorkerId,
+        Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
+        DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, Key, Operation,
+        OperationId, OperationState, Position, Scope, ScopeId, Serves, SourceCursor, SourceId,
+        Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, Trigger, Wait,
+        WorkerId,
     };
     use tod_core::verbs::{EffectRequest, IntakeOutcome, LEASE_TERM_MS, Lease, WaitRequest};
     use tod_kernel::{Kernel, KernelError};
@@ -251,6 +252,18 @@ mod invariant {
         EffectRequest::new(kind, destination(to), payload.to_vec())
     }
 
+    /// `task` and `to` identify an expected operation by task and destination index.
+    #[derive(Debug)]
+    struct Intent {
+        task: TaskId,
+        to: usize,
+        hash: ContentHash,
+        id: Option<OperationId>,
+        started: bool,
+        stored: bool,
+        state: Option<OperationState>,
+    }
+
     /// The ports of one run, one scope and one registered source. `base` is the setup handle: every fixture
     /// write and every setup verb goes through it or through `host`, its kernel. `observer` serves every read
     /// of stored state. A run kills neither of them.
@@ -266,6 +279,7 @@ mod invariant {
         draws: Cell<u64>,
         workers: Cell<u64>,
         pushed: RefCell<Vec<Position>>,
+        intents: RefCell<Vec<Intent>>,
     }
 
     impl Fixture {
@@ -317,6 +331,7 @@ mod invariant {
                 draws: Cell::new(2),
                 workers: Cell::new(0),
                 pushed: RefCell::new(Vec::new()),
+                intents: RefCell::new(Vec::new()),
             }
         }
 
@@ -512,7 +527,16 @@ mod invariant {
         }
 
         /// The records of `kind` with their store versions, in key order, read by the observer.
+        #[track_caller]
         fn rows(&self, kind: RecordKind) -> Vec<(Record, u64)> {
+            let rows = self.scanned(kind);
+            if matches!(kind, RecordKind::Operation) {
+                self.judge_operations(&rows);
+            }
+            rows
+        }
+
+        fn scanned(&self, kind: RecordKind) -> Vec<(Record, u64)> {
             match self.observer.record_store().scan(kind) {
                 Ok(rows) => rows
                     .into_iter()
@@ -529,7 +553,11 @@ mod invariant {
         }
 
         /// The record at `key` with its store version, read by the observer.
+        #[track_caller]
         fn row(&self, key: &Key) -> Option<(Record, u64)> {
+            if matches!(key, Key::Operation(_)) {
+                self.judge_operations(&self.scanned(RecordKind::Operation));
+            }
             match self.observer.record_store().get(key) {
                 Ok(row) => row.map(|row| {
                     let version = row.version();
@@ -539,6 +567,210 @@ mod invariant {
                     "{}: the observer's read of {key:?} failed: {error:?}",
                     self.run
                 ),
+            }
+        }
+
+        #[track_caller]
+        fn judge_operations(&self, rows: &[(Record, u64)]) {
+            let run = self.run;
+            let mut intents = self.intents.borrow_mut();
+            if intents.is_empty() {
+                return;
+            }
+            let mut seen = vec![false; intents.len()];
+            for (record, _) in rows {
+                let Record::Operation(operation) = record else {
+                    panic!("{run}: a scan of operations read {record:?}");
+                };
+                let by_id = intents
+                    .iter()
+                    .position(|intent| intent.id == Some(operation.id));
+                let by_place = || {
+                    intents.iter().position(|intent| {
+                        intent.started
+                            && intent.id.is_none()
+                            && intent.task == operation.task
+                            && destination(intent.to) == operation.destination
+                    })
+                };
+                let Some(n) = by_id.or_else(by_place) else {
+                    panic!(
+                        "{run}: the stored operation {operation:?} is none of the expected operations whose call has started {intents:?}"
+                    );
+                };
+                assert!(
+                    !seen[n],
+                    "{run}: a second row {operation:?} stands for the expected operation {:?}",
+                    intents[n]
+                );
+                seen[n] = true;
+                let intent = &mut intents[n];
+                intent.id = Some(operation.id);
+                intent.stored = true;
+                assert_eq!(
+                    (
+                        operation.task,
+                        &operation.destination,
+                        operation.payload_hash,
+                        operation.scope,
+                        operation.compartment,
+                    ),
+                    (
+                        intent.task,
+                        &destination(intent.to),
+                        intent.hash,
+                        self.scope,
+                        self.compartment,
+                    ),
+                    "{run}: the operation {:?} names the task, destination, hash, scope and compartment of its request",
+                    operation.id
+                );
+                if let Some(state) = intent.state {
+                    assert_eq!(
+                        operation.state, state,
+                        "{run}: the operation {:?} stands in the state the case fixes",
+                        operation.id
+                    );
+                    self.holds_receipt_of(operation, state, "at an observer read");
+                }
+            }
+            for (intent, seen) in intents.iter_mut().zip(seen) {
+                assert!(
+                    seen || !intent.stored,
+                    "{run}: the expected operation {intent:?} stood at an earlier read and is gone"
+                );
+                if !seen && intent.id.is_none() {
+                    intent.started = false;
+                }
+            }
+        }
+
+        #[track_caller]
+        fn holds_receipt_of(&self, operation: &Operation, state: OperationState, when: &str) {
+            let to = self.base.destination();
+            let writes = to.writes(&operation.destination);
+            let mut under = writes
+                .iter()
+                .filter(|write| write.operation_id() == operation.id);
+            if state == OperationState::Intended {
+                let sends = to.sends(&operation.destination);
+                assert!(
+                    !sends.contains(&operation.id) && under.clone().next().is_none(),
+                    "{}: {when}, the intended operation {:?} has no send and no write, where the destination holds the sends {sends:?} and the writes {writes:?}",
+                    self.run,
+                    operation.id
+                );
+            }
+            let receipt = if state == OperationState::Confirmed {
+                let (Some(write), None) = (under.next(), under.next()) else {
+                    panic!(
+                        "{}: {when}, the destination holds {writes:?} for the confirmed operation {:?}",
+                        self.run, operation.id
+                    );
+                };
+                Some(write.receipt())
+            } else {
+                None
+            };
+            assert_eq!(
+                operation.receipt.as_ref(),
+                receipt,
+                "{}: {when}, the operation {:?} holds the receipt of its state {state:?}",
+                self.run,
+                operation.id
+            );
+        }
+
+        fn intend(&self, task: TaskId, to: usize, wording: &[u8]) {
+            let mut intents = self.intents.borrow_mut();
+            assert!(
+                !intents
+                    .iter()
+                    .any(|intent| (intent.task, intent.to) == (task, to)),
+                "{}: the case declares task {task:?} at {} twice",
+                self.run,
+                DESTINATIONS[to]
+            );
+            intents.push(Intent {
+                task,
+                to,
+                hash: ContentHash::of(wording),
+                id: None,
+                started: false,
+                stored: false,
+                state: Some(OperationState::Intended),
+            });
+        }
+
+        #[track_caller]
+        fn intent<T>(&self, task: TaskId, to: usize, change: impl FnOnce(&mut Intent) -> T) -> T {
+            let mut intents = self.intents.borrow_mut();
+            let found = intents
+                .iter_mut()
+                .find(|intent| (intent.task, intent.to) == (task, to));
+            let Some(intent) = found else {
+                panic!(
+                    "{}: the case declares no operation of task {task:?} at {}",
+                    self.run, DESTINATIONS[to]
+                );
+            };
+            change(intent)
+        }
+
+        /// The call that may create the operation of `task` at `to` runs next: from here a read takes a row of
+        /// that task and destination for it, and before it such a row matches no expected operation. The stored
+        /// operations are judged before the mark is set, and a read that finds no row for an operation whose id
+        /// is still unknown clears its mark, so a retried call is marked again.
+        #[track_caller]
+        fn starts(&self, task: TaskId, to: usize) {
+            self.judge_operations(&self.scanned(RecordKind::Operation));
+            self.intent(task, to, |intent| intent.started = true);
+        }
+
+        #[track_caller]
+        fn requested(&self, task: TaskId, to: usize, wording: &[u8], id: OperationId, what: &str) {
+            let run = self.run;
+            self.intent(task, to, |intent| {
+                assert!(intent.started, "{run}: the case starts {what} before it");
+                if let Some(known) = intent.id {
+                    assert_eq!(
+                        id, known,
+                        "{run}: {what} returns the id the case holds for its task and destination"
+                    );
+                }
+                intent.id = Some(id);
+                match (intent.stored, intent.state) {
+                    (false, _) | (true, Some(OperationState::Intended)) => {
+                        intent.hash = ContentHash::of(wording);
+                        intent.state = Some(OperationState::Intended);
+                    }
+                    (true, Some(_)) => {}
+                    (true, None) => {
+                        panic!("{run}: the case fixes the operation's state before {what}")
+                    }
+                }
+                intent.stored = true;
+            });
+            self.operations();
+        }
+
+        #[track_caller]
+        fn stepped(&self, task: TaskId, to: usize) {
+            let run = self.run;
+            self.intent(task, to, |intent| {
+                assert!(
+                    intent.started,
+                    "{run}: the case starts the step before it commits"
+                );
+                intent.stored = true;
+            });
+            self.operations();
+        }
+
+        fn fix(&self, id: OperationId, state: Option<OperationState>) {
+            let mut intents = self.intents.borrow_mut();
+            if let Some(intent) = intents.iter_mut().find(|intent| intent.id == Some(id)) {
+                intent.state = state;
             }
         }
 
@@ -741,10 +973,12 @@ mod invariant {
         }
 
         /// The operation `id` stands in `state` after `what`, read through the observer: `Confirmed` with the
-        /// receipt of the destination's one write under the id, any other state with no receipt.
+        /// receipt of the destination's one write under the id, `Intended` with no receipt and no send or write
+        /// under the id, any other state with no receipt.
         #[track_caller]
         fn stands(&self, id: OperationId, state: OperationState, what: &str) {
             let run = self.run;
+            self.fix(id, Some(state));
             let Some((Record::Operation(operation), _)) = self.row(&Key::Operation(id)) else {
                 panic!("{run}: no operation {id:?} stands after {what}");
             };
@@ -752,21 +986,7 @@ mod invariant {
                 operation.state, state,
                 "{run}: the operation's state after {what}"
             );
-            let writes = self.base.destination().writes(&operation.destination);
-            let mut under = writes.iter().filter(|write| write.operation_id() == id);
-            let receipt = if state == OperationState::Confirmed {
-                let (Some(write), None) = (under.next(), under.next()) else {
-                    panic!("{run}: the destination holds {writes:?} after {what}");
-                };
-                Some(write.receipt())
-            } else {
-                None
-            };
-            assert_eq!(
-                operation.receipt.as_ref(),
-                receipt,
-                "{run}: the operation's receipt after {what}"
-            );
+            self.holds_receipt_of(&operation, state, &format!("after {what}"));
         }
 
         /// Destinations outside `used` have empty send and write histories.
@@ -1228,14 +1448,24 @@ mod invariant {
                     count,
                     "{run}: intake stores one event for each arrival"
                 );
+                events_are_pushed(&fx, &findings, "after intake");
                 let mut bound: Vec<(usize, EventId, TaskId)> = Vec::new();
                 for (n, &finding) in findings.iter().enumerate() {
-                    let read = fx.event_keyed(&format!("event-{n}"));
+                    let read = event_of(&fx, &findings, n);
                     assert!(
                         stored.contains(&read.id),
                         "{run}: intake returned event {n} as stored"
                     );
                     let task = fx.bind_finding(&read, finding, &format!(" of event {n}"));
+                    let after = event_of(&fx, &findings, n);
+                    assert_eq!(
+                        (after.id, after.task),
+                        (read.id, Some(task)),
+                        "{run}: the bind of event {n} keeps its event and stores its task"
+                    );
+                    if !waits[n] {
+                        fx.intend(task, n, &comment(n));
+                    }
                     bound.push((n, read.id, task));
                 }
                 let step = |n: usize, event: EventId| {
@@ -1247,6 +1477,7 @@ mod invariant {
                             StepEnd::Park,
                         )
                     } else {
+                        fx.starts(bound[n].2, n);
                         Step::new(
                             vec![event],
                             vec![],
@@ -1256,7 +1487,13 @@ mod invariant {
                     }
                 };
                 let first = fx.killable();
-                continue_each(&first, &order, &bound, &step);
+                let committed = |n: usize, task: TaskId| {
+                    if !waits[n] {
+                        fx.stepped(task, n);
+                    }
+                };
+                continue_each(&first, &order, &bound, &step, &committed);
+                events_are_pushed(&fx, &findings, "at the cut");
                 let effects: Vec<(usize, TaskId)> = bound
                     .iter()
                     .filter(|&&(n, _, _)| !waits[n])
@@ -1264,7 +1501,9 @@ mod invariant {
                     .collect();
                 fx.operations_placed(&effects);
                 for &(n, event, task) in &bound {
-                    let handled = fx.event(event).status == EventStatus::Handled;
+                    let read = fx.event(event);
+                    names_its_finding(&fx, &findings, n, &read);
+                    let handled = read.status == EventStatus::Handled;
                     assert!(
                         handled || run.kill.is_some(),
                         "{run}: the clean run handles event {n} before any takeover"
@@ -1296,7 +1535,7 @@ mod invariant {
                 }
                 let next = fx.worker();
                 for n in 0..count {
-                    let read = fx.event_keyed(&format!("event-{n}"));
+                    let read = event_of(&fx, &findings, n);
                     if read.status != EventStatus::Pending {
                         continue;
                     }
@@ -1307,9 +1546,12 @@ mod invariant {
                     let call = format!("commit_step for event {n} after the takeover");
                     run.call(&call, next.kernel.commit_step(&lease, step(n, read.id)))
                         .is(());
+                    committed(n, task);
+                    events_are_pushed(&fx, &findings, &format!("after {call}"));
                 }
+                events_are_pushed(&fx, &findings, "after recovery");
                 for &(n, event, task) in &bound {
-                    let read = fx.event_keyed(&format!("event-{n}"));
+                    let read = event_of(&fx, &findings, n);
                     assert_eq!(read.id, event, "{run}: event {n} keeps one event");
                     assert_eq!(
                         read.status,
@@ -1330,6 +1572,7 @@ mod invariant {
             order: &[usize],
             bound: &[(usize, EventId, TaskId)],
             step: &dyn Fn(usize, EventId) -> Step,
+            committed: &dyn Fn(usize, TaskId),
         ) -> Option<()> {
             for &n in order {
                 let (_, event, task) = bound[n];
@@ -1344,8 +1587,47 @@ mod invariant {
                     first.kernel.commit_step(&lease, step(n, event)),
                     Some(()),
                 )?;
+                committed(n, task);
             }
             Some(())
+        }
+
+        #[track_caller]
+        fn names_its_finding(fx: &Fixture, findings: &[SubjectId], n: usize, read: &Event) {
+            assert_eq!(
+                (read.delivery_id.key().as_str(), read.subjects.first()),
+                (format!("event-{n}").as_str(), Some(&findings[n])),
+                "{}: the stored event {:?} of event {n} names the finding of its delivery key first",
+                fx.run,
+                read.id
+            );
+        }
+
+        #[track_caller]
+        fn event_of(fx: &Fixture, findings: &[SubjectId], n: usize) -> Event {
+            let read = fx.event_keyed(&format!("event-{n}"));
+            names_its_finding(fx, findings, n, &read);
+            read
+        }
+
+        #[track_caller]
+        fn events_are_pushed(fx: &Fixture, findings: &[SubjectId], when: &str) {
+            let mut held: Vec<String> = fx
+                .events()
+                .iter()
+                .map(|event| event.delivery_id.key().as_str().to_owned())
+                .collect();
+            held.sort();
+            let mut want: Vec<String> = (0..findings.len()).map(|n| format!("event-{n}")).collect();
+            want.sort();
+            assert_eq!(
+                held, want,
+                "{}: {when}, the stored events are one for each pushed delivery key and no other",
+                fx.run
+            );
+            for n in 0..findings.len() {
+                event_of(fx, findings, n);
+            }
         }
 
         /// Task `task` of event `n` holds exactly one continuation: the open wait on `wait`, or, where `wait` is
@@ -1426,7 +1708,7 @@ mod invariant {
         use tod_core::records::{
             ContentHash, Key, Operation, OperationId, OperationState, SubjectId, TaskId, TaskState,
         };
-        use tod_core::verbs::{EffectRequest, Lease};
+        use tod_core::verbs::Lease;
         use tod_kernel::KernelError;
 
         use super::{
@@ -1586,18 +1868,28 @@ mod invariant {
             fx: &Fixture,
             first: &Worker,
             task: TaskId,
-            also: Option<EffectRequest>,
+            also: Option<(usize, &[u8])>,
             fault: Option<Fault>,
         ) -> Option<Lease> {
+            fx.intend(task, 0, FIRST_WORDING);
+            if let Some((to, wording)) = also {
+                fx.intend(task, to, wording);
+            }
             let lease = first.call(&format!("claim({task:?})"), first.kernel.claim(task), None)?;
             let request = effect(0, FIRST_WORDING);
             let call = "request_effect in the first wording";
+            fx.starts(task, 0);
             let operation = first.call(call, first.kernel.request_effect(&lease, request), None)?;
-            if let Some(request) = also {
+            fx.requested(task, 0, FIRST_WORDING, operation, call);
+            if let Some((to, wording)) = also {
                 let call = "request_effect at the second destination";
-                first.call(call, first.kernel.request_effect(&lease, request), None)?;
+                fx.starts(task, to);
+                let request = first.kernel.request_effect(&lease, effect(to, wording));
+                let second = first.call(call, request, None)?;
+                fx.requested(task, to, wording, second, call);
             }
             let to = fx.base.destination();
+            fx.fix(operation, None);
             match fault {
                 None => {
                     let dispatched = first.kernel.dispatch(&lease, operation);
@@ -1606,6 +1898,9 @@ mod invariant {
                         dispatched,
                         Some(OperationState::Confirmed),
                     )?;
+                    if !first.armed {
+                        fx.fix(operation, Some(OperationState::Confirmed));
+                    }
                 }
                 Some(fault) => {
                     match fault {
@@ -1631,6 +1926,9 @@ mod invariant {
                 "{run}: the first worker left the operations {records:?}"
             );
             let record = records.first().cloned();
+            if let Some(stored) = &record {
+                fx.fix(stored.id, Some(stored.state));
+            }
             let to = fx.base.destination();
             let found = found(
                 run,
@@ -1666,6 +1964,7 @@ mod invariant {
             let request = |wording: &'static [u8], what: &str| {
                 let call = format!("request_effect in {what} after finding {}", found.what);
                 let before = one_task_operations(fx, task);
+                fx.starts(task, 0);
                 let sends = to.sends(&destination(0));
                 let id = run
                     .call(
@@ -1673,6 +1972,7 @@ mod invariant {
                         next.kernel.request_effect(&lease, effect(0, wording)),
                     )
                     .ok();
+                fx.requested(task, 0, wording, id, &call);
                 assert_eq!(
                     to.sends(&destination(0)),
                     sends,
@@ -1934,6 +2234,7 @@ mod invariant {
                 sent.receipt, None,
                 "{run}: the open operation holds no receipt"
             );
+            fx.fix(sent.id, Some(open));
             let writes = to.writes(&destination(0));
             let [write] = &writes[..] else {
                 panic!("{run}: the first destination holds {writes:?} in the open state");
@@ -2049,7 +2350,7 @@ mod invariant {
                 let fx = Fixture::new(run, skew);
                 let (finding, task, _) = fx.finding_task("finding");
                 let first = fx.worker();
-                let also = Some(effect(1, NEW_WORDING));
+                let also = Some((1, NEW_WORDING));
                 let lost = Some(Fault::LostResponse);
                 let Some(lease) = first_attempt(&fx, &first, task, also, lost) else {
                     panic!("{run}: the first worker stopped before its dispatch");
@@ -2076,7 +2377,7 @@ mod invariant {
                 let fx = Fixture::new(run, skew);
                 let (finding, task, _) = fx.finding_task("finding");
                 let first = fx.killable();
-                first_attempt(&fx, &first, task, Some(effect(1, NEW_WORDING)), None);
+                first_attempt(&fx, &first, task, Some((1, NEW_WORDING)), None);
                 let swept = first.swept();
                 let to = fx.base.destination();
                 let writes = to.writes(&destination(0));
@@ -2241,11 +2542,16 @@ mod invariant {
                     "the first finding at the second destination",
                 ),
             ];
+            let tasks = [one, two, one];
+            for (n, &(_, to, _)) in requests.iter().enumerate() {
+                fx.intend(tasks[n], to, FIRST_WORDING);
+            }
             let mut made: Vec<(usize, OperationId)> = order
                 .iter()
                 .map(|&n| {
                     let (lease, to, what) = requests[n];
                     let call = format!("request_effect for {what}");
+                    fx.starts(tasks[n], to);
                     let id = run
                         .call(
                             &call,
@@ -2254,6 +2560,7 @@ mod invariant {
                                 .request_effect(lease, effect(to, FIRST_WORDING)),
                         )
                         .ok();
+                    fx.requested(tasks[n], to, FIRST_WORDING, id, &call);
                     fx.stands(id, OperationState::Intended, &call);
                     fx.quiet_beyond(&[]);
                     (n, id)
@@ -2272,13 +2579,15 @@ mod invariant {
             );
             let (lease, to, what) = requests[order[0]];
             let call = format!("a repeated request_effect for {what}");
-            run.call(
-                &call,
-                worker
-                    .kernel
-                    .request_effect(lease, effect(to, FIRST_WORDING)),
-            )
-            .is(ids[order[0]]);
+            let repeated = run
+                .call(
+                    &call,
+                    worker
+                        .kernel
+                        .request_effect(lease, effect(to, FIRST_WORDING)),
+                )
+                .is(ids[order[0]]);
+            fx.requested(tasks[order[0]], to, FIRST_WORDING, repeated, &call);
             fx.quiet_beyond(&[]);
             for &id in &ids {
                 fx.stands(
@@ -2301,6 +2610,7 @@ mod invariant {
                 let call = format!("dispatch for {what}");
                 run.call(&call, worker.kernel.dispatch(lease, ids[n]))
                     .is(OperationState::Confirmed);
+                fx.fix(ids[n], Some(OperationState::Confirmed));
                 prefix[target].push(ids[n]);
                 assert_eq!(
                     [to.sends(&destination(0)), to.sends(&destination(1))],
@@ -5017,6 +5327,7 @@ mod invariant {
             steps: usize,
             event_of: &dyn Fn(usize) -> EventId,
             step: &dyn Fn(usize, EventId) -> Step,
+            committed: &dyn Fn(usize),
         ) -> Option<()> {
             let lease = first.call(
                 &format!("claim({task:?}) by the first worker"),
@@ -5030,6 +5341,7 @@ mod invariant {
                     first.kernel.commit_step(&lease, step(n, event_of(n))),
                     Some(()),
                 )?;
+                committed(n);
             }
             Some(())
         }
@@ -5081,6 +5393,7 @@ mod invariant {
                                 StepEnd::Continue,
                             )
                         } else {
+                            fx.starts(task, n);
                             Step::new(
                                 vec![event],
                                 vec![],
@@ -5091,9 +5404,17 @@ mod invariant {
                     };
                     let unclaimed = fx.row(&Key::Task(task));
                     let before = fx.task(task);
+                    for n in (0..steps).filter(|&n| !waits[n]) {
+                        fx.intend(task, n, &work(n));
+                    }
+                    let committed = |n: usize| {
+                        if !waits[n] {
+                            fx.stepped(task, n);
+                        }
+                    };
                     let claimed_at = fx.store_now();
                     let first = fx.killable();
-                    work_steps(&first, task, steps, &event_of, &step);
+                    work_steps(&first, task, steps, &event_of, &step, &committed);
                     let task = fx.task_serving(finding);
                     let effects: Vec<(usize, TaskId)> = (0..steps)
                         .filter(|&n| !waits[n])
@@ -5193,6 +5514,7 @@ mod invariant {
                             let call = format!("commit_step {n} by the second worker");
                             run.call(&call, next.kernel.commit_step(&lease, step(n, event)))
                                 .is(());
+                            committed(n);
                         }
                     }
                     let to = fx.base.destination();
@@ -5250,6 +5572,7 @@ mod invariant {
                             let call = format!("dispatch of step {n}");
                             run.call(&call, next.kernel.dispatch(&lease, operation))
                                 .is(OperationState::Confirmed);
+                            fx.fix(operation, Some(OperationState::Confirmed));
                             assert_eq!(
                                 to.sends(&destination(n)),
                                 vec![operation],
@@ -5356,10 +5679,17 @@ mod invariant {
                 "{run}: the task carries the first grant's token and runs"
             );
             expiry_within_term(&fx, call, claimed_at, stale.expires_at);
+            let first_comment: &[u8] = b"the first holder's comment";
+            let own_comment: &[u8] = b"the new holder's comment";
+            fx.intend(task, 0, first_comment);
+            fx.intend(task, 3, own_comment);
+            fx.starts(task, 0);
             let request = first
                 .kernel
-                .request_effect(&stale, effect(0, b"the first holder's comment"));
-            let operation = run.call("request_effect by the first holder", request).ok();
+                .request_effect(&stale, effect(0, first_comment));
+            let call = "request_effect by the first holder";
+            let operation = run.call(call, request).ok();
+            fx.requested(task, 0, first_comment, operation, call);
             let next = fx.worker();
             let lease = takeover(&fx, &next, task);
             assert!(
@@ -5557,14 +5887,15 @@ mod invariant {
                 "{run}: {call} stores the wait open"
             );
             let call = "request_effect by the new holder past its own expiry";
-            let request = next
-                .kernel
-                .request_effect(&lease, effect(3, b"the new holder's comment"));
+            fx.starts(task, 3);
+            let request = next.kernel.request_effect(&lease, effect(3, own_comment));
             let own_operation = run.call(call, request).ok();
+            fx.requested(task, 3, own_comment, own_operation, call);
             fx.stands(own_operation, OperationState::Intended, call);
             let call = "dispatch by the new holder past its own expiry";
             run.call(call, next.kernel.dispatch(&lease, own_operation))
                 .is(OperationState::Confirmed);
+            fx.fix(own_operation, Some(OperationState::Confirmed));
             fx.stands(own_operation, OperationState::Confirmed, call);
             assert_eq!(
                 fx.base.destination().sends(&destination(3)),
