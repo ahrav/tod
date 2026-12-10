@@ -803,10 +803,11 @@ A kill case runs once clean to count the commits `n` of its killable worker, the
 verb result, its end state and at least as many commits as writing verb calls. In a kill run the killable
 worker's store handle refuses every commit after its first `k`; the worker stops at its first error, its results
 stand unasserted, and the sweep asserts that the kill refused a commit. The case then chooses its branch from
-what the observer reads and hands a fresh worker with a fresh kernel only ids the observer read. A kill run's end
-state is compared by fixture keys with values written in the file. Every takeover goes through one helper: where
-the task has a holder, the store's clock moves to at least one millisecond past the stored expiry, and the
-successor claims.
+what the observer reads and starts a fresh kernel. The handled-mark and two-workers cases keep the wait
+correlation ids they planned in the fixture, so recovery of those ids from the store stays outside them. A kill
+run's end state is compared by fixture keys with values written in the file. Every takeover goes through one
+helper: where the task has a holder, the store's clock moves to at least one millisecond past the stored expiry,
+and the successor claims.
 The sweep covers every commit boundary the store's kill models, and choosing the branch by observation keeps the
 file independent of how many commits a kernel makes.
 
@@ -817,12 +818,14 @@ added restate a rule of decision 8 directly; the bullets below record the ones t
 specification, and none asks more of a kernel than decision 8 does.
 
 - `cursor_after_durable_intake` draws 3 to 8 deliveries with the repeats counted, keeps one repeat inside the
-  first read at a drawn distance from its original and one across reads with changed bytes, whose event keeps
+  first read at a drawn distance from its original and one across reads, both with changed bytes. Each event keeps
   the first push's bytes, since dedupe is by delivery. Deliveries 0 and 1 carry equal bytes, so on a schedule of
   four or more deliveries, which pushes both, an intake that dedupes by payload drops one. At each cut the stored
   and acknowledged positions are ones the intake issued for their prefixes, the acknowledgement covers no more than
   the stored position, the events are exactly those of the deliveries the stored position covers, and each
-  event's blob holds its bytes, so an intake that commits its events and its cursor apart fails.
+  event is pending and its blob holds its first pushed bytes, so an intake that commits its events and its cursor
+  apart fails. The cuts fall between record commits, so the blob's state at the moment the source takes an
+  acknowledgement stays outside them.
 - Every takeover asserts that the grant raises the stored token and that the task stores the lease, and bounds
   the new expiry by the store's time at the claim, read through the observer, and the lease term. I6's statement
   says each grant raises the token. Decision 6 has a claim commit one put on the task, so every takeover also
@@ -836,12 +839,15 @@ specification, and none asks more of a kernel than decision 8 does.
   `Confirmed` operation leaves every record and version unchanged, as does a `reconcile` on an operation already
   in the state it returns. A successor's request sends nothing and leaves an operation `Intended` in its wording,
   or, once marked, as it was. The reconcile-first script reconciles before the
-  takeover, from a worker that holds no lease, since `reconcile` is unfenced.
+  takeover, from a worker that holds no lease, since `reconcile` is unfenced. The destination's send history
+  records deliveries, and a lookup on a confirmed retry leaves that history unchanged.
 - `stale_fence_refused` has the new holder commit a step, register a wait, request an effect and dispatch it
   with the store's clock past that holder's own expiry and no later claim. Decision 8 says `LeaseLost` comes from
   the store's `Fenced` result alone, so a kernel that refuses a current token on time fails, and an expired
   holder that no claim replaced still commits. The stale lease is also sent through the current holder's kernel
-  handle, so a kernel that judges the fence by the worker's identity fails.
+  handle for each fenced verb, so a kernel that judges the fence by the worker's identity fails. Both handles
+  call after the takeover has committed, so the case checks refusals made in sequence; a takeover that lands
+  between a kernel's token read and its fenced commit stands outside the case.
 - The kill-cut checks of `handled_mark_shares_transaction` and `two_workers_kill_one_other_finishes` find a
   step's continuation by its fixture key, the wait's correlation id or the step's destination, whatever task the
   stored row names, and assert that the row names the step's task. A row under another task fails at the cut
