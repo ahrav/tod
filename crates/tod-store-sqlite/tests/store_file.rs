@@ -410,15 +410,37 @@ fn refusal_reason_follows_the_cut_length() {
     let base_dir = parent.join("base");
     drop(SqliteStore::create(&base_dir, clock()).expect("create"));
     let base = fs::read(base_dir.join(FILE_NAME)).expect("read the base store");
+    let (root, page): (u32, u32) = Connection::open(base_dir.join(FILE_NAME))
+        .and_then(|connection| {
+            connection.query_row(
+                "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
+                 FROM sqlite_schema WHERE name = 'meta'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .expect("read the meta table's root page");
+    let page = usize::try_from(page).expect("a page size");
+    let size = base.len();
+    assert_eq!(
+        usize::try_from(root).expect("a page number") * page,
+        size,
+        "the store's last page is the meta table's root"
+    );
     let mut lengths: Vec<usize> = (0..=64).collect();
     lengths.extend([99, 100, 101, 1024, 4095, 4096]);
+    lengths.extend((1..size / page).flat_map(|at| [at * page - 1, at * page, at * page + 1]));
+    lengths.extend(size - 64..size);
+    lengths.sort_unstable();
+    lengths.dedup();
     for cut in lengths {
         let dir = parent.join(format!("cut-{cut}"));
         owner_store(&dir, &base[..cut]);
         let expected = match cut {
             0 | 1 => OpenError::ApplicationId { found: 0 },
             2..=23 => OpenError::Damaged { code: 26 },
-            _ => OpenError::Damaged { code: 11 },
+            _ if cut <= size - page => OpenError::Damaged { code: 11 },
+            _ => OpenError::Meta,
         };
         let refusal = SqliteStore::open(&dir, clock()).expect_err("a cut store");
         assert_eq!(refusal, expected, "cut at {cut} bytes");
@@ -950,6 +972,51 @@ fn a_meta_cell_of_another_storage_class_is_refused() {
         );
         assert_eq!(listing(dir), before, "{dir:?}");
     }
+    remove(&parent);
+}
+
+const RELAXED_META: &str =
+    "CREATE TABLE meta (id INTEGER PRIMARY KEY, layout, form_level, clock_mark)";
+
+fn write_meta_cells(path: &Path, assignment: &str) {
+    let text = |sql: &str| format!("UPDATE sqlite_schema SET sql = '{sql}' WHERE name = 'meta';");
+    edit_meta_text(path, &text(RELAXED_META));
+    Connection::open(path)
+        .and_then(|connection| connection.execute_batch(&format!("UPDATE meta SET {assignment}")))
+        .expect("write the cells");
+    edit_meta_text(path, &text(META));
+}
+
+#[test]
+fn a_meta_row_with_a_cell_out_of_range_is_refused() {
+    let parent = fresh("meta-cells");
+    let base = base_store(&parent);
+    for (name, assignment) in [
+        ("null_level", "form_level = NULL"),
+        ("text_level", "form_level = 'one'"),
+        ("zero_level", "form_level = 0"),
+        ("null_mark", "clock_mark = NULL"),
+        ("real_mark", "clock_mark = 1.5"),
+        ("negative_mark", "clock_mark = -1"),
+    ] {
+        let dir = parent.join(name);
+        owner_store(&dir, &base);
+        write_meta_cells(&dir.join(FILE_NAME), assignment);
+        let before = listing(&dir);
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).expect_err(name),
+            OpenError::Meta,
+            "{assignment}"
+        );
+        assert_eq!(listing(&dir), before, "{assignment}");
+    }
+    let dir = parent.join("in_range");
+    owner_store(&dir, &base);
+    write_meta_cells(&dir.join(FILE_NAME), "form_level = 9, clock_mark = 777");
+    let epoch: HostClock = Arc::new(|| Timestamp::from_millis(0));
+    let store = SqliteStore::open(&dir, epoch).expect("cells in range, written the same way");
+    assert_eq!(store.now().expect("read the clock").as_millis(), 777);
+    drop(store);
     remove(&parent);
 }
 

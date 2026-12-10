@@ -335,9 +335,17 @@ fn check(connection: &Connection, steps: &[&str]) -> Result<usize, OpenError> {
         return Err(OpenError::Schema);
     }
     let meta = connection
-        .query_row("SELECT layout FROM main.meta WHERE id = 1", [], |row| {
-            Ok(matches!(row.get_ref(0)?, ValueRef::Integer(layout) if layout == user_version))
-        })
+        .query_row(
+            "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1",
+            [],
+            |row| {
+                Ok(matches!(
+                    (row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?),
+                    (ValueRef::Integer(layout), ValueRef::Integer(level), ValueRef::Integer(mark))
+                        if layout == user_version && level >= 1 && mark >= 0
+                ))
+            },
+        )
         .optional()
         .map_err(OpenError::engine("read the meta row"))?;
     if meta != Some(true) {
