@@ -956,6 +956,11 @@ mod acceptance {
                 let mut fixtures = vec![(dir.join("missing"), OpenError::NotDirectory)];
                 owner_file(&dir.join("file"), b"no directory");
                 fixtures.push((dir.join("file"), OpenError::NotDirectory));
+                assert_eq!(
+                    FsBlobStore::open(&dir.join("file").join("under")).map(|_| ()),
+                    Err(OpenError::NotDirectory),
+                    "a path under a regular file"
+                );
                 fixtures.push((root_with("empty", None), OpenError::NoMarker));
                 let unmarked = root_with("unmarked", None);
                 owner_file(&unmarked.join(&unmarked_name), b"rows");
@@ -971,7 +976,7 @@ mod acceptance {
                     let root = root_with(&format!("prefix_{len}"), Some(&marker[..len]));
                     fixtures.push((root, OpenError::Marker));
                 }
-                let unparsed: [(&str, &[u8], OpenError); 19] = [
+                let unparsed: [(&str, &[u8], OpenError); 25] = [
                     (
                         "suffixed",
                         b"tod-blob-fsx\nlayout 1\nhash blake3\ndurability full\n",
@@ -1067,6 +1072,36 @@ mod acceptance {
                         b"tod-blob-fs\nlayout 1\nhash blake3\ndurability nosync\n\n",
                         OpenError::Marker,
                     ),
+                    (
+                        "carriage_returns",
+                        b"tod-blob-fs\r\nlayout 1\r\nhash blake3\r\ndurability full\r\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "first_line_trailing_space",
+                        b"tod-blob-fs \nlayout 1\nhash blake3\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "layout_trailing_space",
+                        b"tod-blob-fs\nlayout 1 \nhash blake3\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "layout_two_spaces",
+                        b"tod-blob-fs\nlayout  1\nhash blake3\ndurability full\n",
+                        OpenError::Marker,
+                    ),
+                    (
+                        "hash_two_spaces",
+                        b"tod-blob-fs\nlayout 1\nhash  blake3\ndurability full\n",
+                        OpenError::HashName,
+                    ),
+                    (
+                        "durability_trailing_tab",
+                        b"tod-blob-fs\nlayout 1\nhash blake3\ndurability full\t\n",
+                        OpenError::Marker,
+                    ),
                 ];
                 for (name, bytes, reason) in unparsed {
                     fixtures.push((root_with(name, Some(bytes)), reason));
@@ -1105,6 +1140,9 @@ mod acceptance {
                 fs::set_permissions(bit_unparsed.join(MARKER), Permissions::from_mode(0o640))
                     .expect("set the marker's mode");
                 fixtures.push((bit_unparsed, OpenError::ModeBits));
+                let private_only = root_with("private_marker_only", None);
+                owner_file(&private_only.join(".new-LAYOUT"), &marker);
+                fixtures.push((private_only.clone(), OpenError::NoMarker));
                 let linked_marker = root_with("marker_link", None);
                 std::os::unix::fs::symlink(made.join(MARKER), linked_marker.join(MARKER))
                     .expect("link the marker's name to a valid marker");
@@ -1119,10 +1157,23 @@ mod acceptance {
                     assert_eq!(tree(&root), before, "a refusal leaves {root:?} unchanged");
                 }
                 assert_eq!(open(&made).durability(), Durability::Full);
+                assert_eq!(
+                    FsBlobStore::create(&private_only, Durability::Full).map(|_| ()),
+                    Err(OpenError::PathExists),
+                    "a root that holds the marker's private name is no empty directory"
+                );
                 let nosync = dir.join("nosync");
-                drop(
-                    FsBlobStore::create(&nosync, Durability::NoSync)
-                        .expect("create a NoSync store"),
+                let created = FsBlobStore::create(&nosync, Durability::NoSync)
+                    .expect("create a NoSync store");
+                assert_eq!(
+                    created.durability(),
+                    Durability::NoSync,
+                    "the handle that create returns has the mode create was given"
+                );
+                drop(created);
+                assert_eq!(
+                    fs::read(nosync.join(MARKER)).expect("read the NoSync marker"),
+                    b"tod-blob-fs\nlayout 1\nhash blake3\ndurability nosync\n"
                 );
                 assert_eq!(open(&nosync).durability(), Durability::NoSync);
                 for (parent, code) in [("absent", 2), ("file", 20)] {
@@ -1318,6 +1369,49 @@ mod acceptance {
                         OpenError::ApplicationId { found: foreign },
                     ),
                     (
+                        "an application id one above the store's",
+                        edited(
+                            "id_above.db",
+                            &format!("PRAGMA application_id = {};", TOD_APPLICATION_ID + 1),
+                        ),
+                        OpenError::ApplicationId {
+                            found: TOD_APPLICATION_ID + 1,
+                        },
+                    ),
+                    (
+                        "an application id one below the store's",
+                        edited(
+                            "id_below.db",
+                            &format!("PRAGMA application_id = {};", TOD_APPLICATION_ID - 1),
+                        ),
+                        OpenError::ApplicationId {
+                            found: TOD_APPLICATION_ID - 1,
+                        },
+                    ),
+                    (
+                        "an application id that differs in a high bit",
+                        edited(
+                            "id_high.db",
+                            &format!(
+                                "PRAGMA application_id = {};",
+                                TOD_APPLICATION_ID ^ 0x4000_0000
+                            ),
+                        ),
+                        OpenError::ApplicationId {
+                            found: TOD_APPLICATION_ID ^ 0x4000_0000,
+                        },
+                    ),
+                    (
+                        "the store's application id with its sign changed",
+                        edited(
+                            "id_negative.db",
+                            &format!("PRAGMA application_id = {};", -TOD_APPLICATION_ID),
+                        ),
+                        OpenError::ApplicationId {
+                            found: -TOD_APPLICATION_ID,
+                        },
+                    ),
+                    (
                         "user_version 0",
                         edited("v0.db", "PRAGMA user_version = 0;"),
                         OpenError::NoLayout,
@@ -1489,6 +1583,27 @@ mod acceptance {
                     );
                     assert_eq!(store.get(working, &hash_of(more)), Ok(Some(more.to_vec())));
                     fs::remove_file(&path).expect("remove the fixture");
+                }
+                let rollback = edited("rollback.db", "PRAGMA journal_mode = DELETE;");
+                for mode in ["truncate", "persist", "memory", "off"] {
+                    owner_file(&path, &rollback);
+                    let connection = engine_open(&path);
+                    let set: String = connection
+                        .query_row(&format!("PRAGMA journal_mode = {mode}"), [], |row| {
+                            row.get(0)
+                        })
+                        .expect("set the connection's journal mode");
+                    assert_eq!(set, mode, "the connection runs in the journal mode {mode}");
+                    assert_eq!(
+                        store.adopt(home, connection),
+                        Err(OpenError::JournalMode),
+                        "the journal mode {mode}"
+                    );
+                    for name in &names {
+                        if name.exists() {
+                            fs::remove_file(name).expect("remove the fixture");
+                        }
+                    }
                 }
                 let [log, shm, journal] = [&names[1], &names[2], &names[3]];
                 type Planted<'a> = (&'a str, &'a [(&'a PathBuf, u32, &'a [u8])], &'a str);
@@ -1928,6 +2043,8 @@ mod acceptance {
                     (home, &later),
                     (second, &later),
                     (never, &later),
+                    (home, &warm),
+                    (second, &warm),
                 ] {
                     let before = operations.load(Ordering::SeqCst);
                     let error = store
@@ -1961,6 +2078,16 @@ mod acceptance {
                     );
                 }
                 assert_eq!(store.get(home, &hash_of(&failing)), Ok(None));
+                for compartment in [home, second, never] {
+                    let before = operations.load(Ordering::SeqCst);
+                    assert_eq!(
+                        kind(store.put(compartment, &later)),
+                        PortErrorKind::Unavailable,
+                        "the quarantine outlasts the gets that answered"
+                    );
+                    assert_eq!(operations.load(Ordering::SeqCst), before);
+                }
+                assert_eq!(store.fault(), Some(fault), "the fault stays");
                 let other = open(&root);
                 assert_eq!(
                     other.get(second, &hash_of(&later)),
@@ -2149,6 +2276,12 @@ mod acceptance {
                 assert_eq!(kind(store.put(second, &later)), PortErrorKind::Unavailable);
                 assert_eq!(store.get(second, &hash_of(&small)), Ok(Some(small.clone())));
                 assert_eq!(store.get(home, &hash_of(&small)), Ok(Some(small.clone())));
+                assert_eq!(
+                    kind(store.put(second, &later)),
+                    PortErrorKind::Unavailable,
+                    "the quarantine outlasts the gets that answered"
+                );
+                assert_eq!(store.fault(), Some(fault));
                 drop(store);
                 assert_eq!(open(&root).get(second, &hash_of(&later)), Ok(None));
                 let earlier = open(&root);

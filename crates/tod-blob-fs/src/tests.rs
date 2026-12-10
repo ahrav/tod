@@ -53,6 +53,12 @@ fn adopt_sets_the_synchronous_level_of_the_marker() {
             for at in [adopted, lazy] {
                 assert_eq!(store.put(at, b"x"), Ok(ContentHash::of(b"x")));
             }
+            assert_eq!(store.durability(), durability);
+            assert_eq!(
+                synchronous(&store, lazy),
+                level,
+                "{durability:?}, the handle that create returned"
+            );
         }
         let store = FsBlobStore::open(&root).expect("open the store");
         assert_eq!(store.durability(), durability);
