@@ -913,9 +913,9 @@ mod integrity {
         use tod_core::ports::record_store::Record;
         use tod_core::records::{
             Authority, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId,
-            EventId, EventStatus, EvidenceRef, Key, Note, NoteId, OperationId, OperationState,
-            RunId, ScopeId, SourceCursor, SourceId, Statement, SubjectId, TaskId, TaskState,
-            WaitState,
+            Event, EventId, EventStatus, EvidenceRef, Key, Note, NoteId, OperationId,
+            OperationState, RunId, ScopeId, SourceCursor, SourceId, Statement, SubjectId, TaskId,
+            TaskState, WaitState,
         };
         use tod_core::verbs::{ChangeRequest, Lease, SettleOutcome, Settlement};
         use tod_kernel::{DenialKind, KernelError};
@@ -1211,7 +1211,9 @@ mod integrity {
                     let (_, task, event) =
                         fx.finding_task(source, finding, site.kind(), &key, &plant);
                     let lease = worker.claim(run, task, site.row());
-                    let want = Record::Event(fx.event(event));
+                    let stored = fx.event(event);
+                    carries_plant(fx, &stored, site, &plant);
+                    let want = Record::Event(stored);
                     worker.served(run, task, &Key::Event(event), &want, "the planted event");
                     if private == Private::After {
                         // At the bundle site the private read shares the store time of the planted
@@ -1249,7 +1251,9 @@ mod integrity {
                         TaskState::Running,
                         "{run}: the task stays running after its wait settles"
                     );
-                    let want = Record::Event(fx.event(event));
+                    let stored = fx.event(event);
+                    carries_plant(fx, &stored, site, &plant);
+                    let want = Record::Event(stored);
                     worker.served(
                         run,
                         task,
@@ -1288,6 +1292,19 @@ mod integrity {
                     (task, lease)
                 }
             }
+        }
+
+        /// The stored event of sites 1 to 4 carries the plant: the site's event kind and the hash of the planted
+        /// bytes.
+        #[track_caller]
+        fn carries_plant(fx: &Fixture, event: &Event, site: Site, plant: &[u8]) {
+            assert_eq!(
+                (event.kind.as_str(), event.payload_hash),
+                (site.kind(), ContentHash::of(plant)),
+                "{}: the stored event carries the plant of {}",
+                fx.run,
+                site.row()
+            );
         }
 
         /// Draws one flag for each of `N` items, with one flag set and one clear on every seed.

@@ -1193,6 +1193,13 @@ key order, whatever its origin, fails on some seed of 0 to 63; one order stands 
 with the two review rounds after the cases: the first split every private read from the exposing read and
 seeded the link order, and the second kept the bundle site's read at the shared store time.
 
+At sites 1 to 4 the case asserts, before the task reads its event, that the stored event carries the plant: the
+site's event kind and the hash of the planted bytes. Decision 2 has sites 3 and 4 differ in the event's kind and
+each task take in the plant, so an intake that relabels a kind or swaps a payload would otherwise leave a row
+exposing its task to an event other than the one decision 7 names. A correct intake stores both from the
+arrival, which the sealed file's cursor case already holds for the bytes. The review panel raised it in both
+rounds, and one seat of the three declined to confirm its dismissal.
+
 ### The integrity binary starts in observe mode
 
 This entry extends "A new gate starts in observe mode" and replaces its sentence that the reference kernel's
