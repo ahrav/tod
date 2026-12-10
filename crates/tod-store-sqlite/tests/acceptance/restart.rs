@@ -1,6 +1,7 @@
 //! `restart_cost_bounded`: two stores with equal current state, store A after N commits of history and store B
 //! after 10 N, run `from_connection` and answer `get`, the four indexed reads and two misses with equal results
-//! and equal counts of progress callbacks, within a slack of 64.
+//! and progress callback counts that differ by at most 64. The restart bound applies only to stores measured
+//! after a clean close, which removes the write-ahead log.
 
 use std::fs;
 use std::path::Path;
