@@ -110,9 +110,11 @@ mod adopt {
 
     #[test]
     fn a_commit_the_engine_skips_is_no_success() {
-        for (ignored, stuck) in [
-            (commit as fn(&AuthAction<'_>) -> bool, false),
-            (commit_and_rollback, true),
+        for (ignored, stuck, adopts_again) in [
+            (commit as fn(&AuthAction<'_>) -> bool, false, false),
+            (commit_and_rollback, true, false),
+            (commit, false, true),
+            (commit_and_rollback, true, true),
         ] {
             let at = compartment(1);
             let (dir, root) = stored("a_commit_the_engine_skips", at, b"warm");
@@ -126,19 +128,21 @@ mod adopt {
             assert_eq!(error.kind(), PortErrorKind::OutcomeUnknown, "{error}");
             let fault = store.fault().expect("the handle is quarantined");
             assert_eq!(fault.step, "commit the payload", "{fault}");
-            let again = store.adopt(at, engine_open(&file_of(&root, at)));
-            if stuck {
-                assert_eq!(
-                    again,
-                    Ok(()),
-                    "a connection left inside its transaction was closed"
-                );
-            } else {
-                assert_eq!(
-                    again,
-                    Err(OpenError::AlreadyOpen),
-                    "a connection the rollback freed stays installed"
-                );
+            if adopts_again {
+                let again = store.adopt(at, engine_open(&file_of(&root, at)));
+                if stuck {
+                    assert_eq!(
+                        again,
+                        Ok(()),
+                        "a connection left inside its transaction was closed"
+                    );
+                } else {
+                    assert_eq!(
+                        again,
+                        Err(OpenError::AlreadyOpen),
+                        "a connection the rollback freed stays installed"
+                    );
+                }
             }
             assert_eq!(store.get(at, &ContentHash::of(b"staged")), Ok(None));
             let other = open(&root);

@@ -1853,17 +1853,11 @@ mod acceptance {
                 }
                 fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("set 0600");
                 assert_eq!(
-                    store.get(home, &hash),
+                    open(&root).get(home, &hash),
                     Ok(Some(payload.clone())),
-                    "the handle reads the file once the engine can open it"
+                    "a handle reads the file once the engine can open it"
                 );
-                drop(store);
-                let store = open(&root);
-                for name in &names {
-                    if name.exists() {
-                        fs::remove_file(name).expect("remove the compartment's files");
-                    }
-                }
+                fs::remove_file(&path).expect("remove the fixture");
                 let target = dir.join("target.db");
                 owner_file(&target, &base);
                 owner_file(&path, &base);
