@@ -321,8 +321,10 @@ action recordReceipt(i: OpId): bool = all {
 }
 
 // The step: nineteen direct alternatives, each with its own picks. w is a worker, early the pending
-// completion at registration, pick a settlement's target, got a send's answer, i an operation row's id, drawn
-// from the stored rows' ids (an empty set disables reconcile and recordReceipt, as confirmable does).
+// completion at registration, pick a settlement's target, got a send's answer, i an operation row's id,
+// drawn from the ids the two workers derive. That set reads no state, so TLC's trace names the action and its
+// pick at every step.
+pure val actionIds = WORKERS.map(v => opId(LOGICAL_ACTION, v))
 action step = any {
   nondet w = WORKERS.oneOf() claimRead(w),
   nondet w = WORKERS.oneOf() claimCommit(w),
@@ -341,8 +343,8 @@ action step = any {
   nondet w = WORKERS.oneOf() mark(w),
   nondet w = WORKERS.oneOf() nondet got = ANSWERS.oneOf() send(w, got),
   nondet w = WORKERS.oneOf() outcome(w),
-  nondet i = ops.keys().oneOf() reconcile(i),
-  nondet i = ops.keys().oneOf() recordReceipt(i),
+  nondet i = actionIds.oneOf() reconcile(i),
+  nondet i = actionIds.oneOf() recordReceipt(i),
 }
 
 // Witnesses of the three sheets. Each is false at the start; the checker shows each but wOneRow and

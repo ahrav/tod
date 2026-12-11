@@ -2358,7 +2358,7 @@ checked on a superset of the kernel's states.
 
 The picks stand as these names: `w` a worker, `early` a Boolean, `pick` the settlement's target (`Completed` or
 `TimedOut`), `got` the send's answer (`delivered`, `lost`, `dropped` or `refused`, the set `ANSWERS`) and `i` an
-operation row's id, drawn from the stored rows' ids. The verdict takes six words: `Init`, `Ok`, `ClaimConflict`,
+operation row's id, drawn from the two workers' ids. The verdict takes six words: `Init`, `Ok`, `ClaimConflict`,
 `SettleConflict`, `Fenced` and `Refused`. The link that a later ticket builds reads the action names, the picks
 and the verdict words by name.
 
@@ -2383,8 +2383,9 @@ The guards and writes that no sheet fixes, each with the kernel item it follows:
 - `send` accepts only the four answers of `ANSWERS`, which the step's pick and `outcome`'s guard read too.
 - `staleCommit` is enabled in every task state, since the store's fence refuses a stale token whatever the task's
   state.
-- `reconcile` and `recordReceipt` draw `i` from the stored rows' ids; with no row the pick set is empty and both
-  are disabled, as `confirmable` is.
+- `reconcile` and `recordReceipt` draw `i` from the ids the two workers derive (`actionIds`, a `pure val`), and
+  `confirmable` tests that the row exists. That set reads no state, so TLC's trace names the action and its pick
+  at every step; a pick from the stored rows' ids prints such a step as `step` alone.
 
 Left out beside decision 8's list (time beyond an `expire` action, events beyond the one pick at registration,
 scopes, payloads, the destination's unavailable answer, a second task, wait, action or kill, a restart and
