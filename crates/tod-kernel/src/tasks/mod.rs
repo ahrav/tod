@@ -192,8 +192,9 @@ impl Kernel {
         Ok(WaitPlan::New(wait, completion))
     }
 
-    /// The first pending event, in key order, that carries the wait's correlation id and is unbound or bound
-    /// to the wait's task, found within `reach` of that id's pending events. `wait` is stored or planned.
+    /// The first pending event, in key order, that carries the wait's correlation id, stands in the wait's
+    /// compartment and is unbound or bound to the wait's task, found within `reach` of that id's pending
+    /// events. `wait` is stored or planned; a planned wait takes the registering task's compartment.
     pub(crate) fn completion_of(
         &self,
         wait: &Wait,
@@ -209,7 +210,9 @@ impl Kernel {
             for row in page {
                 let (event, version) = unpack::<Event>(row)?;
                 advances(after.as_ref(), &event.id)?;
-                if event.task.is_none_or(|bound| bound == wait.task) {
+                if event.compartment == wait.compartment
+                    && event.task.is_none_or(|bound| bound == wait.task)
+                {
                     return Ok(Some((event, version)));
                 }
                 after = Some(event.id);
@@ -258,7 +261,10 @@ impl Kernel {
     }
 
     /// One unfenced commit settles the wait under its version, marks a completion event handled and returns a
-    /// `Waiting` task to `Pending`. A settled wait keeps its record and its store version.
+    /// `Waiting` task to `Pending`. A completion is judged before the wait's state: an absent event is
+    /// `NotFound`, an event of another correlation id or of another compartment than the wait's is
+    /// `NotCorrelated`, and an event bound to another task is `WrongTask`. A settled wait keeps its record and
+    /// its store version.
     pub fn settle_wait(
         &self,
         correlation_id: CorrelationId,
@@ -268,19 +274,27 @@ impl Kernel {
             let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation_id))? else {
                 return Ok(Plan::Done(SettleOutcome::NotRegistered));
             };
-            if wait.state != WaitState::Open {
-                return Ok(Plan::Done(SettleOutcome::AlreadySettled(wait.state)));
-            }
-            let mut transaction = Transaction::new();
-            let to = match settlement {
+            let completion = match settlement {
                 Settlement::Completion(id) => {
-                    let (mut event, event_version) = self.fetch::<Event>(Key::Event(id))?;
-                    if event.correlation_id != Some(correlation_id) {
+                    let (event, event_version) = self.fetch::<Event>(Key::Event(id))?;
+                    if event.correlation_id != Some(correlation_id)
+                        || event.compartment != wait.compartment
+                    {
                         return Err(KernelError::NotCorrelated);
                     }
                     if event.task.is_some_and(|bound| bound != wait.task) {
                         return Err(KernelError::WrongTask);
                     }
+                    Some((event, event_version))
+                }
+                Settlement::Timeout => None,
+            };
+            if wait.state != WaitState::Open {
+                return Ok(Plan::Done(SettleOutcome::AlreadySettled(wait.state)));
+            }
+            let mut transaction = Transaction::new();
+            let to = match completion {
+                Some((mut event, event_version)) => {
                     if event.status != EventStatus::Handled || event.task.is_none() {
                         event.status = EventStatus::Handled;
                         event.task = Some(wait.task);
@@ -289,7 +303,7 @@ impl Kernel {
                     }
                     WaitState::Completed
                 }
-                Settlement::Timeout => {
+                None => {
                     if self.now()? < wait.deadline {
                         return Err(KernelError::NotDue);
                     }

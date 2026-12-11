@@ -2,8 +2,9 @@
 //!
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
 //! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
-//! batches, and `dispatch` commits its mark before the destination call and the outcome after it; an error in
-//! one phase keeps the commits of the phases before it. On `Conflict`, or where the rows a verb read changed
+//! batches, `dispatch` commits its mark before the destination call and the outcome after it, and `read`
+//! commits the facts its record owes the actor's task before it serves the record; an error in one phase keeps
+//! the commits of the phases before it. On `Conflict`, or where the rows a verb read changed
 //! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
 //! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
 //! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
@@ -73,7 +74,7 @@ pub enum KernelError {
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
     /// a completion and its wait belong to different tasks.
     WrongTask,
-    /// A completion event lacks the wait's correlation id.
+    /// A completion event lacks the wait's correlation id, or stands in another compartment than the wait's.
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
@@ -369,7 +370,7 @@ mod tests {
         );
         assert_eq!(
             kernel.propose_change(&lease, request),
-            Err(KernelError::NotBuilt)
+            Err(KernelError::NotFound(Key::Task(task)))
         );
         assert_store_empty(&ports);
     }

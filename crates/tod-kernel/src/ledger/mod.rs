@@ -6,6 +6,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
+use crate::gate::Admission;
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
@@ -140,8 +141,10 @@ impl Kernel {
     }
 
     /// Refuses a cancelled task before the fence is consulted. Then it checks the fence, the operation's task
-    /// and its state; it checks the publish set of the task's effective authority, and commits the fenced
-    /// mark with a guard on each scope version it read, before the destination call. The call that meets an
+    /// and its state; it takes the gate's admission, which blocks a destination outside the publish set of the
+    /// task's effective authority and defers a send of a task that is exposed and has read private data, and
+    /// commits the fenced mark with a guard on the task's version and on each scope version it read, before the
+    /// destination call. The call that meets an
     /// outcome it cannot establish stores `Unknown` and returns it.
     pub fn dispatch(
         &self,
@@ -197,18 +200,15 @@ impl Kernel {
             (Key::Task(lease.task), Some(task_version)),
             (Key::Operation(id), Some(version)),
         ];
-        let chain = self.scope_chain(task.scope, &mut rows)?;
-        let to = &operation.destination;
-        let granted = chain.filter(|chain| {
-            chain
-                .iter()
-                .all(|(scope, _)| scope.authority.can_publish(to))
-        });
+        let admitted = match self.admission(&task, &operation.destination, &mut rows)? {
+            Admission::Allow(chain) => Some(chain),
+            Admission::Block | Admission::Defer => None,
+        };
         // A denial, and a lookup before any commit, rest on rows that held their versions together.
-        if (granted.is_none() || !first) && !self.unchanged(&rows)? {
+        if (admitted.is_none() || !first) && !self.unchanged(&rows)? {
             return Ok(Plan::Retry);
         }
-        let chain = granted.ok_or(KernelError::Denied(DenialKind::Publish))?;
+        let chain = admitted.ok_or(KernelError::Denied(DenialKind::Publish))?;
         if !first {
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {

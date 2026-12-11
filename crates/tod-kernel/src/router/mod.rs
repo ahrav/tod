@@ -4,8 +4,10 @@ use tod_core::records::{Event, EventId, Key, Serves, Task, TaskId, Wait};
 use crate::{Kernel, KernelError, Plan};
 
 impl Kernel {
-    /// The task `event` is bound to, or `None` for an event that stays unbound. The binding and a new task
-    /// land in one commit with the event.
+    /// The task `event` is bound to, or `None` for an event that stays unbound. A correlated event binds to its
+    /// wait's task only where the wait stands in the event's compartment. An uncorrelated event makes a new
+    /// task, stored `exposed`, since it took the event in. The binding and a new task land in one commit with
+    /// the event.
     pub fn bind(&self, event: EventId) -> Result<Option<TaskId>, KernelError> {
         self.attempt(|| {
             let (mut stored, version) = self.fetch::<Event>(Key::Event(event))?;
@@ -15,8 +17,8 @@ impl Kernel {
             let mut transaction = Transaction::new();
             let task = if let Some(correlation) = stored.correlation_id {
                 match self.load::<Wait>(&Key::Wait(correlation))? {
-                    Some((wait, _)) => wait.task,
-                    None => return Ok(Plan::Done(None)),
+                    Some((wait, _)) if wait.compartment == stored.compartment => wait.task,
+                    _ => return Ok(Plan::Done(None)),
                 }
             } else {
                 let serves = stored
@@ -24,7 +26,8 @@ impl Kernel {
                     .first()
                     .map_or(Serves::Goal, |&subject| Serves::Finding(subject));
                 let id = self.mint(TaskId::mint)?;
-                let new = Task::new(id, serves, stored.scope, stored.compartment, self.now()?);
+                let mut new = Task::new(id, serves, stored.scope, stored.compartment, self.now()?);
+                new.exposed = true;
                 transaction = transaction.put(Record::Task(new), Expect::Absent);
                 id
             };

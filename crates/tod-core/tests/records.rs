@@ -32,7 +32,8 @@ mod records {
         (
             "Task",
             "id: TaskId; parent_task: Option<TaskId>; serves: Serves; lease_holder: Option<WorkerId>; \
-             fencing_token: FencingToken; state: TaskState; lease_expires_at: Option<Timestamp>",
+             fencing_token: FencingToken; state: TaskState; lease_expires_at: Option<Timestamp>; exposed: bool; \
+             read_private: bool",
         ),
         (
             "Wait",

@@ -3639,6 +3639,92 @@ records and by no working set). It was weighed against one method for each looku
 trait that seven types implement, and against a default body over `scan`, which lets an adapter that forgets a
 read scan in silence.
 
+### The gate: two facts on a task, the held send, change requests refused, and completions bound to a compartment
+
+This entry holds decisions 13 to 16 of the kernel's second increment (#52), which its unit U8 builds. It extends "The
+nine records keep one plain form, frozen at the seal" and answers "The rules that keep stored bytes stable". It
+replaces the sentences of "`propose_change`: a run's one path to a change of a scope or a judge record" that refuse
+by target, and it extends "Two refusals the integrity cases add to `dispatch` and `read`", "The integrity binary
+starts in observe mode", "`bind` returns an optional task id" and the bullets on `read`, `bind` and `settle_wait` of
+"The reference kernel's verb bodies", each as the paragraphs below say.
+
+**Two facts on the task record.** `Task` gains `exposed: bool` and `read_private: bool`, in that order, after
+`lease_expires_at` and before the four common fields. `Task::new` keeps its five parameters and stores both as
+false. The two fields stand before the common fields at stored-form level 1: "The rules that keep stored bytes
+stable" lets the level 1 shape change until the first store that outlives a test run, and no such store exists, so
+the level stays 1. The goldens `task_plain` and `task_full` change in the same commit, `task_full` with both facts
+true, and a task stored before this change does not decode after it. The record module's text on where an added
+field stands says the same. No kernel commit lowers a fact: every put of an existing task starts from the row the
+verb read, so a claim, a renewal, a cancel and a takeover keep both.
+
+**What sets the facts.** `bind` stores `exposed` true on a task it creates from an event. A task that `bind`
+returns for a wait keeps its row, and the `read` that serves the completion sets the fact. `read` judges a closure:
+the served record and, for a note, every row its citation walk loads. The scope chain, the actor's own row, a
+claim's evidence and subject, and the subjects of a note or an event stand outside it. A closure row that is an
+event, of any source, kind, status or binding, or a claim with `untrusted_origin` true, in any state, owes
+`exposed`. A closure row whose `compartment` differs from the `compartment` of the actor's task owes
+`read_private`: private is every compartment but the task's own, so an ancestor's compartment and a compartment
+that two projects share both count as private. Which data sits in which compartment is the owner's.
+
+**The fact commit.** `read` judges the pass, compares the versions of the rows the pass read, and then commits the
+facts that the task row lacks, in one put of that row under the version the pass read, before it returns the
+record. The put guards no scope and no cited row and carries no fence, so the rule holds for an actor in every
+state and with no lease; like a receipt, it is a commit that a lost lease does not stop. A denied read, and a read
+whose facts the row already holds, commit nothing, so a task makes two fact commits at most. A conflict of the put
+starts a fresh pass within the verb's bound of eight passes, after which `read` returns `Contended`; any other
+failure of the put returns `Unavailable` and serves nothing. A stored fact with no served record is legal and fails
+closed. In the `read` bullet of "The reference kernel's verb bodies", this replaces the reading that `read`
+commits nothing: `read` now commits and can fail on that commit.
+
+**The flagged claim.** `read` denies, as `Denied(Read)`, a claim with `untrusted_origin` true, a state other than
+`Verified` and a `scope` other than the actor's task's, as the requested row or as any closure row, so a note over
+such a claim is denied too. The scope decides, since two projects can share one compartment. The denial commits
+nothing. This extends the `Denied(Read)` bullet of "Two refusals the integrity cases add to `dispatch` and
+`read`": a reader of any other scope is denied by the same equality of scopes, and a served flagged claim sets
+`exposed`.
+
+**Allow, block and defer at `dispatch`.** One function of the gate, `admission`, takes the place of the publish
+check in the dispatch mark, after the answers that come from the operation's state and before the lookup of a send
+again. It blocks a send where a scope of the chain lacks the destination or the chain is absent, ill-formed or
+cyclic, and it defers a send of a task row that holds both facts. That row is the one the mark fetched, whose
+version the mark's commit checks, so a private read committed between the admission and the mark makes the mark
+conflict and judge again. `dispatch` returns `Denied(Publish)` for either outcome once the rows the mark read hold
+their versions, and writes, looks up and sends nothing. The owner's restoring commit lifts a block. No grant lifts
+a defer: a held intent stays `Intended`, and a held `Dispatched` operation is neither looked up nor sent and rests
+until `reconcile` or a receipt confirms it. `reconcile` and `record_receipt` test no fact, and `request_effect`
+judges no authority, so it stays admitted for a held task. A parker's lease still dispatches an intent of its
+`Waiting` or woken task. This extends the `Denied(Publish)` bullet of "Two refusals the integrity cases add to
+`dispatch` and `read`": exposure and the private read are stored facts of the task row, set by `bind` and `read`,
+so a new lease, worker or kernel handle clears neither.
+
+**`propose_change` refuses every target.** The verb refuses, in order, an absent task with `NotFound`, a cancelled
+task with `TaskCancelled`, a lease the fence refuses with `NotLeased` or `LeaseLost`, and a task that is not
+`Running` with `IllegalTransition`. Under a current lease of a `Running` task it returns `Denied(Oversight)` for
+every target. It reads neither the target nor the payload and writes nothing: no record, store version, commit
+count or blob changes. A refusal that depended on the target would tell a run which subjects are judges. This
+replaces the sentence of "`propose_change`: a run's one path to a change of a scope or a judge record" that returns
+`Denied(Oversight)` where the target is a `Scope`, an owner `judges` link or the subject such a link starts from,
+and its sentences that the verb returns `NotBuilt`; the kernel's unit test now expects `NotFound` for a proposal on
+an absent task, with the store empty and no commit counted. No verb puts a `Scope`, and no goal file is loaded: the
+goal a call acts under is the scope chain, read inside each admitting call.
+
+**Completions bound to a compartment.** An event completes a wait only in the wait's compartment. `bind` of a
+correlated event whose wait stands in another compartment returns `None` and commits nothing; an event that already
+names a task still returns it. `settle_wait` judges, in order: `NotRegistered`; `NotFound` for an absent event;
+`NotCorrelated` for another correlation id and then for an event of another compartment than the wait's;
+`WrongTask`; and then the wait's state, so a settled wait answers a foreign event with `NotCorrelated`. The
+matching helper that pages a correlation id's pending events passes over an event of another compartment than the
+wait's, which for a registration is the registering task's, and that event stays `Pending` and unbound. The doc of
+`NotCorrelated` names both causes, and its `Display` text stays.
+
+**Observe mode.** The case of invariant 8 in the integrity binary also needs the staged finish of the tasks
+package, so `.config/nextest.toml` keeps its `integrity_i7_i8` term, and the second of the two units to land
+removes it, as "The integrity binary starts in observe mode" has it. The three cases of invariant 7 pass.
+
+**Limits.** A wait or an operation that one task stores is served to another task of its compartment with no fact.
+An approval that releases a held intent, an alert for a refused change request and a mark for a public compartment
+are later work.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
