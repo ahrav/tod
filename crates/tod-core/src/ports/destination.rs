@@ -8,10 +8,10 @@ use crate::records::{
 };
 
 /// Both methods key on `operation.id`: a destination holds at most one write for each operation id. Within one
-/// destination store, for as long as it holds the write, every `deliver` under one id yields that one held write
-/// and its receipt, across callers, handles and overlapping calls; a second `deliver` under an id is legal, and a
-/// second held write is not. The caller must supply an `operation.id` derived with
-/// [`OperationId::derive`] for `operation.destination`.
+/// destination store, for as long as it holds the write, every `deliver` under one id leaves that one held write,
+/// and every successful `deliver` under the id returns its receipt, across callers, handles and overlapping calls;
+/// a second `deliver` under an id is legal, and a second held write is not. The caller must supply an
+/// `operation.id` derived with [`OperationId::derive`] for `operation.destination`.
 pub trait Destination: Send + Sync {
     /// On success, `deliver` writes `payload` under the operation id and returns the write's receipt. When the id
     /// already holds a write, a successful `deliver` keeps that write and returns its receipt. The caller passes as
@@ -258,20 +258,28 @@ pub fn conformance(
     assert!(held(&unsent).is_empty(), "an unsent key holds no write");
 }
 
-/// The ids `conformance_shared` delivers in overlap.
+/// `conformance_shared` races deliveries for each of these operation ids.
 const OVERLAPPED_IDS: u16 = 32;
-/// The threads each handle runs for one overlapped id.
+/// `conformance_shared` runs this many delivering threads on each handle for one id.
 const THREADS_PER_HANDLE: usize = 4;
 
 /// `conformance_shared` runs the key rule of [`Destination`] across two handles, `destination` and `other`, of
 /// one destination store: a caller over one shared value passes it twice. It derives its operation ids from
 /// `run`, so the caller passes a `run` it gave to no other suite call over that destination. `observe` reads the
-/// payloads the destination itself holds for an id. In sequence, a write delivered through one handle is found
-/// and kept through the other. Then, for each of `OVERLAPPED_IDS` ids, eight threads, four on each handle,
-/// start behind one barrier and deliver under that id, the threads of each handle alternating between the two
-/// `payloads`: every thread gets one receipt, and the destination holds one write with one of the two payloads.
-/// The ids differ by subject, and the two handles deliver records of two tasks that serve one finding. The suite
-/// panics at the first result that departs from the rules of [`Destination`].
+/// payloads the destination itself holds for an id. The caller passes two distinct `payloads` and a destination
+/// that accepts both with no fault armed; the suite leaves its writes in the destination.
+///
+/// In sequence, `other` finds no write under an id, `destination` delivers one, and `other` finds it and keeps it
+/// on its own delivery. For each of `OVERLAPPED_IDS` operation ids, `THREADS_PER_HANDLE` threads on each handle
+/// start behind one barrier and deliver under that id, each handle's threads with one payload and the two
+/// handles with different payloads, which swap from one id to the next. All the threads get the same receipt,
+/// and the destination holds one write with one of the two payloads. The ids differ by subject, and the two
+/// handles deliver records of two tasks that serve one finding.
+///
+/// # Panics
+///
+/// The suite panics on two equal payloads, on any error a port call returns, and at the first result that
+/// departs from the rules of [`Destination`].
 pub fn conformance_shared(
     destination: &dyn Destination,
     other: &dyn Destination,
@@ -331,44 +339,59 @@ pub fn conformance_shared(
     );
     assert_eq!(observe(first.id), [wording], "one write under the id");
 
+    let handles = [destination, other];
+    let count = handles.len() * THREADS_PER_HANDLE;
     for n in 1..=OVERLAPPED_IDS {
-        // `sent[payload][side]`: the record that handle `side` delivers with `payloads[payload]`.
-        let sent = payloads.map(|payload| records(n, payload));
-        let id = sent[0][0].id;
-        let barrier = std::sync::Barrier::new(2 * THREADS_PER_HANDLE);
+        let sent = [0, 1].map(|side| {
+            let payload = payloads[(side + usize::from(n)) % 2];
+            (records(n, payload)[side].clone(), payload)
+        });
+        let id = sent[0].0.id;
+        let barrier = std::sync::Barrier::new(count);
         let receipts: Vec<Receipt> = std::thread::scope(|threads| {
-            let mut running = Vec::new();
-            for (side, handle) in [destination, other].into_iter().enumerate() {
-                for thread in 0..THREADS_PER_HANDLE {
-                    let payload = thread % 2;
-                    let (record, barrier) = (&sent[payload][side], &barrier);
+            // Each worker waits for its permit until every worker is spawned. A failed spawn drops the permits,
+            // and each waiting worker then returns without delivering.
+            let mut permits = Vec::with_capacity(count);
+            let mut running = Vec::with_capacity(count);
+            for (handle, (record, payload)) in handles.into_iter().zip(&sent) {
+                for _ in 0..THREADS_PER_HANDLE {
+                    let (permit, start) = std::sync::mpsc::channel::<()>();
+                    let barrier = &barrier;
                     running.push(threads.spawn(move || {
+                        start.recv().ok()?;
                         barrier.wait();
-                        handle.deliver(record, payloads[payload])
+                        Some(handle.deliver(record, payload))
                     }));
+                    permits.push(permit);
                 }
+            }
+            for permit in permits {
+                permit
+                    .send(())
+                    .expect("a spawned worker waits for its permit");
             }
             let joined = running.into_iter().map(|thread| {
                 let delivered = thread.join().unwrap_or_else(|panic| resume_unwind(panic));
-                delivered.expect("deliver answers")
+                delivered
+                    .expect("every worker got its permit")
+                    .expect("deliver answers")
             });
             joined.collect()
         });
-        let count = 2 * THREADS_PER_HANDLE;
         assert!(
             receipts.iter().all(|receipt| *receipt == receipts[0]),
-            "{count} overlapping deliveries under one id get one receipt: {receipts:?}"
+            "{count} overlapping deliveries under id {id:?} of round {n} get one receipt: {receipts:?}"
         );
         let held = observe(id);
         assert!(
             held.len() == 1 && payloads.contains(&held[0].as_slice()),
-            "{count} overlapping deliveries under one id hold one write of one payload: {held:?}"
+            "{count} overlapping deliveries under id {id:?} of round {n} hold one write of one payload: {held:?}"
         );
-        for (side, handle) in [destination, other].into_iter().enumerate() {
+        for (handle, (record, _)) in handles.into_iter().zip(&sent) {
             assert_eq!(
-                lookup(handle, &sent[side][side]),
+                lookup(handle, record),
                 Some(receipts[0].clone()),
-                "each handle finds the one write"
+                "each handle finds the one write of round {n}"
             );
         }
     }

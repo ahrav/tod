@@ -3487,24 +3487,35 @@ This entry extends three earlier ones. "The destination is keyed by the operatio
 sequence; the key rule now binds overlapping calls through two handles, and a second suite function tests that.
 "Three behaviors of the reference kernel's own choice" left the first return of `dispatch` and its order of
 refusals to this package; both are fixed below. "A goal-serving task's operation id takes the task's id" set the
-id's five inputs; the rule below holds them at every commit.
+id's five inputs; the rule below holds them at every commit. It also adds the host verb `reconcile_task` to the
+verbs of "Fifteen verbs on one handle, split between the run and the host": it stands in `ledger/`, takes a
+`TaskId`, returns `()`, takes no lease and reads no task row. It settles the sentence of "The reference kernel's
+verb bodies" that left an `Unknown` operation's settlement to package 4.
 
 **The destination enforces the operation id as its key.** Within one destination store, for as long as it holds
-the write, every `deliver` under one id yields that one held write and its receipt, across callers, handles and
-overlapping calls. A second `deliver` under an id is legal; a second held write is not. No input of the id names
+the write, every `deliver` under one id leaves that one held write, and every successful `deliver` under the id
+returns its receipt, across callers, handles and overlapping calls. A second `deliver` under an id is legal; a
+second held write is not. No input of the id names
 a holder, so a holder that pauses between its dispatch mark and its send, and the successor that takes the task
 over, both send under one id, and the key absorbs the later send. `dispatch` keeps its order of mark, send and
-outcome, and gains no commit. The port's doc text states the scope and the window of the key.
+outcome, and gains no commit. The port's doc text states the scope and the window of the key. The key absorbs a
+late send only while the destination holds the write: past that window `lookup` finds none and a later
+`deliver` is a new write, so a destination that can drop a write is judged for this rule when it is adopted.
+Weighed against: a fence judged at the destination's acceptance. The token in `deliver` changes the port's
+signature, and once the key holds, the token rejects nothing more.
 
 - The fence orders commits on the record store by grant. It protects nothing at the destination. A holder whose
   token a later grant passed can still cause one `deliver` for each mark it committed, the outcome commit of
-  that send, and the fact commit of a `read`. The outcome commit of a send whose mark committed carries no fence,
+  that send, and a confirmation through the lookup of a send again; the gate's unit adds the fact commit of a
+  `read`. The outcome commit of a send whose mark committed carries no fence,
   as a receipt carries none, so a lost lease does not stop it; where it finds a stored `Confirmed` or `Failed`,
   the state machine refuses the move and the stored row and its version stand.
 - `conformance_shared(destination, other, to, payloads, observe, run)` beside `conformance`: in sequence, a
   write delivered through one handle is absent before, found and kept through the other; then, for each of 32
-  ids, eight threads, four on each handle, start behind one barrier and deliver under the id with the two
-  payloads, and all eight get one receipt while the destination holds one write of one payload. The ids differ
+  ids, eight threads, four on each handle, start behind one barrier and deliver under the id, each handle's
+  four with one payload and the two handles with different payloads, which swap from one id to the next; all
+  eight get one receipt while the destination holds one write of one payload. A worker waits for its permit
+  until all eight are spawned, so a failed spawn ends the call without a round half started. The ids differ
   by subject, since a finding's id leaves the task out, and the two handles deliver records of two tasks that
   serve one finding. The threads run inside the function through `std::thread::scope`, so every adapter's suite
   runs them; they are the first threads in the core's `src/`. The core's case passes the one in-memory value
@@ -3521,12 +3532,16 @@ send whose mark's version still stands, and has no edge out. "Never sent again" 
 `deliver` whose mark committed while the operation was `Dispatched` can still arrive after another handle stored
 `Unknown` or `Confirmed`, and the key absorbs it. Nothing but evidence ends an `Unknown` operation: the task
 continues other work, parks behind a wait due at its next reconcile, and ends by `cancel_task`; a late write
-confirms on the next reconcile.
+confirms on the next reconcile. The reason is the sealed case `i2::kill_around_accept_never_duplicates`, which
+forbids any send from `Unknown`. This is the working answer to OQ3 of the specification of tasks, ledger and
+gate, which stays open with the lead for the first real destination.
 
 `dispatch` keeps its body and answers in this order: `NotFound` for an absent task; `TaskCancelled`; the fence
 (`NotLeased`, `LeaseLost`); `NotFound` for an absent operation; `WrongTask`; `OutOfRange`; the operation's state,
-where `Unknown` gives `OutcomeUnknown` and `Confirmed` and `Failed` return the state; the publish check, judged
-only on rows whose versions held when read again; for a send again, the lookup; `PayloadMissing`; the mark; the
+where `Unknown` gives `OutcomeUnknown` and `Confirmed` and `Failed` return the state; the publish check, where a
+denial and the lookup of a send again rest on rows whose versions held when read again, and a granted first send
+rests its grant on the mark's version checks of the task, each scope of the chain and the operation; for a send
+again, the lookup; `PayloadMissing`; the mark; the
 send; the outcome commit. `Unavailable` from `deliver` leaves the row `Dispatched`.
 
 `reconcile_task(task)` pages `records_with` over `OperationTask` of the task to the end and, for each operation
@@ -3541,7 +3556,9 @@ host that skips it shows its run `Unknown` where `Confirmed` was knowable. It ca
 
 Two limits stand. An operation of one finding that another task holds is not listed by the requester's
 `reconcile_task` and answers `WrongTask` at the requester's `dispatch`, so no write is doubled. `record_receipt`
-stores the receipt its caller passes, with no lookup.
+stores the receipt its caller passes, with no lookup, when it confirms a `Dispatched` or `Unknown` operation; on
+a `Confirmed` one it returns `Confirmed` and keeps the stored receipt and version. The host passes only a receipt
+the destination issued for that operation id: `Confirmed` has no edge out, so a wrong receipt stays.
 
 **One operation id at every commit.** An operation's id never changes between two states. It has the five inputs
 of the earlier entry: two effect kinds at one task and destination are two ids, and two tasks of one compartment

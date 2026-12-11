@@ -305,8 +305,17 @@ impl Kernel {
     }
 
     /// Reconciles each `Dispatched` or `Unknown` operation of the task, in ascending id order, after paging the
-    /// `OperationTask` index to its end. If the index holds no operation of the task, `reconcile_task` returns
-    /// `Ok(())` regardless of whether the task row exists.
+    /// `OperationTask` index to its end. `reconcile_task` uses destination lookups and can run on an unleased
+    /// task. Each confirmation is a commit of its own, and `reconcile` reads each row again, so a row another
+    /// handle settled first keeps its stored state. A row whose write is absent stays as stored. If the index
+    /// holds no operation of the task, `reconcile_task` returns `Ok(())` regardless of whether the task row
+    /// exists.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` for a failed index read, row read or lookup, and `Contended` for an outcome commit that
+    /// conflicts through every attempt. The first error ends the call with earlier confirmations stored and the
+    /// later rows as they stand.
     pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
         let held = self.records_holding::<Operation>(&IndexEntry::OperationTask(task))?;
         for (operation, _) in held {

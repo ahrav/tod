@@ -101,7 +101,7 @@ mod conformance {
             let tracker = DestinationId::new("tracker").expect("a valid destination");
             let mail = DestinationId::new("mail").expect("a valid destination");
             let payloads: [&[u8]; 2] = [b"first\0\xff wording\r\n", b"second wording"];
-            for (to, run) in [(&tracker, 1), (&mail, 2)] {
+            for (to, run, shared_run) in [(&tracker, 1, 3), (&mail, 2, 4)] {
                 let observe = |id: OperationId| -> Vec<Vec<u8>> {
                     let writes = destination.writes(to);
                     let held = writes.iter().filter(|write| write.operation_id() == id);
@@ -109,7 +109,14 @@ mod conformance {
                 };
                 conformance(&destination, to, payloads, &observe, run);
                 // In-memory workers share one destination value, so its two handles are that value twice.
-                conformance_shared(&destination, &destination, to, payloads, &observe, run + 2);
+                conformance_shared(
+                    &destination,
+                    &destination,
+                    to,
+                    payloads,
+                    &observe,
+                    shared_run,
+                );
             }
 
             let at = Timestamp::from_millis(9);
@@ -327,6 +334,19 @@ mod conformance {
                 Ok(receipt(1)),
                 "the misfiled call consumed the drop, and a retry at the held write's own destination returns its receipt"
             );
+        }
+
+        #[test]
+        #[should_panic(expected = "the other handle finds the write")]
+        fn shared_suite_refuses_two_separate_stores() {
+            let (first, second) = (InMemoryDestination::new(), InMemoryDestination::new());
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                let writes = first.writes(&tracker);
+                let held = writes.iter().filter(|write| write.operation_id() == id);
+                held.map(|write| write.payload().to_vec()).collect()
+            };
+            conformance_shared(&first, &second, &tracker, [b"one", b"two"], &observe, 5);
         }
     }
 
