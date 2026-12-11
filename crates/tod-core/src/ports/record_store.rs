@@ -3302,7 +3302,8 @@ fn filtered_scan(store: &dyn RecordStore, read: &PagedRead) -> Vec<Versioned> {
 }
 
 /// `read_in_pages` reads every page of `read` at `limit` and calls `between` with the last row of each full page
-/// before it asks for the next page.
+/// before requesting the next page. For `n` rows of `read.kind()` at the start of the walk, the page budget is
+/// `n / limit.get() + 2` (integer division).
 #[track_caller]
 fn read_in_pages(
     store: &dyn RecordStore,
@@ -3312,7 +3313,8 @@ fn read_in_pages(
 ) -> Vec<Versioned> {
     let mut rows = Vec::new();
     let mut last: Option<Key> = None;
-    for _ in 0..=4 * PAGE_BOUND {
+    let most = scan(store, read.kind()).len() / limit.get() + 2;
+    for _ in 0..most {
         let page = read.page(store, last.clone(), limit);
         assert!(page.len() <= limit.get(), "a page holds at most its limit");
         let keys: Vec<Key> = last
@@ -4700,19 +4702,32 @@ fn equal_read_holds_its_rules(store: &dyn RecordStore, other: &dyn RecordStore, 
         "{rule}"
     );
     pages_hold_each_record_once(store, other, &[&paged]);
-    leaves_in_the_commit_that_changes_it(store, other, &paged.read, name);
+    leaves_in_the_commit_that_changes_it(store, other, &paged, name);
 }
 
-/// One record of a paged read leaves it through `other`, is read under the entry it moved to where it holds
-/// one of the same variant, and comes back.
+/// The test moves the fixture's middle record out of the read through `other`, reads the record under its new
+/// entry, and moves it back. Its key and body come from `paged.rows` and its version from a read by that key,
+/// so the suite writes only the fixture's own record. The test checks every returned record against
+/// `paged.rows` before the first write.
 fn leaves_in_the_commit_that_changes_it(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
-    read: &PagedRead,
+    paged: &Paged,
     name: &str,
 ) {
+    let read = &paged.read;
     let rows = read_in_pages(store, read, PageLimit::MAX, |_| {});
-    let row = rows[rows.len() / 2].clone();
+    let rule = "a paged read returns only the fixture's records";
+    for held in &rows {
+        let key = held.record().key();
+        let fixture = paged.rows.iter().find(|row| row.record().key() == key);
+        assert_eq!(fixture.map(Versioned::record), Some(held.record()), "{rule}");
+    }
+    let fixture = paged.rows[paged.rows.len() / 2].record();
+    let key = fixture.key();
+    let version = get(store, &key).expect("the fixture's middle row").version();
+    let row = Versioned::new(fixture.clone(), version);
+    assert!(rows.contains(&row), "{rule}");
     let gone = read.leave(row.record());
     let version = row.version();
     lands(
@@ -4720,7 +4735,6 @@ fn leaves_in_the_commit_that_changes_it(
         put(&gone, Expect::Version(version)),
         "a record leaves its entry",
     );
-    let key = row.record().key();
     let after = read_in_pages(store, read, PageLimit::MAX, |_| {});
     let rule = format!("{name}: a record leaves the read in the commit that changes its entry");
     assert!(
@@ -5230,8 +5244,9 @@ mod tests {
 
     use super::{
         CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, Key, Mint, PAGE_BOUND,
-        PageLimit, PendingSummary, Put, Record, RecordKind, RecordStore, Transaction, Versioned,
-        conformance, conformance_indexed, index_entries, judge, wait_of, with_schema,
+        PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind, RecordStore,
+        TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
+        correlation_id, index_entries, judge, read_in_pages, wait_of, with_schema,
     };
     use crate::port_error::PortError;
     use crate::records::{
@@ -5344,6 +5359,25 @@ mod tests {
     #[should_panic(expected = "now never goes back")]
     fn the_suite_compares_readings_across_its_passes() {
         run_scripted(7);
+    }
+
+    #[test]
+    fn a_walk_crosses_more_pages_than_four_times_the_bound() {
+        let store = InMemoryRecordStore::new();
+        let mut mint = Mint::new(Timestamp::from_millis(1_000), 1);
+        let correlation = correlation_id(&mut mint);
+        let count = 5 * PAGE_BOUND;
+        for _ in 0..count / TRANSACTION_BOUND {
+            let batch = (0..TRANSACTION_BOUND).fold(Transaction::new(), |batch, _| {
+                let mut event = mint.event();
+                event.correlation_id = Some(correlation);
+                batch.put(Record::Event(event), Expect::Absent)
+            });
+            assert_eq!(store.commit(batch), Ok(()), "the batch lands");
+        }
+        let one = PageLimit::new(1).expect("a limit of one");
+        let rows = read_in_pages(&store, &PagedRead::Correlation(correlation), one, |_| {});
+        assert_eq!(rows.len(), count, "a walk in pages of 1 reads every match");
     }
 
     #[test]
