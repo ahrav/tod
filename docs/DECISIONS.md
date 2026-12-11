@@ -2255,12 +2255,15 @@ the file control alone. The case `a_refused_adopt_beside_a_peers_frames_keeps_th
 65,536 and at 23,552 bytes after the refusal, and it now keeps its length and bytes.
 
 Admission then refuses as `Length`, after the checks, a file whose length, rounded up to whole pages of its
-page size, counts more than 2^31 pages: the bound's page limb, beside its byte limb of 2^41 - 512 bytes (the
-ninth delta round's C19, critical). It then sets `max_page_count` once to the page cap, the byte limb in whole
+page size, counts more pages than the lower of 2^31, the bound's page limb, and its byte limb of 2^41 - 512
+bytes in whole pages (the ninth delta round's C19, critical; both limbs in whole pages by the tenth delta
+round's C5). It then sets `max_page_count` once to the page cap, the byte limb in whole
 pages of the file's page size or the page limb less one page, whichever is lower, or to an adopted
 connection's own limit where that is lower, and reads the engine's answer: an answer under the cap, or no row,
 which an authorizer that ignores the assignment gives, refuses the connection as `Unsupported` at the step
-"bound the file's pages" (the seventh delta round's C5). The cap is 2^31 - 1 pages at 512-byte and at
+"bound the file's pages" (the seventh delta round's C5). It then reads `max_page_count` back in a fresh
+statement and refuses as `Length` an answer past the same bound in whole pages (the tenth delta round's C15),
+as the reading below states. The cap is 2^31 - 1 pages at 512-byte and at
 1,024-byte pages, 2^29 - 1 at 4,096-byte pages and 2^25 - 1 at 65,536-byte pages. At the layout's 1,024-byte
 pages the byte limb binds as before; at 512-byte pages the page limb binds, at one tebibyte. The one page the
 page limb's cap keeps free is the one the byte limb's 512 bytes keep free at 1,024-byte pages. The page limb is
@@ -2303,7 +2306,20 @@ whose reads raise the connection's limit to 256 past the cap of 255; the put tha
 full file ahead of its commit, and a new handle reads every earlier payload. On its parent, with the byte limb
 alone, the puts filled the file to 510 pages. It replaces `a_file_of_512_byte_pages_at_the_bound_opens`, which
 needed a sparse file near 2 TiB and failed on a file system that holds no such file (the ninth delta round's
-C17).
+C17); it now reads the connection's `max_page_count` and bounds the page count by it, at or under the page
+limb (the tenth delta round's C10).
+
+The read-back and the whole pages have three cases in `src/tests.rs`, each refused with `Length` through the
+lazy open and through `adopt`, with no quarantine and the main file and its log byte for byte as they were.
+`committed_growth_in_the_log_past_the_page_limb_is_refused` builds a main file of 512-byte pages inside both
+limbs of the small pair whose log's last commit counts more than 256 pages; on its parent the lazy open
+admitted it. `a_partial_last_page_past_the_byte_limb_is_refused` builds a file of 1,024-byte pages at 261,632
+bytes, 255.5 pages; on its parent both opens admitted it. `a_file_past_the_page_limb_is_refused_at_admission`
+pads a file of 512-byte pages to 257 pages (the tenth delta round's C9); the page limb stood on its parent, so
+it passed there, and it fails where the page limb is taken out of `holds`. The endpoints of
+`both_limbs_of_the_bound_at_four_page_sizes` at 1,024, 4,096 and 65,536-byte pages are the largest whole-page
+length under the byte limb, 261,120, 258,048 and 196,608 bytes under the small pair; on its parent one byte
+past each was admitted.
 
 The cap is set once at admission, and the engine raises a connection's limit at a read to the file's page
 count, so an adopted connection's own lower limit can stand raised after `adopt` returns by two routes: a read
@@ -2373,7 +2389,8 @@ connection holds the main file alone.
 - Every return after `made` is read, from the synchronous level to the cap's answer (the two settings and
   their read-backs, the write check, the locking mode, `temp`, the check transaction, the file checks from
   `ApplicationId` to `Meta` and the engine's errors inside them, the end of the checks, the page size, the
-  page limb's metadata read and its `Length`, the connection's own limit, and the cap's assignment and answer):
+  page limb's metadata read and its `Length`, the connection's own limit, the cap's assignment and answer, and
+  the read-back of `max_page_count` and its `Length`):
   the connection holds the main file alone, and its chunk size and memory map are 0. Where `made` is false the
   checkpoint is held and the close runs no checkpoint. Where `made` is true, `release` interrupts the
   connection and gives the checkpoint back; a close that is not the file's last runs no checkpoint. Where

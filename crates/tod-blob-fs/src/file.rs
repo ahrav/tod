@@ -61,8 +61,8 @@ impl FsBlobStore {
     /// connection's limit at a read to the file's page count, so after `adopt` returns, the connection's own
     /// lower limit can remain raised after either of two reads: a read after a peer grew the file's image and
     /// shrank it again, and a read that counts a padded tail past the image's last page. The store's bound
-    /// holds, since `admit` refuses with `Length` a file past 2^31 pages. An accepted `adopt` leaves these
-    /// settings
+    /// holds, since `admit` refuses with `Length` a connection whose committed page count, read back after the
+    /// cap, passes the bound in whole pages. An accepted `adopt` leaves these settings
     /// changed and gives the caller's checkpoint on close back. A refused `adopt` drops the connection with its commentlint: allow(JUDGE)
     /// checkpoint on close held, or interrupted and given back as `release` states, and with the settings its commentlint: allow(JUDGE)
     /// checks reached. The transaction and attachment checks inspect the connection. The file check reads the
@@ -123,9 +123,11 @@ impl FsBlobStore {
     /// file the engine reads as empty; `Unsupported` for a setting commentlint: allow(JUDGE)
     /// whose read-back value differs from the value set, a read-only or `query_only` connection, an
     /// exclusive locking mode, an object in the `temp` schema, and a check transaction that does not start or
-    /// does not end; then the file checks, `ApplicationId` through `Meta`; then `Length` for a file past 2^31
-    /// pages; then a page cap the engine answers below the cap set or with no row, as an authorizer that
-    /// ignores the assignment of `max_page_count` makes it answer. The file-name read loads no commentlint: allow(JUDGE)
+    /// does not end; then the file checks, `ApplicationId` through `Meta`; then `Length` for a file whose
+    /// length in whole pages, a partial last page counted, passes 2^31 pages or the byte limit in whole pages;
+    /// then a page cap the engine answers below the cap set or with no row, as an authorizer that ignores the
+    /// assignment of `max_page_count` makes it answer; then `Length` where the engine's committed page count,
+    /// which a read of `max_page_count` after the cap gives, passes that bound. The file-name read loads no
     /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on commentlint: allow(JUDGE)
     /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise. commentlint: allow(JUDGE)
     pub fn adopt(
@@ -326,7 +328,11 @@ impl FsBlobStore {
         if set.is_none_or(|set| set < cap) {
             return Err(OpenError::unsupported(CAP));
         }
-        Ok(())
+        let held: i64 = scalar(connection, "PRAGMA main.max_page_count", CAP)?;
+        self.bound.holds(
+            held.unsigned_abs().saturating_mul(page.unsigned_abs()),
+            page,
+        )
     }
 }
 
@@ -362,10 +368,12 @@ impl Bound {
         Ok(())
     }
 
-    /// `holds` rejects the file when `len` divided by `page`, rounded up so that a partial last page counts,
-    /// exceeds `most`.
+    /// `holds` refuses `len` bytes where they count more whole pages of `page` bytes, a partial last page
+    /// counted as a page, than the lower of `most` and `longest` in whole pages. Admission calls it on the
+    /// file's length by metadata and on the engine's committed page count times the page size.
     pub(crate) fn holds(self, len: u64, page: i64) -> Result<(), OpenError> {
-        if len.div_ceil(page.max(512).unsigned_abs()) > self.most {
+        let page = page.max(512).unsigned_abs();
+        if len.div_ceil(page) > self.most.min(self.longest / page) {
             return Err(OpenError::Length { found: len });
         }
         Ok(())

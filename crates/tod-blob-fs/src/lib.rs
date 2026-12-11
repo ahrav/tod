@@ -75,16 +75,17 @@
 //! metadata and before any engine call, they refuse a file longer than 2^41 - 512 bytes, just under 2 TiB:
 //! the engine counts a file's pages in 32 bits, so at its smallest page of 512 bytes such a file can count
 //! 0 pages, and the engine deletes the log beside a file it reads as empty. After the file checks, they
-//! refuse a file whose length, rounded up to whole pages at the file's page size, exceeds 2^31 pages; this
-//! limit binds at 512-byte pages, at 1 TiB. Puts through the store's own connections keep the file within
-//! both limits. The lazy open and `adopt` refuse an attached database first, and then clear the main file's
+//! refuse a file whose length in whole pages of the file's page size, a partial last page counted, passes
+//! 2^31 pages or the byte limit in whole pages; the page limit binds at 512-byte pages, at 1 TiB. Puts
+//! through the store's own connections keep the file within both limits. The lazy open and `adopt` refuse
+//! an attached database first, and then clear the main file's
 //! chunk size and set `mmap_size` to 0 on each connection they check, before the first check whose refusal
 //! turns the close checkpoint back on, so the file's length is its page count times its page size after a
 //! store checkpoint. They then set the engine's `max_page_count` to the page cap, the lower limit in whole
 //! pages of the file's page size, 2^31 - 1 at 512-byte and at the store's 1,024-byte pages, or to an
 //! adopted connection's own limit where that is lower, and read the engine's answer; an answer under the
-//! cap, or
-//! none, is `Unsupported`. A put that would grow commentlint: allow(JUDGE)
+//! cap, or none, is `Unsupported`. They then read `max_page_count` back, which the engine raises to the
+//! file's committed page count, and refuse as `Length` a count past the same bound. A put that would grow
 //! the file past the cap fails at the step "write the payload", ahead of its commit, with the engine's commentlint: allow(JUDGE)
 //! full error: `Unavailable` of class full, which quarantines the handle. commentlint: allow(JUDGE)
 //! `Unavailable` names a busy probe or `BEGIN`, a failed engine or filesystem step, and every put of a commentlint: allow(JUDGE)

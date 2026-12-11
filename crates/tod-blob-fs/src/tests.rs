@@ -1761,28 +1761,13 @@ fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound
 /// file until a put is refused at the cap, and the checkpointed file stays at or under the bound.
 #[test]
 fn the_page_cap_follows_the_files_page_size() {
-    use crate::file::{APPLICATION_ID, LAYOUT};
     let home = compartment(45);
     let dir = fresh("page-size-cap");
     let root = dir.join("root");
     made_store(&dir, &root, &[home]);
     drop(created(&dir, &root, Durability::Full));
     let path = root.join(crate::hex(home) + ".db");
-    let plain = rusqlite::Connection::open(&path).expect("create the file");
-    plain
-        .execute_batch("PRAGMA page_size = 4096")
-        .expect("set the page size");
-    let mode: String = plain
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-        .expect("switch to the write-ahead log");
-    assert_eq!(mode, "wal");
-    plain
-        .execute_batch(&format!(
-            "BEGIN IMMEDIATE; PRAGMA application_id = {APPLICATION_ID}; {LAYOUT}\
-             INSERT INTO meta (id, compartment) VALUES (1, X'{}'); PRAGMA user_version = 1; COMMIT;",
-            crate::hex(home)
-        ))
-        .expect("write the layout");
+    let plain = plain_file(&path, home, 4096);
     plain.close().expect("close the plain connection");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set the file's mode");
     let header = fs::read(&path).expect("read the file");
@@ -1923,7 +1908,8 @@ fn a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits() {
 }
 
 /// For each bound, the test checks the page cap and the longest file both limbs admit at page sizes of 512,
-/// 1,024, 4,096 and 65,536 bytes. The byte limb binds from 1,024-byte pages on, and the page limb binds at
+/// 1,024, 4,096 and 65,536 bytes: a whole number of pages, since the engine counts a partial last page as a
+/// page, and a file one byte longer is refused. The byte limb binds from 1,024-byte pages on, and the page limb binds at
 /// 512-byte pages: at 2^31 pages, one tebibyte, for the production bound. The cap is `most - 1` pages where
 /// the page limb binds, the same cap the byte limb gives at 1,024-byte pages. Every cap falls below the
 /// engine's last page number, 0xFFFFFFFF.
@@ -1932,13 +1918,13 @@ fn both_limbs_of_the_bound_at_four_page_sizes() {
     use crate::file::BOUND;
     let cases = [
         (BOUND, 512, 2_147_483_647, 1_099_511_627_776),
-        (BOUND, 1024, 2_147_483_647, 2_199_023_255_040),
-        (BOUND, 4096, 536_870_911, 2_199_023_255_040),
-        (BOUND, 65_536, 33_554_431, 2_199_023_255_040),
+        (BOUND, 1024, 2_147_483_647, 2_199_023_254_528),
+        (BOUND, 4096, 536_870_911, 2_199_023_251_456),
+        (BOUND, 65_536, 33_554_431, 2_199_023_190_016),
         (SMALL, 512, 255, 131_072),
-        (SMALL, 1024, 255, 261_632),
-        (SMALL, 4096, 63, 261_632),
-        (SMALL, 65_536, 3, 261_632),
+        (SMALL, 1024, 255, 261_120),
+        (SMALL, 4096, 63, 258_048),
+        (SMALL, 65_536, 3, 196_608),
     ];
     assert_eq!((BOUND.longest, BOUND.most), ((1 << 41) - 512, 1 << 31));
     assert_eq!((SMALL.longest, SMALL.most), ((1 << 18) - 512, 1 << 8));
@@ -1962,7 +1948,6 @@ fn both_limbs_of_the_bound_at_four_page_sizes() {
 #[test]
 fn a_file_at_the_page_limb_refuses_the_next_allocating_put() {
     use crate::ErrorClass;
-    use crate::file::{APPLICATION_ID, LAYOUT};
     const LIMB: i64 = 256;
     let home = compartment(46);
     let dir = fresh("page-limb");
@@ -1971,21 +1956,7 @@ fn a_file_at_the_page_limb_refuses_the_next_allocating_put() {
     drop(created(&dir, &root, Durability::Full));
     let path = root.join(crate::hex(home) + ".db");
     let first = b"before the limb".to_vec();
-    let plain = rusqlite::Connection::open(&path).expect("create the file");
-    plain
-        .execute_batch("PRAGMA page_size = 512")
-        .expect("set the page size");
-    let mode: String = plain
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-        .expect("switch to the write-ahead log");
-    assert_eq!(mode, "wal");
-    plain
-        .execute_batch(&format!(
-            "BEGIN IMMEDIATE; PRAGMA application_id = {APPLICATION_ID}; {LAYOUT}\
-             INSERT INTO meta (id, compartment) VALUES (1, X'{}'); PRAGMA user_version = 1; COMMIT;",
-            crate::hex(home)
-        ))
-        .expect("write the layout");
+    let plain = plain_file(&path, home, 512);
     plain
         .execute(
             "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
@@ -2023,10 +1994,13 @@ fn a_file_at_the_page_limb_refuses_the_next_allocating_put() {
     );
     let fault = store.fault().expect("a full file quarantines the handle");
     assert_eq!(fault.class, ErrorClass::Full, "{fault}");
-    assert_eq!(
+    let (count, limit) = (
         pragma(&store, home, "page_count"),
-        LIMB,
-        "the puts fill the file to the page limb and no further"
+        pragma(&store, home, "max_page_count"),
+    );
+    assert!(
+        count <= limit && limit <= LIMB,
+        "the puts fill the file to the connection's limit at the page limb: {count} of {limit}"
     );
     drop(store);
     let reader = bounded(&root);
@@ -2041,5 +2015,188 @@ fn a_file_at_the_page_limb_refuses_the_next_allocating_put() {
     drop(reader);
     let len = fs::metadata(&path).expect("read the file's length").len();
     assert_eq!(len, limb, "the file stands at the page limb");
+    dir.finish();
+}
+
+/// `plain_file` builds the compartment's file of `home` at `path` through a plain connection, with pages of
+/// `page` bytes, the write-ahead log and the layout, and returns that connection open.
+fn plain_file(path: &Path, home: CompartmentId, page: i64) -> rusqlite::Connection {
+    use crate::file::{APPLICATION_ID, LAYOUT};
+    let plain = rusqlite::Connection::open(path).expect("create the file");
+    plain
+        .execute_batch(&format!("PRAGMA page_size = {page}"))
+        .expect("set the page size");
+    let mode: String = plain
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .expect("switch to the write-ahead log");
+    assert_eq!(mode, "wal");
+    plain
+        .execute_batch(&format!(
+            "BEGIN IMMEDIATE; PRAGMA application_id = {APPLICATION_ID}; {LAYOUT}\
+             INSERT INTO meta (id, compartment) VALUES (1, X'{}'); PRAGMA user_version = 1; COMMIT;",
+            crate::hex(home)
+        ))
+        .expect("write the layout");
+    plain
+}
+
+/// `owner_only_files` gives mode 0600 to the compartment's file at `path` and to each engine file beside it.
+fn owner_only_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let at = crate::file::sidecar(path, suffix);
+        if at.exists() {
+            fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).expect("set a file's mode");
+        }
+    }
+}
+
+/// `snapshot` reads the compartment's file at `path` and its log whole. An absent log reads as `None`; every
+/// other error fails the case.
+fn snapshot(path: &Path) -> [Option<Vec<u8>>; 2] {
+    [path.to_path_buf(), crate::file::sidecar(path, "-wal")].map(|at| match fs::read(&at) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && at != path => None,
+        Err(error) => panic!("read {at:?}: {error}"),
+    })
+}
+
+/// `refused_at_admission` opens the compartment `home` under the small bound through a new handle's lazy
+/// open, by a `get`, and then through a second handle's `adopt`. Each refuses the file with
+/// `Length { found }`, the `get` as `Refused`, quarantines nothing, and leaves the compartment's file and its
+/// log byte for byte as they were.
+fn refused_at_admission(root: &Path, home: CompartmentId, found: u64) {
+    let path = root.join(crate::hex(home) + ".db");
+    let before = snapshot(&path);
+    let lazy = bounded(root);
+    let refused = lazy
+        .get(home, &ContentHash::of(b"any payload"))
+        .expect_err("the lazy open refuses the file");
+    assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+    let reason = format!("Length {{ found: {found} }}");
+    assert!(refused.detail().contains(&reason), "{refused}");
+    assert_eq!(
+        lazy.fault(),
+        None,
+        "a refused lazy open quarantines nothing"
+    );
+    drop(lazy);
+    assert!(snapshot(&path) == before, "the lazy open leaves the files");
+    let adopting = bounded(root);
+    let connection = open_file(&path).expect("open the file");
+    assert_eq!(
+        adopting.adopt(home, connection),
+        Err(OpenError::Length { found })
+    );
+    assert_eq!(
+        adopting.fault(),
+        None,
+        "a refused adopt quarantines nothing"
+    );
+    drop(adopting);
+    assert!(
+        snapshot(&path) == before,
+        "the refused adopt leaves the files"
+    );
+}
+
+/// `padded` makes a store and builds the compartment's file of `home` in it through a plain connection, with
+/// pages of `page` bytes, and then extends the file to `len` bytes.
+fn padded(name: &str, home: CompartmentId, page: i64, len: u64) -> (Scratch, PathBuf) {
+    let dir = fresh(name);
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    drop(created(&dir, &root, Durability::Full));
+    let path = root.join(crate::hex(home) + ".db");
+    plain_file(&path, home, page)
+        .close()
+        .expect("close the plain connection");
+    owner_only_files(&path);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_len(len))
+        .expect("extend the file");
+    (dir, root)
+}
+
+/// A compartment's file of 512-byte pages whose main file stands inside both limbs of the small bound, while
+/// the log's last commit counts more pages than the page limb of 256, is refused with `Length` through the
+/// lazy open and through `adopt`. Admission reads `max_page_count` back after the cap, and the engine raises
+/// that limit to the page count of the log's last commit, so the answer names the committed image. The
+/// image stands under the byte limb, so the page limb alone refuses it. Both refused closes keep the log's
+/// frames and copy none into the main file.
+#[test]
+fn committed_growth_in_the_log_past_the_page_limb_is_refused() {
+    use rusqlite::config::DbConfig;
+    let home = compartment(47);
+    let dir = fresh("log-past-the-limb");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    drop(created(&dir, &root, Durability::Full));
+    let path = root.join(crate::hex(home) + ".db");
+    let plain = plain_file(&path, home, 512);
+    let busy: i64 = plain
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .expect("copy the layout into the main file");
+    assert_eq!(busy, 0, "the checkpoint completes");
+    plain
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .expect("keep the log at the close");
+    let grown = numbered(0, 160_000);
+    plain
+        .execute(
+            "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+            rusqlite::params![&ContentHash::of(&grown).as_bytes()[..], &grown[..]],
+        )
+        .expect("commit the growth into the log");
+    let pages: i64 = plain
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("read the committed page count");
+    let pages = pages.unsigned_abs();
+    plain.close().expect("close the plain connection");
+    owner_only_files(&path);
+    assert!(pages > SMALL.most, "the log's commit passes the page limb");
+    assert!(
+        pages * 512 <= SMALL.longest,
+        "it stands under the byte limb"
+    );
+    let len = fs::metadata(&path).expect("read the file's length").len();
+    assert_eq!(
+        SMALL.length(len).and(SMALL.holds(len, 512)),
+        Ok(()),
+        "the main file of {len} bytes stands inside both limbs"
+    );
+    assert!(
+        snapshot(&path)[1]
+            .as_ref()
+            .is_some_and(|log| !log.is_empty()),
+        "the log holds the commit"
+    );
+    refused_at_admission(&root, home, pages * 512);
+    dir.finish();
+}
+
+/// A file of 1,024-byte pages whose length, 261,632 bytes, is the byte limb of the small bound holds 255.5
+/// pages. The engine counts its partial last page as a page, so it counts 256 pages, past the byte limb's
+/// 255 whole pages, and admission refuses the file with `Length` through the lazy open and through `adopt`.
+#[test]
+fn a_partial_last_page_past_the_byte_limb_is_refused() {
+    let home = compartment(48);
+    let len = SMALL.longest;
+    let (dir, root) = padded("partial-last-page", home, 1024, len);
+    assert_eq!(len, 255 * 1024 + 512, "255.5 pages of 1,024 bytes");
+    refused_at_admission(&root, home, len);
+    dir.finish();
+}
+
+/// A file of 512-byte pages padded to 257 pages, one past the page limb of the small bound and far under its
+/// byte limb, is refused with `Length` through the lazy open and through `adopt`.
+#[test]
+fn a_file_past_the_page_limb_is_refused_at_admission() {
+    let home = compartment(49);
+    let len = 257 * 512;
+    let (dir, root) = padded("past-the-page-limb", home, 512, len);
+    assert!(len <= SMALL.longest, "the byte limb admits the file");
+    refused_at_admission(&root, home, len);
     dir.finish();
 }
