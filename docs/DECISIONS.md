@@ -3141,23 +3141,26 @@ the token's cap no claim read or cancel is enabled. The check claims no deadlock
 
 The check ran on the checking host under Quint 0.35.0, Apalache 0.63.0 and Java 21 (`openjdk version "21.0.13.1"
 2026-11-17 LTS`), with TLC's 32 search threads (`32 workers` in its own line) on 32 cores and an 8192 MB heap.
-On the model of commit `aff99a990834` it exited with status 0 and found `<d>` = 5690695 distinct states. Its four
+On the model of commit `307015c35d9f` it exited with status 0 and found `<d>` = 5690695 distinct states. Its four
 result lines, as the host printed them, all on standard output:
 
 ```text
 Model checking completed. No error has been found.
 28670429 states generated, 5690695 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 34.
-[ok] No violation found (16579ms).
+[ok] No violation found (17279ms).
 ```
 
-Earlier completed checks of the model's previous revisions found the same 5690695 distinct states at printed
-depths of 34 and 35: TLC's breadth-first search with several threads can print depths one level apart between
-runs, so the distinct-state count is the figure to pin. The states generated fell from 28811631 to 28670429 when
-`mark`'s guard changed from a disjunction to a choice by the row's state: TLC enumerates each disjunct of an
-action as its own branch, so the old guard generated a successor twice where both disjuncts held, and the
-distinct states are the same. The checker's estimates of a missed state from a fingerprint collision at
-`aff99a990834`: `calculated (optimistic):  val = 7.1E-6` and `based on the actual fingerprints:  val = 4.5E-6`.
+The check at commit `aff99a990834` printed the same first three lines: the commits after it change `module main`
+alone, which holds the directed runs and no part of the checked instance. Earlier completed checks of the
+model's previous revisions found the same 5690695 distinct states at printed depths of 34 and 35, and a search
+of the same translation with TLC's coverage on printed 36: TLC's breadth-first search with several threads can
+print another depth in another run, so the distinct-state count is the figure to pin. The states generated fell
+from 28811631 to 28670429 when `mark`'s guard changed from a disjunction to a choice by the row's state: TLC
+enumerates each disjunct of an action as its own branch, so the old guard generated a successor twice where both
+disjuncts held, and the distinct states are the same. The checker's estimates of a missed state from a
+fingerprint collision at `307015c35d9f`: `calculated (optimistic):  val = 7.1E-6` and `based on the actual
+fingerprints:  val = 1.6E-5`; the second figure differs between runs of one model.
 
 The result is `exhaustive-within-bounds` on this instance, under decision 8's assumption: a commit tests its
 guards and applies its puts as one step, and outside `claim` and `settle` a verb's read and its commit are one
@@ -3206,14 +3209,16 @@ conjunction of its conjuncts.
 | `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write: a first send is refused, the other worker's send again lands, then the refused send's outcome commits |
 | `uncertainDeliveryTarget` (`Failed`) | `unknownIfUnestablished` | `hist.uncertain` holds `Failed` after a lost answer, beside the held write |
 | `settleEligible` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | `TimedOut` over a first `Completed`; a second applied settlement |
-| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | the loser's pick over the first; a second applied settlement of one pick, for `i3` and for `not(hist.appliedTwice)` |
+| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | a stale commit's pick over the first settlement; a second applied settlement of one pick |
 | `fencePasses` (always `true`) | `fencedPuts`; `i6` | `hist.fenced` holds `(1, 2)` |
 | `grantToken` (the read token) | `grantsRise` | `hist.grants` holds `(0, 0)` |
 | `claimVersionOK` (always `true`) | `distinctGrants` | both workers hold token 1 |
 
 Each of the sixteen runs printed `Error: Invariant q_inv is violated.` and a line that starts `[violation] Found
-an issue`, with status 1, inside its limit. The clauses are those of the runs at commit `aff99a990834`; with
-several search threads the checker can report another short trace to the same clause in another run. Under the
+an issue`, with status 1, inside its limit. The runs were made again at commit `307015c35d9f` with the same
+result. With several search threads the checker can report another short trace to the same clause in another
+run: for `settleWaitVersionOK` against `firstStands` one run printed two readers with different picks and
+another one reader whose commit lands after `cancelWaits`. Under the
 `markSource` variant a mark from `Unknown` raises the operation's version without end, so no variant runs with all
 three invariants or to completion.
 
@@ -3222,7 +3227,8 @@ checker shows each on its negation, `--invariant "not(<name>)"` in place of the 
 300 seconds: `wUnknownStored`, `wRetryMark`, `wLateReceipt`, `wFirstRefusal`, `wSupersededRefusal` and
 `wMarkableUnknown` (row `model-i2`); `wFirstCompleted`, `wFirstTimedOut`, `wFirstCancelled`, `wResettled` and
 `wSettleRace` (row `model-i3`); `wTakeoverAfterKill`, `wStaleRefused`, `wFencedPut`, `wClaimRace` and `wRegrant`
-(row `model-i6`). Each printed a line that starts `[violation] Found an issue`, with status 1. The sheet's
+(row `model-i6`). Each printed a line that starts `[violation] Found an issue`, with status 1, at commit
+`aff99a990834` and again at commit `307015c35d9f`. The sheet's
 `wOneRow` and its strict form `wOneRowStrict` are shown by directed run 1, not by a checker run.
 
 Three witnesses are narrower than the sheets' bare predicates, each for a stated reason. `wRetryMark` adds to the
@@ -3249,7 +3255,8 @@ quint/tod_kernel.qnt --main main`. A run may check a state in its middle with `.
   and w2's commit ends in `SettleConflict`. It expects `wSettleRace`, and checks both pending reads before the
   commits with `hist.fenced == Set((1, 1))` from the registration, w1's `Completed` with wait version 2 after
   its commit, and the whole task row after each commit. The
-  checker's trace for `wSettleRace` reads one pick for both workers, so the sheet's condition has this run written.
+  checker's trace for `wSettleRace` read one pick for both workers in one run and different picks in another, so
+  this run is the evidence for the sheet's schedule.
 - `settleRaceEqualPicksTest` (run 4): the schedule of run 2 with one pick for both workers. It expects
   `not(hist.appliedTwice) and waitV == 2`, `SettleConflict` as the verdict with the first pick standing and the
   task row unchanged; w2's read again with `TimedOut` then ends in `Refused` and sets `hist.resettled`.
@@ -3268,9 +3275,9 @@ quint/tod_kernel.qnt --main main`. A run may check a state in its middle with `.
   `Confirmed` as it stood) and w2's `finish`.
 - `takeoverAfterKillTest`: the schedule of `model-i6`'s first witness, w1 killed holding its lease before the
   expiry and before w2's claim read, then w2's grant. It expects `wTakeoverAfterKill`; the checker's trace for
-  that witness kills its holder after the expiry and after the successor's read, so this run is the evidence for
-  the sheet's order. w2's clean first send is then delivered, and its outcome stores `Confirmed` with the write
-  held.
+  that witness killed its holder after the expiry and after the successor's read in one run and before both in
+  another, so this run is the evidence for the sheet's order. w2's clean first send is then delivered, and its
+  outcome stores `Confirmed` with the write held.
 - `taskVersionConflictsTest`: conflicts on the task's version alone. w1's `renew` lands between w2's claim read
   and its commit, which ends in `ClaimConflict` with the task row as `renew` left it and `hist.fenced` at
   `Set((1, 1))` from the renewal; w1's `park` lands between
@@ -3333,10 +3340,10 @@ What the variants showed, and what this entry decides:
   (`confirmNeedsWriteTest`; `reconcile` and `recordReceipt` share `confirmable`), a refusal beside a held write
   (`refusalBesideWriteTest`) and the bound of one kill (`secondKillTest`).
 - **An action missing from `step` fails no directed run,** since a run calls its actions by name. The witnesses
-  reject the loss of `claimCommit`, `expire`, `kill`, `staleCommit`, `registerWait`, `settleRead`,
+  reject the loss of `claimRead`, `claimCommit`, `expire`, `kill`, `staleCommit`, `registerWait`, `settleRead`,
   `settleCommit`, `cancelTask`, `cancelWaits`, `requestEffect`, `mark`, `send`, `outcome` and `recordReceipt`,
   each of which leaves a witness unreachable; the loss of `renew`, `park`, `finish` or `reconcile` moves only
-  the distinct-state count, and the loss of `claimRead` was not tried.
+  the distinct-state count.
 
 Left as it is, with the reason. These variants pass every check, so the result does not rest on the guard each
 one drops, and each moves the distinct-state count unless noted: the start bound `oneVerb(w)` at `claimRead`; an
