@@ -41,6 +41,14 @@ an outside contribution is accepted. `publish = false` also keeps the workspace'
 dependency policy's license check, because that policy sets its private-crate setting to ignore unpublished
 crates.
 
+### Rust sources are checked out with LF line ends
+
+The root `.gitattributes` holds `*.rs text eol=lf`, so every checkout writes Rust sources with LF line ends,
+one made with `core.autocrlf=true` included. The records test's plain-form case matches the embedded
+`day_one.rs` with patterns that hold `\n`, and a CRLF checkout of a correct text fails it. The index holds LF
+in every file, so the pin changes no blob. The pin keeps that judged case exactly as strict as it is: a test
+that folded line ends would accept texts the case refuses today.
+
 ## Records
 
 ### `blake3` is the core's one dependency

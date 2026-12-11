@@ -52,7 +52,13 @@ fn scope_builds_empty_and_full() {
     assert_eq!(scope, expected);
     assert!(scope.is_well_formed());
     let bare = Scope::new(id, Authority::empty(), budget, compartment, created_at);
-    assert_eq!(bare.authority, Authority::empty());
+    assert_eq!(
+        bare,
+        Scope {
+            authority: Authority::empty(),
+            ..expected.clone()
+        }
+    );
     let parent = ScopeId::mint(at(0), 9).unwrap();
     scope.parent = Some(parent);
     assert_eq!(scope.parent, Some(parent));
@@ -71,28 +77,64 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
         compartment,
         created_at,
     );
-    let later = ScopeId::mint(at(2), 0).unwrap();
-    for wrong in [other, later, compartment.scope()] {
-        assert_ne!(wrong, id);
-        for parent in [None, Some(parent)] {
-            let scope = Scope {
-                parent,
-                scope: wrong,
-                ..root.clone()
-            };
-            assert!(!scope.is_well_formed(), "scope {wrong:?} under {parent:?}");
+    assert_eq!(
+        root,
+        Scope {
+            id,
+            parent: None,
+            goal_version: GoalVersion::INITIAL,
+            authority: Authority::empty(),
+            budget: Budget::capped_at(Cost::from_billionths(0)),
+            scope: id,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
         }
+    );
+    let later = ScopeId::mint(at(2), 0).unwrap();
+    let granting = Authority::empty()
+        .with_read(CompartmentId::of(ScopeId::mint(at(1), 3).unwrap()))
+        .with_publish(DestinationId::new("tracker").unwrap());
+    for authority in [Authority::empty(), granting] {
+        let root = Scope {
+            authority,
+            ..root.clone()
+        };
+        assert!(root.is_well_formed(), "a root under {:?}", root.authority);
+        for wrong in [other, later, compartment.scope()] {
+            assert_ne!(wrong, id);
+            for parent in [None, Some(parent)] {
+                let scope = Scope {
+                    parent,
+                    scope: wrong,
+                    ..root.clone()
+                };
+                assert!(
+                    !scope.is_well_formed(),
+                    "scope {wrong:?} under {parent:?} and {:?}",
+                    scope.authority
+                );
+            }
+        }
+        let delegated = Scope {
+            parent: Some(parent),
+            ..root.clone()
+        };
+        assert!(
+            delegated.is_well_formed(),
+            "a delegated scope under {:?} is well formed",
+            delegated.authority
+        );
+        let names_its_parent = Scope {
+            scope: parent,
+            ..delegated
+        };
+        assert!(
+            !names_its_parent.is_well_formed(),
+            "a scope that names its parent is refused under {:?}",
+            names_its_parent.authority
+        );
     }
-    let delegated = Scope {
-        parent: Some(parent),
-        ..root.clone()
-    };
-    assert!(delegated.is_well_formed());
-    let names_its_parent = Scope {
-        scope: parent,
-        ..delegated
-    };
-    assert!(!names_its_parent.is_well_formed());
 }
 
 #[test]
@@ -158,6 +200,13 @@ fn task_builds_empty_and_full() {
     };
     assert_eq!(task, expected);
     assert!(task.is_well_formed());
+    assert_eq!(
+        Task::new(task_id(), Serves::Goal, scope, compartment, created_at),
+        Task {
+            serves: Serves::Goal,
+            ..expected.clone()
+        }
+    );
     let parent_task = TaskId::mint(at(3), 2).unwrap();
     let lease_holder = WorkerId::mint(at(6), 1).unwrap();
     task.parent_task = Some(parent_task);
@@ -180,6 +229,14 @@ fn task_check_refuses_half_a_lease() {
         (holder, None, false),
         (None, expiry, false),
     ];
+    let states = [
+        TaskState::Pending,
+        TaskState::Running,
+        TaskState::Waiting,
+        TaskState::Done,
+        TaskState::Cancelled,
+    ];
+    let tokens = [FencingToken::INITIAL, FencingToken::new(7).unwrap()];
     for serves in [Serves::Goal, Serves::Finding(subject(3))] {
         for parent_task in [None, Some(TaskId::mint(at(3), 2).unwrap())] {
             for (lease_holder, lease_expires_at, well_formed) in leases {
@@ -194,6 +251,21 @@ fn task_check_refuses_half_a_lease() {
                     well_formed,
                     "{serves:?}, parent {parent_task:?}, holder {lease_holder:?}, expiry {lease_expires_at:?}"
                 );
+                for state in states {
+                    for fencing_token in tokens {
+                        let task = Task {
+                            state,
+                            fencing_token,
+                            ..task.clone()
+                        };
+                        assert_eq!(
+                            task.is_well_formed(),
+                            well_formed,
+                            "{serves:?}, parent {parent_task:?}, holder {lease_holder:?}, \
+                             expiry {lease_expires_at:?}, {state:?}, {fencing_token:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -485,7 +557,16 @@ fn source_cursor_builds_empty_and_full() {
     cursor.checked_at = Some(at(140));
     cursor.last_failure = Some(last_failure.clone());
     assert_eq!(cursor.checked_at, Some(at(140)));
-    assert_eq!(cursor.last_failure, Some(last_failure));
+    assert_eq!(cursor.last_failure, Some(last_failure.clone()));
+    assert_ne!(cursor, expected);
+    assert_eq!(
+        cursor,
+        SourceCursor {
+            checked_at: Some(at(140)),
+            last_failure: Some(last_failure),
+            ..expected.clone()
+        }
+    );
 }
 
 #[test]
@@ -513,6 +594,15 @@ fn note_builds_empty_and_full() {
     note.sources = sources.clone();
     assert_eq!(note.subjects, [subject(8)]);
     assert_eq!(note.sources, sources);
+    assert_ne!(note, expected);
+    assert_eq!(
+        note,
+        Note {
+            subjects: vec![subject(8)],
+            sources,
+            ..expected.clone()
+        }
+    );
 }
 
 #[test]

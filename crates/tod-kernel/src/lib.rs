@@ -10,6 +10,8 @@
 //! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
 //! takes its place.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 
 use tod_core::machines;
@@ -265,7 +267,9 @@ impl Kernel {
 mod tests {
     use tod_core::ports::record_store::{RecordKind, RecordStore};
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
-    use tod_core::records::{FencingToken, Key, ScopeId, Statement, TaskId, Timestamp, WorkerId};
+    use tod_core::records::{
+        CorrelationId, FencingToken, Key, ScopeId, Statement, TaskId, Timestamp, WorkerId,
+    };
     use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
 
     use super::{Kernel, KernelError};
@@ -296,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_call_and_a_question_refuse_and_write_nothing() {
+    fn a_tool_call_and_a_question_refuse_and_leave_the_store_empty() {
         let ports = InMemoryPorts::new(0);
         let at = Timestamp::from_millis(1);
         let kernel = kernel_over(&ports, at);
@@ -306,12 +310,11 @@ mod tests {
             at,
         );
         let tool = ToolRequest::new(b"tool input".to_vec());
-        assert_eq!(kernel.run_tool(&lease, tool), Err(KernelError::NotBuilt));
+        let ran: Result<CorrelationId, KernelError> = kernel.run_tool(&lease, tool);
+        assert_eq!(ran, Err(KernelError::NotBuilt));
         let question = Question::new(Statement::new("which build?").unwrap());
-        assert_eq!(
-            kernel.ask_person(&lease, question),
-            Err(KernelError::NotBuilt)
-        );
+        let asked: Result<CorrelationId, KernelError> = kernel.ask_person(&lease, question);
+        assert_eq!(asked, Err(KernelError::NotBuilt));
         assert_store_empty(&ports);
     }
 

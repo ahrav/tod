@@ -231,10 +231,11 @@ mod tests {
 
     #[test]
     fn intake_health_starts_without_optional_evidence() {
-        let health = IntakeHealth::new(HealthState::Busy, Position::START, 2);
+        let position = Position::new(7).unwrap();
+        let health = IntakeHealth::new(HealthState::Busy, position, 2);
         assert_eq!(
             (health.state, health.position, health.pending),
-            (HealthState::Busy, Position::START, 2)
+            (HealthState::Busy, position, 2)
         );
         assert_eq!(
             (

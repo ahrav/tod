@@ -65,14 +65,32 @@ mod records {
         ),
     ];
 
+    /// Walks the core's `src/` without following a link: a directory is walked, a regular `.rs` file is read,
+    /// a regular file of another extension is skipped, and a link or an entry of any other kind fails the
+    /// walk. Every failure names its path.
     fn core_sources() -> Vec<(PathBuf, String)> {
         fn walk(dir: &Path, found: &mut Vec<(PathBuf, String)>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
+            let entries = std::fs::read_dir(dir)
+                .unwrap_or_else(|error| panic!("{} cannot be listed: {error}", dir.display()));
+            for entry in entries {
+                let entry = entry
+                    .unwrap_or_else(|error| panic!("an entry of {} fails: {error}", dir.display()));
+                let path = entry.path();
+                let kind = entry
+                    .file_type()
+                    .unwrap_or_else(|error| panic!("{} has no type: {error}", path.display()));
+                let rust = path.extension().is_some_and(|ext| ext == "rs");
+                if kind.is_dir() {
                     walk(&path, found);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
+                } else if !kind.is_file() {
+                    panic!(
+                        "{} is a link or another entry that is neither a directory nor a file",
+                        path.display()
+                    );
+                } else if rust {
+                    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                        panic!("{} cannot be read: {error}", path.display())
+                    });
                     found.push((path, text));
                 }
             }
@@ -132,7 +150,7 @@ mod records {
                 declarations, 1,
                 "{name} is declared once in the core's src/"
             );
-            let head = format!("#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
+            let head = format!("\n#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
             let start = source.find(&head).expect("derive line above a plain head") + head.len();
             let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
             let expected: Vec<String> = own

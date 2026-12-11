@@ -65,7 +65,8 @@ mod tests {
     }
 
     /// The manifest's `[[bench]]` tables name exactly the six measures, each with `harness = false`, and
-    /// `autobenches = false` makes those tables the whole set of bench targets.
+    /// `autobenches = false` in the `[package]` table, from its header to the next table's, makes those tables
+    /// the whole set of bench targets.
     #[test]
     fn each_measure_has_a_bench_target() {
         let manifest = include_str!("../Cargo.toml");
@@ -74,9 +75,16 @@ mod tests {
             .map(|line| line.split('#').next().unwrap_or_default().trim())
             .filter(|line| !line.is_empty())
             .collect();
+        let package: Vec<&str> = lines
+            .iter()
+            .skip_while(|line| **line != "[package]")
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .copied()
+            .collect();
         assert!(
-            lines.contains(&"autobenches = false"),
-            "automatic bench discovery is on"
+            package.contains(&"autobenches = false"),
+            "automatic bench discovery is on: the [package] table reads {package:?}"
         );
         let mut benches = Vec::new();
         for (at, _) in lines
