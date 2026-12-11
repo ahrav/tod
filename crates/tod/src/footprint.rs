@@ -462,23 +462,22 @@ mod scratch;
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, DirBuilder, File};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    use std::path::PathBuf;
+    use std::fs::{self, File};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
     use tod_blob_fs::{Durability, FsBlobStore};
     use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
     use tod_core::records::{CompartmentId, ScopeId, SourceCursor, SourceId, Timestamp};
-    use tod_store_sqlite::{SqliteStore, system_clock};
+    use tod_store_sqlite::{FILE_NAME, SqliteStore, system_clock};
 
-    use std::io::ErrorKind;
-
-    use tod_store_sqlite::FILE_NAME;
-
+    use super::scratch::Scratch;
     use super::{
-        BLOBS, Error, RECORDS, START, allocated, claim, mint, remove_run, settle, take, take_in,
+        BLOBS, Error, MARKER, RECORDS, START, TASK_MINTS, allocated, claim, compartment_file, mint,
+        minted, remove_run, settle, take, take_in,
     };
     use crate::Footprint;
 
@@ -489,35 +488,30 @@ mod tests {
         bytes: 0,
     };
 
-    /// A new directory of this case under the workspace's `target/tmp`, made with mode 0700 by a call that fails commentlint: allow(JUDGE)
-    /// where the name exists, so the case adopts no earlier entry. commentlint: allow(JUDGE)
-    fn scratch(name: &str) -> PathBuf {
+    /// A new directory of this case under the workspace's `target/tmp`, which `Scratch::finish` removes by name. commentlint: allow(JUDGE)
+    fn fresh(name: &str) -> Scratch {
         let base = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"));
         fs::create_dir_all(&base).expect("the scratch base is made");
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("the clock is past the epoch")
-            .as_nanos();
-        let dir = base.join(format!(
-            "tod-footprint-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .expect("the case's directory is new");
-        dir
+        Scratch::new(&base, &format!("footprint-{name}"), None)
+    }
+
+    /// Records for teardown the two stores made under `dir`: `records` with the record store's file, and `blobs` commentlint: allow(JUDGE)
+    /// with the marker and the file of each of the mix's compartments, each database file with the engine's files. commentlint: allow(JUDGE)
+    fn made_stores(case: &Scratch, dir: &Path) {
+        let records = case.made_dir(dir.join(RECORDS));
+        case.made_database(records.join(FILE_NAME));
+        let blobs = case.made_dir(dir.join(BLOBS));
+        case.made_file(blobs.join(MARKER));
+        for scope in minted(ScopeId::mint, 0..TASK_MINTS).expect("the start has ids") {
+            case.made_database(blobs.join(compartment_file(scope)));
+        }
     }
 
     #[test]
     fn the_walk_fails_on_each_engine_log_name_and_counts_nested_files() {
-        let dir = scratch("walk");
-        let nested = dir.join("nested");
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&nested)
-            .expect("the nested directory is new");
-        let file = nested.join("store.db");
+        let dir = fresh("walk");
+        let nested = dir.owner_dir(dir.join("nested"));
+        let file = dir.made_file(nested.join("store.db"));
         fs::write(&file, [7_u8; 5000]).expect("a file is written");
         File::open(&file)
             .and_then(|handle| handle.sync_all())
@@ -537,19 +531,20 @@ mod tests {
             "the walk counts the file's own blocks: {counted}, {before}, {after}"
         );
         for name in ["x.db-wal", "x.db-shm"] {
-            let log = nested.join(name);
+            let log = dir.made_file(nested.join(name));
             fs::write(&log, b"log").expect("a log file is written");
             assert!(matches!(allocated(&dir), Err(Error::EngineFile)), "{name}");
             fs::remove_file(&log).expect("the log file is removed");
         }
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     /// A second handle on the record store, opened while the footprint's handle is live, keeps the engine's log commentlint: allow(JUDGE)
     /// in place across the drop that `settle` makes, so the walk meets it. commentlint: allow(JUDGE)
     #[test]
     fn settle_fails_where_a_second_handle_keeps_the_log() {
-        let dir = scratch("settle-log");
+        let dir = fresh("settle-log");
+        made_stores(&dir, &dir);
         let records = SqliteStore::create(&dir.join(RECORDS), Arc::new(system_clock))
             .expect("the record store is made");
         let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
@@ -559,7 +554,7 @@ mod tests {
         let settled = settle(records, blobs, &dir, NONE);
         assert!(matches!(settled, Err(Error::EngineFile)), "{settled:?}");
         drop(peer);
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     /// A record store over a host clock that `take` steps, and a `NoSync` blob store, under `dir`. commentlint: allow(JUDGE)
@@ -587,7 +582,8 @@ mod tests {
             "the first two chunks lead with different sources"
         );
         for (lead, counted) in [(lead_1, 0), (lead_2, 30)] {
-            let dir = scratch("refused-commit");
+            let dir = fresh("refused-commit");
+            made_stores(&dir, &dir);
             let (records, blobs, at) = stepped_pair(&dir);
             let start = Timestamp::from_millis(START);
             let scope = ScopeId::mint(start, 1).expect("the start has ids");
@@ -607,7 +603,7 @@ mod tests {
                 "the refused chunk's events count for nothing"
             );
             drop((records, blobs));
-            fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+            dir.finish();
         }
     }
 
@@ -617,15 +613,6 @@ mod tests {
         let past = Timestamp::from_millis(1 << 48);
         let minted = mint(tod_core::records::EventId::mint, past, 0);
         assert!(matches!(minted, Err(Error::Mint)), "{minted:?}");
-    }
-
-    use super::scratch::Scratch;
-
-    /// A new directory of this case under the workspace's `target/tmp`, which `Scratch::finish` removes by name. commentlint: allow(JUDGE)
-    fn fresh(name: &str) -> Scratch {
-        let base = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"));
-        fs::create_dir_all(&base).expect("the scratch base is made");
-        Scratch::new(&base, &format!("footprint-{name}"), None)
     }
 
     /// `claim` fails where its name exists and leaves the entry there as it was. commentlint: allow(JUDGE)
