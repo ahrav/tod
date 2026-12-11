@@ -74,13 +74,17 @@ impl InMemoryDestination {
     }
 
     /// The next `deliver` call returns [`PortErrorKind::OutcomeUnknown`]. It retains the write unless
-    /// `drop_next_request` is also set.
+    /// `drop_next_request` is also set. A call that breaks a caller's rule, by a payload that differs from its
+    /// `payload_hash` or a record that names another destination than the one holding the id's write, uses up
+    /// the shot, writes nothing and panics, as the type's doc says.
     pub fn lose_next_response(&self) {
         self.lock().lose_next_response = true;
     }
 
     /// The next `deliver` call records the send, leaves the stored writes unchanged, and returns the same error
-    /// as a lost response.
+    /// as a lost response. A call that breaks a caller's rule, by a payload that differs from its
+    /// `payload_hash` or a record that names another destination than the one holding the id's write, uses up
+    /// the shot and panics, as the type's doc says.
     pub fn drop_next_request(&self) {
         self.lock().drop_next_request = true;
     }

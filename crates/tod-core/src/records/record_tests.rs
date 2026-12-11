@@ -95,12 +95,25 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
     let granting = Authority::empty()
         .with_read(CompartmentId::of(ScopeId::mint(at(1), 3).unwrap()))
         .with_publish(DestinationId::new("tracker").unwrap());
-    for authority in [Authority::empty(), granting] {
+    let budgets = [
+        Budget::capped_at(Cost::from_billionths(0)),
+        Budget::capped_at(Cost::from_billionths(5)),
+    ];
+    for (authority, budget) in [Authority::empty(), granting]
+        .into_iter()
+        .flat_map(|authority| budgets.map(|budget| (authority.clone(), budget)))
+    {
         let root = Scope {
             authority,
+            budget,
             ..root.clone()
         };
-        assert!(root.is_well_formed(), "a root under {:?}", root.authority);
+        assert!(
+            root.is_well_formed(),
+            "a root under {:?} and {:?}",
+            root.authority,
+            root.budget
+        );
         for wrong in [other, later, compartment.scope()] {
             assert_ne!(wrong, id);
             for parent in [None, Some(parent)] {
@@ -111,8 +124,9 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
                 };
                 assert!(
                     !scope.is_well_formed(),
-                    "scope {wrong:?} under {parent:?} and {:?}",
-                    scope.authority
+                    "scope {wrong:?} under {parent:?}, {:?} and {:?}",
+                    scope.authority,
+                    scope.budget
                 );
             }
         }
@@ -236,7 +250,7 @@ fn task_check_refuses_half_a_lease() {
         TaskState::Done,
         TaskState::Cancelled,
     ];
-    // A state added to the record fails to build here until the list above names it.
+    // A state added to the record stops the build at this match; naming it in the list above is a manual step.
     for state in states {
         match state {
             TaskState::Pending
@@ -582,6 +596,25 @@ fn source_cursor_builds_empty_and_full() {
         failed_only, expected,
         "a cursor with last_failure alone set"
     );
+    let checked_later = SourceCursor {
+        checked_at: Some(at(141)),
+        ..cursor.clone()
+    };
+    assert_ne!(
+        checked_later, cursor,
+        "two full cursors that differ in checked_at alone"
+    );
+    let failed_otherwise = SourceCursor {
+        last_failure: Some(IntakeFailure::new(
+            at(150),
+            PortError::new(PortErrorKind::Unavailable, "timed out again"),
+        )),
+        ..cursor.clone()
+    };
+    assert_ne!(
+        failed_otherwise, cursor,
+        "two full cursors that differ in last_failure alone"
+    );
     assert_eq!(
         cursor,
         SourceCursor {
@@ -628,6 +661,22 @@ fn note_builds_empty_and_full() {
         ..expected.clone()
     };
     assert_ne!(sources_only, expected, "a note with sources alone set");
+    let other_subject = Note {
+        subjects: vec![subject(9)],
+        ..note.clone()
+    };
+    assert_ne!(
+        other_subject, note,
+        "two full notes that differ in a subject alone"
+    );
+    let reordered = Note {
+        sources: sources.iter().rev().cloned().collect(),
+        ..note.clone()
+    };
+    assert_ne!(
+        reordered, note,
+        "two full notes that differ in the order of sources alone"
+    );
     assert_eq!(
         note,
         Note {

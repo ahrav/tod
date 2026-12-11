@@ -463,13 +463,17 @@ mod tests {
     use crate::port_error::PortError;
     use crate::records::{Position, SourceId};
 
-    /// What the wrapper does to a read of `max` from the start.
-    #[derive(Clone, Copy)]
+    /// How the wrapper pages its reads.
     enum Pages {
         /// Caps every read at two and three deliveries in turn.
         Short,
         /// Swaps the first two deliveries of the third read of six from the start.
         SwapsOnARepeat,
+        /// Adds a sixth delivery, past the five pending, to the third read of six from the start.
+        Overfull,
+        /// Caps every read at one delivery; from the fourth read of six from the start on, a read of six after
+        /// the first position skips the second delivery.
+        LosesOnReplay,
     }
 
     /// An intake over one log that pages its answers as `pages` names, and records the length of each read
@@ -490,6 +494,16 @@ mod tests {
         }
     }
 
+    /// A batch of `arrivals` read from the start before any acknowledgement, numbered as the log numbers them.
+    fn from_start(arrivals: Vec<Arrival>) -> Batch {
+        let entries = arrivals
+            .into_iter()
+            .enumerate()
+            .map(|(index, arrival)| (position_of(index + 1), arrival))
+            .collect();
+        Batch::new(Position::START, entries).expect("the positions still rise")
+    }
+
     impl Intake for Paged {
         fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
             let mut reads = self.reads.lock().expect("no panic holds the lock");
@@ -497,25 +511,32 @@ mod tests {
             reads.0 += 1;
             let paged = match self.pages {
                 Pages::Short => max.min(cap),
-                Pages::SwapsOnARepeat => max,
+                Pages::LosesOnReplay => max.min(1),
+                Pages::SwapsOnARepeat | Pages::Overfull => max,
             };
+            let replaying = reads.1.len() >= 4;
+            if matches!(self.pages, Pages::LosesOnReplay)
+                && replaying
+                && after == position_of(1)
+                && max == 6
+            {
+                return self.inner.read(source, position_of(2), paged);
+            }
             let batch = self.inner.read(source, after, paged)?;
             if after != Position::START || max != 6 {
                 return Ok(batch);
             }
             reads.1.push(batch.arrivals().len());
-            if matches!(self.pages, Pages::SwapsOnARepeat) && reads.1.len() == 3 {
-                let mut arrivals = batch.arrivals().to_vec();
-                arrivals.swap(0, 1);
-                // No acknowledgement has come yet, so the log's own positions number the batch from 1.
-                let entries = arrivals
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, arrival)| (position_of(index + 1), arrival))
-                    .collect();
-                return Ok(Batch::new(after, entries).expect("the positions still rise"));
+            if reads.1.len() != 3 {
+                return Ok(batch);
             }
-            Ok(batch)
+            let mut arrivals = batch.arrivals().to_vec();
+            match self.pages {
+                Pages::SwapsOnARepeat => arrivals.swap(0, 1),
+                Pages::Overfull => arrivals.push(arrivals[arrivals.len() - 1].clone()),
+                Pages::Short | Pages::LosesOnReplay => return Ok(batch),
+            }
+            Ok(from_start(arrivals))
         }
 
         fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
@@ -551,5 +572,19 @@ mod tests {
     #[should_panic(expected = "a read consumes nothing")]
     fn the_suite_refuses_a_repeated_read_out_of_order() {
         run(&Paged::new(Pages::SwapsOnARepeat));
+    }
+
+    #[test]
+    #[should_panic(expected = "no more than are pending")]
+    fn the_suite_refuses_a_read_past_the_pending_deliveries() {
+        run(&Paged::new(Pages::Overfull));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "before any acknowledgement a drain from the start returns every delivery"
+    )]
+    fn the_suite_refuses_a_delivery_lost_before_the_first_acknowledgement() {
+        run(&Paged::new(Pages::LosesOnReplay));
     }
 }

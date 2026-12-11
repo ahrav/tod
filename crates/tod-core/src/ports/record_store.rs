@@ -516,16 +516,18 @@ fn judge(
 
 /// `other` is a second handle over the same records as `store`. The suite panics at the first broken rule. It
 /// writes only under keys it mints from `store`'s clock and `run` and leaves its rows in the store, so a caller
-/// passes a fresh `run` for each call and keeps other writers clear of those keys. It runs on one thread.
+/// passes a fresh `run` for each call and keeps other writers from committing while a call runs. It runs on one
+/// thread.
 /// Every key it mints is unused when the call starts. Its lapsed-lease case tests a deadline in the past on a
 /// store clock above 0. It asserts every rule twice, the second time with the two handles exchanged. Each of
 /// the two passes stores more than 1,000 subjects and reads them back through one scan. Each reading of `now` it
 /// takes, the one its keys are minted from included, is compared with the reading before it, so a clock that
 /// goes back at any point between two of them fails the suite. The comparisons between readings of the two
-/// handles are a requirement on the handles a caller passes, beside the two promises of [`RecordStore::now`]:
-/// `store` and `other` share one clock, as the in-memory store's handles do. Each row a scan returns is read
-/// again through `get`, which returns that same row, so no other writer commits a row of a kind the suite
-/// scans while a call runs. It runs on every store clock: past the last
+/// handles are a requirement on the handles a caller passes, beside the two promises of [`RecordStore::now`],
+/// and they check the trait's rule that readings which do not overlap never decrease across handles: `store`
+/// and `other` share one clock, as the in-memory store's handles do. Each row a scan returns is read again
+/// through `get`, which returns that same row; the suite scans every kind, so a row another writer changes
+/// between the two reads fails it. It runs on every store clock: past the last
 /// millisecond an id holds, its ids carry that millisecond and its records keep the store's reading.
 pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
     let mut mint = Mint::new(store.now().expect("now answers"), run);
@@ -553,8 +555,8 @@ pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
         put_under_version(store, &mut mint);
         check_guards_a_key_it_does_not_write(store, &mut mint);
         failed_guard_applies_nothing(store, &mut mint);
-        mixed_kinds_land_together(store, &mut mint);
         cursors_keep_each_failure_kind(store, &mut mint);
+        mixed_kinds_land_together(store, &mut mint);
         fence_passes_the_current_token_only(store, other, &mut mint);
         unfenced_put_ignores_the_token(store, &mut mint);
         scan_returns_one_kind_in_key_order(store, &mut mint);
@@ -1049,13 +1051,6 @@ fn reads_back(store: &dyn RecordStore, kind: RecordKind, rows: &[Versioned]) {
 }
 
 #[track_caller]
-fn scan(store: &dyn RecordStore, kind: RecordKind) -> Vec<Versioned> {
-    let rows = scan_rows(store, kind);
-    reads_back(store, kind, &rows);
-    rows
-}
-
-#[track_caller]
 fn holds(store: &dyn RecordStore, record: &Record, version: u64, rule: &str) {
     let row = Versioned::new(record.clone(), version);
     assert_eq!(get(store, &record.key()), Some(row), "{rule}");
@@ -1133,11 +1128,12 @@ fn empty_reads(store: &dyn RecordStore, mint: &mut Mint) -> Task {
     let rule = "empty reads: a minted key holds nothing; a reused run or another writer took it";
     absent(store, &record, rule);
     for kind in RecordKind::ALL {
-        let rows = scan(store, kind);
+        let rows = scan_rows(store, kind);
         assert!(
             rows.iter().all(|row| row.record().key() != record.key()),
             "empty reads: no scan returns a minted key"
         );
+        reads_back(store, kind, &rows);
     }
     task
 }
@@ -1540,7 +1536,7 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     let rule = "a changed put under Version(1) lands on every kind";
     lands(store, put_each(&touched_rows, Expect::Version(1)), rule);
     for (kind, _, _) in &pairs {
-        let rows = scan(store, *kind);
+        let rows = scan_rows(store, *kind);
         for record in touched_rows.iter().filter(|record| record.kind() == *kind) {
             holds(
                 store,
@@ -1552,6 +1548,7 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             let rule = format!("one scan of {kind:?} reports both changed records at version 2");
             assert!(rows.contains(&row), "{rule}");
         }
+        reads_back(store, *kind, &rows);
     }
     for (record, now) in records.iter().zip(&touched_rows) {
         let kind = record.kind();
@@ -1687,7 +1684,8 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
 }
 
 fn cursors_keep_each_failure_kind(store: &dyn RecordStore, mint: &mut Mint) {
-    // A kind added to the port's errors fails to build here until the list below names it.
+    // A kind added to the port's errors stops the build at this match; naming it in the list below is a manual
+    // step.
     let listed = |kind: PortErrorKind| match kind {
         PortErrorKind::Unavailable | PortErrorKind::Refused | PortErrorKind::OutcomeUnknown => kind,
     };
@@ -1699,20 +1697,46 @@ fn cursors_keep_each_failure_kind(store: &dyn RecordStore, mint: &mut Mint) {
     .map(|kind| Mint::failure(listed(kind)));
     let short = PortError::new(PortErrorKind::Refused, "conformance");
     let short = IntakeFailure::new(Timestamp::from_millis(u64::MAX - 1), short);
-    for failure in failures.into_iter().chain([short]) {
-        let mut record = mint.record(RecordKind::SourceCursor, true);
-        let Record::SourceCursor(cursor) = &mut record else {
-            unreachable!("the mint builds a cursor for the cursor kind");
-        };
-        let rule = format!(
-            "a cursor keeps a failure of {:?} with its whole detail of {} bytes",
-            failure.reason().kind(),
-            failure.reason().detail().len()
-        );
-        cursor.last_failure = Some(failure);
-        put_new(store, &record);
-        holds(store, &record, 1, &rule);
-        scans(store, &record, 1, &rule);
+    let cursors: Vec<(Record, String)> = failures
+        .into_iter()
+        .chain([short])
+        .map(|failure| {
+            let mut record = mint.record(RecordKind::SourceCursor, true);
+            let Record::SourceCursor(cursor) = &mut record else {
+                unreachable!("the mint builds a cursor for the cursor kind");
+            };
+            let rule = format!(
+                "a cursor keeps a failure of {:?} with its whole detail of {} bytes",
+                failure.reason().kind(),
+                failure.reason().detail().len()
+            );
+            cursor.last_failure = Some(failure);
+            (record, rule)
+        })
+        .collect();
+    let rule = "cursors with a failure of each kind land in one commit";
+    lands(
+        store,
+        put_all(cursors.iter().map(|(record, _)| record)),
+        rule,
+    );
+    for (record, rule) in &cursors {
+        holds(store, record, 1, rule);
+        scans(store, record, 1, rule);
+    }
+    let changed: Vec<(Record, &String)> = cursors
+        .iter()
+        .map(|(record, rule)| (touched(record), rule))
+        .collect();
+    let rule = "cursors with a failure of each kind change in one commit under Version(1)";
+    lands(
+        store,
+        put_each(changed.iter().map(|(record, _)| record), Expect::Version(1)),
+        rule,
+    );
+    for (record, rule) in &changed {
+        holds(store, record, 2, rule);
+        scans(store, record, 2, rule);
     }
 }
 
@@ -1879,13 +1903,14 @@ fn scan_returns_one_kind_in_key_order(store: &dyn RecordStore, mint: &mut Mint) 
     lands(store, transaction, "the scan's first records land");
     let transaction = put_all([&subjects[1], &subjects[0], &task]);
     lands(store, transaction, "the scan's later records land");
-    let rows = scan(store, RecordKind::Subject);
+    let rows = scan_rows(store, RecordKind::Subject);
     for record in &subjects {
         assert!(
             rows.contains(&Versioned::new(record.clone(), 1)),
             "a scan returns the rows of every earlier commit"
         );
     }
+    reads_back(store, RecordKind::Subject, &rows);
     scans(store, &task, 1, "the task scan holds the task");
     let stem = mint.text();
     let mut cursors: Vec<Record> = ["B", "a", "a ", "aa", "b"]
@@ -2119,12 +2144,13 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
         lands(store, put_all(&batch), "the bound of puts alone lands");
         many.extend(batch);
     }
-    let rows = scan(store, RecordKind::Subject);
+    let rows = scan_rows(store, RecordKind::Subject);
     for record in &many {
         holds(store, record, 1, "the bound's puts landed");
         let rule = "a scan returns every row of its kind, past a page of 1,000 rows";
         assert!(rows.contains(&Versioned::new(record.clone(), 1)), "{rule}");
     }
+    reads_back(store, RecordKind::Subject, &rows);
 }
 
 #[cfg(test)]
@@ -2139,7 +2165,9 @@ mod tests {
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{IntakeFailure, Timestamp};
 
-    /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
+    /// Across both handles, `now` holds at 1,000 ms when `drop_at` is `usize::MAX`. Otherwise it rises by 2 ms on
+    /// each call from 1,000 ms, and call `drop_at` alone reads 3 ms below its place: below the reading just
+    /// before it and above every earlier one, so only the comparison with the reading just before it fails.
     struct Scripted<'a> {
         inner: &'a InMemoryRecordStore,
         calls: &'a AtomicUsize,
@@ -2149,7 +2177,15 @@ mod tests {
     impl RecordStore for Scripted<'_> {
         fn now(&self) -> Result<Timestamp, PortError> {
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
-            let millis = if call < self.drop_at { 1_001 } else { 1_000 };
+            if self.drop_at == usize::MAX {
+                return Ok(Timestamp::from_millis(1_000));
+            }
+            let rising = 1_000 + 2 * u64::try_from(call).expect("the suite reads now a few times");
+            let millis = if call == self.drop_at {
+                rising - 3
+            } else {
+                rising
+            };
             Ok(Timestamp::from_millis(millis))
         }
 
@@ -2249,46 +2285,78 @@ mod tests {
             (3_u128 << 16) | 0xffff,
             "the 65,535th draw holds the run above a full count"
         );
+        assert_eq!(
+            mint.draws,
+            u16::MAX,
+            "the last draw inside the bound leaves the count where the draw past it starts"
+        );
     }
 
-    /// Reads every cursor's failure of `Unavailable` back as one of `OutcomeUnknown`, through `get` and `scan`
-    /// alike, and keeps its time and its detail.
-    struct RecastsFailures<'a> {
+    /// What a store's reads do to a cursor's failure.
+    enum Cast {
+        /// `get` and `scan` read a failure of `from` back as one of `to`, with its time and its detail.
+        Kind {
+            from: PortErrorKind,
+            to: PortErrorKind,
+        },
+        /// `get` and `scan` read a detail shorter than the bound back padded to the bound.
+        PadsShortDetails,
+        /// `scan` leaves out a cursor whose failure is of `OutcomeUnknown`; `get` reads it as stored.
+        ScanHidesOutcomeUnknown,
+    }
+
+    /// A store whose reads change cursors' failures as `cast` names, and keep every other field and row.
+    struct Recasts<'a> {
         inner: &'a InMemoryRecordStore,
+        cast: Cast,
     }
 
-    impl RecastsFailures<'_> {
-        fn recast(row: Versioned) -> Versioned {
-            let Record::SourceCursor(mut cursor) = row.record().clone() else {
+    impl Recasts<'_> {
+        fn recast(&self, mut row: Versioned) -> Versioned {
+            let Record::SourceCursor(cursor) = &mut row.record else {
                 return row;
             };
-            let Some(failure) = &cursor.last_failure else {
+            let Some(failure) = &mut cursor.last_failure else {
                 return row;
             };
-            if failure.reason().kind() != PortErrorKind::Unavailable {
-                return row;
-            }
-            let reason = PortError::new(PortErrorKind::OutcomeUnknown, failure.reason().detail());
-            cursor.last_failure = Some(IntakeFailure::new(failure.at(), reason));
-            Versioned::new(Record::SourceCursor(cursor), row.version())
+            let (kind, detail) = (failure.reason().kind(), failure.reason().detail());
+            let reason = match self.cast {
+                Cast::Kind { from, to } if kind == from => PortError::new(to, detail),
+                Cast::PadsShortDetails if detail.len() < PortError::MAX_DETAIL_LEN => {
+                    let padded = format!("{detail:<width$}", width = PortError::MAX_DETAIL_LEN);
+                    PortError::new(kind, &padded)
+                }
+                _ => return row,
+            };
+            *failure = IntakeFailure::new(failure.at(), reason);
+            row
+        }
+
+        fn hides(&self, row: &Versioned) -> bool {
+            matches!(self.cast, Cast::ScanHidesOutcomeUnknown)
+                && matches!(
+                    row.record(),
+                    Record::SourceCursor(cursor) if cursor.last_failure.as_ref().is_some_and(
+                        |failure| failure.reason().kind() == PortErrorKind::OutcomeUnknown
+                    )
+                )
         }
     }
 
-    impl RecordStore for RecastsFailures<'_> {
+    impl RecordStore for Recasts<'_> {
         fn now(&self) -> Result<Timestamp, PortError> {
             self.inner.now()
         }
 
         fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            Ok(self.inner.get(key)?.map(Self::recast))
+            Ok(self.inner.get(key)?.map(|row| self.recast(row)))
         }
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-            Ok(self
-                .inner
-                .scan(kind)?
-                .into_iter()
-                .map(Self::recast)
+            let rows = self.inner.scan(kind)?.into_iter();
+            Ok(rows
+                .filter(|row| !self.hides(row))
+                .map(|row| self.recast(row))
                 .collect())
         }
 
@@ -2297,23 +2365,66 @@ mod tests {
         }
     }
 
+    fn run_recast(cast: fn() -> Cast) {
+        let inner = InMemoryRecordStore::new();
+        let worker = inner.worker();
+        let store = Recasts {
+            inner: &inner,
+            cast: cast(),
+        };
+        let other = Recasts {
+            inner: &worker,
+            cast: cast(),
+        };
+        conformance(&store, &other, 1);
+    }
+
     #[test]
     #[should_panic(
         expected = "a cursor keeps a failure of Unavailable with its whole detail of 1024 bytes"
     )]
     fn the_suite_stores_a_cursor_for_each_failure_kind() {
-        let inner = InMemoryRecordStore::new();
-        let worker = inner.worker();
-        conformance(
-            &RecastsFailures { inner: &inner },
-            &RecastsFailures { inner: &worker },
-            1,
-        );
+        run_recast(|| Cast::Kind {
+            from: PortErrorKind::Unavailable,
+            to: PortErrorKind::OutcomeUnknown,
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a cursor keeps a failure of OutcomeUnknown with its whole detail of 1024 bytes"
+    )]
+    fn the_suite_stores_a_cursor_with_an_unknown_outcome() {
+        run_recast(|| Cast::Kind {
+            from: PortErrorKind::OutcomeUnknown,
+            to: PortErrorKind::Unavailable,
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a cursor keeps a failure of Refused with its whole detail of 11 bytes"
+    )]
+    fn the_suite_stores_a_cursor_with_a_short_detail() {
+        run_recast(|| Cast::PadsShortDetails);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a cursor keeps a failure of OutcomeUnknown with its whole detail of 1024 bytes"
+    )]
+    fn the_suite_scans_each_failure_kinds_cursor() {
+        run_recast(|| Cast::ScanHidesOutcomeUnknown);
     }
 
     #[test]
     fn the_suite_passes_a_clock_that_holds_still() {
         run_scripted(usize::MAX);
+    }
+
+    #[test]
+    fn the_suite_passes_a_clock_that_rises_on_every_reading() {
+        run_scripted(usize::MAX - 1);
     }
 
     #[test]

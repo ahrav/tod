@@ -48,7 +48,8 @@ impl TaskEngine for InMemoryTaskEngine {
 /// suite runs. The suite sees one grant per task, so it checks the first grant's token against the initial one
 /// and leaves the rise across holders to a case whose engine can end a hold. Each holder then claims its task
 /// again, after the other workers were refused, and gets its grant's token, and after each such repeat every
-/// task stays refused to the rival and to the worker last refused on it.
+/// task stays refused to the rival and to the worker last refused on it. Last, each holder claims once more and
+/// still gets its grant's token.
 pub fn conformance(engine: &dyn TaskEngine, tasks: [TaskId; 2], run: u64) {
     assert_ne!(tasks[0], tasks[1], "the caller passes two distinct tasks");
     let at = Timestamp::from_millis(0);
@@ -83,20 +84,30 @@ pub fn conformance(engine: &dyn TaskEngine, tasks: [TaskId; 2], run: u64) {
             "a repeat claim by the holder of a live grant reports that grant's token and is no new grant"
         );
         for (held, contender) in last_refused {
-            for other in [rival, contender] {
-                assert_eq!(
-                    engine.claim(held, other),
-                    Ok(None),
-                    "a holder's repeat claim keeps every live grant against another worker"
-                );
-            }
+            assert_eq!(
+                engine.claim(held, rival),
+                Ok(None),
+                "a holder's repeat claim keeps every live grant against the rival"
+            );
+            assert_eq!(
+                engine.claim(held, contender),
+                Ok(None),
+                "a holder's repeat claim keeps every live grant against the worker last refused on it"
+            );
         }
+    }
+    for (task, worker, granted) in grants {
+        assert_eq!(
+            engine.claim(task, worker),
+            Ok(granted),
+            "a holder's later claim still reports its grant's token"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
 
     use super::{FIRST_GRANT, InMemoryTaskEngine, TaskEngine, conformance};
@@ -133,12 +144,13 @@ mod tests {
     }
 
     /// What a holder's repeat claim does besides reporting the first grant's token.
-    #[derive(Clone, Copy)]
     enum Repeat {
         /// Hands the task to the worker last refused on it.
         HandsOff,
         /// Ends every other task's grant.
         EndsTheOthers,
+        /// Stores the token's successor, which the holder's next claim reports.
+        Advances,
     }
 
     /// Grants each task's first claim under token 1 and refuses other workers, and on a holder's repeat claim
@@ -147,6 +159,7 @@ mod tests {
         repeat: Repeat,
         holders: Mutex<BTreeMap<TaskId, WorkerId>>,
         refused: Mutex<BTreeMap<TaskId, WorkerId>>,
+        advanced: Mutex<BTreeSet<TaskId>>,
     }
 
     impl Shifts {
@@ -155,6 +168,7 @@ mod tests {
                 repeat,
                 holders: Mutex::default(),
                 refused: Mutex::default(),
+                advanced: Mutex::default(),
             }
         }
     }
@@ -178,6 +192,12 @@ mod tests {
                     }
                 }
                 Repeat::EndsTheOthers => holders.retain(|held, _| *held == task),
+                Repeat::Advances => {
+                    let mut advanced = self.advanced.lock().expect("no panic holds the lock");
+                    if !advanced.insert(task) {
+                        return Ok(FIRST_GRANT.successor());
+                    }
+                }
             }
             Ok(Some(FIRST_GRANT))
         }
@@ -185,17 +205,21 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "a holder's repeat claim keeps every live grant against another worker"
+        expected = "a holder's repeat claim keeps every live grant against the worker last refused on it"
     )]
     fn the_suite_refuses_a_handoff_to_the_last_refused_worker_on_a_repeat_claim() {
         conformance(&Shifts::new(Repeat::HandsOff), tasks(), 1);
     }
 
     #[test]
-    #[should_panic(
-        expected = "a holder's repeat claim keeps every live grant against another worker"
-    )]
+    #[should_panic(expected = "a holder's repeat claim keeps every live grant against the rival")]
     fn the_suite_refuses_a_repeat_claim_that_ends_another_grant() {
         conformance(&Shifts::new(Repeat::EndsTheOthers), tasks(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "a holder's later claim still reports its grant's token")]
+    fn the_suite_refuses_a_repeat_claim_that_stores_another_token() {
+        conformance(&Shifts::new(Repeat::Advances), tasks(), 1);
     }
 }

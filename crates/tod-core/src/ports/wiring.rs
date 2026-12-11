@@ -312,11 +312,17 @@ mod tests {
         assert_eq!(MAX_WORKER_DRAWS, bound);
         let first = drawn_to(seed, bound - 1);
         let next_first_draw = first.worker().ports().entropy.next_u128();
-        let refused = InMemoryEntropy::new(
-            seed.wrapping_add(bound.wrapping_mul(2).wrapping_mul(SPLIT_MIX_INCREMENT)),
+        // A raw stream standing at draw 2^31 - 1 of the first worker; a draw takes two generator steps.
+        let reference = InMemoryEntropy::new(
+            seed.wrapping_add(
+                (bound - 1)
+                    .wrapping_mul(2)
+                    .wrapping_mul(SPLIT_MIX_INCREMENT),
+            ),
         );
+        let at_last = reference.next_u128();
         assert_eq!(
-            refused.next_u128(),
+            reference.next_u128(),
             next_first_draw,
             "the draw past the bound would repeat the next worker's first draw"
         );
@@ -326,16 +332,8 @@ mod tests {
             bound,
             "the last draw inside the bound brings the count to 2^31, where the draw past it starts"
         );
-        let at_last = InMemoryEntropy::new(
-            seed.wrapping_add(
-                (bound - 1)
-                    .wrapping_mul(2)
-                    .wrapping_mul(SPLIT_MIX_INCREMENT),
-            ),
-        );
         assert_eq!(
-            last,
-            at_last.next_u128(),
+            last, at_last,
             "the last draw inside the bound is the stream's draw at 2^31 - 1"
         );
         assert_ne!(

@@ -738,9 +738,12 @@ the destination's name: after it records the send and consumes every armed shot,
 write. A caller that breaks the rule of `Destination::deliver` stops at its cause, also where a shot is armed
 or the id already holds a write; the panic is the in-memory adapter's and binds no other `Destination`. The
 first suite of the record store reads each row a scan returns again through `get` and expects that same row,
-after the step's own rule on the rows, so a store that breaks that rule fails it by name. A row of another
-writer that changes between the scan and the `get` fails that read-back, so beside the keys it mints a caller
-keeps other writers from committing a row of a kind the suite scans while a call runs.
+after the step's own rule on the rows, so a store that breaks that rule fails it by name. This adds to "A
+port's suite asserts what the port's own methods can set up", whose clause "a scan's other rows are held only
+to their kind and their key order" now also holds them to the row `get` reads, and it narrows what "The record
+store's contract after review" asks of a caller, "keeps other writers clear of those keys": the suite scans
+every kind, and a row another writer changes between the scan and the `get` fails the read-back, so a caller
+runs the suite on a store of its own or keeps every other writer from committing while a call runs.
 
 ### Six ports are called at M0 and thirteen are provisional
 

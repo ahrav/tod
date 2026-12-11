@@ -347,53 +347,82 @@ mod conformance {
                 Ok(receipt(1)),
                 "the misfiled call consumed the drop, and a retry at the held write's own destination returns its receipt"
             );
-            let named = operation(4, &tracker, b"named");
-            assert!(
-                stops(&|| drop(fresh.deliver(&named, b"other bytes"))),
-                "deliver stops at a payload other than the bytes the record's payload_hash names"
+            // The payload probes run on an adapter of their own, so their receipts and lists depend on no
+            // earlier scenario.
+            let local = InMemoryDestination::new();
+            let (seeded, posted, named) = (
+                operation(5, &tracker, b"seeded"),
+                operation(6, &mail, b"posted"),
+                operation(7, &tracker, b"named"),
             );
+            assert_eq!(local.deliver(&seeded, b"seeded"), Ok(receipt(1)));
+            assert_eq!(local.deliver(&posted, b"posted"), Ok(receipt(2)));
+            let seeded_writes = vec![(seeded.id, b"seeded".to_vec(), receipt(1))];
+            let posted_writes = vec![(posted.id, b"posted".to_vec(), receipt(2))];
+            let mismatch = |attempt: &Operation, rule: &str| {
+                let sent = local.sends(&tracker);
+                assert!(
+                    stops(&|| drop(local.deliver(attempt, b"other bytes"))),
+                    "deliver stops at a payload other than its hash names: {rule}"
+                );
+                assert_eq!(
+                    local.sends(&tracker),
+                    [sent, vec![attempt.id]].concat(),
+                    "a payload that differs from its hash is recorded as one send: {rule}"
+                );
+                assert_eq!(
+                    held(&local, &mail),
+                    posted_writes,
+                    "a payload that differs from its hash writes nothing at another destination: {rule}"
+                );
+            };
+            mismatch(&named, "a fresh id");
             assert_eq!(
-                held(&fresh, &tracker),
-                tracker_writes,
+                held(&local, &tracker),
+                seeded_writes,
                 "a payload that differs from its hash writes nothing"
             );
-            let sent = fresh.sends(&tracker).len();
-            fresh.lose_next_response();
-            fresh.drop_next_request();
-            assert!(
-                stops(&|| drop(fresh.deliver(&named, b"other bytes"))),
-                "deliver stops at a payload other than its hash names with both shots armed"
-            );
+            local.lose_next_response();
+            local.drop_next_request();
+            mismatch(&named, "a fresh id with both shots armed");
             assert_eq!(
-                fresh.sends(&tracker)[sent..].to_vec(),
-                vec![named.id],
-                "a payload that differs from its hash is recorded as a send"
-            );
-            assert_eq!(
-                held(&fresh, &tracker),
-                tracker_writes,
+                held(&local, &tracker),
+                seeded_writes,
                 "a payload that differs from its hash writes nothing with both shots armed"
             );
             assert_eq!(
-                fresh.deliver(&named, b"named"),
-                Ok(receipt(4)),
+                local.deliver(&named, b"named"),
+                Ok(receipt(3)),
                 "the stopped call consumed both shots, and the record's own bytes then write"
             );
-            let named_write = (named.id, b"named".to_vec(), receipt(4));
-            let tracker_writes = [tracker_writes, vec![named_write]].concat();
+            let tracker_writes = [
+                seeded_writes,
+                vec![(named.id, b"named".to_vec(), receipt(3))],
+            ]
+            .concat();
             assert_eq!(
-                held(&fresh, &tracker),
+                held(&local, &tracker),
                 tracker_writes,
                 "the record's own bytes write once"
             );
-            assert!(
-                stops(&|| drop(fresh.deliver(&lost, b"not lost"))),
-                "deliver stops at a payload other than its hash names at an id that holds a write"
-            );
+            mismatch(&seeded, "an id that holds a write");
             assert_eq!(
-                held(&fresh, &tracker),
+                held(&local, &tracker),
                 tracker_writes,
                 "a payload that differs from its hash keeps the held write"
+            );
+            local.lose_next_response();
+            local.drop_next_request();
+            mismatch(&seeded, "an id that holds a write, with both shots armed");
+            assert_eq!(
+                local.deliver(&seeded, b"seeded"),
+                Ok(receipt(1)),
+                "the stopped call consumed both shots, and the held write answers"
+            );
+            assert_eq!(
+                held(&local, &tracker),
+                tracker_writes,
+                "a payload that differs from its hash keeps the held write with both shots armed"
             );
         }
     }
@@ -1439,7 +1468,24 @@ mod conformance {
             second.subjects.push(SubjectId::mint(later, 2).expect(mint));
             assert_ne!(second.id, unbound.id, "the second event takes its own id");
             assert_ne!(second.delivery_id, unbound.delivery_id);
+            assert_ne!(
+                second.delivery_id.source(),
+                unbound.delivery_id.source(),
+                "the second event takes a source of its own"
+            );
+            assert_ne!(
+                second.delivery_id.key(),
+                unbound.delivery_id.key(),
+                "the second event takes a delivery key of its own"
+            );
             assert_ne!(second.subjects, unbound.subjects);
+            assert!(
+                second
+                    .subjects
+                    .iter()
+                    .all(|subject| !unbound.subjects.contains(subject)),
+                "the second event shares no subject with the first"
+            );
             let other_task = TaskId::mint(later, 2).expect(mint);
             let other_correlation = CorrelationId::mint(later, 2).expect(mint);
             assert_ne!(other_task, task, "the second call takes a task of its own");
