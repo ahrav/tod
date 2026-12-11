@@ -37,6 +37,7 @@ const METADATA: &str = "read a compartment file's metadata";
 const ORPHANS: &str = "refuse engine files beside no file";
 const WRITES: &str = "check that the files write";
 pub(crate) const CAP: &str = "bound the file's pages";
+const CHUNK: &str = "clear the chunk size";
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -51,9 +52,9 @@ impl FsBlobStore {
     ///
     /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint commentlint: allow(JUDGE)
     /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, commentlint: allow(JUDGE)
-    /// and each put sets `max_page_count` inside its write transaction to the page cap, or to the connection's commentlint: allow(JUDGE)
-    /// own limit where that is lower, so a put past the cap fails as a full file whatever the connection's commentlint: allow(JUDGE)
-    /// chunk size, as the crate's error section states. commentlint: allow(JUDGE)
+    /// clears the main file's chunk size, and each put sets `max_page_count` inside its write transaction to commentlint: allow(JUDGE)
+    /// the page cap, or to the connection's own limit where that is lower, so a put past the cap fails as a commentlint: allow(JUDGE)
+    /// full file, as the crate's error section states. commentlint: allow(JUDGE)
     /// The caller opens the connection on a private cache and the engine's default file system, finalizes commentlint: allow(JUDGE)
     /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes, commentlint: allow(JUDGE)
     /// the file's length, the engine files and their link counts before the engine opens the file. A commentlint: allow(JUDGE)
@@ -279,6 +280,9 @@ impl FsBlobStore {
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));
         }
+        connection
+            .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
+            .map_err(OpenError::engine(CHUNK))?;
         let page: i64 = scalar(connection, "PRAGMA main.page_size", CAP)?;
         let own: i64 = scalar(connection, "PRAGMA main.max_page_count", CAP)?;
         Ok(self.bound.pages(page).min(own))

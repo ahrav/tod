@@ -1564,19 +1564,13 @@ fn numbered(n: usize, len: usize) -> Vec<u8> {
 /// `filled` adopts a connection on the compartment's file at `path` whose chunk size is `chunk`, under the
 /// small pair, and puts payloads of 4,000 bytes until a put is refused at the page cap with the port's error
 /// for a full store; it adds each acknowledged payload to `acknowledged`. The adopted connection then
-/// checkpoints, which rounds the file up to a whole chunk where it copies a frame, and the handle is dropped;
-/// `filled` returns the file's length, which it finds at or under the bound.
-fn filled(root: &Path, path: &Path, chunk: u64, acknowledged: &mut Vec<Vec<u8>>) -> u64 {
-    use rusqlite::FileControl;
+/// checkpoints and the handle is dropped; `filled` finds the file's length equal to its page count times its
+/// page size, since the store clears the chunk size, and at or under the bound.
+fn filled(root: &Path, path: &Path, chunk: u64, acknowledged: &mut Vec<Vec<u8>>) {
     let home = acknowledged_home();
     let store = bounded(root);
-    let chunked = open_file(path).expect("open the file");
-    let mut size = i32::try_from(chunk).expect("a chunk size is a C int");
-    chunked
-        .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut size))
-        .expect("set the chunk size");
     store
-        .adopt(home, chunked)
+        .adopt(home, chunked(path, chunk))
         .expect("adopt the chunked connection");
     let refused = loop {
         assert!(acknowledged.len() < 1024, "a put meets the cap");
@@ -1596,18 +1590,41 @@ fn filled(root: &Path, path: &Path, chunk: u64, acknowledged: &mut Vec<Vec<u8>>)
             .contains("write the payload failed: full error"),
         "{refused}"
     );
-    let busy: i64 = store.lock().open[&home]
-        .connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-        .expect("checkpoint through the adopted connection");
-    assert_eq!(busy, 0, "the checkpoint completes");
+    checkpoint(&store, home);
+    let used = pragma(&store, home, "page_count") * pragma(&store, home, "page_size");
     drop(store);
     let len = fs::metadata(path).expect("read the file's length").len();
+    assert_eq!(
+        Some(len),
+        u64::try_from(used).ok(),
+        "the store's connection rounds the file to no chunk"
+    );
     assert!(
         len <= SMALL.longest,
         "the file stays at or under the bound: {len}"
     );
-    len
+}
+
+/// `chunked` opens a connection on the compartment's file at `path` and sets its chunk size to `chunk` bytes.
+fn chunked(path: &Path, chunk: u64) -> rusqlite::Connection {
+    let connection = open_file(path).expect("open the file");
+    let mut size = i32::try_from(chunk).expect("a chunk size is a C int");
+    connection
+        .file_control(
+            Some(rusqlite::MAIN_DB),
+            rusqlite::FileControl::ChunkSize(&mut size),
+        )
+        .expect("set the chunk size");
+    connection
+}
+
+/// `checkpoint` copies the log of the handle's connection on `home` into the file and truncates the log.
+fn checkpoint(store: &FsBlobStore, home: CompartmentId) {
+    let busy: i64 = store.lock().open[&home]
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .expect("checkpoint through the handle's connection");
+    assert_eq!(busy, 0, "the checkpoint completes");
 }
 
 /// The compartment the cases of a chunked connection fill.
@@ -1652,8 +1669,7 @@ fn a_file_filled_to_the_cap_through_a_chunked_connection_reopens() {
     let path = made.path(home);
     drop(made);
     let mut acknowledged = vec![first];
-    let len = filled(&root, &path, SMALL.slack, &mut acknowledged);
-    assert_eq!(len % SMALL.slack, 0, "the chunk rounds the file: {len}");
+    filled(&root, &path, SMALL.slack, &mut acknowledged);
     reads_all(&root, &path, &acknowledged);
     dir.finish();
 }
@@ -1680,6 +1696,65 @@ fn chunked_connections_in_turn_keep_the_file_under_the_bound() {
     for chunk in [40 << 10, SMALL.slack] {
         filled(&root, &path, chunk, &mut acknowledged);
     }
+    reads_all(&root, &path, &acknowledged);
+    dir.finish();
+}
+
+/// Two adopted connections in turn, the first with a chunk of 40 KiB and the second with a chunk of 64 KiB,
+/// which does not divide 204,800 bytes, the first's chunk rounding of a file past 160 pages. The first puts
+/// payloads of 4,000 bytes until the file passes 160 pages, then a small payload on a leaf page of its own,
+/// and checkpoints. The second acknowledges a distinct small payload that allocates no page and checkpoints.
+/// A connection that opens a file with an empty log takes the file's length as its size and commits it, so
+/// a chunk left on the store's connections rounds the first's padding up again, to 262,144 bytes past the
+/// bound. The store clears the chunk size on each connection it installs, so the file stays at or under the
+/// bound, and a lazy open and an `adopt` each read every acknowledged payload.
+#[test]
+fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound() {
+    let home = acknowledged_home();
+    let dir = fresh("chunked-no-page");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let first = b"first".to_vec();
+    let mut made = created(&dir, &root, Durability::Full);
+    made.bound = SMALL;
+    assert_eq!(made.put(home, &first), Ok(ContentHash::of(&first)));
+    let path = made.path(home);
+    drop(made);
+    let mut acknowledged = vec![first];
+    let store = bounded(&root);
+    store
+        .adopt(home, chunked(&path, 40 << 10))
+        .expect("adopt the first chunked connection");
+    while pragma(&store, home, "page_count") <= 160 {
+        let payload = numbered(acknowledged.len(), 4000);
+        assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
+        acknowledged.push(payload);
+    }
+    let small = numbered(acknowledged.len(), 16);
+    assert_eq!(store.put(home, &small), Ok(ContentHash::of(&small)));
+    acknowledged.push(small);
+    checkpoint(&store, home);
+    drop(store);
+    let store = bounded(&root);
+    store
+        .adopt(home, chunked(&path, 64 << 10))
+        .expect("adopt the second chunked connection");
+    let pages = pragma(&store, home, "page_count");
+    let small = numbered(acknowledged.len(), 16);
+    assert_eq!(store.put(home, &small), Ok(ContentHash::of(&small)));
+    acknowledged.push(small);
+    assert_eq!(
+        pragma(&store, home, "page_count"),
+        pages,
+        "the put allocates no page"
+    );
+    checkpoint(&store, home);
+    drop(store);
+    let len = fs::metadata(&path).expect("read the file's length").len();
+    assert!(
+        len <= SMALL.longest,
+        "the file stays at or under the bound: {len}"
+    );
     reads_all(&root, &path, &acknowledged);
     dir.finish();
 }

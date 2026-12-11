@@ -2800,9 +2800,14 @@ shows the refused put's answer. With the cap at the bound alone the first two fi
 past the small bound of 261,632, and the third finds the slack used; with the cap set once at admission and no
 read-back the second finds 262,144 bytes. A connection of another program that writes or checkpoints a
 compartment's file is outside the store's cap, and its owner keeps the file at or under the bound; the
-crate's documentation and `adopt` state this duty. Clearing the chunk size on the store's connections would
-give the rule with about as many lines; it changes a setting `adopt` keeps from the caller, and the slack
-needs no setting of the connection.
+crate's documentation and `adopt` state this duty. The seventh delta round's C3 showed that the slack holds
+the rule for one rounding alone: a connection that opens a file with an empty log takes the file's length as
+its size and commits it, so two store connections with different chunk sizes in turn round the padding up
+again, to 262,144 bytes past the small bound of 261,632, through a second put that takes no page
+(`a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound`, with its C8). The lazy open
+and `adopt` therefore clear the main file's chunk size on each connection they install, after the checks and
+before the close checkpoint is given back, through rusqlite's safe `Connection::file_control`; the chunk size
+is a setting `adopt` changes on the caller's connection.
 
 ### Two named limits of the owner-only modes
 
