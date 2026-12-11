@@ -3107,3 +3107,24 @@ it stops a commit or moves the clock mark, the events' times or the cursors' ver
 changes another field of a late event. No case observes whether a repeated payload is put again, or the order
 of the records inside one commit: the stores hold the same bytes either way. No case races a second caller with
 `create`, and no case observes a sync that `open` makes.
+
+### The footprint keeps directory handles through cleanup
+
+This replaces the directory type checks in "The package `tod`'s scratch directories are new and removed by
+name". A directory at the expected path can belong to a different run. The bench keeps the run directory open,
+opens the record directory after successful record-store creation, and creates and opens the empty blob directory
+before the blob adapter writes its marker. It reapplies mode 0700 after creating a directory because the umask
+can clear owner permissions. The public `take_in` still leaves both stores with its caller.
+
+Before removing any files, cleanup compares each named directory's device and inode with the open handle. If a
+store name exists without a matching handle, cleanup stops and reports its path. This includes a record directory
+left by a failed create before the adapter returned a handle. Cleanup unlinks known files relative to the held
+store directory, including the blob marker's temporary name `.new-LAYOUT`. It checks identity again before each
+directory removal. The caller controls the parent namespace through the final removal. The bench host must expose
+open directories through `/proc/self/fd` on Linux or a traversable `/dev/fd` on other Unix systems.
+
+This also replaces three fixture assumptions in "The package `tod`'s cases hold what a planted defect would
+change". The allocation test compares regular-file blocks regardless of how the filesystem accounts for directory
+blocks. The short-run child applies its selected fixture after the directory is claimed and before intake. Its
+umask clears the owner's write bit; the child checks mode 0700 before it plants a stray file or explicitly makes
+the directory read-only. Neither refusal depends on scheduling the parent during intake.

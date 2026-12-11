@@ -7,11 +7,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File};
 use std::io::ErrorKind;
 use std::ops::Range;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,17 +113,22 @@ impl From<TextError> for Error {
 /// The bench of `measure`, one of `MEASURED`: takes the whole mix in under a new directory of this run, commentlint: allow(JUDGE)
 /// `tmp/<measure>-<process id>-<nanoseconds since the epoch>`, with a time of 0 where the clock stands before the commentlint: allow(JUDGE)
 /// epoch, resolved to an absolute path once, and prints what `measure_line` returns. A name outside `MEASURED` commentlint: allow(JUDGE)
-/// fails before any filesystem call. `tmp` must exist. `claim` makes the run's directory by a call that fails commentlint: allow(JUDGE)
+/// fails before any filesystem call. The caller keeps `tmp` and its ancestors stable and controls writes under commentlint: allow(JUDGE)
+/// `tmp` through the run's final `rmdir`. `claim` makes the run's directory by a call that fails commentlint: allow(JUDGE)
 /// where the name exists, so the run adopts no earlier entry, and `remove_run` removes what the run made, by commentlint: allow(JUDGE)
 /// name, after the take-in. Every failure writes its cause to standard error, prints nothing to standard output commentlint: allow(JUDGE)
 /// and returns `ExitCode::FAILURE`; where the removal leaves the run's directory, the cause names its path. commentlint: allow(JUDGE)
 pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
-    run(measure, tmp, mix::EVENTS)
+    run(measure, tmp, |dir, owned| {
+        take_in_at(dir, mix::EVENTS, Some(owned))
+    })
 }
 
-/// The body of `bench`, over the first `count` events of the mix. For a `count` below `mix::EVENTS`, commentlint: allow(JUDGE)
-/// `measure_line` returns `None`, so the run removes its directory and fails. commentlint: allow(JUDGE)
-fn run(measure: &str, tmp: &Path, count: u64) -> ExitCode {
+fn run(
+    measure: &str,
+    tmp: &Path,
+    take_in: impl FnOnce(&Path, &mut OwnedRun) -> Result<Footprint, Error>,
+) -> ExitCode {
     let fail = |cause: &dyn fmt::Display| {
         eprintln!("the bench failed: {cause}");
         ExitCode::FAILURE
@@ -135,12 +141,12 @@ fn run(measure: &str, tmp: &Path, count: u64) -> ExitCode {
     let claimed = std::path::absolute(tmp.join(name))
         .map_err(|error| Error::Directory(error.kind()).to_string())
         .and_then(|dir| claim(&dir).map(|made| (dir, made)));
-    let (dir, made) = match claimed {
+    let (dir, mut made) = match claimed {
         Ok(claimed) => claimed,
         Err(cause) => return fail(&cause),
     };
-    let taken = take_in(&dir, count);
-    if let Err(left) = remove_run(&dir, made) {
+    let taken = take_in(&dir, &mut made);
+    if let Err(left) = remove_run(&dir, &made) {
         if let Err(error) = &taken {
             eprintln!("the bench failed: {error}");
         }
@@ -159,12 +165,54 @@ fn run(measure: &str, tmp: &Path, count: u64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Makes `dir` with mode 0700 by a call that fails where the name exists, and returns the new entry's device and commentlint: allow(JUDGE)
-/// inode, read without following a link. A clash leaves the existing entry as it stands. commentlint: allow(JUDGE)
-fn claim(dir: &Path) -> Result<(u64, u64), String> {
-    let made = DirBuilder::new().mode(0o700).create(dir);
-    match made.and_then(|()| fs::symlink_metadata(dir)) {
-        Ok(found) => Ok((found.dev(), found.ino())),
+fn make_dir(dir: &Path) -> std::io::Result<()> {
+    DirBuilder::new().mode(0o700).create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+#[derive(Debug)]
+struct OwnedRun {
+    root: File,
+    records: Option<File>,
+    blobs: Option<File>,
+}
+
+/// The handle pins the inode across renames and prevents inode reuse during cleanup.
+fn hold(dir: &Path) -> std::io::Result<File> {
+    let found = fs::symlink_metadata(dir)?;
+    if !found.is_dir() {
+        return Err(ErrorKind::NotADirectory.into());
+    }
+    let handle = File::open(dir)?;
+    if !matches_dir(&handle, &found)? {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(handle)
+}
+
+fn matches_dir(handle: &File, named: &fs::Metadata) -> std::io::Result<bool> {
+    let held = handle.metadata()?;
+    Ok(named.is_dir() && (named.dev(), named.ino()) == (held.dev(), held.ino()))
+}
+
+fn held_path(handle: &File) -> PathBuf {
+    let fds = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    Path::new(fds).join(handle.as_raw_fd().to_string())
+}
+
+/// Claims a fresh run name. An existing entry stays untouched.
+fn claim(dir: &Path) -> Result<OwnedRun, String> {
+    let made = make_dir(dir);
+    match made.and_then(|()| hold(dir)) {
+        Ok(root) => Ok(OwnedRun {
+            root,
+            records: None,
+            blobs: None,
+        }),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(format!(
             "the run's directory {} already exists; the run leaves it and stops",
             dir.display()
@@ -192,11 +240,9 @@ fn compartment_file(scope: ScopeId) -> String {
 /// it unlinks the record store's file, and in `blobs` the file of each of the mix's compartments and the blob commentlint: allow(JUDGE)
 /// store's marker, each database file with the engine's files beside it, through `remove_file`, where an absent commentlint: allow(JUDGE)
 /// name passes; it then removes `records`, `blobs` and `dir` through `remove_dir`, which removes an empty commentlint: allow(JUDGE)
-/// directory alone. Before it unlinks a name it requires `dir` to keep the device and inode `made` that `claim` commentlint: allow(JUDGE)
-/// found, and the store directory to read through `symlink_metadata` as a directory. The first entry it cannot commentlint: allow(JUDGE)
-/// remove, among them a directory that holds an entry the run did not make, ends the removal with an error that commentlint: allow(JUDGE)
-/// names that path and `dir`, which stay. commentlint: allow(JUDGE)
-fn remove_run(dir: &Path, made: (u64, u64)) -> Result<(), String> {
+/// directory alone. Cleanup checks every store name against its handle before unlinking files through the commentlint: allow(JUDGE)
+/// handles. A mismatch or a removal error stops cleanup and identifies the path that failed. commentlint: allow(JUDGE)
+fn remove_run(dir: &Path, made: &OwnedRun) -> Result<(), String> {
     let stays = |path: &Path, cause: &dyn fmt::Display| {
         format!(
             "the run's directory {} stays: {}: {cause}",
@@ -212,33 +258,59 @@ fn remove_run(dir: &Path, made: (u64, u64)) -> Result<(), String> {
     let blobs = scopes
         .into_iter()
         .flat_map(|scope| database(compartment_file(scope)));
-    let stores: [(&str, Vec<String>); 2] = [
-        (RECORDS, database(FILE_NAME.to_owned()).collect()),
-        (BLOBS, blobs.chain([MARKER.to_owned()]).collect()),
+    let stores: [(_, _, Vec<String>); 2] = [
+        (
+            RECORDS,
+            &made.records,
+            database(FILE_NAME.to_owned()).collect(),
+        ),
+        (
+            BLOBS,
+            &made.blobs,
+            blobs
+                .chain([MARKER.to_owned(), format!(".new-{MARKER}")])
+                .collect(),
+        ),
     ];
-    match fs::symlink_metadata(dir) {
-        Ok(found) if found.is_dir() && (found.dev(), found.ino()) == made => {}
-        Ok(_) => return Err(stays(dir, &"no longer the directory the run made")),
-        Err(error) => return Err(stays(dir, &error)),
-    }
-    for (store, names) in stores {
-        let at = dir.join(store);
-        match fs::symlink_metadata(&at) {
-            Ok(found) if found.is_dir() => {}
-            Ok(_) => return Err(stays(&at, &"no directory")),
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(stays(&at, &error)),
+    let verify = |handle: &File, at: &Path, display: &Path| {
+        let same = fs::symlink_metadata(at).and_then(|found| matches_dir(handle, &found));
+        match same {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(stays(display, &"no longer the directory the run made")),
+            Err(error) => Err(stays(display, &error)),
         }
-        for path in names.iter().map(|name| at.join(name)) {
-            match fs::remove_file(&path) {
+    };
+    verify(&made.root, dir, dir)?;
+    let root = held_path(&made.root);
+    for &(store, owned, _) in &stores {
+        let at = root.join(store);
+        let display = dir.join(store);
+        let Some(handle) = owned else {
+            match fs::symlink_metadata(&at) {
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(stays(&display, &error)),
+                Ok(_) => return Err(stays(&display, &"not a directory the run claimed")),
+            }
+        };
+        verify(handle, &at, &display)?;
+    }
+    for (store, owned, names) in stores {
+        let Some(handle) = owned else { continue };
+        let at = root.join(store);
+        let display = dir.join(store);
+        let pinned = held_path(handle);
+        for name in names {
+            match fs::remove_file(pinned.join(&name)) {
                 Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err(stays(&path, &error));
+                    return Err(stays(&display.join(name), &error));
                 }
                 _ => {}
             }
         }
-        fs::remove_dir(&at).map_err(|error| stays(&at, &error))?;
+        verify(handle, &at, &display)?;
+        fs::remove_dir(&at).map_err(|error| stays(&display, &error))?;
     }
+    verify(&made.root, dir, dir)?;
     fs::remove_dir(dir).map_err(|error| stays(dir, &error))
 }
 
@@ -255,11 +327,25 @@ fn remove_run(dir: &Path, made: (u64, u64)) -> Result<(), String> {
 /// refused clock read, put or commit; `Mint`, `Text` and `Version` for an id, a text or a cursor version the mix commentlint: allow(JUDGE)
 /// cannot make; `Walk` where the walk fails; and `EngineFile`. commentlint: allow(JUDGE)
 pub fn take_in(dir: &Path, count: u64) -> Result<Footprint, Error> {
+    take_in_at(dir, count, None)
+}
+
+fn take_in_at(dir: &Path, count: u64, owned: Option<&mut OwnedRun>) -> Result<Footprint, Error> {
     let dir = &stores::absolute(dir).map_err(Error::Directory)?;
-    match stores::present(dir).map_err(Error::Directory)? {
-        Some(found) if stores::is_private(&found) => {}
+    let found = match stores::present(dir).map_err(Error::Directory)? {
+        Some(found) if stores::is_private(&found) => found,
         _ => return Err(Error::NotPrivate),
-    }
+    };
+    let pinned;
+    let dir = if let Some(run) = &owned {
+        if !matches_dir(&run.root, &found).map_err(|error| Error::Directory(error.kind()))? {
+            return Err(Error::NotPrivate);
+        }
+        pinned = held_path(&run.root);
+        &pinned
+    } else {
+        dir
+    };
     for name in [RECORDS, BLOBS] {
         if stores::present(&dir.join(name))
             .map_err(Error::Directory)?
@@ -272,6 +358,14 @@ pub fn take_in(dir: &Path, count: u64) -> Result<Footprint, Error> {
     let clock = Arc::clone(&at);
     let host = Arc::new(move || Timestamp::from_millis(clock.load(Ordering::Relaxed)));
     let records = SqliteStore::create(&dir.join(RECORDS), host).map_err(Error::Records)?;
+    if let Some(owned) = owned {
+        let directory = |error: std::io::Error| Error::Directory(error.kind());
+        owned.records = Some(hold(&dir.join(RECORDS)).map_err(directory)?);
+        // The blob adapter accepts an empty root. Claim it before creation can leave a partial marker.
+        let blobs = dir.join(BLOBS);
+        make_dir(&blobs).map_err(directory)?;
+        owned.blobs = Some(hold(&blobs).map_err(directory)?);
+    }
     let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync).map_err(Error::Blobs)?;
     let mut tallies = Footprint {
         events: 0,
@@ -454,10 +548,9 @@ mod tests {
     use std::io::{ErrorKind, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, ExitCode, Stdio};
+    use std::process::{Command, ExitCode};
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
-    use std::time::{Duration, Instant};
 
     use tod_blob_fs::{Durability, FsBlobStore};
     use tod_core::ports::blob_store::BlobStore;
@@ -472,7 +565,7 @@ mod tests {
     use super::scratch::Scratch;
     use super::{
         BLOBS, Error, MARKER, RECORDS, START, TASK_MINTS, allocated, claim, compartment_file, mint,
-        minted, remove_run, run, settle, take, take_in,
+        minted, remove_run, run, settle, take, take_in_at,
     };
     use crate::Footprint;
 
@@ -578,10 +671,6 @@ mod tests {
         );
         assert!(blocks(&hidden) > 0, "the dot file holds blocks");
         assert!(blocks(&outside) > 0, "the link's target holds blocks");
-        assert!(
-            blocks(&many) > 0,
-            "the directory holds blocks of its own, as a local filesystem with 4 KiB blocks charges it"
-        );
         assert_eq!(
             allocated(&walked).expect("the walk reads"),
             held + blocks(&hidden),
@@ -788,8 +877,10 @@ mod tests {
     fn remove_run_removes_what_a_run_made() {
         let case = fresh("remove-run");
         let run = case.join("run");
-        let made = claim(&run).expect("the run's directory is new");
-        take_in(&run, 90).expect("the footprint takes the events in");
+        let mut made = claim(&run).expect("the run's directory is new");
+        take_in_at(&run, 90, Some(&mut made)).expect("the footprint takes the events in");
+        fs::write(run.join(BLOBS).join(".new-LAYOUT"), b"partial")
+            .expect("the fixture holds the marker's private name");
         // A failed take-in can leave the engine's files beside a database file; the removal names each. commentlint: allow(JUDGE)
         let scopes = minted(ScopeId::mint, 0..TASK_MINTS).expect("the start has ids");
         let compartments = scopes
@@ -803,7 +894,7 @@ mod tests {
                 fs::write(&name, b"left").expect("an engine file's name is planted");
             }
         }
-        remove_run(&run, made).expect("the run's entries are removed by name");
+        remove_run(&run, &made).expect("the run's entries are removed by name");
         assert!(
             fs::symlink_metadata(&run).is_err_and(|error| error.kind() == ErrorKind::NotFound),
             "the run's directory is removed"
@@ -817,11 +908,12 @@ mod tests {
         let case = fresh("remove-run-early");
         for name in ["no-store", "records-alone"] {
             let run = case.join(name);
-            let made = claim(&run).expect("the run's directory is new");
+            let mut made = claim(&run).expect("the run's directory is new");
             if name == "records-alone" {
                 fs::create_dir(run.join(RECORDS)).expect("an empty records directory is made");
+                made.records = Some(super::hold(&run.join(RECORDS)).expect("the directory opens"));
             }
-            remove_run(&run, made).expect("the run's directory is removed");
+            remove_run(&run, &made).expect("the run's directory is removed");
             assert!(
                 fs::symlink_metadata(&run).is_err_and(|error| error.kind() == ErrorKind::NotFound),
                 "{name}: the run's directory is removed"
@@ -835,13 +927,13 @@ mod tests {
     fn remove_run_leaves_a_directory_that_holds_an_entry_the_run_did_not_make() {
         let case = fresh("remove-run-stray");
         let run = case.join("run");
-        let made = claim(&run).expect("the run's directory is new");
-        take_in(&run, 30).expect("the footprint takes the events in");
+        let mut made = claim(&run).expect("the run's directory is new");
+        take_in_at(&run, 30, Some(&mut made)).expect("the footprint takes the events in");
         case.made_dir(&run);
         let blobs = case.made_dir(run.join(BLOBS));
         let stray = case.made_file(blobs.join("stray"));
         fs::write(&stray, b"kept").expect("a stray file is written");
-        let left = remove_run(&run, made).expect_err("the removal stops at the stray file");
+        let left = remove_run(&run, &made).expect_err("the removal stops at the stray file");
         assert!(left.contains(&blobs.display().to_string()), "{left}");
         assert_eq!(fs::read(&stray).expect("the stray file reads"), b"kept");
         assert!(!run.join(RECORDS).exists(), "the record store is removed");
@@ -851,7 +943,7 @@ mod tests {
         case.made_dir(&bare);
         let stray = case.made_file(bare.join("stray"));
         fs::write(&stray, b"kept").expect("a stray file is written");
-        let left = remove_run(&bare, made).expect_err("the removal stops at the run's directory");
+        let left = remove_run(&bare, &made).expect_err("the removal stops at the run's directory");
         assert!(left.contains(&bare.display().to_string()), "{left}");
         assert_eq!(fs::read(&stray).expect("the stray file reads"), b"kept");
         case.finish();
@@ -870,7 +962,7 @@ mod tests {
         let records = case.owner_dir(run.join(RECORDS));
         let kept = case.made_file(records.join(FILE_NAME));
         fs::write(&kept, b"kept").expect("a file is written");
-        let left = remove_run(&run, made).expect_err("the replaced directory is refused");
+        let left = remove_run(&run, &made).expect_err("the replaced directory is refused");
         assert!(left.contains("no longer the directory"), "{left}");
         assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
 
@@ -879,45 +971,62 @@ mod tests {
         case.made_dir(&linked);
         let link = case.made_file(linked.join(RECORDS));
         std::os::unix::fs::symlink(&records, &link).expect("the link is made");
-        let left = remove_run(&linked, made).expect_err("the linked store is refused");
-        assert!(left.contains("no directory"), "{left}");
+        let left = remove_run(&linked, &made).expect_err("the linked store is refused");
+        assert!(left.contains("directory the run"), "{left}");
         assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
+        case.finish();
+    }
+
+    #[test]
+    fn remove_run_refuses_an_unowned_store_directory() {
+        let case = fresh("remove-run-unowned");
+        let run = case.made_dir(case.join("run"));
+        let mut made = claim(&run).expect("the run's directory is new");
+        let records = case.owner_dir(run.join(RECORDS));
+        let note = case.made_file(records.join("note"));
+        fs::write(&note, b"fixture").expect("the note is written");
+        let left = remove_run(&run, &made).expect_err("an unrecorded directory is refused");
+        assert!(left.contains("directory the run"), "{left}");
+        made.records = Some(File::open(&*case).expect("the distinct fixture directory opens"));
+        let left = remove_run(&run, &made).expect_err("a mismatched directory is refused");
+        assert!(left.contains("no longer the directory"), "{left}");
+        assert_eq!(fs::read(&note).expect("the note reads"), b"fixture");
         case.finish();
     }
 
     /// A parent case starts `RUN_CASE` again in a child process, where `RUN_CHILD` names the scratch parent. commentlint: allow(JUDGE)
     const RUN_CHILD: &str = "TOD_FOOTPRINT_RUN_CHILD";
+    const RUN_FIXTURE: &str = "TOD_FOOTPRINT_RUN_FIXTURE";
     const RUN_CASE: &str =
         "footprint::tests::a_short_run_fails_prints_no_line_and_removes_its_directory";
     const SHORT: u64 = 600;
 
-    /// Starts `RUN_CASE` in a child process that runs `run` over `SHORT` events under `tmp`, under `umask` where commentlint: allow(JUDGE)
-    /// one is given. commentlint: allow(JUDGE)
-    fn short_run(tmp: &Path, umask: Option<&str>) -> Child {
-        let binary = std::env::current_exe().expect("the test binary's path");
-        let mut command = match umask {
-            None => Command::new(binary),
-            Some(umask) => {
-                let mut shell = Command::new("sh");
-                shell
-                    .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", umask])
-                    .arg(binary);
-                shell
-            }
-        };
-        command
-            .args(["--exact", RUN_CASE, "--nocapture", "--test-threads", "1"])
-            .env(RUN_CHILD, tmp)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the case starts in a child process")
+    fn prepare_claimed_run(dir: &Path) {
+        let fixture = std::env::var(RUN_FIXTURE).expect("the parent selects the fixture");
+        let mode = fs::metadata(dir)
+            .expect("the claimed directory reads")
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "claim restores the masked owner bits");
+        match fixture.as_str() {
+            "plain" => {}
+            "stray" => fs::write(dir.join("stray"), b"kept").expect("the stray file is planted"),
+            "read-only" => fs::set_permissions(dir, fs::Permissions::from_mode(0o500))
+                .expect("the run's directory becomes read-only"),
+            _ => panic!("unknown short-run fixture: {fixture}"),
+        }
     }
 
-    /// Waits for the child, whose case passed, and returns its standard error. Its standard output holds the commentlint: allow(JUDGE)
-    /// test harness's lines alone: no `tod-measure` line and no cause of a failure. commentlint: allow(JUDGE)
-    fn ended(child: Child) -> String {
-        let child = child.wait_with_output().expect("the child ends");
+    /// The child runs under a mask that clears the owner's write bit. Its standard output holds only test harness lines. commentlint: allow(JUDGE)
+    fn short_run(tmp: &Path, fixture: &str) -> String {
+        let binary = std::env::current_exe().expect("the test binary's path");
+        let child = Command::new("sh")
+            .args(["-c", "umask 200 && exec \"$@\"", "sh"])
+            .arg(binary)
+            .args(["--exact", RUN_CASE, "--nocapture", "--test-threads", "1"])
+            .env(RUN_CHILD, tmp)
+            .env(RUN_FIXTURE, fixture)
+            .output()
+            .expect("the child runs to completion");
         let (out, err) = (
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr),
@@ -948,14 +1057,18 @@ mod tests {
     #[test]
     fn a_short_run_fails_prints_no_line_and_removes_its_directory() {
         if let Some(tmp) = std::env::var_os(RUN_CHILD) {
-            assert_eq!(run("hot_bytes", Path::new(&tmp), SHORT), ExitCode::FAILURE);
+            let status = run("hot_bytes", Path::new(&tmp), |dir, owned| {
+                prepare_claimed_run(dir);
+                take_in_at(dir, SHORT, Some(owned))
+            });
+            assert_eq!(status, ExitCode::FAILURE);
             return;
         }
         let case = fresh("run-short");
         let bare = case.owner_dir(case.join("hot_bytes"));
         let sentinel = case.made_file(bare.join("sentinel"));
         fs::write(&sentinel, b"kept").expect("a sentinel is written");
-        let err = ended(short_run(&case, None));
+        let err = short_run(&case, "plain");
         let refusal = format!(
             "the bench failed: measure_line refused the footprint Footprint {{ events: {SHORT},"
         );
@@ -993,25 +1106,25 @@ mod tests {
             return;
         }
         let run = case.join("run");
-        let made = claim(&run).expect("the run's directory is new");
-        take_in(&run, 30).expect("the footprint takes the events in");
+        let mut made = claim(&run).expect("the run's directory is new");
+        take_in_at(&run, 30, Some(&mut made)).expect("the footprint takes the events in");
         let records = run.join(RECORDS);
         fs::set_permissions(&records, fs::Permissions::from_mode(0o500)).expect("the mode is set");
-        let left = remove_run(&run, made).expect_err("the removal stops at the store's file");
+        let left = remove_run(&run, &made).expect_err("the removal stops at the store's file");
         let file = records.join(FILE_NAME).display().to_string();
         assert!(left.contains(&file), "{left}");
         fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).expect("the mode is set");
-        remove_run(&run, made).expect("the run's entries are removed by name");
+        remove_run(&run, &made).expect("the run's entries are removed by name");
         case.finish();
     }
 
-    /// Under a umask of 200 the run's directory lacks its owner's write bit, so the record store cannot be made. commentlint: allow(JUDGE)
+    /// Removing the run directory's write bit prevents the child from creating the record store. commentlint: allow(JUDGE)
     /// The run fails with that cause after it removed its directory. commentlint: allow(JUDGE)
     #[test]
     fn a_run_whose_take_in_fails_removes_its_directory() {
         let case = fresh("run-refused");
         if !writes_past_mode_bits(&case) {
-            let err = ended(short_run(&case, Some("200")));
+            let err = short_run(&case, "read-only");
             assert!(err.contains("the bench failed: the record store:"), "{err}");
             assert_eq!(
                 entries(&case),
@@ -1022,29 +1135,20 @@ mod tests {
         case.finish();
     }
 
-    /// The parent plants an entry in the run's directory while the child takes the events in. The removal then commentlint: allow(JUDGE)
+    /// The child plants an entry in its claimed directory before take-in. The removal then commentlint: allow(JUDGE)
     /// leaves that directory with the entry alone, and the run fails with the directory's path as its cause. commentlint: allow(JUDGE)
     #[test]
     fn a_run_that_cannot_remove_its_directory_fails_and_names_it() {
         let case = fresh("run-stray");
-        let child = short_run(&case, None);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let run = loop {
-            if let Some(name) = entries(&case).first() {
-                break case.join(name);
-            }
-            assert!(Instant::now() < deadline, "the run's directory appears");
-            std::thread::yield_now();
-        };
-        let stray = run.join("stray");
-        fs::write(&stray, b"kept").expect("the entry is planted while the run's directory stands");
-        case.made_dir(&run);
-        case.made_file(&stray);
-        let err = ended(child);
+        let err = short_run(&case, "stray");
+        let [name]: [String; 1] = entries(&case).try_into().expect("one run directory stays");
+        let run = case.made_dir(case.join(name));
+        let stray = case.made_file(run.join("stray"));
         let stays = format!(
             "the bench failed: the run's directory {} stays",
             run.display()
         );
+        assert_eq!(err.lines().count(), 1, "only cleanup fails: {err}");
         assert!(err.contains(&stays), "{err}");
         assert_eq!(entries(&run), ["stray"], "the run removed both stores");
         assert_eq!(fs::read(&stray).expect("the planted entry reads"), b"kept");
