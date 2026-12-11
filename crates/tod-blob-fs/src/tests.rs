@@ -1755,6 +1755,90 @@ fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound
     dir.finish();
 }
 
+/// The page cap follows the file's page size. A compartment's file of 4,096-byte pages, built through a plain
+/// connection, reads its cap at 63 pages of the small bound through a lazy open and through `adopt`, after a
+/// put that writes new bytes; a cap divided by 1,024 would read 255. The adopted connection then fills the
+/// file until a put is refused at the cap, and the checkpointed file stays at or under the bound.
+#[test]
+fn the_page_cap_follows_the_files_page_size() {
+    use crate::file::{APPLICATION_ID, LAYOUT};
+    let home = compartment(45);
+    let dir = fresh("page-size-cap");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    drop(created(&dir, &root, Durability::Full));
+    let path = root.join(crate::hex(home) + ".db");
+    let plain = rusqlite::Connection::open(&path).expect("create the file");
+    plain
+        .execute_batch("PRAGMA page_size = 4096")
+        .expect("set the page size");
+    let mode: String = plain
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .expect("switch to the write-ahead log");
+    assert_eq!(mode, "wal");
+    plain
+        .execute_batch(&format!(
+            "BEGIN IMMEDIATE; PRAGMA application_id = {APPLICATION_ID}; {LAYOUT}\
+             INSERT INTO meta (id, compartment) VALUES (1, X'{}'); PRAGMA user_version = 1; COMMIT;",
+            crate::hex(home)
+        ))
+        .expect("write the layout");
+    plain.close().expect("close the plain connection");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set the file's mode");
+    let header = fs::read(&path).expect("read the file");
+    assert_eq!(
+        header[16..18],
+        [0x10, 0x00],
+        "the header names 4,096-byte pages"
+    );
+    let mut acknowledged = Vec::new();
+    for adopt in [false, true] {
+        let store = bounded(&root);
+        if adopt {
+            store
+                .adopt(home, open_file(&path).expect("open the file"))
+                .expect("adopt the file");
+        }
+        let payload = numbered(acknowledged.len(), 16);
+        assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
+        acknowledged.push(payload);
+        assert_eq!(pragma(&store, home, "page_size"), 4096);
+        assert_eq!(pragma(&store, home, "max_page_count"), 63, "adopt: {adopt}");
+        if adopt {
+            let refused = loop {
+                assert!(acknowledged.len() < 1024, "a put meets the cap");
+                let payload = numbered(acknowledged.len(), 4000);
+                match store.put(home, &payload) {
+                    Ok(_) => acknowledged.push(payload),
+                    Err(error) => break error,
+                }
+            };
+            assert!(
+                refused
+                    .detail()
+                    .contains("write the payload failed: full error"),
+                "{refused}"
+            );
+            checkpoint(&store, home);
+        }
+    }
+    let len = fs::metadata(&path).expect("read the file's length").len();
+    assert!(
+        len <= SMALL.longest,
+        "the file stays at or under the bound: {len}"
+    );
+    let reader = bounded(&root);
+    for bytes in &acknowledged {
+        assert_eq!(
+            reader.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.clone())),
+            "an acknowledged payload"
+        );
+    }
+    drop(reader);
+    dir.finish();
+}
+
 /// A put that would carry the file past the page cap gets the port's error for a full store, `Unavailable` of
 /// class full, and leaves the compartment's file and its log byte for byte as they were. The full error
 /// quarantines the handle, as the crate's error section states, so the handle refuses the next put; a new

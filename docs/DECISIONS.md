@@ -2818,7 +2818,9 @@ fills a compartment through an adopted connection with a chunk of 64 KiB until a
 finds the file's length equal to its pages, and then a lazy open and an `adopt` each read every acknowledged
 payload; `chunked_connections_in_turn_keep_the_file_under_the_bound` fills it through a chunk of 40 KiB and
 then one of 64 KiB; `a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits` shows the refused
-put's answer.
+put's answer; `the_page_cap_follows_the_files_page_size` builds a file of 4,096-byte pages through a plain
+connection and reads the cap at 63 pages of the small bound through a lazy open and an `adopt`, where a cap
+divided by 1,024 reads 255, and fills it to the cap (the seventh delta round's C9).
 
 A connection of another program that writes or checkpoints a compartment's file is outside the store's cap.
 Its owner keeps the file's length and its log's committed size, each rounded up to a whole page, at or under
