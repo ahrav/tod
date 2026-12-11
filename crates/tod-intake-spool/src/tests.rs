@@ -1398,3 +1398,44 @@ fn a_failed_open_names_its_step_and_the_engines_code() {
     );
     case.remove();
 }
+
+#[test]
+fn a_read_returns_the_lesser_of_max_and_the_deliveries_after_its_start() {
+    const COUNT: u64 = 100;
+    let mut case = case("read-window");
+    let (_, handle) = spool(&mut case);
+    let name = source("producer");
+    let keys: Vec<String> = (1..=COUNT).map(|k| format!("bundle-{k}")).collect();
+    for (k, key) in (1..).zip(&keys) {
+        assert_eq!(
+            handle.append(&name, &arrival(key)),
+            Ok(at(BASE + k)),
+            "the k-th append takes B + k"
+        );
+    }
+    handle.ack(&name, at(BASE + 3)).expect("ack");
+    // Each window: where the read starts, its `max`, and the offsets of the first and last delivery it holds.
+    let windows: [(Position, usize, u64, u64); 7] = [
+        (Position::START, usize::MAX, 4, COUNT),
+        (Position::START, 97, 4, COUNT),
+        (Position::START, 96, 4, 99),
+        (at(BASE + 1), 64, 4, 67),
+        (at(BASE + 10), 31, 11, 41),
+        (at(BASE + 10), 1_000, 11, COUNT),
+        (at(BASE + 99), 2, COUNT, COUNT),
+    ];
+    for (after, max, first, last) in windows {
+        let batch = handle.read(&name, after, max).expect("read");
+        let expected: Vec<Arrival> = keys[first as usize - 1..last as usize]
+            .iter()
+            .map(|key| arrival(key))
+            .collect();
+        assert_eq!(
+            (batch.arrivals(), batch.position()),
+            (expected.as_slice(), at(BASE + last)),
+            "a read after {after:?} with max {max} holds the offsets {first} to {last}"
+        );
+    }
+    drop(handle);
+    case.remove();
+}
