@@ -3128,7 +3128,10 @@ from a new scratch directory outside the checkout, with `TMPDIR` inside it and t
 checkout, since `verify` writes `_apalache-out/` in its working directory. The check assumes that no other
 Apalache server answers at Quint's default endpoint, so the translation comes from the 0.63.0 server that the same
 invocation starts; one `quint verify` runs at a time on a host, and isolating the endpoint for each run is the
-work of the model's lane in the records ticket. The instance: two
+work of the model's lane in the records ticket. That server listens on every interface at port 8822 while it
+translates, so from the strength step's last model commit on each `quint verify` of this ticket runs inside a
+network namespace that holds the loopback interface alone (`unshare -r -n`, then `ip link set lo up`), by the
+lead's ruling; the runs before it went out on the worker's own network. The instance: two
 workers, one task, one wait, one logical action, fencing tokens up to 3 (grants and cancels together), one kill,
 one send in flight and one pending read a worker, and a worker starts a verb only with no send of its own in
 flight and no read of its own pending (`oneVerb(w)` at `claimRead`, `settleRead`, `staleCommit`, `renew`,
@@ -3240,7 +3243,7 @@ schedule is a takeover. In `wRegrant` no holder was refused, and a worker holds 
 grant, since `kill` keeps the token and only `staleCommit` drops one: so the other worker's zero token, with no
 refusal, shows that one worker took both grants.
 
-Eighteen directed runs stand in `module main`, each named with the suffix `Test` and passed by `quint test
+Fifty-one directed runs stand in `module main`, each named with the suffix `Test` and passed by `quint test
 quint/tod_kernel.qnt --main main`. A run may check a state in its middle with `.expect(...)`, and
 `.then(<action>.fail())` checks that an action is disabled. Each run is evidence for its own schedule:
 
@@ -3294,6 +3297,17 @@ quint/tod_kernel.qnt --main main`. A run may check a state in its middle with `.
 - `earlyRegistrationAndFinishLogFenceTest` and `parkLogsFenceTest` read `hist.fenced` after an early
   registration under token 1 and a `finish` under token 2, and after a `park` under token 2, each the first
   fenced put under its token.
+- Thirty-three runs each try one step that one more guard refuses, at a state where the step's other guards hold,
+  from two shared starts that `quint test` does not select (`held`: w1 holds token 1; `sending`: w1's marked send
+  is in flight). Nine try a start under the start bound, with the worker's own send in flight or its read pending
+  (`...WhileSendingTest`, `...WhileReadingTest`); five try a fenced action on a task that is not `Running`
+  (`...OffRunningTest`); seven try a fenced action or `staleCommit` by a dead holder whose token still matches
+  (`...ByDeadHolderTest`); nine try an `expire` with no holder and on an expired lease, a renewal before the
+  expiry, a `staleCommit` by the current holder, a `park` with no open wait, a `finish` beside one, a cancel of a
+  `Done` task, `cancelWaits` on a task that is not `Cancelled`, and a claim read under another worker's live
+  lease. Three read a put back: what a kill clears of a flight and of a pending read (`killClearsFlightTest`,
+  `killClearsReadTest`), and a `finish`'s version raise, which turns a claim read before it into a `ClaimConflict`
+  (`finishRaisesVersionTest`). `takeoverAfterKillTest` also reads that an outcome clears the saved version.
 - The claim race needs no directed run (run 3): the checker's trace for `wClaimRace` is the two readers'
   schedule, both workers reading version 1 at base token 0, w1's grant, then w2's `ClaimConflict` with no put.
 
@@ -3346,21 +3360,20 @@ What the variants showed, and what this entry decides:
   each of which leaves a witness unreachable; the loss of `renew`, `park`, `finish` or `reconcile` moves only
   the distinct-state count.
 
-Left as it is, with the reason. Of the 134 variants tried, 45 pass every check and two gave no verdict inside 70 s
-of search, so the result does not rest on the line each one drops. Each moves the distinct-state count unless
-noted: the start bound `oneVerb(w)` dropped at any one of its nine actions (at `mark` the search gave no verdict);
-the `Running` test dropped from `renew`, `registerWait`, `park`, `finish` or `requestEffect`; `leased(w)` dropped
-from a fenced action or from `staleCommit` (for `renew`, `registerWait`, `park`, `finish` and `requestEffect` the
-states are the same, a dead holder's put among them); an `expire` with no holder or on an expired lease; a renewal
-of a lease that has not expired (the same states); `staleCommit` without its negated fence; a `park` with no open
-wait and a `finish` beside one; `cancelTask` without its edge and `cancelWaits` on a task that is not `Cancelled`;
-a `claimRead` with no `canReadClaim` test (no verdict); a `kill` that keeps the worker's flight or its pending
-read; a `finish` that raises no task version; an outcome that keeps the saved version; a start state with its
-expiry flag set (the same states); `renew`, `park`, `finish` or `reconcile` removed from `step`; and eight lines
-that another line implies, which leave the graph as it is, `mark`'s test that the task is not `Cancelled` among
-them, since the cancel's token raise already fences the mark. The text search of the ticket's acceptance pins
-`leased(w)` and `fencePasses(w)` in the seven guards. A run for each of the others would take the model past the
-ticket's bound of 500 lines, which stands at 495, and none of them carries a conjunct or a witness.
+The lead then ruled on where further runs stand: the bound of 500 lines is the model's, `module tod_kernel`, which
+holds 383 lines with the file's header; the directed runs of `module main` are the model's tests and count apart,
+up to 150 lines, and one run is written for each guard that no check rejected. `module main` now holds 150 lines.
+Before the strength step 56 of the 134 variants passed every check and two gave no verdict inside the search
+limit; after its first eight runs 45 passed, and after the thirty-three further runs and the clause in
+`takeoverAfterKillTest` 13 do. The 13: eight lines that another line implies, which leave the graph as it is and
+so can fail no run (`mark`'s test that the task is not `Cancelled`, since the cancel's token raise already fences
+the mark; a first mark's edge test; the state a send again writes; the liveness tests of `send` and `outcome`,
+since a kill clears the flight; the source states and the edge test of a lookup, which imply each other; the early
+registration's edge test, a constant); a start state with its expiry flag set, which reaches the same states; and
+`renew`, `park`, `finish` or `reconcile` removed from `step`, which no run can see and which need a witness each:
+the lead gave those four witnesses to the records ticket, which pins the distinct-state count. The two variants
+with no verdict inside the search limit (`claimRead` with no `canReadClaim` test, the start bound dropped at
+`mark`) are now rejected by a run.
 
 The core's three edge functions and the model's agree on every input: a scratch test printed `machines::wait`,
 `machines::operation` and `machines::task` over all 91 pairs of states (16, 25 and 50 with the open-wait flag),
