@@ -457,7 +457,7 @@ mod tests {
     use crate::records::{CorrelationId, Cost, InstructionVersion, ModelVersion, Timestamp};
     use std::collections::BTreeSet;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Weak};
 
     const HOLD: Cost = Cost::from_billionths(7);
@@ -697,7 +697,13 @@ mod tests {
         let scripted = ModelError::new(ModelFault::Throttled, "armed by the hook");
         let repeats = Arc::new(Mutex::new(Vec::new()));
         let (weak, armed, seen) = (Arc::downgrade(&stand_in), scripted.clone(), repeats.clone());
+        // The flag ends a nested run at its start, so a repeat that the adapter sends fails the assertion on
+        // `repeats`.
+        let nested = AtomicBool::new(false);
         stand_in.on_call(Box::new(move || {
+            if nested.swap(true, Ordering::SeqCst) {
+                return;
+            }
             let adapter = weak.upgrade().unwrap();
             let sent = adapter.calls().pop().unwrap();
             let in_flight = ModelRequest {
@@ -712,6 +718,7 @@ mod tests {
                 .unwrap()
                 .push(repeat.err().map(|error| error.fault()));
             adapter.fail_next(armed.clone());
+            nested.store(false, Ordering::SeqCst);
         }));
         assert!(
             stand_in.call(one, &request).is_ok(),
