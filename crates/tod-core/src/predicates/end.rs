@@ -157,6 +157,7 @@ pub fn end_waits(last: &Snapshot) -> Tally {
     check.tally
 }
 
+/// A plan entry whose first-row task an earlier entry already matched fails I6.i at its ordinal.
 pub fn end_work(last: &Snapshot, expected: &ExpectedWork) -> Tally {
     use OperationState::Confirmed;
     let mut check = Check::new("end_work");

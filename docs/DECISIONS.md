@@ -1887,7 +1887,7 @@ later one's time, since a clock move takes no snapshot of its own.
 
 | Function | Kind | Clause and condition | Premise counted |
 |---|---|---|---|
-| `i1_a` | state | I1.a: each push at or before the stored position has a stored event with its delivery id, and the stored position lies at or before the last push | each push below the stored position |
+| `i1_a` | state | I1.a: each push at or before the stored position has a stored event with its delivery id, and the stored position lies at or before the last push | each push at or before the stored position |
 | `i1_b` | state | I1.b: the acknowledged position never passes the stored one, both read as push ordinals | each source acknowledged past 0 |
 | `i3_a` | state | I3.a: a `Handled` event with a correlation id has its wait stored and not `Open` | each such event |
 | `i5_e` | state, with a source and the probe's answer | I5.e with I5.f: the answer's state is one the snapshot allows (below) | each call |
