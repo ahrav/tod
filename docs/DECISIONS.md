@@ -2726,8 +2726,9 @@ sixth and seventh delta rounds' C1 and C3 in "The cleared chunk size and the pag
 bound"): ahead of the first check whose refusal gives the close checkpoint back, the lazy open and `adopt`
 clear the main file's chunk size and set `mmap_size` to 0 (the eighth delta round's C5); after the checks they
 read the file's page size and the connection's own `max_page_count`, and set the engine's `max_page_count` to
-the page cap, the bound in whole pages of the file's page size, 2^31 - 1 at 1,024-byte pages, or to the
-connection's own limit where that is lower, and read the engine's answer. A put that would grow the file past the cap fails at the upsert, ahead of its commit, with the
+the page cap, the bound in whole pages of the file's page size and at most 0xFFFFFFFE (the eighth delta
+round's C3), 2^31 - 1 at 1,024-byte pages, or to the connection's own limit where that is lower, and read the
+engine's answer. A put that would grow the file past the cap fails at the upsert, ahead of its commit, with the
 engine's full error, which is `Unavailable` of class full and quarantines the handle, as every engine error
 of the upsert does; a new handle opens the compartment and reads the earlier payloads. The cap is computed
 after the checks because the bound in pages depends on the file's page size, which a statement that loads
@@ -2808,12 +2809,19 @@ the file control alone. The case `a_refused_adopt_beside_a_peers_frames_keeps_th
 `query_only` refuses after a peer's put left frames in the log; on its parent the file of 4,096 bytes stood at
 65,536 and at 23,552 bytes after the refusal, and it now keeps its length and bytes.
 
-Admission then sets `max_page_count` once to the page cap, the bound in whole pages of the file's page size,
-2^31 - 1 at 1,024-byte pages, or to an adopted connection's own limit where that is lower, and reads the
-engine's answer: an answer under the cap, or no row, which an authorizer that ignores the assignment gives,
-refuses the connection as `Unsupported` at the step "bound the file's pages" (the seventh delta round's C5).
-The engine answers the larger of the cap and the file's page count, and it raises a connection's limit to the
-file's page count at each read; no store connection now leaves a file past the cap for that raise to follow.
+Admission then sets `max_page_count` once to the page cap, the bound in whole pages of the file's page size
+and at most 0xFFFFFFFE, 2^31 - 1 at 1,024-byte pages, or to an adopted connection's own limit where that is
+lower, and reads the engine's answer: an answer under the cap, or no row, which an authorizer that ignores the
+assignment gives, refuses the connection as `Unsupported` at the step "bound the file's pages" (the seventh
+delta round's C5). The engine clamps an assignment to 0xFFFFFFFE pages, and at 512-byte pages the bound is
+0xFFFFFFFF pages, the count the engine reads from a file at the bound and raises the connection's limit to; an
+unclamped cap read back one page under the cap asked and refused a valid file at the bound (the eighth delta
+round's C3). 0xFFFFFFFE pages of 512 bytes are 2^41 - 1,024 bytes, under the bound. The case
+`a_file_of_512_byte_pages_at_the_bound_opens` builds a file of 512-byte pages with one row through a plain
+connection, extends it, sparse, to 2^41 - 512 bytes, and reads the row through a lazy open and an `adopt`; on
+its parent both refused it as `Unsupported`. The engine answers the larger of the cap and the file's page
+count, and it raises a connection's limit to the file's page count at each read; no store connection now
+leaves a file past the cap for that raise to follow.
 
 Measured under the unit tests' small bound with the chunk size cleared, over the crate's 66 cases: (a) with
 the cap at the bound in whole pages and no slack, every case that checks the length bound and the reads

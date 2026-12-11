@@ -1921,3 +1921,70 @@ fn a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits() {
     drop(next);
     dir.finish();
 }
+
+/// A compartment's file of 512-byte pages at the length bound, 2^41 - 512 bytes, opens through a lazy open
+/// and through `adopt`, and each reads the stored payload. A plain connection builds the file with one row
+/// and the file is then extended, sparse, to the bound, so the engine counts 0xFFFFFFFF pages and raises the
+/// connection's own limit to that count. The engine clamps an assignment of `max_page_count` to 0xFFFFFFFE,
+/// so a cap of the bound's 0xFFFFFFFF pages read back under the cap asked and refused the file as
+/// `Unsupported`; the cap asked is clamped to 0xFFFFFFFE, and the engine answers it. A later read raises the
+/// connection's limit to the file's count again.
+#[test]
+fn a_file_of_512_byte_pages_at_the_bound_opens() {
+    use crate::file::{APPLICATION_ID, BOUND, LAYOUT};
+    assert_eq!(BOUND.pages(512), 0xFFFF_FFFE, "the cap the engine takes");
+    assert_eq!(BOUND.pages(1024), 0x7FFF_FFFF);
+    let home = compartment(46);
+    let dir = fresh("page-512-bound");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    drop(created(&dir, &root, Durability::Full));
+    let path = root.join(crate::hex(home) + ".db");
+    let bytes = b"at the bound".to_vec();
+    let plain = rusqlite::Connection::open(&path).expect("create the file");
+    plain
+        .execute_batch("PRAGMA page_size = 512")
+        .expect("set the page size");
+    let mode: String = plain
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .expect("switch to the write-ahead log");
+    assert_eq!(mode, "wal");
+    plain
+        .execute_batch(&format!(
+            "BEGIN IMMEDIATE; PRAGMA application_id = {APPLICATION_ID}; {LAYOUT}\
+             INSERT INTO meta (id, compartment) VALUES (1, X'{}'); PRAGMA user_version = 1; COMMIT;",
+            crate::hex(home)
+        ))
+        .expect("write the layout");
+    plain
+        .execute(
+            "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+            rusqlite::params![&ContentHash::of(&bytes).as_bytes()[..], &bytes[..]],
+        )
+        .expect("store a payload");
+    plain.close().expect("close the plain connection");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set the file's mode");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_len(BOUND.longest))
+        .expect("extend the file to the bound");
+    for adopt in [false, true] {
+        let store = open(&root);
+        if adopt {
+            store
+                .adopt(home, open_file(&path).expect("open the file"))
+                .expect("adopt the file at the bound");
+        }
+        assert_eq!(
+            store.get(home, &ContentHash::of(&bytes)),
+            Ok(Some(bytes.clone())),
+            "adopt: {adopt}"
+        );
+        assert_eq!(pragma(&store, home, "page_size"), 512);
+        drop(store);
+        let len = fs::metadata(&path).expect("read the file's length").len();
+        assert_eq!(len, BOUND.longest, "a read leaves the file at the bound");
+    }
+    dir.finish();
+}

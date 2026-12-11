@@ -319,6 +319,9 @@ pub(crate) struct Bound {
     pub(crate) longest: u64,
 }
 
+/// The most pages an assignment of `max_page_count` sets: the engine clamps a larger value to this one.
+const ENGINE_PAGES: i64 = 0xFFFF_FFFE;
+
 /// 2^32 - 1 pages of 512 bytes, the smallest page the engine takes.
 pub(crate) const BOUND: Bound = Bound {
     longest: 512 * 0xFFFF_FFFF,
@@ -339,10 +342,10 @@ impl Bound {
         Ok(())
     }
 
-    /// The page cap is the bound in whole pages of `page` bytes. A store connection rounds the file to no
-    /// chunk, so a file of at most that many pages is at most `longest` bytes long.
+    /// The page cap is the bound in whole pages of `page` bytes, at most `ENGINE_PAGES`. A store connection
+    /// rounds the file to no chunk, so a file of at most that many pages is at most `longest` bytes long.
     pub(crate) fn pages(self, page: i64) -> i64 {
-        i64::try_from(self.longest).unwrap_or(i64::MAX) / page.max(512)
+        (i64::try_from(self.longest).unwrap_or(i64::MAX) / page.max(512)).min(ENGINE_PAGES)
     }
 }
 
