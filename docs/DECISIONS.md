@@ -3409,6 +3409,54 @@ review rounds). The case `acceptance::children::refuse_a_case_directory_outside_
 child and the commit child with a directory beside the root, a link beneath the root to it, and the root, and
 requires the refusal, the test harness's failure status and an empty directory beside the root.
 
+## Tasks, ledger and gate
+
+### Two general indexed reads and eight index entries
+
+The record store answers the lookups of the task, ledger and gate verbs with two general reads, and no kernel verb
+scans a record kind on a serving path. `RecordStore` gains two required methods with no default body, after the
+four landed reads: `records_with(entry, after, limit)` returns, in key order, the records of `entry.kind()` whose
+`index_entries` hold `entry` and whose key is past `after`; `records_due(index, through, after, limit)` returns the
+records of `index.kind()` whose time under the index is at or before `through`, ordered by the pair of that time
+and the key, past the pair `after`. The caller passes `through`, the kernel's reading of `RecordStore::now`, and
+an adapter reads no clock inside the read, so the suite tests the boundary. A cursor of another kind follows
+`Key`'s order: an earlier kind starts at the first match and a later kind returns nothing. `records_with` answers
+all twelve entries, and for a time entry it returns the records at exactly that time. A record whose time moves
+during a walk of `records_due` may be returned twice or not at all; a stopped handle answers both reads as a live
+one does.
+
+`IndexEntry` keeps its four variants first and gains eight, and `index_entries` stays the one definition for both
+adapters: `OperationTask` (every operation, by its task), `OwnerLinkTo` (a link whose origin is `Owner`, by its
+`to`), `ResultOf` (a `Verified` or `Disputed` claim, by its subject), `ChildOf` (a task with a parent),
+`PendingEventTask` (a `Pending` event bound to a task), `WaitTask` (every wait, by its task), `ClaimableFrom` (a
+`Pending` or `Running` task, at its `created_at` with no stored expiry, else one millisecond past the expiry, and
+none at the largest expiry) and `OpenWaitDeadline` (an `Open` wait, at its deadline). `DueIndex` names the two
+time-ordered entries, with `kind()` and `time_of(&Record)`, which reads the time out of `index_entries`. Both
+enums stay exhaustive, so an adapter that misses a variant fails to build. The second suite function keeps its
+parameters and runs the new rules through one rule function it calls, with one builder for the six equality
+entries over the landed paged-read rules and a fixture of its own for the two time-ordered entries.
+
+The SQLite adapter gains its second layout step: eight nullable columns, a time as 8 big-endian bytes so byte
+order is time order, each with a partial index, written at every put. `open` refuses a store that stands below
+layout 2 and holds a record, with the named reason `PopulatedOlderLayout`, before any statement that writes; an
+empty older store moves, and a test-only later step still moves a populated store. No store is deployed, and a
+read that silently misses the rows of an older store is the failure the refusal excludes. The kernel's six scans
+take indexed reads: the dedupe of `intake` reads `event_by_delivery` for each arrival beside its in-batch set,
+`intake_health` reads `pending_event_summary`, the matching of a completion to a wait is one helper over
+`pending_events_by_correlation`, the park's witness and `cancel_task` read `open_waits_of_task`, and a finish
+reads the task's operations through `records_with` over `OperationTask`. `scan` stays on the port for tests and
+tools.
+
+This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
+index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". It replaces three
+published sentences of the record store's specification: one method and one layout step for each read (two
+general methods arrive in one step); the bounded backfill for a later projection (a populated older store is
+refused, and a backfill waits for the first deployed store); and "an index holds the working set" (five entries,
+`OperationTask`, `OwnerLinkTo`, `ResultOf`, `ChildOf` and `WaitTask`, are bounded by one task's or one finding's
+records and by no working set). It was weighed against one method for each lookup, which puts eight methods on a
+trait that seven types implement, and against a default body over `scan`, which lets an adapter that forgets a
+read scan in silence.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
