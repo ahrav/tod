@@ -2377,3 +2377,105 @@ Left out beside decision 8's list (time beyond an `expire` action, events beyond
 scopes, payloads, the destination's unavailable answer, a second task, wait, action or kill, a restart and
 overflow): the finish's own test of unsent operations, a guard of `commit_step` that issue 58 changes; and a
 renewal of a lease that has not expired, which the sheet of `model-i6` leaves out.
+
+### The model is checked by TLC on one finite instance
+
+`quint verify quint/tod_kernel.qnt --main main --backend tlc --apalache-version 0.63.0 --invariants i2 i3 i6`
+runs the TLC of the pinned Apalache distribution on the model's translation (decision 7). The instance: two
+workers, one task, one wait, one logical action, fencing tokens up to 3 (grants and cancels together), one kill,
+one send in flight and one pending read a worker, and a worker starts a verb only with no send of its own in
+flight and no read of its own pending (`oneVerb(w)` at `claimRead`, `settleRead`, `staleCommit`, `renew`,
+`registerWait`, `park`, `finish`, `requestEffect` and `mark`). That start bound is a limit of the instance: it
+leaves out a renewal that overlaps the same worker's call. Deadlock checking is off, since `Done` and
+`Cancelled` are ends.
+
+The check ran on the worker under Quint 0.35.0, Apalache 0.63.0 and Java 21 (`openjdk version "21.0.13.1"
+2026-11-17 LTS`), with 32 workers on 32 cores and an 8192 MB heap. At the model's commit it exited with status 0
+and found `<d>` = 5690695 distinct states. Its four result lines, as the worker printed them, all on standard
+output:
+
+```text
+Model checking completed. No error has been found.
+28811631 states generated, 5690695 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 35.
+[ok] No violation found (16491ms).
+```
+
+The first completed check ran on the same actions before directed run 2 was added to `module main`, which adds
+no state, and found the same 28811631 states generated and 5690695 distinct states at a printed depth of 34:
+TLC's breadth-first search with several workers can print depths one level apart between runs, so the
+distinct-state count is the figure to pin. The checker's estimates of a missed state from a fingerprint
+collision were `calculated (optimistic):  val = 7.1E-6` in both runs, and `based on the actual fingerprints:  val
+= 6.4E-4` at the commit and `1.2E-6` in the first run.
+
+The result is `exhaustive-within-bounds` on this instance, under decision 8's assumption: a commit tests its
+guards and applies its puts as one step, and outside `claim` and `settle` a verb's read and its commit are one
+step too, so a fenced verb, the cancel and the outcome commit against a write between their read and their
+commit stay outside the model and rest on the store's version test, the port's suite and the sealed cases. The
+three sheets' limits, stated with the result:
+
+- `model-i2`: model only. One task and one action exclude cross-task identity; payload and wording, scopes,
+  authority, events, a second kill, real time and a destination that loses its records are outside the model.
+  Neither the real destination's behavior nor the kernel's code was checked. The per-worker start restriction is
+  a limit of the exhaustive instance, not a guarantee about all kernel callers.
+- `model-i3`: the limits of `model-i2`. Early registration chooses a Boolean; it does not model a pending event.
+  `expire` admits every clock; checking a real deadline is outside the instance. Only commits are atomic; the
+  interval between a read and its commit is explored.
+- `model-i6`: the limits of `model-i2` and `model-i3`. Ordinary puts can replace a token in the store; only
+  modeled kernel actions constrain writes here. No proof of store clock accuracy, completion after a kill or
+  actual adapter atomicity. A wrong fence can admit a stale put in the model. An actual kernel transaction also
+  guards the task version; dropping only its fence did not suffice to apply such a write in the store checks.
+
+The model-to-code link is no part of this increment (the decision panel's ruling `ask:c9-link-later`), so no
+check here shows that the core's functions agree with the model's edge definitions, and no check calls a
+kernel verb or a store. The records ticket of the first formal enrollment pins the distinct-state count in the
+model's lane and adds the model's digest entries.
+
+### Ten wrong variants and the witnesses
+
+Each wrong variant changes one line of a copy of the model in a new scratch directory, and runs as `timeout
+--kill-after=10 300 quint verify <copy> --main main --backend tlc --apalache-version 0.63.0 --invariant <X>`
+against its named conjunct alone, against its row's invariant where the ledger's `mutant.expect` or its sheet
+names that invariant, and, for the two variants of `model-i3`, against `not(hist.appliedTwice)` alone: sixteen
+runs. A variant that violates a named conjunct violates its row's invariant, since the invariant is the
+conjunction of its conjuncts.
+
+| Variant, by the definition it changes | Runs against | Clause the trace's last state shows |
+|---|---|---|
+| `opId` (salt from the worker) | `oneRow`; `i2` | `oneRow`: two rows, one under each worker's id |
+| `destinationKey` (key from the worker) | `oneWrite` | two held writes for the action |
+| `markSource` (admits `Unknown`) | `noMarkFromUnknown` | `hist.admits` holds `Unknown` |
+| `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write |
+| `uncertainDeliveryTarget` (`Failed`) | `unknownIfUnestablished` | `hist.uncertain` holds `Failed` |
+| `settleEligible` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | `TimedOut` over a first `Completed`; a second applied settlement |
+| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | the loser's pick over the first; a second applied settlement |
+| `fencePasses` (always `true`) | `fencedPuts`; `i6` | `hist.fenced` holds `(1, 2)` |
+| `grantToken` (the read token) | `grantsRise` | `hist.grants` holds `(0, 0)` |
+| `claimVersionOK` (always `true`) | `distinctGrants` | both workers hold token 1 |
+
+Each of the sixteen runs printed `Error: Invariant q_inv is violated.` and a line that starts `[violation] Found
+an issue`, with status 1, inside its limit. Under the `markSource` variant a mark from `Unknown` raises the
+operation's version without end, so no variant runs with all three invariants or to completion.
+
+Each witness of the three sheets' witness plans is a named `val` of `module tod_kernel`, false at the start. The
+checker shows each on its negation, `--invariant "not(<name>)"` in place of the three invariants with a limit of
+300 seconds: `wUnknownStored`, `wRetryMark`, `wLateReceipt`, `wFirstRefusal`, `wSupersededRefusal` and
+`wMarkableUnknown` (row `model-i2`); `wFirstCompleted`, `wFirstTimedOut`, `wFirstCancelled`, `wResettled` and
+`wSettleRace` (row `model-i3`); `wTakeoverAfterKill`, `wStaleRefused`, `wFencedPut`, `wClaimRace` and `wRegrant`
+(row `model-i6`). Each printed a line that starts `[violation] Found an issue`, with status 1.
+
+Four witnesses have a directed run in `module main`, each named with the suffix `Test` and passed by
+`quint test quint/tod_kernel.qnt --main main`:
+
+- `takeoverKeepsOneRowTest` (run 1): w1 claims and requests the effect, the lease expires, w2 claims. It expects
+  the strict form of `oneRow`, `wOneRowStrict`: the sheet's predicate `wOneRow` and `me("w1").held == 1 and
+  hist.grants == Set((0, 1), (1, 2)) and hist.fenced == Set((1, 1))`, which fixes that w1 made the row before
+  the takeover. The sheet's predicate alone is also reached by a trace in which w2 makes the row itself after a
+  kill.
+- `settleRaceTest` (run 2): both workers read the `Open` wait at one version with different picks; w1 commits
+  and w2's commit ends in `SettleConflict`. It expects `wSettleRace`. The checker's trace for `wSettleRace` reads
+  one pick for both workers, so the sheet's condition has this run written.
+- `settleRaceEqualPicksTest` (run 4): the schedule of run 2 with one pick for both workers. It expects
+  `not(hist.appliedTwice) and waitV == 2`.
+- The claim race needs no directed run (run 3): the checker's trace for `wClaimRace` is the two readers'
+  schedule, both workers reading version 1 at base token 0, w1's grant, then w2's `ClaimConflict` with no put.
