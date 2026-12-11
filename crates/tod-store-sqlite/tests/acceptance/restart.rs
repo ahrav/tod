@@ -2,9 +2,10 @@
 //! after 10 N, run `from_connection` and answer `get`, the four indexed reads, two misses and the reads a verb
 //! makes through the eight later entries with equal results and progress callback counts that differ by at most
 //! 64. The restart bound applies only to stores measured
-//! after a clean close, which removes the write-ahead log. Each history commit grows every kind a later entry
-//! reads: handled events and settled waits of the current task, and an operation, an owner link, a verified
-//! claim, a finished child and a settled wait under a task and a subject of the commit's own.
+//! after a clean close, which removes the write-ahead log. The history grows every kind a later entry reads:
+//! each commit holds handled events and settled waits of the current task, and every fifth commit also holds an
+//! operation, an owner link, a verified claim, a finished child and a settled wait under a task and a subject
+//! of that commit's own.
 
 use std::fs;
 use std::path::Path;
@@ -30,9 +31,11 @@ const CASE: &str = "restart_cost_bounded";
 /// N: the commits of store A's history. Store B takes 9 N more, 450. By the lead's ruling of 2026-12-10, N is
 /// 50: at N = 200 the acceptance binary took about 8 seconds and at N = 100 about 5, against its bound of 5.
 const HISTORY: usize = 50;
-/// Each history commit holds this many handled events and settled waits of the current state's task, and the
-/// five records of a `Later` under a task of its own.
+/// Each history commit holds this many handled events and settled waits of the current state's task.
 const HISTORY_RECORDS: usize = 30;
+/// One history commit in this many also holds the five records of a `Later` under a task of its own: 10 of
+/// store A's commits and 100 of store B's.
+const LATER_EVERY: usize = 5;
 const SLACK: u64 = 64;
 /// One scan of the event kind costs at least this many operations more on B than on A.
 const CONTROL: u64 = 640;
@@ -114,16 +117,18 @@ impl Fixture {
     }
 
     /// One history commit: handled events and settled waits of the current state's source, correlation id and
-    /// task, and the records of a `Later` under a task and a subject of the commit's own, its child finished, so
-    /// the child holds no claimable time.
-    fn history(&mut self) -> Transaction {
+    /// task. With `later`, the commit also holds the records of a `Later` under a task and a subject of the
+    /// commit's own, its child finished, so the child holds no claimable time.
+    fn history(&mut self, later: bool) -> Transaction {
         let mut transaction = Transaction::new();
-        let draw = self.draw();
-        let other = TaskId::mint(self.minted(), draw).expect("an id time inside the id range");
-        let mut other = Later::under(self, other);
-        other.child.state = TaskState::Done;
-        for record in other.records() {
-            transaction = transaction.put(record, Expect::Absent);
+        if later {
+            let draw = self.draw();
+            let other = TaskId::mint(self.minted(), draw).expect("an id time inside the id range");
+            let mut other = Later::under(self, other);
+            other.child.state = TaskState::Done;
+            for record in other.records() {
+                transaction = transaction.put(record, Expect::Absent);
+            }
         }
         for n in 0..HISTORY_RECORDS {
             let record = if n % 3 == 2 {
@@ -147,9 +152,9 @@ fn stepped() -> HostClock {
 
 fn commit_history(dir: &Path, fixture: &mut Fixture, commits: usize) {
     let store = SqliteStore::open(dir, stepped()).expect("open the store");
-    for _ in 0..commits {
+    for n in 0..commits {
         store
-            .commit(fixture.history())
+            .commit(fixture.history(n % LATER_EVERY == 0))
             .expect("a history commit lands");
     }
 }
@@ -193,7 +198,7 @@ struct Costed {
 
 /// Records that hold the later entries under one task: a child of the task with a settled wait of the child, an
 /// operation of the task, and an owner link to a subject with a verified claim of it. The current state holds
-/// one `Later` under its task, and each history commit one under a task of its own.
+/// one `Later` under its task, and every fifth history commit one under a task of its own.
 struct Later {
     child: Task,
     settled: Wait,

@@ -3472,10 +3472,14 @@ wrapper whose `scan` panics, so every verb case fails a verb that scans, beside 
 verbs of the moved scans. The hooked store of the kernel's test support answers a queued failure on an indexed
 read, runs a hook after one, and repeats a first page on request, each with a count of its runs, so a verb case
 shows that a failed or repeated read ends its verb with `Unavailable` and no write. The bounded-restart case's
-history grows every kind a later entry reads: each history commit also holds an operation, an owner link, a
-verified claim, a finished child and a settled wait under a task and a subject of the commit's own, 35 records a
-commit where "The kill harness and the facts it measured" states 30, and the case reads the child's waits to the
-entry's end beside its first page of the current task's waits. A suite walk reads its first page before any
+history grows every kind a later entry reads: every fifth history commit also holds an operation, an owner link,
+a verified claim, a finished child and a settled wait under a task and a subject of the commit's own, 35 records
+in that commit where "The kill harness and the facts it measured" states 30 for each, and the case reads the
+child's waits to the entry's end beside its first page of the current task's waits. With those records in every
+commit the acceptance binary took 3.95 to 4.04 seconds on the aarch64 host against 3.34 to 3.49 before them
+(five and six runs, taken in turn); with every fifth commit it takes 3.53 to 3.58 seconds over six runs, and a
+read that walks its kind still costs several hundred engine operations more on the larger store, against the
+bound of 64. A suite walk reads its first page before any
 other call on the reading handle and sizes its page budget from the store's rows only once it has read four
 times the page bound plus one page, so a handle that serves an indexed read from a view that only a `scan`
 refreshes fails its rule.
