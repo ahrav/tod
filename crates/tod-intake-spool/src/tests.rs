@@ -1439,3 +1439,253 @@ fn a_read_returns_the_lesser_of_max_and_the_deliveries_after_its_start() {
     drop(handle);
     case.remove();
 }
+
+/// A spool directory as `create` leaves it before the engine opens the file: mode 0700, with an empty
+/// `spool.db` of mode 0600. Returns the directory.
+fn unlaid(case: &mut Scratch) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = case.spool("spool");
+    std::fs::create_dir(&dir).expect("make the directory");
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).expect("set 0700");
+    let path = dir.join(FILE_NAME);
+    std::fs::write(&path, []).expect("make the empty file");
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).expect("set 0600");
+    dir
+}
+
+/// The application id, the layout number and the count of schema rows, through a connection of the test's own.
+fn header(dir: &Path) -> (i64, i64, i64) {
+    let read = other(dir, Duration::from_secs(5));
+    let number = |sql| read.query_row(sql, [], |row| row.get(0)).expect("read");
+    (
+        number("PRAGMA application_id"),
+        number("PRAGMA user_version"),
+        number("SELECT count(*) FROM sqlite_schema"),
+    )
+}
+
+#[test]
+fn a_refused_commit_of_the_log_switch_fails_create_at_that_step() {
+    let mut case = case("switch-commit");
+    let dir = unlaid(&mut case);
+    let mut connection = connect(&dir.join(FILE_NAME)).expect("connect");
+    let commits = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&commits);
+    connection
+        .commit_hook(Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            true
+        }))
+        .expect("install the commit hook");
+    let base = i64::try_from(BASE).expect("fits");
+    let failed = IntakeSpool::lay(connection, &dir, base, super::sync_dir).expect_err("refused");
+    let step = "switch to the write-ahead log";
+    assert_eq!(
+        failed,
+        OpenError::Failed { step, code: 531 },
+        "the refused commit of the switch fails create at the switch"
+    );
+    assert_eq!(
+        commits.load(Ordering::Relaxed),
+        1,
+        "the switch's commit was the one commit: the layout's transaction never ran"
+    );
+    assert_eq!(header(&dir), (0, 0, 0), "the file holds no layout");
+    let refused = IntakeSpool::open(&dir).expect_err("open refuses what create left");
+    assert_eq!(
+        refused,
+        OpenError::ApplicationId { found: 0 },
+        "the incomplete spool is refused"
+    );
+    case.remove();
+}
+
+#[test]
+fn create_syncs_the_directory_and_its_parent_between_the_log_switch_and_the_layout_commit() {
+    let mut case = case("sync-order");
+    let dir = unlaid(&mut case);
+    let mut connection = connect(&dir.join(FILE_NAME)).expect("connect");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let commits = Arc::clone(&events);
+    connection
+        .commit_hook(Some(move || {
+            let mut events = commits.lock().expect("the events");
+            events.push("a commit".to_owned());
+            false
+        }))
+        .expect("install the commit hook");
+    let (spool_dir, parent) = (dir.clone(), case.path().to_path_buf());
+    let syncs = Arc::clone(&events);
+    let sync = move |path: &Path, step: &'static str| {
+        let place = match path {
+            path if path == spool_dir => "the directory",
+            path if path == parent => "its parent",
+            _ => "another path",
+        };
+        let mut events = syncs.lock().expect("the events");
+        events.push(format!("{step}, at {place}"));
+        super::sync_dir(path, step)
+    };
+    let base = i64::try_from(BASE).expect("fits");
+    let handle = IntakeSpool::lay(connection, &dir, base, sync).expect("lay the spool");
+    assert_eq!(
+        *events.lock().expect("the events"),
+        [
+            "a commit",
+            "sync the spool directory, at the directory",
+            "sync the spool directory's parent, at its parent",
+            "a commit",
+            "sync the spool directory, at the directory",
+        ],
+        "the switch commits, the directory and its parent are synced, the layout commits, the directory is synced"
+    );
+    assert_eq!(
+        (
+            header(&dir),
+            handle.append(&source("producer"), &arrival("a"))
+        ),
+        ((0x546F_6449, 1, 4), Ok(at(BASE + 1))),
+        "the laid spool holds the layout and takes an append"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_commit() {
+    let base = i64::try_from(BASE).expect("fits");
+    for failing in 0..3 {
+        let mut case = case("sync-fails");
+        let dir = unlaid(&mut case);
+        let connection = connect(&dir.join(FILE_NAME)).expect("connect");
+        let calls = AtomicU64::new(0);
+        let sync = |path: &Path, step: &'static str| {
+            if calls.fetch_add(1, Ordering::Relaxed) == failing {
+                return Err(OpenError::Failed { step, code: 5 });
+            }
+            super::sync_dir(path, step)
+        };
+        let failed = IntakeSpool::lay(connection, &dir, base, sync).expect_err("the sync fails");
+        let step = [super::DIR_SYNC, super::PARENT_SYNC, super::DIR_SYNC][failing as usize];
+        assert_eq!(
+            (failed, calls.load(Ordering::Relaxed)),
+            (OpenError::Failed { step, code: 5 }, failing + 1),
+            "create stops at the sync that failed"
+        );
+        let opened = IntakeSpool::open(&dir);
+        if failing < 2 {
+            assert_eq!(
+                (opened.expect_err("refused"), header(&dir)),
+                (OpenError::ApplicationId { found: 0 }, (0, 0, 0)),
+                "a sync that fails ahead of the layout leaves a spool that open refuses"
+            );
+        } else {
+            let handle = opened.expect("the layout committed, so open takes the spool");
+            assert_eq!(handle.last(&source("idle")), Ok(at(BASE)), "B stands");
+        }
+        case.remove();
+    }
+}
+
+#[test]
+fn a_refused_adopt_cleans_a_log_only_where_it_is_marked_fresh_and_reads_absent_or_empty() {
+    let mut case = case("refusal-cleanup");
+    // Each row: the path `adopt` is handed as the fresh file, and whether the log and its index stay.
+    let rows: [(&str, Option<&str>, bool); 4] = [
+        ("unmarked", None, true),
+        ("empty-log", Some("spool.db"), false),
+        ("absent-log", Some("elsewhere.db"), false),
+        ("unreadable-log", Some("spool.db/under"), true),
+    ];
+    for (name, fresh, stays) in rows {
+        let dir = case.spool(name);
+        drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
+        other(&dir, Duration::from_secs(5))
+            .execute_batch("PRAGMA application_id = 7")
+            .expect("make the file foreign");
+        let path = dir.join(FILE_NAME);
+        let sidecars = || {
+            let stands = |suffix| !super::absent(&super::sidecar(&path, suffix));
+            (stands("-wal"), stands("-shm"))
+        };
+        assert_eq!(
+            sidecars(),
+            (false, false),
+            "{name}: the file is closed clean"
+        );
+        let fresh = fresh.map(|name| dir.join(name));
+        let refused = IntakeSpool::adopt(connect(&path).expect("connect"), fresh.as_deref());
+        assert_eq!(
+            refused.expect_err("refused"),
+            OpenError::ApplicationId { found: 7 },
+            "{name}: the foreign file is refused"
+        );
+        assert_eq!(
+            sidecars(),
+            (stays, stays),
+            "{name}: the log and its index after the refusal"
+        );
+    }
+    case.remove();
+}
+
+#[test]
+fn the_engine_loads_no_stored_row_past_the_row_limit() {
+    let mut case = case("row-limit");
+    let (dir, created) = spool(&mut case);
+    let (over, under) = (source("over"), source("under"));
+    for name in [&over, &under] {
+        created.append(name, &arrival("a")).expect("append");
+    }
+    let opened = IntakeSpool::open(&dir).expect("open");
+    for handle in [&created, &opened] {
+        let slot = handle.lock();
+        let connection = slot.as_ref().expect("a live connection");
+        assert_eq!(
+            connection.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH),
+            Ok(4_194_304),
+            "a connection the crate opens loads no row past 4 MiB"
+        );
+    }
+    let limit = i64::from(super::ROW_LIMIT);
+    drop(opened);
+    drop(created);
+    let edit = other(&dir, Duration::from_secs(5));
+    for (name, len) in [(&over, limit + 1), (&under, limit - 4_096)] {
+        edit.execute(
+            "UPDATE delivery SET payload = zeroblob(?2) WHERE source = ?1",
+            params![name.as_str().as_bytes(), len],
+        )
+        .expect("lengthen the payload");
+    }
+    drop(edit);
+    let handle = IntakeSpool::open(&dir).expect("open");
+    let refused = handle
+        .read(&over, Position::START, 1)
+        .expect_err("the row is past the limit");
+    assert_eq!(
+        (refused.kind(), refused.detail()),
+        (
+            PortErrorKind::Unavailable,
+            "read the deliveries failed with code 18"
+        ),
+        "the engine refuses the row by its length before it loads it"
+    );
+    assert!(
+        handle.lock().is_none(),
+        "the engine's error closes the handle"
+    );
+    let handle = IntakeSpool::open(&dir).expect("open");
+    let damaged = handle
+        .read(&under, Position::START, 1)
+        .expect_err("the payload is past its bound");
+    assert_eq!(
+        (damaged.kind(), damaged.detail()),
+        (
+            PortErrorKind::Unavailable,
+            "the source's stored deliveries are damaged"
+        ),
+        "a row under the limit is loaded and answered as damage by its payload's bound"
+    );
+    case.remove();
+}

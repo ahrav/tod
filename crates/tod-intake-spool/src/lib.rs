@@ -18,6 +18,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -36,6 +37,9 @@ pub const FILE_NAME: &str = "spool.db";
 pub const MAX_SUBJECTS: usize = 65_280;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+/// The engine loads no row longer than `ROW_LIMIT` bytes on a connection the crate opens. A row that `append`
+/// stores stays under 2,097,152 bytes: the two size bounds, the texts, the ids and the row's header.
+const ROW_LIMIT: i32 = 1 << 22;
 const FULL: i64 = 2;
 const BASE_SHIFT: u32 = 20;
 const NOW_LIMIT: u64 = 1 << 43;
@@ -48,6 +52,7 @@ const WRITE: &str = "begin the write";
 const COMMIT: &str = "commit the write";
 const RESOLVE: &str = "resolve the spool path";
 const DIR_SYNC: &str = "sync the spool directory";
+const PARENT_SYNC: &str = "sync the spool directory's parent";
 const HOLD_STEP: &str = "hold the close checkpoint";
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -119,8 +124,6 @@ impl IntakeSpool {
     /// rejects the incomplete spool; after that commit `open` accepts it, and producers may have appended to
     /// it. The operator removes the directory only where `open` rejects it and no producer has had its path.
     pub fn create(dir: &Path, now: Timestamp) -> Result<Self, OpenError> {
-        const WAL: &str = "switch to the write-ahead log";
-        const LAYOUT: &str = "write the first layout";
         let millis = now.as_millis();
         if millis == 0 || millis >= NOW_LIMIT {
             return Err(OpenError::NowOutOfRange);
@@ -147,7 +150,22 @@ impl IntakeSpool {
         file.sync_all()
             .map_err(OpenError::io("sync the spool file"))?;
         drop(file);
-        let connection = connect(&path)?;
+        let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
+        Self::lay(connect(&path)?, dir, base, sync_dir)
+    }
+
+    /// `lay` runs `create`'s steps on the engine's connection to the empty file: `synchronous=FULL`, the switch
+    /// to the write-ahead log, a sync of `dir` and of its parent through `sync`, the layout transaction, a last
+    /// sync of `dir`, and `adopt`. It keeps the connection's hooks and takes `sync` as an argument, so the unit
+    /// tests reach a refused commit of the switch and the order of the syncs around the layout's commit.
+    fn lay(
+        connection: Connection,
+        dir: &Path,
+        base: i64,
+        sync: impl Fn(&Path, &'static str) -> Result<(), OpenError>,
+    ) -> Result<Self, OpenError> {
+        const WAL: &str = "switch to the write-ahead log";
+        const LAYOUT: &str = "write the first layout";
         full(&connection)?;
         let mode: String = connection
             .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -156,14 +174,10 @@ impl IntakeSpool {
             return Err(OpenError::Failed { step: WAL, code: 0 });
         }
         // The directory's sync also covers the engine's unlink of the journal that the switch to the log used.
-        sync_dir(dir, DIR_SYNC)?;
-        sync_dir(
-            dir.parent().unwrap_or(dir),
-            "sync the spool directory's parent",
-        )?;
-        let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
+        sync(dir, DIR_SYNC)?;
+        sync(dir.parent().unwrap_or(dir), PARENT_SYNC)?;
         write_layout(&connection, base).map_err(OpenError::engine(LAYOUT))?;
-        sync_dir(dir, DIR_SYNC)?;
+        sync(dir, DIR_SYNC)?;
         Self::adopt(connection, None)
     }
 
@@ -530,7 +544,7 @@ fn position(stored: i64) -> Result<Position, Fault> {
 }
 
 /// `connect` opens an existing file read-write, never creating it and following no link, and sets the busy
-/// timeout.
+/// timeout and the row length limit.
 fn connect(path: &Path) -> Result<Connection, OpenError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -541,6 +555,9 @@ fn connect(path: &Path) -> Result<Connection, OpenError> {
     connection
         .busy_timeout(BUSY_TIMEOUT)
         .map_err(OpenError::engine("set the busy timeout"))?;
+    connection
+        .set_limit(Limit::SQLITE_LIMIT_LENGTH, ROW_LIMIT)
+        .map_err(OpenError::engine("set the row length limit"))?;
     Ok(connection)
 }
 

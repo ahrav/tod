@@ -2821,6 +2821,25 @@ handle closed and nothing written. Before this entry a `read` or an `ack` compar
 below 1 and answered `Refused`, which told the kernel that its cursor stood past the spool, and an `append`
 stored a delivery that no `read` could return. A planted-defect run of the crate's tests found the difference.
 
+### The engine loads no stored row past 4,194,304 bytes
+
+Every connection the crate opens sets the engine's length limit to 4,194,304 bytes. A row that `append` stores
+stays under 2,097,152 bytes, so the limit refuses no row of the spool's own. A stored row past the limit, which
+only another program can write, fails the read with the engine's code 18 before the engine loads it: the read
+answers `Unavailable` and the handle closes, as for any engine error. A row under the limit and past a bound of
+`append` is loaded and answered as damage. Before this entry the engine loaded a stored cell of any length up
+to its own default of 1,000,000,000 bytes before `read` checked it. The limit is `rusqlite`'s `limits` feature,
+which adds no crate.
+
+### `create`'s engine steps stand in a private function
+
+`lay` holds `create`'s steps from `synchronous=FULL` to the constructor and takes the connection and the sync
+function as arguments. The unit tests hand it a connection whose commit hook refuses the commit of the switch
+to the write-ahead log, and a sync function that records its calls or fails one: they hold the order of the
+two directory syncs between the switch and the layout's commit, the last directory sync after it, and that a
+failed step ahead of the layout's commit leaves a spool that `open` refuses. The sync of the empty file before
+the engine opens it stays in `create` and has no test.
+
 ### `append`'s bounds are the kernel's
 
 An arrival's payload is at most 1,048,576 bytes, the core's body bound, and it names at most 65,280 subjects,

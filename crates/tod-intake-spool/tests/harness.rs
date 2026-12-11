@@ -131,6 +131,15 @@ fn a_draw_covers_its_range_with_both_ends() {
         );
     }
     assert_eq!(draws.count(4, 4), 4, "a count of one value");
+    let (mut counted, mut plain) = (Draws::new(11), Draws::new(11));
+    for _ in 0..8 {
+        let expected = usize::try_from(plain.within(0, usize::MAX as u64)).expect("fits");
+        assert_eq!(
+            counted.count(0, usize::MAX),
+            expected,
+            "a count over every usize is the draw over that range"
+        );
+    }
 }
 
 #[test]
