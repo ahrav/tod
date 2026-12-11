@@ -679,7 +679,10 @@ fn open_refuses_a_write_protected_store_file() {
     let path = dir.join(FILE_NAME);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("set 0400");
     if fs::OpenOptions::new().write(true).open(&path).is_ok() {
-        eprintln!("the process writes a 0400 file; the test asserts no refusal");
+        // The process writes a 0400 file, so the engine opens it for writing and the store opens.
+        let store = SqliteStore::open(&dir, clock()).expect("a 0400 file that the process writes");
+        store.now().expect("a reading of the opened store");
+        drop(store);
     } else {
         let before = listing(&dir);
         let refusal = SqliteStore::open(&dir, clock()).expect_err("a write-protected file");
@@ -1248,9 +1251,10 @@ fn open_names_the_step_where_a_path_cannot_be_read() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
     }
     if reads_through {
-        eprintln!(
-            "the process reads through a directory without the search bit; the test asserts no refusal"
-        );
+        // The process reads through a directory without the search bit, so each store opens.
+        for (opened, step) in refusals {
+            assert_eq!(opened, Ok(()), "the process reads through: {step}");
+        }
     } else {
         for (refusal, step) in refusals {
             assert_eq!(
