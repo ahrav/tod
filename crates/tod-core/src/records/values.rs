@@ -1,5 +1,20 @@
 //! Time, money, versions, fencing and positions.
 
+use std::fmt;
+
+/// Why a rising counter's conversion refused a number: it lies below the counter's initial value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CounterError;
+
+impl fmt::Display for CounterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the number is below the counter's initial value")
+    }
+}
+
+impl std::error::Error for CounterError {}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A point in time: milliseconds since the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(u64);
@@ -18,6 +33,7 @@ impl Timestamp {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// An amount of money: a whole count of billionths of a dollar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cost(u64);
@@ -36,6 +52,7 @@ impl Cost {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A spend cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Budget {
@@ -58,6 +75,8 @@ impl Budget {
 
 macro_rules! rising_counter {
     ($($(#[$doc:meta])* $name:ident starts at $initial:literal;)+) => {$(
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = "u64")]
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(u64);
@@ -92,6 +111,16 @@ macro_rules! rising_counter {
                 }
             }
         }
+
+        /// The conversion a decode runs: it accepts what `new` accepts and refuses a number below the initial
+        /// value with `CounterError`.
+        impl TryFrom<u64> for $name {
+            type Error = CounterError;
+
+            fn try_from(value: u64) -> Result<Self, CounterError> {
+                Self::new(value).ok_or(CounterError)
+            }
+        }
     )+};
 }
 
@@ -104,6 +133,7 @@ rising_counter! {
     SchemaVersion starts at 1;
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A place in a source's sequence of deliveries. The source's adapter gives it meaning and numbers its
 /// deliveries from 1; the kernel only orders and stores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
