@@ -232,9 +232,14 @@ fn a_held_write_lock_is_unavailable_and_the_handle_goes_on() {
     let lock = other(&dir, Duration::from_secs(5));
     lock.execute_batch("BEGIN IMMEDIATE")
         .expect("hold the write lock");
-    assert!(
-        unavailable(handle.append(&name, &arrival("a"))),
-        "a held lock is unavailable"
+    let held = handle.append(&name, &arrival("a")).expect_err("held");
+    assert_eq!(
+        (held.kind(), held.detail()),
+        (
+            PortErrorKind::Unavailable,
+            "begin the write failed with code 5"
+        ),
+        "a held lock is unavailable, by its step and the engine's code"
     );
     lock.execute_batch("COMMIT").expect("release the lock");
     assert_eq!(
@@ -291,10 +296,16 @@ fn a_refused_commit_is_outcome_unknown_and_the_handle_closes() {
         .expect("a live connection")
         .commit_hook(Some(move || once.swap(false, Ordering::Relaxed)))
         .expect("install the commit hook");
-    let answer = handle.append(&name, &arrival("refused"));
+    let answer = handle
+        .append(&name, &arrival("refused"))
+        .expect_err("refused");
     assert_eq!(
-        answer.expect_err("refused").kind(),
-        PortErrorKind::OutcomeUnknown
+        (answer.kind(), answer.detail()),
+        (
+            PortErrorKind::OutcomeUnknown,
+            "commit the write failed with code 531"
+        ),
+        "the commit's error names its step and the engine's code"
     );
     assert!(
         !refuse.load(Ordering::Relaxed),
@@ -477,9 +488,12 @@ fn a_busy_lock_keeps_the_handle_and_another_engine_error_closes_it() {
     let mut slot = handle.lock();
     let answer = Fault::Engine(super::RANGE, busy).settle(&mut slot);
     assert_eq!(
-        answer.kind(),
-        PortErrorKind::Unavailable,
-        "a busy read is unavailable"
+        (answer.kind(), answer.detail()),
+        (
+            PortErrorKind::Unavailable,
+            "read the source's positions failed with code 5"
+        ),
+        "a busy read is unavailable, by its step and the engine's code"
     );
     assert!(slot.is_some(), "a busy lock keeps the handle");
     let other_error = slot
@@ -494,9 +508,12 @@ fn a_busy_lock_keeps_the_handle_and_another_engine_error_closes_it() {
     );
     let answer = Fault::Engine(super::RANGE, other_error).settle(&mut slot);
     assert_eq!(
-        answer.kind(),
-        PortErrorKind::Unavailable,
-        "another engine error is unavailable"
+        (answer.kind(), answer.detail()),
+        (
+            PortErrorKind::Unavailable,
+            "read the source's positions failed with code 1"
+        ),
+        "another engine error is unavailable, by its step and the engine's code alone"
     );
     assert!(slot.is_none(), "another engine error closes the handle");
     drop(slot);
@@ -524,9 +541,10 @@ fn append_answers_in_its_order() {
     lock.execute_batch("BEGIN IMMEDIATE")
         .expect("hold the write lock");
     let answer = handle.append(&name, &big).expect_err("refused");
+    let long = "the payload is longer than 1,048,576 bytes";
     assert_eq!(
-        answer.kind(),
-        PortErrorKind::Refused,
+        (answer.kind(), answer.detail()),
+        (PortErrorKind::Refused, long),
         "the size refusal precedes the lock"
     );
     let subject = SubjectId::mint(Timestamp::from_millis(NOW), 7).expect("a subject");
@@ -538,9 +556,24 @@ fn append_answers_in_its_order() {
     );
     let answer = handle.append(&name, &many).expect_err("refused");
     assert_eq!(
-        answer.kind(),
-        PortErrorKind::Refused,
+        (answer.kind(), answer.detail()),
+        (
+            PortErrorKind::Refused,
+            "the arrival names more than 65,280 subjects"
+        ),
         "the subject refusal precedes the lock"
+    );
+    let both = Arrival::new(
+        many.key().clone(),
+        many.kind().clone(),
+        many.subjects().to_vec(),
+        big.payload().to_vec(),
+    );
+    let answer = handle.append(&name, &both).expect_err("refused");
+    assert_eq!(
+        (answer.kind(), answer.detail()),
+        (PortErrorKind::Refused, long),
+        "the payload's bound is checked before the subjects'"
     );
     lock.execute_batch("COMMIT").expect("release the lock");
     *handle.lock() = None;
@@ -704,7 +737,14 @@ fn a_refused_ack_commit_is_outcome_unknown_and_releases_nothing() {
         .commit_hook(Some(move || once.swap(false, Ordering::Relaxed)))
         .expect("install the commit hook");
     let answer = handle.ack(&name, at(BASE + 1)).expect_err("refused");
-    assert_eq!(answer.kind(), PortErrorKind::OutcomeUnknown);
+    assert_eq!(
+        (answer.kind(), answer.detail()),
+        (
+            PortErrorKind::OutcomeUnknown,
+            "commit the write failed with code 531"
+        ),
+        "the commit's error names its step and the engine's code"
+    );
     assert!(
         !refuse.load(Ordering::Relaxed),
         "the hook refused the ack's commit"
@@ -1203,5 +1243,158 @@ fn a_handles_close_folds_its_log_into_the_file() {
         "the folded file holds both deliveries"
     );
     drop(reopened);
+    case.remove();
+}
+
+/// A file's base table and source table without the layout's CHECK constraints, as another program could
+/// leave them: the constraints keep a base and a position above 0, so the crate's own checks of the two are
+/// reached through such a file alone.
+fn unchecked(dir: &Path) -> Connection {
+    let edit = other(dir, Duration::from_secs(5));
+    edit.execute_batch(
+        "DROP TABLE base; DROP TABLE source;
+         CREATE TABLE base (id INTEGER PRIMARY KEY, position INTEGER NOT NULL) STRICT;
+         CREATE TABLE source (name BLOB NOT NULL PRIMARY KEY, last INTEGER NOT NULL, acked INTEGER NOT NULL)
+           STRICT, WITHOUT ROWID;",
+    )
+    .expect("replace the two tables");
+    edit
+}
+
+#[test]
+fn open_refuses_a_base_below_the_first_one_create_writes() {
+    let mut case = case("base-below");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let edit = unchecked(&dir);
+    edit.execute("INSERT INTO base (id, position) VALUES (1, 0)", [])
+        .expect("store a base");
+    for base in [
+        0_i64,
+        -(1 << 20),
+        -(1 << 40),
+        (1 << 20) + 1,
+        1 << 19,
+        1 << 20,
+    ] {
+        edit.execute("UPDATE base SET position = ?1", [base])
+            .expect("store the base");
+        let opened = IntakeSpool::open(&dir);
+        if base == 1 << 20 {
+            let handle = opened.expect("the first base create writes opens");
+            assert_eq!(handle.last(&source("idle")), Ok(at(1 << 20)), "B is 2^20");
+        } else {
+            let step = super::CHECK;
+            assert_eq!(
+                opened.expect_err("refused"),
+                OpenError::Failed { step, code: 0 },
+                "a base of {base} is refused by the general reason"
+            );
+        }
+    }
+    drop(edit);
+    case.remove();
+}
+
+#[test]
+fn a_source_row_that_breaks_the_layouts_rule_is_damage_in_every_call() {
+    let mut case = case("position-below");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let edit = unchecked(&dir);
+    let base = i64::try_from(BASE).expect("fits");
+    edit.execute("INSERT INTO base (id, position) VALUES (1, ?1)", [base])
+        .expect("store the base");
+    let rows = [
+        ("zero", 0, 0),
+        ("negative", -5, -5),
+        ("minus-one", -1, -1),
+        ("crossed", base + 1, base + 2),
+        ("acked-zero", base + 1, 0),
+    ];
+    for (name, last, acked) in rows {
+        edit.execute(
+            "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)",
+            params![name.as_bytes(), last, acked],
+        )
+        .expect("store a source's positions");
+    }
+    type Call = fn(&IntakeSpool, &SourceId) -> bool;
+    let calls: [(&str, Call); 5] = [
+        ("last", |handle, name| unavailable(handle.last(name))),
+        ("acked", |handle, name| unavailable(handle.acked(name))),
+        ("a read from the start", |handle, name| {
+            unavailable(handle.read(name, Position::START, 4))
+        }),
+        ("a read after B", |handle, name| {
+            unavailable(handle.read(name, at(BASE), 4))
+        }),
+        ("an ack", |handle, name| {
+            unavailable(handle.ack(name, at(BASE + 1)))
+        }),
+    ];
+    for (name, _, _) in rows {
+        for (what, call) in calls {
+            let handle = IntakeSpool::open(&dir).expect("open");
+            assert!(
+                call(&handle, &source(name)),
+                "{what} of the source {name} answers damage"
+            );
+            assert!(
+                handle.lock().is_none(),
+                "{what} of the source {name} closes the handle"
+            );
+        }
+    }
+    // An append reads no positions first: it raises the stored last position and checks the raised row.
+    for (name, _, _) in rows {
+        let handle = IntakeSpool::open(&dir).expect("open");
+        assert!(
+            unavailable(handle.append(&source(name), &arrival("a"))),
+            "an append to the source {name} answers damage"
+        );
+        assert!(handle.lock().is_none(), "the append closes the handle");
+    }
+    let stored: Vec<(Vec<u8>, i64, i64)> = edit
+        .prepare("SELECT name, last, acked FROM source ORDER BY last, acked")
+        .expect("prepare")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("read the rows");
+    let mut expected: Vec<_> = rows
+        .iter()
+        .map(|(name, last, acked)| (name.as_bytes().to_vec(), *last, *acked))
+        .collect();
+    expected.sort_by_key(|(_, last, acked)| (*last, *acked));
+    let deliveries: i64 = edit
+        .query_row("SELECT count(*) FROM delivery", [], |row| row.get(0))
+        .expect("count");
+    assert_eq!(
+        (stored, deliveries),
+        (expected, 0),
+        "no call changed a damaged row or stored a delivery"
+    );
+    drop(edit);
+    case.remove();
+}
+
+#[test]
+fn a_failed_open_names_its_step_and_the_engines_code() {
+    let mut case = case("failed-open");
+    let dir = case.spool("spool");
+    std::fs::create_dir(&dir).expect("make the directory");
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .expect("set 0700");
+    let path = dir.join(FILE_NAME);
+    std::fs::write(&path, [0x5a; 4096]).expect("write a file that is no database");
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("set 0600");
+    let step = super::SYNCHRONOUS;
+    assert_eq!(
+        IntakeSpool::open(&dir).expect_err("refused"),
+        OpenError::Failed { step, code: 26 },
+        "the engine's not-a-database code stands in the error"
+    );
     case.remove();
 }

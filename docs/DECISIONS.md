@@ -2812,6 +2812,15 @@ can wait its whole busy timeout and answer `Unavailable`; the kernel's next chun
 one handle run one at a time behind its mutex, and the busy timeout bounds each call's wait for the engine's
 lock alone, so each producer thread takes a handle of its own.
 
+### A source row that breaks the layout's rule is damage in every call
+
+The layout keeps each source's row at `1 <= acked <= last`. A file that another program altered can hold a row
+outside that rule. `last`, `acked`, `read` and `ack` check the row they read, and `append` checks the row it
+raised before it inserts, so each of the five calls answers such a row as damage: `Unavailable`, with the
+handle closed and nothing written. Before this entry a `read` or an `ack` compared its position with a `last`
+below 1 and answered `Refused`, which told the kernel that its cursor stood past the spool, and an `append`
+stored a delivery that no `read` could return. A planted-defect run of the crate's tests found the difference.
+
 ### `append`'s bounds are the kernel's
 
 An arrival's payload is at most 1,048,576 bytes, the core's body bound, and it names at most 65,280 subjects,
@@ -2843,6 +2852,18 @@ by path for the hand-over's kill case. In the spool crate the one kill site is t
 Cargo sets `CARGO_TARGET_TMPDIR` for integration tests alone. The umask case stands in `tests/umask.rs`, apart
 from the graded filters, because it needs a child process told its role and the crate's `src/` reads no
 environment variable.
+
+A unit test places a peer's commit between two statements of one call through an authorizer on the
+connection it hands to the private constructor: the engine runs the authorizer as it prepares each statement.
+The cases for `read`'s one snapshot and for `ack`'s second read under its write lock use it. With the
+write-ahead log a reader waits for no lock, so the case for a busy lock in a read moves its file to a rollback
+journal, where a writer's exclusive lock stops a read. The cases for a base and a source row outside the
+layout's rules replace the two tables with ones that carry no CHECK constraint. `tests/relative.rs` creates
+and opens a spool by the one-name relative path `file:spool` from a child that sets its own working
+directory, since a test process shares its working directory among its threads. `tests/harness.rs` holds the
+harness's own rules: a `TOD_SEED` that does not parse fails a case, the draws of a seed are pinned to
+SplitMix64's published values so a recorded seed replays its plan, and a draw reaches both ends of its range.
+Both files stand apart from the graded filters.
 
 ## Measures
 

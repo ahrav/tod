@@ -252,17 +252,21 @@ impl IntakeSpool {
             let write = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
                 .map_err(Fault::engine(WRITE))?;
             let name = source.as_str().as_bytes();
-            let last: i64 = write
+            let (last, acked): (i64, i64) = write
                 .query_row(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2 + 1, ?2)
                      ON CONFLICT (name) DO UPDATE SET last = last + 1
-                     WHERE last < 9223372036854775807 RETURNING last",
+                     WHERE last < 9223372036854775807 RETURNING last, acked",
                     params![name, self.base],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(Fault::engine(RAISE))?
                 .ok_or(Fault::Refused("the source's last position is 2^63 - 1"))?;
+            // The raised row keeps the layout's rule for it, as `range` requires of a row it reads.
+            if acked < 1 || acked >= last {
+                return Err(Fault::Damage);
+            }
             write
                 .execute(
                     "INSERT INTO delivery (source, position, key, kind, subjects, payload, correlation, task)
@@ -332,17 +336,21 @@ impl IntakeSpool {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The source's `(last, acked)`, `(B, B)` for a source with no row.
+    /// The source's `(last, acked)`, `(B, B)` for a source with no row. A stored row keeps `1 <= acked <= last`,
+    /// the layout's rule for it; any other row is damage.
     fn range(&self, connection: &Connection, source: &SourceId) -> Result<(i64, i64), Fault> {
-        connection
+        let stored = connection
             .query_row(
                 "SELECT last, acked FROM source WHERE name = ?1",
                 [source.as_str().as_bytes()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()
-            .map(|row| row.unwrap_or((self.base, self.base)))
-            .map_err(Fault::engine(RANGE))
+            .map_err(Fault::engine(RANGE))?;
+        match stored {
+            Some((last, acked)) if acked < 1 || acked > last => Err(Fault::Damage),
+            row => Ok(row.unwrap_or((self.base, self.base))),
+        }
     }
 }
 

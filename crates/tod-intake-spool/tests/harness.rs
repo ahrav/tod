@@ -1,11 +1,18 @@
-//! The kill harness's own rules: the seed reader fails a case on a value that does not parse, and the draws
-//! of a seed are the same in every process, so a recorded seed replays its plan.
+//! The rules of the kill harness and of the scratch module themselves: the seed reader fails a case on a value
+//! that does not parse, the draws of a seed are the same in every process, so a recorded seed replays its
+//! plan, a tally fails unless every planned site is checked, and a case's teardown removes by name alone.
 #[path = "support/kill.rs"]
 mod kill;
+#[path = "support/scratch.rs"]
+mod scratch;
 
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-use kill::Draws;
+use kill::{Draws, Tally};
+use scratch::Scratch;
 
 const TEST: &str = "a_seed_that_does_not_parse_fails_the_case";
 const CHILD: &str = "TOD_HARNESS_SEED_CHILD";
@@ -124,4 +131,63 @@ fn a_draw_covers_its_range_with_both_ends() {
         );
     }
     assert_eq!(draws.count(4, 4), 4, "a count of one value");
+}
+
+#[test]
+fn a_tally_fails_unless_every_planned_site_is_reached_killed_and_checked() {
+    let tally = |planned, reached, killed, checked| Tally {
+        planned,
+        reached,
+        killed,
+        checked,
+    };
+    tally(3, 3, 3, 3).close();
+    for short in [
+        tally(0, 0, 0, 0),
+        tally(3, 2, 2, 2),
+        tally(3, 3, 2, 2),
+        tally(3, 3, 3, 2),
+        tally(2, 3, 3, 3),
+    ] {
+        assert!(
+            catch_unwind(|| short.close()).is_err(),
+            "the tally {short:?} fails its case"
+        );
+    }
+}
+
+#[test]
+fn a_scratch_teardown_removes_by_name_and_fails_on_an_unrecorded_entry() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "unrecorded");
+    let root = case.path().to_path_buf();
+    for outside in [
+        root.clone(),
+        root.join(".."),
+        root.join("inner/../../sibling"),
+        root.with_file_name("sibling"),
+    ] {
+        let refused = catch_unwind(AssertUnwindSafe(|| case.file(outside.clone())));
+        assert!(
+            refused.is_err(),
+            "the case records no path outside its directory: {}",
+            outside.display()
+        );
+    }
+    let inner = case.dir(root.join("inner"));
+    fs::create_dir(&inner).expect("make a recorded directory");
+    let recorded = case.file(inner.join("recorded"));
+    fs::write(&recorded, b"recorded").expect("write a recorded file");
+    let stray = root.join("stray");
+    fs::write(&stray, b"stray").expect("write a file the case did not record");
+    let torn = catch_unwind(AssertUnwindSafe(|| case.remove()));
+    assert!(
+        torn.is_err(),
+        "the teardown fails on an entry the case did not record"
+    );
+    assert!(
+        !inner.exists() && stray.is_file() && root.is_dir(),
+        "the teardown removed the recorded entries by name and walked no directory"
+    );
+    fs::remove_file(&stray).expect("remove the stray file by name");
+    fs::remove_dir(&root).expect("remove the case's directory by name");
 }
