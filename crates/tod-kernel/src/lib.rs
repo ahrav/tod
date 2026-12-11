@@ -64,7 +64,9 @@ pub enum KernelError {
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
     /// The record's state machine rejects the requested transition, a step or a new wait or intent names a task
-    /// that is not `Running`, or a finish would leave an operation unsent.
+    /// that is not `Running`, a finish would leave an operation unsent, a step marks handled a pending
+    /// completion whose correlation id has no wait stored or among the step's waits, or a `Continue` step marks
+    /// events handled with no wait and no intent to continue them.
     IllegalTransition,
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
     /// a completion and its wait belong to different tasks.
@@ -77,8 +79,10 @@ pub enum KernelError {
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
-    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, or a
-    /// lease expiry leaves no later store time.
+    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
+    /// expiry leaves no later store time, or an operation's store version leaves too few versions for
+    /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
+    /// its state-only answers and its publish check, which come first.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,

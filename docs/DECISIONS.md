@@ -1001,11 +1001,14 @@ randomness through `Entropy`, keeps no state between calls and iterates ordered 
 `KernelError` gains the variants for failures outside the six asserted ones: `Unavailable` (a port or the store
 failed the call), `NotFound(Key)` (a record the call names is absent), `NotDue` (a timeout before the deadline by
 the store's clock), `IllegalTransition` (the state machine refuses the move, a step or a new wait or intent names
-a task that is not `Running`, or a finish would leave an operation unsent), `WrongTask` (an event a step marks handled that is not bound to the lease's task, an operation of
+a task that is not `Running`, a finish would leave an operation unsent, a step marks handled a pending completion
+whose correlation id has no wait stored or among the step's waits, or a `Continue` step marks events handled with
+no wait and no intent to continue them), `WrongTask` (an event a step marks handled that is not bound to the lease's task, an operation of
 another task, or a completion bound to another task than the wait's), `NotCorrelated` (a completion event that
 lacks the wait's correlation id), `PayloadMissing` (the blob store lacks an operation's payload), `TooLarge` (a
 commit past the transaction bound), `Contended`, `OutOfRange` (a clock past an id's time range, a fencing token at
-its largest value, or a lease expiry with no later store time) and `NotLeased` (a lease whose token matches a
+its largest value, a lease expiry with no later store time, or an operation's store version with too few versions
+left for `dispatch`'s commits, by "A send mark takes three store versions of its operation") and `NotLeased` (a lease whose token matches a
 task that no claim has granted). Minting returns `OutOfRange` on `None` and never unwraps.
 
 - **Leases.** A lease is live while the store's clock stands at or before `lease_expires_at`; another worker's
@@ -1078,9 +1081,9 @@ task that no claim has granted). Minting returns `OutOfRange` on `None` and neve
   (`ask:goal-operation-id`) adds the task's id as a fifth input of `OperationId::derive`, and `operation_id` in
   `ledger/` passes the stored task's id.
 
-- **`dispatch`** refuses an operation whose store version leaves no room for the mark and the outcome commit
-  with `OutOfRange`. It checks the publish set of the task's effective authority before any destination call: on
-  `Dispatched` it looks the write up only after that check, so a revoked grant calls the destination neither
+- **`dispatch`** refuses with `OutOfRange` an operation whose store version leaves too few versions for its
+  commits, by the budget of "A send mark takes three store versions of its operation". It checks the publish
+  set of the task's effective authority before any destination call: on `Dispatched` it looks the write up only after that check, so a revoked grant calls the destination neither
   for a lookup nor for a send. Before a denial and before a lookup, it reads the task, the operation and each
   scope of the chain again and starts the plan over where a version changed, so both rest on rows that held
   together at one instant; a grant changed after that instant is not undone. It commits the dispatch mark with a check on the task's version, the fence, a
@@ -1125,9 +1128,8 @@ it.
   reads keep arriving within `stale_after_ms` of each other, and `Stale` once the newest attempt, good or failed,
   is older than that bound. Package 8 fixes it.
 - The order of `dispatch`'s refusals beyond the contract pair (a cancelled task is refused with `TaskCancelled`
-  before the fence is consulted): then `LeaseLost` from the fence, `NotLeased`, `NotFound` for the operation,
-  `WrongTask`, the operation's state (`OutcomeUnknown` on `Unknown`), `Denied(Publish)`, and `PayloadMissing`.
-  Package 4 fixes it.
+  before the fence is consulted) stands in "A send mark takes three store versions of its operation", which
+  places `OutOfRange` in it. Package 4 fixes it.
 
 ### `commit_step` refuses two steps, by the decision panel's ruling
 
@@ -1241,6 +1243,41 @@ operation that held together at one instant, and the call commits nothing. This 
 `request_effect` uses before it returns the id of an operation past `Intended`. Without the second read, a cancel
 and a `reconcile` between the two reads let `dispatch` answer `Confirmed` although the caller never held a
 current lease while the operation stood confirmed.
+
+### A send mark takes three store versions of its operation
+
+This entry extends the bullet on `dispatch` in "The reference kernel's verb bodies" and replaces its first
+sentence, which refused every operation with fewer than two store versions left, ahead of the state match. The
+decision panel held a review finding on that budget: an outcome of `Unknown` takes the second version, and the
+receipt or the lookup that settles it needs a third, so at the version ceiling an accepted write stayed `Unknown`
+for good, against invariant 2's sentence that a late receipt settles the operation. The same check refused a
+replay of `Confirmed` or `Failed`, an `OutcomeUnknown` answer and a held write's confirmation near the ceiling,
+though none of them sends.
+
+`dispatch` budgets the versions where its commits take them:
+
+- A send mark, a first send's and a send again's alike, needs three versions left on the operation's row: one
+  for the mark, one for the outcome, and one for the receipt or the lookup that settles an `Unknown` outcome.
+  With fewer, `dispatch` returns `OutOfRange` before the mark and the send, so nothing is sent or written. At
+  three below the largest version a send is admitted; at two below it is refused.
+- The confirmation of a held write that the lookup of a send again finds takes one version; at the largest
+  version it is refused with `OutOfRange`, and nothing is sent or written.
+- A state-only answer writes nothing and takes none: `Confirmed` and `Failed` return the state and `Unknown`
+  returns `OutcomeUnknown` at every version.
+
+The budget reserves the versions of the call's own commits. A commit of another handle on the row between the
+mark and the settlement, such as a successor's send again, takes one of them; a settlement put under the largest
+version then meets `Conflict` on each attempt and the call ends in `Contended`, as the store's contract has every
+put under `Version(u64::MAX)` conflict.
+
+The order of `dispatch`'s refusals as the reference kernel has it replaces the one in "Three behaviors of the
+reference kernel's own choice": `NotFound` for the task; `TaskCancelled`, before the fence is consulted;
+`LeaseLost` from the fence, or `NotLeased` for a matching token on a task no claim granted; `NotFound` for the
+operation; `WrongTask`; on `Unknown`, `Confirmed` or `Failed` the state-only answer (`OutcomeUnknown` on
+`Unknown`), once the task's version stands across its two reads; `Denied(Publish)`; on `Dispatched` the lookup,
+whose held write is confirmed or, at the largest version, refused with `OutOfRange`; `OutOfRange` for a send with
+fewer than three versions left; and `PayloadMissing`. The commits that follow return `LeaseLost` from the mark's
+fence and `Contended` after eight plans.
 
 ## Invariant tests
 
