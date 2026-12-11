@@ -3,7 +3,15 @@ name = "tod-core"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's core, empty today; its role: record types, state machines and invariants as pure functions, with time, randomness and storage behind ports."
+description = "Tod's core: the record types and their supporting values, and the record store port with its in-memory adapter and conformance suite; later, the state machines and invariants as pure functions."
 
 [package.metadata.tod]
 layer = "core"
+
+[dependencies]
+blake3 = { version = "1.8", default-features = false }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
