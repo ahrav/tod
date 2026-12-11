@@ -3,9 +3,10 @@
 // The model follows three core files: the edge functions of crates/tod-core/src/machines.rs (opEdge,
 // waitEdge and taskEdge), the operation id of crates/tod-core/src/records/operation.rs (opId and
 // destinationKey, which leave the worker out), and the fencing token of crates/tod-core/src/records/values.rs
-// (fencePasses, the store's equality test, and the successor a grant or a cancel stores). Each action is one
-// commit of a kernel verb of the task, lease and ledger modules of the kernel crate; the record store's commit
-// check decides the versions and the fence. The fixed lines come word for word from rows model-i2, model-i3
+// (the token and its successor, which a grant or a cancel stores; fencePasses is the record store's equality
+// test of a presented token with the stored one). Each action follows one step of a kernel verb of the task,
+// lease and ledger modules of the kernel crate, a read or a commit, or one event of its environment (expire,
+// kill, send); the record store's commit check decides the versions and the fence. The fixed lines come word for word from rows model-i2, model-i3
 // and model-i6 of the enrollment's statement ledger and its statement sheets; the actions, the start state,
 // the step and the witnesses are written around them, and the decision file records each choice.
 //
@@ -116,7 +117,8 @@ action init = all {
   wk' = WORKERS.mapBy(w => startWorker(w)), hist' = initialHistory, verdict' = "Init",
 }
 
-// The operation row a worker's id names; read only behind a test that the row exists.
+// The operation row a worker's id names. It is read where the row exists: behind a test of its key, or behind a
+// flight other than idle, which only mark starts on an existing row; no action removes a row.
 def rowOf(w: str): OpRow = ops.get(me(w).id)
 
 // claim, its read: the task edge into Running, the holder's expiry and the token read, saved in the
@@ -251,12 +253,14 @@ action requestEffect(w: str): bool = all {
 // Dispatched and saves the version it gives; a send again needs an empty lookup, keeps the state and saves
 // no version. Both raise the row's version.
 def firstMark(w: str): bool = opEdge(rowOf(w).state, "Dispatched")
+def markedRow(w: str): OpRow = { state: if (firstMark(w)) "Dispatched" else rowOf(w).state, version: rowOf(w).version + 1 }
+def admittedAfterMark(w: str): int = if (firstMark(w)) markedRow(w).version else 0
 action mark(w: str): bool = all {
   oneVerb(w), leased(w), fencePasses(w), task.state != "Cancelled",
   ops.keys().contains(me(w).id), markSource(rowOf(w).state),
   firstMark(w) or not(writes.contains(destinationKey(me(w).id, w))),
-  ops' = ops.set(me(w).id, { state: if (firstMark(w)) "Dispatched" else rowOf(w).state, version: rowOf(w).version + 1 }),
-  wk' = wk.set(w, { ...me(w), flight: "marked", admitted: if (firstMark(w)) rowOf(w).version + 1 else 0 }),
+  ops' = ops.set(me(w).id, markedRow(w)),
+  wk' = wk.set(w, { ...me(w), flight: "marked", admitted: admittedAfterMark(w) }),
   hist' = { ...hist, admits: markObserved(rowOf(w).state), fenced: fenceObserved(w) }, verdict' = "Ok",
   task' = task, wait' = wait, waitV' = waitV, writes' = writes,
 }
@@ -273,23 +277,26 @@ action send(w: str, got: str): bool = all {
 
 // dispatch, the private store_outcome with the target delivery_outcome reads from the flight: an unfenced
 // put under the row's version where the operation's edge accepts the move, else the stored state stands.
+// flightTarget is the move the flight asks for (lost and dropped take the last arm); storedOutcome is the state
+// the row holds after the step, which both the put and the ghost read.
 def flightTarget(w: str): str =
   if (me(w).flight == "delivered") "Confirmed"
   else if (me(w).flight == "refused") refusedTarget(me(w).admitted, rowOf(w).version)
   else uncertainDeliveryTarget
 def outcomeApplies(w: str): bool = opEdge(rowOf(w).state, flightTarget(w))
-def outcomeState(w: str): str = if (outcomeApplies(w)) flightTarget(w) else rowOf(w).state
+def storedOutcome(w: str): str = if (outcomeApplies(w)) flightTarget(w) else rowOf(w).state
 action outcome(w: str): bool = all {
   me(w).alive, Set("delivered", "lost", "dropped", "refused").contains(me(w).flight),
-  ops' = if (outcomeApplies(w)) ops.set(me(w).id, { state: flightTarget(w), version: rowOf(w).version + 1 }) else ops,
+  ops' = if (outcomeApplies(w)) ops.set(me(w).id, { state: storedOutcome(w), version: rowOf(w).version + 1 }) else ops,
   wk' = wk.set(w, { ...me(w), flight: "idle", admitted: 0 }),
-  hist' = { ...hist, uncertain: outcomeObserved(w, rowOf(w), outcomeState(w)) },
+  hist' = { ...hist, uncertain: outcomeObserved(w, rowOf(w), storedOutcome(w)) },
   verdict' = if (outcomeApplies(w)) "Ok" else "Refused",
   task' = task, wait' = wait, waitV' = waitV, writes' = writes,
 }
 
 // reconcile and record_receipt: a lookup that finds the held write, or its receipt, confirms a Dispatched or
-// Unknown row under its version with no fence; the pick is the row's id.
+// Unknown row under its version with no fence; the pick is the row's id. The source states are the sheet's,
+// and the edge test is decision 8's rule that an edge guards every move.
 def confirmable(i: OpId): bool = and {
   ops.keys().contains(i), Set("Dispatched", "Unknown").contains(ops.get(i).state), writes.contains(i),
   opEdge(ops.get(i).state, "Confirmed"),
@@ -307,7 +314,9 @@ action recordReceipt(i: OpId): bool = all {
 }
 
 // The step: nineteen direct alternatives, each with its own picks. w is a worker, early the pending
-// completion at registration, pick a settlement's target, got a send's answer, i an operation row's id.
+// completion at registration, pick a settlement's target, got a send's answer, i an operation row's id,
+// drawn from the ids the two workers derive.
+val actionIds = WORKERS.map(v => opId(LOGICAL_ACTION, v))
 action step = any {
   nondet w = WORKERS.oneOf() claimRead(w),
   nondet w = WORKERS.oneOf() claimCommit(w),
@@ -326,12 +335,13 @@ action step = any {
   nondet w = WORKERS.oneOf() mark(w),
   nondet w = WORKERS.oneOf() nondet got = Set("delivered", "lost", "dropped", "refused").oneOf() send(w, got),
   nondet w = WORKERS.oneOf() outcome(w),
-  nondet i = WORKERS.map(v => opId(LOGICAL_ACTION, v)).oneOf() reconcile(i),
-  nondet i = WORKERS.map(v => opId(LOGICAL_ACTION, v)).oneOf() recordReceipt(i),
+  nondet i = actionIds.oneOf() reconcile(i),
+  nondet i = actionIds.oneOf() recordReceipt(i),
 }
 
-// Witnesses of the three sheets. Each is false at the start; the checker shows each on its negation, and a
-// directed run of module main shows the takeover behind oneRow.
+// Witnesses of the three sheets. Each is false at the start; the checker shows each on its negation, and the
+// directed runs of module main show the takeover behind oneRow, the settle race and a superseded refusal's
+// outcome.
 // model-i2: an Unknown row; a send again after a lookup that misses; a receipt after a cancel; a first
 // refusal on its own version; a refusal of a superseded mark before the other delivery lands; a live idle
 // holder before an Unknown row with an empty lookup; the takeover behind oneRow.
@@ -350,9 +360,11 @@ val wFirstCancelled = hist.first == "Cancelled" and wait == "Cancelled"
 val wResettled = hist.resettled
 val wSettleRace = verdict == "SettleConflict" and waitV == 2 and hist.first == wait and wait != "Cancelled" and task.state == "Running" and task.token == 1 and not(task.expired) and ops.keys() == Set()
 // model-i6: a takeover after the holder's kill; a stale holder refused; an applied fenced put; the claim
-// race; a second grant to the same worker.
+// race; a second grant to the same worker. In wStaleRefused the refused holder is passed by a takeover. In
+// wRegrant no holder was refused, so a worker holds a nonzero token only after its own grant (kill keeps the
+// token and only staleCommit drops one): the other worker's zero shows one worker took both grants.
 val wTakeoverAfterKill = hist.killedHolder > 0 and WORKERS.exists(w => me(w).alive and task.holder == w and me(w).held == task.token and me(w).held > hist.killedHolder)
-val wStaleRefused = hist.refused
+val wStaleRefused = hist.refused and task.state == "Running" and hist.grants == Set((0, 1), (1, 2))
 val wFencedPut = hist.fenced.exists(pair => pair._1 > 0 and pair._1 == pair._2)
 val wClaimRace = verdict == "ClaimConflict" and task.state == "Running" and task.token == 1 and not(task.expired) and hist.grants == Set((0, 1)) and hist.fenced == Set() and WORKERS.forall(w => me(w).alive and me(w).p.phase == "idle") and WORKERS.exists(w => me(w).held == 0)
 val wRegrant = not(hist.refused) and hist.grants == Set((0, 1), (1, 2)) and WORKERS.exists(w => task.holder == w and me(w).held == 2 and WORKERS.forall(v => v == w or me(v).held == 0))
@@ -385,5 +397,17 @@ run settleRaceEqualPicksTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", false))
   .then(settleRead("w1", "Completed")).then(settleRead("w2", "Completed"))
   .then(settleCommit("w1")).then(settleCommit("w2"))
-  .expect(not(hist.appliedTwice) and waitV == 2)
+  .expect(not(hist.appliedTwice) and waitV == 2 and verdict == "SettleConflict" and wait == "Completed" and hist.first == "Completed")
+
+// Directed run 3, the claim race, is not written: the checker's trace for wClaimRace is the two readers'
+// schedule.
+
+// The superseded refusal's outcome: w1's first send is refused after w2's send again raised the row's version,
+// and w1's outcome stores Unknown before w2's delivery lands. It continues the checker's trace for
+// wSupersededRefusal by the outcome, which that witness's state leaves next.
+run supersededRefusalTest = init
+  .then(claimRead("w1")).then(claimCommit("w1")).then(expire).then(requestEffect("w1"))
+  .then(claimRead("w2")).then(mark("w1")).then(claimCommit("w2")).then(mark("w2")).then(send("w1", "refused"))
+  .then(outcome("w1"))
+  .expect(ops.get(opId(LOGICAL_ACTION, "w1")).state == "Unknown" and writes == Set() and me("w2").flight == "marked" and hist.uncertain == Set("Unknown"))
 }
