@@ -1183,8 +1183,9 @@ provider's own marker.
   part's refusal still comes first and the length refusal states the whole sum, and it holds no more of their
   bytes. It hashes each part as it joins them within `total_len`, so the whole hash is judged whether or not the
   bytes are held. It reserves nothing before the first read. It keeps the reader's buffer of the first nonempty
-  part as the prompt's and then reserves, fallibly, room beside it for exactly the rest of `total_len` and room
-  for every breakpoint's offset, writing offset zero for each breakpoint ahead of that part; where every part is
+  part as the prompt's and then reserves, fallibly, room for every breakpoint's offset, writing offset zero for
+  each breakpoint ahead of that part, and then room beside the part for exactly the rest of `total_len`, so the
+  offsets are live while the buffer grows and a growth that cannot fit beside them is refused; where every part is
   empty it reserves the offsets' room after the last read. So no request for the prompt's bytes or its offsets
   comes before that part's read, the reader's copy of that part needs room for itself alone, and a prompt that
   one part fills needs one copy of it, not two; an append within that room grows nothing, so a prompt of a size
@@ -1213,7 +1214,10 @@ provider's own marker.
   alone refuses; that reads after the release keep each part's index and reference and end at a part's error; the
   exact reservation; under the byte budget, that a prompt one part fills rebuilds in room for one copy of it;
   and that the offsets' room is reserved after the reader's copy of the first nonempty part, so a budget that
-  holds that copy and too little room beside it for the offsets refuses as `PromptTooLarge`.
+  holds that copy and too little room beside it for the offsets refuses as `PromptTooLarge`; and that the offsets
+  are reserved before the buffer grows, so where two parts fill the prompt and the budget holds the growth but not
+  the offsets beside it, the growth is refused, the reader's copy of the second part fits in the room the release
+  frees, and the rebuild refuses as `PromptTooLarge`.
   Each manifest refused as `PromptTooLarge` has a twin, the same manifest unarmed or less one part and its
   breakpoint, that rebuilds, so the binary shows the refusal comes from the failed reservation and from no fixed size. It shows no
   bound on a prompt's bytes, and none stands until the runner's package measures real requests and sets it.

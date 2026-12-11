@@ -271,7 +271,7 @@ impl Manifest {
     /// Reads every part in order, sums the lengths and hashes the bytes while the sum stays within `total_len`.
     /// Until the first nonempty part, `Out::Empty` counts the breakpoints passed, each at offset zero. If the
     /// first nonempty part fits within `total_len`, `Out::join` reuses its buffer as the prompt buffer and then
-    /// reserves the remaining bytes up to `total_len`, then space for `self.breakpoints.len()` offsets. If every
+    /// reserves space for `self.breakpoints.len()` offsets, then the remaining bytes up to `total_len`. If every
     /// part is empty, `join` reserves space for all offsets after the last read. A failed reservation or a
     /// running length above `total_len` releases both buffers, and `join` continues reading in manifest order
     /// until a read fails or the parts end.
@@ -334,8 +334,8 @@ enum Out {
 impl Out {
     /// `Manifest::join` calls `Out::join` only when the running sum, including `part`, is at most `total_len`.
     /// The first nonempty `part` becomes the prompt's buffer. After the reader returns `part`, `Out::join`
-    /// reserves the rest of `total_len`, then room for `count` offsets. A failed reservation moves `Out` to
-    /// `Released`.
+    /// reserves room for `count` offsets, then grows the buffer by the rest of `total_len` while it holds them.
+    /// A failed reservation moves `Out` to `Released`.
     fn join(self, part: Vec<u8>, total_len: u64, count: usize) -> Self {
         match self {
             Self::Empty(zeros) if part.is_empty() => Self::Empty(zeros),
@@ -344,8 +344,8 @@ impl Out {
                 let rest = usize::try_from(total_len)
                     .ok()
                     .and_then(|total| total.checked_sub(bytes.len()));
-                if rest.is_some_and(|rest| bytes.try_reserve_exact(rest).is_ok())
-                    && let Some(offsets) = zero_offsets(zeros, count)
+                if let Some(offsets) = zero_offsets(zeros, count)
+                    && rest.is_some_and(|rest| bytes.try_reserve_exact(rest).is_ok())
                 {
                     Self::Held(bytes, offsets)
                 } else {
