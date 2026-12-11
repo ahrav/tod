@@ -3463,22 +3463,29 @@ handle's checks, so a closed handle answers `Unavailable` as every other read do
 
 The second layout step changes `record` and runs only on a store that holds no record, since a populated older
 store is refused, so its cost stays independent of history; the measurement against the busy timeout that
-"Layout steps under `user_version`" asks of the first step that changes `record` moves to the first step that runs
-over a populated store.
+"Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step
+that changes `record` on a store whose record table holds rows.
 
 This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
-index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". It also replaces, in
-"The reference kernel's verb bodies", the sentences on `intake`'s one scan for each chunk, on a chunk's time
-growing with the stored history and on the stored event count beside an intake measure, and the word "scan" in
-the `intake_health` bullet: a chunk makes one `event_by_delivery` read for each distinct arrival key, and health
-reads `pending_event_summary`. The health consistency checks and the finish refusal rules stay as recorded. It
-replaces three
+index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". In the first of
+them it replaces the sentence that a deferred read waits for the ticket of the verb that needs it: `records_due`
+and every new entry but `OperationTask` land here ahead of the verbs that call them, so that the units that
+follow build on one port and one layout step; a finish reads `OperationTask` now. It also replaces, in "The
+reference kernel's verb bodies", the sentence on `intake`'s one scan for each chunk and the word "scan" in the
+`intake_health` bullet: each plan of a chunk makes one `event_by_delivery` read for each distinct arrival key of
+the chunk, and health reads `pending_event_summary`. The SQLite adapter answers that read by an index seek, and
+the in-memory adapter filters the event kind, so a measure of intake names its adapter and still states the
+stored event count beside its rate. The health consistency checks and the finish refusal rules stay as
+recorded. It extends, in the same entry, the sentence on a row of another record variant: the kernel's two paged
+walks, the pager over `records_with` and the matching helper, check that each row's key sorts past the key
+before it, within a page and across pages, and a row that does not ends the verb with `Unavailable` before any
+commit, so a store that repeats a page cannot hold a verb in its loop. It replaces three
 published sentences of the record store's specification: one method and one layout step for each read (two
 general methods arrive in one step); the bounded backfill for a later projection (a populated older store is
 refused, and a backfill waits for the first deployed store); and "an index holds the working set" (five entries,
 `OperationTask`, `OwnerLinkTo`, `ResultOf`, `ChildOf` and `WaitTask`, are bounded by one task's or one finding's
 records and by no working set). It was weighed against one method for each lookup, which puts eight methods on a
-trait that seven types implement, and against a default body over `scan`, which lets an adapter that forgets a
+trait that every adapter and every test store implements, and against a default body over `scan`, which lets an adapter that forgets a
 read scan in silence.
 
 ## Measures
