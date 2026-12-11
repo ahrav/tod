@@ -23,6 +23,12 @@
 //! the entries that name the root's parent and every directory above it, the ancestors it made, renamed or commentlint: allow(JUDGE)
 //! linked among them, and the root's own entry too where it installed a store and passes it to `open`, commentlint: allow(JUDGE)
 //! since `create` syncs the root's parent and the root, and `open` runs no sync. commentlint: allow(JUDGE)
+//!
+//! A restore copies one snapshot of the root into a new directory and, before a handle opens or adopts the commentlint: allow(JUDGE)
+//! store, syncs the marker, each compartment's file and any log beside it, and then the root: the first commentlint: allow(JUDGE)
+//! put of a handle syncs the root and the log alone, and a repeat acknowledges a row it finds in the file commentlint: allow(JUDGE)
+//! with no sync of that file. This duty belongs to [`Durability::Full`] alone. commentlint: allow(JUDGE)
+//!
 //! The engine opens its log with its powersafe-overwrite default: it assumes that a power loss during a commentlint: allow(JUDGE)
 //! write changes no byte outside the bytes written, and pads no log frame to a sector boundary; storage commentlint: allow(JUDGE)
 //! that can damage neighbouring bytes of a sector on power loss can damage committed frames of the log. commentlint: allow(JUDGE)
