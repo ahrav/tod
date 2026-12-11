@@ -45,7 +45,10 @@
 //! # Errors and the quarantine
 //!
 //! `Refused` names a compartment's file the checks refuse, with the reason's name in its detail, a payload commentlint: allow(JUDGE)
-//! over the engine's length limit, and, on `get`, stored bytes whose hash differs from the key. commentlint: allow(JUDGE)
+//! over the engine's length limit, and, on `get`, stored bytes whose hash differs from the key. The checks commentlint: allow(JUDGE)
+//! refuse by its metadata, before any engine call, a compartment's file longer than 2^41 - 512 bytes, just commentlint: allow(JUDGE)
+//! under 2 TiB, as `Length`: the engine counts a file's pages in 32 bits, so at its smallest page of 512 commentlint: allow(JUDGE)
+//! bytes such a file can count 0 pages, and the engine deletes the log beside a file it reads as empty. commentlint: allow(JUDGE)
 //! `Unavailable` names a busy probe or `BEGIN`, a failed engine or filesystem step, and every put of a commentlint: allow(JUDGE)
 //! quarantined handle. `OutcomeUnknown` names an engine error from `COMMIT` and a `COMMIT` that leaves commentlint: allow(JUDGE)
 //! its transaction open. By phase: a refusal or a `Failed` step of the lazy open, and a building error commentlint: allow(JUDGE)

@@ -888,7 +888,8 @@ one reason for a damaged file"), in its order, with a `meta` row that names this
 open, engine files beside no file (`Unsupported`, for `put` and `get` alike, after a second look at the file's
 name so a builder that published it meanwhile is found), a path or an engine file beside it (the log, its
 shared-memory index, a rollback journal) that holds no regular file (`NotRegularFile`), a group or other mode
-bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a rollback journal, a
+bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a file longer than
+2^41 - 512 bytes (`Length`, below), a rollback journal, a
 file or engine file without its owner's write bit, and a log or index with a second hard link (each
 `Unsupported`), as the record store's `open` checks its engine files; the compartment's file may have a second
 link, which a builder killed between steps 5 and 6 leaves. Then a file the engine reads as damaged or as no database (`Damaged`), a foreign or absent application
@@ -921,7 +922,15 @@ its ancestors, the compartment's file and its engine files in place, and mounts 
 the connection's open until `adopt` returns (the second delta round's C17). Then it refuses a compartment's
 file of 0 or 1 bytes, by its metadata and with no statement, as `ApplicationId { found: 0 }`, as the lazy open
 does: the first statement that loads the schema deletes the log beside a file the engine reads as empty, and
-the unix file system of the bundled engine reads a file of 1 byte as empty (the third delta round's C12). The
+the unix file system of the bundled engine reads a file of 1 byte as empty (the third delta round's C12). By
+the same route, the lazy open and `adopt` refuse by metadata, before any engine call, a compartment's file
+longer than 2^41 - 512 bytes, just under 2 TiB, as `Length { found }` with the file's length (the fourth
+delta round's C18): the engine counts a file's pages in 32 bits, rounding the length up to whole pages, so a
+sparse file within a page of 2^32 pages counts 0 pages and reads as empty, and the first schema load deletes
+its log. 2^32 - 1 pages of 512 bytes, the smallest page size the engine takes, is the longest length that
+counts no 0 at any page size; the lead's ruling named 2^41 bytes, and the bound sits 511 bytes lower because
+the count rounds up, so a length from 2^41 - 511 bytes on wraps at 512-byte pages. A compartment's file of
+1,024-byte pages reaches that length at about 2^31 pages, far past any store this unit serves. The
 guarantee covers the log as `adopt` receives it; a schema read the caller made before `adopt` has already run
 that deletion, and the caller hands the connection over unused. These run before any setting, so a refused
 connection on another root's file keeps its pager's settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a

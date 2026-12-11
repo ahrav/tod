@@ -1155,3 +1155,31 @@ fn a_case_under_a_linked_ancestor_removes_only_what_it_made() {
     assert!(elsewhere.is_dir(), "the link's target stays");
     outside.finish();
 }
+
+#[test]
+fn the_length_check_refuses_a_file_the_engine_can_read_as_empty() {
+    use crate::file::{LONGEST, length};
+    // The engine's page count at its smallest page: the length rounded up to 512-byte pages, cut to 32 bits.
+    let pages = |len: u64| len.div_ceil(512) % (1 << 32);
+    assert_eq!(LONGEST, (1 << 41) - 512);
+    assert_ne!(
+        pages(LONGEST),
+        0,
+        "the longest passed file counts its pages"
+    );
+    assert_eq!(pages(LONGEST + 1), 0, "one byte more counts 0 pages");
+    assert_eq!(pages(1 << 41), 0, "2^41 bytes count 0 pages");
+    for len in [0, 1] {
+        assert_eq!(
+            length(len),
+            Err(OpenError::ApplicationId { found: 0 }),
+            "{len}"
+        );
+    }
+    for len in [2, 1024, LONGEST - 1, LONGEST] {
+        assert_eq!(length(len), Ok(()), "{len}");
+    }
+    for len in [LONGEST + 1, (1 << 41) - 1, 1 << 41, (1 << 41) + 1, u64::MAX] {
+        assert_eq!(length(len), Err(OpenError::Length { found: len }), "{len}");
+    }
+}

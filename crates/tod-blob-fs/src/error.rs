@@ -72,6 +72,9 @@ pub enum OpenError {
     /// The file's application id must be the blob store's `0x546F6442`; `found` is 0 for a file that holds commentlint: allow(JUDGE)
     /// none, a file of 0 or 1 bytes included. commentlint: allow(JUDGE)
     ApplicationId { found: i64 },
+    /// The file is longer than 2^41 - 512 bytes, past which the engine's 32-bit page count can wrap to 0;
+    /// `found` is its length.
+    Length { found: u64 },
     /// The file's `user_version` is 0 or negative.
     NoLayout,
     /// The file's `user_version` is above 1, the newest layout this crate reads.

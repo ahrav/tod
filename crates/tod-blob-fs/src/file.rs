@@ -79,8 +79,9 @@ impl FsBlobStore {
     /// a file other than the compartment's file under this root, or whose moved-file check fails or reports commentlint: allow(JUDGE)
     /// a move, which refuses it before any statement runs, or whose file name is no UTF-8 while the engine commentlint: allow(JUDGE)
     /// reads it back as UTF-8, which a connection whose text is UTF-16 does; `ApplicationId { found: 0 }` commentlint: allow(JUDGE)
-    /// for a compartment's file of 0 or 1 bytes by its metadata, before the first statement that loads the commentlint: allow(JUDGE)
-    /// schema, since that load deletes the log beside a file the engine reads as empty; `Unsupported` for a setting commentlint: allow(JUDGE)
+    /// for a compartment's file of 0 or 1 bytes and `Length` for one longer than 2^41 - 512 bytes, by its commentlint: allow(JUDGE)
+    /// metadata, before the first statement that loads the schema, since that load deletes the log beside a commentlint: allow(JUDGE)
+    /// file the engine reads as empty; `Unsupported` for a setting commentlint: allow(JUDGE)
     /// whose read-back value differs from the value set, a read-only or `query_only` connection, an commentlint: allow(JUDGE)
     /// attached database, a locking mode other than normal, an object in the `temp` schema, and a check commentlint: allow(JUDGE)
     /// transaction that does not start or does not end; then the file checks, `ApplicationId` through commentlint: allow(JUDGE)
@@ -108,8 +109,9 @@ impl FsBlobStore {
     /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside commentlint: allow(JUDGE)
     /// no file (`Unsupported`), an entry that is commentlint: allow(JUDGE)
     /// no regular file at the file's name or at an engine file's name (`NotRegularFile`), a group or other
-    /// mode bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a
-    /// rollback journal, and an engine file without its owner's write bit (both `Unsupported`).
+    /// mode bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a file
+    /// longer than 2^41 - 512 bytes (`Length`), a rollback journal, and an engine file without its owner's
+    /// write bit (both `Unsupported`).
     pub(crate) fn opened<'s>(
         &self,
         state: &'s mut State,
@@ -135,9 +137,7 @@ impl FsBlobStore {
             if mode & 0o077 != 0 {
                 return Err(OpenError::ModeBits);
             }
-            if file.len() <= 1 {
-                return Err(OpenError::ApplicationId { found: 0 });
-            }
+            length(file.len())?;
             if journal {
                 return Err(OpenError::unsupported("refuse a rollback journal"));
             }
@@ -204,14 +204,12 @@ impl FsBlobStore {
         if adopted && !names_file(connection, &self.path(compartment))? {
             return Err(OpenError::OtherFile);
         }
-        // Refusing a file of 0 or 1 bytes before the schema loads keeps the log beside it. commentlint: allow(JUDGE)
-        if adopted
-            && fs::symlink_metadata(self.path(compartment))
-                .map_err(OpenError::io(METADATA))?
-                .len()
-                <= 1
-        {
-            return Err(OpenError::ApplicationId { found: 0 });
+        if adopted {
+            length(
+                fs::symlink_metadata(self.path(compartment))
+                    .map_err(OpenError::io(METADATA))?
+                    .len(),
+            )?;
         }
         set(
             connection,
@@ -260,6 +258,22 @@ impl FsBlobStore {
         }
         Ok(())
     }
+}
+
+/// The longest file the checks pass: 2^32 - 1 pages of 512 bytes, the smallest page the engine takes.
+pub(crate) const LONGEST: u64 = 512 * 0xFFFF_FFFF;
+
+/// `length` refuses, by metadata, a file the engine can read as empty, before the first schema load: that load
+/// deletes the log beside such a file. The engine reads a file of 1 byte as empty, and it counts a file's pages
+/// in 32 bits, rounded up, so at 512-byte pages a file longer than `LONGEST` can count 0 pages.
+pub(crate) const fn length(len: u64) -> Result<(), OpenError> {
+    if len <= 1 {
+        return Err(OpenError::ApplicationId { found: 0 });
+    }
+    if len > LONGEST {
+        return Err(OpenError::Length { found: len });
+    }
+    Ok(())
 }
 
 fn check(connection: &Connection, compartment: CompartmentId) -> Result<(), OpenError> {

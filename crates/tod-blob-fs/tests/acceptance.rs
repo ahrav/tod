@@ -1917,6 +1917,60 @@ mod acceptance {
                         }
                     }
                 }
+                owner_file(&path, &base);
+                {
+                    let writer = engine_open(&path);
+                    writer
+                        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                        .expect("keep the log at the writer's close");
+                    writer
+                        .execute_batch("PRAGMA user_version = 2")
+                        .expect("commit a newer layout into the log");
+                }
+                let frames = fs::read(log).expect("read the log");
+                assert!(!frames.is_empty(), "the log holds committed frames");
+                let sparse = 1_u64 << 41;
+                let grown = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_len(sparse));
+                if let Err(error) = grown {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::FileTooLarge,
+                        "the file system refuses a sparse file of 2^41 bytes, so the case asserts that refusal alone: {error}"
+                    );
+                } else {
+                    let long = OpenError::Length { found: sparse };
+                    assert_eq!(
+                        store.adopt(home, engine_open(&path)),
+                        Err(long.clone()),
+                        "2^41 bytes and a log: adopt gives the exact reason"
+                    );
+                    for refused in [
+                        store.get(home, &hash).map(|_| ()),
+                        store.put(home, &payload).map(|_| ()),
+                    ] {
+                        let refused = refused.expect_err("a file of 2^41 bytes is refused");
+                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+                        assert!(refused.detail().contains(&format!("{long:?}")), "{refused}");
+                    }
+                    assert_eq!(
+                        fs::read(log).expect("read the log"),
+                        frames,
+                        "2^41 bytes: the refusals leave the log's bytes"
+                    );
+                    assert_eq!(
+                        fs::symlink_metadata(&path).expect("stat the file").len(),
+                        sparse,
+                        "2^41 bytes: the refusals leave the file's length"
+                    );
+                }
+                for name in &names {
+                    if name.exists() {
+                        fs::remove_file(name).expect("remove the fixture");
+                    }
+                }
                 type Planted<'a> = (&'a str, &'a [(&'a PathBuf, u32, &'a [u8])], &'a str);
                 let planted: [Planted<'_>; 11] = [
                     (
