@@ -22,6 +22,7 @@ mod values;
 pub use authority::Authority;
 pub use auxiliary::{Note, SourceCursor};
 pub use day_one::{Claim, Event, Link, Operation, Scope, Subject, Task, TraceEntry, Wait};
+pub(crate) use form::Bounded;
 pub use form::{FormError, MAX_BODY_LEN, decode, encode};
 pub use hash::ContentHash;
 pub use ids::{

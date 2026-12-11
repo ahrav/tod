@@ -273,6 +273,10 @@ dependencies = [
 [[package]]
 name = "tod"
 version = "0.1.0"
+dependencies = [
+ "tod-core",
+ "tod-kernel",
+]
 
 [[package]]
 name = "tod-blob-fs"

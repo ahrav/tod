@@ -1,14 +1,36 @@
-use tod_core::records::{EventId, TaskId};
+use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::records::{Event, EventId, Key, Serves, Task, TaskId, Wait};
 
-use crate::{Kernel, KernelError};
+use crate::{Kernel, KernelError, Plan};
 
-#[expect(
-    unused_variables,
-    reason = "the refusing body reads no parameter; the reference kernel's body reads it"
-)]
 impl Kernel {
-    /// The task `event` is bound to, or `None` for an event that stays unbound.
+    /// The task `event` is bound to, or `None` for an event that stays unbound. The binding and a new task
+    /// land in one commit with the event.
     pub fn bind(&self, event: EventId) -> Result<Option<TaskId>, KernelError> {
-        Err(KernelError::NotBuilt)
+        self.attempt(|| {
+            let (mut stored, version) = self.fetch::<Event>(Key::Event(event))?;
+            if let Some(task) = stored.task {
+                return Ok(Plan::Done(Some(task)));
+            }
+            let mut transaction = Transaction::new();
+            let task = if let Some(correlation) = stored.correlation_id {
+                match self.load::<Wait>(&Key::Wait(correlation))? {
+                    Some((wait, _)) => wait.task,
+                    None => return Ok(Plan::Done(None)),
+                }
+            } else {
+                let serves = stored
+                    .subjects
+                    .first()
+                    .map_or(Serves::Goal, |&subject| Serves::Finding(subject));
+                let id = self.mint(TaskId::mint)?;
+                let new = Task::new(id, serves, stored.scope, stored.compartment, self.now()?);
+                transaction = transaction.put(Record::Task(new), Expect::Absent);
+                id
+            };
+            stored.task = Some(task);
+            let transaction = transaction.put(Record::Event(stored), Expect::Version(version));
+            Ok(Plan::Commit(transaction, Some(task)))
+        })
     }
 }
