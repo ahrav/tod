@@ -230,18 +230,18 @@ reader's handling of a code it does not know, belong to the first adapter that w
 
 ### One port error, in its own module
 
-`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`. Every port method returns it except
-the record store's commit, whose result the record store ticket defines; the record store's reads return it,
-so it precedes every port. It holds a `PortErrorKind` and a detail for a person to read. Each kind is defined
-by what the adapter knows of the call's effect: `Unavailable`, the adapter knows the call took no effect,
-because the port was not reached or declined it on a condition that can pass, such as a rate limit; `Refused`,
-the adapter knows the call took no effect, because the port rejected it definitively; `OutcomeUnknown`, the
-request may have left and no valid answer came back, as after a lost response, a dropped request, a timeout or
-reset after sending, or a response that fails validation. On a read, `OutcomeUnknown` is a failed read. The
-kind is `#[non_exhaustive]`, so the core can add a kind without breaking a match in another crate. A caller
-outside the core that acts on a failed call treats a kind it does not know as `OutcomeUnknown` on a call that
-writes, which keeps an unknown kind out of `Failed` (I2), and as a failed read on a read; a test that expects
-one exact kind may still fail on any other.
+`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`. Every fallible port method returns it
+except the record store's commit, which returns its `CommitError`; the record store's reads return it, so it
+precedes every port. `Clock::now` and `Entropy::next_u128` return their value alone. It holds a `PortErrorKind`
+and a detail for a person to read. Each kind is defined by what the adapter knows of the call's effect:
+`Unavailable`, the adapter knows the call took no effect, because the port was not reached or declined it on a
+condition that can pass, such as a rate limit; `Refused`, the adapter knows the call took no effect, because the
+port rejected it definitively; `OutcomeUnknown`, the request may have left and no valid answer came back, as after
+a lost response, a dropped request, a timeout or reset after sending, or a response that fails validation. On a
+read, `OutcomeUnknown` is a failed read. The kind is `#[non_exhaustive]`, so the core can add a kind without
+breaking a match in another crate. A caller outside the core that acts on a failed call treats a kind it does not
+know as `OutcomeUnknown` on a call that writes, which keeps an unknown kind out of `Failed` (I2), and as a failed
+read on a read; a test that expects one exact kind may still fail on any other.
 
 `PortError::new` keeps a detail of up to 1,024 bytes whole and cuts a longer one at a character boundary,
 ending it with `\u{2026}` within the bound, so the failure an intake cursor stores stays bounded, a reader sees
@@ -567,6 +567,200 @@ passes fails it. It runs on every store clock: on a store whose clock reads past
 millisecond an id holds, its ids carry that millisecond and its records keep the store's reading. The core's unit
 cases run the suite at 2^48 - 1 ms, 2^48 ms and `u64::MAX`, and on a scripted clock that goes back once at the
 mint's reading and once at the second pass's opening.
+
+### Port traits are synchronous and object-safe
+
+Every port is `pub trait <Name>: Send + Sync` with `&self` methods, no generic parameter and no associated
+type, so `Arc<dyn <Name>>` holds any adapter and one wiring struct can hold a field for each port. A method
+reads, writes or submits, then returns: work that outlasts a call is submitted under a correlation id, and its
+completion arrives later as an intake event (C9). The core holds no async runtime, so the kernel's verbs stay
+plain functions over plain calls; a real adapter that does I/O blocks the calling thread, or drives its own
+runtime inside the call, behind the same trait. A method returns its value or a `PortError`, the record store's
+commit its `CommitError`; `Clock::now` and `Entropy::next_u128` return their value alone, since a clock reading
+and a random draw have no failure the kernel could act on. No adapter type crosses a port. Each in-memory
+adapter keeps its state behind one `Mutex` of its own and reads through a poisoned lock, starts no thread, holds
+no process-wide state, and iterates a `BTreeMap` or a `Vec` only, so every run of a seed sees one order (C10).
+An in-memory adapter states an internal invariant, such as a generated receipt within its bound or a delivery's
+ordinal of at least 1, with `expect`, so a broken invariant stops the test at its cause and no adapter reports a
+failure kind it does not model.
+
+### A blob is keyed by its compartment and its hash
+
+`BlobStore`, in `crates/tod-core/src/ports/blob_store.rs`, has `put(compartment, bytes)`, which returns
+`ContentHash::of(bytes)`, and `get(compartment, hash)`, which returns the bytes or `None`. A blob belongs to the
+compartment it was put in: the same bytes put in two compartments are two blobs, and a hash put in one
+compartment reads as absent from every other, so a read of a payload is bounded by the compartment that the
+read authority checks. A second put of the same bytes in one compartment keeps one blob and returns the same
+hash, so a retried put is harmless. `InMemoryBlobStore` keeps a `BTreeMap` keyed by compartment and hash and
+has no control. Its suite, `conformance(store, run)`, mints two fresh compartments from `run` and asserts the two
+rules of the port with the ways around them: an absent hash before the first put, empty bytes as a blob, a second
+blob that leaves the first, a blob of the second compartment that the first lacks, and the same bytes put in both
+compartments, read back from each.
+
+### A worker's clock and its entropy are counters the test drives
+
+`Clock` (`crates/tod-core/src/ports/clock.rs`) has `now() -> Timestamp` and `Entropy`
+(`crates/tod-core/src/ports/entropy.rs`) has `next_u128() -> u128`; together they give a minted id its time
+prefix and its draw. `InMemoryClock::new(start)` holds one reading that changes only by `advance(millis)`, which
+saturates at the largest timestamp, and by `set(at)`, which moves the reading only forward: a value earlier than
+the current reading changes nothing. The suite's rule that two readings do not go back binds the in-memory clock
+too, so a test that wants a worker's clock behind the store's sets the store's clock forward instead.
+
+`InMemoryEntropy::new(seed)` is SplitMix64 written in the core: about ten lines, with published outputs to pin
+it, and a stream fixed by its 64-bit seed, so a seed replays every id a run mints. A draw is two outputs, the
+first as the high 64 bits. It serves tests and the simulation and is not a cryptographic generator. The entropy
+suite, `conformance(entropy, same_seed)`, by the lead's ruling of 2026-12-09 on decision 5, takes the adapter
+under test and, as an option, a second adapter built from the same seed. "One seed gives one sequence" is a rule
+of a seeded adapter: with the second adapter the suite asserts that both give one sequence of 64 draws, and with
+`None` it leaves that rule out, so an adapter that draws from the operating system runs the same suite. The rule
+that 64 draws of one stream are pairwise distinct holds for every adapter. The core's case passes the second
+adapter for seeds 0, 1, 63 and `u64::MAX` and runs each once with `None`; it also pins the published outputs
+for seed 0, shows two seeds giving two sequences, and shows seeds that differ only in bit 32, 48 or 63 giving
+different sequences.
+
+### The intake is a pull port with a position and an acknowledgement
+
+`Intake`, in `crates/tod-core/src/ports/intake.rs`, has `read(source, after, max)` and `ack(source, through)`.
+The kernel pulls: it reads a source's deliveries after the position its `SourceCursor` stores, commits the new
+events with the cursor in one store commit, and then acknowledges through the position that commit reached. The
+source keeps every delivery until it is acknowledged, so a crash between the read and the commit loses nothing,
+and a crash between the commit and the acknowledgement only repeats deliveries that the kernel dedupes by
+`DeliveryId` (I1). A source never waits on the kernel and needs no worker to keep its deliveries, which is what
+lets a burst arrive while the service is stopped (I5). How a pushed source hands its bundles to such a log is
+left to a later package (OQ3), and this port adds nothing for it.
+
+`read` returns up to `max` deliveries after the greater of `after` and the acknowledged position, in push order,
+and consumes nothing, so a repeated read returns the same batch. A batch may hold fewer than `max` deliveries, as a
+source that pages its answers does, but it holds at least one when `max` is above zero and a delivery stands past
+that start, so only an empty batch shows the source drained and the kernel reads until one comes back empty. A
+`Batch` holds the read's `Arrival` values in push order and the position the read reached: the last arrival's, or
+the position the read started after when it returned none, so an empty read keeps the position. The kernel
+acknowledges through that one position, so a batch carries no position for each arrival. An adapter crate builds
+its batch with `Batch::new(start, entries)`, from the read's effective start and the arrivals it returns, each
+with its position, and a reader takes `arrivals()` and `position()`. `Batch::new` derives the batch's position
+from the last entry, or keeps `start` for none, and returns `None` unless the positions rise strictly from
+`start`, gaps allowed, so a batch never ends at a position unrelated to its arrivals. It cannot check that the
+adapter passed the source's true positions, the true effective start or every eligible delivery; the public
+suite checks those. This checked form replaces the first draft's `Batch::new(arrivals, position)`, which took
+the position as given and let a batch end at a position unrelated to its arrivals. `ack` is idempotent and moves the acknowledged position only forward. The
+caller reads after `Position::START` or a position that a read of the same source returned, and acknowledges only
+such a position, after it has committed the deliveries through it: a `Position` names no source, so the port
+cannot check where a position came from. A read after a position past every position the source has reached
+may be refused as `Refused`. An `Arrival`
+carries the source's delivery key, a kind, subjects, the raw
+payload bytes and, where the source knows them, a correlation id and a task; it is built by `Arrival::new(key,
+kind, subjects, payload)` with `with_correlation_id` and `with_task`, and read through accessors, so the sealed
+test file builds one without a struct literal. The kernel stores the payload by its hash and never parses it.
+`COMMIT_BOUND` (30) is the most events one intake commit holds; it is its own constant, apart from the store's
+transaction bound, because a chunk takes one put for each event and one for the cursor, and 30 keeps a chunk
+under half of 64.
+
+`InMemoryIntake` keeps a log for each source. A source needs no registration at the adapter: one with no push
+and no ack reads from the start as an empty log at `Position::START`, and `acked` returns the start for it, since the kernel registers a
+source by a store commit of its cursor. `push(source, arrival)` appends a delivery and returns its position,
+numbered from 1; a repeat is a second push under the same key and a second delivery. `fail_next_reads(source,
+n)` makes the next `n` reads of that source fail as `Unavailable` and change nothing; each call sets the count,
+replacing one still armed, and `n` of 0 disarms the source. `read` refuses, as `Refused` and
+changing nothing, an `after` past both the source's last delivery and its acknowledged position, an unregistered
+source's included, and an armed failure answers before that check. `acked(source)` gives the
+highest acknowledged position and `delivered_through(source, position)` the delivery keys at or before a
+position, in push order. The adapter models no failed acknowledgement. It keeps an ack past a source's last
+delivery as given, so `acked` reports it and the pushes it reaches are never read: a kernel that acknowledges a
+position no read returned then fails the I1 cases, which read `acked` and `delivered_through`, where a clamp would
+hide it. The suite, `conformance(intake, push, run)`, pushes five arrivals, whose keys run out of push order, and
+a sixth with a fresh key through the caller's `push` into a source it names from `run`, and one arrival under the
+first arrival's key into a second source. It learns each position by a read of one delivery, so it fixes no
+numbering of positions, and collects longer reads by reading until an empty batch. It asserts three of the four
+rules of the port: reads after a position in order, an empty read that keeps the position, an acknowledged
+delivery that is not returned again, and, with the ways around them, the bound `max`, a read that consumes
+nothing, an earlier ack that moves nothing back, bounded reads after a position and below the acknowledgement that
+leave deliveries unread, and a second source whose deliveries and acknowledgement stay its own. The fourth rule,
+a failed read that changes nothing, needs the in-memory control, so the core's case asserts it, with the three
+controls, an unregistered source, reads refused past the last delivery, an ack past the last delivery, a re-armed failure count, and a key pushed again
+while pending and after its acknowledgement.
+
+### The destination is keyed by the operation id
+
+`Destination`, in `crates/tod-core/src/ports/destination.rs`, has `deliver(&Operation, payload)`, which returns
+the write's `Receipt`, and `lookup(&Operation)`, which returns the receipt of the write held under the
+operation's id or `None`. Both key on `Operation.id`, the digest of what the action is and where it goes, so a
+resend after a crash, a lost response or a takeover lands on the same key as the first send: a destination holds
+at most one write for each id, and a second delivery returns the first write's receipt (I2). `lookup` lets a
+successor learn whether a write landed before it sends again, from the operation record alone. `deliver`
+receives the whole record so that an adapter reads the destination's name and the id together. The caller
+supplies an `operation.id` that `OperationId::derive` built for `operation.destination`, and the `payload` that
+`operation.payload_hash` names; `Operation::new` takes the id and the destination apart and checks neither
+pairing, and the in-memory adapter reads no hash. The in-memory adapter holds one write for an id across all
+destinations and panics at a `deliver` or `lookup` whose record names another destination than the one that holds
+the id's write, so a broken pairing stops the test at its cause and never returns another destination's receipt;
+it cannot check the derivation of an id it holds no write for. The one-write rule binds `deliver` calls for one id that
+overlap, too. A `deliver` that returns `OutcomeUnknown` may or may not have left a write; `lookup` tells which,
+and an operation stored `Unknown` takes no further send (decision 8 of the specification).
+
+`InMemoryDestination` serves every `DestinationId`: it keeps the first write for each id with its payload bytes
+and its receipt, and names the `n`-th write it holds `receipt-<n>`, so a receipt depends only on the writes held,
+and never on a clock or on entropy. `lose_next_response()` and `drop_next_request()` each arm one shot that the
+next `deliver` call consumes, both together when both are armed. A lost response keeps the write; a dropped
+request keeps nothing and wins over a lost response armed beside it. Both return the same error, kind
+`OutcomeUnknown` with one detail, so the kernel cannot tell them apart, and `lookup` is never affected.
+`sends(destination)` lists the operation id of every `deliver` call to that destination in call order, lost and
+dropped ones included, and no `lookup`; `writes(destination)` lists the `Write` values it holds, one for each id,
+in the order they landed, each read through `operation_id()`, `payload()` and `receipt()`. The adapter models no
+failed lookup, definite refusal or double delivery. The suite, `conformance(destination, to, payloads, observe,
+run)`, delivers the caller's two distinct payloads to the caller's destination `to`, valid there, under ids it
+derives from `run`: three ids of one task that differ by effect kind, each operation in state `Dispatched` and
+carrying the hash of the bytes it delivers, and a retry of the first id under another task and the second
+payload. `observe` reads the payloads the destination itself holds for an id, outside the trait, so the suite
+sees a second write that a receipt alone would hide. It asserts the port's rules: one key delivered twice holds
+one write, the first payload, and one receipt; lookup finds it, from any record with its id, before the retry
+and in state `Unknown`; an unsent key is absent, another key of the same task included; and a second key holds
+its own write and leaves the first. Two writes may carry equal receipts, so the suite compares no receipts across
+ids. It runs its calls in sequence and proves nothing about overlapping ones. A lost response needs the in-memory
+control, so the core's case asserts that it still holds the write, with the dropped request, both shots at once,
+a shot on an id that already holds a write, a redelivery with other bytes, `lookup` with a shot armed, the held
+writes right after each faulted call, the numbered receipts, and the two lists.
+
+### Six ports are called at M0 and thirteen are provisional
+
+The core's ports number nineteen at M0, each in its own file of `crates/tod-core/src/ports/` named by its port
+key, with an in-memory adapter, a public suite and one case `conformance::<port_key>::in_memory`: the six called
+ports stand now, and the thirteen provisional ones come with their own ticket. Six are called at M0,
+because a kernel verb or a sealed invariant case calls them, and the sealed cases fix their contract:
+
+| Port | Key | Methods |
+|---|---|---|
+| `RecordStore` | `record_store` | `now`, `get`, `scan`, `commit` |
+| `BlobStore` | `blob_store` | `put`, `get` |
+| `Clock` | `clock` | `now` |
+| `Entropy` | `entropy` | `next_u128` |
+| `Intake` | `intake` | `read`, `ack` |
+| `Destination` | `destination` | `deliver`, `lookup` |
+
+Thirteen are provisional until their first real adapter. Each gets one or two methods, an in-memory adapter, a
+suite and one case; adding a method later is free, and removing or redefining one takes a new entry here:
+
+| Port | Key | Methods |
+|---|---|---|
+| `Router` | `router` | `route(&Event) -> Route`, with `Route::Task(id)` or `Route::New` |
+| `WorkQueue` | `work_queue` | `next() -> Option<TaskId>`, a hint only |
+| `TaskEngine` | `task_engine` | `claim(task, worker) -> Option<FencingToken>` |
+| `Runner` | `runner` | one submit method keyed by the wake's correlation id, returning `Submitted::{New, Duplicate}` |
+| `ModelAccess` | `model_access` | the same |
+| `Sandbox` | `sandbox` | the same |
+| `Compute` | `compute` | `provision(owner, until)`, `release(instance)` |
+| `Secrets` | `secrets` | `get(scope, name) -> Option<Secret>` |
+| `Search` | `search` | `index(compartment, key, text)`, `query(compartment, text, limit)` |
+| `Memory` | `memory` | `remember(&Claim)`, `recall(compartment, subject)` |
+| `Tracker` | `tracker` | one keyed read of an item |
+| `VersionControl` | `version_control` | one keyed read of a change under review |
+| `FailureBundles` | `failure_bundles` | one keyed read of a failure bundle |
+
+The first router, work queue and task engine are the kernel's own verbs over the record store, so those three
+traits stay provisional: a second port in the step's path would split the one commit that marks an event handled
+with its continuation (I1). The provisional ports speak of items, comments, labels and states; of repositories,
+commits, changes under review and reviews; of build, seed, invariant and artifact locations, and name no vendor.
+A provisional port joins the wiring when a verb first calls it. This entry names all nineteen, so the ticket that
+adds the thirteen adds their files and cases and no entry.
 
 ## Kernel verbs
 
