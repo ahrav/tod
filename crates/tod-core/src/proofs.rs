@@ -118,7 +118,7 @@ fn kani_i2_operation_identity() {
     );
     kani::cover!(
         !fa && !fb && ca == cb && ta != tb && k1 == k2 && d1 == d2 && !encoded_equal,
-        "i2: two goal tasks of one scope keep apart encodings"
+        "i2: two goal tasks of one scope keep distinct encodings"
     );
     kani::cover!(
         ca == cb

@@ -134,8 +134,8 @@ rising_counter! {
 }
 
 impl FencingToken {
-    /// Whether this presented token passes a fence: exactly where the task's row stands with `stored` as its
-    /// token and `stored` equals this token.
+    /// Whether this presented token passes a fence: true exactly when `stored`, the task row's token or `None`
+    /// where no task row stands, is `Some` and holds this token's value.
     #[must_use]
     pub const fn passes(self, stored: Option<Self>) -> bool {
         match stored {

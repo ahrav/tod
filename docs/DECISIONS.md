@@ -2357,8 +2357,8 @@ Kani reads that table of the manifest where a run starts and turns it into its p
 it, so each judge's command `cargo kani --harness <name>` at the workspace's root builds the core and its
 dependencies alone under the prover's toolchain. Without the table each call would build every member, and a
 member that fails there would fail all three harnesses. The text `kani` stands in the root manifest on that
-header line alone and in the core's manifest in its lint entry alone, since a further key can turn a failing run
-green.
+header line alone, since a further key can turn a failing run green. The core's manifest holds it in one lint
+entry alone, which the next entry states.
 
 The compile probe decided the table over the fallback of no table. On the aarch64 worker, with Kani 0.68.0 and
 CBMC 6.11.0, a probe harness of three lines that calls `FencingToken::new` and `successor` ran twice. With the
@@ -2366,7 +2366,8 @@ table, cargo's `Compiling` lines named the core and its dependencies alone (`ser
 their build and macro crates), the run ended with `VERIFICATION:- SUCCESSFUL` and
 `Complete - 1 successfully verified harnesses, 0 failures, 1 total.`, status 0, in 11.5 s of wall time. Without
 the table, the run also built `tod`, `tod-kernel` and `tod-sim`, each compiled under the prover's toolchain, and
-ended with the same two lines and status 0 in 4.3 s. The core with `serde` and `postcard` compiles under the
+ended with the same two lines and status 0 in 4.3 s; that run reused the first run's build of the dependencies,
+so the two times are not comparable. The core with `serde` and `postcard` compiles under the
 prover's toolchain unchanged, so no line was reworded for the prover's build. The probe's harness was never
 committed.
 
@@ -2380,7 +2381,8 @@ is declared and no production crate gains a dependency.
 
 - `kani_i3_wait_settles_once` holds the block of row `i3-wait-settles-once` and its 7 covers. It calls
   `machines::wait` once with both states symbolic, so the rule holds for every pair of states, self-pairs
-  included; a refused move returns no new state, so the rule holds for every sequence of calls.
+  included. A refused move returns no new state, so the rule extends to every sequence of calls; that step is
+  an inference from the one-call check, which the run itself does not cover.
 - `kani_i2_operation_identity`, under `#[kani::unwind(75)]`, holds the blocks of rows `i2-operation-identity` and
   `i2-operation-state`, 6 covers after the first and 2 after the second. The identity part compares two calls of
   `OperationId::encode` against the harness's own statement of one action and never calls the hash.
