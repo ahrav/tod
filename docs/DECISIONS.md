@@ -2465,7 +2465,9 @@ stands beside the file; where none does, the refusal interrupts the connection a
 back. The interrupt stays set until a statement starts, and none runs before the close, so the close's
 checkpoint stops before it copies a frame's first page: where frames wait in the log, the checkpoint fails and
 the close keeps the log and its index, and where none wait and the close is the file's last, which the engine
-learns from a lock on the file that no other connection holds, the engine removes both. A refused open beside
+learns from a lock on the file that no other connection holds, the engine removes both, except on an adopted
+connection whose caller set the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`), whose close leaves the
+log and index the open made (the ninth delta round's C4). A refused open beside
 no engine file thus leaves the root's listing as it found it, and one beside a log or index leaves them as they
 were. The lead's ruling named a removal by name of an empty log or index; the engine sets the index at 3 bytes
 or more when it opens it, and an unlink by name of a log or index that a peer holds open splits that peer from
@@ -2554,8 +2556,10 @@ before the store is used: the caller makes durable the entries that name the roo
 above it, the ancestors it made, renamed or linked among them, and the root's own entry too where it installed
 a store and passes it to `open`, since `create` syncs the root's parent and the root, and `open` runs no sync
 (the fourth delta round's C12, which the second and third delta rounds raised as C32 and C22). In both modes,
-a restore copies one snapshot of the root into a new directory and places the marker last, so that a restore
-cut off before the marker leaves a root that `open` refuses. Under `Full` the restore first syncs each
+a restore copies one snapshot of the root into a new directory, places the marker last, so that a restore
+cut off before the marker leaves a root that `open` refuses, and closes every descriptor it opened on a
+restored file before any connection opens that file (the ninth delta round's C3). Under `Full` the restore
+first syncs each
 compartment's file and any log beside it, and the root; then it writes the marker under a private name and
 syncs it, renames it to `LAYOUT` last and syncs the root again; it leaves no marker where a sync failed before
 the rename; and every sync
@@ -2665,7 +2669,8 @@ marker under a private name and syncs it, renames it to `LAYOUT` last and syncs 
 publishes its own marker from a private name, so that a marker a power loss leaves rests on synced files,
 logs, entries and marker bytes. The restore leaves no marker where a sync failed before the rename (the eighth
 delta round's C1; the text before placed the marker and then synced it, and promised no marker for any failed
-sync). Every
+sync). A failed sync of the root after the rename is a failed restore that leaves a marker `open` accepts, and
+a power loss can erase the rename; (the ninth delta round's C1). Every
 sync finishes, and the restore closes its descriptors of the restored files, before any connection of any
 program opens a restored file, by `open`, by `adopt` or otherwise, a connection the caller opens and
 configures before `adopt` included, since closing a descriptor of a file releases every POSIX lock the process

@@ -47,8 +47,9 @@ impl FsBlobStore {
     /// `<root>/<compartment, 32 hex>.db`, and installs it as the compartment's connection. `adopt` turns off commentlint: allow(JUDGE)
     /// the connection's checkpoint on close first and restores the caller's setting only on success, so a commentlint: allow(JUDGE)
     /// refused connection, which `adopt` drops, leaves the log it found as it was and copies no frame into the commentlint: allow(JUDGE)
-    /// file; where `adopt` found no log, index or journal before its first read, the close removes an idle commentlint: allow(JUDGE)
-    /// log and index that read made, as `release` states. A failed put that leaves the commentlint: allow(JUDGE)
+    /// file; where `adopt` found no log, index or journal before its first read, the close removes an idle
+    /// log and index that read made, and under the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`), which
+    /// the caller can set on the connection, it leaves both. A failed put that leaves the
     /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and commentlint: allow(JUDGE)
     /// the next call on the compartment opens the file through the lazy open. commentlint: allow(JUDGE)
     ///
@@ -56,9 +57,12 @@ impl FsBlobStore {
     /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, commentlint: allow(JUDGE)
     /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to commentlint: allow(JUDGE)
     /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so commentlint: allow(JUDGE)
-    /// a put past the cap fails as a full file, as the crate's error section states. The cap is set once at commentlint: allow(JUDGE)
-    /// admission; where a peer grows and then shrinks the file, an adopted connection's own lower limit can commentlint: allow(JUDGE)
-    /// stand raised to the store's cap, and the store's bound holds. An accepted `adopt` leaves these settings commentlint: allow(JUDGE)
+    /// a put past the cap fails as a full file. The cap is set once at admission, and the engine raises a
+    /// connection's limit at a read to the file's page count, so after `adopt` returns, the connection's own
+    /// lower limit can remain raised after either of two reads: a read after a peer grew the file's image and
+    /// shrank it again, and a read that counts a padded tail past the image's last page. The store's bound
+    /// holds, since `admit` refuses with `Length` a file past 2^31 pages. An accepted `adopt` leaves these
+    /// settings
     /// changed and gives the caller's checkpoint on close back. A refused `adopt` drops the connection with its commentlint: allow(JUDGE)
     /// checkpoint on close held, or interrupted and given back as `release` states, and with the settings its commentlint: allow(JUDGE)
     /// checks reached. The transaction and attachment checks inspect the connection. The file check reads the
@@ -90,7 +94,8 @@ impl FsBlobStore {
     /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and commentlint: allow(JUDGE)
     /// chunk clear, and its owner keeps the file's length and its log's committed size, each rounded up to a commentlint: allow(JUDGE)
     /// whole page, at or under the length bound, as the crate's durability section states. A restore copies one commentlint: allow(JUDGE)
-    /// snapshot into a new directory and places the marker last; under `Full` it syncs the restored files, any commentlint: allow(JUDGE)
+    /// snapshot into a new directory and must close every descriptor it opened on a restored file before any
+    /// connection opens that file; under `Full` it syncs the restored files, any
     /// log beside them and the root, then syncs the marker under a private name, renames it into place last commentlint: allow(JUDGE)
     /// and syncs the root again, with no marker where a sync failed before the rename, all before any commentlint: allow(JUDGE)
     /// connection opens a restored file, the connection handed to `adopt` included, as the crate's restore commentlint: allow(JUDGE)
@@ -375,14 +380,14 @@ impl Bound {
     }
 }
 
-/// `release` interrupts a refused connection and gives its close checkpoint back. `admit` cleared the main
-/// file's chunk size and set `mmap_size` to 0 before `made` was read, so the size hint that the close's
-/// checkpoint sends before it reads the interrupt neither rounds the file to a chunk nor extends it to the
-/// log's committed size. The interrupt stays set until a statement starts, and none runs before the close,
-/// so the close's checkpoint stops before it copies a frame's first page: where frames wait in the log, the
-/// close fails its checkpoint and keeps the log and index, and where none wait and the close is the file's
-/// last, which the engine learns from a lock on the file that no other connection holds, the engine removes
-/// both. The file's length and bytes stay as they were.
+/// If a database is attached, `admit` returns `Unsupported` before the connection executes a statement or
+/// `admit` reads `made`, so the connection checkpoints only the main file on close. Before `admit` reads
+/// `made`, the main file's chunk size is cleared and `mmap_size` is 0, so the close checkpoint's size hint
+/// leaves the file's length unchanged before the checkpoint reads the interrupt. The interrupt stays set
+/// until a statement starts, and none runs before the close, so the close's checkpoint stops before it
+/// copies a frame's first page: where frames wait in the log, the close fails its checkpoint and keeps the
+/// log and index. With zero pending frames, the engine identifies the last connection by acquiring an
+/// exclusive lock on the file, then removes the log and index unless `SQLITE_FCNTL_PERSIST_WAL` is enabled.
 pub(crate) fn release(connection: &Connection) {
     connection.get_interrupt_handle().interrupt();
     drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, false));

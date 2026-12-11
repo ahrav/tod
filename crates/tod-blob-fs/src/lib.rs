@@ -31,8 +31,10 @@
 //! restore first syncs each compartment's file and any log beside it, and the root; then it writes the commentlint: allow(JUDGE)
 //! marker under a private name and syncs it, renames it to `LAYOUT` last and syncs the root again, as commentlint: allow(JUDGE)
 //! `create` publishes its own marker from a private name, and it leaves no marker where a sync failed commentlint: allow(JUDGE)
-//! before the rename. Every sync finishes before any connection opens a restored file, by `open`, by commentlint: allow(JUDGE)
-//! `adopt` or by any other program: the first put of a handle syncs the root and the log alone, and a commentlint: allow(JUDGE)
+//! before the rename. A failed sync of the root after the rename is a failed restore: it leaves a marker
+//! that `open` accepts, and a power loss can erase the rename. Every sync must finish before `open`,
+//! `adopt` or any other program opens a restored file: the first put of a handle syncs the root and the log
+//! alone, and a
 //! repeat acknowledges a row it finds in the file with no sync of that file. The syncs belong to commentlint: allow(JUDGE)
 //! [`Durability::Full`] alone. commentlint: allow(JUDGE)
 //!
@@ -92,7 +94,8 @@
 //! compartment's file and any log, index or journal the open found as they were: the refused connection's commentlint: allow(JUDGE)
 //! close copies no frame into the file. Where the open found none of them before its first read, that commentlint: allow(JUDGE)
 //! close, where it is the file's last and no frame waits in the log, removes the log and index the read commentlint: allow(JUDGE)
-//! made, and a log that holds a peer's frames stays with its index. A handle commentlint: allow(JUDGE)
+//! made; with `SQLITE_FCNTL_PERSIST_WAL` enabled on the connection, that close preserves both. A log that
+//! holds a peer's frames stays with its index. A handle
 //! is quarantined by an engine error of the commentlint: allow(JUDGE)
 //! probe, `BEGIN`, the upsert or `COMMIT` other than a busy probe or `BEGIN` or an oversized payload, by commentlint: allow(JUDGE)
 //! a failed sync that the adapter runs or that an engine call reports, by a connection closed inside its commentlint: allow(JUDGE)
