@@ -6,9 +6,10 @@
 // (the token and its successor, which a grant or a cancel stores; fencePasses is the record store's equality
 // test of a presented token with the stored one). Each action follows one step of a kernel verb of the task,
 // lease and ledger modules of the kernel crate, a read or a commit, or one event of its environment (expire,
-// kill, send); the record store's commit check decides the versions and the fence. The fixed lines come word for word from rows model-i2, model-i3
-// and model-i6 of the enrollment's statement ledger and its statement sheets; the actions, the start state,
-// the step and the witnesses are written around them, and the decision file records each choice.
+// kill, send); the record store's commit check decides the versions and the fence. The fixed lines come word
+// for word from rows model-i2, model-i3 and model-i6 of the enrollment's statement ledger and its statement
+// sheets; the actions, the start state, the step and the witnesses are written around them, and the decision
+// file records each choice.
 //
 // Assumption: a commit tests its guards and applies its puts as one step. Outside claim and settle, which
 // read and then commit, a verb's read and its commit are one step too.
