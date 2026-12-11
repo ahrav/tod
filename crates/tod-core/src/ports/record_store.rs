@@ -76,6 +76,30 @@ pub trait RecordStore: Send + Sync {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError>;
 
+    /// The records of [`IndexEntry::kind`] whose [`index_entries`] hold `entry` and whose key is greater than
+    /// `after`, in key order, at most `limit` of them. The read answers every entry; for a time entry it returns
+    /// the records at exactly that time. A cursor key of an earlier kind than the entry's starts at the first
+    /// match, and one of a later kind returns no record.
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError>;
+
+    /// The records of [`DueIndex::kind`] whose time under `index` ([`DueIndex::time_of`]) is at or before
+    /// `through` and whose pair of that time and their key is greater than `after`, in that order, at most
+    /// `limit` of them. The store reads no clock for the answer: `through` alone bounds the times. `after` is an
+    /// exclusive bound that may name a pair that was never stored, and a page shorter than its limit is the last.
+    /// A record whose time moves between two pages of a walk may be returned twice or not at all.
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError>;
+
     /// `commit` judges the transaction and applies its puts in one atomic step against every other commit, so each
     /// guard and put expectation still holds when the puts land. An available store returns
     /// [`CommitError::Invalid`] when [`Transaction::is_valid`] returns `false` or when a put's record holds a
@@ -436,22 +460,91 @@ pub enum IndexEntry {
     PendingCorrelation(CorrelationId),
     /// Only an `Open` wait holds a task entry.
     OpenWaitTask(TaskId),
+    /// Every operation holds the entry of its task.
+    OperationTask(TaskId),
+    /// A link whose origin is `Owner` holds the entry of its `to` subject.
+    OwnerLinkTo(SubjectId),
+    /// A `Verified` or `Disputed` claim holds the entry of its subject.
+    ResultOf(SubjectId),
+    /// A task with a parent holds the entry of its parent.
+    ChildOf(TaskId),
+    /// A `Pending` event bound to a task holds the entry of that task.
+    PendingEventTask(TaskId),
+    /// Every wait holds the entry of its task.
+    WaitTask(TaskId),
+    /// A `Pending` or `Running` task holds the time from which a claim may take it: its `created_at` with no
+    /// stored expiry, else one millisecond past the expiry. A task whose expiry is the largest time holds none.
+    ClaimableFrom(Timestamp),
+    /// An `Open` wait holds the entry of its deadline.
+    OpenWaitDeadline(Timestamp),
 }
 
 impl IndexEntry {
-    /// `rows` returns the record kind that can hold the entry. The second value is that kind's least key if
-    /// `mint` succeeds, otherwise `None`.
+    /// The record kind whose records can hold the entry.
+    #[must_use]
+    pub const fn kind(&self) -> RecordKind {
+        match self {
+            Self::Delivery(_)
+            | Self::PendingSource(_)
+            | Self::PendingCorrelation(_)
+            | Self::PendingEventTask(_) => RecordKind::Event,
+            Self::OpenWaitTask(_) | Self::WaitTask(_) | Self::OpenWaitDeadline(_) => {
+                RecordKind::Wait
+            }
+            Self::OperationTask(_) => RecordKind::Operation,
+            Self::OwnerLinkTo(_) => RecordKind::Link,
+            Self::ResultOf(_) => RecordKind::Claim,
+            Self::ChildOf(_) | Self::ClaimableFrom(_) => RecordKind::Task,
+        }
+    }
+
+    /// `rows` returns the record kind that can hold the entry. The second value is that kind's least key where
+    /// the kind's id is minted and `mint` succeeds, otherwise `None`.
     fn rows(&self) -> (RecordKind, Option<Key>) {
         let first = Timestamp::from_millis(0);
+        let kind = self.kind();
+        let least = match kind {
+            RecordKind::Event => EventId::mint(first, 0).map(Key::Event),
+            RecordKind::Wait => CorrelationId::mint(first, 0).map(Key::Wait),
+            RecordKind::Task => TaskId::mint(first, 0).map(Key::Task),
+            RecordKind::Link => LinkId::mint(first, 0).map(Key::Link),
+            RecordKind::Claim => ClaimId::mint(first, 0).map(Key::Claim),
+            _ => None,
+        };
+        (kind, least)
+    }
+}
+
+/// A time-ordered index that [`RecordStore::records_due`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DueIndex {
+    /// The tasks by [`IndexEntry::ClaimableFrom`].
+    ClaimableFrom,
+    /// The waits by [`IndexEntry::OpenWaitDeadline`].
+    OpenWaitDeadline,
+}
+
+impl DueIndex {
+    /// The record kind the index holds.
+    #[must_use]
+    pub const fn kind(self) -> RecordKind {
         match self {
-            Self::Delivery(_) | Self::PendingSource(_) | Self::PendingCorrelation(_) => {
-                (RecordKind::Event, EventId::mint(first, 0).map(Key::Event))
-            }
-            Self::OpenWaitTask(_) => (
-                RecordKind::Wait,
-                CorrelationId::mint(first, 0).map(Key::Wait),
-            ),
+            Self::ClaimableFrom => RecordKind::Task,
+            Self::OpenWaitDeadline => RecordKind::Wait,
         }
+    }
+
+    /// The record's time under the index, read out of [`index_entries`], or `None` where the record holds no
+    /// entry of the index.
+    #[must_use]
+    pub fn time_of(self, record: &Record) -> Option<Timestamp> {
+        index_entries(record)
+            .into_iter()
+            .find_map(|entry| match (self, entry) {
+                (Self::ClaimableFrom, IndexEntry::ClaimableFrom(at))
+                | (Self::OpenWaitDeadline, IndexEntry::OpenWaitDeadline(at)) => Some(at),
+                _ => None,
+            })
     }
 }
 
@@ -466,22 +559,47 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
                     let source = event.delivery_id.source().clone();
                     entries.push(IndexEntry::PendingSource(source));
                     entries.extend(event.correlation_id.map(IndexEntry::PendingCorrelation));
+                    entries.extend(event.task.map(IndexEntry::PendingEventTask));
                 }
                 EventStatus::Handled => {}
             }
             entries
         }
         Record::Wait(wait) => match wait.state {
-            WaitState::Open => vec![IndexEntry::OpenWaitTask(wait.task)],
-            WaitState::Completed | WaitState::TimedOut | WaitState::Cancelled => Vec::new(),
+            WaitState::Open => vec![
+                IndexEntry::OpenWaitTask(wait.task),
+                IndexEntry::WaitTask(wait.task),
+                IndexEntry::OpenWaitDeadline(wait.deadline),
+            ],
+            WaitState::Completed | WaitState::TimedOut | WaitState::Cancelled => {
+                vec![IndexEntry::WaitTask(wait.task)]
+            }
+        },
+        Record::Task(task) => {
+            let mut entries: Vec<IndexEntry> =
+                task.parent_task.map(IndexEntry::ChildOf).into_iter().collect();
+            let claimable = match task.state {
+                TaskState::Pending | TaskState::Running => match task.lease_expires_at {
+                    None => Some(task.created_at),
+                    Some(expiry) => expiry.as_millis().checked_add(1).map(Timestamp::from_millis),
+                },
+                TaskState::Waiting | TaskState::Done | TaskState::Cancelled => None,
+            };
+            entries.extend(claimable.map(IndexEntry::ClaimableFrom));
+            entries
+        }
+        Record::Operation(operation) => vec![IndexEntry::OperationTask(operation.task)],
+        Record::Link(link) => match link.origin {
+            Origin::Owner => vec![IndexEntry::OwnerLinkTo(link.to)],
+            Origin::Extractor | Origin::Agent => Vec::new(),
+        },
+        Record::Claim(claim) => match claim.state {
+            ClaimState::Verified | ClaimState::Disputed => vec![IndexEntry::ResultOf(claim.subject)],
+            ClaimState::Claimed => Vec::new(),
         },
         Record::Scope(_)
-        | Record::Task(_)
-        | Record::Operation(_)
         | Record::TraceEntry(_)
         | Record::Subject(_)
-        | Record::Link(_)
-        | Record::Claim(_)
         | Record::SourceCursor(_)
         | Record::Note(_) => Vec::new(),
     }
@@ -679,6 +797,44 @@ impl RecordStore for InMemoryRecordStore {
         let entry = IndexEntry::OpenWaitTask(task);
         let after = after.map(Key::Wait);
         Ok(self.indexed(&entry, after, limit.get()))
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        Ok(self.indexed(entry, after.cloned(), limit.get()))
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let state = self.lock();
+        let kind = index.kind();
+        let mut due: Vec<(Timestamp, &Versioned)> = state
+            .rows
+            .iter()
+            .filter(|(key, _)| key.kind() == kind)
+            .filter_map(|(key, row)| {
+                let at = index.time_of(row.record())?;
+                let past = after.is_none_or(|(time, last)| (at, key) > (*time, last));
+                (at <= through && past).then_some((at, row))
+            })
+            .collect();
+        due.sort_by(|(left, one), (right, two)| {
+            (left, one.record().key()).cmp(&(right, two.record().key()))
+        });
+        Ok(due
+            .into_iter()
+            .take(limit.get())
+            .map(|(_, row)| row.clone())
+            .collect())
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -3999,7 +4155,7 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     use super::{
-        CommitError, Expect, InMemoryRecordStore, IndexEntry, Key, Mint, PAGE_BOUND, PageLimit,
+        CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, Key, Mint, PAGE_BOUND, PageLimit,
         PendingSummary, Put, Record, RecordKind, RecordStore, Transaction, Versioned, conformance,
         conformance_indexed, index_entries, judge, wait_of, with_schema,
     };
@@ -4056,6 +4212,25 @@ mod tests {
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
             self.inner.open_waits_of_task(task, after, limit)
+        }
+
+        fn records_with(
+            &self,
+            entry: &IndexEntry,
+            after: Option<&Key>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_with(entry, after, limit)
+        }
+
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_due(index, through, after, limit)
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -4956,6 +5131,25 @@ mod tests {
                     || index_entries(row.record()).contains(&IndexEntry::OpenWaitTask(task))
             };
             Ok(rows.filter(open).collect())
+        }
+
+        fn records_with(
+            &self,
+            entry: &IndexEntry,
+            after: Option<&Key>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_with(entry, after, limit)
+        }
+
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_due(index, through, after, limit)
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
