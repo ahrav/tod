@@ -3,7 +3,7 @@
 
 use crate::records::{
     CancelRule, CorrelationId, DestinationId, EffectKind, EventId, FencingToken, IntakeFailure,
-    Position, Statement, TaskId, Timestamp, Trigger, WaitState,
+    Key, Position, Statement, TaskId, Timestamp, Trigger, WaitState,
 };
 
 /// The length of a lease, in milliseconds of the record store's clock.
@@ -135,6 +135,21 @@ impl EffectRequest {
     }
 }
 
+/// A run's request to change the record at `target`, a scope or a judge record, with the change as opaque
+/// `payload` bytes. `Kernel::propose_change` takes it, and the host judges it from stored records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRequest {
+    pub target: Key,
+    pub payload: Vec<u8>,
+}
+
+impl ChangeRequest {
+    #[must_use]
+    pub fn new(target: Key, payload: Vec<u8>) -> Self {
+        Self { target, payload }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     pub text: Statement,
@@ -183,6 +198,8 @@ pub enum HealthState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntakeOutcome {
     pub stored: Vec<EventId>,
+    /// For each `intake` call, the events it stored plus `duplicates` equal the deliveries the call consumed: a
+    /// repeat of a key inside one read counts as a duplicate, as a repeat of a stored key does.
     pub duplicates: usize,
     pub position: Position,
 }

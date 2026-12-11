@@ -15,3 +15,4 @@ serde = { version = "1.0", default-features = false, features = ["derive", "allo
 
 [dev-dependencies]
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+tod-kernel = { path = "../tod-kernel" }

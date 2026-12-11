@@ -329,3 +329,92 @@ fn reads_after_the_release_follow_the_manifest_and_stop_at_a_part_error() {
         "the reads end at the part that refused"
     );
 }
+
+/// The rebuild reserves the offsets' room only after the read of the first part that holds bytes, so the
+/// reader's copy of that part comes first. The thread's budget holds one copy of the part and too little room
+/// beside it for the offsets: the reader's copy succeeds and the offsets' reservation is refused as
+/// `PromptTooLarge`, ahead of the part or behind empty parts, whose breakpoints take offset zero. A budget that
+/// holds the copy and the offsets' room rebuilds the same manifest.
+#[test]
+fn the_offsets_are_reserved_after_the_first_read_that_holds_bytes() {
+    /// The budget's room beside one copy of the part, less than the offsets' room.
+    const SPARE: usize = 64;
+    /// Breakpoints enough that their offsets' room passes `SPARE`.
+    const COUNT: usize = 4 * SPARE / std::mem::size_of::<u64>();
+    let part = vec![0x96_u8; PART];
+    let hash = ContentHash::of(&part);
+    let stated = u64::try_from(PART).expect("a test length fits u64");
+    let room = COUNT * std::mem::size_of::<u64>();
+    assert!(
+        room > SPARE && room <= PART,
+        "the offsets' room fits the budget alone"
+    );
+    for first in [0, COUNT - 1] {
+        let mut parts = vec![EvidenceRef::Blob(ContentHash::of(b"")); COUNT];
+        parts[first] = EvidenceRef::Blob(hash);
+        let last = u64::try_from(COUNT).expect("a test count fits u64");
+        let manifest =
+            Manifest::new(parts, (1..=last).collect(), stated, hash).expect("rising breakpoints");
+        let read = |index: usize, _: &EvidenceRef| {
+            Ok(if index == first {
+                part.clone()
+            } else {
+                Vec::new()
+            })
+        };
+        assert_eq!(
+            within_room(PART + SPARE, || manifest.rebuild(read)),
+            Err(TraceError::PromptTooLarge),
+            "the reader's copy comes before the offsets' reservation, which is refused"
+        );
+        let prompt = within_room(PART + room, || manifest.rebuild(read))
+            .expect("room for the copy and the offsets rebuilds");
+        assert_eq!(prompt.bytes(), &part[..]);
+        let offsets: Vec<u64> = (0..COUNT)
+            .map(|at| if at < first { 0 } else { stated })
+            .collect();
+        assert_eq!(prompt.breakpoint_offsets(), &offsets[..]);
+    }
+}
+
+/// The rebuild reserves the offsets' room before it grows the first nonempty part's buffer to `total_len`, so
+/// the offsets are live while the growth asks for its new block, and a growth that cannot fit beside them fails
+/// fallibly and releases both buffers before the next read. Two parts of the same length fill the prompt. The
+/// thread's budget holds the first part's copy and the grown buffer, and too little room beside them for the
+/// offsets and the reader's copy of the second part: the growth is refused, the second read fits in the room
+/// the release frees, and the rebuild refuses as `PromptTooLarge`. The reader copies fallibly and gives
+/// `MissingPart` for a copy the budget cannot hold, so a read that finds no room fails this test and ends no
+/// process. A budget that holds the offsets beside the growth rebuilds the same manifest.
+#[test]
+fn the_offsets_are_live_while_the_first_buffer_grows() {
+    let parts = [vec![0x11_u8; PART], vec![0x22_u8; PART]];
+    let whole = parts.concat();
+    let refs = parts
+        .iter()
+        .map(|part| EvidenceRef::Blob(ContentHash::of(part)))
+        .collect();
+    let stated = u64::try_from(whole.len()).expect("a test length fits u64");
+    let manifest = Manifest::new(refs, vec![1, 2], stated, ContentHash::of(&whole))
+        .expect("rising breakpoints");
+    let room = 2 * std::mem::size_of::<u64>();
+    let reads = Cell::new(0_usize);
+    let read = |index: usize, _: &EvidenceRef| {
+        reads.set(reads.get() + 1);
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(PART)
+            .map_err(|_| TraceError::MissingPart(index))?;
+        copy.extend_from_slice(&parts[index]);
+        Ok(copy)
+    };
+    assert_eq!(
+        within_room(PART + 2 * PART, || manifest.rebuild(read)),
+        Err(TraceError::PromptTooLarge),
+        "the growth beside the offsets is refused and the second read fits after the release"
+    );
+    assert_eq!(reads.get(), 2, "the rebuild reads both parts");
+    let prompt = within_room(PART + 2 * PART + room, || manifest.rebuild(read))
+        .expect("room for the offsets beside the growth rebuilds");
+    assert_eq!(prompt.bytes(), &whole[..]);
+    let offsets = [PART, 2 * PART].map(|at| u64::try_from(at).expect("a test offset fits u64"));
+    assert_eq!(prompt.breakpoint_offsets(), &offsets);
+}

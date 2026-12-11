@@ -437,4 +437,262 @@ mod acceptance {
             }
         }
     }
+
+    mod children {
+        use std::ffi::OsString;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::{Path, PathBuf};
+
+        use tod_store_sqlite::{FILE_NAME, SqliteStore};
+
+        use crate::harness::{Child, REFUSED, REFUSED_BY_CHECK, fixed, owner_dir, seed};
+        use crate::scratch::Scratch;
+        use crate::steps::files;
+
+        /// Both kinds of child, the step child and the commit child, are started with three case directories that commentlint: allow(JUDGE)
+        /// resolve outside the scratch root: a directory beside the root, a link beneath the root to that directory, commentlint: allow(JUDGE)
+        /// and the root itself. Each child reports the refusal and ends with the test harness's failure status, and commentlint: allow(JUDGE)
+        /// the directory beside the root stays empty, as do the store names the children would make in the root. commentlint: allow(JUDGE)
+        #[test]
+        fn refuse_a_case_directory_outside_the_scratch_root() {
+            let seed = seed();
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let beside = root.parent().expect("the scratch root has a parent");
+            let outside = Scratch::new(beside, &format!("outside-the-scratch-root-{seed}"));
+            let case = Scratch::new(root, &format!("refuses-outside-{seed}"));
+            let link = case.path().join("link");
+            symlink(outside.path(), &link).expect("link to the directory beside the root");
+            let children = [
+                (crate::steps::TEST, "step 1 1", "site-1"),
+                (crate::quarantine::TEST, "commit hook 0", "hook"),
+            ];
+            let dirs = [
+                (outside.path(), "a directory beside the root"),
+                (link.as_path(), "a link beneath the root to that directory"),
+                (root, "the root itself"),
+            ];
+            for (dir, name) in dirs {
+                for (test, role, store) in children {
+                    let site = format!("the child `{role}` under {name}");
+                    Child::spawn(test, role, seed, dir).refused(&site, REFUSED);
+                    assert!(
+                        fs::symlink_metadata(root.join(store)).is_err(),
+                        "{site} makes no store in the root"
+                    );
+                }
+            }
+            let entries = fs::read_dir(outside.path())
+                .expect("read the directory beside the root")
+                .count();
+            assert_eq!(entries, 0, "no child writes beside the root");
+            fs::remove_file(&link).expect("remove the link");
+            case.remove();
+            outside.remove();
+        }
+
+        /// A closed store that `SqliteStore::create` makes in `outside`, a directory beside the case directory, and
+        /// its files' names and bytes.
+        fn outside_store(outside: &mut Scratch) -> (PathBuf, Vec<(OsString, Vec<u8>)>) {
+            let store = outside.store("store");
+            drop(SqliteStore::create(&store, fixed(1)).expect("create the outside store"));
+            let before = files(&store);
+            (store, before)
+        }
+
+        /// The step child is started with an ordinary case directory under the root whose pass entry `site-1` is a
+        /// link to a closed store outside the case directory. The child reports the refusal, ends with the test
+        /// harness's failure status, and the outside store keeps its files and their bytes.
+        #[test]
+        fn refuse_a_link_at_the_pass_entry() {
+            let seed = seed();
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let mut outside = Scratch::new(root, &format!("pass-entry-target-{seed}"));
+            let (store, before) = outside_store(&mut outside);
+            let case = Scratch::new(root, &format!("pass-entry-link-{seed}"));
+            let link = case.path().join("site-1");
+            symlink(&store, &link).expect("link the pass entry to a store outside");
+            let site = "the step child under a link at site-1";
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site, REFUSED);
+            assert_eq!(
+                files(&store),
+                before,
+                "{site} leaves the outside store's files and bytes"
+            );
+            fs::remove_file(&link).expect("remove the link");
+            case.remove();
+            outside.remove();
+        }
+
+        /// The step child is started with an ordinary case directory under the root whose pass directory `site-1`
+        /// is a real directory holding `store.db` as a link to the file of a closed store outside the case
+        /// directory. The pre-open check `plain_store_files` refuses the link ahead of the engine's no-follow open,
+        /// and the child reports `REFUSED_BY_CHECK` and exits with the test harness's failure status. The outside
+        /// store keeps its files and their bytes, and `site-1` holds the link alone.
+        #[test]
+        fn refuse_a_link_at_the_store_file() {
+            let seed = seed();
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let mut outside = Scratch::new(root, &format!("store-file-target-{seed}"));
+            let (store, before) = outside_store(&mut outside);
+            let mut case = Scratch::new(root, &format!("store-file-link-{seed}"));
+            let pass = case.made_dir(Scratch::CASE, "site-1");
+            let pass = case.dir_path(pass);
+            owner_dir(&pass);
+            let link = pass.join(FILE_NAME);
+            symlink(store.join(FILE_NAME), &link).expect("link the store file to a store outside");
+            let site = "the step child under a link at site-1/store.db";
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
+            assert_eq!(
+                files(&store),
+                before,
+                "{site} leaves the outside store's files and bytes"
+            );
+            let entries = fs::read_dir(&pass).expect("read site-1").count();
+            assert_eq!(entries, 1, "{site} writes no file beside the link");
+            fs::remove_file(&link).expect("remove the link");
+            case.remove();
+            outside.remove();
+        }
+
+        /// The step child is started with an ordinary case directory under the root whose pass directory `site-1`
+        /// is a real directory holding `store.db` as a hard link to the file of a closed store outside the case
+        /// directory. The child reports the refusal, ends with the test harness's failure status, the outside store
+        /// keeps its files and their bytes, and `site-1` holds the link alone.
+        #[test]
+        fn refuse_a_hard_link_at_the_store_file() {
+            let seed = seed();
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let mut outside = Scratch::new(root, &format!("store-file-hard-target-{seed}"));
+            let (store, before) = outside_store(&mut outside);
+            let mut case = Scratch::new(root, &format!("store-file-hard-link-{seed}"));
+            let pass = case.made_dir(Scratch::CASE, "site-1");
+            let pass = case.dir_path(pass);
+            owner_dir(&pass);
+            let link = pass.join(FILE_NAME);
+            fs::hard_link(store.join(FILE_NAME), &link)
+                .expect("hard-link the store file to a store outside");
+            let site = "the step child under a hard link at site-1/store.db";
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
+            fs::remove_file(&link).expect("remove the hard link");
+            assert_eq!(
+                files(&store),
+                before,
+                "{site} leaves the outside store's files and bytes"
+            );
+            let entries = fs::read_dir(&pass).expect("read site-1").count();
+            assert_eq!(entries, 0, "{site} writes no file beside the link");
+            case.remove();
+            outside.remove();
+        }
+
+        /// The commit child is started with the role `commit hook 0` and an ordinary case directory under the root
+        /// whose store directory `hook` is a real directory holding `store.db` as a hard link to the file of a closed
+        /// store outside the case directory. The child reports the refusal, ends with the test harness's failure
+        /// status, the outside store keeps its files and their bytes, and `hook` holds the link alone.
+        #[test]
+        fn refuse_a_hard_link_at_the_commit_child_store_file() {
+            let seed = seed();
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let mut outside = Scratch::new(root, &format!("commit-hard-target-{seed}"));
+            let (store, before) = outside_store(&mut outside);
+            let mut case = Scratch::new(root, &format!("commit-hard-link-{seed}"));
+            let hook = case.made_dir(Scratch::CASE, "hook");
+            let hook = case.dir_path(hook);
+            owner_dir(&hook);
+            let link = hook.join(FILE_NAME);
+            fs::hard_link(store.join(FILE_NAME), &link)
+                .expect("hard-link the store file to a store outside");
+            let entries = fs::read_dir(&hook).expect("read hook").count();
+            let site = "the commit child under a hard link at hook/store.db";
+            Child::spawn(crate::quarantine::TEST, "commit hook 0", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
+            let after = fs::read_dir(&hook).expect("read hook").count();
+            fs::remove_file(&link).expect("remove the hard link");
+            assert_eq!(
+                files(&store),
+                before,
+                "{site} leaves the outside store's files and bytes"
+            );
+            assert_eq!(
+                (entries, after),
+                (1, 1),
+                "{site} writes no file beside the link"
+            );
+            case.remove();
+            outside.remove();
+        }
+
+        /// The step child is started with an ordinary case directory under the root whose pass directory `site-1`
+        /// is a real directory holding `store.db` as a symbolic link to a missing name in a directory outside the
+        /// case directory. The pre-open check `plain_store_files` refuses the link ahead of the engine's no-follow
+        /// open, and the child reports `REFUSED_BY_CHECK` and exits with the test harness's failure status. The
+        /// missing name stays absent, the outside directory stays empty, and `site-1` holds the link alone.
+        #[test]
+        fn refuse_a_dangling_link_at_the_store_file() {
+            let seed = seed();
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let outside = Scratch::new(root, &format!("store-file-dangling-target-{seed}"));
+            let target = outside.path().join(FILE_NAME);
+            assert!(
+                fs::symlink_metadata(&target).is_err(),
+                "the link's target is absent before the child runs"
+            );
+            let mut case = Scratch::new(root, &format!("store-file-dangling-link-{seed}"));
+            let pass = case.made_dir(Scratch::CASE, "site-1");
+            let pass = case.dir_path(pass);
+            owner_dir(&pass);
+            let link = pass.join(FILE_NAME);
+            symlink(&target, &link).expect("link the store file to a missing name");
+            let site = "the step child under a dangling link at site-1/store.db";
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
+            assert!(
+                fs::symlink_metadata(&target).is_err(),
+                "{site} creates no file at the link's target"
+            );
+            let outside_entries = fs::read_dir(outside.path())
+                .expect("read the outside directory")
+                .count();
+            assert_eq!(outside_entries, 0, "{site} writes nothing outside the case");
+            let entries = fs::read_dir(&pass).expect("read site-1").count();
+            assert_eq!(entries, 1, "{site} writes no file beside the link");
+            fs::remove_file(&link).expect("remove the link");
+            case.remove();
+            outside.remove();
+        }
+
+        /// The step child is started with an ordinary case directory under the root whose pass directory `site-1`
+        /// is a real directory holding `store.db` as a symbolic link to itself, which the engine cannot resolve.
+        /// The child reports the refusal, ends with the test harness's failure status, and `site-1` holds the link
+        /// alone.
+        #[test]
+        fn refuse_a_store_file_that_links_to_itself() {
+            let seed = seed();
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let mut case = Scratch::new(root, &format!("store-file-self-link-{seed}"));
+            let pass = case.made_dir(Scratch::CASE, "site-1");
+            let pass = case.dir_path(pass);
+            owner_dir(&pass);
+            let link = pass.join(FILE_NAME);
+            symlink(FILE_NAME, &link).expect("link the store file to itself");
+            let site = "the step child under a self-link at site-1/store.db";
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
+            let entries = fs::read_dir(&pass).expect("read site-1").count();
+            assert_eq!(entries, 1, "{site} writes no file beside the link");
+            fs::remove_file(&link).expect("remove the link");
+            case.remove();
+        }
+
+        /// The step child's site wait is given one second while its child repeats an accepted reading line and commentlint: allow(JUDGE)
+        /// reports no site. The wait ends by its timeout within twenty seconds, and its message names the site and commentlint: allow(JUDGE)
+        /// the last line heard. commentlint: allow(JUDGE)
+        #[test]
+        fn end_a_site_wait_that_hears_no_site() {
+            crate::steps::repeats();
+        }
+    }
 }

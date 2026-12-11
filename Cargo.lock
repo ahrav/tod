@@ -297,6 +297,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "tod-kernel",
 ]
 
 [[package]]

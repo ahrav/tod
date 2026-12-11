@@ -58,6 +58,33 @@ mod conformance {
         }
     }
 
+    mod compute {
+        use tod_core::ports::compute::{Compute, InMemoryCompute, Instance, conformance};
+        use tod_core::records::{TaskId, Timestamp};
+
+        #[test]
+        fn in_memory() {
+            let compute = InMemoryCompute::default();
+            let until = Timestamp::from_millis(60_000);
+            let [a, b, c, d] = [1, 2, 3, 4].map(|n| {
+                TaskId::mint(Timestamp::from_millis(5), n).expect("a time inside the id range")
+            });
+            assert_eq!(
+                compute.release(Instance::new(u64::MAX)),
+                Ok(()),
+                "release answers Ok for a handle never provisioned"
+            );
+            let first = compute.provision(a, until).expect("provision answers");
+            assert_eq!(first, Instance::new(1), "handles are numbered from 1");
+            assert_eq!(compute.release(first), Ok(()), "release answers");
+            let next = compute.provision(a, until).expect("provision answers");
+            assert_eq!(next, Instance::new(2), "a released handle is not reused");
+            assert_eq!(compute.release(next), Ok(()), "release answers");
+            conformance(&compute, [a, b], until);
+            conformance(&compute, [c, d], until);
+        }
+    }
+
     mod destination {
         use tod_core::port_error::PortErrorKind;
         use tod_core::ports::destination::{Destination, InMemoryDestination, conformance};
@@ -330,6 +357,36 @@ mod conformance {
                     "a seed's high bits change its sequence"
                 );
             }
+        }
+    }
+
+    mod failure_bundles {
+        use tod_core::ports::failure_bundles::{
+            BundleKey, FailureBundle, InMemoryFailureBundles, conformance,
+        };
+        use tod_core::records::Locator;
+
+        #[test]
+        fn in_memory() {
+            let bundles = InMemoryFailureBundles::default();
+            let artifacts = ["artifacts/run-7/trace", "artifacts/run-7/log"]
+                .map(|path| Locator::new(path).expect("a valid locator"));
+            let bundle = |key: &str, seed: u64| {
+                let (build, invariant) = ("build-7".to_owned(), "i2".to_owned());
+                FailureBundle::new(
+                    BundleKey::new(key),
+                    build,
+                    seed,
+                    invariant,
+                    artifacts.to_vec(),
+                )
+            };
+            bundles.prepare(bundle("bundle-1", 1));
+            bundles.prepare(bundle("bundle-2", 5));
+            bundles.prepare(bundle("bundle-1", 63));
+            let unknown = BundleKey::new("bundle-3");
+            conformance(&bundles, &bundle("bundle-1", 63), &unknown);
+            conformance(&bundles, &bundle("bundle-2", 5), &unknown);
         }
     }
 
@@ -705,6 +762,251 @@ mod conformance {
                     "a batch refuses a position at or below its start or below the one before"
                 );
             }
+        }
+    }
+
+    mod memory {
+        use tod_core::ports::memory::{InMemoryMemory, Memory, conformance};
+        use tod_core::records::{
+            Claim, ClaimId, CompartmentId, RunId, ScopeId, Statement, SubjectId, Timestamp,
+        };
+
+        #[test]
+        fn in_memory() {
+            let memory = InMemoryMemory::default();
+            conformance(&memory, 1);
+            conformance(&memory, 2);
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let scope = ScopeId::mint(at, 1).expect(mint);
+            let subject = SubjectId::mint(at, 1).expect(mint);
+            let claims = [9, 3, 5].map(|n| {
+                Claim::new(
+                    ClaimId::mint(at, n).expect(mint),
+                    subject,
+                    Statement::new("an ordered claim").expect("a valid statement"),
+                    RunId::mint(at, 1).expect(mint),
+                    false,
+                    scope,
+                    CompartmentId::of(scope),
+                    at,
+                )
+            });
+            for claim in &claims {
+                assert_eq!(memory.remember(claim), Ok(()), "remember answers");
+            }
+            let [nine, three, five] = claims;
+            assert_eq!(
+                memory.recall(CompartmentId::of(scope), subject),
+                Ok(vec![three, five, nine]),
+                "claims are recalled in id order"
+            );
+        }
+    }
+
+    mod model_access {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use tod_core::ports::model_access::{
+            InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRequest, Sent,
+            conformance, conformance_calls,
+        };
+        use tod_core::records::{CorrelationId, InstructionVersion, ModelVersion, Timestamp};
+
+        #[test]
+        fn in_memory() {
+            // Each adapter value keeps its own acceptance history, so `fresh` can reuse run 1.
+            let model = InMemoryModelAccess::default();
+            conformance(&model, [b"first\0\xff request", b"second request"], 1);
+            conformance(&model, [b"first\0\xff request", b"second request"], 2);
+            let fresh = InMemoryModelAccess::default();
+            conformance(&fresh, [b"first\0\xff request", b"second request"], 1);
+
+            let models = ["model-1", "model-2"].map(|text| ModelVersion::new(text).unwrap());
+            let instructions = InstructionVersion::new("instructions-1").unwrap();
+            let first = ModelRequest {
+                prompt: b"first\0\xff request",
+                breakpoints: &[5, 10],
+                model: &models[0],
+                instructions: &instructions,
+                max_output: 8,
+            };
+            let second = ModelRequest {
+                prompt: b"second request",
+                breakpoints: &[6, 13],
+                model: &models[1],
+                instructions: &instructions,
+                max_output: 64,
+            };
+            conformance_calls(&model, [&first, &second], 3);
+            conformance_calls(&model, [&first, &second], 4);
+
+            let sent = |correlation, request: &ModelRequest<'_>| Sent {
+                correlation,
+                prompt: request.prompt.to_vec(),
+                breakpoints: request.breakpoints.to_vec(),
+                model: request.model.clone(),
+                instructions: request.instructions.clone(),
+                max_output: request.max_output,
+            };
+            let suite_id = |run: u128, draw| {
+                CorrelationId::mint(Timestamp::from_millis(0), (run << 16) | draw).unwrap()
+            };
+            let expected: Vec<Sent> = [3, 4]
+                .into_iter()
+                .flat_map(|run| {
+                    [
+                        sent(suite_id(run, 0x8001), &second),
+                        sent(suite_id(run, 0x8000), &first),
+                        sent(suite_id(run, 0x8002), &first),
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                model.calls(),
+                expected,
+                "the log holds each sent call in order, and no spent call"
+            );
+
+            let mut draw = 0;
+            let mut fresh_id = || {
+                draw += 1;
+                CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap()
+            };
+            let spent = suite_id(3, 0x8000);
+            let quote = model.quote(first.model, first.prompt.len() as u64, first.max_output);
+            // The fresh stand-in supplies the expected answer for `first` when `model` repeats the call after
+            // scripted faults and spent calls.
+            let unused = InMemoryModelAccess::default()
+                .call(fresh_id(), &first)
+                .expect("a fresh call answers");
+            for fault in ModelFault::ALL {
+                let scripted = ModelError::new(fault, &format!("scripted {}", fault.as_str()));
+                let superseded = if fault == ModelFault::Server {
+                    ModelFault::Unknown
+                } else {
+                    ModelFault::Server
+                };
+                model.fail_next(ModelError::new(superseded, "superseded"));
+                model.fail_next(scripted.clone());
+                assert_eq!(
+                    model.quote(first.model, first.prompt.len() as u64, first.max_output),
+                    quote
+                );
+                let logged = model.calls().len();
+                let refused = model.call(spent, &second).unwrap_err();
+                assert_eq!(refused.fault(), ModelFault::Invalid);
+                assert_eq!(model.calls().len(), logged);
+                let correlation = fresh_id();
+                assert_eq!(
+                    model.call(correlation, &first),
+                    Err(scripted),
+                    "quoting and rejecting a spent id leave the scripted fault armed"
+                );
+                let log = model.calls();
+                assert_eq!(log.len(), logged + 1);
+                assert_eq!(log.last(), Some(&sent(correlation, &first)));
+                for request in [&first, &second] {
+                    let repeat = model.call(correlation, request).unwrap_err();
+                    assert_eq!(repeat.fault(), ModelFault::Invalid);
+                }
+                assert_eq!(model.calls().len(), logged + 1);
+                assert_eq!(
+                    model.call(fresh_id(), &first),
+                    Ok(unused.clone()),
+                    "the answer reads no earlier call, scripted fault or spent call"
+                );
+            }
+
+            for seed in [0, 1, 63, u64::MAX] {
+                let one = InMemoryModelAccess::new(seed)
+                    .call(fresh_id(), &second)
+                    .expect("a fresh call answers");
+                let two = InMemoryModelAccess::new(seed)
+                    .call(fresh_id(), &second)
+                    .expect("a fresh call answers");
+                assert_eq!(one, two, "seed {seed}: the answer reads no correlation id");
+            }
+            assert_eq!(
+                InMemoryModelAccess::default()
+                    .call(fresh_id(), &first)
+                    .expect("a fresh call answers"),
+                InMemoryModelAccess::new(0)
+                    .call(fresh_id(), &first)
+                    .expect("a fresh call answers")
+            );
+            let mut output = |seed| {
+                InMemoryModelAccess::new(seed)
+                    .call(fresh_id(), &second)
+                    .unwrap()
+                    .output
+            };
+            assert_ne!(output(0), output(1));
+
+            let forward = InMemoryModelAccess::new(7);
+            let backward = InMemoryModelAccess::new(7);
+            let mut answer = |stand_in: &InMemoryModelAccess, request| {
+                stand_in
+                    .call(fresh_id(), request)
+                    .expect("a fresh call answers")
+            };
+            let forward_first = answer(&forward, &first);
+            let forward_second = answer(&forward, &second);
+            let backward_second = answer(&backward, &second);
+            let backward_first = answer(&backward, &first);
+            assert_eq!(
+                forward_first, backward_first,
+                "the answer reads no call order"
+            );
+            assert_eq!(
+                forward_second, backward_second,
+                "the answer reads no call order"
+            );
+
+            // The adapter releases its lock before it runs the hook, so the hook's `calls` returns.
+            let hooked = Arc::new(InMemoryModelAccess::default());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (weak, observed) = (Arc::downgrade(&hooked), seen.clone());
+            let (asked, len, limit) = (
+                first.model.clone(),
+                first.prompt.len() as u64,
+                first.max_output,
+            );
+            hooked.on_call(Box::new(move || {
+                let adapter = weak.upgrade().unwrap();
+                let last = adapter.calls().last().map(|entry| entry.correlation);
+                let quote = adapter.quote(&asked, len, limit);
+                observed.lock().unwrap().push((last, quote));
+            }));
+            let in_flight = fresh_id();
+            assert!(hooked.call(in_flight, &first).is_ok());
+            let quote = hooked.quote(first.model, first.prompt.len() as u64, first.max_output);
+            assert_eq!(*seen.lock().unwrap(), [(Some(in_flight), quote)]);
+            assert!(hooked.call(in_flight, &first).is_err());
+            assert_eq!(seen.lock().unwrap().len(), 1, "a spent call runs no hook");
+            let again = fresh_id();
+            assert!(hooked.call(again, &first).is_ok());
+            let faulted = fresh_id();
+            let scripted = ModelError::new(ModelFault::Server, "scripted for the hook");
+            hooked.fail_next(scripted.clone());
+            assert_eq!(hooked.call(faulted, &first), Err(scripted));
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [in_flight, again, faulted].map(|id| (Some(id), quote)),
+                "the hook runs in each sent call, a faulted one among them"
+            );
+            let later = Arc::new(AtomicUsize::new(0));
+            let counted_later = later.clone();
+            hooked.on_call(Box::new(move || {
+                counted_later.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert!(hooked.call(fresh_id(), &second).is_ok());
+            assert_eq!(
+                (seen.lock().unwrap().len(), later.load(Ordering::SeqCst)),
+                (3, 1),
+                "a later hook replaces the first"
+            );
         }
     }
 
@@ -1322,6 +1624,216 @@ mod conformance {
                 let rule = "a killed handle answers the four reads after another handle's commit";
                 assert_eq!(reads(&worker), expected, "{rule}");
             }
+        }
+    }
+
+    mod router {
+        use tod_core::ports::router::{InMemoryRouter, conformance};
+        use tod_core::records::{
+            CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
+            EventKind, ScopeId, SourceId, SubjectId, TaskId, Timestamp,
+        };
+
+        #[test]
+        fn in_memory() {
+            let router = InMemoryRouter;
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let scope = ScopeId::mint(at, 1).expect(mint);
+            let delivery = DeliveryId::new(
+                SourceId::new("conformance").expect("a valid source"),
+                DeliveryKey::new("router-1").expect("a valid key"),
+            );
+            let mut unbound = Event::new(
+                EventId::mint(at, 1).expect(mint),
+                delivery,
+                EventKind::new("conformance").expect("a valid label"),
+                ContentHash::of(b"router event"),
+                scope,
+                CompartmentId::of(scope),
+                at,
+            );
+            unbound.subjects.push(SubjectId::mint(at, 1).expect(mint));
+            let task = TaskId::mint(at, 1).expect(mint);
+            let correlation = CorrelationId::mint(at, 1).expect(mint);
+            conformance(&router, &unbound, task, correlation);
+        }
+    }
+
+    mod runner {
+        use tod_core::ports::runner::{InMemoryRunner, conformance};
+        use tod_core::records::{TaskId, Timestamp};
+
+        #[test]
+        fn in_memory() {
+            let runner = InMemoryRunner::default();
+            let tasks = [1, 2].map(|n| {
+                TaskId::mint(Timestamp::from_millis(5), n).expect("a time inside the id range")
+            });
+            conformance(&runner, tasks, 1);
+            conformance(&runner, tasks, 2);
+        }
+    }
+
+    mod sandbox {
+        use tod_core::ports::sandbox::{InMemorySandbox, conformance};
+
+        #[test]
+        fn in_memory() {
+            let sandbox = InMemorySandbox::default();
+            conformance(&sandbox, [b"first\0\xff request", b"second request"], 1);
+            conformance(&sandbox, [b"first\0\xff request", b"second request"], 2);
+        }
+    }
+
+    mod search {
+        use tod_core::ports::search::{InMemorySearch, Search, conformance};
+        use tod_core::records::{CompartmentId, Key, ScopeId, SubjectId, Timestamp};
+
+        #[test]
+        fn in_memory() {
+            let search = InMemorySearch::default();
+            conformance(&search, 1);
+            conformance(&search, 2);
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let compartment = CompartmentId::of(ScopeId::mint(at, 1).expect(mint));
+            let [nine, three, five] =
+                [9, 3, 5].map(|n| Key::Subject(SubjectId::mint(at, n).expect(mint)));
+            for key in [&nine, &three, &five] {
+                let indexed = search.index(compartment, key.clone(), "an ordered text");
+                assert_eq!(indexed, Ok(()), "index answers");
+            }
+            assert_eq!(
+                search.query(compartment, "ordered", 8),
+                Ok(vec![three, five, nine]),
+                "a query gives keys in key order"
+            );
+        }
+    }
+
+    mod secrets {
+        use tod_core::ports::secrets::{InMemorySecrets, Secret, conformance};
+        use tod_core::records::{ScopeId, Timestamp};
+
+        #[test]
+        fn in_memory() {
+            let secrets = InMemorySecrets::default();
+            let at = Timestamp::from_millis(5);
+            let [scope, other, third] =
+                [1, 2, 3].map(|n| ScopeId::mint(at, n).expect("a time inside the id range"));
+            let secret = Secret::new(b"s3cret\0".to_vec());
+            let peer = Secret::new(b"s3cret\0 of a third scope".to_vec());
+            let backup = Secret::new(b"backup bytes".to_vec());
+            secrets.set(scope, "token", Secret::new(b"first".to_vec()));
+            secrets.set(scope, "backup", backup.clone());
+            secrets.set(scope, "token", secret.clone());
+            secrets.set(third, "token", peer.clone());
+            secrets.set(other, "other-token", Secret::new(b"other".to_vec()));
+            conformance(&secrets, scope, ["token", "other-token"], &secret, other);
+            conformance(&secrets, third, ["token", "other-token"], &peer, other);
+            conformance(&secrets, scope, ["backup", "other-token"], &backup, other);
+            assert_eq!(
+                format!("{secret:?}"),
+                "Secret(..)",
+                "Debug shows no byte of a secret"
+            );
+        }
+    }
+
+    mod task_engine {
+        use tod_core::ports::task_engine::{InMemoryTaskEngine, TaskEngine, conformance};
+        use tod_core::records::{FencingToken, TaskId, Timestamp, WorkerId};
+
+        #[test]
+        fn in_memory() {
+            let engine = InMemoryTaskEngine::default();
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let [a, b, c, d, third] = [1, 2, 3, 4, 5].map(|n| TaskId::mint(at, n).expect(mint));
+            conformance(&engine, [a, b], 1);
+            conformance(&engine, [c, d], 2);
+            let worker = WorkerId::mint(at, 1).expect(mint);
+            for _ in 0..2 {
+                assert_eq!(
+                    engine.claim(third, worker),
+                    Ok(Some(FencingToken::new(1).expect("a valid token"))),
+                    "the holder's claims return token 1"
+                );
+            }
+        }
+    }
+
+    mod tracker {
+        use tod_core::ports::tracker::{InMemoryTracker, Item, ItemKey, conformance};
+
+        #[test]
+        fn in_memory() {
+            let tracker = InMemoryTracker::default();
+            let item = |key: &str, state: &str| {
+                let labels = vec!["triaged".to_owned(), "bug".to_owned()];
+                let comments = vec!["please retest".to_owned(), "fixed in review".to_owned()];
+                Item::new(ItemKey::new(key), state.to_owned(), labels, comments)
+            };
+            tracker.prepare(item("item-1", "open"));
+            tracker.prepare(item("item-2", "open"));
+            tracker.prepare(item("item-1", "closed"));
+            let unknown = ItemKey::new("item-3");
+            conformance(&tracker, &item("item-1", "closed"), &unknown);
+            conformance(&tracker, &item("item-2", "open"), &unknown);
+        }
+    }
+
+    mod version_control {
+        use tod_core::ports::version_control::{
+            Change, ChangeKey, InMemoryVersionControl, conformance,
+        };
+        use tod_core::records::CommitId;
+
+        #[test]
+        fn in_memory() {
+            let version_control = InMemoryVersionControl::default();
+            let change = |key: &str, commit: &str| {
+                let commit = CommitId::new(commit).expect("a valid commit");
+                let reviews = vec!["request changes".to_owned(), "approve".to_owned()];
+                Change::new(ChangeKey::new(key), "kernel".to_owned(), commit, reviews)
+            };
+            version_control.prepare(change("change-1", "c0ffee"));
+            version_control.prepare(change("change-2", "facade"));
+            version_control.prepare(change("change-1", "decade"));
+            let unknown = ChangeKey::new("change-3");
+            conformance(&version_control, &change("change-1", "decade"), &unknown);
+            conformance(&version_control, &change("change-2", "facade"), &unknown);
+        }
+    }
+
+    mod work_queue {
+        use tod_core::ports::work_queue::{InMemoryWorkQueue, WorkQueue, conformance};
+        use tod_core::records::{TaskId, Timestamp};
+
+        #[test]
+        fn in_memory() {
+            let queue = InMemoryWorkQueue::default();
+            assert_eq!(queue.next(), Ok(None), "a new queue holds no task");
+            let tasks = [9, 3, 5].map(|n| {
+                TaskId::mint(Timestamp::from_millis(n), 0).expect("a time inside the id range")
+            });
+            for task in tasks.iter().chain(&tasks[..1]) {
+                queue.push(*task);
+            }
+            conformance(&queue, &tasks);
+            queue.push(tasks[0]);
+            conformance(&queue, &tasks[..1]);
+            for task in tasks.iter().chain(&tasks[..1]) {
+                queue.push(*task);
+            }
+            let drawn: Vec<_> = (0..4).map(|_| queue.next()).collect();
+            let [nine, three, five] = tasks.map(|task| Ok(Some(task)));
+            assert_eq!(
+                drawn,
+                vec![three, five, nine, Ok(None)],
+                "tasks come out in id order, each once"
+            );
         }
     }
 }

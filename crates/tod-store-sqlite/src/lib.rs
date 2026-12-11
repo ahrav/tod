@@ -175,6 +175,8 @@ impl SqliteStore {
             connection,
             clock,
             false,
+            true,
+            Some(&path),
             schema.map(|schema| (meta, schema)),
         )
     }
@@ -189,12 +191,19 @@ impl SqliteStore {
     /// The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call and the
     /// life of the returned handle, and lets processes of this binary alone create or replace entries in
     /// `dir`: `open` checks the database and sidecar paths by name, and the engine resolves those names again
-    /// when opening the files.
+    /// when opening the files. For the span of the call the caller keeps the modes as they stand: the mode of the
+    /// store directory itself, of the main file and of each engine file present. A mode that changes inside the
+    /// call to one that `open` refuses can be missed by that call; the next `open` refuses such a mode where it is
+    /// still present when that `open` reads it, since a clean last close removes the log and the index and the
+    /// engine can reset the mode of an empty log or index.
     ///
     /// The caller gives a store whose files the engine can write, as for `from_connection`: `open` reads the
-    /// owner's write bit of each engine file and the main file's access. A store whose log or index is
-    /// read-only for a cause the owner bit does not show (an immutable attribute, a read-only mount) opens, since
-    /// the engine opens such a file read-only, and the engine refuses the handle's first write.
+    /// owner's write bit of the main file and of each engine file, and the main file's access. A store whose
+    /// log or index is read-only for a cause the owner bit does not show (an immutable attribute, a read-only
+    /// mount) opens, since the engine opens such a file read-only, and the engine refuses the handle's first
+    /// write.
+    ///
+    /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
     /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
     /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
@@ -207,8 +216,9 @@ impl SqliteStore {
     /// keeps every frame it holds, a peer's frames committed during the checks among them. Where the log reads
     /// absent or empty as the refusal returns, the close runs the checkpoint, which folds nothing and removes the
     /// empty log and index that the connection opened; frames that a peer commits between that read and the close
-    /// are folded into the main file. A refused pending step can leave uncommitted frames in the log that the
-    /// engine's cache spilled before the step failed; recovery reads past them.
+    /// are folded into the main file. `open` reads the log's length by the path it took, whose bytes need not be commentlint: allow(JUDGE)
+    /// UTF-8. A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before commentlint: allow(JUDGE)
+    /// the step failed; recovery reads past them. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
@@ -228,7 +238,7 @@ impl SqliteStore {
             return Err(OpenError::NotRegularFile);
         };
         let mut mode = directory.permissions().mode() | file.permissions().mode();
-        let (mut journal, mut protected) = (false, false);
+        let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 mode |= found.permissions().mode();
@@ -251,7 +261,8 @@ impl SqliteStore {
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| validate(&connection, layout::STEPS, &path));
-        Self::settle(connection, clock, false, checked)
+        // The connection opens at the engine's default sync level, `FULL`, whether or not the statement took effect.
+        Self::settle(connection, clock, false, true, Some(&path), checked)
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -262,8 +273,9 @@ impl SqliteStore {
     /// in this order. It first turns the connection's close checkpoint off, and the returned handle takes back the commentlint: allow(JUDGE)
     /// caller's setting. Before the connection's first read of the file it refuses a connection inside a commentlint: allow(JUDGE)
     /// transaction or with an active statement, a read-only connection, an attachment, a main file whose name is commentlint: allow(JUDGE)
-    /// no UTF-8 (`open` takes such a path), a main file of 0 or 1 bytes, a rollback journal beside the main file, commentlint: allow(JUDGE)
-    /// a connection whose file no longer stands at its name, exclusive main locking, and the schema repair setting commentlint: allow(JUDGE)
+    /// no UTF-8 (`open` takes such a path), an entry at the main file's name that is no regular file, a symbolic commentlint: allow(JUDGE)
+    /// link among them, a main file of 0 or 1 bytes, a rollback journal beside the main file, a connection whose commentlint: allow(JUDGE)
+    /// file no longer stands at its name, exclusive main locking, and the schema repair setting commentlint: allow(JUDGE)
     /// (`writable_schema`). A connection inside a transaction or with an active statement is refused after a commentlint: allow(JUDGE)
     /// `ROLLBACK`; where that rollback leaves the connection idle, the refusal comes after the checks up to commentlint: allow(JUDGE)
     /// `synchronous`, and where it leaves the connection in use, no further statement runs. It then drops the commentlint: allow(JUDGE)
@@ -276,11 +288,16 @@ impl SqliteStore {
     /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the commentlint: allow(JUDGE)
     /// steps still pending. commentlint: allow(JUDGE)
     ///
-    /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where it has commentlint: allow(JUDGE)
-    /// no attached database and the main file's log reads absent or empty as the refusal returns: the connection commentlint: allow(JUDGE)
-    /// then takes back the caller's setting, and a caller's setting that skips the close checkpoint or keeps the commentlint: allow(JUDGE)
-    /// log leaves the empty log and index beside the file. A connection refused for an attachment keeps the commentlint: allow(JUDGE)
-    /// checkpoint off, so an attached database's log keeps every frame it holds. commentlint: allow(JUDGE)
+    /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where commentlint: allow(JUDGE)
+    /// `synchronous=FULL` read back before the refusal and the main file's log reads absent or empty as the refusal commentlint: allow(JUDGE)
+    /// returns: the connection then takes back the caller's setting, and a caller's setting that skips the close commentlint: allow(JUDGE)
+    /// checkpoint or keeps the log leaves the empty log and index beside the file. A connection refused inside a commentlint: allow(JUDGE)
+    /// transaction whose `ROLLBACK` left it idle reaches that readback. Every other refused connection keeps the commentlint: allow(JUDGE)
+    /// checkpoint off whatever its logs hold: one refused before that readback, an attachment among them, and one commentlint: allow(JUDGE)
+    /// whose `ROLLBACK` left it in use. A peer's commit can reach the log after the refusal reads its length, and a commentlint: allow(JUDGE)
+    /// close below `FULL` would fold it without a sync. Such a close leaves beside the file the empty log and index commentlint: allow(JUDGE)
+    /// that the connection's first read opened, and the next connection that closes last checkpoints the log at its commentlint: allow(JUDGE)
+    /// own level and removes both; an attached database's log keeps every frame it holds. commentlint: allow(JUDGE)
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
@@ -301,8 +318,9 @@ impl SqliteStore {
     /// opened the file in: a rollback-mode file beside a non-empty log opens in write-ahead-log mode until a
     /// close removes the log.
     ///
-    /// The caller's connection owns its SQLite handle and holds no unfinalized statement: the handle closes that commentlint: allow(JUDGE)
-    /// connection, to free the write lock, when a `ROLLBACK` leaves its transaction open. The handle checks that commentlint: allow(JUDGE)
+    /// The caller's connection owns its SQLite handle, holds no unfinalized statement and is the source of no commentlint: allow(JUDGE)
+    /// unfinished backup: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves its commentlint: allow(JUDGE)
+    /// transaction open. The handle checks that commentlint: allow(JUDGE)
     /// `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer the caller installed that commentlint: allow(JUDGE)
     /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract: commentlint: allow(JUDGE)
     /// such a hook can drop a write that the engine then reports as done. commentlint: allow(JUDGE)
@@ -310,6 +328,7 @@ impl SqliteStore {
     /// # Errors
     ///
     /// `InTransaction` for a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
+    /// `NotRegularFile` where the entry at the main file's name is no regular file. commentlint: allow(JUDGE)
     /// `ApplicationId { found: 0 }` for a main file of 0 or 1 bytes. commentlint: allow(JUDGE)
     /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length commentlint: allow(JUDGE)
     /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its commentlint: allow(JUDGE)
@@ -331,25 +350,33 @@ impl SqliteStore {
         steps: &[&str],
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
-        let checked = admit(&connection).and_then(|main| validate(&connection, steps, &main));
-        Self::settle(connection, clock, keep, checked)
+        let mut full = false;
+        let checked =
+            admit(&connection, &mut full).and_then(|main| validate(&connection, steps, &main));
+        Self::settle(connection, clock, keep, full, None, checked)
     }
 
-    /// An admitted handle takes back `keep`, the close checkpoint setting that the connection had before the
-    /// call. A refused connection closes without the checkpoint, except where it has no attached database and commentlint: allow(JUDGE)
-    /// the main file's log reads absent or empty as the refusal returns: that log holds no frame for the commentlint: allow(JUDGE)
-    /// checkpoint to fold, and the close removes the empty log and index that the connection opened. The setting commentlint: allow(JUDGE)
-    /// covers every pager of the connection, and the main log's length says nothing of an attached database's commentlint: allow(JUDGE)
-    /// log, so a connection with an attachment keeps the checkpoint off. commentlint: allow(JUDGE)
+    /// An admitted handle takes back `keep`, the close checkpoint setting that the connection had before the commentlint: allow(JUDGE)
+    /// call. A refused connection closes without the checkpoint, except where `full` holds, the connection's sync commentlint: allow(JUDGE)
+    /// level is `FULL`, and the main file's log reads absent or empty as the refusal returns: the connection then commentlint: allow(JUDGE)
+    /// takes back `keep`, and a close checkpoint removes the empty log and index that the connection opened. A commentlint: allow(JUDGE)
+    /// checkpoint at a lower level, such as `OFF`, would fold a peer's later frames into the main file unsynced. commentlint: allow(JUDGE)
+    /// The attachment check comes before that readback, and the main log's length says nothing of an attached commentlint: allow(JUDGE)
+    /// database's log. `open` and `create` pass `main`, the main file's path as they took it, whose bytes need not commentlint: allow(JUDGE)
+    /// be UTF-8; `from_connection` passes none, and `settle` then reads the connection's own name, which `admit` commentlint: allow(JUDGE)
+    /// refuses as no name before the first read where it is no UTF-8. commentlint: allow(JUDGE)
     fn settle(
         connection: Connection,
         clock: HostClock,
         keep: bool,
+        full: bool,
+        main: Option<&Path>,
         checked: Result<(Meta, Vec<layout::SchemaRow>), OpenError>,
     ) -> Result<Self, OpenError> {
-        let empty = |main: &str| !main.is_empty() && log_len(Path::new(main)).is_ok_and(|n| n == 0);
-        let alone = check_attachment(connection.db_name(2)).is_ok();
-        let released = (checked.is_ok() || (alone && connection.path().is_some_and(empty)))
+        let main = main.or_else(|| connection.path().map(Path::new));
+        let empty =
+            |main: &Path| !main.as_os_str().is_empty() && log_len(main).is_ok_and(|n| n == 0);
+        let released = (checked.is_ok() || full && main.is_some_and(empty))
             .then(|| connection.set_db_config(NO_CHECKPOINT, keep));
         let (meta, schema) = checked?;
         released.transpose().map_err(OpenError::engine(HOLD_LOG))?;
@@ -564,9 +591,10 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
     }
 }
 
-/// `admit` returns the main file's path, empty for a temporary or in-memory database, and the caller's close
-/// checkpoint setting, which the admitted handle takes back.
-fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
+/// `admit` returns the main file's path, which is empty for a database with no file. A readback of commentlint: allow(JUDGE)
+/// `synchronous=FULL` sets `full`, also where `admit` then refuses, `InTransaction` after a rollback that left commentlint: allow(JUDGE)
+/// the connection idle among them. commentlint: allow(JUDGE)
+fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError> {
     const WRITES: &str = "check that the connection writes";
     const LOCKING: &str = "check the main locking mode";
     const NAME: &str = "read the store file's name";
@@ -624,6 +652,7 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
             .execute_batch("PRAGMA writable_schema = RESET")
             .map_err(OpenError::engine(REPAIR))?;
         set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        *full = true;
         Ok(main)
     });
     if !entered_idle {
@@ -663,14 +692,20 @@ fn sidecar(main: &Path, suffix: &str) -> PathBuf {
 /// `preflight` reads metadata alone: closing a descriptor on the main file would drop the process's locks.
 /// The engine deletes a log beside a main file of no page, and replays a rollback journal at its first read,
 /// so a main file whose metadata reads with an error, its name moved away or unreadable, is refused at a named
-/// step; `admit` then refuses a connection whose file another entry at the name replaced.
+/// step, and an entry at the name that is no regular file is refused as `NotRegularFile`; `admit` then refuses a
+/// connection whose file another entry at the name replaced.
 fn preflight(main: &Path) -> Result<(), OpenError> {
     if main.as_os_str().is_empty() {
         return Ok(());
     }
     let found =
         fs::symlink_metadata(main).map_err(OpenError::io("read the store file's metadata"))?;
-    if found.is_file() && found.len() <= 1 {
+    // The `unix` VFS follows a symbolic link at the name, so a link to the connection's own 0-byte file passes
+    // the moved-file check.
+    if !found.is_file() {
+        return Err(OpenError::NotRegularFile);
+    }
+    if found.len() <= 1 {
         return Err(OpenError::ApplicationId { found: 0 });
     }
     match fs::symlink_metadata(sidecar(main, "-journal")) {

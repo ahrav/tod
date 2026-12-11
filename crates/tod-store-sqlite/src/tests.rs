@@ -49,8 +49,8 @@ fn fresh(name: &str) -> PathBuf {
         "/../../target/tod-store-sqlite-unit"
     ));
     fs::create_dir_all(&parent).expect("make the unit tests' directory");
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("set 0700");
     let mut case = scratch::Scratch::new(&parent, name);
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let store = case.store("store");
     cases().push((store.clone(), case));
     store
@@ -201,6 +201,98 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     assert_eq!((read("synchronous"), read("read_uncommitted")), (2, 0));
     drop(inner);
     drop(store);
+    remove(&dir);
+}
+
+/// A refused `open` relies on the `open_file` default of `synchronous=FULL` for its close checkpoint on a WAL
+/// store.
+#[test]
+fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
+    let dir = fresh("default-synchronous");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let connection = open_file(&dir.join(FILE_NAME)).expect("reopen the store file");
+    let synchronous = || -> i64 {
+        connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("read synchronous")
+    };
+    assert_eq!(synchronous(), 2, "the first read of the setting");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(mode, "wal");
+    assert_eq!(
+        synchronous(),
+        2,
+        "the setting after the journal mode reads wal"
+    );
+    // The read of a store table loads the schema and opens the log, where the engine applies its default for a commentlint: allow(JUDGE)
+    // write-ahead-log pager (`SQLITE_DEFAULT_WAL_SYNCHRONOUS`). commentlint: allow(JUDGE)
+    let mark: i64 = connection
+        .query_row("SELECT clock_mark FROM main.meta", [], |row| row.get(0))
+        .expect("read the meta row");
+    assert_eq!(mark, 0);
+    assert!(
+        dir.join(format!("{FILE_NAME}-wal"))
+            .try_exists()
+            .expect("check for the log"),
+        "the read opened the log"
+    );
+    assert_eq!(
+        synchronous(),
+        2,
+        "the setting after the schema loads on the write-ahead-log store"
+    );
+    drop(connection);
+    remove(&dir);
+}
+
+/// The bundled engine compiles `FULL` (2) as two defaults: the ordinary default, which a rollback-journal commentlint: allow(JUDGE)
+/// pager runs at, and the write-ahead-log default, which the engine applies when it opens a store's log. commentlint: allow(JUDGE)
+#[test]
+fn the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default() {
+    let options: Vec<String> = Connection::open_in_memory()
+        .and_then(|connection| {
+            let mut statement = connection.prepare("PRAGMA compile_options")?;
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+        .expect("read the compile options");
+    for define in ["DEFAULT_SYNCHRONOUS=2", "DEFAULT_WAL_SYNCHRONOUS=2"] {
+        assert!(
+            options.iter().any(|option| option == define),
+            "{define} in {options:?}"
+        );
+    }
+    assert!(
+        !options.iter().any(|option| option == "NO_SYNC"),
+        "the linked engine compiles its syncs in: NO_SYNC absent from {options:?}"
+    );
+    let dir = fresh("ordinary-synchronous");
+    fs::create_dir(&dir).expect("make the store directory");
+    let path = dir.join(FILE_NAME);
+    Connection::open(&path)
+        .and_then(|maker| {
+            maker.execute_batch("CREATE TABLE one (id INTEGER PRIMARY KEY)")?;
+            maker.close().map_err(|(_, error)| error)
+        })
+        .expect("make a rollback-journal file");
+    let connection = open_file(&path).expect("reopen the file");
+    let read = |sql: &str| -> String {
+        connection
+            .query_row(sql, [], |row| row.get::<_, rusqlite::types::Value>(0))
+            .map(|value| format!("{value:?}"))
+            .expect("read a setting")
+    };
+    assert_eq!(read("SELECT count(*) FROM sqlite_schema"), "Integer(1)");
+    assert_eq!(read("PRAGMA journal_mode"), "Text(\"delete\")");
+    assert_eq!(
+        read("PRAGMA synchronous"),
+        "Integer(2)",
+        "a rollback-journal pager with no statement that sets the level"
+    );
+    drop(connection);
     remove(&dir);
 }
 
@@ -527,8 +619,13 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
             .expect("turn the close checkpoint on");
         assert!(!hold(&connection).expect("hold the log"), "{sql}");
-        let refusal = admit(&connection).expect_err("an active statement");
+        let mut full = false;
+        let refusal = admit(&connection, &mut full).expect_err("an active statement");
         assert_eq!(refusal, OpenError::InTransaction, "{sql}");
+        assert!(
+            !full,
+            "{sql}: no FULL readback after a rollback that left the statement active"
+        );
         assert!(
             refusal.to_string().contains("active statement"),
             "{refusal}"
@@ -539,7 +636,7 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"
         );
     }
-    assert!(admit(&connection).is_ok());
+    assert!(admit(&connection, &mut false).is_ok());
     drop(connection);
     remove(&dir);
 }
@@ -554,7 +651,9 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
             "PRAGMA synchronous = OFF; BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;",
         )
         .expect("stage a write at synchronous OFF");
-    assert_eq!(admit(&connection), Err(OpenError::InTransaction));
+    let mut full = false;
+    assert_eq!(admit(&connection, &mut full), Err(OpenError::InTransaction));
+    assert!(full, "FULL reads back after a rollback that took effect");
     assert!(connection.is_autocommit());
     let level: i64 = connection
         .query_row("PRAGMA synchronous", [], |row| row.get(0))
@@ -2327,6 +2426,7 @@ mod teardown {
     use std::os::unix::fs::symlink;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
 
     use super::scratch::Scratch;
 
@@ -2408,6 +2508,54 @@ mod teardown {
         assert!(refused.contains(&root.display().to_string()), "{refused}");
         sentinel_stands(&target);
         fs::remove_file(&root).expect("remove the link");
+        outside.remove();
+    }
+
+    fn born(path: &Path) -> SystemTime {
+        fs::symlink_metadata(path)
+            .and_then(|found| found.created())
+            .expect("read a birth time")
+    }
+
+    /// A case whose directory is born after `than`, so a directory moved in from `than` is older than the case. commentlint: allow(JUDGE)
+    fn newer_case(name: &str, than: &Path) -> Scratch {
+        for _ in 0..100_000 {
+            let case = Scratch::new(&parent(), name);
+            if born(case.path()) > born(than) {
+                return case;
+            }
+            case.remove();
+        }
+        panic!("no case directory is born after {}", than.display());
+    }
+
+    /// A directory that stood before the case, moved to a recorded name, stops teardown before it unlinks commentlint: allow(JUDGE)
+    /// anything inside: at a store directory and at a directory that holds one. commentlint: allow(JUDGE)
+    #[test]
+    fn an_older_directory_at_a_recorded_name_stops_teardown_before_any_unlink() {
+        let (outside, target) = outside("teardown-outside-older");
+        let mut case = newer_case("teardown-moved-store", &target);
+        let root = case.path().to_path_buf();
+        let store = case.store("store");
+        fs::rename(&target, &store).expect("move the outside store directory in");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&store.display().to_string()), "{refused}");
+        sentinel_stands(&store);
+        fs::rename(&store, &target).expect("move the outside store directory back");
+        fs::remove_dir(&root).expect("remove the case directory");
+
+        let mut case = newer_case("teardown-moved-fixture", &target);
+        let root = case.path().to_path_buf();
+        let fixture = case.made_dir(Scratch::CASE, "fixture");
+        case.store_in(fixture, "store");
+        let moved = case.dir_path(fixture);
+        let outside_case = target.parent().expect("the outside case").to_path_buf();
+        fs::rename(&outside_case, &moved).expect("move the outside case in");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&moved.display().to_string()), "{refused}");
+        sentinel_stands(&moved.join("store"));
+        fs::rename(&moved, &outside_case).expect("move the outside case back");
+        fs::remove_dir(&root).expect("remove the case directory");
         outside.remove();
     }
 

@@ -1,3 +1,5 @@
+mod scratch;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -313,37 +315,47 @@ fn from_connection_refuses_the_target_of_a_leaked_backup_and_attempts_no_write()
 /// FULL, keeps its bytes, since the refused connection closes without the checkpoint. commentlint: allow(JUDGE)
 #[test]
 fn an_attachment_refusal_keeps_the_attached_log_beside_an_empty_main_log() {
-    with_store("attached-log", |dir, db| {
-        let side = dir.join("side.db");
-        let peer = Connection::open(&side).unwrap();
-        peer.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
-        )
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "admission-attached-log",
+    );
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, Arc::new(system_clock)).expect("create and close a store"));
+    let db = Connection::open(dir.join(FILE_NAME)).expect("open the caller's connection");
+    // The attached database stands at the store file's name in a second recorded store directory, so teardown
+    // unlinks it, its log and its index by name.
+    let side_dir = case.store("side");
+    fs::create_dir(&side_dir).expect("make the attached database's directory");
+    let side = side_dir.join(FILE_NAME);
+    let peer = Connection::open(&side).unwrap();
+    peer.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    peer.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .unwrap();
-        peer.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .unwrap();
-        drop(peer);
-        let log = dir.join("side.db-wal");
-        let committed = fs::read(&log).expect("the peer's commit stands in the attached log");
-        assert!(!committed.is_empty());
-        assert!(
-            !dir.join(format!("{FILE_NAME}-wal")).exists(),
-            "the main file has no log"
-        );
-        db.execute("ATTACH DATABASE ?1 AS side", [side.to_str().unwrap()])
-            .unwrap();
-        db.execute_batch("PRAGMA side.synchronous = OFF; SELECT count(*) FROM side.t;")
-            .unwrap();
-        assert!(matches!(
-            SqliteStore::from_connection(db, Arc::new(system_clock)),
-            Err(OpenError::Failed {
-                step: "check for attached databases",
-                ..
-            })
-        ));
-        assert_eq!(
-            fs::read(&log).expect("the refused connection keeps the attached log"),
-            committed
-        );
-    });
+    drop(peer);
+    let log = side_dir.join(format!("{FILE_NAME}-wal"));
+    let committed = fs::read(&log).expect("the peer's commit stands in the attached log");
+    assert!(!committed.is_empty());
+    assert!(
+        !dir.join(format!("{FILE_NAME}-wal")).exists(),
+        "the main file has no log"
+    );
+    db.execute("ATTACH DATABASE ?1 AS side", [side.to_str().unwrap()])
+        .unwrap();
+    db.execute_batch("PRAGMA side.synchronous = OFF; SELECT count(*) FROM side.t;")
+        .unwrap();
+    assert!(matches!(
+        SqliteStore::from_connection(db, Arc::new(system_clock)),
+        Err(OpenError::Failed {
+            step: "check for attached databases",
+            ..
+        })
+    ));
+    assert_eq!(
+        fs::read(&log).expect("the refused connection keeps the attached log"),
+        committed
+    );
+    case.remove();
 }

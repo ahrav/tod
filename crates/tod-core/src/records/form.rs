@@ -131,13 +131,6 @@ impl Bounded {
     }
 }
 
-/// The default output is a record body's, bounded by `MAX_BODY_LEN`.
-impl Default for Bounded {
-    fn default() -> Self {
-        Self::new(MAX_BODY_LEN)
-    }
-}
-
 fn extended_len(len: usize, additional: usize) -> postcard::Result<usize> {
     if additional > MAX_BODY_LEN - len {
         Err(postcard::Error::SerializeBufferFull)
@@ -194,10 +187,11 @@ impl Flavor for BoundedSize {
     }
 }
 
-fn body<T: Serialize, F: Flavor + Default>(
+fn body<T: Serialize, F: Flavor>(
     kind: RecordKind,
     version: SchemaVersion,
     record: &T,
+    output: F,
 ) -> Result<F::Output, FormError> {
     if version != SchemaVersion::INITIAL {
         return Err(FormError::NotCurrent {
@@ -205,11 +199,9 @@ fn body<T: Serialize, F: Flavor + Default>(
             version: version.get(),
         });
     }
-    postcard::serialize_with_flavor(&(version.get(), record), F::default()).map_err(|error| {
-        match error {
-            postcard::Error::SerializeBufferFull => FormError::TooLarge,
-            other => from_postcard(other),
-        }
+    postcard::serialize_with_flavor(&(version.get(), record), output).map_err(|error| match error {
+        postcard::Error::SerializeBufferFull => FormError::TooLarge,
+        other => from_postcard(other),
     })
 }
 
@@ -217,28 +209,28 @@ fn body<T: Serialize, F: Flavor + Default>(
 /// `schema_version` is not `SchemaVersion::INITIAL` has no body and gives `NotCurrent`, and a record whose body
 /// would be longer than `MAX_BODY_LEN` gives `TooLarge`.
 pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
-    serialize_body::<Bounded>(record)
+    serialize_body(record, Bounded::new(MAX_BODY_LEN))
 }
 
 impl Record {
     pub(crate) fn validate_body(&self) -> Result<(), FormError> {
-        serialize_body::<BoundedSize>(self).map(|_| ())
+        serialize_body(self, BoundedSize::default()).map(|_| ())
     }
 }
 
-fn serialize_body<F: Flavor + Default>(record: &Record) -> Result<F::Output, FormError> {
+fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, FormError> {
     match record {
-        Record::Scope(r) => body::<_, F>(RecordKind::Scope, r.schema_version, r),
-        Record::Event(r) => body::<_, F>(RecordKind::Event, r.schema_version, r),
-        Record::Task(r) => body::<_, F>(RecordKind::Task, r.schema_version, r),
-        Record::Wait(r) => body::<_, F>(RecordKind::Wait, r.schema_version, r),
-        Record::Operation(r) => body::<_, F>(RecordKind::Operation, r.schema_version, r),
-        Record::TraceEntry(r) => body::<_, F>(RecordKind::TraceEntry, r.schema_version, r),
-        Record::Subject(r) => body::<_, F>(RecordKind::Subject, r.schema_version, r),
-        Record::Link(r) => body::<_, F>(RecordKind::Link, r.schema_version, r),
-        Record::Claim(r) => body::<_, F>(RecordKind::Claim, r.schema_version, r),
-        Record::SourceCursor(r) => body::<_, F>(RecordKind::SourceCursor, r.schema_version, r),
-        Record::Note(r) => body::<_, F>(RecordKind::Note, r.schema_version, r),
+        Record::Scope(r) => body(RecordKind::Scope, r.schema_version, r, output),
+        Record::Event(r) => body(RecordKind::Event, r.schema_version, r, output),
+        Record::Task(r) => body(RecordKind::Task, r.schema_version, r, output),
+        Record::Wait(r) => body(RecordKind::Wait, r.schema_version, r, output),
+        Record::Operation(r) => body(RecordKind::Operation, r.schema_version, r, output),
+        Record::TraceEntry(r) => body(RecordKind::TraceEntry, r.schema_version, r, output),
+        Record::Subject(r) => body(RecordKind::Subject, r.schema_version, r, output),
+        Record::Link(r) => body(RecordKind::Link, r.schema_version, r, output),
+        Record::Claim(r) => body(RecordKind::Claim, r.schema_version, r, output),
+        Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r, output),
+        Record::Note(r) => body(RecordKind::Note, r.schema_version, r, output),
     }
 }
 

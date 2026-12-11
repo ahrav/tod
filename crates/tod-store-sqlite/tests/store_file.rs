@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
 use rusqlite::hooks::{AuthContext, Authorization};
+use rusqlite::{Connection, OpenFlags};
 use tod_core::port_error::PortErrorKind;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
@@ -248,7 +248,9 @@ const MARK_DAMAGED: &str = "a stored record is damaged";
 
 #[test]
 fn readings_hold_against_a_host_clock_that_steps_back() {
-    let dir = fresh("clock").join("store");
+    let mut case =
+        scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-clock");
+    let dir = case.store("store");
     let host = Arc::new(AtomicU64::new(10_000));
     let reading = Arc::clone(&host);
     let host_clock: HostClock =
@@ -328,7 +330,7 @@ fn readings_hold_against_a_host_clock_that_steps_back() {
         "the detail holds the step and the engine's code, and none of its message"
     );
     drop((store, opened, writer));
-    remove(dir.parent().expect("the test's directory"));
+    case.remove();
 }
 
 #[test]
@@ -681,23 +683,13 @@ fn open_refuses_a_write_protected_store_file() {
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("set 0400");
-    if fs::OpenOptions::new().write(true).open(&path).is_ok() {
-        eprintln!("the process writes a 0400 file; the test asserts no refusal");
-    } else {
-        let before = listing(&dir);
-        let refusal = SqliteStore::open(&dir, clock()).expect_err("a write-protected file");
-        assert!(
-            matches!(
-                refusal,
-                OpenError::Failed {
-                    step: "open the store file",
-                    ..
-                }
-            ),
-            "{refusal:?}"
-        );
-        assert_eq!(listing(&dir), before);
-    }
+    let before = listing(&dir);
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).map(drop),
+        Err(failed(OPEN_FILE)),
+        "a write-protected file, whatever the process's privilege"
+    );
+    assert_eq!(listing(&dir), before);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
     remove(&parent);
 }
@@ -1007,8 +999,12 @@ fn write_meta_cells(path: &Path, assignment: &str) {
 
 #[test]
 fn a_meta_row_with_a_cell_out_of_range_is_refused() {
-    let parent = fresh("meta-cells");
-    let base = base_store(&parent);
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-meta-cells",
+    );
+    case.store("base");
+    let base = base_store(case.path());
     for (name, assignment) in [
         ("null_level", "form_level = NULL"),
         ("text_level", "form_level = 'one'"),
@@ -1017,7 +1013,7 @@ fn a_meta_row_with_a_cell_out_of_range_is_refused() {
         ("real_mark", "clock_mark = 1.5"),
         ("negative_mark", "clock_mark = -1"),
     ] {
-        let dir = parent.join(name);
+        let dir = case.store(name);
         owner_store(&dir, &base);
         write_meta_cells(&dir.join(FILE_NAME), assignment);
         let before = listing(&dir);
@@ -1028,14 +1024,14 @@ fn a_meta_row_with_a_cell_out_of_range_is_refused() {
         );
         assert_eq!(listing(&dir), before, "{assignment}");
     }
-    let dir = parent.join("in_range");
+    let dir = case.store("in_range");
     owner_store(&dir, &base);
     write_meta_cells(&dir.join(FILE_NAME), "form_level = 1, clock_mark = 777");
     let epoch: HostClock = Arc::new(|| Timestamp::from_millis(0));
     let store = SqliteStore::open(&dir, epoch).expect("cells in range, written the same way");
     assert_eq!(store.now().expect("read the clock").as_millis(), 777);
     drop(store);
-    remove(&parent);
+    case.remove();
 }
 
 fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
@@ -1053,11 +1049,8 @@ fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
 }
 
 fn writes(actions: &[String]) -> Vec<&String> {
-    let settings = [
-        "\"synchronous\"",
-        "\"read_uncommitted\"",
-        "\"count_changes\"",
-    ];
+    let settings = ["\"synchronous\"", "\"read_uncommitted\""];
+    let counts_off = "Pragma { pragma_name: \"count_changes\", pragma_value: Some(\"0\") }";
     let reads = [
         "\"application_id\"",
         "\"user_version\"",
@@ -1067,6 +1060,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
         "\"schema_version\"",
         "\"page_size\"",
         "\"page_count\"",
+        "\"count_changes\"",
     ];
     actions
         .iter()
@@ -1079,6 +1073,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
             .any(|write| action.starts_with(write))
                 || (action.starts_with("Pragma")
                     && !settings.iter().any(|name| action.contains(name))
+                    && action.as_str() != counts_off
                     && !action.contains("\"writable_schema\", pragma_value: Some(\"RESET\")")
                     && !(action.contains("pragma_value: None")
                         && reads.iter().any(|name| action.contains(name))))
@@ -1271,9 +1266,10 @@ fn open_names_the_step_where_a_path_cannot_be_read() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
     }
     if reads_through {
-        eprintln!(
-            "the process reads through a directory without the search bit; the test asserts no refusal"
-        );
+        // The process reads through a directory without the search bit, so each store opens.
+        for (opened, step) in refusals {
+            assert_eq!(opened, Ok(()), "the process reads through: {step}");
+        }
     } else {
         for (refusal, step) in refusals {
             assert_eq!(
@@ -1311,7 +1307,8 @@ fn assert_open_store_modes(dir: &Path) {
 fn the_modes_hold_under_a_umask_that_clears_owner_bits_and_under_none() {
     if let Some(parent) = std::env::var_os(UMASK_CHILD) {
         let parent = PathBuf::from(parent);
-        File::create(parent.join("control")).expect("create the control file with no mode request");
+        File::create_new(parent.join("control"))
+            .expect("create the control file with no mode request");
         let store = SqliteStore::create(&parent.join("store"), clock()).expect("create");
         store.now().expect("read the clock");
         assert_open_store_modes(&parent.join("store"));
@@ -1496,14 +1493,7 @@ fn from_connection_refuses_a_setting_or_a_transaction_that_took_no_effect() {
         );
         if name == "synchronous" {
             // The caller vetoed FULL. A verified FULL connection owns checkpoint and cleanup.
-            assert_eq!(
-                fs::read(dir.join(FILE_NAME)).expect("read the database"),
-                base
-            );
-            let wal = dir.join(format!("{FILE_NAME}-wal"));
-            if wal.try_exists().expect("check for a retained log") {
-                assert_eq!(fs::metadata(wal).expect("stat the log").len(), 0);
-            }
+            assert_held_empty_log(&dir, &base, name);
             drop(SqliteStore::open(&dir, clock()).expect("close at FULL"));
         }
         assert_eq!(listing(&dir), store_alone(&base), "{name}");
@@ -1887,7 +1877,11 @@ fn a_store_file_cut_inside_a_page_is_damaged_beside_a_log() {
                 let dir = parent.join(format!("{name}-{cut}-{adopt}"));
                 store_beside_log(&dir, &base, cut, &log);
                 let before = store_and_log(&dir);
-                assert_eq!(before.0.len(), base.len() - cut, "the cut stands");
+                assert_eq!(
+                    before.0.as_ref().map(Vec::len),
+                    Some(base.len() - cut),
+                    "the cut stands"
+                );
                 for again in [adopt, false] {
                     assert_refusal_keeps_the_files(
                         &dir,
@@ -1951,12 +1945,41 @@ fn from_connection_refuses_a_store_file_whose_name_moved_and_keeps_the_log() {
     remove(&parent);
 }
 
+/// The `unix` VFS follows the symbolic link to the inode already held by the connection.
+#[test]
+fn from_connection_refuses_a_symbolic_link_at_the_name_and_keeps_the_log() {
+    let parent = fresh("linked-name");
+    let log = committed_log(&parent);
+    let dir = parent.join("store");
+    owner_store(&dir, b"");
+    place_log(&dir, &log);
+    let moved = parent.join("moved.db");
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+    fs::rename(dir.join(FILE_NAME), &moved).expect("move the name away");
+    std::os::unix::fs::symlink(&moved, dir.join(FILE_NAME)).expect("link the name to the file");
+    let before = listing(&dir);
+    assert!(
+        before.contains(&(format!("{FILE_NAME}-wal").into(), file(&log))),
+        "the log stands beside the link"
+    );
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("a link at the name"),
+        OpenError::NotRegularFile
+    );
+    assert_eq!(listing(&dir), before, "the committed log stays");
+    assert_eq!(entry(&moved), file(b""), "the moved file stands empty");
+    remove(&parent);
+}
+
 #[test]
 fn from_connection_refuses_schema_repair_mode() {
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA;
 
-    let parent = fresh("repair-mode");
-    let dir = parent.join("store");
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-repair-mode",
+    );
+    let dir = case.store("store");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
     Connection::open(&path)
@@ -1970,6 +1993,7 @@ fn from_connection_refuses_schema_repair_mode() {
         })
         .expect("give an index a root page past the file");
     let before = listing(&dir);
+    let bytes = fs::read(&path).expect("read the closed store");
     let repair = Connection::open(&path).expect("open");
     repair
         .set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
@@ -1988,11 +2012,8 @@ fn from_connection_refuses_schema_repair_mode() {
             .expect_err("a root page past the file"),
         OpenError::Damaged { code: 11 }
     );
-    assert_eq!(
-        listing(&dir),
-        before,
-        "the cold refusal leaves the store as it was"
-    );
+    assert_held_empty_log(&dir, &bytes, "the cold refusal before FULL is verified");
+    refused_open_leaves(&dir, &before, "after the cold refusal");
     let warm = Connection::open(&path).expect("open");
     warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
         .expect("turn on repair mode");
@@ -2013,12 +2034,20 @@ fn from_connection_refuses_schema_repair_mode() {
         SqliteStore::from_connection(warm, clock()).expect_err("a schema cached in repair mode"),
         OpenError::Damaged { code: 11 }
     );
+    assert_held_empty_log(&dir, &bytes, "the warm refusal before FULL is verified");
+    refused_open_leaves(&dir, &before, "after the warm refusal");
+    case.remove();
+}
+
+/// A refused `open` of the damaged store beside the kept empty log and index closes at `FULL` and leaves the
+/// directory as `before` lists it, its mode and the main file's bytes among it.
+fn refused_open_leaves(dir: &Path, before: &[(std::ffi::OsString, Entry)], case: &str) {
     assert_eq!(
-        listing(&dir),
-        before,
-        "the warm refusal leaves the store as it was"
+        SqliteStore::open(dir, clock()).expect_err(case),
+        OpenError::Damaged { code: 11 },
+        "{case}"
     );
-    remove(&parent);
+    assert_eq!(listing(dir), before, "{case}");
 }
 
 #[test]
@@ -2066,14 +2095,18 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
     remove(&parent);
 }
 
-/// A refusal at the `synchronous` statement, before `FULL` is verified, of a store with no log: the first read
-/// opened an empty log and its index, which hold no frame, so the refused connection's close removes both.
+/// When adoption fails before `FULL` verification, the empty log and its index remain beside the main file.
+/// After `open` fails, only the main file remains.
 #[test]
-fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_was() {
-    let parent = fresh("unverified-full");
-    let base = base_store(&parent);
+fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-unverified-full",
+    );
+    case.store("base");
+    let base = base_store(case.path());
     let bytes = &base[..1000];
-    let dir = parent.join("store");
+    let dir = case.store("store");
     owner_store(&dir, bytes);
     for adopt in [true, false] {
         assert_eq!(
@@ -2081,9 +2114,180 @@ fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_wa
             OpenError::Damaged { code: 11 },
             "adopted: {adopt}"
         );
-        assert_eq!(listing(&dir), store_alone(bytes), "adopted: {adopt}");
+        if adopt {
+            assert_held_empty_log(&dir, bytes, "adopted");
+        } else {
+            assert_eq!(listing(&dir), store_alone(bytes), "opened");
+        }
+    }
+    case.remove();
+}
+
+/// `open` refuses a cleanly closed store with a foreign application id after its first read, which opened an
+/// empty log and index beside the main file. Its close removes both beneath a directory whose name is UTF-8 and
+/// beneath one whose name holds a byte that is no UTF-8, so the directory holds the main file alone, byte for
+/// byte as it was. The byte stands in the name of the case's own directory, which `Scratch` makes.
+#[test]
+fn a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+
+    for tail in [b"utf8".as_slice(), b"\xff"] {
+        let mut name = OsString::from("store-file-name-bytes-");
+        name.push(OsStr::from_bytes(tail));
+        let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), &name);
+        let own = case.path().file_name().expect("the case's directory name");
+        assert!(
+            own.as_bytes().starts_with(name.as_bytes()),
+            "{tail:?} stands in the case's own directory name {own:?}"
+        );
+        let dir = case.store("store");
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        Connection::open(dir.join(FILE_NAME))
+            .and_then(|editor| {
+                editor.execute_batch("PRAGMA application_id = 7")?;
+                editor.close().map_err(|(_, error)| error)
+            })
+            .expect("give the store a foreign application id");
+        let before = listing(&dir);
+        let bytes = fs::read(dir.join(FILE_NAME)).expect("read the closed store");
+        assert_eq!(before, store_alone(&bytes), "{tail:?}: the main file alone");
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).expect_err("a foreign application id"),
+            OpenError::ApplicationId { found: 7 },
+            "{tail:?}"
+        );
+        assert_eq!(
+            listing(&dir),
+            before,
+            "{tail:?}: the refusal creates nothing"
+        );
+        case.remove();
+    }
+}
+
+fn assert_held_empty_log(dir: &Path, bytes: &[u8], case: &str) {
+    let found = listing(dir);
+    let names: Vec<_> = found.iter().map(|(name, _)| name.clone()).collect();
+    let wal = format!("{FILE_NAME}-wal");
+    let shm = format!("{FILE_NAME}-shm");
+    assert_eq!(
+        names,
+        [".", FILE_NAME, &shm, &wal].map(std::ffi::OsString::from),
+        "{case}"
+    );
+    assert!(found.contains(&(FILE_NAME.into(), file(bytes))), "{case}");
+    assert!(found.contains(&(wal.into(), file(b""))), "{case}");
+    assert!(
+        found.contains(&(".".into(), Entry::Directory(0o700))),
+        "{case}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(name, found)| *name == *shm && matches!(found, Entry::File(..))),
+        "{case}: the index is a regular file"
+    );
+}
+
+/// A checkpoint at `synchronous=OFF` would fold a peer's frames with no sync, so a connection refused before
+/// `FULL` verification keeps the close checkpoint off, also as the sole connection beside an empty log.
+#[test]
+fn a_warm_connection_at_synchronous_off_refused_before_full_keeps_its_empty_log() {
+    use rusqlite::config::DbConfig::{
+        SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, SQLITE_DBCONFIG_WRITABLE_SCHEMA,
+    };
+
+    let parent = fresh("unverified-off");
+    for (name, refusal) in [
+        ("attachment", "check for attached databases"),
+        ("repair", "check the schema repair setting"),
+    ] {
+        let dir = parent.join(name);
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        let bytes = fs::read(dir.join(FILE_NAME)).expect("read the closed store");
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+        connection
+            .execute_batch("SELECT clock_mark FROM meta; PRAGMA synchronous = OFF;")
+            .expect("read the store, then lower synchronous");
+        assert!(
+            !connection
+                .db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+                .expect("read the close checkpoint setting"),
+            "{name}: the caller's connection runs the close checkpoint"
+        );
+        if name == "attachment" {
+            connection
+                .execute_batch("ATTACH ':memory:' AS aux")
+                .expect("attach a database");
+        } else {
+            connection
+                .set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+                .expect("turn on repair mode");
+        }
+        assert_held_empty_log(&dir, &bytes, &format!("{name}, before the call"));
+        assert_eq!(
+            SqliteStore::from_connection(connection, clock()).expect_err(name),
+            failed(refusal),
+            "{name}"
+        );
+        assert_held_empty_log(&dir, &bytes, name);
     }
     remove(&parent);
+}
+
+/// A peer's commit at `FULL` can reach the log after a refusal samples it and before the refused connection commentlint: allow(JUDGE)
+/// closes last. A connection refused before `FULL` is verified therefore closes with its checkpoint off, and the commentlint: allow(JUDGE)
+/// empty log and its index stay beside the file for the next connection that closes last. commentlint: allow(JUDGE)
+#[test]
+fn a_warm_refusal_before_full_is_verified_keeps_the_empty_log_and_index() {
+    use rusqlite::config::DbConfig::{
+        SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, SQLITE_DBCONFIG_WRITABLE_SCHEMA,
+    };
+
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-warm-unverified-full",
+    );
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let warm = Connection::open(dir.join(FILE_NAME)).expect("open the caller's connection");
+    warm.execute_batch("PRAGMA synchronous = OFF; SELECT clock_mark FROM meta;")
+        .expect("read the store at synchronous OFF");
+    let log = dir.join(format!("{FILE_NAME}-wal"));
+    let index = dir.join(format!("{FILE_NAME}-shm"));
+    assert_eq!(
+        fs::metadata(&log).expect("the read opened the log").len(),
+        0
+    );
+    assert!(
+        !warm
+            .db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+            .expect("read the close checkpoint setting"),
+        "the caller's close checkpoint is on"
+    );
+    warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+        .expect("turn on repair mode");
+    assert_eq!(
+        SqliteStore::from_connection(warm, clock()).expect_err("repair mode"),
+        failed("check the schema repair setting")
+    );
+    assert_eq!(
+        fs::metadata(&log).expect("the close keeps the log").len(),
+        0,
+        "the kept log holds no frame"
+    );
+    assert!(
+        index.try_exists().expect("check for the index"),
+        "the close keeps the index"
+    );
+    drop(SqliteStore::open(&dir, clock()).expect("a connection at FULL opens the store"));
+    assert_eq!(
+        listing(&dir).len(),
+        2,
+        "the close at FULL removes the log and its index"
+    );
+    case.remove();
 }
 
 #[test]
@@ -2117,15 +2321,23 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
     remove(&parent);
 }
 
-/// The main file's bytes and the log's bytes. An absent file reads as no bytes, as the engine reads an absent
-/// log; a log that held bytes before a call is compared byte for byte.
-fn store_and_log(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+/// The main file's bytes and the log's bytes, each `None` where no file stands at its name, so an absent file
+/// and an empty one compare unequal.
+fn store_and_log(dir: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let read = |name: &str| match fs::read(dir.join(name)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => panic!("read {name}: {error}"),
     };
     (read(FILE_NAME), read(&format!("{FILE_NAME}-wal")))
+}
+
+/// A file's state as `store_and_log` reads it, for a message: "absent" or its length in bytes.
+fn described(file: Option<&Vec<u8>>) -> String {
+    file.map_or_else(
+        || "absent".to_owned(),
+        |bytes| format!("{} bytes", bytes.len()),
+    )
 }
 
 /// The page numbers of a log's frames up to the first frame that carries other salts.
@@ -2201,12 +2413,12 @@ fn edited(parent: &Path, name: &str, base: &[u8], sql: &str) -> Vec<u8> {
 }
 
 /// Runs `call` on the store at `dir` and asserts its refusal, and that the main file and the log hold after
-/// the refused handle or connection closed the bytes they held before. `before` is read before the caller's
-/// connection opens, since a read of the main file through the standard library drops the locks that the
-/// process's connection holds on it.
+/// the refused handle or connection closed the bytes they held before, and a file absent before stays absent.
+/// `before` is read before the caller's connection opens, since a read of the main file through the standard
+/// library drops the locks that the process's connection holds on it.
 fn assert_refusal_keeps_the_files(
     dir: &Path,
-    before: &(Vec<u8>, Vec<u8>),
+    before: &(Option<Vec<u8>>, Option<Vec<u8>>),
     refusal: Result<SqliteStore, OpenError>,
     expected: &OpenError,
     case: &str,
@@ -2215,15 +2427,15 @@ fn assert_refusal_keeps_the_files(
     let after = store_and_log(dir);
     assert!(
         after.0 == before.0,
-        "{case}: the main file changed from {} to {} bytes",
-        before.0.len(),
-        after.0.len()
+        "{case}: the main file changed from {} to {}",
+        described(before.0.as_ref()),
+        described(after.0.as_ref())
     );
     assert!(
         after.1 == before.1,
-        "{case}: the log changed from {} to {} bytes",
-        before.1.len(),
-        after.1.len()
+        "{case}: the log changed from {} to {}",
+        described(before.1.as_ref()),
+        described(after.1.as_ref())
     );
 }
 
@@ -2302,6 +2514,12 @@ fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
             Some(b""),
             OpenError::ApplicationId { found: 0 },
             Some(OpenError::ApplicationId { found: 0 }),
+        ),
+        case(
+            "two_bytes",
+            Some(&base[..2]),
+            OpenError::Damaged { code: 26 },
+            Some(OpenError::Damaged { code: 26 }),
         ),
         case(
             "short_header",
@@ -2423,13 +2641,19 @@ fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
                 set_mode(&journal, 0o600);
             }
             let before = store_and_log(&dir);
-            assert_refusal_keeps_the_files(
-                &dir,
-                &before,
-                adopt_or_open(&dir, adopt, lagging()),
-                expected,
-                &name,
-            );
+            // A privileged process may write a 0400 file, so the caller's connection on a write-protected
+            // store file asks for read-only access.
+            let refusal = if adopt && case.store_mode & 0o200 == 0 {
+                let connection = Connection::open_with_flags(
+                    dir.join(FILE_NAME),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .expect("open the caller's read-only connection");
+                SqliteStore::from_connection(connection, lagging())
+            } else {
+                adopt_or_open(&dir, adopt, lagging())
+            };
+            assert_refusal_keeps_the_files(&dir, &before, refusal, expected, &name);
         }
     }
     remove(&parent);
@@ -2630,16 +2854,16 @@ fn a_refused_connection_that_closes_last_keeps_a_peers_commit() {
         );
         let (store, log) = store_and_log(&dir);
         assert!(
-            store == bytes,
-            "less {cut} bytes: the main file changed from {} to {} bytes",
+            store.as_deref() == Some(bytes),
+            "less {cut} bytes: the main file changed from {} bytes to {}",
             bytes.len(),
-            store.len()
+            described(store.as_ref())
         );
         assert!(
-            log == committed,
-            "less {cut} bytes: the log changed from {} to {} bytes",
+            log.as_ref() == Some(&committed),
+            "less {cut} bytes: the log changed from {} bytes to {}",
             committed.len(),
-            log.len()
+            described(log.as_ref())
         );
     }
     remove(&parent);

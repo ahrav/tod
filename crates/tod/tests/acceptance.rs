@@ -126,9 +126,9 @@ mod acceptance {
                         draws.bytes(len)
                     };
                     let count = usize::try_from(draws.within(16, 24)).expect("at most 24 turns");
-                    // The turns after the first, shuffled; the first nine take the forced features, so each
-                    // feature, and the separator twice, stands on a turn of its own.
-                    let mut order: Vec<usize> = (1..count).collect();
+                    // Each `plan` feature uses one interior turn; the separator uses two, so a part of the last
+                    // turn follows every forced part.
+                    let mut order: Vec<usize> = (1..count - 1).collect();
                     for at in (1..order.len()).rev() {
                         let other = draws.index(at + 1);
                         order.swap(at, other);
@@ -956,7 +956,7 @@ mod acceptance {
             }
 
             /// The session holds each feature the case names, on every seed.
-            fn holds_every_feature(recorded: &Recorded) {
+            fn holds_every_feature(recorded: &Recorded, separator: &[u8]) {
                 let requests = &recorded.requests;
                 let bytes = &recorded.part_bytes;
                 assert!((16..=24).contains(&requests.len()));
@@ -988,23 +988,17 @@ mod acceptance {
                 // One pass in prompt order: a part counts as a repeat or a copy only against what came before.
                 let mut listed = BTreeSet::new();
                 let mut payloads: BTreeSet<&[u8]> = BTreeSet::new();
-                let mut blobs_after_head = BTreeSet::new();
-                let (mut repeated_event, mut copied_event, mut repeated_blob) =
-                    (false, false, false);
-                for (at, (part, bytes)) in recorded.parts.iter().zip(bytes).enumerate() {
+                let (mut repeated_event, mut copied_event) = (false, false);
+                for (part, bytes) in recorded.parts.iter().zip(bytes) {
                     let first = listed.insert(*part);
-                    match part {
-                        EvidenceRef::Event(_) if !bytes.is_empty() => {
-                            if !first {
-                                repeated_event = true;
-                            } else if payloads.contains(bytes.as_slice()) {
-                                copied_event = true;
-                            }
+                    if let EvidenceRef::Event(_) = part
+                        && !bytes.is_empty()
+                    {
+                        if !first {
+                            repeated_event = true;
+                        } else if payloads.contains(bytes.as_slice()) {
+                            copied_event = true;
                         }
-                        EvidenceRef::Blob(_) if at >= 2 && !blobs_after_head.insert(*part) => {
-                            repeated_blob = true;
-                        }
-                        _ => {}
                     }
                     if first && !matches!(part, EvidenceRef::Blob(_)) {
                         payloads.insert(bytes);
@@ -1021,7 +1015,16 @@ mod acceptance {
                 );
                 assert!(repeated_event, "an event is listed again");
                 assert!(copied_event, "a new event repeats an earlier payload");
-                assert!(repeated_blob, "the separator blob is listed more than once");
+                // The count starts after the head, whose blobs can hold the separator's bytes.
+                let separator = EvidenceRef::Blob(ContentHash::of(separator));
+                let parts = &recorded.parts;
+                let between = (2..parts.len() - 1)
+                    .filter(|&at| parts[at] == separator)
+                    .count();
+                assert!(
+                    between >= 2,
+                    "the separator blob stands twice with a part on each side"
+                );
             }
 
             /// The stored manifest of a request, decoded, with its stored size and the place and hash it is stored
@@ -1207,7 +1210,7 @@ mod acceptance {
                     blob_store: rebuilding.clone(),
                     ..ports
                 };
-                holds_every_feature(&recorded);
+                holds_every_feature(&recorded, &schedule.separator);
                 let before = rows(&*ports.record_store);
                 check_rebuilds(&ports, &rebuilding, &recorded);
                 assert_eq!(rebuilding.puts(), vec![], "a rebuild puts no blob");
