@@ -8,7 +8,7 @@ mod bench {
         use std::sync::OnceLock;
 
         use tod_core::port_error::PortErrorKind;
-        use tod_core::records::{DestinationId, OperationState, Timestamp};
+        use tod_core::records::{DestinationId, Operation, OperationState, Timestamp};
         use tod_sim::limbo::{self, Arm, Call, Episode, Mode, ModeRun, Run};
 
         /// The required effects of each episode of `partial_timeout` and of every other mode.
@@ -92,7 +92,7 @@ mod bench {
             beyond.map(|count| count as u64).sum()
         }
 
-        /// The `true` values of the completed list.
+        /// The `true` values of the completed list, which `assert_completed` holds to their source.
         fn completions(arm: &Arm) -> u64 {
             arm.completed.iter().filter(|&&done| done).count() as u64
         }
@@ -118,12 +118,52 @@ mod bench {
             ("none", Mode::None, ONE_ROW),
         ];
 
+        /// Each arm's completed flag for each row of `episode` against its source: for the ledger arm, a stored
+        /// operation at the row's destination that reads `Confirmed`; for the baseline, an attempt at that
+        /// destination that returned a receipt.
+        fn assert_completed(name: &str, n: usize, seed: u64, episode: &Episode) {
+            let (ledger, baseline) = (&episode.ledger, &episode.baseline);
+            let confirmed = |to: &DestinationId| {
+                let read =
+                    |op: &Operation| op.destination == *to && op.state == OperationState::Confirmed;
+                ledger.operations.iter().any(read)
+            };
+            let receipt = |to: &DestinationId| {
+                let calls = baseline.calls.iter();
+                calls
+                    .filter(|call| call.to == *to)
+                    .any(|call| call.answer.is_none())
+            };
+            let sources: [(&str, &Arm, &dyn Fn(&DestinationId) -> bool); 2] = [
+                ("ledger", ledger, &confirmed),
+                ("baseline", baseline, &receipt),
+            ];
+            for (arm, record, source) in sources {
+                let observed: Vec<bool> = episode.required.iter().map(source).collect();
+                assert_eq!(
+                    record.completed, observed,
+                    "{name} episode {n}: the {arm} arm's completed flags against their source at TOD_SEED={seed}"
+                );
+            }
+        }
+
+        /// The completed flags of every episode of `mode`, each held to its source, then counted for `pick`.
+        fn counted_completions(seed: u64, mode: &ModeRun, pick: Pick) -> u64 {
+            for (n, episode) in mode.episodes.iter().enumerate() {
+                assert_completed(mode.mode.name(), n, seed, episode);
+            }
+            total(mode, pick, completions)
+        }
+
         fn assert_control(run: &Run) {
             let control = mode(run, "none");
             for (arm, pick) in ARMS {
                 let figures = [
                     ("writes", total(control, pick, writes)),
-                    ("completions", total(control, pick, completions)),
+                    (
+                        "completions",
+                        counted_completions(run.seed(), control, pick),
+                    ),
                     ("sends", total(control, pick, sends)),
                 ];
                 for (figure, value) in figures {
@@ -191,7 +231,7 @@ mod bench {
                 for (arm, pick) in ARMS {
                     let figures = [
                         ("duplicates", total(mode, pick, duplicates)),
-                        ("completions", total(mode, pick, completions)),
+                        ("completions", counted_completions(seed, mode, pick)),
                         ("sends", total(mode, pick, sends)),
                     ];
                     for (figure, value) in figures {
@@ -376,7 +416,7 @@ mod bench {
             let run = checked_run();
             for name in SETTLES {
                 let mode = mode(run, name);
-                let completed = total(mode, ledger, completions);
+                let completed = counted_completions(run.seed(), mode, ledger);
                 assert_eq!(
                     completed,
                     mode.required(),
