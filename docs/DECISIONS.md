@@ -3298,6 +3298,68 @@ the suite does not call unsafe FFI to change the process default for a mutation 
 unit tests call private functions for an answer that `open`'s own checks of the names give first: `connect` on a
 link to a spool file, which the engine refuses with code 1550, and `sync_dir` on an absent directory.
 
+### Sync the log's name before the layout commits
+
+This replaces the order of `create`'s steps in "The spool takes six file rules". After the switch to the
+write-ahead log `create` reads once, which makes the engine create `spool.db-wal` and `spool.db-shm`; the syncs
+of the directory and its parent then cover the log's name, and the layout commits into a log whose name is
+already durable on storage that honors a sync. The last sync of the directory after the commit stays. A sync
+that fails before the commit leaves a spool that `open` refuses as `ApplicationId { found: 0 }`. The guarantee
+covers the log that `create` makes; the engine's unchecked directory sync for a log it makes again after a
+clean close stays a rule that waits.
+
+### A stored source row stands above its base and at or below its ceiling
+
+This replaces the paragraph on layout-1 spools with positions past the ceiling in "Reserve a separate position
+range for each creation time", and extends "Check the source's base before advancing it". No released spool
+predates the ceiling, so a stored row keeps `B <= acked <= last` and `B < last <= min(B + 2^20, 2^63 - 1)`, and
+each of the five calls answers a row outside that rule as damage. A crate-written row never holds `last = B`:
+the first append writes `(B + 1, B)`. `append`'s update also requires both stored counters to be integers,
+so a row the guard skips reaches the range check, which answers damage before exhaustion. Where the update
+inserts a new row, `append` looks for a stored delivery of that source in the same write transaction: one
+standing shows a lost row, and the append answers damage and writes nothing. A lost row whose deliveries were
+all pruned leaves no evidence, and an append then starts the source at B + 1 again. With every position at or
+below its spool's ceiling, a later spool's base stands above every position an earlier spool issued and
+every cursor a kernel kept from it, so `create`'s later `now` is the whole replacement rule.
+
+### An exhausted source answers a pinned detail
+
+`append` answers a full position range with `Refused` and the public detail `EXHAUSTED`, so a producer tells
+it from an invalid arrival without reading free text: the arrival is valid, the producer keeps it and appends
+it to the replacement spool. The refusal writes nothing and leaves the handle and the other sources usable.
+The lead holds the question whether decision 3's `B + k` rule takes a per-source high-water floor instead.
+
+### The spool directory's own lock admits a handle
+
+This replaces the admission paragraph of "Validate the first handle without changing a refused directory"
+and its sentence on the `unix-excl` VFS. `create` and `open` take no lock on the parent. `create` holds the new
+spool directory's advisory lock exclusively from before `spool.db` exists to the last directory sync, then
+turns it shared; an opener cannot reach the lock before the file holds a header, which `create` writes under
+that lock. `open` tries the exclusive lock: holding it, it checks the file as the first handle and then turns
+the lock shared; meeting a shared holder, it takes the shared lock and checks on its own connection; meeting
+an exclusive holder, it retries every 10 ms until the busy timeout. A lock turned from exclusive to shared
+while no connection of the opener is open needs no atomic conversion. The first handle's check of a log with
+frames runs on the default VFS with `locking_mode=EXCLUSIVE` set before its first read and a busy timeout of
+zero: the pager takes the file's exclusive lock through the process's own lock records and rebuilds the log's
+index in heap memory, so the check creates, rebuilds and removes no sidecar, and an idle connection of the same
+process keeps the file-backed index for the handles after it. Another client that holds the file answers the
+engine's busy code, and `open` retries until the busy timeout and then answers `Failed` at the check with
+code 5, changing nothing. Before that first read the check reads the page size that the engine took from the
+header and refuses, by the general reason, a file whose page count passes the engine's 32-bit range, since the
+engine would read such a file as empty and delete its log. A parent that is a FIFO, unreadable or locked by
+another process no longer touches a spool's admission.
+
+### A checkpoint's lost write can lose accepted deliveries
+
+This extends the checkpoint sentences of "The spool takes six file rules". The engine reports no error of an
+automatic checkpoint, run by an `append` or an `ack`, nor of the close checkpoint, which the constructor turns
+back on. A checkpoint can copy a prefix of the log into the main file and mark it copied before the main file is
+synced. Where a page of that prefix fails its write and a later checkpoint's sync succeeds before the log is
+reset or removed, the deliveries on that page are lost. A checkpoint error alone shows no loss, and the
+position an `append` returned was synced in the log before any checkpoint ran; an error of `COMMIT` itself is
+`OutcomeUnknown`. A checked checkpoint policy that keeps the log until the pages are rewritten and synced waits
+for the measurement of append latency and file bytes, with the other checkpoint choices.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

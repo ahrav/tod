@@ -673,7 +673,24 @@ fn the_last_cursor_of_a_millisecond_reads_the_next_spools_first_delivery() {
     let full = first
         .append(&name, &arrival("overflow"))
         .expect_err("full source");
-    assert_eq!(full.kind(), PortErrorKind::Refused);
+    assert_eq!(
+        (full.kind(), full.detail()),
+        (PortErrorKind::Refused, super::EXHAUSTED),
+        "an exhausted source answers the pinned detail after a drain and a reopen"
+    );
+    let oversized = Arrival::new(
+        DeliveryKey::new("big").expect("a key"),
+        EventKind::new("failure-bundle").expect("a kind"),
+        Vec::new(),
+        vec![0; MAX_BODY_LEN + 1],
+    );
+    let invalid = first.append(&name, &oversized).expect_err("too long");
+    assert_eq!(invalid.kind(), PortErrorKind::Refused);
+    assert_ne!(
+        invalid.detail(),
+        super::EXHAUSTED,
+        "an invalid arrival answers another detail"
+    );
     assert_eq!(first.last(&name), Ok(cursor));
     let empty = first.read(&name, cursor, 1).expect("read");
     assert!(empty.arrivals().is_empty());
@@ -683,38 +700,6 @@ fn the_last_cursor_of_a_millisecond_reads_the_next_spools_first_delivery() {
     assert_eq!(next.append(&name, &new), Ok(at(ceiling + 1)));
     assert_eq!(next.read(&name, cursor, 1).expect("read").arrivals(), [new]);
     drop((first, next));
-    case.remove();
-}
-
-#[test]
-fn an_overlapping_legacy_source_can_be_drained_but_cannot_grow() {
-    let mut case = case("position-legacy");
-    let (dir, created) = spool(&mut case);
-    let name = source("producer");
-    let old = arrival("old");
-    created.append(&name, &old).expect("append");
-    drop(created);
-    let last = BASE + (1 << 20) + 1;
-    let edit = other(&dir, Duration::ZERO);
-    let stored = i64::try_from(last).expect("fits");
-    edit.execute("UPDATE source SET last = ?1, acked = ?1 - 1", [stored])
-        .expect("seed positions");
-    edit.execute("UPDATE delivery SET position = ?1", [stored])
-        .expect("seed delivery");
-    drop(edit);
-    let handle = IntakeSpool::open(&dir).expect("open");
-    let full = handle
-        .append(&name, &arrival("new"))
-        .expect_err("full source");
-    assert_eq!(full.kind(), PortErrorKind::Refused);
-    let batch = handle.read(&name, Position::START, 2).expect("read");
-    assert_eq!(
-        (batch.position(), batch.arrivals()),
-        (at(last), [old].as_slice())
-    );
-    handle.ack(&name, at(last)).expect("ack");
-    assert_eq!(handle.acked(&name), Ok(at(last)));
-    drop(handle);
     case.remove();
 }
 
@@ -887,9 +872,10 @@ fn a_refusal_whose_rollback_fails_closes_the_handle() {
     let name = source("producer");
     created.append(&name, &arrival("a")).expect("append");
     drop(created);
+    let ceiling = i64::try_from(BASE + (1 << 20)).expect("fits");
     other(&dir, Duration::from_secs(5))
-        .execute("UPDATE source SET last = ?1, acked = ?1", [i64::MAX])
-        .expect("raise the source");
+        .execute("UPDATE source SET last = ?1, acked = ?1", [ceiling])
+        .expect("raise the source to its ceiling");
     let mut connection = other(&dir, Duration::from_millis(20));
     connection
         .authorizer(Some(|context: AuthContext<'_>| match context.action {
@@ -1348,8 +1334,8 @@ fn open_refuses_a_base_below_the_first_one_create_writes() {
     let mut case = case("base-below");
     let (dir, created) = spool(&mut case);
     drop(created);
-    let edit = unchecked(&dir);
-    edit.execute("INSERT INTO base (id, position) VALUES (1, 0)", [])
+    unchecked(&dir)
+        .execute("INSERT INTO base (id, position) VALUES (1, 0)", [])
         .expect("store a base");
     for base in [
         0_i64,
@@ -1359,7 +1345,8 @@ fn open_refuses_a_base_below_the_first_one_create_writes() {
         1 << 19,
         1 << 20,
     ] {
-        edit.execute("UPDATE base SET position = ?1", [base])
+        other(&dir, Duration::from_secs(5))
+            .execute("UPDATE base SET position = ?1", [base])
             .expect("store the base");
         let opened = IntakeSpool::open(&dir);
         if base == 1 << 20 {
@@ -1374,7 +1361,6 @@ fn open_refuses_a_base_below_the_first_one_create_writes() {
             );
         }
     }
-    drop(edit);
     case.remove();
 }
 
@@ -1403,6 +1389,7 @@ fn invalid_source_positions_are_damage_in_every_call() {
         )
         .expect("store a source's positions");
     }
+    drop(edit);
     type Call = fn(&IntakeSpool, &SourceId) -> bool;
     let calls: [(&str, Call); 5] = [
         ("last", |handle, name| unavailable(handle.last(name))),
@@ -1438,6 +1425,7 @@ fn invalid_source_positions_are_damage_in_every_call() {
         );
         assert!(handle.lock().is_none(), "the append closes the handle");
     }
+    let edit = other(&dir, Duration::from_secs(5));
     let stored: Vec<(Vec<u8>, i64, i64)> = edit
         .prepare("SELECT name, last, acked FROM source ORDER BY last, acked")
         .expect("prepare")
@@ -1606,8 +1594,13 @@ fn create_syncs_the_directory_and_its_parent_between_the_log_switch_and_the_layo
             path if path == parent => "its parent",
             _ => "another path",
         };
+        let log = if spool_dir.join("spool.db-wal").exists() {
+            "the log stands"
+        } else {
+            "no log"
+        };
         let mut events = syncs.lock().expect("the events");
-        events.push(format!("{step}, at {place}"));
+        events.push(format!("{step}, at {place}, {log}"));
         super::sync_dir(path, step)
     };
     let base = i64::try_from(BASE).expect("fits");
@@ -1616,12 +1609,13 @@ fn create_syncs_the_directory_and_its_parent_between_the_log_switch_and_the_layo
         *events.lock().expect("the events"),
         [
             "a commit",
-            "sync the spool directory, at the directory",
-            "sync the spool directory's parent, at its parent",
+            "sync the spool directory, at the directory, the log stands",
+            "sync the spool directory's parent, at its parent, the log stands",
             "a commit",
-            "sync the spool directory, at the directory",
+            "sync the spool directory, at the directory, the log stands",
         ],
-        "the switch commits, the directory and its parent are synced, the layout commits, the directory is synced"
+        "the switch commits, the log's name stands when the directory and its parent are synced, the layout \
+         commits, the directory is synced"
     );
     assert_eq!(
         (
@@ -2143,4 +2137,324 @@ fn sync_dir_opens_the_directory_it_syncs_and_names_the_callers_step() {
         "the sync of a directory that stands succeeds"
     );
     case.remove();
+}
+
+/// Each of the five calls, on a fresh handle, answers the source `name` as damage and closes its handle.
+fn damage_in_every_call(dir: &Path, name: &SourceId) {
+    type Call = fn(&IntakeSpool, &SourceId) -> bool;
+    let calls: [(&str, Call); 6] = [
+        ("last", |handle, name| unavailable(handle.last(name))),
+        ("acked", |handle, name| unavailable(handle.acked(name))),
+        ("a read from the start", |handle, name| {
+            unavailable(handle.read(name, Position::START, 4))
+        }),
+        ("a read after B", |handle, name| {
+            unavailable(handle.read(name, at(BASE), 4))
+        }),
+        ("an ack", |handle, name| {
+            unavailable(handle.ack(name, at(BASE + 1)))
+        }),
+        ("an append", |handle, name| {
+            unavailable(handle.append(name, &arrival("new")))
+        }),
+    ];
+    for (what, call) in calls {
+        let handle = IntakeSpool::open(dir).expect("open");
+        assert!(call(&handle, name), "{what} answers damage");
+        assert!(handle.lock().is_none(), "{what} closes the handle");
+    }
+}
+
+/// The source rows and the delivery positions, through a connection of the test's own.
+type Rows = (Vec<(Vec<u8>, i64, i64)>, Vec<i64>);
+
+fn stored_rows(dir: &Path) -> Rows {
+    let read = other(dir, Duration::from_secs(5));
+    let sources = read
+        .prepare("SELECT name, last, acked FROM source ORDER BY name")
+        .expect("prepare")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("read the source rows");
+    let positions = read
+        .prepare("SELECT position FROM delivery ORDER BY position")
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("read the positions");
+    (sources, positions)
+}
+
+#[test]
+fn a_stored_source_row_at_the_base_is_damage_in_every_call() {
+    let mut case = case("row-at-base");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    created.ack(&name, at(BASE + 1)).expect("drain");
+    drop(created);
+    let base = i64::try_from(BASE).expect("fits");
+    other(&dir, Duration::from_secs(5))
+        .execute("UPDATE source SET last = ?1, acked = ?1", [base])
+        .expect("store (B, B), which the pinned schema admits");
+    let before = stored_rows(&dir);
+    assert_eq!(before, (vec![(b"producer".to_vec(), base, base)], vec![]));
+    damage_in_every_call(&dir, &name);
+    assert_eq!(
+        stored_rows(&dir),
+        before,
+        "no call changed the row or stored a delivery"
+    );
+    case.remove();
+}
+
+#[test]
+fn a_lost_source_row_beside_a_surviving_delivery_is_damage() {
+    let mut case = case("row-lost");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    created.append(&name, &arrival("b")).expect("append");
+    created.ack(&name, at(BASE + 1)).expect("prune the first");
+    drop(created);
+    other(&dir, Duration::from_secs(5))
+        .execute("DELETE FROM source", [])
+        .expect("lose the source row");
+    let before = stored_rows(&dir);
+    let survivor = i64::try_from(BASE + 2).expect("fits");
+    assert_eq!(before, (vec![], vec![survivor]));
+    let handle = IntakeSpool::open(&dir).expect("open");
+    assert!(
+        unavailable(handle.append(&name, &arrival("c"))),
+        "an append that would restart the source at B + 1 answers damage"
+    );
+    assert!(handle.lock().is_none(), "the append closes the handle");
+    drop(handle);
+    assert_eq!(
+        stored_rows(&dir),
+        before,
+        "the append wrote no row and no delivery"
+    );
+    let fresh = IntakeSpool::open(&dir).expect("open");
+    assert_eq!(
+        fresh.append(&source("new"), &arrival("d")),
+        Ok(at(BASE + 1)),
+        "a source with no row and no delivery still starts at B + 1"
+    );
+    drop(fresh);
+    case.remove();
+}
+
+#[test]
+fn append_refuses_a_source_row_whose_counter_is_no_integer() {
+    let mut case = case("row-real");
+    let dir = case.spool("spool");
+    let created = IntakeSpool::create(&dir, Timestamp::from_millis(1)).expect("create");
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    let base = 1_i64 << 20;
+    let edit = other(&dir, Duration::from_secs(5));
+    edit.execute_batch(
+        "DROP TABLE source;
+         CREATE TABLE source (name BLOB NOT NULL PRIMARY KEY, last INTEGER NOT NULL, acked NOT NULL) WITHOUT ROWID;",
+    )
+    .expect("replace the source table with one that stores any type");
+    edit.execute(
+        "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)",
+        params![name.as_str().as_bytes(), base + 1, base as f64 + 0.5],
+    )
+    .expect("store a REAL acknowledged position inside [B, last]");
+    let kind: String = edit
+        .query_row("SELECT typeof(acked) FROM source", [], |row| row.get(0))
+        .expect("read the type");
+    assert_eq!(kind, "real", "the fixture stores a REAL");
+    drop(edit);
+    let count = || -> (i64, f64) {
+        let read = other(&dir, Duration::from_secs(5));
+        (
+            read.query_row("SELECT count(*) FROM delivery", [], |row| row.get(0))
+                .expect("count"),
+            read.query_row("SELECT last + acked FROM source", [], |row| row.get(0))
+                .expect("sum"),
+        )
+    };
+    let before = count();
+    let handle = IntakeSpool::open(&dir).expect("open");
+    assert!(
+        unavailable(handle.append(&name, &arrival("b"))),
+        "an append over a counter that is no integer fails"
+    );
+    assert!(handle.lock().is_none(), "the append closes the handle");
+    drop(handle);
+    assert_eq!(
+        count(),
+        before,
+        "the append changed no row and stored no delivery"
+    );
+    case.remove();
+}
+
+#[test]
+fn a_source_above_its_position_ceiling_is_damage_in_every_call() {
+    let mut case = case("position-above-ceiling");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("old")).expect("append");
+    drop(created);
+    let last = i64::try_from(BASE + (1 << 20) + 1).expect("fits");
+    let edit = other(&dir, Duration::ZERO);
+    edit.execute("UPDATE source SET last = ?1, acked = ?1 - 1", [last])
+        .expect("seed positions past the ceiling");
+    edit.execute("UPDATE delivery SET position = ?1", [last])
+        .expect("seed the delivery");
+    drop(edit);
+    let before = stored_rows(&dir);
+    damage_in_every_call(&dir, &name);
+    assert_eq!(
+        stored_rows(&dir),
+        before,
+        "no call changed the row or the delivery"
+    );
+    case.remove();
+}
+
+#[test]
+fn open_refuses_a_main_file_whose_page_count_wraps_and_keeps_its_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("page-wrap");
+    let dir = case.spool("spool");
+    std::fs::create_dir(&dir).expect("make the directory");
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).expect("set 0700");
+    let path = dir.join(FILE_NAME);
+    let writer = Connection::open(&path).expect("make the file");
+    writer
+        .execute_batch("PRAGMA page_size = 512")
+        .expect("set 512-byte pages");
+    let mode: String = writer
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .expect("switch to the log");
+    assert_eq!(mode, "wal");
+    writer
+        .set_db_config(super::HOLD, true)
+        .expect("keep the log at close");
+    writer
+        .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+        .expect("write frames");
+    drop(writer);
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).expect("set 0600");
+    let log = super::sidecar(&path, "-wal");
+    let index = super::sidecar(&path, "-shm");
+    let sidecars = || (std::fs::read(&log).ok(), std::fs::read(&index).ok());
+    let before = sidecars();
+    assert!(
+        before.0.as_ref().is_some_and(|log| !log.is_empty()),
+        "the log holds frames"
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_len((1 << 32) * 512))
+        .expect("grow the file sparsely to 2^32 pages");
+    let refused = IntakeSpool::open(&dir).expect_err("refused");
+    assert_eq!(
+        refused,
+        OpenError::Failed {
+            step: super::CHECK,
+            code: 0
+        },
+        "a page count past the engine's range is refused by the general reason"
+    );
+    assert_eq!(
+        sidecars(),
+        before,
+        "the refusal keeps the log's and the index's bytes"
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_len(512))
+        .expect("shrink the file");
+    case.remove();
+}
+
+#[test]
+fn create_under_a_fifo_parent_fails_without_blocking() {
+    let mut case = case("fifo-parent");
+    let named = case.path().join("fifo");
+    let fifo = case.file(named);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo makes the parent");
+    let dir = fifo.join("spool");
+    let (send, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).map(drop);
+        let _ = send.send(answer);
+    });
+    let answer = answers
+        .recv_timeout(Duration::from_secs(10))
+        .expect("create answers within 10 s");
+    assert!(
+        matches!(answer, Err(OpenError::Failed { .. })),
+        "a FIFO parent fails create: {answer:?}"
+    );
+    case.remove();
+}
+
+#[test]
+fn a_lock_held_on_the_parent_stops_no_create_or_open() {
+    let mut case = case("parent-lock");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let held = std::fs::File::open(case.path()).expect("open the parent");
+    held.lock()
+        .expect("hold the parent's lock from another descriptor");
+    let started = std::time::Instant::now();
+    let opened = IntakeSpool::open(&dir).expect("open beside the held parent lock");
+    let sibling = case.spool("sibling");
+    let made =
+        IntakeSpool::create(&sibling, Timestamp::from_millis(NOW)).expect("create a sibling");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "neither call waits on the parent"
+    );
+    drop((opened, made, held));
+    case.remove();
+}
+
+#[test]
+fn a_spool_reopens_through_a_parent_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("parent-unreadable");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    let parent = case.path().to_path_buf();
+    std::fs::set_permissions(&parent, PermissionsExt::from_mode(0o300)).expect("drop the read bit");
+    let restricted = std::fs::read_dir(&parent).is_err();
+    let opened = IntakeSpool::open(&dir).map(|handle| handle.last(&name));
+    std::fs::set_permissions(&parent, PermissionsExt::from_mode(0o700)).expect("restore the mode");
+    assert!(restricted || privileged(), "the parent refuses a listing");
+    assert_eq!(
+        opened,
+        Ok(Ok(at(BASE + 1))),
+        "open reaches the spool through a searchable parent it cannot read"
+    );
+    case.remove();
+}
+
+/// A privileged runner reads a directory without its read bit.
+fn privileged() -> bool {
+    std::fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+        status
+            .lines()
+            .find(|line| line.starts_with("Uid:"))
+            .is_some_and(|line| line.split_whitespace().nth(2) == Some("0"))
+    })
 }
