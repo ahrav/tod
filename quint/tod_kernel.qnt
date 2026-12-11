@@ -283,20 +283,24 @@ action send(w: str, got: str): bool = all {
 
 // dispatch, the private store_outcome with the target delivery_outcome reads from the flight: an unfenced
 // put under the row's version where the operation's edge accepts the move, else the stored state stands.
-// flightTarget is the move the flight asks for (lost and dropped take the last arm); storedOutcome is the state
-// the row holds after the step, which both the put and the ghost read.
+// The uncertainty history reads the resulting row, including the unchanged row on a refused edge.
 def flightTarget(w: str): str =
   if (me(w).flight == "delivered") "Confirmed"
   else if (me(w).flight == "refused") refusedTarget(me(w).admitted, rowOf(w).version)
   else uncertainDeliveryTarget
 def outcomeApplies(w: str): bool = opEdge(rowOf(w).state, flightTarget(w))
-def storedOutcome(w: str): str = if (outcomeApplies(w)) flightTarget(w) else rowOf(w).state
 action outcome(w: str): bool = all {
   me(w).alive, ANSWERS.contains(me(w).flight),
-  ops' = if (outcomeApplies(w)) ops.set(me(w).id, raisedRow(rowOf(w), storedOutcome(w))) else ops,
+  {
+    val applies = outcomeApplies(w)
+    val nextOps = if (applies) ops.set(me(w).id, raisedRow(rowOf(w), flightTarget(w))) else ops
+    all {
+      ops' = nextOps,
+      hist' = { ...hist, uncertain: outcomeObserved(w, rowOf(w), nextOps.get(me(w).id).state) },
+      verdict' = if (applies) "Ok" else "Refused",
+    }
+  },
   wk' = wk.set(w, { ...me(w), flight: "idle", admitted: 0 }),
-  hist' = { ...hist, uncertain: outcomeObserved(w, rowOf(w), storedOutcome(w)) },
-  verdict' = if (outcomeApplies(w)) "Ok" else "Refused",
   task' = task, wait' = wait, waitV' = waitV, writes' = writes,
 }
 
@@ -417,9 +421,10 @@ run settleRaceEqualPicksTest = init
   .expect(not(hist.appliedTwice) and waitV == 2 and verdict == "SettleConflict" and wFirstCompleted and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 2 })
   .then(settleRead("w2", "TimedOut"))
   .expect(verdict == "Refused" and wResettled and wFirstCompleted and waitV == 2 and me("w2").p == idleRead)
+  .then(settleRead("w2", "TimedOut")).expect(verdict == "Refused" and wResettled and wFirstCompleted and waitV == 2 and me("w2").p == idleRead)
 
-// Directed run 3, the claim race, is not written: the checker's trace for wClaimRace is the two readers'
-// schedule.
+run droppedOutcomeObservationTest = sending.then(kill("w2")).then(send("w1", "dropped")).then(outcome("w1"))
+  .expect(hist.uncertain == Set(rowOf("w1").state) and writes == Set() and unknownIfUnestablished)
 
 // The superseded refusal's outcome: w1's first send is refused after w2's send again raised the row's version,
 // and w1's outcome stores Unknown before w2's delivery lands. It continues the checker's trace for
@@ -517,7 +522,6 @@ run finishByDeadHolderTest = held.then(kill("w1")).then(finish("w1").fail())
 run requestEffectByDeadHolderTest = held.then(kill("w1")).then(requestEffect("w1").fail())
 run markByDeadHolderTest = held.then(requestEffect("w1")).then(kill("w1")).then(mark("w1").fail())
 run staleCommitByDeadHolderTest = held.then(expire).then(claimRead("w2")).then(claimCommit("w2")).then(kill("w1")).then(staleCommit("w1").fail())
-// Nine more refused steps, then three puts read back: what a kill clears and a finish's version raise.
 run expireWithNoHolderTest = init.then(expire.fail())
 run expireTwiceTest = held.then(expire).then(expire.fail())
 run renewBeforeExpiryTest = held.then(renew("w1").fail())

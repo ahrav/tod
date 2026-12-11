@@ -3154,8 +3154,8 @@ The depth of the complete state graph search is 34.
 [ok] No violation found (17025ms).
 ```
 
-The checks at commits `aff99a990834` and `307015c35d9f` printed the same first three lines: every later change of
-the model is in `module main`, which holds the directed runs and no part of the checked instance. Earlier
+The checks at commits `aff99a990834` and `307015c35d9f` printed the same first three lines: between `aff99a990834`
+and `6593a980bc2f` only the directed runs in `module main` changed, leaving the checked instance unchanged. Earlier
 completed checks of the model's previous revisions found the same 5690695 distinct states at printed depths of 34
 and 35, and a search of the same translation with TLC's coverage on printed 36: TLC's breadth-first search with
 several threads can print another depth in another run, so the distinct-state count is the figure to pin. The
@@ -3242,7 +3242,7 @@ schedule is a takeover. In `wRegrant` no holder was refused, and a worker holds 
 grant, since `kill` keeps the token and only `staleCommit` drops one: so the other worker's zero token, with no
 refusal, shows that one worker took both grants.
 
-Fifty-one directed runs stand in `module main`, each named with the suffix `Test` and passed by `quint test
+Fifty-two directed runs stand in `module main`, each named with the suffix `Test` and selected by `quint test
 quint/tod_kernel.qnt --main main`. A run may check a state in its middle with `.expect(...)`, and
 `.then(<action>.fail())` checks that an action is disabled. Each run is evidence for its own schedule:
 
@@ -3261,7 +3261,10 @@ quint/tod_kernel.qnt --main main`. A run may check a state in its middle with `.
   this run is the evidence for the sheet's schedule.
 - `settleRaceEqualPicksTest` (run 4): the schedule of run 2 with one pick for both workers. It expects
   `not(hist.appliedTwice) and waitV == 2`, `SettleConflict` as the verdict with the first pick standing and the
-  task row unchanged; w2's read again with `TimedOut` then ends in `Refused` and sets `hist.resettled`.
+  task row unchanged. Two further `TimedOut` reads by w2 each return `Refused` and leave the completed wait at
+  version 2, including when `hist.resettled` is already true.
+- `droppedOutcomeObservationTest`: w2 dies while w1's first send is marked. The dropped send leaves no write.
+  After the outcome, the uncertainty history contains the stored row's state and `unknownIfUnestablished` holds.
 - `supersededRefusalTest`: the checker's trace for `wSupersededRefusal` (a first send refused after the other
   worker's send again raised the row's version, before that delivery lands), with w1 as the first sender, carried
   on by w1's outcome. It expects the row `Unknown`, no held write, w2's send still in flight and `hist.uncertain`
@@ -3300,8 +3303,9 @@ quint/tod_kernel.qnt --main main`. A run may check a state in its middle with `.
   from two shared starts that `quint test` does not select (`held`: w1 holds token 1; `sending`: w1's marked send
   is in flight). Nine try a start under the start bound, with the worker's own send in flight or its read pending
   (`...WhileSendingTest`, `...WhileReadingTest`); five try a fenced action on a task that is not `Running`
-  (`...OffRunningTest`); seven try a fenced action or `staleCommit` by a dead holder whose token still matches
-  (`...ByDeadHolderTest`); nine try an `expire` with no holder and on an expired lease, a renewal before the
+  (`...OffRunningTest`); six try fenced puts by a dead holder whose token still matches, and one tries
+  `staleCommit` by a dead holder whose token a takeover superseded (`...ByDeadHolderTest`); nine try an
+  `expire` with no holder and on an expired lease, a renewal before the
   expiry, a `staleCommit` by the current holder, a `park` with no open wait, a `finish` beside one, a cancel of a
   `Done` task, `cancelWaits` on a task that is not `Cancelled`, and a claim read under another worker's live
   lease. Three read a put back: what a kill clears of a flight and of a pending read (`killClearsFlightTest`,
@@ -3360,7 +3364,7 @@ What the variants showed, and what this entry decides:
   the distinct-state count.
 
 The lead then ruled on where further runs stand: the bound of 500 lines is the model's, `module tod_kernel`, which
-holds 383 lines with the file's header; the directed runs of `module main` are the model's tests and count apart,
+held 383 lines with the file's header at `6593a980bc2f`; the directed runs of `module main` are the model's tests and count apart,
 up to 150 lines, and one run is written for each guard that no check rejected. `module main` now holds 150 lines.
 Before the strength step 56 of the 134 variants passed every check and two gave no verdict inside the search
 limit; after its first eight runs 45 passed, and after the thirty-three further runs and the clause in
@@ -3368,7 +3372,8 @@ limit; after its first eight runs 45 passed, and after the thirty-three further 
 so can fail no run (`mark`'s test that the task is not `Cancelled`, since the cancel's token raise already fences
 the mark; a first mark's edge test; the state a send again writes; the liveness tests of `send` and `outcome`,
 since a kill clears the flight; the source states and the edge test of a lookup, which imply each other; the early
-registration's edge test, a constant); a start state with its expiry flag set, which reaches the same states; and
+registration's edge test, a constant); a start state with its expiry flag set, which passes the checks but has
+a different reachable state set (the ordinary model cannot reach an expired task with no holder); and
 `renew`, `park`, `finish` or `reconcile` removed from `step`, which no run can see and which need a witness each:
 the lead gave those four witnesses to the records ticket, which pins the distinct-state count. The two variants
 with no verdict inside the search limit (`claimRead` with no `canReadClaim` test, the start bound dropped at
@@ -3379,3 +3384,17 @@ The core's three edge functions and the model's agree on every input: a scratch 
 and a scratch run compared `waitEdge`, `opEdge` and `taskEdge` with that table; the run failed when three entries
 were flipped. Neither file is committed, and the comparison is no link: the model's actions, their guards and the
 kernel's verbs are compared by no check, as the entry on the check states.
+
+### The uncertainty history observes the stored operation
+
+`outcome` constructs the next operation map once. It assigns that map to the store and reads its row for
+`outcomeObserved`. Reading the requested target instead could record `Unknown` when a faulty put actually
+stored `Failed`. A dropped request leaves no destination write, so `noFalseFailure` alone cannot detect it.
+
+On the same finite instance, under the assumptions and limits above, TLC again reported
+`exhaustive-within-bounds` for `i2`, `i3` and `i6`: 28670429 states generated, 5690695 distinct states,
+0 left on the queue, depth 34, status 0. Its fingerprint estimates were `7.1E-6` (optimistic) and `2.7E-6`
+(actual fingerprints). The check printed `[ok] No violation found (16713ms).` All 52 directed runs passed;
+all 16 negated witnesses and all 16 owed mutant runs produced the expected invariant violation. A separate
+wrong-write control stored `Failed` on the dropped send with w2 dead: the history then contained `Failed`
+and `unknownIfUnestablished` was false. The model with its header holds 387 lines and the tests hold 150.
