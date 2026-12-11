@@ -1,4 +1,5 @@
-//! A bind mount makes its mount point busy, so `Scratch::finish` reports its path and keeps the mounted contents.
+//! `Scratch::finish` refuses a recorded directory that a mount, a link or another directory replaced, before its
+//! first unlink, and reports its path and keeps what the replacement holds.
 
 #[path = "support/scratch.rs"]
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
@@ -23,6 +24,7 @@ fn mounted_child() {
     fs::write(&sentinel, b"kept").expect("write the sentinel");
     let dir = Scratch::new(base(), "teardown-mounted", None);
     let sub = dir.owner_dir(dir.join("sub"));
+    dir.made_file(sub.join("sentinel"));
     let bound = Command::new("mount")
         .arg("--bind")
         .arg(&*outside)
@@ -50,6 +52,59 @@ fn mounted_child() {
     fs::remove_dir(&sub).expect("remove the case's emptied directory");
     fs::remove_dir(&case).expect("remove the case's directory");
     outside.finish();
+}
+
+fn refused(dir: Scratch, named: &Path) {
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dir.finish()))
+        .expect_err("the teardown refuses the replaced directory");
+    let text = failed
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(text.contains(&format!("{named:?}")), "{text}");
+}
+
+#[test]
+fn a_teardown_refuses_a_recorded_directory_that_a_link_or_another_directory_replaced() {
+    for linked in [true, false] {
+        let outside = Scratch::new(base(), "teardown-replaced-outside", None);
+        let sentinel = outside.made_file(outside.join("sentinel"));
+        fs::write(&sentinel, b"kept").expect("write the sentinel");
+        let dir = Scratch::new(base(), "teardown-replaced", None);
+        let sub = dir.owner_dir(dir.join("sub"));
+        let recorded = dir.made_file(sub.join("sentinel"));
+        fs::write(&recorded, b"inside").expect("write the recorded file");
+        let moved = dir.join("moved");
+        fs::rename(&sub, &moved).expect("move the recorded directory aside");
+        let swapped = dir.join("swapped");
+        if linked {
+            std::os::unix::fs::symlink(&*outside, &sub).expect("link the name outside");
+        } else {
+            fs::create_dir(&swapped).expect("make another directory");
+            fs::write(swapped.join("sentinel"), b"other").expect("write its file");
+            fs::rename(&swapped, &sub).expect("put another directory at the name");
+        }
+        let case = dir.to_path_buf();
+        refused(dir, &sub);
+        assert_eq!(fs::read(&sentinel).expect("read the sentinel"), b"kept");
+        assert_eq!(
+            fs::read(sub.join("sentinel")).expect("read through the replacement"),
+            if linked { &b"kept"[..] } else { &b"other"[..] }
+        );
+        assert_eq!(
+            fs::read(moved.join("sentinel")).expect("read the moved file"),
+            b"inside"
+        );
+        if linked {
+            fs::remove_file(&sub).expect("remove the link");
+        } else {
+            fs::remove_file(sub.join("sentinel")).expect("remove the other file");
+            fs::remove_dir(&sub).expect("remove the other directory");
+        }
+        fs::remove_file(moved.join("sentinel")).expect("remove the moved file");
+        fs::remove_dir(&moved).expect("remove the moved directory");
+        fs::remove_dir(&case).expect("remove the case's directory");
+        outside.finish();
+    }
 }
 
 #[test]

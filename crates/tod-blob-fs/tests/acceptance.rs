@@ -1304,7 +1304,11 @@ mod acceptance {
                     .mode(0o755)
                     .create(&given)
                     .expect("make an empty directory");
-                fs::set_permissions(&given, Permissions::from_mode(0o755)).expect("set 0755");
+                let given_dir = fs::symlink_metadata(&given).expect("read the new directory");
+                assert!(
+                    given_dir.is_dir() && given_dir.mode() & 0o700 == 0o700,
+                    "the process's umask keeps the owner's bits of the new directory"
+                );
                 drop(FsBlobStore::create(&given, Durability::NoSync).expect("create in it"));
                 let mode = fs::metadata(&given)
                     .expect("stat the root")
@@ -2677,6 +2681,7 @@ mod acceptance {
             fn a_failed_building_removes_its_files() {
                 const CASE: &str = "a_failed_building_removes_its_files";
                 const UNBOUND: i32 = 4;
+                const FIT: i32 = 5;
                 let mut draws = Draws::new(15);
                 let [home] = draws.compartments::<1>();
                 let len = draws.within(16, 256);
@@ -2693,9 +2698,21 @@ mod acceptance {
                     }
                     let store = open(&root);
                     for attempt in 0..2 {
-                        let Err(failed) = store.put(home, &bytes) else {
-                            assert_eq!(attempt, 0, "a building that failed fails again");
-                            std::process::exit(UNBOUND);
+                        let failed = match store.put(home, &bytes) {
+                            Ok(returned) => {
+                                assert_eq!(attempt, 0, "a building that failed fails again");
+                                assert_eq!(
+                                    returned, hash,
+                                    "the building that fit returns the hash"
+                                );
+                                assert_eq!(
+                                    store.get(home, &hash),
+                                    Ok(Some(bytes.clone())),
+                                    "the building that fit holds the payload"
+                                );
+                                std::process::exit(FIT);
+                            }
+                            Err(failed) => failed,
                         };
                         assert_eq!(failed.kind(), PortErrorKind::Unavailable, "{failed}");
                         assert!(failed.detail().contains(" failed: "), "{failed}");
@@ -2725,7 +2742,14 @@ mod acceptance {
                 let protocol = running.protocol();
                 let status = running.wait();
                 protocol.finish();
-                if status.code() == Some(UNBOUND) {
+                if status.code() == Some(FIT) {
+                    assert_eq!(
+                        rows(&root, home),
+                        model_rows([&bytes]),
+                        "the building that fit under the limit holds the payload"
+                    );
+                }
+                if matches!(status.code(), Some(UNBOUND | FIT)) {
                     eprintln!(
                         "{CASE}: the child's file size limit fails no building, so the case plants none"
                     );
