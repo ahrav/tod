@@ -304,24 +304,17 @@ impl Kernel {
         }
     }
 
-    /// Reads the task's operations through `OperationTask` to the end and, in ascending id order, looks up each
-    /// one it reads as `Dispatched` or `Unknown`, as `reconcile` does: a held write confirms the operation with
-    /// its receipt, and no call sends. It takes no lease and reads no task row, so an absent task, or one with
-    /// no operation, returns `Ok`. A failed read or lookup ends the call with `Unavailable`, and the
-    /// confirmations stored before it stand; a row that another handle settled first keeps its stored state.
+    /// Reconciles each `Dispatched` or `Unknown` operation of the task, in ascending id order, after paging the
+    /// `OperationTask` index to its end. If the index holds no operation of the task, `reconcile_task` returns
+    /// `Ok(())` regardless of whether the task row exists.
     pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
         let held = self.records_holding::<Operation>(&IndexEntry::OperationTask(task))?;
-        let open = held.into_iter().filter(|(operation, _)| {
-            matches!(
-                operation.state,
-                OperationState::Dispatched | OperationState::Unknown
-            )
-        });
-        for (operation, _) in open {
-            let found = self.ports.destination.lookup(&operation);
-            if let Some(receipt) = found.map_err(unavailable)? {
-                let confirmed = OperationState::Confirmed;
-                self.store_outcome(operation.id, confirmed, Some(receipt), None)?;
+        for (operation, _) in held {
+            match operation.state {
+                OperationState::Dispatched | OperationState::Unknown => {
+                    self.reconcile(operation.id)?;
+                }
+                OperationState::Intended | OperationState::Confirmed | OperationState::Failed => {}
             }
         }
         Ok(())

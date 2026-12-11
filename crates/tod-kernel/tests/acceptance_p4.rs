@@ -109,6 +109,12 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
                 .iter()
                 .find(|stored| stored.id == write.operation_id());
             let named = named.expect("a held write names a stored operation (L-5)");
+            let rule = "a held write stands under no Intended or Failed operation";
+            let unsent = matches!(
+                named.state,
+                OperationState::Intended | OperationState::Failed
+            );
+            assert!(!unsent, "{rule}: {named:?}");
             assert_eq!(ContentHash::of(write.payload()), named.payload_hash);
         }
     }
@@ -238,6 +244,22 @@ impl World {
         id
     }
 
+    fn fresh(
+        &self,
+        handle: &Handle,
+        lease: &Lease,
+        serves: Serves,
+        tag: &str,
+    ) -> (OperationId, Vec<u8>) {
+        let (kind, payload) = (self.kind(tag), self.payload(tag));
+        let id = self.request(handle, lease, serves, &kind, &tracker(), &payload);
+        (id, payload)
+    }
+
+    fn held_ids(&self) -> Vec<OperationId> {
+        self.writes().iter().map(|write| write.0).collect()
+    }
+
     fn expire(&self, lease: &Lease) {
         let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
         self.rig.observer().set(past);
@@ -263,6 +285,7 @@ impl World {
             let recorded = u64::try_from(store.ran().recorded).unwrap();
             let rule = "the check ran after each commit of the handle";
             assert_eq!(recorded, store.records().commits(), "{rule}");
+            assert!(recorded > 0, "each handle of the case commits");
         }
     }
 
@@ -342,12 +365,13 @@ mod acceptance {
                 let (kind, payload) = (world.kind("comment"), world.payload("holder"));
                 let id = world.request(&holder, &lease, serves, &kind, &tracker(), &payload);
                 let (taker, ports) = (successor.kernel, world.rig.ports.worker());
-                let (kept, keep) = (Arc::new(Mutex::new(None)), lease.expires_at);
+                let expiry = lease.expires_at;
+                let kept = Arc::new(Mutex::new(None));
                 let keeping = kept.clone();
                 holder.destination.on_deliver(move || {
                     ports
                         .record_store()
-                        .set(Timestamp::from_millis(keep.as_millis() + 1));
+                        .set(Timestamp::from_millis(expiry.as_millis() + 1));
                     let taken = taker.claim(task).unwrap();
                     assert_eq!(taker.dispatch(&taken, id), CONFIRMED);
                     *locked(&keeping) = Some(world_row(&ports, id));
@@ -383,6 +407,8 @@ mod acceptance {
                     3,
                     "claim, intent and mark"
                 );
+                let rule = "claim, mark and outcome: one mark for each holder's send";
+                assert_eq!(successor.store.records().commits(), 3, "{rule}");
                 let shared = world.rig.ports.destination();
                 let rule = "the holder's send took the armed loss";
                 assert_eq!(shared.deliver(&stored, &payload), Ok(receipt), "{rule}");
@@ -396,11 +422,7 @@ mod acceptance {
             let (worker, recorder) = (world.handle("worker"), world.handle("recorder"));
             let task = world.task(Serves::Goal);
             let lease = worker.kernel.claim(task).unwrap();
-            let request = |tag: &str| {
-                let (kind, payload) = (world.kind(tag), world.payload(tag));
-                let id = world.request(&worker, &lease, Serves::Goal, &kind, &tracker(), &payload);
-                (id, payload)
-            };
+            let request = |tag: &str| world.fresh(&worker, &lease, Serves::Goal, tag);
             let ((lost, _), (dropped, _)) = (request("lost"), request("dropped"));
             let (landed, landed_payload) = request("landed");
             let shared = world.rig.ports.worker();
@@ -411,7 +433,7 @@ mod acceptance {
             for id in [lost, dropped] {
                 assert_eq!(world.rig.operation(id).state, OperationState::Unknown);
             }
-            let held: Vec<OperationId> = world.writes().iter().map(|write| write.0).collect();
+            let held = world.held_ids();
             assert_eq!(
                 held,
                 [lost],
@@ -452,11 +474,7 @@ mod acceptance {
             let serves = Serves::Finding(world.subject());
             let task = world.task(serves);
             let lease = holder.kernel.claim(task).unwrap();
-            let request = |tag: &str| {
-                let (kind, payload) = (world.kind(tag), world.payload(tag));
-                let id = world.request(&holder, &lease, serves, &kind, &tracker(), &payload);
-                (id, payload)
-            };
+            let request = |tag: &str| world.fresh(&holder, &lease, serves, tag);
             let ((first, first_payload), (second, second_payload)) =
                 (request("first"), request("second"));
             for id in [first, second] {
@@ -510,14 +528,6 @@ mod acceptance {
             world.checked();
         }
 
-        fn reconcile_one(handle: &Handle, _: TaskId, id: OperationId) {
-            assert_eq!(handle.kernel.reconcile(id), UNKNOWN);
-        }
-
-        fn reconcile_whole(handle: &Handle, task: TaskId, _: OperationId) {
-            assert_eq!(handle.kernel.reconcile_task(task), Ok(()));
-        }
-
         #[test]
         fn unknown_absent_write_rests() {
             let world = World::new("unknown_absent_write_rests");
@@ -535,34 +545,33 @@ mod acceptance {
             let rests = world.rig.row(&Key::Operation(id));
 
             type Reconcile = fn(&Handle, TaskId, OperationId);
-            let one: Reconcile = reconcile_one;
-            let mut reconciles = [one, reconcile_whole].repeat(5);
-            world.stream.borrow_mut().shuffle(&mut reconciles);
-            let rest = |handle: &Handle, reconcile: Reconcile| {
-                let before = handle.destination.calls().len();
-                reconcile(handle, task, id);
-                let calls = handle.destination.calls();
-                assert_eq!(calls[before..], lookups(&[id]), "one lookup and no send");
-                assert_eq!(
-                    world.rig.row(&Key::Operation(id)),
-                    rests,
-                    "the row and its version"
-                );
+            let one: Reconcile = |handle, _, id| assert_eq!(handle.kernel.reconcile(id), UNKNOWN);
+            let whole: Reconcile =
+                |handle, task, _| assert_eq!(handle.kernel.reconcile_task(task), Ok(()));
+            // Ten reconciles, five for each handle, each handle running both verbs in a seeded order.
+            let mut halves = [
+                vec![one, one, one, whole, whole],
+                vec![one, one, whole, whole, whole],
+            ];
+            halves
+                .iter_mut()
+                .for_each(|half| world.stream.borrow_mut().shuffle(half));
+            let rest = |handle: &Handle, reconciles: &[Reconcile]| {
+                for reconcile in reconciles {
+                    let before = handle.destination.calls().len();
+                    reconcile(handle, task, id);
+                    let calls = handle.destination.calls();
+                    assert_eq!(calls[before..], lookups(&[id]), "one lookup and no send");
+                    let row = world.rig.row(&Key::Operation(id));
+                    assert_eq!(row, rests, "the row and its version");
+                }
             };
-            let (before, after) = reconciles.split_at(5);
-            before
-                .iter()
-                .for_each(|&reconcile| rest(&worker, reconcile));
+            rest(&worker, &halves[0]);
             world.expire(&lease);
             let taken = successor.kernel.claim(task).unwrap();
-            assert_eq!(
-                world.rig.row(&Key::Operation(id)),
-                rests,
-                "the takeover keeps the row"
-            );
-            after
-                .iter()
-                .for_each(|&reconcile| rest(&successor, reconcile));
+            let row = world.rig.row(&Key::Operation(id));
+            assert_eq!(row, rests, "the takeover keeps the row");
+            rest(&successor, &halves[1]);
 
             let (kind, other) = (world.kind("other"), world.payload("other"));
             let next = world.request(&successor, &taken, Serves::Goal, &kind, &tracker(), &other);
@@ -660,17 +669,17 @@ mod acceptance {
         fn successor_reconciles_at_wake() {
             let world = World::new("successor_reconciles_at_wake");
             let (holder, doomed) = (world.handle("holder"), world.handle("doomed"));
-            let successor = world.handle("successor");
+            let (successor, peer) = (world.handle("successor"), world.handle("peer"));
             let serves = Serves::Finding(world.subject());
             let (task, bystander) = (world.task(serves), world.task(Serves::Goal));
             let lease = holder.kernel.claim(task).unwrap();
             let beside = holder.kernel.claim(bystander).unwrap();
             let request = |lease: &Lease, serves: Serves, tag: &str| {
-                let (kind, payload) = (world.kind(tag), world.payload(tag));
-                world.request(&holder, lease, serves, &kind, &tracker(), &payload)
+                world.fresh(&holder, lease, serves, tag).0
             };
             let killed = request(&lease, serves, "killed");
             let lost = request(&lease, serves, "lost");
+            let peered = request(&lease, serves, "peered");
             let intended = request(&lease, serves, "intended");
             let confirmed = request(&lease, serves, "confirmed");
             let failed = request(&lease, serves, "failed");
@@ -688,22 +697,40 @@ mod acceptance {
             let shared = world.rig.ports.destination();
             shared.lose_next_response();
             assert_eq!(holder.kernel.dispatch(&lease, lost), UNKNOWN);
+            shared.lose_next_response();
+            assert_eq!(holder.kernel.dispatch(&lease, peered), UNKNOWN);
             assert_eq!(holder.kernel.dispatch(&lease, confirmed), CONFIRMED);
             holder.destination.fail_next(PortErrorKind::Refused);
             let refused = holder.kernel.dispatch(&lease, failed);
             assert_eq!(refused, Ok(OperationState::Failed));
             shared.lose_next_response();
             assert_eq!(holder.kernel.dispatch(&beside, standing), UNKNOWN);
-            let held: Vec<OperationId> = world.writes().iter().map(|write| write.0).collect();
-            assert_eq!(held, [killed, lost, confirmed, standing], "the held writes");
+            let held = world.held_ids();
+            let want = [killed, lost, peered, confirmed, standing];
+            assert_eq!(held, want, "the held writes");
             let settled = [intended, confirmed, failed, standing];
             let rows = || settled.map(|id| world.rig.row(&Key::Operation(id)));
             let before = rows();
 
+            // A peer settles one open row between the successor's read of it and its outcome commit.
+            let (receipt, ports) = (world.receipt_of(peered), world.rig.ports.worker());
+            let (settling, settled_row) = (peer.kernel, Arc::new(Mutex::new(None)));
+            let keeping = settled_row.clone();
+            successor.store.after_get(Key::Operation(peered), move || {
+                assert_eq!(settling.record_receipt(peered, receipt), CONFIRMED);
+                *locked(&keeping) = Some(world_row(&ports, peered));
+            });
             world.expire(&lease);
             successor.kernel.claim(task).unwrap();
             assert_eq!(successor.kernel.reconcile_task(task), Ok(()));
-            let mut open = [killed, lost];
+            assert_eq!(successor.store.ran().after_get, 1, "the peer settled first");
+            let row = world.rig.row(&Key::Operation(peered));
+            assert_eq!(
+                locked(&settled_row).as_ref(),
+                Some(&row),
+                "the peer's row stands"
+            );
+            let mut open = [killed, lost, peered];
             open.sort();
             let rule = "one lookup for each open row of the task, in id order, and no send";
             assert_eq!(successor.destination.calls(), lookups(&open), "{rule}");
@@ -785,7 +812,11 @@ mod acceptance {
             assert_eq!(world.rig.operation(id).task, second, "{rule}");
             let wrong = KernelError::WrongTask;
             world.refused(&holder, wrong, || holder.kernel.dispatch(&lease, id));
-            assert_eq!(holder.kernel.dispatch(&second_lease, id), CONFIRMED);
+            world.rig.ports.destination().lose_next_response();
+            assert_eq!(holder.kernel.dispatch(&second_lease, id), UNKNOWN);
+            world.still(&holder, (), || holder.kernel.reconcile_task(first));
+            assert_eq!(holder.kernel.reconcile_task(second), Ok(()));
+            assert_eq!(world.rig.operation(id).state, OperationState::Confirmed);
 
             world.expire(&lease);
             let taken = successor.kernel.claim(first).unwrap();

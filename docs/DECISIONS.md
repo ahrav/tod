@@ -3530,8 +3530,9 @@ only on rows whose versions held when read again; for a send again, the lookup; 
 send; the outcome commit. `Unavailable` from `deliver` leaves the row `Dispatched`.
 
 `reconcile_task(task)` pages `records_with` over `OperationTask` of the task to the end and, for each operation
-it reads as `Dispatched` or `Unknown`, in ascending id order, does what `reconcile` does: one lookup, and a held
-write confirms the operation with its receipt. It never sends, takes no lease, reads no task row and returns
+it reads as `Dispatched` or `Unknown`, in ascending id order, calls `reconcile`: one lookup, and a held write
+confirms the operation with its receipt; `reconcile` reads the row again, so a row settled since the index read
+takes no lookup. It never sends, takes no lease, reads no task row and returns
 `Ok` for a task that holds no operation or is absent. A failed index read or lookup ends the call with
 `Unavailable`, and the confirmations stored before it stand; an outcome commit that conflicts through every
 attempt ends it with `Contended`; a row that another handle settled first keeps its stored state and is no

@@ -108,14 +108,9 @@ mod conformance {
                     held.map(|write| write.payload().to_vec()).collect()
                 };
                 conformance(&destination, to, payloads, &observe, run);
+                // In-memory workers share one destination value, so its two handles are that value twice.
+                conformance_shared(&destination, &destination, to, payloads, &observe, run + 2);
             }
-            // In-memory workers share one destination value, so its two handles are that value twice.
-            let observe = |id: OperationId| -> Vec<Vec<u8>> {
-                let writes = destination.writes(&tracker);
-                let held = writes.iter().filter(|write| write.operation_id() == id);
-                held.map(|write| write.payload().to_vec()).collect()
-            };
-            conformance_shared(&destination, &destination, &tracker, payloads, &observe, 3);
 
             let at = Timestamp::from_millis(9);
             let scope = ScopeId::mint(at, 9).expect("a time inside the id range");

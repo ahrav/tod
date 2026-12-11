@@ -1,3 +1,4 @@
+use std::panic::resume_unwind;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
@@ -257,8 +258,9 @@ pub fn conformance(
     assert!(held(&unsent).is_empty(), "an unsent key holds no write");
 }
 
-/// The number of ids `conformance_shared` delivers in overlap, and the threads each handle runs for one id.
+/// The ids `conformance_shared` delivers in overlap.
 const OVERLAPPED_IDS: u16 = 32;
+/// The threads each handle runs for one overlapped id.
 const THREADS_PER_HANDLE: usize = 4;
 
 /// `conformance_shared` runs the key rule of [`Destination`] across two handles, `destination` and `other`, of
@@ -330,43 +332,41 @@ pub fn conformance_shared(
     assert_eq!(observe(first.id), [wording], "one write under the id");
 
     for n in 1..=OVERLAPPED_IDS {
-        let sent = [records(n, wording), records(n, new_wording)];
+        // `sent[payload][side]`: the record that handle `side` delivers with `payloads[payload]`.
+        let sent = payloads.map(|payload| records(n, payload));
         let id = sent[0][0].id;
         let barrier = std::sync::Barrier::new(2 * THREADS_PER_HANDLE);
-        let receipts = std::thread::scope(|threads| {
-            let handles = [destination, other];
-            let running: Vec<_> = (0..2 * THREADS_PER_HANDLE)
-                .map(|thread| {
-                    let (side, wording) = (thread % 2, (thread / 2) % 2);
-                    let (handle, record) = (handles[side], &sent[wording][side]);
-                    let barrier = &barrier;
-                    threads.spawn(move || {
+        let receipts: Vec<Receipt> = std::thread::scope(|threads| {
+            let mut running = Vec::new();
+            for (side, handle) in [destination, other].into_iter().enumerate() {
+                for thread in 0..THREADS_PER_HANDLE {
+                    let payload = thread % 2;
+                    let (record, barrier) = (&sent[payload][side], &barrier);
+                    running.push(threads.spawn(move || {
                         barrier.wait();
-                        handle.deliver(record, payloads[wording])
-                    })
-                })
-                .collect();
-            let joined = running.into_iter().map(|thread| thread.join());
-            joined
-                .map(|delivered| delivered.expect("a delivering thread returns"))
-                .collect::<Vec<_>>()
+                        handle.deliver(record, payloads[payload])
+                    }));
+                }
+            }
+            let joined = running.into_iter().map(|thread| {
+                let delivered = thread.join().unwrap_or_else(|panic| resume_unwind(panic));
+                delivered.expect("deliver answers")
+            });
+            joined.collect()
         });
-        let receipts: Vec<Receipt> = receipts
-            .into_iter()
-            .map(|delivered| delivered.expect("deliver answers"))
-            .collect();
+        let count = 2 * THREADS_PER_HANDLE;
         assert!(
             receipts.iter().all(|receipt| *receipt == receipts[0]),
-            "eight overlapping deliveries under one id get one receipt: {receipts:?}"
+            "{count} overlapping deliveries under one id get one receipt: {receipts:?}"
         );
         let held = observe(id);
         assert!(
             held.len() == 1 && payloads.contains(&held[0].as_slice()),
-            "eight overlapping deliveries under one id hold one write of one payload: {held:?}"
+            "{count} overlapping deliveries under one id hold one write of one payload: {held:?}"
         );
-        for (handle, record) in [(destination, &sent[0][0]), (other, &sent[1][1])] {
+        for (side, handle) in [destination, other].into_iter().enumerate() {
             assert_eq!(
-                lookup(handle, record),
+                lookup(handle, &sent[side][side]),
                 Some(receipts[0].clone()),
                 "each handle finds the one write"
             );
