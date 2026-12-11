@@ -1142,9 +1142,18 @@ with no mount over any of them, from that connection's open until `adopt` return
 a log to its database by nothing but its name, so a log copied beside another compartment's file of the same
 page size can replay that compartment's rows under the wrong name. The layout is fixed verbatim by the ticket
 and carries no per-row compartment, so the adapter does not detect such a pairing. A copy or restore moves a
-compartment's file together with any log beside it, both from one snapshot, taken while no connection writes
-the file, since two files copied one after the other while they change are no consistent pair; it leaves the
-log out only where no log stands beside the file once the last connection closed. A close leaves the log in
+compartment's file together with any log beside it, both from one snapshot, since two files copied one after
+the other while they change are no consistent pair: the copy is one atomic snapshot of the root, or no
+connection of any process is open on the file across both copy steps, from before the file's first byte is
+read until the log or its absence has been read, since a checkpoint, the last close of a connection that only
+read included, changes both files (the fourth delta round's C24). The copy leaves the log out only where no
+log stood beside the file across both steps. A restore goes into a new directory, so that no log, index or
+journal of an earlier store stands at the destination, since the engine replays any log it finds under a
+file's name (C23). Before a store at the full sync level uses the restored files, the restore syncs each file
+it placed, the marker, each compartment's file and any log beside it, and then the root, since the first put
+of a handle syncs the root and the log alone, and a repeat acknowledges a row it finds in the file with no
+sync of that file (C25); the entry that names the new root is the caller's, as "Two durability modes" states
+for the path down to the root. A close leaves the log in
 place where it is not the file's last, where its connection keeps the checkpoint on close off, which `adopt`
 keeps from the caller, and where a refused connection closes with frames in its log (the third delta round's
 C27).
