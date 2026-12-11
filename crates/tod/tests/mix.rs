@@ -454,6 +454,13 @@ mod mix {
             made_blobs(case, root, &compartments);
         }
 
+        /// Records again the two store directories under `root` once an adapter call has made them, so the commentlint: allow(JUDGE)
+        /// teardown holds the device and inode of each. commentlint: allow(JUDGE)
+        pub fn made_again(case: &Scratch, root: &Path) {
+            case.made_dir(root.join(RECORDS));
+            case.made_dir(root.join(BLOBS));
+        }
+
         /// The compartment of the first scope minted at `START`, which the store cases put in. commentlint: allow(JUDGE)
         pub fn first_compartment() -> CompartmentId {
             CompartmentId::of(
@@ -578,6 +585,8 @@ mod mix {
         };
         for root in [dir.join("absent"), dir.join("empty")] {
             let (records, blobs) = stores::create(&root).expect("both stores are made");
+            dir.made_dir(&root);
+            made_again(&dir, &root);
             assert_eq!(blobs.durability(), Durability::Full);
             let scope = ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids");
             let compartment = CompartmentId::of(scope);
@@ -676,6 +685,9 @@ mod mix {
             "{}",
             String::from_utf8_lossy(&child.stderr)
         );
+        dir.made_dir(&control);
+        dir.made_dir(&root);
+        made_again(&dir, &root);
         let mode = |path: &Path| {
             let found = fs::symlink_metadata(path).expect("the entry's metadata reads");
             found.permissions().mode() & 0o777
@@ -716,6 +728,7 @@ mod mix {
         made_records(&dir, &records_only);
         let records = SqliteStore::create(&records_only.join(RECORDS), host())
             .expect("the record store is made");
+        dir.made_dir(records_only.join(RECORDS));
         let scope = ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids");
         let compartment = CompartmentId::of(scope);
         let cursor = SourceCursor::new(
@@ -733,6 +746,7 @@ mod mix {
         made_blobs(&dir, &blobs_only, &[compartment]);
         let blobs = FsBlobStore::create(&blobs_only.join(BLOBS), Durability::Full)
             .expect("the blob store is made");
+        dir.made_dir(blobs_only.join(BLOBS));
         blobs.put(compartment, b"payload").expect("the blob is put");
         drop(blobs);
         for (root, held) in [(&records_only, RECORDS), (&blobs_only, BLOBS)] {
@@ -795,6 +809,7 @@ mod mix {
             FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
                 .expect("the blob store is made"),
         );
+        made_again(&dir, &dir);
         let before = snapshot(&dir);
         assert!(matches!(stores::open(&dir), Err(stores::Error::NotFull)));
         assert_eq!(
@@ -818,6 +833,7 @@ mod mix {
             FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
                 .expect("the blob store is made"),
         );
+        dir.made_dir(dir.join(BLOBS));
         let before = snapshot(&dir);
         assert!(matches!(stores::open(&dir), Err(stores::Error::NotFull)));
         assert_eq!(snapshot(&dir), before, "the refused open changes nothing");
@@ -848,6 +864,7 @@ mod mix {
             SqliteStore::create(&shared_one.join(RECORDS), host())
                 .expect("the record store is made"),
         );
+        dir.made_dir(shared_one.join(RECORDS));
         fs::set_permissions(&shared_one, fs::Permissions::from_mode(0o770))
             .expect("the mode is set");
         let one_target = dir.owner_dir(dir.join("one-target"));
@@ -856,6 +873,7 @@ mod mix {
             SqliteStore::create(&one_target.join(RECORDS), host())
                 .expect("the record store is made"),
         );
+        dir.made_dir(one_target.join(RECORDS));
         let linked_one = dir.made_file(dir.join("linked-one"));
         std::os::unix::fs::symlink(&one_target, &linked_one).expect("the link is made");
         let held = [snapshot(&shared_one), snapshot(&one_target)];
@@ -927,6 +945,7 @@ mod mix {
         made_records(&dir, &pair);
         made_blobs(&dir, &pair, &[]);
         let (records, blobs) = stores::create(&child.join("..")).expect("both stores are made");
+        made_again(&dir, &pair);
         drop((records, blobs));
         fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).expect("the mode is set");
         assert_eq!(names(&pair), [BLOBS, "child", RECORDS]);
@@ -952,9 +971,11 @@ mod mix {
             );
         }
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        dir.made_dir(parent.join("absent"));
         made_records(&dir, &existing);
         made_blobs(&dir, &existing, &[]);
         drop(stores::create(&existing).expect("a retry makes both stores"));
+        made_again(&dir, &existing);
         assert_eq!(names(&existing), [BLOBS, RECORDS]);
         // A root below a directory that its owner cannot search is a lookup error and no absent root. commentlint: allow(JUDGE)
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o600)).expect("the mode is set");
@@ -1145,6 +1166,7 @@ mod mix {
         let dir = scratch("mix-footprint-2000");
         made_take(&dir, &dir);
         let footprint = take_in(&dir, TAKEN as u64).expect("the footprint takes the events in");
+        made_again(&dir, &dir);
         let events = &events(0)[..TAKEN];
         let mut distinct: BTreeMap<(u64, u64), usize> = BTreeMap::new();
         for event in events {
@@ -1298,6 +1320,8 @@ mod mix {
         made_take(&dir, &second);
         let one = take_in(&first, 600).expect("the first footprint takes the events in");
         let two = take_in(&second, 600).expect("the second footprint takes the events in");
+        made_again(&dir, &first);
+        made_again(&dir, &second);
         // The tallies and every file's name and length agree; allocated blocks can differ between trees. commentlint: allow(JUDGE)
         let logical = |footprint: Footprint| {
             (
@@ -1351,6 +1375,7 @@ mod mix {
             }
         });
         let taken = take_in(&dir, 2_000);
+        made_again(&dir, &dir);
         assert!(
             matches!(taken, Err(footprint::Error::EngineFile)),
             "{taken:?}"
@@ -1371,6 +1396,7 @@ mod mix {
         let dir = scratch("mix-footprint-split");
         made_take(&dir, &dir);
         let footprint = take_in(&dir, EVENTS).expect("the footprint takes the mix in");
+        made_again(&dir, &dir);
         let (records, blobs) = (walk(&dir.join(RECORDS)), walk(&dir.join(BLOBS)));
         let figures = format!("{footprint:?}, records {records}, blobs {blobs}");
         let sum = records + blobs;

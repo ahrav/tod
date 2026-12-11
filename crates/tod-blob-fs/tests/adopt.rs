@@ -55,6 +55,7 @@ mod adopt {
         dir.made_file(root.join("LAYOUT"));
         dir.made_database(file_of(&root, at));
         let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+        dir.made_dir(&root);
         assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
         drop(store);
         (dir, root)

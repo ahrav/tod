@@ -694,6 +694,7 @@ mod tests {
             .expect("the record store is made");
         let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
             .expect("the blob store is made");
+        made_stores(&dir, &dir);
         let peer = SqliteStore::open(&dir.join(RECORDS), Arc::new(system_clock))
             .expect("a second handle opens and reads");
         let settled = settle(records, blobs, &dir, NONE);
@@ -702,8 +703,9 @@ mod tests {
         dir.finish();
     }
 
-    /// A record store over a host clock that `take` steps, and a `NoSync` blob store, under `dir`. commentlint: allow(JUDGE)
-    fn stepped_pair(dir: &std::path::Path) -> (SqliteStore, FsBlobStore, Arc<AtomicU64>) {
+    /// A record store over a host clock that `take` steps, and a `NoSync` blob store, under `dir`, whose commentlint: allow(JUDGE)
+    /// directories the case records again once both exist. commentlint: allow(JUDGE)
+    fn stepped_pair(dir: &Scratch) -> (SqliteStore, FsBlobStore, Arc<AtomicU64>) {
         let at = Arc::new(AtomicU64::new(START));
         let clock = Arc::clone(&at);
         let host = Arc::new(move || {
@@ -713,6 +715,7 @@ mod tests {
             SqliteStore::create(&dir.join(RECORDS), host).expect("the record store is made");
         let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
             .expect("the blob store is made");
+        made_stores(dir, dir);
         (records, blobs, at)
     }
 
@@ -958,6 +961,7 @@ mod tests {
         let made = claim(&run).expect("the run's directory is new");
         let moved = case.made_dir(case.join("moved"));
         fs::rename(&run, &moved).expect("the run's directory moves aside");
+        case.made_dir(&moved);
         case.owner_dir(&run);
         let records = case.owner_dir(run.join(RECORDS));
         let kept = case.made_file(records.join(FILE_NAME));
@@ -982,6 +986,7 @@ mod tests {
         let case = fresh("remove-run-unowned");
         let run = case.made_dir(case.join("run"));
         let mut made = claim(&run).expect("the run's directory is new");
+        case.made_dir(&run);
         let records = case.owner_dir(run.join(RECORDS));
         let note = case.made_file(records.join("note"));
         fs::write(&note, b"fixture").expect("the note is written");

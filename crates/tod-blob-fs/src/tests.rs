@@ -61,6 +61,7 @@ fn adopt_sets_the_synchronous_level_of_the_marker() {
         made_store(&dir, &root, &[adopted, lazy]);
         {
             let store = FsBlobStore::create(&root, durability).expect("create a store");
+            dir.made_dir(&root);
             for at in [adopted, lazy] {
                 assert_eq!(store.put(at, b"x"), Ok(ContentHash::of(b"x")));
             }
@@ -103,6 +104,7 @@ fn adopt_refuses_a_compartment_the_handle_holds_open() {
     made_store(&dir, &root, &[lazy, adopted]);
     {
         let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+        dir.made_dir(&root);
         for at in [lazy, adopted] {
             assert_eq!(store.put(at, b"y"), Ok(ContentHash::of(b"y")));
         }
@@ -147,6 +149,7 @@ fn adopt_refuses_a_connection_it_cannot_own() {
             .put(at, b"z"),
         Ok(ContentHash::of(b"z"))
     );
+    dir.made_dir(&root);
     let store = FsBlobStore::open(&root).expect("open the store");
     let path = store.path(at);
     let refused = |sql: &str| {
@@ -199,6 +202,7 @@ fn a_payload_over_the_length_limit_is_refused() {
     let at = compartment(6);
     made_store(&dir, &root, &[at]);
     drop(FsBlobStore::create(&root, Durability::Full).expect("create a store"));
+    dir.made_dir(&root);
     let store = FsBlobStore::open(&root).expect("open the store");
     assert_eq!(store.put(at, b"small"), Ok(ContentHash::of(b"small")));
     drop(store);
@@ -254,6 +258,7 @@ fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (Scratch, PathBuf) {
     let root = dir.join("root");
     made_store(&dir, &root, &[at]);
     let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+    dir.made_dir(&root);
     assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
     (dir, root)
 }
@@ -274,6 +279,7 @@ fn adopt_refuses_the_same_compartment_under_another_root() {
             .put(at, b"b"),
         Ok(ContentHash::of(b"b"))
     );
+    dir.made_dir(&second);
     let store = open(&first);
     let foreign = open_file(&open(&second).path(at)).expect("open the second root's file");
     assert_eq!(store.adopt(at, foreign), Err(OpenError::OtherFile));
@@ -440,6 +446,7 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
         let root = dir.join("root");
         made_store(&dir, &root, &[at]);
         let created = FsBlobStore::create(&root, durability).expect("create a store");
+        dir.made_dir(&root);
         assert_eq!(created.put(at, b"w"), Ok(ContentHash::of(b"w")));
         drop(created);
         let store = open(&root);
@@ -817,16 +824,23 @@ fn a_null_meta_compartment_is_refused() {
 #[test]
 fn adopt_refuses_a_connection_whose_file_moved() {
     let at = compartment(23);
-    let (dir, root) = stored("adopt_refuses_a_connection_whose_file_moved", at, b"old");
+    let dir = fresh("adopt_refuses_a_connection_whose_file_moved");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[at]);
+    let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+    assert_eq!(store.put(at, b"old"), Ok(ContentHash::of(b"old")));
+    drop(store);
     let stale = open_file(&open(&root).path(at)).expect("open the old file");
     made_store(&dir, &dir.join("away"), &[at]);
     fs::rename(&root, dir.join("away")).expect("move the old root away");
+    dir.made_dir(dir.join("away"));
     assert_eq!(
         FsBlobStore::create(&root, Durability::Full)
             .expect("create a new root at the same path")
             .put(at, b"new"),
         Ok(ContentHash::of(b"new"))
     );
+    dir.made_dir(&root);
     let store = open(&root);
     assert_eq!(store.adopt(at, stale), Err(OpenError::OtherFile));
     for suffix in crate::file::ENGINE_FILES {
@@ -860,6 +874,7 @@ fn adopt_reads_the_file_name_past_a_temp_table_of_the_pragmas_name() {
             .put(at, b"s"),
         Ok(ContentHash::of(b"s"))
     );
+    dir.made_dir(&second);
     let store = open(&root);
     let shadowed = open_file(&store.path(at)).expect("open the file");
     shadowed
@@ -907,6 +922,7 @@ fn adopt_accepts_its_file_under_a_root_whose_name_is_no_utf8() {
             .put(at, b"u"),
         Ok(ContentHash::of(b"u"))
     );
+    dir.made_dir(&root);
     let store = open(&root);
     let connection = open_file(&store.path(at)).expect("open the file");
     store

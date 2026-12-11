@@ -33,10 +33,10 @@ mod conformance {
                     dir.made_database(root.join(hex + ".db"));
                 }
             }
-            conformance(
-                &FsBlobStore::create(&root, Durability::Full).expect("create a store"),
-                1,
-            );
+            let created = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+            dir.made_dir(&root);
+            conformance(&created, 1);
+            drop(created);
             conformance(&FsBlobStore::open(&root).expect("open the store again"), 2);
             dir.finish();
         }

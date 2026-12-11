@@ -49,10 +49,12 @@ fn a_relative_root_named_like_a_uri_holds_its_own_store() {
         scratch.made_database(root.join(format!("{hex}.db")));
     }
     let decoy = FsBlobStore::create(Path::new("xy"), Durability::Full).expect("create the decoy");
+    scratch.made_dir(scratch.join("xy"));
     assert_eq!(decoy.put(at, b"decoy"), Ok(ContentHash::of(b"decoy")));
     drop(decoy);
     let before = files(Path::new("xy"));
     let created = FsBlobStore::create(Path::new(name), Durability::Full).expect(name);
+    scratch.made_dir(scratch.join(name));
     std::env::set_current_dir(&elsewhere).expect("move away before the first put");
     assert_eq!(created.put(at, b"own"), Ok(ContentHash::of(b"own")));
     drop(created);

@@ -10,9 +10,11 @@
 //! mounted parent removes the name that the parent then holds. Before its first unlink, `finish` checks
 //! that the case's directory, each recorded directory and each parent of a recorded name below the case's
 //! directory is a directory and no link, and that the case's directory and each recorded directory that
-//! existed when the case recorded it keeps the device and inode it had then. A bind mount over such a
-//! directory, on the same device or another, changes its inode. A replacement made between that check and an
-//! unlink stays outside the check.
+//! exists keeps the device and inode the case recorded for it. A directory recorded while absent gets its
+//! device and inode from the case's next record of it; one that exists at `finish` with none recorded stops
+//! the teardown, and one still absent counts as removed. A bind mount over a recorded directory, on the same
+//! device or another, changes its inode. A replacement made between that check and an unlink stays outside
+//! the check.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,12 +91,15 @@ impl Scratch {
         path
     }
 
+    /// Records the directory at `path`, with its device and inode where it exists. A directory recorded while
+    /// absent is recorded again once the call that makes it returns, which fills in its device and inode.
     pub fn made_dir(&self, path: impl Into<PathBuf>) -> PathBuf {
         let path = self.inside(path.into());
-        self.dirs
-            .borrow_mut()
-            .entry(path.clone())
-            .or_insert_with(|| identity(&path));
+        let mut dirs = self.dirs.borrow_mut();
+        let known = dirs.entry(path.clone()).or_default();
+        if known.is_none() {
+            *known = identity(&path);
+        }
         path
     }
 
@@ -120,7 +125,7 @@ impl Scratch {
     }
 
     /// `checked` panics, before any removal, on a directory of the case that a link, a mount or another
-    /// directory replaced.
+    /// directory replaced, and on an existing directory whose device and inode the case never recorded.
     fn checked(&self) {
         let dirs = self.dirs.borrow();
         let known = std::iter::once((&self.dir, Some(self.identity)))
@@ -130,7 +135,7 @@ impl Scratch {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => panic!("the teardown could not read {dir:?}, which stays: {error}"),
                 Ok(found) => assert!(
-                    found.is_dir() && known.is_none_or(|known| known == (found.dev(), found.ino())),
+                    found.is_dir() && known == Some((found.dev(), found.ino())),
                     "the teardown found {dir:?} replaced, so the case stays"
                 ),
             }

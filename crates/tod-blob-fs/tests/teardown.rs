@@ -108,6 +108,42 @@ fn a_teardown_refuses_a_recorded_directory_that_a_link_or_another_directory_repl
 }
 
 #[test]
+fn a_teardown_refuses_a_directory_recorded_while_absent_that_another_directory_replaced() {
+    for recorded_again in [false, true] {
+        let dir = Scratch::new(base(), "teardown-recorded-absent", None);
+        let sub = dir.made_dir(dir.join("sub"));
+        let database = dir.made_database(sub.join("store.db"));
+        fs::create_dir(&sub).expect("make the recorded directory");
+        if recorded_again {
+            dir.made_dir(&sub);
+        }
+        fs::write(&database, b"inside").expect("write the recorded file");
+        let moved = dir.join("moved");
+        fs::rename(&sub, &moved).expect("move the made directory aside");
+        let swapped = dir.join("swapped");
+        fs::create_dir(&swapped).expect("make another directory");
+        fs::write(swapped.join("store.db"), b"other").expect("write its store file");
+        fs::rename(&swapped, &sub).expect("put another directory at the name");
+        let case = dir.to_path_buf();
+        refused(dir, &sub);
+        assert_eq!(
+            fs::read(sub.join("store.db")).expect("read the other directory's store file"),
+            b"other"
+        );
+        assert_eq!(
+            fs::read(moved.join("store.db")).expect("read the moved file"),
+            b"inside"
+        );
+        for file in [sub.join("store.db"), moved.join("store.db")] {
+            fs::remove_file(file).expect("remove a store file");
+        }
+        for made in [&sub, &moved, &case] {
+            fs::remove_dir(made).expect("remove a directory of the case");
+        }
+    }
+}
+
+#[test]
 fn a_teardown_leaves_a_mount_inside_the_case_and_what_it_holds() {
     if std::env::var_os(ROLE).is_some() {
         mounted_child();

@@ -45,6 +45,9 @@ fn a_relative_root_names_the_pair_under_the_working_directory() {
     dir.made_dir(dir.join("stores"));
     std::env::set_current_dir(&dir).expect("the working directory is set");
     drop(tod::stores::create(Path::new("stores")).expect("both stores are made"));
+    for made in ["stores", "stores/records", "stores/blobs"] {
+        dir.made_dir(dir.join(made));
+    }
     drop(tod::stores::open(Path::new("stores")).expect("both stores open again"));
     let mut names: Vec<String> = fs::read_dir(dir.join("stores"))
         .expect("the root reads")
@@ -60,6 +63,9 @@ fn a_relative_root_names_the_pair_under_the_working_directory() {
     assert_eq!(names, ["blobs", "records"]);
     dir.owner_dir(dir.join("footprint"));
     let taken = tod::footprint::take_in(Path::new("footprint"), 30).expect("the take-in runs");
+    for made in ["footprint/records", "footprint/blobs"] {
+        dir.made_dir(dir.join(made));
+    }
     assert_eq!(taken.events, 30);
     std::env::set_current_dir(env!("CARGO_TARGET_TMPDIR")).expect("the working directory is set");
     dir.finish();

@@ -1304,10 +1304,18 @@ mod acceptance {
                 });
 
                 assert_eq!(opens, 2, "the scenario reopened the stores once");
+                for made in [
+                    root.clone(),
+                    root.join(stores::RECORDS),
+                    root.join(stores::BLOBS),
+                ] {
+                    dir.made_dir(made);
+                }
                 // Pairing the stored records with a new, empty blob store isolates `MissingManifest`. commentlint: allow(JUDGE)
                 let (records, _) = held.take().expect("the scenario opened the stores");
                 let empty = FsBlobStore::create(&dir.join("new-blobs"), Durability::Full)
                     .expect("a new blob store is made");
+                dir.made_dir(dir.join("new-blobs"));
                 let ports = Ports {
                     record_store: records,
                     blob_store: Arc::new(empty),
