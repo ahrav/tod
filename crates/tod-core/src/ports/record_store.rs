@@ -34,13 +34,14 @@ pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
 /// [`index_entries`] decides which records each indexed read matches: exactly the records of its kind whose
 /// entries hold the wanted entry. A read's answer comes from
 /// one committed state that holds every commit completed, on any handle, before the read was called. The store
-/// checks a later transaction's guards against the state at commit time. A paged read returns
+/// checks a later transaction's guards against the state at commit time.
 /// [`RecordStore::pending_events_by_correlation`], [`RecordStore::open_waits_of_task`] and
 /// [`RecordStore::records_with`] return at most `limit` matching records in key order, starting strictly after
-/// the supplied key; [`RecordStore::records_due`] orders and continues by the pair of time and key. With `after` of
-/// `None` the read starts at the least matching key. A supplied `after` is an exclusive bound compared by key, so
-/// it may name a record that has left the read or a key that was never stored. A page shorter than its limit is
-/// the last one, and a caller asks for the next page by passing the last key it got as `after`.
+/// the supplied key. For these three reads `after` of `None` starts at the least matching key, a supplied `after`
+/// is an exclusive bound compared by key, so it may name a record that has left the read or a key that was never
+/// stored, and a caller asks for the next page by passing the last key it got as `after`.
+/// [`RecordStore::records_due`] uses the `(time, key)` pair for ordering and pagination. For
+/// all four reads a page shorter than its limit is the last one.
 pub trait RecordStore: Send + Sync {
     /// Readings of `now` on one handle form a nondecreasing sequence.
     fn now(&self) -> Result<Timestamp, PortError>;
@@ -94,8 +95,9 @@ pub trait RecordStore: Send + Sync {
     /// `limit` of them. The store reads no clock for the answer: `through` alone bounds the times. `after` is an
     /// exclusive bound that may name a pair that was never stored, and a page shorter than its limit is the last.
     /// A caller asks for the next page with the pair of the last record's [`DueIndex::time_of`] and its key. The
-    /// key's kind breaks ties only at the cursor's time: a key of a later kind passes every row at that time and
-    /// none at a later time.
+    /// key's kind breaks ties only at the cursor's time. When the cursor key's kind sorts before the index's kind,
+    /// every matching row at the cursor's time sorts after the cursor, so the page starts at the first of them.
+    /// When it sorts after the index's kind, the page starts at the first row of the next time.
     /// A record whose time moves between two pages of a walk may be returned twice or not at all.
     fn records_due(
         &self,
@@ -3069,6 +3071,7 @@ struct Paged {
 /// stamps the rest with times that fall as keys rise, the first two swapped, so neither time order is key order.
 /// It writes them out of key order alongside nonmatching records and puts the middle match a second time with a
 /// changed body that keeps its indexed values, so the read returns one changed record at store version 2.
+/// Time-index candidates keep their fixture timestamps so they still match the requested entry.
 fn land_paged(
     store: &dyn RecordStore,
     read: PagedRead,
@@ -3085,7 +3088,11 @@ fn land_paged(
     let mut times: Vec<u64> = (1_001..).take(matching.len()).collect();
     times.reverse();
     times.swap(0, 1);
-    for (record, millis) in matching.iter_mut().zip(times) {
+    let timed = matches!(
+        read.entry(),
+        IndexEntry::ClaimableFrom(_) | IndexEntry::OpenWaitDeadline(_)
+    );
+    for (record, millis) in matching.iter_mut().zip(times).filter(|_| !timed) {
         let at = Timestamp::from_millis(millis);
         match record {
             Record::Event(event) => event.created_at = at,
@@ -3125,6 +3132,7 @@ fn land_paged(
             payload_hash: ContentHash::of(b"revised"),
             ..event
         }),
+        Record::Task(task) if timed => with_token(&task, 7),
         wait => touched(&wait),
     };
     lands(
@@ -4647,6 +4655,98 @@ fn entries_hold_their_records(
     for index in [DueIndex::ClaimableFrom, DueIndex::OpenWaitDeadline] {
         due_read_holds_its_rules(store, other, mint, index);
     }
+    for read in exact_time_reads(mint) {
+        equal_read_holds_its_rules(store, other, read);
+    }
+}
+
+/// Exact-time `records_with` reads share the equality-read contract.
+fn exact_time_reads(mint: &mut Mint) -> Vec<EqualRead> {
+    vec![
+        tasks_claimable_from_a_time(mint),
+        open_waits_due_at_a_time(mint),
+    ]
+}
+
+/// Distinct `exact_time` values differ by at least four milliseconds.
+fn exact_time(mint: &mut Mint) -> u64 {
+    let place = u64::try_from(mint.draw() % (1 << 38)).expect("a value below 2^38");
+    (1 << 41) + 4 * place
+}
+
+fn tasks_claimable_from_a_time(mint: &mut Mint) -> EqualRead {
+    let t = exact_time(mint);
+    let (pending, running) = (TaskState::Pending, TaskState::Running);
+    let cycle: [Miss<'_>; 7] = [
+        ("a pending task created one millisecond earlier", &|mint| {
+            due_task(mint, pending, t - 1, None)
+        }),
+        ("a pending task created one millisecond later", &|mint| {
+            due_task(mint, pending, t + 1, None)
+        }),
+        ("a running task whose lease expires at the time", &|mint| {
+            due_task(mint, running, t, Some(t))
+        }),
+        (
+            "a task created at the time whose lease expired earlier",
+            &|mint| due_task(mint, pending, t, Some(t - 2)),
+        ),
+        ("a waiting task created at the time", &|mint| {
+            due_task(mint, TaskState::Waiting, t, None)
+        }),
+        ("a finished task created at the time", &|mint| {
+            due_task(mint, TaskState::Done, t, None)
+        }),
+        ("an open wait whose deadline is the time", &|mint| {
+            due_wait(mint, WaitState::Open, t)
+        }),
+    ];
+    let candidate = |mint: &mut Mint, place: usize| match place % 3 {
+        0 => due_task(mint, pending, t, None),
+        1 => due_task(mint, running, 0, Some(t - 1)),
+        _ => due_task(mint, pending, t + 1, Some(t - 1)),
+    };
+    let (candidates, misses) = interleaved(mint, candidate, &cycle);
+    EqualRead {
+        name: "tasks claimable from a time",
+        entry: IndexEntry::ClaimableFrom(Timestamp::from_millis(t)),
+        candidates,
+        misses,
+    }
+}
+
+fn open_waits_due_at_a_time(mint: &mut Mint) -> EqualRead {
+    let t = exact_time(mint);
+    let cycle: [Miss<'_>; 6] = [
+        (
+            "an open wait whose deadline is one millisecond earlier",
+            &|mint| due_wait(mint, WaitState::Open, t - 1),
+        ),
+        (
+            "an open wait whose deadline is one millisecond later",
+            &|mint| due_wait(mint, WaitState::Open, t + 1),
+        ),
+        ("a completed wait whose deadline is the time", &|mint| {
+            due_wait(mint, WaitState::Completed, t)
+        }),
+        ("a timed-out wait whose deadline is the time", &|mint| {
+            due_wait(mint, WaitState::TimedOut, t)
+        }),
+        ("a cancelled wait whose deadline is the time", &|mint| {
+            due_wait(mint, WaitState::Cancelled, t)
+        }),
+        ("a pending task created at the time", &|mint| {
+            due_task(mint, TaskState::Pending, t, None)
+        }),
+    ];
+    let candidate = |mint: &mut Mint, _| due_wait(mint, WaitState::Open, t);
+    let (candidates, misses) = interleaved(mint, candidate, &cycle);
+    EqualRead {
+        name: "open waits due at a time",
+        entry: IndexEntry::OpenWaitDeadline(Timestamp::from_millis(t)),
+        candidates,
+        misses,
+    }
 }
 
 /// `records_with` over the entry of each landed paged read returns that read's pages, and over the delivery and
@@ -4747,11 +4847,79 @@ fn equal_read_holds_its_rules(store: &dyn RecordStore, other: &dyn RecordStore, 
         "{rule}"
     );
     pages_hold_each_record_once(store, other, &[&paged]);
+    refused_commit_changes_no_read(store, other, &paged, name);
     leaves_in_the_commit_that_changes_it(store, other, &paged, name);
 }
 
-/// The test moves the fixture's middle record out of the read through `other`, reads the record under its new
-/// entry, and moves it back. Its key and body come from `paged.rows` and its version from a read by that key,
+/// A refusal leaves every entry of the stored body and of the refused body unchanged.
+fn refused_commit_changes_no_read(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    paged: &Paged,
+    name: &str,
+) {
+    let fixture = paged.rows[paged.rows.len() / 2].record();
+    let blocker = paged.rows[0].record();
+    let key = fixture.key();
+    let version = get(store, &key)
+        .expect("the fixture's middle row")
+        .version();
+    let index = match paged.read.entry() {
+        IndexEntry::ClaimableFrom(_) => Some(DueIndex::ClaimableFrom),
+        IndexEntry::OpenWaitDeadline(_) => Some(DueIndex::OpenWaitDeadline),
+        _ => None,
+    };
+    let mut changes = vec![paged.read.leave(fixture)];
+    if let Some(index) = index {
+        let at = index.time_of(fixture).expect("a match holds the index");
+        changes.push(moved_to(index, fixture, at));
+    }
+    let far = Timestamp::from_millis(u64::MAX);
+    for changed in changes {
+        let mut entries = index_entries(fixture);
+        entries.extend(index_entries(&changed));
+        let reads = || {
+            let with = |entry: &IndexEntry| {
+                read_in_pages(
+                    store,
+                    &PagedRead::With(entry.clone()),
+                    PageLimit::MAX,
+                    |_| {},
+                )
+            };
+            let with: Vec<Vec<Versioned>> = entries.iter().map(with).collect();
+            let due = index.map(|index| walk_due(store, index, far, None, PageLimit::MAX));
+            (with, due, get(store, &key))
+        };
+        let before = reads();
+        let leaving = put(&changed, Expect::Version(version));
+        let refusals = [
+            (
+                leaving.clone().put(blocker.clone(), Expect::Absent),
+                CommitError::Conflict(blocker.key()),
+            ),
+            (
+                leaving.clone().fence(nobody(), FencingToken::INITIAL),
+                CommitError::Fenced(nobody()),
+            ),
+            (
+                leaving.put(changed.clone(), Expect::Version(version)),
+                CommitError::Invalid,
+            ),
+        ];
+        for (transaction, failure) in refusals {
+            for handle in [store, other] {
+                let rule = format!("{name}: a commit that fails as {failure:?} is refused");
+                refused(handle, transaction.clone(), failure.clone(), &rule);
+                let rule = format!("{name}: a refused commit changes no indexed read");
+                assert_eq!(reads(), before, "{rule}");
+            }
+        }
+    }
+}
+
+/// The test moves the fixture's middle record out of the read through `other`, reads a moved operation or wait commentlint: allow(JUDGE)
+/// under its new entry, and moves it back. Its key and body come from `paged.rows` and its version from a read by that key, commentlint: allow(JUDGE)
 /// so the suite writes only the fixture's own record. The test checks every returned record against
 /// `paged.rows` before the first write.
 fn leaves_in_the_commit_that_changes_it(
@@ -4772,12 +4940,17 @@ fn leaves_in_the_commit_that_changes_it(
             "{rule}"
         );
     }
+    let bodies = |rows: &[Versioned]| -> Vec<Record> {
+        rows.iter().map(|row| row.record().clone()).collect()
+    };
+    let rule = format!("{name}: the read holds every fixture record before one leaves");
+    assert_eq!(bodies(&rows), bodies(&paged.rows), "{rule}");
     let fixture = paged.rows[paged.rows.len() / 2].record();
     let key = fixture.key();
-    let version = get(store, &key)
-        .expect("the fixture's middle row")
-        .version();
-    let row = Versioned::new(fixture.clone(), version);
+    let row = get(store, &key).expect("the fixture's middle row");
+    let rule = format!("{name}: the read by key returns the fixture's middle record");
+    assert_eq!(row.record(), fixture, "{rule}");
+    let rule = format!("{name}: the read holds the fixture's middle record at its stored version");
     assert!(rows.contains(&row), "{rule}");
     let gone = read.leave(row.record());
     let version = row.version();
@@ -4792,6 +4965,13 @@ fn leaves_in_the_commit_that_changes_it(
         after.iter().all(|held| held.record().key() != key),
         "{rule}"
     );
+    let survivors: Vec<Versioned> = rows
+        .iter()
+        .filter(|held| held.record().key() != key)
+        .cloned()
+        .collect();
+    let rule = format!("{name}: the other records stay in the read when one leaves");
+    assert_eq!(after, survivors, "{rule}");
     let entry = read.entry();
     let variant = std::mem::discriminant(&entry);
     let moved = index_entries(&gone);
@@ -5318,10 +5498,11 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     use super::{
-        CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, Key, Mint, PAGE_BOUND,
-        PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind, RecordStore,
+        CommitError, DueIndex, EqualRead, Expect, InMemoryRecordStore, IndexEntry, Key, Mint,
+        PAGE_BOUND, PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind, RecordStore,
         TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
-        correlation_id, index_entries, judge, read_in_pages, wait_of, with_schema,
+        correlation_id, index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it,
+        read_in_pages, touched, wait_of, waits_of_a_task, with_schema,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
@@ -5693,8 +5874,8 @@ mod tests {
         fixture
     }
 
-    /// A task's rows from the table: a parent gives `ChildOf`; a `Pending` or `Running` task is claimable from
-    /// its `created_at` with no expiry and from one past its expiry with one, and holds no time at the largest
+    /// A task's rows from the table: a parent gives `ChildOf`; a `Pending` or `Running` task holds `ClaimableFrom` commentlint: allow(JUDGE)
+    /// at its `created_at` with no expiry and at one past its expiry with one, and holds no time at the largest commentlint: allow(JUDGE)
     /// expiry; a `Waiting`, `Done` or `Cancelled` task holds no time.
     fn task_rows(mint: &mut Mint) -> Vec<(Record, Vec<IndexEntry>)> {
         let at = |millis: u64| Timestamp::from_millis(millis);
@@ -5962,6 +6143,13 @@ mod tests {
         WithReadsPastALaterKindCursor,
         WithDropsLandedEntries,
         WithKeepsAStaleEntry,
+        WithCapsATimeEntryAtOnePage,
+        WithKeepsARefusedEntry,
+        WithKeepsItsFirstPage,
+        WithHidesARowBesideALeave,
+        WithLeavesOutAKey,
+        WithReturnsAnotherVersionOfAKey,
+        GetChangesTheBodyOfAKey,
         DueOrdersByKey,
         DueReadsTheClock,
         DueComparesKeyBytesAcrossKinds,
@@ -5999,6 +6187,8 @@ mod tests {
         stray: Option<Key>,
         /// The index entries of each key's first stored record, which `WithKeepsAStaleEntry` matches on.
         stale: Mutex<BTreeMap<Key, Vec<IndexEntry>>>,
+        /// The index entries of each put of a refused commit, which `WithKeepsARefusedEntry` matches on.
+        refused: Mutex<Vec<(Key, Vec<IndexEntry>)>>,
     }
 
     impl<'a> Faulty<'a> {
@@ -6016,6 +6206,7 @@ mod tests {
                 first_subject_count: Mutex::new(None),
                 stray: None,
                 stale: Mutex::new(BTreeMap::new()),
+                refused: Mutex::new(Vec::new()),
             }
         }
 
@@ -6051,6 +6242,31 @@ mod tests {
                 self.fault,
                 Fault::CachesMisses | Fault::CachesLastMiss | Fault::CachesHits
             )
+        }
+
+        /// `WithKeepsItsFirstPage` replays the saved first page for the same entry and limit.
+        fn first_page(
+            &self,
+            entry: &IndexEntry,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            let query = format!("{entry:?} first {}", limit.get());
+            let rows = self.inner.records_with(entry, None, limit)?;
+            let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+            let kept = answers
+                .iter()
+                .find(|(asked, _)| *asked == query)
+                .and_then(|(_, answer)| answer.downcast_ref::<Vec<Versioned>>());
+            let Some(kept) = kept else {
+                answers.push((query, Box::new(rows.clone())));
+                return Ok(rows);
+            };
+            if self.fault == Fault::WithKeepsItsFirstPage {
+                return Ok(kept.clone());
+            }
+            let held = |key: Key| rows.iter().any(|row| row.record().key() == key);
+            let left = kept.iter().any(|row| !held(row.record().key()));
+            Ok(rows.iter().skip(usize::from(left)).cloned().collect())
         }
 
         fn ignores_after(&self, limit: PageLimit) -> bool {
@@ -6311,7 +6527,11 @@ mod tests {
         }
 
         fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            self.inner.get(key)
+            let held = self.inner.get(key)?;
+            if self.fault == Fault::GetChangesTheBodyOfAKey && self.stray.as_ref() == Some(key) {
+                return Ok(held.map(|row| Versioned::new(touched(row.record()), row.version())));
+            }
+            Ok(held)
         }
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -6607,6 +6827,37 @@ mod tests {
                     return self.remembered(query, Vec::is_empty, read);
                 }
                 (Fault::WithDropsLandedEntries, _) if landed => return Ok(Vec::new()),
+                (Fault::WithLeavesOutAKey | Fault::WithReturnsAnotherVersionOfAKey, _) => {
+                    let rows = self.inner.records_with(entry, after, limit)?.into_iter();
+                    let aimed = |row: &Versioned| {
+                        let key = row.record().key();
+                        self.stray.as_ref().is_some_and(|stray| key == *stray)
+                    };
+                    if self.fault == Fault::WithLeavesOutAKey {
+                        return Ok(rows.filter(|row| !aimed(row)).collect());
+                    }
+                    let later = |row: Versioned| {
+                        let gain = u64::from(aimed(&row));
+                        Versioned::new(row.record().clone(), row.version() + gain)
+                    };
+                    return Ok(rows.map(later).collect());
+                }
+                (Fault::WithKeepsItsFirstPage | Fault::WithHidesARowBesideALeave, None)
+                    if !landed =>
+                {
+                    return self.first_page(entry, limit);
+                }
+                (Fault::WithCapsATimeEntryAtOnePage, _)
+                    if matches!(
+                        entry,
+                        IndexEntry::ClaimableFrom(_) | IndexEntry::OpenWaitDeadline(_)
+                    ) =>
+                {
+                    let rows = self.inner.records_with(entry, None, PageLimit::MAX)?;
+                    let past = |row: &Versioned| after.is_none_or(|key| row.record().key() > *key);
+                    let rows = rows.into_iter().filter(past);
+                    return Ok(rows.take(limit.get()).collect());
+                }
                 (Fault::WithReadsPastALaterKindCursor, Some(after))
                     if after.kind() > entry.kind() =>
                 {
@@ -6625,10 +6876,12 @@ mod tests {
                 Fault::WithReadsResultOfAClaimedClaim
                     | Fault::WithReadsThroughATime
                     | Fault::WithKeepsAStaleEntry
+                    | Fault::WithKeepsARefusedEntry
             ) {
                 return self.inner.records_with(entry, after, limit);
             }
             let stale = self.stale.lock().unwrap_or_else(PoisonError::into_inner);
+            let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
             let held = |row: &Versioned| {
                 let record = row.record();
                 let holds = index_entries(record).contains(entry);
@@ -6651,6 +6904,12 @@ mod tests {
                     (Fault::WithKeepsAStaleEntry, _, _) => stale
                         .get(&record.key())
                         .map_or(holds, |entries| entries.contains(entry)),
+                    (Fault::WithKeepsARefusedEntry, _, _) if !landed => {
+                        let kept = |(key, entries): &(Key, Vec<IndexEntry>)| {
+                            *key == record.key() && entries.contains(entry)
+                        };
+                        holds || refused.iter().any(kept)
+                    }
                     _ => holds,
                 }
             };
@@ -6862,6 +7121,13 @@ mod tests {
                 .map(|put| put.record().clone())
                 .collect();
             let outcome = self.inner.commit(transaction);
+            if self.fault == Fault::WithKeepsARefusedEntry
+                && outcome.is_err()
+                && outcome != Err(CommitError::Unavailable)
+            {
+                let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+                refused.extend(stored.iter().map(|put| (put.key(), index_entries(put))));
+            }
             if self.fault == Fault::StoppedWritesAnotherSubject
                 && outcome == Err(CommitError::Unavailable)
             {
@@ -7348,6 +7614,81 @@ mod tests {
     )]
     fn the_second_suite_catches_a_put_that_leaves_an_index_entry_stale() {
         run_faulty(Fault::WithKeepsAStaleEntry);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "tasks claimable from a time come in key order and equal a filter of scan through index_entries"
+    )]
+    fn the_second_suite_catches_a_time_entry_that_ends_after_one_page() {
+        run_faulty(Fault::WithCapsATimeEntryAtOnePage);
+    }
+
+    #[test]
+    #[should_panic(expected = "a refused commit changes no indexed read")]
+    fn the_second_suite_catches_a_refused_put_that_keeps_its_index_entry() {
+        run_faulty(Fault::WithKeepsARefusedEntry);
+    }
+
+    #[test]
+    #[should_panic(expected = "a record leaves the read in the commit that changes its entry")]
+    fn the_second_suite_catches_a_first_page_kept_across_another_handles_commit() {
+        run_faulty(Fault::WithKeepsItsFirstPage);
+    }
+
+    #[test]
+    #[should_panic(expected = "the other records stay in the read when one leaves")]
+    fn the_second_suite_catches_a_row_hidden_while_another_is_out_of_its_entry() {
+        run_faulty(Fault::WithHidesARowBesideALeave);
+    }
+
+    fn run_leave_rule(fault: Fault, place: fn(usize) -> usize) {
+        let inner = InMemoryRecordStore::new();
+        inner.set(Timestamp::from_millis(1_000));
+        let worker = inner.worker();
+        let mut mint = Mint::new(Timestamp::from_millis(1_000), 1);
+        let EqualRead {
+            name,
+            entry,
+            candidates,
+            misses,
+        } = waits_of_a_task(&mut mint);
+        let others: Vec<Record> = misses.iter().map(|(record, _)| record.clone()).collect();
+        let foreign = others
+            .iter()
+            .map(Record::key)
+            .find(|key| key.kind() == entry.kind())
+            .expect("a miss of the entry's kind");
+        let paged = land_paged(&inner, PagedRead::With(entry), candidates, &others, foreign);
+        let key = paged.rows[place(paged.rows.len())].record().key();
+        let faulty = Faulty {
+            stray: Some(key),
+            ..Faulty::new(&inner, fault)
+        };
+        leaves_in_the_commit_that_changes_it(&faulty, &worker, &paged, name);
+    }
+
+    #[test]
+    fn the_leave_rule_passes_the_in_memory_store() {
+        run_leave_rule(Fault::WithKeepsARefusedEntry, |rows| rows / 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "the read holds every fixture record before one leaves")]
+    fn the_second_suite_catches_a_walk_that_leaves_out_a_fixture_record() {
+        run_leave_rule(Fault::WithLeavesOutAKey, |_| 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "the read by key returns the fixture's middle record")]
+    fn the_second_suite_catches_a_read_by_key_that_returns_another_body() {
+        run_leave_rule(Fault::GetChangesTheBodyOfAKey, |rows| rows / 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "the read holds the fixture's middle record at its stored version")]
+    fn the_second_suite_catches_a_walk_that_returns_another_version_of_a_record() {
+        run_leave_rule(Fault::WithReturnsAnotherVersionOfAKey, |rows| rows / 2);
     }
 
     #[test]
