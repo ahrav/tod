@@ -956,6 +956,24 @@ mod mix {
         made_blobs(&dir, &existing, &[]);
         drop(stores::create(&existing).expect("a retry makes both stores"));
         assert_eq!(names(&existing), [BLOBS, RECORDS]);
+        // A root below a directory that its owner cannot search is a lookup error and no absent root. commentlint: allow(JUDGE)
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o600)).expect("the mode is set");
+        let denied = std::io::ErrorKind::PermissionDenied;
+        assert!(
+            matches!(stores::open(&existing), Err(stores::Error::Root(kind)) if kind == denied),
+            "open"
+        );
+        assert!(
+            matches!(stores::create(&existing), Err(stores::Error::Root(kind)) if kind == denied),
+            "create"
+        );
+        let taken = take_in(&existing, 30);
+        assert!(
+            matches!(taken, Err(footprint::Error::Directory(kind)) if kind == denied),
+            "{taken:?}"
+        );
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        drop(stores::open(&existing).expect("both stores open with the mode back"));
         dir.finish();
     }
 
@@ -977,6 +995,79 @@ mod mix {
         }
         assert_eq!(snapshot(&held), BTreeMap::new());
         dir.finish();
+    }
+
+    /// The text of each refusal of the wiring and of the footprint: a named reason, and an error kind where the commentlint: allow(JUDGE)
+    /// variant holds one. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn each_refusal_names_its_reason() {
+        let kind = std::io::ErrorKind::PermissionDenied;
+        let wiring = [
+            (
+                stores::Error::OneStore,
+                "the root holds one store of the two",
+            ),
+            (
+                stores::Error::NotFull,
+                "the blob store's durability is not full",
+            ),
+            (
+                stores::Error::NotPrivate,
+                "the root is not a directory that its owner alone can write",
+            ),
+            (stores::Error::Root(kind), "the root: permission denied"),
+        ];
+        for (error, text) in wiring {
+            assert_eq!(error.to_string(), text);
+        }
+        let (records, blobs) = (
+            tod_store_sqlite::OpenError::PathExists,
+            tod_blob_fs::OpenError::NotDirectory,
+        );
+        assert_eq!(
+            stores::Error::Records(records.clone()).to_string(),
+            format!("the record store: {records}")
+        );
+        assert_eq!(
+            stores::Error::Blobs(blobs.clone()).to_string(),
+            format!("the blob store: {blobs}")
+        );
+        assert_eq!(
+            footprint::Error::Records(records.clone()).to_string(),
+            format!("the record store: {records}")
+        );
+        assert_eq!(
+            footprint::Error::Blobs(blobs.clone()).to_string(),
+            format!("the blob store: {blobs}")
+        );
+        let taking = [
+            (
+                footprint::Error::NotPrivate,
+                "the directory is not one that its owner alone can write",
+            ),
+            (
+                footprint::Error::Occupied,
+                "the directory already holds a store name",
+            ),
+            (footprint::Error::Mint, "an id could not be minted"),
+            (
+                footprint::Error::Version,
+                "a cursor's version has no successor",
+            ),
+            (footprint::Error::EngineFile, "an engine log file remains"),
+            (
+                footprint::Error::Walk(kind),
+                "the walk of the stores: permission denied",
+            ),
+            (
+                footprint::Error::Directory(kind),
+                "the footprint's directory: permission denied",
+            ),
+        ];
+        for (error, text) in taking {
+            assert_eq!(error.to_string(), text);
+        }
     }
 
     /// An empty path names no root: each of the three calls refuses it and makes nothing. commentlint: allow(JUDGE)

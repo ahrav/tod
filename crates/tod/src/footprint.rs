@@ -654,6 +654,8 @@ mod tests {
                 matches!(taken, Err(Error::Commit(CommitError::Conflict(_)))),
                 "{taken:?}"
             );
+            let cause = taken.expect_err("the take ends").to_string();
+            assert!(cause.starts_with("a commit: "), "{cause}");
             assert_eq!(
                 tallies.events, counted,
                 "the refused chunk's events count for nothing"
@@ -705,6 +707,8 @@ mod tests {
         let mut tallies = NONE;
         let taken = take(&records, &blobs, &at, 90, &mut tallies);
         assert!(matches!(taken, Err(Error::Put(_))), "{taken:?}");
+        let cause = taken.expect_err("the take ends").to_string();
+        assert!(cause.starts_with("a put: "), "{cause}");
         assert_eq!(tallies, NONE, "the refused put counts for nothing");
         let committed = records.scan(RecordKind::Event).expect("the store scans");
         assert!(
@@ -734,6 +738,8 @@ mod tests {
         let mut tallies = NONE;
         let taken = take(&records, &blobs, &at, 90, &mut tallies);
         assert!(matches!(taken, Err(Error::Clock(_))), "{taken:?}");
+        let cause = taken.expect_err("the take ends").to_string();
+        assert!(cause.starts_with("the record store's clock: "), "{cause}");
         assert_eq!(tallies, NONE, "the take ends before its first put");
         drop((records, blobs));
         dir.finish();
@@ -761,8 +767,18 @@ mod tests {
         let sentinel = case.made_file(run.join("sentinel"));
         fs::write(&sentinel, b"kept").expect("a sentinel is written");
         let clash = claim(&run).expect_err("a second claim of the name fails");
-        assert!(clash.contains("already exists"), "{clash}");
+        let stops = format!(
+            "the run's directory {} already exists; the run leaves it and stops",
+            run.display()
+        );
+        assert_eq!(clash, stops);
         assert_eq!(fs::read(&sentinel).expect("the sentinel reads"), b"kept");
+        // A name below a regular file fails as the footprint's directory, with the lookup's kind. commentlint: allow(JUDGE)
+        let below = claim(&sentinel.join("run")).expect_err("a claim below a file fails");
+        assert_eq!(
+            below,
+            Error::Directory(ErrorKind::NotADirectory).to_string()
+        );
         case.finish();
     }
 
@@ -953,20 +969,48 @@ mod tests {
         case.finish();
     }
 
+    /// Whether this process makes an entry in a directory that lacks its owner's write bit, as a privileged commentlint: allow(JUDGE)
+    /// process does; a case that rests on such a refusal then observes nothing. commentlint: allow(JUDGE)
+    fn writes_past_mode_bits(case: &Scratch) -> bool {
+        let probe = case.join("probe");
+        fs::create_dir(&probe).expect("a probe directory is made");
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o500)).expect("the mode is set");
+        let wrote = fs::create_dir(probe.join("below")).is_ok();
+        if wrote {
+            fs::remove_dir(probe.join("below")).expect("the probe's entry is removed");
+        }
+        fs::remove_dir(&probe).expect("the probe directory is removed");
+        wrote
+    }
+
+    /// A store file that cannot be unlinked, in a directory without its owner's write bit, ends the removal commentlint: allow(JUDGE)
+    /// with that file's path; with the bit back, the removal completes. commentlint: allow(JUDGE)
+    #[test]
+    fn remove_run_names_the_file_it_cannot_unlink() {
+        let case = fresh("remove-run-unlink");
+        if writes_past_mode_bits(&case) {
+            case.finish();
+            return;
+        }
+        let run = case.join("run");
+        let made = claim(&run).expect("the run's directory is new");
+        take_in(&run, 30).expect("the footprint takes the events in");
+        let records = run.join(RECORDS);
+        fs::set_permissions(&records, fs::Permissions::from_mode(0o500)).expect("the mode is set");
+        let left = remove_run(&run, made).expect_err("the removal stops at the store's file");
+        let file = records.join(FILE_NAME).display().to_string();
+        assert!(left.contains(&file), "{left}");
+        fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        remove_run(&run, made).expect("the run's entries are removed by name");
+        case.finish();
+    }
+
     /// Under a umask of 200 the run's directory lacks its owner's write bit, so the record store cannot be made. commentlint: allow(JUDGE)
     /// The run fails with that cause after it removed its directory. commentlint: allow(JUDGE)
     #[test]
     fn a_run_whose_take_in_fails_removes_its_directory() {
         let case = fresh("run-refused");
-        let probe = case.join("probe");
-        fs::create_dir(&probe).expect("a probe directory is made");
-        fs::set_permissions(&probe, fs::Permissions::from_mode(0o500)).expect("the mode is set");
-        let writes_past_mode_bits = fs::create_dir(probe.join("below")).is_ok();
-        if writes_past_mode_bits {
-            fs::remove_dir(probe.join("below")).expect("the probe's entry is removed");
-        }
-        fs::remove_dir(&probe).expect("the probe directory is removed");
-        if !writes_past_mode_bits {
+        if !writes_past_mode_bits(&case) {
             let err = ended(short_run(&case, Some("200")));
             assert!(err.contains("the bench failed: the record store:"), "{err}");
             assert_eq!(

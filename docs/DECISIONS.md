@@ -3091,6 +3091,13 @@ entry and catch 324 with it. The cases below are the ones a faulty build passed 
 - **The whole mix reads back** in the ignored `mix::footprint_split`: the reopened record store reads the last
   event's time from its clock mark, holds 100,000 events, one at each millisecond from the start, and one
   cursor for each source, whose versions sum to the count of commits.
+- **A held-out round.** A mutation tool then wrote 247 further defects in the package's `src/`: replaced
+  function bodies, operators and match guards. Of the 228 that built, the cases before this entry caught 211, two
+  of them by a case that never ends. From the rest came four cases: the run directory's refusal is compared as
+  a whole text, and a name below a regular file fails with another text; a store file that cannot be unlinked
+  ends the removal with that file's path; a root below a directory that its owner cannot search is a lookup
+  error from `create`, `open` and `take_in`, and no absent root; and `each_refusal_names_its_reason` pins the
+  text of each refusal of the wiring and of the footprint.
 
 Limits that stand. The line a bench prints on success, its count of lines, its exit status and the count of
 events it passes to the take-in are judged by the bench commands alone, since no default case takes the whole
