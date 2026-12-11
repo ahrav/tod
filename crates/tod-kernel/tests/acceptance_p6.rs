@@ -426,8 +426,48 @@ mod acceptance {
                 (true, true),
                 "{run}: the claim keeps the fact"
             );
+            let renewed = claimer
+                .claim(claimed)
+                .expect("the holder renews its live lease");
+            assert!(renewed.token > first.token, "{run}: a renewal");
+            assert_eq!(facts(&rig, claimed), (true, true), "{run}: the renewal");
 
-            let (_, stopping) = bound("stopped");
+            let (_, raced) = bound("raced");
+            let hooked = Hooked::over(rig.worker_store());
+            let racing = kernel_on(&rig, hooked.clone());
+            let peer = kernel_of(
+                &rig,
+                NoScan::over(rig.worker_store()),
+                rig.destination.clone(),
+            );
+            let granted = Arc::new(Mutex::new(None));
+            let slot = granted.clone();
+            hooked.after_get(Key::Task(raced), || {});
+            hooked.after_get(Key::Task(raced), move || {
+                *slot.lock().unwrap() = Some(peer.claim(raced));
+            });
+            let served = racing.read(raced, &private);
+            assert_eq!(served, Ok(rig.row(&private).into_record()), "{run}");
+            assert_eq!(
+                hooked.ran().after_get,
+                2,
+                "{run}: the peer's claim ran after the read's second get of its task row"
+            );
+            let granted = granted.lock().unwrap().take();
+            let lease = granted
+                .expect("the peer's claim ran")
+                .expect("the peer's claim is granted");
+            let (stored, _) = rig.task(raced);
+            assert_eq!(
+                (stored.state, stored.fencing_token, stored.lease_expires_at),
+                (TaskState::Running, lease.token, Some(lease.expires_at)),
+                "{run}: the fact commit keeps the claim"
+            );
+            assert!(stored.lease_holder.is_some(), "{run}");
+            assert_eq!(facts(&rig, raced), (true, true), "{run}");
+            assert_eq!(hooked.records().commits(), 1, "{run}: one fact commit");
+
+            let (stop_event, stopping) = bound("stopped");
             let stopped = NoScan::over(rig.worker_store());
             stopped.records().kill_after(0);
             let dead = kernel_of(&rig, stopped.clone(), rig.destination.clone());
@@ -441,6 +481,11 @@ mod acceptance {
             let served = rig.kernel.read(stopping, &private);
             assert_eq!(served, Ok(rig.row(&private).into_record()), "{run}");
             assert_eq!(facts(&rig, stopping), (true, true), "{run}");
+            let finishing = rig.kernel.claim(stopping).unwrap();
+            let finish = Step::new(vec![stop_event], vec![], vec![], StepEnd::Finish);
+            assert_eq!(rig.kernel.commit_step(&finishing, finish), Ok(()), "{run}");
+            assert_eq!(rig.task(stopping).0.state, TaskState::Done, "{run}");
+            assert_eq!(facts(&rig, stopping), (true, true), "{run}: the finish");
 
             let home_reader = put_task(&rig, rig.scope, home);
             let commits = store.records().commits();
@@ -456,8 +501,7 @@ mod acceptance {
                 );
                 assert_eq!(snapshot(observer), snap, "{run}: a home read of {own:?}");
             }
-            for _ in 0..1 + stream.index(3) {
-                let kind = QUIET[stream.index(QUIET.len())];
+            for kind in QUIET {
                 let own = put_quiet(&rig, kind, rig.scope, home);
                 let snap = snapshot(observer);
                 assert_eq!(
@@ -504,6 +548,26 @@ mod acceptance {
                 }
             }
 
+            let unguarded = put_task(&rig, rig.scope, home);
+            let hooked = Hooked::over(rig.worker_store());
+            let reader = kernel_on(&rig, hooked.clone());
+            for _ in 0..ATTEMPTS {
+                let root = peer_put(&rig, rig.row(&Key::Scope(rig.scope)).into_record());
+                let walked = peer_put(&rig, rig.row(&private).into_record());
+                hooked.before_commit(move || {
+                    root();
+                    walked();
+                });
+            }
+            let served = reader.read(unguarded, &private);
+            assert_eq!(served, Ok(rig.row(&private).into_record()), "{run}");
+            assert_eq!(
+                hooked.ran().before_commit,
+                1,
+                "{run}: a peer's put of the scope and of the served row leaves the fact commit applied"
+            );
+            assert_eq!(facts(&rig, unguarded), (false, true), "{run}");
+
             let wake = rig.correlation();
             let park = Step::new(
                 vec![],
@@ -511,7 +575,7 @@ mod acceptance {
                 vec![],
                 StepEnd::Park,
             );
-            assert_eq!(rig.kernel.commit_step(&first, park), Ok(()), "{run}");
+            assert_eq!(rig.kernel.commit_step(&renewed, park), Ok(()), "{run}");
             assert_eq!(rig.task(claimed).0.state, TaskState::Waiting, "{run}");
             assert_eq!(facts(&rig, claimed), (true, true), "{run}: the park");
             let done =
@@ -531,7 +595,7 @@ mod acceptance {
             });
             let taken = taken.expect("the sweep registers a wait after its claim");
             assert!(
-                taken > first.token,
+                taken > renewed.token,
                 "{run}: the sweep's claim took the lease over"
             );
             let deferred = vec![
@@ -699,6 +763,29 @@ mod acceptance {
                 assert_eq!(store.records().commits(), commits, "{run}");
             }
             assert_eq!(facts(&rig, task), (false, false), "{run}");
+
+            let states = [
+                TaskState::Pending,
+                TaskState::Running,
+                TaskState::Waiting,
+                TaskState::Done,
+                TaskState::Cancelled,
+            ];
+            let (what, both, owed) = &rows[6];
+            assert_eq!(*owed, (true, true), "{run}: {what} owes both facts");
+            for state in states {
+                let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+                let mut actor = Task::new(id, Serves::Goal, project, home, rig.at());
+                actor.state = state;
+                rig.put(Record::Task(actor));
+                let commits = store.records().commits();
+                let served = rig.kernel.read(id, both);
+                let stored = rig.row(both).into_record();
+                assert_eq!(served, Ok(stored), "{run}: {what}, {state:?}");
+                assert_eq!(facts(&rig, id), *owed, "{run}: a {state:?} reader");
+                assert_eq!(store.records().commits(), commits + 1, "{run}");
+                assert_eq!(rig.task(id).0.state, state, "{run}");
+            }
         }
 
         #[test]
@@ -811,6 +898,8 @@ mod acceptance {
             let confirmed = rig.kernel.dispatch(&sent, sent_id);
             assert_eq!(confirmed, Ok(OperationState::Confirmed), "{run}");
             hold(&sent);
+            let (raced, raced_id) = intent("raced");
+            hold(&raced);
 
             root_publishes(&rig, false);
             for (lease, id) in [(&clean, clean_id), (&held, held_id)] {
@@ -898,6 +987,98 @@ mod acceptance {
                 (stored.state, stored.receipt),
                 (OperationState::Confirmed, Some(receipt)),
                 "{run}: the receipt is stored"
+            );
+
+            let hooked = Hooked::over(rig.worker_store());
+            let dispatcher = kernel_of(&rig, hooked.clone(), rig.destination.clone());
+            let peer = kernel_of(
+                &rig,
+                NoScan::over(rig.worker_store()),
+                rig.destination.clone(),
+            );
+            let cancelled = raced.task;
+            let (hand, watch) = (Handoff::new(), rig.worker_store());
+            let handed = hand.clone();
+            hooked.after_get(Key::Task(cancelled), move || {
+                assert_eq!(peer.cancel_task(cancelled), Ok(()));
+                handed.hand(&watch);
+            });
+            let call = || dispatcher.dispatch(&raced, raced_id);
+            let (records, gone) = (hooked.records(), KernelError::TaskCancelled);
+            assert_refused_after_hook(observer, records, scripted, &hand, gone, call);
+            assert_eq!(
+                hooked.ran().after_get,
+                1,
+                "{run}: the cancel ran after the mark's read of the held task"
+            );
+            let state = rig.operation(raced_id).state;
+            assert_eq!(state, OperationState::Intended, "{run}");
+
+            let (parker, parked_id) = intent("parked");
+            let woken_id = expected_id(home, parker.task, "woken");
+            let requested = rig.kernel.request_effect(&parker, comment("woken", &body));
+            assert_eq!(requested, Ok(woken_id), "{run}");
+            let wake = rig.correlation();
+            let park = Step::new(
+                vec![],
+                vec![wait_on(wake, START + 50)],
+                vec![],
+                StepEnd::Park,
+            );
+            assert_eq!(rig.kernel.commit_step(&parker, park), Ok(()), "{run}");
+            let state = |task: TaskId| rig.task(task).0.state;
+            assert_eq!(state(parker.task), TaskState::Waiting, "{run}");
+            let sent = rig.kernel.dispatch(&parker, parked_id);
+            assert_eq!(
+                sent,
+                Ok(OperationState::Confirmed),
+                "{run}: a parker's lease sends for its Waiting task"
+            );
+            let done =
+                rig.take_in(arrival(&format!("wake-{}", rig.draw())).with_correlation_id(wake));
+            let settled = rig.kernel.settle_wait(wake, Settlement::Completion(done));
+            assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
+            assert_eq!(state(parker.task), TaskState::Pending, "{run}");
+            let sent = rig.kernel.dispatch(&parker, woken_id);
+            assert_eq!(
+                sent,
+                Ok(OperationState::Confirmed),
+                "{run}: a parker's lease sends for its woken task"
+            );
+
+            let (broken, broken_id) = intent("broken");
+            let whole = scope_reading(&rig, rig.scope, None, &[]);
+            let mint = || ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let (absent, narrow) = (mint(), mint());
+            let mut silent = scope_reading(&rig, narrow, None, &[]);
+            silent.authority = Authority::empty();
+            rig.put(Record::Scope(silent));
+            let (mut orphan, mut ring, mut misplaced, mut child) =
+                (whole.clone(), whole.clone(), whole.clone(), whole.clone());
+            orphan.parent = Some(absent);
+            ring.parent = Some(rig.scope);
+            misplaced.scope = absent;
+            child.parent = Some(narrow);
+            let mut chains = [
+                ("an absent parent", orphan),
+                ("a cycle", ring),
+                ("an ill-formed scope", misplaced),
+                ("a parent without the destination", child),
+            ];
+            stream.shuffle(&mut chains);
+            for (what, root) in chains {
+                rig.put(Record::Scope(root));
+                let call = || rig.kernel.dispatch(&broken, broken_id);
+                assert_refused(observer, caller, scripted, PUBLISH, call);
+                let state = rig.operation(broken_id).state;
+                assert_eq!(state, OperationState::Intended, "{run}: {what} blocks");
+            }
+            rig.put(Record::Scope(whole));
+            let lifted = rig.kernel.dispatch(&broken, broken_id);
+            assert_eq!(
+                lifted,
+                Ok(OperationState::Confirmed),
+                "{run}: the whole chain lifts the block"
             );
 
             let owner = rig.leased_task(&format!("forged-{}", rig.draw()));
@@ -1014,6 +1195,10 @@ mod acceptance {
             assert_refused(observer, caller, scripted, KernelError::LeaseLost, call);
             let call = || kernel.propose_change(&renewed, proposal());
             assert_refused(observer, caller, scripted, OVERSIGHT, call);
+            let ahead = renewed.token.successor().expect("a token below the bound");
+            let ahead = Lease::new(task, ahead, renewed.expires_at);
+            let call = || kernel.propose_change(&ahead, proposal());
+            assert_refused(observer, caller, scripted, KernelError::LeaseLost, call);
 
             let parked = rig.leased_task(&format!("parked-{}", rig.draw()));
             let wake = rig.correlation();
@@ -1049,10 +1234,31 @@ mod acceptance {
             let unleased = Lease::new(unleased, initial, parked.expires_at);
             let call = || kernel.propose_change(&unleased, proposal());
             assert_refused(observer, caller, scripted, KernelError::NotLeased, call);
+            let other = Lease::new(unleased.task, renewed.token, parked.expires_at);
+            let call = || kernel.propose_change(&other, proposal());
+            assert_refused(observer, caller, scripted, KernelError::LeaseLost, call);
+            let half = TaskId::mint(rig.at(), rig.draw()).unwrap();
+            let mut row = Task::new(half, Serves::Goal, rig.scope, home, rig.at());
+            row.state = TaskState::Running;
+            row.lease_holder = tod_core::records::WorkerId::mint(rig.at(), rig.draw());
+            assert!(row.lease_holder.is_some() && !row.is_well_formed(), "{run}");
+            rig.put(Record::Task(row));
+            let half = Lease::new(half, initial, parked.expires_at);
+            let call = || kernel.propose_change(&half, proposal());
+            assert_refused(observer, caller, scripted, KernelError::NotLeased, call);
             let completion =
                 rig.take_in(arrival(&format!("done-{}", rig.draw())).with_correlation_id(wake));
             let settled = kernel.settle_wait(wake, Settlement::Completion(completion));
             assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
+            assert_eq!(rig.task(parked.task).0.state, TaskState::Pending, "{run}");
+            let call = || kernel.propose_change(&parked, proposal());
+            assert_refused(
+                observer,
+                caller,
+                scripted,
+                KernelError::IllegalTransition,
+                call,
+            );
             let woken = kernel.claim(parked.task).unwrap();
             let call = || kernel.propose_change(&woken, proposal());
             assert_refused(observer, caller, scripted, OVERSIGHT, call);
@@ -1200,19 +1406,21 @@ mod acceptance {
                 (rig.scope, shared, shared),
             ];
             stream.shuffle(&mut places);
-            for (home, claims, reading) in places {
-                let state = [ClaimState::Claimed, ClaimState::Disputed][stream.index(2)];
+            let states = [ClaimState::Claimed, ClaimState::Disputed];
+            let cases = places
+                .iter()
+                .flat_map(|place| states.map(|state| (*place, state)));
+            for ((home, claims, reading), state) in cases {
                 let flagged = put_claim(&rig, home, claims, true, state);
                 let twin = put_claim(&rig, home, claims, false, state);
-                let mut over = put_note(&rig, home, claims, vec![Key::Claim(flagged)]);
-                if stream.chance() {
-                    over = put_note(&rig, second, reading, vec![over]);
-                }
+                let near = put_note(&rig, home, claims, vec![Key::Claim(flagged)]);
+                let far = put_note(&rig, second, reading, vec![near.clone()]);
                 let task = put_task(&rig, second, reading);
                 let owed = (false, claims != reading);
-                let where_ =
-                    format!("{run}, claims of {home:?} in {claims:?}, read from {reading:?}");
-                for key in [Key::Claim(flagged), over.clone()] {
+                let where_ = format!(
+                    "{run}, {state:?} claims of {home:?} in {claims:?}, read from {reading:?}"
+                );
+                for key in [Key::Claim(flagged), near.clone(), far.clone()] {
                     let call = || rig.kernel.read(task, &key);
                     assert_refused(observer, caller, scripted, READ, call);
                 }
@@ -1231,10 +1439,12 @@ mod acceptance {
                 rig.put(Record::Claim(cleared.clone()));
                 let served = rig.kernel.read(task, &Key::Claim(flagged));
                 assert_eq!(served, Ok(Record::Claim(cleared)), "{where_}: once cleared");
-                assert!(
-                    rig.kernel.read(task, &over).is_ok(),
-                    "{where_}: the note once cleared"
-                );
+                for over in [&near, &far] {
+                    assert!(
+                        rig.kernel.read(task, over).is_ok(),
+                        "{where_}: the note once cleared"
+                    );
+                }
                 assert_eq!(facts(&rig, task), owed, "{where_}");
             }
         }
@@ -1320,6 +1530,20 @@ mod acceptance {
             assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
             assert_eq!(rig.wait(wanted).state, WaitState::Completed, "{run}");
             refused_quietly("against a settled wait");
+            let returned_quietly = |event: EventId, what: &str| {
+                let (before, commits) = (snapshot(observer), caller.commits());
+                assert_eq!(
+                    rig.kernel.bind(event),
+                    Ok(Some(lease.task)),
+                    "{run}: {what}"
+                );
+                assert_eq!(
+                    (snapshot(observer), caller.commits()),
+                    (before, commits),
+                    "{run}: bind of {what} commits nothing"
+                );
+            };
+            returned_quietly(home, "a handled completion");
             let absent = EventId::mint(rig.at(), rig.draw()).unwrap();
             let uncorrelated = take(&rig.source, rig.correlation(), None);
             let mut bound = rig.event(put_event(
@@ -1346,6 +1570,18 @@ mod acceptance {
                         .settle_wait(wanted, Settlement::Completion(event))
                 };
                 assert_refused(observer, caller, scripted, refusal, call);
+            }
+            let unregistered = rig.correlation();
+            for event in [absent, home, stray] {
+                let (before, commits) = (snapshot(observer), caller.commits());
+                let completion = Settlement::Completion(event);
+                let settled = rig.kernel.settle_wait(unregistered, completion);
+                assert_eq!(settled, Ok(SettleOutcome::NotRegistered), "{run}");
+                assert_eq!(
+                    (snapshot(observer), caller.commits()),
+                    (before, commits),
+                    "{run}: an unregistered wait settles nothing"
+                );
             }
 
             let registered = rig.correlation();
@@ -1395,6 +1631,7 @@ mod acceptance {
                     .settle_wait(pinned, Settlement::Completion(claimed))
             };
             assert_refused(observer, caller, scripted, KernelError::NotCorrelated, call);
+            returned_quietly(claimed, "a foreign event that names the task");
             let left = rig.event(claimed);
             assert_eq!(
                 (left.status, left.task),
