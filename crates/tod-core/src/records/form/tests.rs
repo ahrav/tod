@@ -557,6 +557,37 @@ fn a_wait_body_in_each_state_by_hand() {
     }
 }
 
+/// A task body with exactly one of its two facts set pins `exposed` before `read_private` in the stored bytes.
+#[test]
+fn a_task_body_with_one_fact_by_hand() {
+    for (exposed, read_private) in [(true, false), (false, true)] {
+        let Record::Task(mut task) = plain(RecordKind::Task) else {
+            unreachable!("plain(Task) is a task");
+        };
+        (task.exposed, task.read_private) = (exposed, read_private);
+        let task = Record::Task(task);
+        let fields: [&[u8]; 14] = [
+            &[1],                      // tag
+            b"Task id 00000006",       // id
+            &[0],                      // parent_task
+            &[0],                      // serves
+            &[0],                      // lease_holder
+            &[0],                      // fencing_token
+            &[0],                      // state
+            &[0],                      // lease_expires_at
+            &[u8::from(exposed)],      // exposed
+            &[u8::from(read_private)], // read_private
+            b"Scope id 0000001",       // scope
+            b"Compartment 0003",       // compartment
+            &[0xc8, 0x01],             // created_at
+            &[1],                      // schema_version
+        ];
+        let case = (exposed, read_private);
+        assert_eq!(encode(&task), Ok(fields.concat()), "{case:?}");
+        assert_eq!(decode(RecordKind::Task, &fields.concat()), Ok(task));
+    }
+}
+
 /// The full `Event` golden, one literal for each field in field order.
 #[test]
 fn event_golden_by_hand() {

@@ -7,27 +7,25 @@ use tod_core::records::{
 };
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
-use crate::{ATTEMPTS, DenialKind, Kernel, KernelError};
+use crate::{DenialKind, Kernel, KernelError, Plan};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
 
-/// `admitted` records the greatest citation depth at which the pass admitted each source. `rows` records the
-/// key and store version of every row the pass read, `None` for a key it found absent. `task` is the actor's
-/// row with its version, and `exposed` and `read_private` are the facts the served record's closure owes it.
+/// `admitted` records the greatest citation depth at which the pass admitted each source. `rows` records each
+/// key the pass read and its store version, or `None` if the key was absent. `exposed` and `read_private` are
+/// the facts the served record's closure owes the actor's task.
 #[derive(Default)]
 struct Pass {
     admitted: BTreeMap<Key, usize>,
     rows: Vec<(Key, Option<u64>)>,
-    task: Option<(Task, u64)>,
     exposed: bool,
     read_private: bool,
 }
 
 impl Pass {
-    /// The put of the actor's row under the version the pass read, carrying the facts the row lacks, or `None`
-    /// when the row already holds every fact the closure owes.
-    fn fact_commit(self) -> Option<Transaction> {
-        let (mut task, version) = self.task?;
+    /// `fact_commit` builds a put at `version` for facts missing from the actor's task. It returns `None` when
+    /// the task already holds every fact required by the closure.
+    fn fact_commit(&self, mut task: Task, version: u64) -> Option<Transaction> {
         let stored = (task.exposed, task.read_private);
         task.exposed |= self.exposed;
         task.read_private |= self.read_private;
@@ -78,27 +76,32 @@ impl Kernel {
     /// any other failure of it returns `Unavailable`. After `ATTEMPTS` passes that meet a mismatch or a
     /// conflict, `read` returns `Contended`.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
-        for _ in 0..ATTEMPTS {
+        self.attempt(|| {
             let mut pass = Pass::default();
             let judged = self.read_pass(actor, key, &mut pass);
             let decided = judged.is_ok() || judged.as_ref().err() == Some(&DENIED);
             if decided && !self.unchanged(&pass.rows)? {
-                continue;
+                return Ok(Plan::Retry);
             }
-            let record = judged?;
-            let Some(facts) = pass.fact_commit() else {
-                return Ok(record);
+            let (record, task, version) = judged?;
+            let Some(facts) = pass.fact_commit(task, version) else {
+                return Ok(Plan::Done(record));
             };
             match self.ports.record_store.commit(facts) {
-                Ok(()) => return Ok(record),
-                Err(CommitError::Conflict(_)) => {}
-                Err(_) => return Err(KernelError::Unavailable),
+                Ok(()) => Ok(Plan::Done(record)),
+                Err(CommitError::Conflict(_)) => Ok(Plan::Retry),
+                Err(_) => Err(KernelError::Unavailable),
             }
-        }
-        Err(KernelError::Contended)
+        })
     }
 
-    fn read_pass(&self, actor: TaskId, key: &Key, pass: &mut Pass) -> Result<Record, KernelError> {
+    /// `read_pass` returns the served record, the actor's task, and the task row's store version.
+    fn read_pass(
+        &self,
+        actor: TaskId,
+        key: &Key,
+        pass: &mut Pass,
+    ) -> Result<(Record, Task, u64), KernelError> {
         let task_key = Key::Task(actor);
         let task = self.load::<Task>(&task_key)?;
         pass.rows
@@ -112,39 +115,50 @@ impl Kernel {
                 .iter()
                 .all(|(scope, _)| scope.authority.can_read(compartment))
         };
-        let record = self.read_row(&task, key, pass)?;
-        if !readable(compartment(&record)) {
-            return Err(DENIED);
-        }
+        let record = self.read_row(&task, key, &readable, pass)?;
         if let Record::Note(note) = &record {
             self.check_cited(&task, note, 1, &readable, pass)?;
         }
-        pass.task = Some((task, version));
-        Ok(record)
+        Ok((record, task, version))
     }
 
-    /// Reads one row of the served record's closure: the requested record or a cited source. It denies a
-    /// flagged claim that is not `Verified` and stands in another scope than the actor's, and records the facts
-    /// the row owes: `exposed` for an event or a flagged claim, `read_private` for a compartment other than the
-    /// actor's.
-    fn read_row(&self, actor: &Task, key: &Key, pass: &mut Pass) -> Result<Record, KernelError> {
+    /// The requested record and every cited source must satisfy the same admission rules. `read_row` records
+    /// the facts an admitted row owes the actor's task.
+    fn read_row(
+        &self,
+        actor: &Task,
+        key: &Key,
+        readable: &impl Fn(CompartmentId) -> bool,
+        pass: &mut Pass,
+    ) -> Result<Record, KernelError> {
         let row = self.get(key)?;
         pass.rows
             .push((key.clone(), row.as_ref().map(Versioned::version)));
         let record = row.ok_or(DENIED)?.into_record();
         let exposing = match &record {
             Record::Event(_) => true,
-            Record::Claim(claim) if claim.untrusted_origin => {
-                if claim.state != ClaimState::Verified && claim.scope != actor.scope {
+            Record::Claim(claim) => {
+                let flagged = claim.untrusted_origin;
+                if flagged && claim.state != ClaimState::Verified && claim.scope != actor.scope {
                     return Err(DENIED);
                 }
-                true
+                flagged
             }
-            _ => false,
+            Record::Scope(_)
+            | Record::Task(_)
+            | Record::Wait(_)
+            | Record::Operation(_)
+            | Record::TraceEntry(_)
+            | Record::Subject(_)
+            | Record::Link(_)
+            | Record::SourceCursor(_)
+            | Record::Note(_) => false,
         };
-        let private = compartment(&record) != actor.compartment;
+        if !readable(compartment(&record)) {
+            return Err(DENIED);
+        }
         pass.exposed |= exposing;
-        pass.read_private |= private;
+        pass.read_private |= compartment(&record) != actor.compartment;
         Ok(record)
     }
 
@@ -170,10 +184,7 @@ impl Kernel {
             {
                 continue;
             }
-            let cited = self.read_row(actor, source, pass)?;
-            if !readable(compartment(&cited)) {
-                return Err(DENIED);
-            }
+            let cited = self.read_row(actor, source, readable, pass)?;
             if let Record::Note(next) = &cited {
                 self.check_cited(actor, next, depth + 1, readable, pass)?;
             }
@@ -244,11 +255,16 @@ impl Kernel {
         request: ChangeRequest,
     ) -> Result<CorrelationId, KernelError> {
         drop(request);
-        let held = self.fetch::<Task>(Key::Task(lease.task))?;
-        if held.0.state == TaskState::Cancelled {
+        let (task, _) = self.fetch::<Task>(Key::Task(lease.task))?;
+        if task.state == TaskState::Cancelled {
             return Err(KernelError::TaskCancelled);
         }
-        let (task, _) = self.fenced(lease, held)?;
+        if task.fencing_token != lease.token {
+            return Err(KernelError::LeaseLost);
+        }
+        if task.lease_holder.is_none() || !task.is_well_formed() {
+            return Err(KernelError::NotLeased);
+        }
         if task.state != TaskState::Running {
             return Err(KernelError::IllegalTransition);
         }

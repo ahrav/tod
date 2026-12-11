@@ -149,10 +149,7 @@ impl Kernel {
                     return Ok(Plan::Done(state));
                 }
                 WaitPlan::Registered(_) => return Ok(Plan::Retry),
-                WaitPlan::New(new, completion) if task.state == TaskState::Running => {
-                    (new, completion)
-                }
-                WaitPlan::New(..) => return Err(KernelError::IllegalTransition),
+                WaitPlan::New(new, completion) => (new, completion),
             };
             let state = new.state;
             let mut transaction = guarded(lease, version).put(Record::Wait(new), Expect::Absent);
@@ -168,6 +165,9 @@ impl Kernel {
         let correlation = request.correlation_id;
         if let Some((stored, _)) = self.load::<Wait>(&Key::Wait(correlation))? {
             return Ok(WaitPlan::Registered(stored.state));
+        }
+        if task.state != TaskState::Running {
+            return Err(KernelError::IllegalTransition);
         }
         let now = self.now()?;
         let mut wait = Wait::new(
