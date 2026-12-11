@@ -230,18 +230,18 @@ reader's handling of a code it does not know, belong to the first adapter that w
 
 ### One port error, in its own module
 
-`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`. Every port method returns it except
-the record store's commit, whose result the record store ticket defines; the record store's reads return it,
-so it precedes every port. It holds a `PortErrorKind` and a detail for a person to read. Each kind is defined
-by what the adapter knows of the call's effect: `Unavailable`, the adapter knows the call took no effect,
-because the port was not reached or declined it on a condition that can pass, such as a rate limit; `Refused`,
-the adapter knows the call took no effect, because the port rejected it definitively; `OutcomeUnknown`, the
-request may have left and no valid answer came back, as after a lost response, a dropped request, a timeout or
-reset after sending, or a response that fails validation. On a read, `OutcomeUnknown` is a failed read. The
-kind is `#[non_exhaustive]`, so the core can add a kind without breaking a match in another crate. A caller
-outside the core that acts on a failed call treats a kind it does not know as `OutcomeUnknown` on a call that
-writes, which keeps an unknown kind out of `Failed` (I2), and as a failed read on a read; a test that expects
-one exact kind may still fail on any other.
+`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`. Every fallible port method returns it
+except the record store's commit, which returns its `CommitError`; the record store's reads return it, so it
+precedes every port. `Clock::now` and `Entropy::next_u128` return their value alone. It holds a `PortErrorKind`
+and a detail for a person to read. Each kind is defined by what the adapter knows of the call's effect:
+`Unavailable`, the adapter knows the call took no effect, because the port was not reached or declined it on a
+condition that can pass, such as a rate limit; `Refused`, the adapter knows the call took no effect, because the
+port rejected it definitively; `OutcomeUnknown`, the request may have left and no valid answer came back, as after
+a lost response, a dropped request, a timeout or reset after sending, or a response that fails validation. On a
+read, `OutcomeUnknown` is a failed read. The kind is `#[non_exhaustive]`, so the core can add a kind without
+breaking a match in another crate. A caller outside the core that acts on a failed call treats a kind it does not
+know as `OutcomeUnknown` on a call that writes, which keeps an unknown kind out of `Failed` (I2), and as a failed
+read on a read; a test that expects one exact kind may still fail on any other.
 
 `PortError::new` keeps a detail of up to 1,024 bytes whole and cuts a longer one at a character boundary,
 ending it with `\u{2026}` within the bound, so the failure an intake cursor stores stays bounded, a reader sees
@@ -930,9 +930,549 @@ millisecond an id holds, its ids carry that millisecond and its records keep the
 cases run the suite at 2^48 - 1 ms, 2^48 ms and `u64::MAX`, and on a scripted clock that goes back once at the
 mint's reading and once at the second pass's opening.
 
+### Port traits are synchronous and object-safe
+
+Every port is `pub trait <Name>: Send + Sync` with `&self` methods, no generic parameter and no associated
+type, so `Arc<dyn <Name>>` holds any adapter and one wiring struct can hold a field for each port. A method
+reads, writes or submits, then returns: work that outlasts a call is submitted under a correlation id, and its
+completion arrives later as an intake event (C9). The core holds no async runtime, so the kernel's verbs stay
+plain functions over plain calls; a real adapter that does I/O blocks the calling thread, or drives its own
+runtime inside the call, behind the same trait. A method returns its value or a `PortError`, the record store's
+commit its `CommitError`; `Clock::now` and `Entropy::next_u128` return their value alone, since a clock reading
+and a random draw have no failure the kernel could act on. No adapter type crosses a port. Each in-memory
+adapter keeps its state behind one `Mutex` of its own and reads through a poisoned lock, starts no thread, holds
+no process-wide state, and iterates a `BTreeMap` or a `Vec` only, so every run of a seed sees one order (C10).
+An in-memory adapter states an internal invariant, such as a generated receipt within its bound or a delivery's
+ordinal of at least 1, with `expect`, so a broken invariant stops the test at its cause and no adapter reports a
+failure kind it does not model.
+
+### A blob is keyed by its compartment and its hash
+
+`BlobStore`, in `crates/tod-core/src/ports/blob_store.rs`, has `put(compartment, bytes)`, which returns
+`ContentHash::of(bytes)`, and `get(compartment, hash)`, which returns the bytes or `None`. A blob belongs to the
+compartment it was put in: the same bytes put in two compartments are two blobs, and a hash put in one
+compartment reads as absent from every other, so a read of a payload is bounded by the compartment that the
+read authority checks. A second put of the same bytes in one compartment keeps one blob and returns the same
+hash, so a retried put is harmless. `InMemoryBlobStore` keeps a `BTreeMap` keyed by compartment and hash and
+has no control. Its suite, `conformance(store, run)`, mints two fresh compartments from `run` and asserts the two
+rules of the port with the ways around them: an absent hash before the first put, empty bytes as a blob, a second
+blob that leaves the first, a blob of the second compartment that the first lacks, and the same bytes put in both
+compartments, read back from each.
+
+### A worker's clock and its entropy are counters the test drives
+
+`Clock` (`crates/tod-core/src/ports/clock.rs`) has `now() -> Timestamp` and `Entropy`
+(`crates/tod-core/src/ports/entropy.rs`) has `next_u128() -> u128`; together they give a minted id its time
+prefix and its draw. `InMemoryClock::new(start)` holds one reading that changes only by `advance(millis)`, which
+saturates at the largest timestamp, and by `set(at)`, which moves the reading only forward: a value earlier than
+the current reading changes nothing. The suite's rule that two readings do not go back binds the in-memory clock
+too, so a test that wants a worker's clock behind the store's sets the store's clock forward instead.
+
+`InMemoryEntropy::new(seed)` is SplitMix64 written in the core: about ten lines, with published outputs to pin
+it, and a stream fixed by its 64-bit seed, so a seed replays every id a run mints. A draw is two outputs, the
+first as the high 64 bits. It serves tests and the simulation and is not a cryptographic generator. The entropy
+suite, `conformance(entropy, same_seed)`, by the lead's ruling of 2026-12-09 on decision 5, takes the adapter
+under test and, as an option, a second adapter built from the same seed. "One seed gives one sequence" is a rule
+of a seeded adapter: with the second adapter the suite asserts that both give one sequence of 64 draws, and with
+`None` it leaves that rule out, so an adapter that draws from the operating system runs the same suite. The rule
+that 64 draws of one stream are pairwise distinct holds for every adapter. The core's case passes the second
+adapter for seeds 0, 1, 63 and `u64::MAX` and runs each once with `None`; it also pins the published outputs
+for seed 0, shows two seeds giving two sequences, and shows seeds that differ only in bit 32, 48 or 63 giving
+different sequences.
+
+### The intake is a pull port with a position and an acknowledgement
+
+`Intake`, in `crates/tod-core/src/ports/intake.rs`, has `read(source, after, max)` and `ack(source, through)`.
+The kernel pulls: it reads a source's deliveries after the position its `SourceCursor` stores, commits the new
+events with the cursor in one store commit, and then acknowledges through the position that commit reached. The
+source keeps every delivery until it is acknowledged, so a crash between the read and the commit loses nothing,
+and a crash between the commit and the acknowledgement only repeats deliveries that the kernel dedupes by
+`DeliveryId` (I1). A source never waits on the kernel and needs no worker to keep its deliveries, which is what
+lets a burst arrive while the service is stopped (I5). How a pushed source hands its bundles to such a log is
+left to a later package (OQ3), and this port adds nothing for it.
+
+`read` returns up to `max` deliveries after the greater of `after` and the acknowledged position, in push order,
+and consumes nothing, so a repeated read returns the same batch. A batch may hold fewer than `max` deliveries, as a
+source that pages its answers does, but it holds at least one when `max` is above zero and a delivery stands past
+that start, so only an empty batch shows the source drained and the kernel reads until one comes back empty. A
+`Batch` holds the read's `Arrival` values in push order and the position the read reached: the last arrival's, or
+the position the read started after when it returned none, so an empty read keeps the position. The kernel
+acknowledges through that one position, so a batch carries no position for each arrival. An adapter crate builds
+its batch with `Batch::new(start, entries)`, from the read's effective start and the arrivals it returns, each
+with its position, and a reader takes `arrivals()` and `position()`. `Batch::new` derives the batch's position
+from the last entry, or keeps `start` for none, and returns `None` unless the positions rise strictly from
+`start`, gaps allowed, so a batch never ends at a position unrelated to its arrivals. It cannot check that the
+adapter passed the source's true positions, the true effective start or every eligible delivery; the public
+suite checks those. This checked form replaces the first draft's `Batch::new(arrivals, position)`, which took
+the position as given and let a batch end at a position unrelated to its arrivals. `ack` is idempotent and moves the acknowledged position only forward. The
+caller reads after `Position::START` or a position that a read of the same source returned, and acknowledges only
+such a position, after it has committed the deliveries through it: a `Position` names no source, so the port
+cannot check where a position came from. A read after a position past every position the source has reached
+may be refused as `Refused`. An `Arrival`
+carries the source's delivery key, a kind, subjects, the raw
+payload bytes and, where the source knows them, a correlation id and a task; it is built by `Arrival::new(key,
+kind, subjects, payload)` with `with_correlation_id` and `with_task`, and read through accessors, so the sealed
+test file builds one without a struct literal. The kernel stores the payload by its hash and never parses it.
+`COMMIT_BOUND` (30) is the most events one intake commit holds; it is its own constant, apart from the store's
+transaction bound, because a chunk takes one put for each event and one for the cursor, and 30 keeps a chunk
+under half of 64.
+
+`InMemoryIntake` keeps a log for each source. A source needs no registration at the adapter: one with no push
+and no ack reads from the start as an empty log at `Position::START`, and `acked` returns the start for it, since the kernel registers a
+source by a store commit of its cursor. `push(source, arrival)` appends a delivery and returns its position,
+numbered from 1; a repeat is a second push under the same key and a second delivery. `fail_next_reads(source,
+n)` makes the next `n` reads of that source fail as `Unavailable` and change nothing; each call sets the count,
+replacing one still armed, and `n` of 0 disarms the source. `read` refuses, as `Refused` and
+changing nothing, an `after` past both the source's last delivery and its acknowledged position, an unregistered
+source's included, and an armed failure answers before that check. `acked(source)` gives the
+highest acknowledged position and `delivered_through(source, position)` the delivery keys at or before a
+position, in push order. The adapter models no failed acknowledgement. It keeps an ack past a source's last
+delivery as given, so `acked` reports it and the pushes it reaches are never read: a kernel that acknowledges a
+position no read returned then fails the I1 cases, which read `acked` and `delivered_through`, where a clamp would
+hide it. The suite, `conformance(intake, push, run)`, pushes five arrivals, whose keys run out of push order, and
+a sixth with a fresh key through the caller's `push` into a source it names from `run`, and one arrival under the
+first arrival's key into a second source. It learns each position by a read of one delivery, so it fixes no
+numbering of positions, and collects longer reads by reading until an empty batch. It asserts three of the four
+rules of the port: reads after a position in order, an empty read that keeps the position, an acknowledged
+delivery that is not returned again, and, with the ways around them, the bound `max`, a read that consumes
+nothing, an earlier ack that moves nothing back, bounded reads after a position and below the acknowledgement that
+leave deliveries unread, and a second source whose deliveries and acknowledgement stay its own. The fourth rule,
+a failed read that changes nothing, needs the in-memory control, so the core's case asserts it, with the three
+controls, an unregistered source, reads refused past the last delivery, an ack past the last delivery, a re-armed failure count, and a key pushed again
+while pending and after its acknowledgement.
+
+### The destination is keyed by the operation id
+
+`Destination`, in `crates/tod-core/src/ports/destination.rs`, has `deliver(&Operation, payload)`, which returns
+the write's `Receipt`, and `lookup(&Operation)`, which returns the receipt of the write held under the
+operation's id or `None`. Both key on `Operation.id`, the digest of what the action is and where it goes, so a
+resend after a crash, a lost response or a takeover lands on the same key as the first send: a destination holds
+at most one write for each id, and a second delivery returns the first write's receipt (I2). `lookup` lets a
+successor learn whether a write landed before it sends again, from the operation record alone. `deliver`
+receives the whole record so that an adapter reads the destination's name and the id together. The caller
+supplies an `operation.id` that `OperationId::derive` built for `operation.destination`, and the `payload` that
+`operation.payload_hash` names; `Operation::new` takes the id and the destination apart and checks neither
+pairing, and the in-memory adapter reads no hash. The in-memory adapter holds one write for an id across all
+destinations and panics at a `deliver` or `lookup` whose record names another destination than the one that holds
+the id's write, so a broken pairing stops the test at its cause and never returns another destination's receipt;
+it cannot check the derivation of an id it holds no write for. The one-write rule binds `deliver` calls for one id that
+overlap, too. A `deliver` that returns `OutcomeUnknown` may or may not have left a write; `lookup` tells which,
+and an operation stored `Unknown` takes no further send (decision 8 of the specification).
+
+`InMemoryDestination` serves every `DestinationId`: it keeps the first write for each id with its payload bytes
+and its receipt, and names the `n`-th write it holds `receipt-<n>`, so a receipt depends only on the writes held,
+and never on a clock or on entropy. `lose_next_response()` and `drop_next_request()` each arm one shot that the
+next `deliver` call consumes, both together when both are armed. A lost response keeps the write; a dropped
+request keeps nothing and wins over a lost response armed beside it. Both return the same error, kind
+`OutcomeUnknown` with one detail, so the kernel cannot tell them apart, and `lookup` is never affected.
+`sends(destination)` lists the operation id of every `deliver` call to that destination in call order, lost and
+dropped ones included, and no `lookup`; `writes(destination)` lists the `Write` values it holds, one for each id,
+in the order they landed, each read through `operation_id()`, `payload()` and `receipt()`. The adapter models no
+failed lookup, definite refusal or double delivery. The suite, `conformance(destination, to, payloads, observe,
+run)`, delivers the caller's two distinct payloads to the caller's destination `to`, valid there, under ids it
+derives from `run`: three ids of one task that differ by effect kind, each operation in state `Dispatched` and
+carrying the hash of the bytes it delivers, and a retry of the first id under another task and the second
+payload. `observe` reads the payloads the destination itself holds for an id, outside the trait, so the suite
+sees a second write that a receipt alone would hide. It asserts the port's rules: one key delivered twice holds
+one write, the first payload, and one receipt; lookup finds it, from any record with its id, before the retry
+and in state `Unknown`; an unsent key is absent, another key of the same task included; and a second key holds
+its own write and leaves the first. Two writes may carry equal receipts, so the suite compares no receipts across
+ids. It runs its calls in sequence and proves nothing about overlapping ones. A lost response needs the in-memory
+control, so the core's case asserts that it still holds the write, with the dropped request, both shots at once,
+a shot on an id that already holds a write, a redelivery with other bytes, `lookup` with a shot armed, the held
+writes right after each faulted call, the numbered receipts, and the two lists.
+
+### Six ports are called at M0 and thirteen are provisional
+
+The core's ports number nineteen at M0, each in its own file of `crates/tod-core/src/ports/` named by its port
+key, with an in-memory adapter, a public suite and one case `conformance::<port_key>::in_memory`: the six called
+ports stand now, and the thirteen provisional ones come with their own ticket. Six are called at M0,
+because a kernel verb or a sealed invariant case calls them, and the sealed cases fix their contract:
+
+| Port | Key | Methods |
+|---|---|---|
+| `RecordStore` | `record_store` | `now`, `get`, `scan`, `commit` |
+| `BlobStore` | `blob_store` | `put`, `get` |
+| `Clock` | `clock` | `now` |
+| `Entropy` | `entropy` | `next_u128` |
+| `Intake` | `intake` | `read`, `ack` |
+| `Destination` | `destination` | `deliver`, `lookup` |
+
+Thirteen are provisional until their first real adapter. Each gets one or two methods, an in-memory adapter, a
+suite and one case; adding a method later is free, and removing or redefining one takes a new entry here:
+
+| Port | Key | Methods |
+|---|---|---|
+| `Router` | `router` | `route(&Event) -> Route`, with `Route::Task(id)` or `Route::New` |
+| `WorkQueue` | `work_queue` | `next() -> Option<TaskId>`, a hint only |
+| `TaskEngine` | `task_engine` | `claim(task, worker) -> Option<FencingToken>` |
+| `Runner` | `runner` | one submit method keyed by the wake's correlation id, returning `Submitted::{New, Duplicate}` |
+| `ModelAccess` | `model_access` | the same |
+| `Sandbox` | `sandbox` | the same |
+| `Compute` | `compute` | `provision(owner, until)`, `release(instance)` |
+| `Secrets` | `secrets` | `get(scope, name) -> Option<Secret>` |
+| `Search` | `search` | `index(compartment, key, text)`, `query(compartment, text, limit)` |
+| `Memory` | `memory` | `remember(&Claim)`, `recall(compartment, subject)` |
+| `Tracker` | `tracker` | one keyed read of an item |
+| `VersionControl` | `version_control` | one keyed read of a change under review |
+| `FailureBundles` | `failure_bundles` | one keyed read of a failure bundle |
+
+The first router, work queue and task engine are the kernel's own verbs over the record store, so those three
+traits stay provisional: a second port in the step's path would split the one commit that marks an event handled
+with its continuation (I1). The provisional ports speak of items, comments, labels and states; of repositories,
+commits, changes under review and reviews; of build, seed, invariant and artifact locations, and name no vendor.
+A provisional port joins the wiring when a verb first calls it. This entry names all nineteen, so the ticket that
+adds the thirteen adds their files and cases and no entry.
+
 ## Kernel verbs
 
 ## Invariant tests
+
+## Local blob store
+
+### A payload is a row of its compartment's file
+
+`crates/tod-blob-fs` keeps every payload as one row of a SQLite file of its compartment, under a root directory
+the adapter owns. The row holds the payload's BLAKE3 hash and its bytes, so one engine commit writes the payload
+and its index entry together, the engine's `synchronous=FULL` syncs the log before the commit becomes visible, and a
+process kill leaves the row whole or absent. The layout of a compartment's file, verbatim:
+
+```sql
+CREATE TABLE blob (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32), data BLOB NOT NULL) STRICT;
+CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment BLOB NOT NULL CHECK (length(compartment) = 16)) STRICT;
+```
+
+The page size is 1,024 bytes, the journal mode the write-ahead log, the application id `0x546F6442` (1416586306)
+and `user_version` 1, the layout number. A compartment's file name is the 32 lowercase hex digits of the
+compartment's 16 bytes (the bytes of the id of the scope that bounds it, most significant byte first), then
+`.db`; the hex is formatted in the crate, so the name depends on no text form of the core.
+
+Weighed against it was the source brief's form, one file for each payload, written under a temporary name and
+renamed into place. That form costs each new payload a file, a directory entry, a sync of the file and a sync
+of the directory, and the filesystem rounds each file up to its block size, so a payload of a few hundred bytes
+allocates 4 KiB. By a model over the package 1 specification's mix (100,000 events, 75,000 distinct payloads of
+mean 4,096 bytes, on 4 KiB blocks that store bytes as written), the payloads take 3,072 bytes for each event, and
+the `bytes_per_event` budget of 4,096 leaves 1,024 bytes for each event, which both stores share; one file for
+each payload rounds up by about 2,003 bytes for each event, about twice that room. The figure is a model, and
+unit PR7 measures both stores. A row shares pages with its neighbours, and a compartment's file is one file whatever its
+count of payloads. A compartment's own file keeps the compartment in the key by construction: a get opens only
+the named compartment's file, so another compartment never answers for a hash it does not hold. No acceptance
+line pins the page size; it is the first lever where a reading of a later unit passes its budget.
+
+The adapter runs no statement that rewrites or compacts a store (`ANALYZE`, `PRAGMA optimize`, `VACUUM`), and
+it keeps no bound on the compartments a handle holds open, no checked close, no put of several payloads, no
+sweep of leftover private files, no compression and no erasure; each waits for evidence that asks for it.
+
+### The marker
+
+`create(root, durability)` accepts an absent path or an empty directory. It makes the root with mode 0700, or
+sets that mode on the empty directory it was given, syncs the root's parent, creates the marker new under the
+private name `.new-LAYOUT` with mode 0600, writes it whole and syncs it, publishes the marker by a hard link to
+`LAYOUT`, removes the private name and syncs the root. The review panel's second round moved the parent sync
+ahead of the private marker, so a create that fails there leaves an empty root that a retry uses. This replaces the order "creates the marker `LAYOUT`,
+syncs it, then syncs the root and, where it made the root, the root's parent", for two reasons the review panel's
+first round found. In that order `open` accepted a root whose create failed at a later sync, and of two creates
+that overlap on one path the one that won the marker could be the one that did not make the directory and so
+skipped the parent sync. Now a root that holds `LAYOUT` has the marker's bytes and the root's own entry behind
+completed syncs, whichever caller made the directory; the entry `LAYOUT` itself rests on the root sync of
+`create` and, for an opener that reads it first, on the root sync before each handle's first put into a
+compartment. The parent is synced on every call, so `create` on an empty directory under a parent the caller
+cannot open fails at "sync the root's parent". A create killed or failed between the private marker and the
+link leaves the private name: `open` refuses that root with `NoMarker` and `create` with `PathExists`, and the
+root is cleared by hand once no creator uses it; after the link, `open` accepts the root. A create that loses
+the race for the marker, at the private name or at the link, returns `PathExists` and removes the private name
+it made, if any; every other failed call leaves what it wrote. The marker is four
+lines, each ended by a newline: `tod-blob-fs`, `layout 1`, `hash blake3` and `durability full` or
+`durability nosync`. `open(root)` never creates: it refuses, with one `OpenError` variant each and in this
+order, a root that is absent or no directory (`NotDirectory`), a group or other mode bit on the root
+(`ModeBits`), no marker (`NoMarker`), a group or other mode bit on the marker (`ModeBits`), and then, after it
+checks that the descriptor it opened names the entry it checked (`Marker` otherwise), reading at
+most 64 bytes of the marker, a marker it cannot parse, a cut one included (`Marker`), a layout other than 1
+(`MarkerLayout`, read from the second line before the rest, so a later layout is named as such), and a hash
+other than `blake3` (`HashName`). `open` reads the marker alone, so its work does not grow with history, and a
+compartment's file is checked when a call first names the compartment. Both calls strip a trailing slash from
+the root's path before any check, so a symbolic link at the root is refused with or without one. `create` refuses a path that holds
+anything other than an empty directory with `PathExists`. Each variant's `Display` is its name and fields, so a
+reason reads the same in every text that carries it, and a failed filesystem or engine step is `Failed` with
+its step, class and code.
+
+### Building a compartment's file: its sync points and the hard link
+
+A compartment's file opens at the first `put` or `get` that names it, and a `get` on a compartment with no file
+returns none and creates nothing. The first `put` into a compartment with no file builds the file, in this
+order:
+
+1. It creates a new private name `.new-<pid>-<counter>.db` in the root with mode 0600, the counter counting
+   from 0 in each process. A private name that exists is never opened or reused: the builder takes the next
+   counter, so a leftover of a killed building stays as it was. A name whose log, index or journal name holds
+   any entry counts as taken too: the builder removes the name it just made and takes the next counter, since
+   the engine would delete or truncate those files beside an empty database.
+2. Through the engine, opened without its create flag, it sets the page size to 1,024 and then the
+   write-ahead log (the reverse order gives 4,096-byte pages), stepping that statement to its end so an
+   error from writing the database header the switch commits reaches the building, then runs one transaction that sets the
+   application id, makes both tables, inserts the `meta` row with the compartment's 16 bytes and sets
+   `user_version` 1. It runs a full checkpoint and requires it to copy every frame, so a failed sync inside
+   the checkpoint reaches the building with its extended code, and closes the connection.
+3. It checks that no log file remains beside the private name, so the private file holds the whole layout;
+   only an absent entry passes, and any other result of the lookup fails the building.
+4. It syncs the private file.
+5. It publishes the file by a hard link to its final name. A link never replaces a name: where the final
+   name exists, another builder won, and this one opens the winner's file.
+6. It removes the private name.
+7. It opens the final name with the checks of `adopt`.
+8. It syncs the root before this handle's first put into the compartment returns. The loser of a race, and
+   a handle that finds the file already there for its first put, sync the root the same way.
+
+The root sync follows the open of step 7 because that open creates the compartment's log file, whose directory
+entry the engine syncs with its result unchecked; the adapter's own sync of the root is checked. A builder
+killed between steps 5 and 6 leaves a private name that is a second hard link to the published file. The
+engine derives the log and shared-memory names from the path it opens, so a private name is never opened with
+the engine, and a later sweep of leftovers only unlinks them. The building writes no payload; the first put
+then runs as any other. A final name therefore names a complete
+file, and of two processes that build one compartment at once each writes into the one file the link
+published. A rename would replace a name: the second builder's rename would unlink the file the first builder
+already writes into, and the first builder's rows would be lost, which the acceptance case of two processes
+shows. A filesystem or engine error while building that is no failed sync returns `Unavailable`, removes the
+private file where it can and leaves the handle usable. A failed building also removes the log, the index and
+the journal beside its private name where it can: under a file size limit the engine left the log and the
+index when the layout's write failed, and each further attempt left two more entries in the root, which
+nothing sweeps in this increment. The names are the builder's own, since it made the private name new and
+found no engine file beside it. A failed sync of the file or of the root, and a sync
+failure the engine reports while it writes the private file (its extended codes for a failed file or directory
+sync), return `Unavailable` and quarantine the handle.
+
+### A compartment's file is checked as the record store's file is
+
+`adopt(compartment, connection)` is the public seam that runs the checks on a connection the caller opened and
+installs it as the compartment's connection; the lazy open is an engine open without the create flag, with a
+busy timeout of 5 seconds, followed by the same checks. The checks follow decision 3 of the package 1 specification (see "`create` apart from `open`; the check order;
+one reason for a damaged file"), in its order, with a `meta` row that names this compartment as the last: before the engine opens the file, by the lazy
+open, engine files beside no file (`Unsupported`, for `put` and `get` alike, after a second look at the file's
+name so a builder that published it meanwhile is found), a path or an engine file beside it (the log, its
+shared-memory index, a rollback journal) that holds no regular file (`NotRegularFile`), a group or other mode
+bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a rollback journal, a
+file or engine file without its owner's write bit, and a log or index with a second hard link (each
+`Unsupported`), as the record store's `open` checks its engine files; the compartment's file may have a second
+link, which a builder killed between steps 5 and 6 leaves. Then a file the engine reads as damaged or as no database (`Damaged`), a foreign or absent application
+id, no layout (`user_version` 0 or negative), a layout above 1, a journal mode other than the write-ahead log,
+a schema that differs from the layout's, and a `meta` row that is missing or names another compartment
+(`Meta`), so a file copied under another compartment's name is refused. The first check reads the schema table
+in `(type, name)` order, which reads every row, so damage anywhere in it is `Damaged` before any other reason;
+it keeps at most one row more than a scratch build of the layout holds, and a cell longer than 1,024 bytes
+counts as a mismatch with no copy of its text; the bound limits the adapter's copy, and the engine itself loads
+the whole catalog at the first statement that needs the schema. The `meta` check requires exactly one row. The checks run in one read transaction, which must start, and
+write nothing. `adopt` first turns off the connection's checkpoint on close through the engine's connection
+configuration, which no authorizer can block, and restores the caller's setting only once every check passed,
+so a refused connection, which `adopt` drops, leaves its log as it was whatever its synchronous level. This
+replaces the rollback and level raise of the review panel's first round, which an authorizer could turn into no
+operation. It then refuses, in this order, a compartment the handle already holds open (`AlreadyOpen`), a
+connection inside a transaction or with an active statement (`InTransaction`), and a connection whose main
+database is a file other than the compartment's file under this root (`OtherFile`): the engine's moved-file
+check runs first and refuses, before any statement, a connection whose file name now names another file or
+whose check fails, as on a memory database; then the name the engine holds, read as bytes from
+`PRAGMA database_list`, which loads no schema and which no table of the same name shadows, is compared by the
+resolved directory and the file name, so another root's file and a second hard link are refused. The
+moved-file check compares the inode number at the name with the open file's and leaves the device out, so a
+replacement on another file system whose file has the same inode number passes it; the caller keeps the root in
+place from the connection's open until `adopt` returns. These run before any setting, so a refused connection on another root's file keeps its pager's
+settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a
+connection on a shared cache reads no other connection's uncommitted row; then it refuses, each as
+`Unsupported` with the check's name, a setting read back other than it was set, a read-only or `query_only`
+connection, an attached database (any answer for the third schema slot but "no such slot"), a main locking mode
+other than normal, and a connection whose `temp` schema holds an object, since the fixed statement texts name
+`blob` without a schema and a `temp` table or trigger would take their writes; and a check transaction that does
+not start or does not end. The caller of `adopt` opens the connection on a private cache and the engine's
+default file system, finalizes its statements, runs the lazy open's name checks itself, hands over a
+connection that owns its native handle, and installs no authorizer that ignores a read of the `blob` or `meta`
+columns; `adopt` states these duties, because a peer on a shared cache can lower the pager's level later, a
+file system that holds the file locked reads as locking mode normal, an unfinalized statement keeps a closed
+connection's transaction alive, a wrapper from `Connection::from_handle` releases no transaction when the
+handle closes it, and an ignored read of `blob.hash` reads as NULL, so `get` answers none for a stored payload
+and each put fails its check inside the transaction. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
+settings of the connection it is given. Through `put` and `get` the same refusal is a `PortError` of kind
+`Refused`, whose detail holds the reason's name, for that compartment alone; a `Failed` step there is
+`Unavailable`. The engine creates a compartment's log and index under the process's umask and then sets their
+modes, so the umask keeps the owner's read and write bits: while a log or index has the masked mode, an open of
+the compartment can fail, and a process killed in that moment leaves a log or index that fails every open of the
+compartment until its mode is repaired. The same holds for the record store's engine files, so this narrows
+"each file in it 0600 whatever the process's umask" of "One host, and the compiled-in engine alone on a live
+store" to a umask that keeps the owner's read and write bits. The record store reports these connection refusals as a `Failed` step; the blob store gives
+them a variant of their own because through the port a refusal of one compartment's file is `Refused`, and a
+refusal that a retry cannot cure belongs there. Measured on the compiled-in SQLite 3.54.1 with
+1,024-byte pages: a file of 0 bytes reads as an absent application id; random bytes, and a compartment file cut
+to 2 to 23 bytes, give "not a database" (code 26); a cut of 24 bytes up to the first page gives "corrupt"
+(code 11). These equal the boundaries the specification measured on SQLite 3.40.0. The open checks, the layout
+transaction, the engine's error classes and the quarantine are written in each of the two adapter crates:
+adapters share code through the core alone, and the core holds no engine code.
+
+### A repeat is found by comparing bytes in the engine
+
+`put(compartment, bytes)` hashes the bytes and asks the engine whether a row with that hash holds equal bytes:
+
+```sql
+SELECT data = ?2 FROM blob WHERE hash = ?1;
+```
+
+An equal row is a repeat: the put takes no write lock, writes nothing and returns the hash. A probe that reads
+NULL, from a cell of another type, counts as unequal. A missing or unequal row is written by one upsert inside
+one `BEGIN IMMEDIATE` transaction, and the probe runs again inside that transaction before `COMMIT`: a row that
+does not hold the bytes then, since an authorizer or a trigger turned the upsert into no operation, fails the
+put and quarantines the handle:
+
+```sql
+INSERT INTO blob (hash, data) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET data = excluded.data WHERE blob.data IS NOT excluded.data;
+```
+
+A put returns only after `COMMIT` returned and the connection left its transaction, checked by the engine's
+autocommit state after `BEGIN` and after `COMMIT`, so an authorizer or a hook that turns either statement into
+no operation fails the put; a `COMMIT` that leaves the transaction open is `OutcomeUnknown` and quarantines. The
+put therefore returns only for bytes the store can give back, and a put of
+the right bytes repairs a row whose bytes were damaged. The handle keeps no memory of what it wrote: a repeat is
+what the file holds, so a row removed by another connection is written again. A payload over the engine's
+length limit is `Refused` and quarantines nothing, whether its bind at the probe or its row at the upsert meets
+the limit. A busy probe or a busy `BEGIN` after the 5-second timeout is `Unavailable` and leaves the handle
+usable, since neither has begun a write; every other engine error of the probe, the upsert, the second probe and
+`COMMIT` quarantines. This replaces the first round's "a busy probe included", which quarantined a handle for
+good on a transient lock before any write.
+
+### `get` returns bytes only when their hash equals the key
+
+`get(compartment, hash)` reads `SELECT data FROM blob WHERE hash = ?1;`. No file for the compartment, or no row,
+is none. Bytes are returned only when the cell is a BLOB whose BLAKE3 hash equals the key; a row whose bytes
+do not match, or whose cell holds another type, is `Refused`, the row stays, and the handle stays usable, so a put of the same bytes through the same handle
+repairs the row. The hash check runs after the handle's lock is released. An adopted connection whose authorizer
+ignores a read of `blob.hash` reads the key as NULL, so `get` answers none for a stored payload; `adopt` names
+this among the caller's duties.
+
+### The quarantine and its results
+
+Decision 6 of the package 1 specification (a failed writer is quarantined) holds for puts: a handle whose put met an engine error other than a busy
+`BEGIN` or an oversized payload, or whose read met the engine's corruption error, is quarantined. Every later
+put on it, into any compartment, returns `Unavailable` before any engine or filesystem call, for good, and the
+handle keeps the first error as its fault; `get` still answers and returns what other handles and processes
+put later; the detail of a quarantined put names the quarantine and the first fault. The quarantine of one
+handle stops no other handle and no other process. The adapter rolls back only while the connection is still
+inside the transaction and never retries a commit or a sync. This replaces "never reopens a connection": where
+a failed put leaves the connection inside its transaction after the engine's guard and one more `ROLLBACK`,
+the handle closes that connection, which releases the compartment's write lock where the caller finalized its
+statements and the connection owns its native handle, records a fault for the close, so the handle is quarantined whatever the put's own error was (an
+oversized row included), and a later `get` on the compartment opens the file again through the checks; that
+connection serves reads alone, since the handle puts nothing more. A refusal or a `Failed` step of the lazy
+open leaves the handle usable for `put` as for `get`: the open has begun no write. A sync inside the engine's
+automatic checkpoint reports no result to the adapter, so its failure quarantines nothing; the log keeps the
+committed frames until a checkpoint completes its database sync. `fault()` is none until a quarantine; afterwards it gives the failed step, the error's class (busy,
+full, I/O, corrupt, other) and the engine's extended code or the operating system's error number, with no path
+and no message text. Two results are the blob store's own: an engine error from `COMMIT` is `OutcomeUnknown`,
+and a failed sync while building, or of the root before a first put returns, is `Unavailable`; both
+quarantine. Three cases the decision leaves open are settled here: the engine's corruption error met by a read
+quarantines; a hash mismatch on `get` is `Refused` and quarantines nothing; a filesystem error while building
+that is no failed sync returns `Unavailable` and leaves the handle usable.
+
+### Two durability modes
+
+The marker fixes the mode at `create`, and `durability()` gives it back, which the wiring of a later unit reads.
+`Full` sets `synchronous=FULL` on every connection of the handle: the engine syncs the log at each commit, one
+log sync for each new payload, beside the header syncs of a log restart and the syncs of each checkpoint. The
+promise of a durable put rests on a local journaling filesystem whose file and directory syncs and device
+flushes are honoured, and on storage whose writes are powersafe: the engine opens its log with its
+powersafe-overwrite default, under which it assumes that a power loss during a write changes no byte outside the
+bytes written and pads no log frame to a sector boundary. The crate's tests kill processes, and a kill leaves the page cache in place, so they
+observe no power loss, no missing sync and no damage beside a write. Before a handle's first put into a compartment returns, the handle
+syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own, so a row that recovery of a
+killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat
+acknowledges it; a failed sync there quarantines. The log is the one engine file the adapter opens beside the
+engine, since the engine holds its locks on the database file and the shared-memory index. Beyond those
+conditions one limit stays:
+where an earlier sync of that log failed, the kernel can have marked its pages clean, and a new sync then
+covers nothing; the crate's documentation states this exception beside the order for callers, and a
+checkpoint that rewrites the recovered frames would take a write lock on every first repeat. `NoSync` skips
+the log sync, since it promises nothing after a power loss, and sets `synchronous=NORMAL`, under which the engine syncs at checkpoints and when the
+log starts or restarts, and skips the sync at each commit; it exists for a bench of single puts, and the wiring of the package 1 specification's decision 11 refuses a store that is not `Full`.
+Each connection's setting is set and read back when its compartment's file opens. Under `NoSync` an
+acknowledged put survives a process kill and can be lost to an operating system crash or a power loss, so the
+order for callers holds under `Full` alone.
+
+### A handle's lock and its open compartments
+
+One mutex guards a handle's compartments, held through a building's syncs and through a `BEGIN IMMEDIATE` that
+can wait the 5-second busy timeout, so a put that waits on another process's writer in one compartment delays
+the handle's calls in its other compartments; a worker that needs them apart takes a handle of its own. While a
+compartment is open its log grows to the engine's default automatic checkpoint threshold of 1,000 frames, about
+1 MiB at 1,024-byte pages, or to its largest transaction where that is larger, and is reused from its start
+after a checkpoint rather than truncated; a reader that holds a snapshot holds back that reuse, and an adopted
+connection keeps its own checkpoint settings. The engine tries an automatic checkpoint after a commit that
+leaves the log at 1,000 frames or more, so with 1,024-byte pages and steady small puts a checkpoint, with its
+writes and syncs, runs inside a put about once for each MiB written; a reader that holds a snapshot can make it
+stop short and run again at later commits. Its shared-memory index takes 32 KiB for each region.
+`journal_size_limit` trims the retained log at an eligible reset and is the lever beside the page size where a
+reading asks for one. A connection handed to `adopt` on a shared cache shares its pager's synchronous level
+with its peers, which can lower it after `adopt` reads it back; the lazy open uses a private cache.
+
+### After a failed sync inside `COMMIT`
+
+One limit stands: after a failed sync inside `COMMIT`, no live handle sees the transaction, but a later
+recovery of the file may apply it. The record store reports that as `Unavailable`; the blob store reports it as
+`OutcomeUnknown`, since a later read may find the payload. A transaction that recovery applies has had no sync
+of its own; the first put of each handle into the compartment syncs the log before it acknowledges anything, as
+"Two durability modes" states.
+
+### The root's namespace and the engine files that travel together
+
+The handle keeps the root's path and resolves it again at each call, and it checks a compartment's file and
+its engine files by name before the engine opens the same names. The caller therefore keeps the root and its
+ancestors in place, writable by the owner alone, for each call and for the life of a handle, and lets
+processes of this binary alone create or replace entries in the root, as the record store asks of its
+directory; the crate's documentation states it. A connection handed to `adopt` is checked by the inode number
+alone, so the caller also keeps the root in place from that connection's open until `adopt` returns. A compartment's file and its log are one unit: the engine ties
+a log to its database by nothing but its name, so a log copied beside another compartment's file of the same
+page size can replay that compartment's rows under the wrong name. The layout is fixed verbatim by the ticket
+and carries no per-row compartment, so the adapter does not detect such a pairing; a copy or restore moves a
+compartment's file only with its own log, or after a clean close, which leaves no log.
+
+### The order for callers
+
+A caller commits a record that names a payload hash only after the put of that hash returned, so a kill between
+the two leaves an unreferenced row and every committed record names a stored payload. The crate's
+documentation states this order.
+
+### `tod-blob-fs`; six crates
+
+This entry replaces "`rusqlite` with the engine compiled in; five crates", whose crate count is five: the
+workspace holds six. `crates/tod-blob-fs` joins the table of "Four crates, each with its layer" with layer
+`adapter`, `publish = false`, and the role "the local blob store". It depends on `tod-core` and `rusqlite`
+alone, takes `rusqlite` from the workspace's one declaration with no feature of its own, and adds no package
+to `Cargo.lock` beyond itself; its tests take `rusqlite`'s `hooks` feature as a dev-dependency, so a test
+installs the commit hook, the log hook, the progress handler and an authorizer on a connection it hands to
+`adopt`, and its `limits` feature, so a test lowers the length limit on such a connection and an oversized
+payload is `Refused`. The crate
+root sets `#![forbid(unsafe_code)]`. Every other line of the replaced entry stands.
+
+### The tests remove what they made, by name
+
+By the lead's ruling, this rule replaces the ticket's words "removed before use and after success" for the
+scratch directories of every test of `crates/tod-blob-fs` that makes one. A case's directory is new: its name
+holds the case, the seed where the case draws from one, the process id, a count and the time, and `mkdir`
+makes it and fails where the name exists, so nothing is removed before use. A child process gets the
+directory's path from its parent. After success the case unlinks the files it recorded (the store's files and
+their engine files, markers, its own fixtures) and removes each directory it recorded with `rmdir`, deepest
+first and its own last. The teardown walks no tree, follows no link at a recorded name's last component, changes
+no mode and calls no recursive removal: an unlink removes a name and never a link's target, and `rmdir` fails
+on a mount point and on a directory that holds an entry the case did not record. An unlink through a replaced or
+mounted parent removes the name that the parent then holds, so the case keeps each directory it recorded in
+place until the teardown, and before its first unlink the teardown checks that the case's directory, each
+recorded directory and each parent of a recorded name is a directory and no link, and that the case's directory
+and each recorded directory that existed when the case recorded it keep their device and inode; a bind mount
+over such a directory changes its inode. The check fails the case with the path and removes nothing; a
+replacement made between the check and an unlink stays outside it. Setup makes each directory with mode 0700
+and changes no mode by path afterwards: it reads the new entry without following a link and fails the case
+where the umask took an owner bit. A teardown that cannot finish fails the case with the
+path it could not remove and leaves it; a failed case leaves its directory for the developer to read, and the
+build's own clean removes the scratch root. The rule takes the place of a cleanup that would detect mounts and
+links, since such a guard is judged by every form it misses, and it answers the review panel's C80 (round 1)
+and C83 and C84 (round 2); the check of the recorded directories answers C3 and C69 of the delta round and
+narrows that sentence to the case's own directories. One helper, `tests/support/scratch.rs`, holds it for the unit tests and for every
+test binary, and its own tests show a link's target, a linked ancestor's other entries, and the contents of a
+bind mount, a link or another directory put at a recorded directory's name left whole.
 
 ## SQLite record store
 

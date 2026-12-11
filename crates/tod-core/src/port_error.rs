@@ -1,4 +1,5 @@
-//! The error value that every port method returns, apart from the record store's commit.
+//! The error value that every fallible port method returns, apart from the record store's commit, which
+//! returns its `CommitError`.
 
 use std::fmt;
 

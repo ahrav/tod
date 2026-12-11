@@ -1,4 +1,713 @@
 mod conformance {
+    mod blob_store {
+        use tod_core::ports::blob_store::{InMemoryBlobStore, conformance};
+
+        #[test]
+        fn in_memory() {
+            let store = InMemoryBlobStore::new();
+            conformance(&store, 1);
+            conformance(&store, 2);
+        }
+    }
+
+    mod clock {
+        use tod_core::ports::clock::{Clock, InMemoryClock, conformance};
+        use tod_core::records::Timestamp;
+
+        #[test]
+        fn in_memory() {
+            let clock = InMemoryClock::new(Timestamp::from_millis(1_000));
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(1_000),
+                "a new clock reads its start"
+            );
+            conformance(&clock);
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(1_000),
+                "readings alone leave the clock"
+            );
+            clock.advance(5);
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(1_005),
+                "advance moves the clock"
+            );
+            clock.set(Timestamp::from_millis(1_004));
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(1_005),
+                "set to an earlier time changes nothing"
+            );
+            clock.set(Timestamp::from_millis(2_000));
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(2_000),
+                "set moves the clock"
+            );
+            conformance(&clock);
+            clock.set(Timestamp::from_millis(u64::MAX - 1));
+            clock.advance(5);
+            assert_eq!(
+                clock.now(),
+                Timestamp::from_millis(u64::MAX),
+                "advance saturates at the largest time"
+            );
+            conformance(&clock);
+        }
+    }
+
+    mod destination {
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::destination::{Destination, InMemoryDestination, conformance};
+        use tod_core::records::{
+            CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
+            OperationState, Receipt, ScopeId, Serves, SubjectId, TaskId, Timestamp,
+        };
+
+        #[test]
+        fn in_memory() {
+            let destination = InMemoryDestination::new();
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let mail = DestinationId::new("mail").expect("a valid destination");
+            let payloads: [&[u8]; 2] = [b"first\0\xff wording\r\n", b"second wording"];
+            for (to, run) in [(&tracker, 1), (&mail, 2)] {
+                let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                    let writes = destination.writes(to);
+                    let held = writes.iter().filter(|write| write.operation_id() == id);
+                    held.map(|write| write.payload().to_vec()).collect()
+                };
+                conformance(&destination, to, payloads, &observe, run);
+            }
+
+            let at = Timestamp::from_millis(9);
+            let scope = ScopeId::mint(at, 9).expect("a time inside the id range");
+            let compartment = CompartmentId::of(scope);
+            let kind = EffectKind::new("comment").expect("a valid label");
+            let operation = |n: u128, to: &DestinationId, payload: &[u8]| {
+                let serves =
+                    Serves::Finding(SubjectId::mint(at, n).expect("a time inside the id range"));
+                let task = TaskId::mint(at, n).expect("a time inside the id range");
+                let id = OperationId::derive(compartment, task, serves, &kind, to);
+                let hash = ContentHash::of(payload);
+                let mut operation =
+                    Operation::new(id, task, hash, to.clone(), scope, compartment, at);
+                operation.state = OperationState::Dispatched;
+                operation
+            };
+            let reworded = |operation: &Operation, payload: &[u8]| {
+                let mut operation = operation.clone();
+                operation.payload_hash = ContentHash::of(payload);
+                operation
+            };
+            let receipt = |n: u8| Receipt::new(&format!("receipt-{n}")).expect("a valid receipt");
+            let held = |destination: &InMemoryDestination, to: &DestinationId| {
+                let writes = destination.writes(to);
+                let held = writes.iter().map(|write| {
+                    let payload = write.payload().to_vec();
+                    (write.operation_id(), payload, write.receipt().clone())
+                });
+                held.collect::<Vec<_>>()
+            };
+            let fresh = InMemoryDestination::new();
+            let (lost, dropped, both) = (
+                operation(1, &tracker, b"lost"),
+                operation(2, &tracker, b"resent"),
+                operation(3, &mail, b"both"),
+            );
+            let lost_write = (lost.id, b"lost".to_vec(), receipt(1));
+
+            fresh.lose_next_response();
+            assert_eq!(
+                fresh.lookup(&lost),
+                Ok(None),
+                "lookup ignores an armed shot"
+            );
+            let lost_error = fresh
+                .deliver(&lost, b"lost")
+                .expect_err("the response is lost");
+            assert_eq!(
+                lost_error.kind(),
+                PortErrorKind::OutcomeUnknown,
+                "a lost response is an unknown outcome"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                std::slice::from_ref(&lost_write),
+                "a lost response still holds the write"
+            );
+            assert_eq!(
+                fresh.lookup(&lost),
+                Ok(Some(receipt(1))),
+                "lookup finds the write a lost response kept"
+            );
+            assert_eq!(
+                fresh.deliver(&lost, b"lost"),
+                Ok(receipt(1)),
+                "the shot was consumed, and the held write answers"
+            );
+            assert_eq!(
+                fresh.deliver(&reworded(&lost, b"other"), b"other"),
+                Ok(receipt(1)),
+                "a redelivery with other bytes returns the first receipt"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                std::slice::from_ref(&lost_write),
+                "a redelivery keeps the first payload"
+            );
+
+            fresh.drop_next_request();
+            assert_eq!(
+                fresh.lookup(&lost),
+                Ok(Some(receipt(1))),
+                "lookup ignores an armed drop"
+            );
+            let dropped_error = fresh
+                .deliver(&dropped, b"resent")
+                .expect_err("the request is dropped");
+            assert_eq!(
+                dropped_error, lost_error,
+                "a dropped request returns the same error"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                std::slice::from_ref(&lost_write),
+                "a dropped request keeps nothing"
+            );
+            assert_eq!(
+                fresh.lookup(&dropped),
+                Ok(None),
+                "lookup finds nothing a dropped request sent"
+            );
+            assert_eq!(
+                fresh.deliver(&dropped, b"resent"),
+                Ok(receipt(2)),
+                "the shot was consumed, and the resend writes"
+            );
+            let tracker_writes = vec![lost_write, (dropped.id, b"resent".to_vec(), receipt(2))];
+
+            for arm in [
+                InMemoryDestination::lose_next_response,
+                InMemoryDestination::drop_next_request,
+            ] {
+                arm(&fresh);
+                let attempt = reworded(&lost, b"overwrite");
+                assert_eq!(
+                    fresh
+                        .deliver(&attempt, b"overwrite")
+                        .map_err(|error| error.kind()),
+                    Err(PortErrorKind::OutcomeUnknown),
+                    "a shot fails a delivery to an id that holds a write"
+                );
+                assert_eq!(
+                    held(&fresh, &tracker),
+                    tracker_writes,
+                    "a shot on a held id keeps its write"
+                );
+                assert_eq!(
+                    fresh.lookup(&lost),
+                    Ok(Some(receipt(1))),
+                    "a shot on a held id keeps its receipt"
+                );
+            }
+
+            fresh.lose_next_response();
+            fresh.drop_next_request();
+            assert_eq!(
+                fresh.deliver(&both, b"both").map_err(|error| error.kind()),
+                Err(PortErrorKind::OutcomeUnknown),
+                "one call consumes both shots"
+            );
+            assert!(
+                fresh.writes(&mail).is_empty(),
+                "a dropped request wins over a lost response"
+            );
+            assert_eq!(
+                fresh.lookup(&both),
+                Ok(None),
+                "lookup finds nothing a dropped request sent"
+            );
+            assert_eq!(
+                fresh.deliver(&both, b"both"),
+                Ok(receipt(3)),
+                "no shot is left"
+            );
+
+            assert_eq!(
+                fresh.sends(&tracker),
+                vec![
+                    lost.id, lost.id, lost.id, dropped.id, dropped.id, lost.id, lost.id
+                ],
+                "sends lists every deliver call to a destination, lost and dropped ones included"
+            );
+            assert_eq!(
+                fresh.sends(&mail),
+                vec![both.id, both.id],
+                "sends keeps destinations apart"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                tracker_writes,
+                "writes holds the first write for each id, with its payload and receipt"
+            );
+            assert_eq!(
+                held(&fresh, &mail),
+                [(both.id, b"both".to_vec(), receipt(3))],
+                "writes keeps destinations apart, and receipts count the writes held"
+            );
+
+            let mut misfiled = lost.clone();
+            misfiled.destination = mail.clone();
+            let stops = |call: &dyn Fn()| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).is_err()
+            };
+            assert!(
+                stops(&|| drop(fresh.lookup(&misfiled))),
+                "lookup stops at a record whose destination differs from its held write's"
+            );
+            assert!(
+                stops(&|| drop(fresh.deliver(&misfiled, b"lost"))),
+                "deliver stops at a record whose destination differs from its held write's"
+            );
+            fresh.drop_next_request();
+            assert!(
+                stops(&|| drop(fresh.deliver(&misfiled, b"lost"))),
+                "deliver stops at a misfiled record with a drop armed"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                tracker_writes,
+                "a misfiled record leaves the held write at its own destination"
+            );
+            assert_eq!(
+                held(&fresh, &mail),
+                [(both.id, b"both".to_vec(), receipt(3))],
+                "a misfiled record writes nothing at the other destination"
+            );
+            assert_eq!(
+                fresh.sends(&mail),
+                vec![both.id, both.id, lost.id, lost.id],
+                "sends lists each misfiled deliver call under the destination it names"
+            );
+            assert_eq!(
+                fresh.deliver(&reworded(&lost, b"later"), b"later"),
+                Ok(receipt(1)),
+                "the misfiled call consumed the drop, and a retry at the held write's own destination returns its receipt"
+            );
+        }
+    }
+
+    mod entropy {
+        use tod_core::ports::entropy::{Entropy, InMemoryEntropy, conformance};
+
+        #[test]
+        fn in_memory() {
+            let draws = |seed: u64| {
+                let entropy = InMemoryEntropy::new(seed);
+                (0..64).map(|_| entropy.next_u128()).collect::<Vec<_>>()
+            };
+            for seed in [0, 1, 63, u64::MAX] {
+                let (entropy, again) = (InMemoryEntropy::new(seed), InMemoryEntropy::new(seed));
+                conformance(&entropy, Some(&again));
+                conformance(&InMemoryEntropy::new(seed), None);
+            }
+            let zero = InMemoryEntropy::new(0);
+            assert_eq!(
+                [zero.next_u128(), zero.next_u128()],
+                [
+                    0xe220_a839_7b1d_cdaf_6e78_9e6a_a1b9_65f4,
+                    0x06c4_5d18_8009_454f_f88b_b8a8_724c_81ec,
+                ],
+                "seed 0 gives the published SplitMix64 outputs, two to a draw"
+            );
+            assert_ne!(draws(1), draws(2), "two seeds give two sequences");
+            for bit in [32, 48, 63] {
+                assert_ne!(
+                    draws(0),
+                    draws(1 << bit),
+                    "a seed's high bits change its sequence"
+                );
+            }
+        }
+    }
+
+    mod intake {
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::intake::{
+            Arrival, Batch, COMMIT_BOUND, InMemoryIntake, Intake, conformance,
+        };
+        use tod_core::records::{
+            CorrelationId, DeliveryKey, EventKind, Position, SourceId, SubjectId, TaskId, Timestamp,
+        };
+
+        #[test]
+        fn in_memory() {
+            let intake = InMemoryIntake::new();
+            let push = |source: &SourceId, arrival: Arrival| {
+                intake.push(source, arrival);
+            };
+            conformance(&intake, &push, 1);
+            conformance(&intake, &push, 2);
+            assert_eq!(COMMIT_BOUND, 30, "the intake commit bound is 30 events");
+
+            let source = SourceId::new("case").expect("a valid source");
+            let position = |n: u64| Position::new(n).expect("a valid position");
+            let key = |n: u8| DeliveryKey::new(&format!("key-{n}")).expect("a valid key");
+            let kind = EventKind::new("case").expect("a valid label");
+            let arrival = |n: u8| Arrival::new(key(n), kind.clone(), Vec::new(), vec![n]);
+            let fields = |batch: Result<Batch, PortError>| {
+                batch.map(|batch| (batch.arrivals().to_vec(), batch.position()))
+            };
+            let untouched = SourceId::new("untouched").expect("a valid source");
+            assert_eq!(
+                intake
+                    .read(&untouched, position(7), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a source with no push refuses a read after a position it never reached"
+            );
+            for n in 1..=8 {
+                intake.push(&untouched, arrival(n));
+            }
+            assert_eq!(
+                fields(intake.read(&untouched, Position::START, 8)),
+                Ok(((1..=8).map(arrival).collect(), position(8))),
+                "a refused read hides none of the later pushes"
+            );
+            assert_eq!(
+                fields(intake.read(&source, Position::START, 4)),
+                Ok((Vec::new(), Position::START)),
+                "a source with no push reads as an empty log at the start"
+            );
+            assert_eq!(intake.acked(&source), Position::START, "no ack yet");
+            assert_eq!(
+                intake.delivered_through(&source, position(3)),
+                Vec::new(),
+                "a source with no push has delivered nothing"
+            );
+
+            let at = Timestamp::from_millis(3);
+            let subjects = vec![
+                SubjectId::mint(at, 1).expect("a time inside the id range"),
+                SubjectId::mint(at, 2).expect("a time inside the id range"),
+            ];
+            let (correlation, task) = (
+                CorrelationId::mint(at, 3).expect("a time inside the id range"),
+                TaskId::mint(at, 4).expect("a time inside the id range"),
+            );
+            let full = Arrival::new(key(1), kind.clone(), subjects.clone(), b"full".to_vec())
+                .with_correlation_id(correlation)
+                .with_task(task);
+            let plain = arrival(2);
+            for read in [&full, &plain] {
+                assert_eq!(read.kind(), &kind, "an arrival keeps its kind");
+            }
+            assert_eq!(
+                (full.key(), full.subjects(), full.payload()),
+                (&key(1), &subjects[..], &b"full"[..]),
+                "an arrival keeps its key, subjects and payload"
+            );
+            assert_eq!(
+                (full.correlation_id(), full.task()),
+                (Some(correlation), Some(task)),
+                "an arrival keeps the correlation id and task the source knows"
+            );
+            assert_eq!(
+                (plain.subjects(), plain.correlation_id(), plain.task()),
+                (&[][..], None, None),
+                "an arrival without them carries none"
+            );
+
+            assert_eq!(
+                intake.push(&source, full.clone()),
+                position(1),
+                "the first push takes 1"
+            );
+            for n in 2..=4 {
+                assert_eq!(
+                    intake.push(&source, arrival(n)),
+                    position(u64::from(n)),
+                    "push numbers the deliveries from 1"
+                );
+            }
+            assert_eq!(
+                fields(intake.read(&source, Position::START, 1)),
+                Ok((vec![full], position(1))),
+                "a read returns the arrival as pushed"
+            );
+            assert_eq!(
+                intake.delivered_through(&source, position(2)),
+                vec![key(1), key(2)],
+                "the keys at or before a position, in push order"
+            );
+            assert_eq!(
+                intake.delivered_through(&source, Position::START),
+                Vec::new(),
+                "nothing stands at or before the start"
+            );
+            assert_eq!(
+                intake.delivered_through(&source, position(9)).len(),
+                4,
+                "every key stands before a later position"
+            );
+            assert_eq!(
+                intake
+                    .read(&source, position(5), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a populated source refuses a read after a position past its last delivery"
+            );
+            assert_eq!(
+                fields(intake.read(&source, position(4), 4)),
+                Ok((Vec::new(), position(4))),
+                "a read after the last delivery is empty and keeps the position"
+            );
+            intake.ack(&source, position(2)).expect("ack answers");
+            intake.ack(&source, position(1)).expect("ack answers");
+            assert_eq!(
+                intake.acked(&source),
+                position(2),
+                "acked gives the highest acknowledged position"
+            );
+
+            let before = intake
+                .read(&source, Position::START, 4)
+                .expect("read answers");
+            let past = intake.read(&source, position(3), 4).expect("read answers");
+            intake.fail_next_reads(&source, 2);
+            for after in [position(3), position(4)] {
+                let failed = intake.read(&source, after, 4);
+                assert_eq!(
+                    failed.map_err(|error| error.kind()),
+                    Err(PortErrorKind::Unavailable),
+                    "an armed read fails"
+                );
+            }
+            assert_eq!(
+                intake.acked(&source),
+                position(2),
+                "a failed read keeps the ack"
+            );
+            assert_eq!(
+                intake.read(&source, Position::START, 4),
+                Ok(before.clone()),
+                "a failed read changes nothing"
+            );
+            assert_eq!(
+                intake.read(&source, position(3), 4),
+                Ok(past),
+                "a failed read past the ack changes nothing"
+            );
+            assert_eq!(
+                intake.delivered_through(&source, position(4)),
+                (1..=4).map(key).collect::<Vec<_>>(),
+                "a failed read keeps the log"
+            );
+
+            let other = SourceId::new("other").expect("a valid source");
+            intake.fail_next_reads(&other, 1);
+            assert_eq!(
+                intake
+                    .read(&source, Position::START, 4)
+                    .map(|batch| batch.position()),
+                Ok(position(4)),
+                "the failure stays on its source"
+            );
+            assert_eq!(
+                intake
+                    .read(&other, Position::START, 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable),
+                "a source with no push fails an armed read"
+            );
+            assert_eq!(
+                fields(intake.read(&other, Position::START, 4)),
+                Ok((Vec::new(), Position::START)),
+                "the failure was one shot and changed nothing"
+            );
+            intake.fail_next_reads(&other, 1);
+            assert_eq!(
+                intake
+                    .read(&other, position(5), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable),
+                "an armed read fails before its position is checked"
+            );
+            assert_eq!(
+                intake
+                    .read(&other, position(5), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "the armed failure took its one count"
+            );
+
+            intake.fail_next_reads(&source, 3);
+            intake.fail_next_reads(&source, 1);
+            assert_eq!(
+                intake
+                    .read(&source, Position::START, 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable),
+                "a re-armed source fails its next read"
+            );
+            assert_eq!(
+                intake.read(&source, Position::START, 4),
+                Ok(before.clone()),
+                "a second call replaces the count the first armed"
+            );
+            intake.fail_next_reads(&source, 2);
+            intake.fail_next_reads(&source, 0);
+            assert_eq!(
+                intake.read(&source, Position::START, 4),
+                Ok(before),
+                "a count of 0 disarms the source"
+            );
+
+            let ahead = SourceId::new("ahead").expect("a valid source");
+            intake.ack(&ahead, position(2)).expect("ack answers");
+            assert_eq!(
+                intake.acked(&ahead),
+                position(2),
+                "an ack past the last delivery is recorded as given"
+            );
+            for after in [Position::START, position(2)] {
+                assert_eq!(
+                    fields(intake.read(&ahead, after, 4)),
+                    Ok((Vec::new(), position(2))),
+                    "a read at or below an ack past the last delivery is empty at the ack"
+                );
+            }
+            assert_eq!(
+                intake
+                    .read(&ahead, position(3), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a read after both the last delivery and the ack is refused"
+            );
+            for n in 1..=3 {
+                intake.push(&ahead, arrival(n));
+            }
+            assert_eq!(
+                fields(intake.read(&ahead, Position::START, 4)),
+                Ok((vec![arrival(3)], position(3))),
+                "an ack past the last delivery covers the later pushes it reaches"
+            );
+            assert_eq!(
+                intake.delivered_through(&ahead, position(3)),
+                (1..=3).map(key).collect::<Vec<_>>(),
+                "the covered pushes still stand in the log"
+            );
+            intake.ack(&source, position(6)).expect("ack answers");
+            intake.push(&source, arrival(5));
+            intake.push(&source, arrival(6));
+            intake.push(&source, arrival(7));
+            assert_eq!(
+                fields(intake.read(&source, Position::START, 4)),
+                Ok((vec![arrival(7)], position(7))),
+                "an ack past the tail of a populated source covers the pushes it reaches"
+            );
+
+            let repeats = SourceId::new("repeats").expect("a valid source");
+            for (n, expected) in [(5, 1), (3, 2), (5, 3), (1, 4)] {
+                assert_eq!(
+                    intake.push(&repeats, arrival(n)),
+                    position(expected),
+                    "a pending key pushed again takes the next position"
+                );
+            }
+            assert_eq!(
+                intake.delivered_through(&repeats, position(3)),
+                vec![key(5), key(3), key(5)],
+                "the keys through a position, in push order, a repeat included"
+            );
+            assert_eq!(
+                fields(intake.read(&repeats, Position::START, 3)),
+                Ok((vec![arrival(5), arrival(3), arrival(5)], position(3))),
+                "one read returns both pending deliveries of one key, in push order"
+            );
+            assert_eq!(
+                fields(intake.read(&repeats, position(1), 2)),
+                Ok((vec![arrival(3), arrival(5)], position(3))),
+                "a read after the first delivery of a key returns the second"
+            );
+            intake.ack(&repeats, position(4)).expect("ack answers");
+            assert_eq!(
+                intake.push(&repeats, arrival(3)),
+                position(5),
+                "an acknowledged key pushed again is a new delivery"
+            );
+            assert_eq!(
+                fields(intake.read(&repeats, Position::START, 4)),
+                Ok((vec![arrival(3)], position(5))),
+                "the new delivery of an acknowledged key is read"
+            );
+
+            let three = SourceId::new("three").expect("a valid source");
+            for n in 1..=3 {
+                intake.push(&three, arrival(n));
+            }
+            let page = intake
+                .read(&three, Position::START, 2)
+                .expect("read answers");
+            assert_eq!(
+                (page.arrivals().to_vec(), page.position()),
+                (vec![arrival(1), arrival(2)], position(2)),
+                "a bounded read ends at its last arrival"
+            );
+            assert_eq!(
+                fields(intake.read(&three, page.position(), 2)),
+                Ok((vec![arrival(3)], position(3))),
+                "a read resumed at a bounded read's position returns the rest"
+            );
+            assert_eq!(
+                intake
+                    .read(&three, position(5), 4)
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a populated source refuses a read past its last delivery"
+            );
+            for n in 4..=6 {
+                intake.push(&three, arrival(n));
+            }
+            assert_eq!(
+                fields(intake.read(&three, Position::START, 8)),
+                Ok(((1..=6).map(arrival).collect(), position(6))),
+                "a refused read on a populated source hides none of the later pushes"
+            );
+
+            let start = position(2);
+            assert_eq!(
+                Batch::new(start, Vec::new())
+                    .map(|batch| (batch.arrivals().to_vec(), batch.position())),
+                Some((Vec::new(), start)),
+                "an empty batch keeps its start"
+            );
+            assert_eq!(
+                Batch::new(
+                    start,
+                    vec![(position(4), arrival(1)), (position(9), arrival(2))]
+                )
+                .map(|batch| (batch.arrivals().to_vec(), batch.position())),
+                Some((vec![arrival(1), arrival(2)], position(9))),
+                "a batch with rising positions ends at its last arrival, gaps allowed"
+            );
+            for entries in [
+                vec![(start, arrival(1))],
+                vec![(Position::START, arrival(1))],
+                vec![(position(3), arrival(1)), (position(3), arrival(2))],
+                vec![(position(5), arrival(1)), (position(4), arrival(2))],
+            ] {
+                assert_eq!(
+                    Batch::new(start, entries),
+                    None,
+                    "a batch refuses a position at or below its start or below the one before"
+                );
+            }
+        }
+    }
+
     mod record_store {
         use tod_core::ports::record_store::{
             CommitError, Expect, Guard, InMemoryRecordStore, PageLimit, PendingSummary, Record,
