@@ -314,7 +314,7 @@ mod acceptance {
                 fn succeeds(mut self) {
                     let protocol = self.protocol();
                     let status = self.wait();
-                    protocol.finish();
+                    protocol.finish(&self.what);
                     assert!(status.success(), "{}: the child succeeds", self.what);
                 }
             }
@@ -357,7 +357,7 @@ mod acceptance {
                     }
                 }
 
-                fn finish(self) {
+                fn finish(self, what: &str) {
                     let end = Instant::now() + DEADLINE;
                     loop {
                         let left = end.saturating_duration_since(Instant::now());
@@ -365,7 +365,9 @@ mod acceptance {
                             Ok(_) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                panic!("the child's pipe reaches its end within the deadline")
+                                panic!(
+                                    "{what}: the child's pipe reaches its end within the deadline"
+                                )
                             }
                         }
                     }
@@ -932,6 +934,7 @@ mod acceptance {
                     let hash = hash_of(bytes);
                     let mut running =
                         Running::start(CASE, &dir, &format!("kill:{index}"), Stdio::piped());
+                    running.what = format!("{}, {what}", running.what);
                     let protocol = running.protocol();
                     protocol.expect(&format!("site {site}"), &what);
                     reached += 1;
@@ -942,7 +945,7 @@ mod acceptance {
                         Some(9),
                         "{what}: the child died of signal 9"
                     );
-                    protocol.finish();
+                    protocol.finish(&running.what);
                     killed += 1;
                     let log_len = fs::metadata(&log).map_or(0, |found| found.len());
                     if *site == 1 && bytes.len() == MIB {
@@ -2375,7 +2378,7 @@ mod acceptance {
                 drop(signal);
                 for (child, protocol) in children.iter_mut().zip(protocols) {
                     let status = child.wait();
-                    protocol.finish();
+                    protocol.finish(&child.what);
                     assert!(status.success(), "{}: the racer succeeds", child.what);
                 }
                 let expected = model_rows(own.iter().chain(&shared));
@@ -2787,7 +2790,7 @@ mod acceptance {
                 };
                 let protocol = running.protocol();
                 let status = running.wait();
-                protocol.finish();
+                protocol.finish(&running.what);
                 if status.code() == Some(FIT) {
                     assert_eq!(
                         rows(&root, home),
