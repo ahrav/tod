@@ -1713,13 +1713,25 @@ fn failed_guard_applies_nothing(store: &dyn RecordStore, mint: &mut Mint) {
 }
 
 fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
+    let mut fixtures: Vec<(RecordKind, Record, Record)> = RecordKind::ALL
+        .into_iter()
+        .map(|kind| (kind, mint.record(kind, false), mint.record(kind, true)))
+        .collect();
+    let mut short = mint.record(RecordKind::SourceCursor, true);
+    let Record::SourceCursor(cursor) = &mut short else {
+        unreachable!("the mint builds a cursor for the cursor kind");
+    };
+    let failure = PortError::new(PortErrorKind::Refused, "conformance");
+    let failed_at = Timestamp::from_millis(u64::MAX - 1);
+    cursor.last_failure = Some(IntakeFailure::new(failed_at, failure));
+    let long = mint.record(RecordKind::SourceCursor, true);
+    fixtures.push((RecordKind::SourceCursor, short, long));
     let mut pairs: Vec<(RecordKind, Record, Record)> = Vec::new();
-    for kind in RecordKind::ALL {
-        let (plain, full) = (mint.record(kind, false), mint.record(kind, true));
-        let (higher, lower) = if plain.key() > full.key() {
-            (plain, full)
+    for (kind, first, second) in fixtures {
+        let (higher, lower) = if first.key() > second.key() {
+            (first, second)
         } else {
-            (full, plain)
+            (second, first)
         };
         pairs.push((kind, higher, lower));
     }
@@ -1941,22 +1953,29 @@ fn cursors_keep_each_failure_kind(store: &dyn RecordStore, mint: &mut Mint) {
     .map(|kind| Mint::failure(listed(kind)));
     let short = PortError::new(PortErrorKind::Refused, "conformance");
     let short = IntakeFailure::new(Timestamp::from_millis(u64::MAX - 1), short);
+    let failures: Vec<IntakeFailure> = failures.into_iter().chain([short]).collect();
+    let fixture = |mint: &mut Mint, failure: &IntakeFailure| {
+        let mut record = mint.record(RecordKind::SourceCursor, true);
+        let Record::SourceCursor(cursor) = &mut record else {
+            unreachable!("the mint builds a cursor for the cursor kind");
+        };
+        cursor.last_failure = Some(failure.clone());
+        let rule = format!(
+            "a cursor keeps a failure of {:?} with its whole detail of {} bytes",
+            failure.reason().kind(),
+            failure.reason().detail().len()
+        );
+        (record, rule)
+    };
+    for failure in &failures {
+        let (record, rule) = fixture(mint, failure);
+        put_new(store, &record);
+        holds(store, &record, 1, &rule);
+        scans(store, &record, 1, &rule);
+    }
     let cursors: Vec<(Record, String)> = failures
-        .into_iter()
-        .chain([short])
-        .map(|failure| {
-            let mut record = mint.record(RecordKind::SourceCursor, true);
-            let Record::SourceCursor(cursor) = &mut record else {
-                unreachable!("the mint builds a cursor for the cursor kind");
-            };
-            let rule = format!(
-                "a cursor keeps a failure of {:?} with its whole detail of {} bytes",
-                failure.reason().kind(),
-                failure.reason().detail().len()
-            );
-            cursor.last_failure = Some(failure);
-            (record, rule)
-        })
+        .iter()
+        .map(|failure| fixture(mint, failure))
         .collect();
     let rule = "cursors with a failure of each kind land in one commit";
     lands(
