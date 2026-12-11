@@ -16,7 +16,9 @@ use crate::records::{CorrelationId, TaskId, Timestamp};
 /// accepted work stays free, and work an earlier call accepted, or may have accepted, stays as it was. After
 /// `OutcomeUnknown` the work may or may not stand accepted, so a successful retry under the same id may answer
 /// either. The rule holds within one adapter's acceptance history; a caller that lost that history, by moving
-/// to a fresh backend, keeps the outcome unknown.
+/// to a fresh backend, keeps the outcome unknown. The reach of that history, one adapter value or one backend,
+/// is open, and each in-memory adapter value keeps its own; the runner's ticket of the kernel's runtime package,
+/// the first real adapter of a submit port, states it.
 ///
 /// A submission returns once the work is accepted and reports no completion: the completion arrives later as an
 /// intake event that carries the same correlation id. The in-memory adapters model acceptance and the repeat
@@ -61,6 +63,9 @@ pub(crate) fn accept(
 /// The suite panics at the first broken rule. `tasks` are two distinct tasks the runner accepts a run for. It
 /// submits only under correlation ids it mints from `run`, so a caller over a shared runner passes a fresh `run`
 /// for each call.
+/// It checks `New` and `Duplicate` on calls that answer `Ok`, made in sequence. It leaves unchecked what a failed
+/// call leaves, a retry after `OutcomeUnknown`, and that a `Duplicate` starts nothing. It leaves accepted the
+/// first submission under each of the three ids the shared check mints.
 pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
     submits_once(
         &|correlation, task| runner.submit(correlation, task),

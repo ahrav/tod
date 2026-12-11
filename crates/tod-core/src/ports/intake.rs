@@ -1,3 +1,5 @@
+//! `Intake` reads each source's deliveries after a position and acknowledges them through a position, with its
+//! in-memory adapter and its conformance suite.
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -13,16 +15,20 @@ pub const COMMIT_BOUND: usize = 30;
 pub trait Intake: Send + Sync {
     /// `read` returns up to `max` deliveries of `source` after the greater of `after` and the acknowledged
     /// position, in push order, and consumes nothing. The caller passes as `after` either [`Position::START`] or a
-    /// position that a read of the same `source` returned.
+    /// position that a read of the same `source` returned. A batch may hold fewer than `max` deliveries, and it
+    /// holds at least one where one is pending past that start and `max` is above zero.
     ///
     /// # Errors
     ///
-    /// [`PortErrorKind::Refused`] means `after` lies past every position the source has reached, and the read
-    /// changed nothing.
+    /// A failed read changes nothing: the source keeps its deliveries and its acknowledged position.
+    /// [`PortErrorKind::Unavailable`] means the source was not read. An adapter may answer
+    /// [`PortErrorKind::Refused`] to an `after` that lies past both the source's last delivery and its
+    /// acknowledged position.
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError>;
 
     /// `ack` advances the acknowledged position of `source` to `through` when `through` exceeds it. Later reads
-    /// of `source` return only deliveries beyond its acknowledged position.
+    /// of `source` return only deliveries beyond its acknowledged position. The caller commits every delivery
+    /// through `through` before it acknowledges that position.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError>;
 }
 
@@ -163,6 +169,7 @@ pub struct InMemoryIntake {
 }
 
 impl InMemoryIntake {
+    /// An intake with no source's log, so every source reads as empty at `Position::START`.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

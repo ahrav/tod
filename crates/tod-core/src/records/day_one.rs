@@ -20,7 +20,8 @@ use super::{
 ///
 /// `parent` is the delegator's scope and is `None` for a root scope. `authority` is what this scope grants; a
 /// task's effective authority is the intersection of the grants from its scope to the root. `budget` holds the
-/// spend cap. A scope's own `scope`
+/// spend cap. `goal_version` is the version of the scope's goal and authority; it starts at
+/// `GoalVersion::INITIAL` and rises by one with each revocation. A scope's own `scope`
 /// field equals its `id` (see [`Scope::is_well_formed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
@@ -39,7 +40,8 @@ pub struct Scope {
 ///
 /// `delivery_id` is the source and the source's own key, by which a redelivery is recognized. `subjects` are
 /// the subjects the event concerns. `payload_hash` is the hash of the delivered bytes. `task` is the task the
-/// event is bound to, and `correlation_id` the wait correlation the event completes, where it carries one.
+/// event is bound to. `correlation_id` is the correlation id the arrival names, where it names one: the id of the
+/// wait the event can complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub id: EventId,
@@ -80,8 +82,9 @@ pub struct Task {
 /// A wait: a task's registered expectation of a completion event.
 ///
 /// `correlation_id` identifies the wait and is the value a completion event carries. `task` is the waiting
-/// task. `deadline` is the earliest store time at which a timeout may settle the wait while it is still open; a
-/// wait that completed before the deadline stays completed. `cancel_rule` says when the wait is cancelled.
+/// task. `deadline` is the earliest store time at which a timeout may settle the wait while it is still open. A
+/// wait settles once, and its first settlement stands, whether a completion, a timeout or a cancel.
+/// `cancel_rule` says when the wait is cancelled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wait {
     pub correlation_id: CorrelationId,
@@ -171,7 +174,7 @@ pub struct Link {
 /// A claim: a statement about a subject, made by the run `origin_run`.
 ///
 /// `evidence` holds the references the claim rests on. `untrusted_origin` is `true` for a claim drawn from
-/// untrusted input. `state` starts at `Claimed`; a claim certifies nothing until it is verified.
+/// untrusted input. `state` starts at `Claimed`: stated and not yet checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
     pub id: ClaimId,
@@ -188,8 +191,8 @@ pub struct Claim {
 }
 
 impl Scope {
-    /// Builds a root scope: `parent` is `None` and `scope` is `id`. A delegated scope is built the same way and
-    /// then given its `parent`.
+    /// Builds a root scope: `parent` is `None`, `scope` is `id` and `goal_version` is `GoalVersion::INITIAL`. A
+    /// delegated scope is built the same way and then given its `parent`.
     #[must_use]
     pub fn new(
         id: ScopeId,

@@ -15,7 +15,9 @@ pub trait Memory: Send + Sync {
     /// `remember` keeps `claim`, replacing a claim of the same id kept before.
     fn remember(&self, claim: &Claim) -> Result<(), PortError>;
 
-    /// `recall` gives the kept claims about `subject` whose compartment is `compartment`.
+    /// `recall` gives the kept claims about `subject` whose compartment is `compartment`. A recall made after
+    /// `remember` answers `Ok` gives the new claim and no longer the claim it replaced, in the compartment the
+    /// replaced claim stood in too.
     /// An adapter that cannot give the whole set of matching claims refuses with a `PortError` and gives no part of it.
     fn recall(
         &self,

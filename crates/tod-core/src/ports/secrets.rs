@@ -57,7 +57,10 @@ impl Secrets for InMemorySecrets {
 }
 
 /// The suite panics at the first broken rule. The caller has set `secret` under `name` in `scope`; `unset` is a
-/// name that `scope` holds no secret under, and `other` is a scope that holds no secret under `name`.
+/// name that `scope` holds no secret under, and `other` is a scope that holds no secret under `name`. One call
+/// reads one set name, so a caller runs the suite for two names set in one scope, as the in-memory case does. A
+/// suite call that reads two set names needs a further parameter and is left to the first real secrets
+/// adapter's ticket.
 pub fn conformance(
     secrets: &dyn Secrets,
     scope: ScopeId,

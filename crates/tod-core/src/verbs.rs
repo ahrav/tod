@@ -9,7 +9,8 @@ use crate::records::{
 /// The length of a lease, in milliseconds of the record store's clock.
 pub const LEASE_TERM_MS: u64 = 30_000;
 
-/// `NOTE_CHAIN_DEPTH` limits citations per path from the requested note.
+/// The most citations a `read` follows along one chain from the note it reads; `read` denies a read that meets a
+/// longer chain.
 pub const NOTE_CHAIN_DEPTH: usize = 8;
 
 /// The lease a claim grants on `task`, under fencing token `token`, until store time `expires_at`.
@@ -97,11 +98,16 @@ pub enum Settlement {
     Timeout,
 }
 
+/// What `settle_wait` did with a settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SettleOutcome {
+    /// The call stored the wait's first settlement.
     Settled,
+    /// An earlier settlement stood, and the call changed nothing; the variant carries the state that settlement
+    /// stored, which is never `Open`.
     AlreadySettled(WaitState),
+    /// No wait is registered under the correlation id, and the call changed nothing.
     NotRegistered,
 }
 
@@ -162,6 +168,10 @@ impl Question {
     }
 }
 
+/// What `intake_health` answers for a source: its `state`, the cursor's `position`, `checked_at` and
+/// `last_failure`, the count of the source's `pending` events, and `oldest_pending_at`, the oldest stored
+/// `created_at` among them. `checked_at`, the failure's time and `oldest_pending_at` are readings of the record
+/// store's clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntakeHealth {
     pub state: HealthState,

@@ -146,6 +146,7 @@ pub struct Versioned {
 }
 
 impl Versioned {
+    /// `record` with the store version `version`.
     #[must_use]
     pub const fn new(record: Record, version: u64) -> Self {
         Self { record, version }
@@ -235,6 +236,7 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// A transaction with no guard and no put.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

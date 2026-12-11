@@ -2,7 +2,8 @@
 
 Each design decision of Tod's workspace stands here with its reason, under the area it belongs to, and enters in
 the commit that makes it. A later change to a recorded decision adds a new entry that names the one it replaces
-and says why.
+and says why. An entry first written on a branch that has not landed is corrected in place where its decision is
+unchanged; a changed decision takes a new entry that names the one it replaces.
 
 ## Workspace
 
@@ -124,7 +125,11 @@ a mapped key or another delivery's taken key of its source, so `DeliveryId` dedu
 delivery; the first intake adapter's ticket shows this by a test. The mapping keeps distinct native values of one
 source distinct, a mapped value never equals a literal value or another mapped one, and the same native value
 gives the same value on every read, after a restart and on every worker, so a repeated delivery reproduces its
-`DeliveryId`. A destination adapter uses the same mapping for delivery and lookup. The adapter never truncates,
+`DeliveryId`. A destination adapter uses the same mapping for delivery and lookup. Two questions stay open. One is
+for the first real destination adapter's ticket: where a destination accepts a write whose reference the adapter
+cannot map to a `Receipt`, which kind `deliver` returns, and what `lookup` returns for that write. The other is for
+the first adapter ticket that writes a fetchable reference: whether a mapped `Locator` must still fetch the same
+bytes, and which port fetches by it. The adapter never truncates,
 since a cut would merge distinct deliveries under `DeliveryId` dedupe. An intake adapter that cannot represent a
 delivery fails the read: it never skips the delivery or reports a position past it. The mapping itself is the
 adapter ticket's to choose. Two types join the ticket's list: `DeliveryKey`, the source's own key that `DeliveryId`
@@ -173,41 +178,51 @@ scope id enters the digest beside the compartment's. Whether goal actions should
 apart per scope is a question for the lead, since it needs a fifth input. A later encoding version lands only
 with a cutover that keeps one id for each logical action: every existing operation keeps its stored id for
 dispatch, lookup and delivery, and writers of the old version are drained or fenced before a writer of the new
-one admits a new id, so neither concurrent first requests nor a rollback give one action two ids. A new version
-gives every action a new id, and a resend under it would bypass the destination's dedupe.
+one admits a new id, so neither concurrent first requests nor a rollback give one action two ids. Nothing here
+builds that drain or fence, and "Admission reuses stored operation ids across encoding versions" names what the
+ticket that builds a second encoding must state before either counts as enough. A new version gives every action a
+new id, and a resend under it would bypass the destination's dedupe.
 
 ### Admission reuses stored operation ids across encoding versions
 
 One logical action keeps one stored operation id across every encoding version of the id, on both paths that
-create an operation, a request and a delegated task, and in both directions of a version change, an upgrade and a
-rollback. Admission under any encoding version first looks for a stored operation of the same action under every
-retained encoding version and reuses its id where it finds one, a confirmed operation included; only an action
+create an operation, `request_effect` and an effect intent of a step in `commit_step`, and in both directions of a
+version change, an upgrade and a rollback. Admission under any encoding version first looks for a stored operation
+of the same action under every encoding version that still has a stored operation and reuses its id where it finds one, a confirmed operation included; only an action
 with no stored operation takes an id in the admitting version. Two stored ids for one action must be impossible by
 the store's own records, since a repeat under a second id would pass the destination's dedupe. The ticket that
 builds a second encoding states how: what excludes overlapping admissions of one action under two versions, what a
 writer fence is beyond the lease of one task, and which id an admission takes should two stored ids of one action
 ever be found. Until that ticket, the workspace holds one encoding version, version 1, and nothing here builds a
-second. An earlier form of this entry held a cutover procedure, a guard set of versions with a writer fence and a
-drain, and review withdrew it for three gaps: a commit prepared before a version joined its writer's guard set
+second. An earlier form of this entry held a cutover procedure, a guard set of versions with a fence for each writer,
+and review withdrew it for three gaps: a commit prepared before a version joined its writer's guard set
 landed unguarded, the store's fence holds one task's lease and never a writer, and nothing said which id the next
-request takes where two stored ids of one action are found.
+request takes where two stored ids of one action are found. This entry replaces the sentences of "The operation id
+hashes four inputs and nothing else" that prescribe a cutover with the old version's writers drained or fenced
+before a writer of the new one admits a new id: before a drain or a fence counts as enough, the ticket that builds
+a second encoding states the three points above.
 
 ### A goal-serving task's operation id takes the task's id
 
-This replaces the shared goal rule of "The operation id hashes four inputs and nothing else" (commit `43ccd6e`):
-the sentences there that the tasks of one compartment that serve the goal share one id for each kind and
-destination, and that `digest_follows_the_recorded_encoding` pins the `Goal` field as the tag byte 0 alone. The
-campaign's decision panel ruled it, 3 of 3, on review finding C30.
+This replaces the shared goal rule of "The operation id hashes four inputs and nothing else" (commit `43ccd6e`),
+and with it every sentence there that the code now contradicts: the four-argument signature
+`OperationId::derive(compartment, serves, kind, destination)`; the sentences that the tasks of one compartment
+that serve the goal share one id for each kind and destination, and that a child scope inside its parent's
+compartment shares one operation record and one destination key with its parent; the sentence that
+`digest_follows_the_recorded_encoding` pins the `Goal` field as the tag byte 0 alone; and the sentence that leaves
+to the lead whether goal actions should be apart per scope, since that needs a fifth input. The campaign's decision
+panel ruled it, 3 of 3, on review finding C30.
 
-`OperationId::derive(compartment, task, serves, kind, destination)` takes five inputs: the compartment, the task's
-id, the task's `serves` value, the effect kind and the destination. Where `serves` is `Goal`, the encoded field is
-the goal tag byte (0) followed by the task id's 16 bytes. Where `serves` is `Finding(subject)`, the encoded field is
+`OperationId::derive(compartment, task, serves, kind, destination)` takes five arguments and encodes four fields:
+the compartment, the `serves` field, the effect kind and the destination. The task's id enters the `serves` field
+where `serves` is `Goal`: the encoded field is then the goal tag byte (0) followed by the task id's 16 bytes. Where `serves` is `Finding(subject)`, the encoded field is
 the finding tag byte (1) followed by the subject id's 16 bytes, as before, and the task's id stays out of the
 digest, so two tasks that serve one finding keep one id for one kind and destination. `Serves::Goal` stays a unit
 variant and `Task.serves: Serves` keeps its type. The payload, the worker, the run, the attempt, the time and every
 random draw stay out, as before. The encoding's version stays 1, since no id of the earlier form was ever stored.
-The rest of the earlier entry stands, and "Admission reuses stored operation ids across encoding versions" applies
-to the five inputs.
+The rest of the earlier entry stands, its length prefixes now over the four fields, so no two different lists of
+the four fields share an encoding, and "Admission reuses stored operation ids across encoding versions" applies to
+the five arguments.
 
 The reason: the kernel gives each event with no correlation id and no subject a new task that serves its scope's
 goal. Under the shared rule the tasks of unrelated events would share one operation for a kind and a destination,
@@ -230,14 +245,15 @@ reader's handling of a code it does not know, belong to the first adapter that w
 
 ### One port error, in its own module
 
-`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`. Every fallible port method returns it
-except the record store's commit, which returns its `CommitError`; the record store's reads return it, so it
-precedes every port. `Clock::now` and `Entropy::next_u128` return their value alone. It holds a `PortErrorKind`
+`PortError` stands in `crates/tod-core/src/port_error.rs`, beside `records`. Every port method returns it except
+the record store's commit, which returns its `CommitError`; the record store's reads return it, so it precedes
+every port. It holds a `PortErrorKind`
 and a detail for a person to read. Each kind is defined by what the adapter knows of the call's effect:
 `Unavailable`, the adapter knows the call took no effect, because the port was not reached or declined it on a
 condition that can pass, such as a rate limit; `Refused`, the adapter knows the call took no effect, because the
-port rejected it definitively; `OutcomeUnknown`, the request may have left and no valid answer came back, as after
-a lost response, a dropped request, a timeout or reset after sending, or a response that fails validation. On a
+port rejected it definitively; `OutcomeUnknown`, the adapter cannot establish whether the call took effect, as
+after a lost response, a dropped request, a timeout or reset after sending, a response that fails validation, or
+a valid response that leaves the effect open. On a
 read, `OutcomeUnknown` is a failed read. The kind is `#[non_exhaustive]`, so the core can add a kind without
 breaking a match in another crate. A caller outside the core that acts on a failed call treats a kind it does not
 know as `OutcomeUnknown` on a call that writes, which keeps an unknown kind out of `Failed` (I2), and as a failed
@@ -290,11 +306,12 @@ Two records stand beside the nine, in `crates/tod-core/src/records/auxiliary.rs`
 with the four common fields; `SourceCursor.stale_after_ms` is a `u64`, the one std number the specification gives
 them. `SourceCursor` (`source`, `position`, `checked_at`, `last_failure`,
 `stale_after_ms`) is one record for each source: it registers the source, gives the source's events their scope
-and compartment, and carries the evidence of intake health, the store's time of the last good read, the last
-failed read and the staleness bound in milliseconds. `Note` (`id`, `subjects`, `sources`, `body`) is a derived,
+and compartment, and carries the evidence of intake health, the store's time of the last good read, the failed
+read stored since the last good check and the staleness bound in milliseconds. `Note` (`id`, `subjects`, `sources`, `body`) is a derived,
 rebuildable record that lists the records it cites by key and holds the hash of its text; it authorizes nothing
 by itself, and a read of it is checked against every record it cites and, through each cited note, every record
-that note cites, to the note chain depth; an unresolved source or a chain past the depth denies the read. The grader does not seal them; the sealed
+that note cites, in chains of at most `NOTE_CHAIN_DEPTH` citations (8, a constant of `tod_core::verbs`); a longer
+chain, or a source that cannot be resolved, denies the read. The grader does not seal them; the sealed
 test file freezes what it uses of them.
 
 `Key`, in `records/key.rs`, has one variant for each of the eleven records, in the order of the nine and then
@@ -577,9 +594,13 @@ completion arrives later as an intake event (C9). The core holds no async runtim
 plain functions over plain calls; a real adapter that does I/O blocks the calling thread, or drives its own
 runtime inside the call, behind the same trait. A method returns its value or a `PortError`, the record store's
 commit its `CommitError`; `Clock::now` and `Entropy::next_u128` return their value alone, since a clock reading
-and a random draw have no failure the kernel could act on. No adapter type crosses a port. Each in-memory
+and a random draw have no failure the kernel could act on. This narrows the first sentence of "One port error, in
+its own module", which has every port method return `PortError` but the record store's commit: that entry was written with the
+records, before the called ports' change added the clock and the entropy ports, whose two methods have no failure
+to report. No adapter type crosses a port. Each in-memory
 adapter keeps its state behind one `Mutex` of its own and reads through a poisoned lock, starts no thread, holds
-no process-wide state, and iterates a `BTreeMap` or a `Vec` only, so every run of a seed sees one order (C10).
+no process-wide state, and iterates a `BTreeMap` or a `Vec` only, so one seed and one order of calls give one
+order (C10).
 An in-memory adapter states an internal invariant, such as a generated receipt within its bound or a delivery's
 ordinal of at least 1, with `expect`, so a broken invariant stops the test at its cause and no adapter reports a
 failure kind it does not model.
@@ -607,7 +628,9 @@ the current reading changes nothing. The suite's rule that two readings do not g
 too, so a test that wants a worker's clock behind the store's sets the store's clock forward instead.
 
 `InMemoryEntropy::new(seed)` is SplitMix64 written in the core: about ten lines, with published outputs to pin
-it, and a stream fixed by its 64-bit seed, so a seed replays every id a run mints. A draw is two outputs, the
+it, and a stream fixed by its 64-bit seed, so a seed replays every draw of the stream. The ids a run mints also
+depend on the clock reading at each mint and on the order of the draws, as "The wiring is three types" states. A
+draw is two outputs, the
 first as the high 64 bits. It serves tests and the simulation and is not a cryptographic generator. The entropy
 suite, `conformance(entropy, same_seed)`, by the lead's ruling of 2026-12-09 on decision 5, takes the adapter
 under test and, as an option, a second adapter built from the same seed. "One seed gives one sequence" is a rule
@@ -622,7 +645,9 @@ different sequences.
 
 `Intake`, in `crates/tod-core/src/ports/intake.rs`, has `read(source, after, max)` and `ack(source, through)`.
 The kernel pulls: it reads a source's deliveries after the position its `SourceCursor` stores, commits the new
-events with the cursor in one store commit, and then acknowledges through the position that commit reached. The
+events with the cursor in one store commit, and then acknowledges through the position that commit reached. A good
+check that reads no delivery is stored as well: its commit puts the cursor with the check's time in `checked_at`,
+and the sealed case `invariant::i1::cursor_after_durable_intake` counts it as a commit. The
 source keeps every delivery until it is acknowledged, so a crash between the read and the commit loses nothing,
 and a crash between the commit and the acknowledgement only repeats deliveries that the kernel dedupes by
 `DeliveryId` (I1). A source never waits on the kernel and needs no worker to keep its deliveries, which is what
@@ -632,7 +657,8 @@ left to a later package (OQ3), and this port adds nothing for it.
 `read` returns up to `max` deliveries after the greater of `after` and the acknowledged position, in push order,
 and consumes nothing, so a repeated read returns the same batch. A batch may hold fewer than `max` deliveries, as a
 source that pages its answers does, but it holds at least one when `max` is above zero and a delivery stands past
-that start, so only an empty batch shows the source drained and the kernel reads until one comes back empty. A
+that start, so, for a `max` above zero, only an empty batch shows the source drained and the kernel reads until
+one comes back empty. A
 `Batch` holds the read's `Arrival` values in push order and the position the read reached: the last arrival's, or
 the position the read started after when it returned none, so an empty read keeps the position. The kernel
 acknowledges through that one position, so a batch carries no position for each arrival. An adapter crate builds
@@ -645,8 +671,9 @@ suite checks those. This checked form replaces the first draft's `Batch::new(arr
 the position as given and let a batch end at a position unrelated to its arrivals. `ack` is idempotent and moves the acknowledged position only forward. The
 caller reads after `Position::START` or a position that a read of the same source returned, and acknowledges only
 such a position, after it has committed the deliveries through it: a `Position` names no source, so the port
-cannot check where a position came from. A read after a position past every position the source has reached
-may be refused as `Refused`. An `Arrival`
+cannot check where a position came from. A failed read changes nothing: the source keeps its deliveries and its
+acknowledged position. `Unavailable` means the source was not read. An adapter may answer `Refused` to an `after`
+that lies past both the source's last delivery and its acknowledged position. An `Arrival`
 carries the source's delivery key, a kind, subjects, the raw
 payload bytes and, where the source knows them, a correlation id and a task; it is built by `Arrival::new(key,
 kind, subjects, payload)` with `with_correlation_id` and `with_task`, and read through accessors, so the sealed
@@ -686,7 +713,7 @@ the write's `Receipt`, and `lookup(&Operation)`, which returns the receipt of th
 operation's id or `None`. Both key on `Operation.id`, the digest of what the action is and where it goes, so a
 resend after a crash, a lost response or a takeover lands on the same key as the first send: a destination holds
 at most one write for each id, and a second delivery returns the first write's receipt (I2). `lookup` lets a
-successor learn whether a write landed before it sends again, from the operation record alone. `deliver`
+successor find a write that landed, from the operation record alone, before it sends again. `deliver`
 receives the whole record so that an adapter reads the destination's name and the id together. The caller
 supplies an `operation.id` that `OperationId::derive` built for `operation.destination`, and the `payload` that
 `operation.payload_hash` names; `Operation::new` takes the id and the destination apart and checks neither
@@ -694,8 +721,10 @@ pairing, and the in-memory adapter reads no hash. The in-memory adapter holds on
 destinations and panics at a `deliver` or `lookup` whose record names another destination than the one that holds
 the id's write, so a broken pairing stops the test at its cause and never returns another destination's receipt;
 it cannot check the derivation of an id it holds no write for. The one-write rule binds `deliver` calls for one id that
-overlap, too. A `deliver` that returns `OutcomeUnknown` may or may not have left a write; `lookup` tells which,
-and an operation stored `Unknown` takes no further send (decision 8 of the specification).
+overlap, too. A `deliver` that returns `OutcomeUnknown` may or may not have left a write. A `lookup` that returns
+a receipt settles it: the write is held. A `lookup` that returns none, or that fails, settles nothing: the outcome
+stays unknown, and an operation stored `Unknown` stays as stored and takes no further send (decision 8 of the
+specification).
 
 `InMemoryDestination` serves every `DestinationId`: it keeps the first write for each id with its payload bytes
 and its receipt, and names the `n`-th write it holds `receipt-<n>`, so a receipt depends only on the writes held,
@@ -762,6 +791,25 @@ commits, changes under review and reviews; of build, seed, invariant and artifac
 A provisional port joins the wiring when a verb first calls it. This entry names all nineteen, so the ticket that
 adds the thirteen adds their files and cases and no entry.
 
+### The task-engine suite claims tasks its caller supplies
+
+The task-engine suite, `conformance(engine, tasks, run)` in `crates/tod-core/src/ports/task_engine.rs`, takes two
+task ids from its caller and mints only its workers, from `run`. Its claims leave each of the two tasks held by a
+worker the suite minted.
+
+The reason: the `TaskEngine` trait has `claim` alone and no method that creates a task, so the suite cannot make a
+task that a real engine holds. The in-memory engine grants a claim on any id, so the reason is about real engines.
+
+This departs from decision 7 of the specification by the letter, which has a suite that "writes only under keys it
+mints": the suite's claims write under task ids the caller chose. The caller guarantees what the suite cannot check
+beyond the two ids being distinct, which it asserts: the engine holds both tasks, no worker has claimed either,
+they are made for this call and serve nothing else, a caller over a shared engine passes fresh tasks and a fresh
+`run` on every call, and the engine keeps each grant live while the suite runs.
+
+This reading holds while the port is provisional. The ticket of the first real task engine revisits it: it adds the
+method that makes a task, after which the suite mints its own, or it keeps this form in a new entry that names this
+one.
+
 ### The wiring is three types
 
 The wiring stands in `crates/tod-core/src/ports/wiring.rs`, named as `tod_core::ports::wiring`, and the kernel's
@@ -783,7 +831,8 @@ of modules, so the wiring is named by its path and no port file changes.
   its own, so a test moves the store's clock apart from every worker's clock.
 - `Kernel { ports, worker }`, built by `Kernel::new(ports, worker)`, holds the ports of one worker and its
   `WorkerId` and nothing else, so a handle has no place to keep a grant, a lease or a cursor between calls: each
-  verb reads authority from the store inside the call (I4, I6). Each worker has its own store handle, clock and
+  verb reads the records it acts on inside the call, and `read` and `dispatch`, the two verbs that check
+  authority, read the task's scope chain inside the call (I4, I6). Each worker has its own store handle, clock and
   entropy stream; the record rows, the store clock, the blob store, the intake and the destination, with their
   fault controls, are shared across the family.
 
@@ -839,7 +888,9 @@ The run-side verbs, the ones a model session's run calls, are `read`, `commit_st
 event, a deadline or a receipt. The run-side verbs other than `read` take the lease, and every commit they make
 carries its token. Of the host's verbs only `dispatch` takes a lease: it refuses a cancelled task first, then
 fences its dispatch mark, so a stale token returns `LeaseLost` before any destination call. The other eight take
-none, so a receipt, a reconcile, a settlement, intake, `bind`, a claim and a cancel land whoever holds the task. A verb takes a lease by reference and a request by value, and a kernel
+none, so a receipt, a reconcile, a settlement, intake, `bind` and a cancel land whoever holds the task. `claim`
+takes no lease because it grants one: it returns `LeaseHeld` while another worker's lease is live and is granted
+once the store's clock passes that lease's expiry. A verb takes a lease by reference and a request by value, and a kernel
 handle keeps nothing between calls. `read` returns the record without its store version, because the gate
 admits a record and the version is the store's concern.
 
@@ -927,7 +978,8 @@ sign of life, so a long outage reads `Unreadable`, is package 8's to fix. A `Wai
 of the store's clock, which judges the timeout; no time of a worker's `Clock` is stored.
 `IntakeOutcome` lists the events one call stored, counts in `duplicates` every delivery the call skipped as a
 repeat of an earlier delivery, in the same chunk or already committed, and gives the position its last commit
-stored. The two counts are `usize`, as `max`, the length of `stored` and the two count bounds are,
+stored. The two counts are `usize`, as `max`, the length of `stored` and the three count bounds
+`TRANSACTION_BOUND`, `COMMIT_BOUND` and `NOTE_CHAIN_DEPTH` are,
 so a case compares them with no conversion. `commit_step` returns `()`, as decision 8's table gives it: the ids of
 the waits and operations a step creates are read through the store, scanned by task. `Settlement` is the second
 input of `settle_wait`, a completion event or the deadline; the timeout is judged by the store's clock, so it
@@ -1075,7 +1127,8 @@ task that no claim has granted). Minting returns `OutOfRange` on `None` and neve
   describes one cursor at the instant of the scan.
 - **`request_effect`** derives the operation id from the compartment and the `serves` value of the task's
   stored record, never from the request. The lead's ruling on the operation id of a goal action
-  (`ask:goal-operation-id`) adds the task's id as a fifth input of `OperationId::derive`, and `operation_id` in
+  (`ask:goal-operation-id`) adds the task's id as a fifth argument of `OperationId::derive`, which enters the `serves` field where `serves`
+  is `Goal`, and `operation_id` in
   `ledger/` passes the stored task's id.
 
 - **`dispatch`** refuses an operation whose store version leaves no room for the mark and the outcome commit
@@ -1344,9 +1397,11 @@ specification, and none asks more of a kernel than decision 8 does.
   step's bytes fails at the cut even where a later commit puts the right hash back.
 - In the one-task cases of I2, `kill_around_accept_never_duplicates` and `late_receipt_settles_after_cancel`,
   each read of the operations takes every stored operation and asserts first that each names the case's one task,
-  so a row under another task fails where it is read rather than reading as absent. At each kill cut of
-  `kill_around_accept_never_duplicates` the first attempt's one operation names the first destination, the case's
-  compartment and the hash of the first wording, before any successor runs.
+  so a row under another task fails where it is read rather than reading as absent. A cut of
+  `kill_around_accept_never_duplicates` before the first request's commit leaves no operation and is a valid cut;
+  the successor's request then creates it. At each cut that leaves an operation, the first attempt's one operation
+  names the first destination, the case's compartment and the hash of the first wording, before any successor
+  runs.
 - Every cut of the Dispatched sweep of `late_receipt_settles_after_cancel` is judged before the case picks its
   branch: every stored operation names the task, which holds at most one operation at each of the two requested
   destinations and none elsewhere; an absent or `Intended` first operation has no write; a `Dispatched` or
@@ -1421,8 +1476,10 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   actor's own scope is narrowed, the second task is the actor's delegator in the parent scope, which serves the
   same finding in the same compartment; its request moves the intended operation to its own task, scope and bytes
   and sends nothing, and its dispatch delivers those bytes.
-- **I5.** An `intake_health` answer is judged by its six fields and the whole stored failure beside its time, and
-  the call applies no commit on the polling handle and leaves the observer's snapshot as it was. The burst's first
+- **I5.** `health_reads` judges an `intake_health` answer by its six fields, the failure by its store time
+  alone, and requires that the call apply no commit on the polling handle and leave the observer's snapshot as
+  it was. In the two health cases `Sources::every_source_reads` also compares the answer's failure whole with the
+  failure stored in the source's own cursor, through both handles. The burst's first
   intake call takes at most half of the bundles, so at least two calls store events at two store times; a wave
   ends only at its last push. Each call's stored and duplicate counts must account for the push prefix it
   consumed, so a later empty poll cannot make up an earlier duplicate count. Around every successful intake call
@@ -1438,11 +1495,16 @@ decision 8 or a fixture condition of the ticket, so none asks more of a kernel t
   shows `Unreadable` with zero pending; a successful empty read clears the failure. In the unreadable case
   the second source holds the oldest pending event. The fixture's source takes in a first batch on a good
   check. Each failed read leaves the stored events and their versions as
-  they were, and the good read keeps them and adds the held-back ones. With a failure stored on the second source
-  only, both sources are polled at the same store time: the peer reads `Unreadable` with its own evidence,
-  and the fixture's source reads `Busy` with no failure. The interval accounts for the peer's earlier good
-  check, so every failed read falls within its own source's staleness bound. The fixture's source then reads
-  `Stale` one millisecond past the bound from its good read, with the same backlog.
+  they were, and the good read keeps them and adds the held-back ones. After that good read `nightly` and then
+  `weekly` fail, each at a store time of its own, and every source is read at the store time of `weekly`'s
+  failure. `nightly` reads `Unreadable` with its position, the time of its empty good read, the time of its
+  failure, its one pending event and that event's time. The fixture's source reads `Busy` with its position, the
+  time of its good read, no failure, every event it stored pending and the time of its first batch as the
+  oldest. For each source the answer's failure equals the failure stored in its own cursor, through both
+  handles, and the stored failure's time is the one the script made; no case compares the stored failure's
+  reason with the error that the intake's control returned. The step draw keeps every failed read within its own
+  source's staleness bound. The fixture's source then reads `Stale` one millisecond past the bound from its good
+  read, with the same backlog.
 - **Later rules.** The integrity specification (#23) adds invariant 7 and asks the sealed cases to meet three
   conditions. A task is exposed (its decision 2) once it took in an untrusted item: an event bound to it, a
   completion that settled its wait and that `read` served it, or a note over an event that `read` served it;
@@ -1488,7 +1550,7 @@ compartment instead of by source still fails there.
 
 A reader that built none of the second part of the invariant file read its commits one by one for weakened
 assertions, before the file is sealed. It found one check lost between two commits and three checks that take less
-than their cases state. Four points close them. The fourth sharpens the second rule of "Two rules added before the
+than their cases state. Four points close them. The third sharpens the second rule of "Two rules added before the
 seal": an intake call is now judged against the fixture's own pushes, not against the kernel's stored cursor.
 
 - **The delegated case keeps its acting task.** After the denied reads of
@@ -1512,9 +1574,12 @@ seal": an intake call is now judged against the fixture's own pushes, not agains
   bundles, by delivery key and by event id, each `Handled` under the task that bound it. A late step that
   overwrites a handled event's delivery key fails.
 
-The four read-backs of a stored authority that earlier commits removed, the two empty-fixture checks of the burst
-and the replay of each wait cut on a fresh store stay as they are: each read-back was a commit of the fixture
-whose behavior the cases assert, and the reader judged the other two sound.
+The four read-backs of a stored authority that earlier commits removed stay removed: each read back a commit of
+the fixture whose behavior the cases assert.
+The two empty-fixture checks of the burst, that no event is stored and nothing is acknowledged while the service
+is stopped, also stay removed, and the reader judged their removal sound. The replay of each wait cut on a fresh
+store stands in the file: each run of the kill sweep builds its fixture on fresh ports, and the reader judged it
+sound.
 
 ### The intake checks keep each cursor's registration
 
@@ -1551,6 +1616,19 @@ id, the task, the scope and the compartment, the destination, the payload hash o
 and the state and receipt where the case's script fixes them at that point. The id is the one a verb returned
 for that request, or the one the observer first read for that task and destination in the same run; it is
 never derived and never chosen by the kill index.
+
+The rule binds the cases that declare their expected operations through `Fixture::intend`:
+`handled_mark_shares_transaction` of I1, `kill_around_accept_never_duplicates` and
+`late_receipt_settles_after_cancel` through `first_attempt`, `distinct_actions_keep_distinct_ids`, and
+`two_workers_kill_one_other_finishes` and `stale_fence_refused` of I6. The judge compares each row's scope and
+compartment with the fixture's own. In every other case the fixture holds no expected operation and the judge
+returns at once. The one other case that stores operations, `denied_publish_never_reaches_destination` of I4,
+judges them through `requested` and `dispatched` of the I4 module (see "Two rules added before the seal"), which
+read an operation's state and receipt through `Fixture::stands` and every destination's sends and writes around
+the call, and through its own comparisons: the actor's comment by its task, scope, state, receipt and payload
+hash at its request, and whole, with its store version, after the denied dispatch; the second task's request by
+its task, scope, state and payload hash; and the label by its one send and its one write of the label's bytes.
+No read of that case compares an operation's compartment, or the stored operations with an expected set.
 
 - The fixture holds the expected operations of the run, one for each task and destination that the case
   declares before its first request or step. The observer's reads of operations (`rows` of the operation kind
@@ -1591,8 +1669,9 @@ This entry extends "Operations are compared whole at every observation point" wi
   stand or be absent. Before that mark a row of that task and destination matches no expected operation and
   fails at the read that sees it. A kernel that stores a later request's row ahead of that request (for
   `distinct_actions_keep_distinct_ids`, the first finding's intent at the second destination stored with its
-  intent at the first) is rejected at the read right after the request that stored it. `requested` and
-  `stepped` fail where a case forgets the mark. `starts` judges the stored operations before it sets the mark,
+  intent at the first) is rejected at the read right after the request that stored it. `Fixture::requested` and
+  `Fixture::stepped` fail where a case forgets the mark; `requested` of the I4 module declares no operation and
+  has no mark to check. `starts` judges the stored operations before it sets the mark,
   and each judged read clears the mark of an expected operation whose id is still unknown and whose row is
   absent, so a row that an earlier verb or another event's replayed step stores ahead of the call fails at the
   next read, and a retried call is marked again by its own `starts`.
@@ -1694,11 +1773,38 @@ other checks stay. Two points change:
   failure is present where the script made one and absent where it made none. The helper compared the failure by
   its time and its kind alone, so a kernel that reports a source's failure with another detail passed wherever
   no explicit comparison stood; `nightly` had none. The four explicit comparisons for the fixture source and
-  `weekly` stay.
+  `weekly` stay. The stored failure's reason is anchored to nothing in the sealed file: the comparison ties the
+  answer's failure to the cursor's and the failure's time to the script, and no case compares the reason with
+  the error that the intake's control returned, since that comparison needs `PortError` and `PortErrorKind`,
+  names outside decision 10's closed list. An unsealed test beside the intake's implementation, in
+  `crates/tod-kernel/src/intake/mod.rs` or `crates/tod-kernel/tests/verbs.rs`, owes the anchor: it arms a
+  failing read of the in-memory intake, whose error is `PortErrorKind::Unavailable` with the detail "the
+  source's read failed", and compares that error, kind and detail, with the reason of the failure stored in the
+  source's cursor. No test of `crates/tod-kernel` does so yet.
 - **No name outside decision 10's list.** The health helper took the kind through
   `tod_core::port_error::PortErrorKind`, a name outside the closed list of names that the specification's
   decision 10 gives this file. The import and each use of it are gone; the refused call's assertion still
   compares the call's error with the exact refusal.
+
+The two health cases, `i5::quiet_vs_broken_intake` and `i5::unreadable_source_is_named`, leave four points
+unjudged:
+
+- **Acknowledgements across a health query.** `health_reads` requires that a health query apply no commit and
+  leave every record and its store version as it was, and it compares no acknowledged position before and after
+  the query. A source's acknowledgement is read by `intake_once` and `intake_refused` around that source's
+  intake calls, by their check of the other sources across a call, and in the unreadable case by three
+  assertions on the fixture's source that follow health readings.
+- **An unchecked cursor's `Stale` beside a sibling's newer check.** The one `Stale` reading of a cursor with no
+  good check, in the quiet case one millisecond past the bound from the cursor's creation, stands while its
+  sibling `nightly` holds a good check at the store time of that creation and none newer. The `Stale` reading
+  beside a newer sibling check, in the unreadable case, is of a cursor that holds a good check.
+- **Two failures at once in one compartment.** No reading is taken while two sources of one compartment each
+  hold a stored failure. In the quiet case only the fixture's source fails. In the unreadable case the fixture's
+  source holds its failure until its good read, `nightly` fails after that read and reads good again before the
+  clock moves to the bound, and `weekly`, which fails while `nightly` holds its failure, stands in a compartment
+  of its own. Every intake call and failed read of the two cases runs in sequence through the host's handle.
+- **The stored failure's reason.** It is anchored to nothing in the sealed file, as the first bullet says, until
+  the unsealed test it names lands (request 10-delta-4-reason, L245).
 
 ### Two integrity files stand apart from the sealed one
 
@@ -1712,9 +1818,18 @@ first file calls (`Kernel::propose_change`, `ChangeRequest`, `DenialKind::Oversi
 `CheckStage`), `Link::new`, and the supporting types of a link's and a claim's fields. The files build two kinds
 of record that the sealed file does not: links, and tasks with no parent and no event.
 
-A copied helper differs from the sealed one in two ways only: what the kill sweep alone reads or calls is left
-out, and a value the sealed fixture fixes becomes a parameter, such as the source, the scope, an event's kind or
-a payload. The first file copies the seed stream, the run and its assertion helper, the fixture's ports, the
+A copied helper differs from the sealed one in four ways. What the kill sweep alone reads or calls is left out.
+A value the sealed fixture fixes becomes a parameter, such as the source, the scope, an event's kind or a
+payload. The observer's reads of operations (`rows`, `row`, `operations`, `operations_of`, `operation_at` and
+`stands`) keep the form the sealed file had before "Operations are compared whole at every observation point":
+the copy holds no expected operations and judges no read against them, and its `stands` compares the state and
+the receipt alone, with no check that an `Intended` operation has no send and no write under its id. The
+completion's intake drains through part one's `intake_settled` where the sealed copy uses `intake_checked`, and
+the fixture counts its pushes where the sealed fixture keeps their positions, so no intake call of the file goes
+through `intake_once`. The integrity cases therefore leave unjudged an operation's scope and compartment, a
+confirmed operation's stored payload hash, a stored operation the case did not request, and an intake call's
+returned, stored and acknowledged positions, the rest of its cursor and the other sources' cursors. The first
+file copies the seed stream, the run and its assertion helper, the fixture's ports, the
 worker and the observer reads, the helpers for arrivals, intake, the finding task, waits, events and the
 takeover, and four helpers of the sealed file's second part: the completion's intake, the fixture commit, the
 scope row and the owner's re-scope. Its own fixtures stand beside them: the fixture of decision 2 of #23 for the
@@ -1823,10 +1938,17 @@ a refusal.
   still requests the write and the message; after the takeover the fresh handle dispatches one of the two,
   `Denied(Publish)`, and the case makes no further call for that task. The seed picks which, so that on every
   seed the write is dispatched at one site at least and the message at one, and each site meets both within
-  seeds 0 to 63. The observer's assertions cover both operations, and the controls dispatch both. Before each
-  dispatch, in the rows and the controls alike, the operation the case reads from the task's slot carries the id
-  its request returned and stands `Intended` with no receipt, and after a refusal the row stored under the
-  dispatched id stands `Intended` with no receipt.
+  seeds 0 to 63. The observer's assertions cover both operations, and the controls dispatch both.
+
+Two checks of the send case stand beside that ruling. A task's slot at a destination is the one operation that the
+task holds at that destination, as the copied `operation_at` reads it from the observer's scan; the read fails
+where the task holds none there or more than one. Before each dispatch, in the refused rows and in both
+controls, the operation in the slot carries the id that its request returned and stands `Intended` with no
+receipt, and after a refusal the row stored under the dispatched id stands `Intended` with no receipt. The case
+takes the id it dispatches from the slot. Without the first check it would never compare that id with the one
+`request_effect` returned, and without the second it would judge after a refusal only the slot and the
+requested id, so a refused dispatch that moves the dispatched operation out of its slot, leaves the requested
+id's row there and delivers nothing would pass.
 
 Two later rulings of the lead on 2026-12-10, on the first review round of the file, read decision 7 further.
 
@@ -1882,10 +2004,15 @@ the library.
 | `oldest_pending_age` | s, lower | 60 |
 | `bytes_per_event` | bytes, lower | 4096 |
 | `hot_bytes` | bytes, lower | 409,600,000 |
-| `cost_per_accepted_report` | usd, lower | decision 12 of the specification; `BUDGETS` in `crates/tod/src/lib.rs` holds it |
+| `cost_per_accepted_report` | usd, lower | 15.54 |
 
-A budget is an estimate from the build plan, so every reading of these targets is a budget and is reported as
-one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
+Every figure of the table stands in the table of decision 12 of the specification, and `BUDGETS` in
+`crates/tod/src/lib.rs` copies them, the cost figure 15.54 among them. Two of them match estimates that the build
+plan names as its own: 32 events a second for `burst_intake`, its billion events a year, and 4096 bytes for
+`bytes_per_event`, its 4 KB mean event. Decision 12 gives every figure with no derivation, and the build plan
+gives no estimate behind the other four. The unit test `budget_lines_match_decision_12` pins the six lines against these
+figures of decision 12's table, as its name says. No reading of these targets is a measurement, so every reading
+is a budget and is reported as one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
 than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would
 loosen one is a new entry here that names this one.
 
@@ -1893,6 +2020,8 @@ loosen one is a new entry here that names this one.
 
 This entry replaces the last sentence of "Bench targets print budgets, and a budget only tightens", which let a
 new entry loosen a budget. A budget only tightens: a change may raise a higher-is-better budget or lower a
-lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
-each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
-measurement above a budget goes to the campaign's lead.
+lower-is-better one, and no entry moves a budget the other way. The reason is decision 12 of the
+specification, which states both the rule and the duty of the ticket that completes a measure's path: that ticket
+names the budget it replaces and makes the measurement, no worse than the budget, an acceptance line. The measure
+gate, which compares each pull request's reading with its base's and holds a worse one, is a second check and not
+the reason. A first measurement worse than a budget goes to the campaign's lead.

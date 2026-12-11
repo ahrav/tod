@@ -16,8 +16,9 @@ pub enum PortErrorKind {
     Unavailable,
     /// The adapter knows the call took no effect: the port rejected it definitively.
     Refused,
-    /// The request may have left and no valid answer came back: a lost response, a dropped request, a timeout
-    /// or reset after sending, or a response that fails validation. On a read it is a failed read.
+    /// The call's effect is unknown to the adapter: a lost response, a dropped request, a timeout or reset after
+    /// sending, a response that fails validation, or a valid response that leaves the effect open. On a read, the
+    /// kind marks a failed read.
     OutcomeUnknown,
 }
 

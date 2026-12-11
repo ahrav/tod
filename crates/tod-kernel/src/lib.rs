@@ -48,14 +48,26 @@ impl Kernel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KernelError {
+    /// `run_tool`, `ask_person` and `propose_change` return it on every call, writing nothing.
     NotBuilt,
+    /// `read` returns `Denied(Read)` where the actor's effective read set lacks a compartment the read reaches,
+    /// a chain runs past `NOTE_CHAIN_DEPTH`, a record the read needs is absent or the scope chain is ill-formed;
+    /// `dispatch` returns
+    /// `Denied(Publish)` where the publish set of the task's effective authority lacks the destination.
     Denied(DenialKind),
     /// A finish whose task fails the named check stage.
     Unproven(CheckStage),
+    /// `commit_step`, `register_wait`, `request_effect` and `dispatch` return it where the store's fence finds
+    /// the task's token moved past the lease's.
     LeaseLost,
+    /// `claim` returns it while another worker's lease on the task is live.
     LeaseHeld,
+    /// `dispatch` returns it for a cancelled task, before the fence is consulted.
     TaskCancelled,
+    /// `dispatch` returns it on an operation already stored `Unknown`; the call wrote nothing and sent nothing.
     OutcomeUnknown,
+    /// `intake` returns it where a read of the source failed; the call stores the failure unless the cursor holds
+    /// newer evidence, and the chunks it committed before stay.
     SourceUnreadable,
     /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
     Unavailable,

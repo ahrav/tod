@@ -1,5 +1,7 @@
+//! `Entropy` gives a worker its random draws, with its in-memory adapter and its conformance suite.
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+/// A worker's source of random draws: the random bits of the ids the worker mints.
 pub trait Entropy: Send + Sync {
     /// Each call returns a new draw and advances the source past it.
     #[must_use = "a draw advances the source, so a discarded draw is lost"]
@@ -13,6 +15,7 @@ pub struct InMemoryEntropy {
 }
 
 impl InMemoryEntropy {
+    /// The stream of `seed`.
     #[must_use]
     pub const fn new(seed: u64) -> Self {
         Self {

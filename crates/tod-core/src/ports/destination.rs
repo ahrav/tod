@@ -1,3 +1,5 @@
+//! `Destination` delivers an operation's write under its operation id and looks it up, with its in-memory
+//! adapter and its conformance suite.
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
@@ -16,8 +18,10 @@ pub trait Destination: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`PortErrorKind::OutcomeUnknown`] means the write may or may not be held. After it, the caller uses
-    /// `lookup` to check whether the destination holds a write for `operation.id`.
+    /// [`PortErrorKind::OutcomeUnknown`] means the write may or may not be held. A later `lookup` that returns a
+    /// receipt settles it: the write is held. A `lookup` that returns `None`, or that fails, settles nothing: the
+    /// outcome stays unknown, and an operation stored `Unknown` stays as stored and takes no further send
+    /// (decision 8 of the specification).
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError>;
 
     /// `lookup` returns the receipt of the write held under the operation id, or `None` when the id holds none.
@@ -67,6 +71,7 @@ pub struct InMemoryDestination {
 }
 
 impl InMemoryDestination {
+    /// A destination that holds no write.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
