@@ -11,7 +11,7 @@
 
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +30,14 @@ impl Scratch {
     /// `new` makes `parent/<name>-<process id>-<nanoseconds>-<count>` with mode 0700, and panics where it exists.
     pub fn new(parent: &Path, name: &str) -> Self {
         static MADE: AtomicU64 = AtomicU64::new(0);
+        let mut parts = Path::new(name).components();
+        assert!(
+            matches!(
+                (parts.next(), parts.next()),
+                (Some(Component::Normal(_)), None)
+            ),
+            "the case name {name} is one plain component"
+        );
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("a time after the epoch")
@@ -39,6 +47,7 @@ impl Scratch {
         if let Err(error) = DirBuilder::new().mode(0o700).create(&root) {
             panic!("make the new directory {}: {error}", root.display());
         }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("set the case's mode");
         Self {
             root,
             files: Vec::new(),

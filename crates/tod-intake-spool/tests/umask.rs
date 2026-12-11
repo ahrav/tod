@@ -46,13 +46,6 @@ fn a_loose_umask_leaves_owner_only_modes() {
         kill::block();
     }
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "umask");
-    let dir = case.spool("spool");
-    let child = Child::spawn_under_umask(TEST, "create", kill::seed(), &dir, 0o000);
-    assert_eq!(
-        child.line("the append's return"),
-        "written 0000",
-        "the child runs under umask 000"
-    );
     let mode = |path: &Path| {
         fs::metadata(path)
             .expect("read a mode")
@@ -60,12 +53,19 @@ fn a_loose_umask_leaves_owner_only_modes() {
             .mode()
             & 0o777
     };
-    assert_eq!(mode(&dir), 0o700, "the spool directory is owner-only");
-    assert_eq!(
-        mode(&dir.join("spool.db")),
-        0o600,
-        "the spool file is owner-only"
-    );
-    child.finish("the child's end");
+    for mask in [0o000, 0o277] {
+        let dir = case.spool(&format!("spool-{mask:03o}"));
+        let child = Child::spawn_under_umask(TEST, "create", kill::seed(), &dir, mask);
+        assert_eq!(
+            child.line("the append's return"),
+            format!("written {mask:04o}"),
+            "the child runs under its umask"
+        );
+        assert_eq!(mode(&dir), 0o700, "the spool directory is owner-only");
+        for name in ["spool.db", "spool.db-wal", "spool.db-shm"] {
+            assert_eq!(mode(&dir.join(name)), 0o600, "{name} is owner-only");
+        }
+        child.finish("the child's end");
+    }
     case.remove();
 }

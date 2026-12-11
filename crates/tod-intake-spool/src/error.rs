@@ -70,7 +70,8 @@ impl std::error::Error for OpenError {}
 /// The engine's extended result code, or 0 for an error the wrapper raised.
 pub(crate) fn code(error: &rusqlite::Error) -> i32 {
     match error {
-        rusqlite::Error::SqliteFailure(failure, _) => failure.extended_code,
+        rusqlite::Error::SqliteFailure(failure, _)
+        | rusqlite::Error::SqlInputError { error: failure, .. } => failure.extended_code,
         _ => 0,
     }
 }

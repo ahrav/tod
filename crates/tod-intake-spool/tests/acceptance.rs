@@ -163,8 +163,9 @@ mod shared {
 
 mod acceptance {
     mod p2 {
-        use std::ffi::OsString;
+        use std::ffi::{OsStr, OsString};
         use std::fs;
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         use std::path::{Path, PathBuf};
 
@@ -172,7 +173,7 @@ mod acceptance {
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::intake::{Arrival, Intake};
         use tod_core::records::{Position, SubjectId, Timestamp};
-        use tod_intake_spool::{FILE_NAME, IntakeSpool, MAX_SUBJECTS, OpenError};
+        use tod_intake_spool::{FILE_NAME, IntakeSpool, OpenError};
 
         use crate::kill::{self, Child, Draws, Tally};
         use crate::scratch::Scratch;
@@ -195,7 +196,7 @@ mod acceptance {
                         .permissions()
                         .mode();
                     let name = entry.file_name();
-                    let bytes = if name.to_string_lossy().ends_with("-shm") {
+                    let bytes = if name == "spool.db-shm" {
                         Vec::new()
                     } else {
                         fs::read(entry.path()).expect("read an entry's bytes")
@@ -245,10 +246,8 @@ mod acceptance {
             let mut draws = Draws::new(kill::seed());
             let now = shared::now(&mut draws);
             let foreign = i64::from(u32::try_from(draws.within(1, 0x546F_6448)).expect("fits"));
-            let hot = i64::from(u32::try_from(draws.within(1, 0x546F_6448)).expect("fits"));
+            let hot = 0x546F_6452;
             let bits = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
-            let dir_bit = bits[draws.count(0, 5)];
-            let file_bit = bits[draws.count(0, 5)];
             let noise = shared::bytes(&mut draws, 4096);
             let arrival = shared::arrival(&mut draws, "control");
             let mut case = shared::case("spool-refuses");
@@ -272,15 +271,64 @@ mod acceptance {
             shared::connection(&baseless)
                 .execute_batch("DELETE FROM base")
                 .expect("delete the base row");
-            let dir_mode = made(&mut case, "dir-mode", now);
-            fs::set_permissions(&dir_mode, fs::Permissions::from_mode(0o700 | dir_bit))
-                .expect("loosen the directory");
-            let file_mode = made(&mut case, "file-mode", now);
-            fs::set_permissions(
-                file_mode.join(FILE_NAME),
-                fs::Permissions::from_mode(0o600 | file_bit),
-            )
-            .expect("loosen the file");
+            let mut moded = Vec::new();
+            for bit in bits {
+                let dir_mode = made(&mut case, &format!("dir-mode-{bit:o}"), now);
+                fs::set_permissions(&dir_mode, fs::Permissions::from_mode(0o700 | bit))
+                    .expect("loosen the directory");
+                let file_mode = made(&mut case, &format!("file-mode-{bit:o}"), now);
+                fs::set_permissions(
+                    file_mode.join(FILE_NAME),
+                    fs::Permissions::from_mode(0o600 | bit),
+                )
+                .expect("loosen the file");
+                moded.extend([dir_mode, file_mode]);
+            }
+            let negative = made(&mut case, "negative-id", now);
+            set_number(&negative, "application_id", -1);
+            let base_one = made(&mut case, "base-one", now);
+            shared::connection(&base_one)
+                .execute_batch("UPDATE base SET position = 1")
+                .expect("write a base create cannot write");
+            let empty_log = made(&mut case, "empty-log", now);
+            set_number(&empty_log, "application_id", foreign);
+            let reader = shared::connection(&empty_log);
+            reader
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("keep the log at close");
+            reader
+                .query_row("SELECT count(*) FROM base", [], |row| row.get::<_, i64>(0))
+                .expect("read");
+            drop(reader);
+            assert!(
+                log_len(&empty_log) == 0 && empty_log.join("spool.db-shm").exists(),
+                "the fixture holds an empty log and its index"
+            );
+            let wal_beside_empty = owner_dir(&mut case, "wal-beside-empty");
+            owner_file(&mut case, &wal_beside_empty, &[]);
+            fs::write(wal_beside_empty.join("spool.db-wal"), &noise).expect("write a log");
+            let journal = owner_dir(&mut case, "hot-journal");
+            let rollback = owner_dir(&mut case, "rollback-writer");
+            let writer = rusqlite::Connection::open(rollback.join(FILE_NAME)).expect("create");
+            writer
+                .execute_batch("CREATE TABLE t (v BLOB); INSERT INTO t VALUES (zeroblob(9000));")
+                .expect("write a rollback-mode file");
+            writer
+                .execute_batch("BEGIN IMMEDIATE; UPDATE t SET v = zeroblob(9001);")
+                .expect("open a write that journals its pages");
+            for suffix in ["", "-journal"] {
+                let name = format!("{FILE_NAME}{suffix}");
+                fs::copy(rollback.join(&name), journal.join(&name)).expect("copy");
+                fs::set_permissions(journal.join(&name), fs::Permissions::from_mode(0o600))
+                    .expect("set 0600");
+            }
+            drop(writer);
+            let file_link = owner_dir(&mut case, "file-link");
+            let unnamed: OsString = OsStr::from_bytes(b"foreign-\xff").to_owned();
+            let odd = case.dir(case.path().join(&unnamed));
+            case.database(odd.join(FILE_NAME));
+            drop(IntakeSpool::create(&odd, Timestamp::from_millis(now)).expect("create"));
+            set_number(&odd, "application_id", foreign);
             let empty = owner_dir(&mut case, "empty");
             let zero = owner_dir(&mut case, "zero-bytes");
             owner_file(&mut case, &zero, &[]);
@@ -290,19 +338,27 @@ mod acceptance {
             let control = made(&mut case, "control", now);
             let link = case.file(case.path().join("link"));
             std::os::unix::fs::symlink(&control, &link).expect("link to the control spool");
+            std::os::unix::fs::symlink(control.join(FILE_NAME), file_link.join(FILE_NAME))
+                .expect("link to the control spool's file");
             let general = OpenError::Failed { step: "", code: 0 };
-            let cases = [
+            let mut cases = vec![
                 (&foreign_dir, OpenError::ApplicationId { found: foreign }),
                 (&hot_dir, OpenError::ApplicationId { found: hot }),
+                (&negative, OpenError::ApplicationId { found: -1 }),
+                (&empty_log, OpenError::ApplicationId { found: foreign }),
+                (&odd, OpenError::ApplicationId { found: foreign }),
                 (&newer_dir, OpenError::Layout { found: 2, known: 1 }),
                 (&older_dir, OpenError::Layout { found: 0, known: 1 }),
                 (&baseless, general.clone()),
-                (&dir_mode, OpenError::ModeBits),
-                (&file_mode, OpenError::ModeBits),
+                (&base_one, general.clone()),
+                (&journal, general.clone()),
                 (&empty, OpenError::NoSpoolFile),
+                (&file_link, OpenError::NoSpoolFile),
                 (&zero, OpenError::ApplicationId { found: 0 }),
+                (&wal_beside_empty, OpenError::ApplicationId { found: 0 }),
                 (&random, general),
             ];
+            cases.extend(moded.iter().map(|dir| (dir, OpenError::ModeBits)));
             let hidden = case
                 .path()
                 .file_name()
@@ -437,10 +493,13 @@ mod acceptance {
             let name = source("producer");
             let mut model = Model::new();
             model.insert(name.clone(), Book::new(base(plan.now)));
-            // The keeper's open connection keeps every later close from checkpointing, so each child
-            // appends to a log that dead processes left with several commits.
-            let keeper = shared::connection(&dir);
+            // The keeper defers the last-connection checkpoint, so the children append to a log with several
+            // commits. The keeper closes while the last child holds its connection, and the reopen after the
+            // last kill rebuilds the index from that log.
+            let mut keeper = Some(shared::connection(&dir));
             keeper
+                .as_ref()
+                .expect("the keeper")
                 .query_row("SELECT count(*) FROM delivery", [], |row| {
                     row.get::<_, i64>(0)
                 })
@@ -455,6 +514,9 @@ mod acceptance {
                 let child = Child::spawn(TEST, &format!("append {index}"), kill::seed(), &dir);
                 let line = child.line("the append's return");
                 tally.reached += 1;
+                if tally.reached == tally.planned {
+                    drop(keeper.take());
+                }
                 child.kill("the append's return");
                 tally.killed += 1;
                 let book = model.get_mut(&name).expect("the source's book");
@@ -487,7 +549,7 @@ mod acceptance {
                 (at_retry.arrivals(), at(first), at(retry)),
                 "the retry is a second delivery of the same arrival at a later position"
             );
-            drop((spool, keeper));
+            drop(spool);
             tally.close();
             case.remove();
         }
@@ -802,6 +864,7 @@ mod acceptance {
 
         #[test]
         fn refusals_change_nothing() {
+            const SUBJECTS: usize = 65_280;
             let mut draws = Draws::new(kill::seed());
             let now = shared::now(&mut draws);
             let arrivals: Vec<Arrival> = (0..draws.count(1, 4))
@@ -809,7 +872,7 @@ mod acceptance {
                 .collect();
             let template = shared::arrival(&mut draws, "bounds");
             let stamp = Timestamp::from_millis(draws.within(0, 1 << 47));
-            let subjects: Vec<SubjectId> = (0..=MAX_SUBJECTS)
+            let subjects: Vec<SubjectId> = (0..=SUBJECTS)
                 .map(|_| SubjectId::mint(stamp, shared::id(&mut draws)).expect("a subject"))
                 .collect();
             let payload = shared::bytes(&mut draws, tod_core::records::MAX_BODY_LEN + 1);
@@ -838,7 +901,7 @@ mod acceptance {
                 Ok(at(book.append(held.clone()))),
                 "1 MiB is taken"
             );
-            let many = shaped(&subjects[..MAX_SUBJECTS], &[]);
+            let many = shaped(&subjects[..SUBJECTS], &[]);
             assert_eq!(
                 spool.append(&name, &many),
                 Ok(at(book.append(many.clone()))),
@@ -854,7 +917,11 @@ mod acceptance {
             compare(&spool, &dir, &model, "the accepted bounds");
             let past = at(book.last() + 1);
             let idle_past = at(base(now) + 1);
-            let refusals: [(&str, &Call<'_>); 10] = [
+            let refusals: [(&str, &Call<'_>); 11] = [
+                (
+                    "a payload of 1,048,577 bytes from a source with no append",
+                    &|| spool.append(&idle, &shaped(&[], &payload)).map(drop),
+                ),
                 ("a read after B of a source with no append", &|| {
                     spool.read(&idle, idle_past, 1).map(drop)
                 }),
@@ -885,6 +952,14 @@ mod acceptance {
             for (what, call) in refusals {
                 let kind = call().expect_err("the call is refused").kind();
                 assert_eq!(kind, PortErrorKind::Refused, "{what} is refused");
+                let idle_rows: i64 = shared::connection(&dir)
+                    .query_row(
+                        "SELECT count(*) FROM source WHERE name = ?1",
+                        [idle.as_str().as_bytes()],
+                        |row| row.get(0),
+                    )
+                    .expect("count the idle source's rows");
+                assert_eq!(idle_rows, 0, "{what} writes no source row");
                 compare(&spool, &dir, &model, what);
             }
             drop(spool);

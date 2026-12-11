@@ -52,7 +52,11 @@ impl Draws {
 
     /// A draw from `low` to `high`, both included.
     pub fn within(&mut self, low: u64, high: u64) -> u64 {
-        low + self.next() % (high - low + 1)
+        assert!(low <= high, "a draw's range runs from {low} up to {high}");
+        match (high - low).checked_add(1) {
+            Some(span) => low + self.next() % span,
+            None => self.next(),
+        }
     }
 
     /// A count from `low` to `high`, both included.
@@ -183,20 +187,13 @@ impl Child {
         }
     }
 
-    /// Reads the pipe to its end within `DEADLINE`, then joins the reader, which has ended.
+    /// The parent waits up to `DEADLINE` for the channel to close before joining the reader. Any protocol line
+    /// `join` receives fails the case.
     fn join(&mut self, site: &str) {
-        let end = Instant::now() + DEADLINE;
-        loop {
-            match self
-                .lines
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-            {
-                Ok(_) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("the child's pipe ended in time at {site}")
-                }
-            }
+        match self.lines.recv_timeout(DEADLINE) {
+            Ok(line) => panic!("the child reported {line} past {site}, unread"),
+            Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => panic!("the child's pipe ended in time at {site}"),
         }
         if let Some(reader) = self.reader.take() {
             reader.join().expect("the pipe's reader ends");

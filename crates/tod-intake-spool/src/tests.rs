@@ -6,10 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+use rusqlite::{Connection, OpenFlags, params};
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::intake::{Arrival, Intake};
-use tod_core::records::{DeliveryKey, EventKind, Position, SourceId, Timestamp};
+use tod_core::ports::record_store::RecordKind;
+use tod_core::records::{
+    DeliveryKey, EventKind, Key, MAX_BODY_LEN, Position, SourceId, SubjectId, Timestamp,
+};
 
 use super::{FILE_NAME, Fault, IntakeSpool, MAX_SUBJECTS, OpenError, connect};
 use scratch::Scratch;
@@ -81,7 +85,7 @@ fn other(dir: &Path, wait: Duration) -> Connection {
 
 /// A handle over a connection the test opened with a busy timeout of 20 ms.
 fn short(dir: &Path) -> IntakeSpool {
-    IntakeSpool::adopt(other(dir, Duration::from_millis(20))).expect("adopt the connection")
+    IntakeSpool::adopt(other(dir, Duration::from_millis(20)), None).expect("adopt the connection")
 }
 
 fn spool(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
@@ -93,11 +97,6 @@ fn spool(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
 fn unavailable<T: std::fmt::Debug>(answer: Result<T, tod_core::port_error::PortError>) -> bool {
     answer.expect_err("the call fails").kind() == PortErrorKind::Unavailable
 }
-
-const _: fn() = || {
-    fn shared<T: Send + Sync>() {}
-    shared::<IntakeSpool>();
-};
 
 #[test]
 fn a_crate_connection_reads_back_full_and_a_five_second_timeout() {
@@ -191,7 +190,19 @@ fn create_refuses_a_time_out_of_range_before_it_touches_a_path() {
     }
     let last = IntakeSpool::create(&case.spool("last"), Timestamp::from_millis((1 << 43) - 1));
     assert!(last.is_ok(), "the last millisecond below 2^43 is taken");
-    drop(last);
+    let first = IntakeSpool::create(&case.spool("first"), Timestamp::from_millis(1));
+    assert!(first.is_ok(), "the first millisecond is taken");
+    let (existing, created) = spool(&mut case);
+    drop(created);
+    for millis in [0, 1 << 43] {
+        let refused = IntakeSpool::create(&existing, Timestamp::from_millis(millis));
+        assert_eq!(
+            refused.expect_err("refused"),
+            OpenError::NowOutOfRange,
+            "the time's refusal precedes the path's"
+        );
+    }
+    drop((last, first));
     case.remove();
 }
 
@@ -368,6 +379,11 @@ fn a_row_missing_at_a_window_edge_is_damage_and_closes_the_handle() {
         );
     }
     let handle = IntakeSpool::open(&dir).expect("open");
+    assert!(
+        unavailable(handle.read(&low, Position::START, 2)),
+        "a window of full length that starts past a gap is damage"
+    );
+    let handle = IntakeSpool::open(&dir).expect("open");
     let window = handle
         .read(&high, Position::START, 2)
         .expect("a window short of the gap");
@@ -385,13 +401,17 @@ fn debug_text_holds_no_part_of_the_path() {
     let mut case = case("debug-text");
     let (dir, handle) = spool(&mut case);
     let text = format!("{handle:?}");
-    for part in dir.components() {
-        if let std::path::Component::Normal(part) = part {
-            let part = part.to_string_lossy();
-            assert!(!text.contains(part.as_ref()), "{text} holds {part}");
-        }
+    let made = case
+        .path()
+        .file_name()
+        .expect("a case name")
+        .to_string_lossy()
+        .into_owned();
+    for part in [made.as_str(), "spool"] {
+        assert!(!text.contains(part), "{text} holds {part}");
     }
     assert!(!text.contains('/'), "{text} holds no separator");
+    drop(dir);
     drop(handle);
     case.remove();
 }
@@ -451,6 +471,11 @@ fn a_busy_lock_keeps_the_handle_and_another_engine_error_closes_it() {
         .expect("a live connection")
         .execute_batch("SELECT * FROM absent")
         .expect_err("no such table");
+    assert_eq!(
+        super::code(&other_error),
+        1,
+        "a prepare error keeps its code"
+    );
     let answer = Fault::Engine(super::RANGE, other_error).settle(&mut slot);
     assert_eq!(
         answer.kind(),
@@ -488,6 +513,19 @@ fn append_answers_in_its_order() {
         PortErrorKind::Refused,
         "the size refusal precedes the lock"
     );
+    let subject = SubjectId::mint(Timestamp::from_millis(NOW), 7).expect("a subject");
+    let many = Arrival::new(
+        DeliveryKey::new("many").expect("a key"),
+        EventKind::new("failure-bundle").expect("a kind"),
+        vec![subject; MAX_SUBJECTS + 1],
+        Vec::new(),
+    );
+    let answer = handle.append(&name, &many).expect_err("refused");
+    assert_eq!(
+        answer.kind(),
+        PortErrorKind::Refused,
+        "the subject refusal precedes the lock"
+    );
     lock.execute_batch("COMMIT").expect("release the lock");
     *handle.lock() = None;
     assert!(
@@ -504,5 +542,379 @@ fn append_answers_in_its_order() {
     );
     assert_eq!(MAX_SUBJECTS, 65_280, "the subject bound");
     drop((handle, lock));
+    case.remove();
+}
+
+#[test]
+fn a_source_at_the_top_of_the_range_takes_its_last_position_then_is_refused() {
+    let mut case = case("top-of-range");
+    let (dir, created) = spool(&mut case);
+    let (name, next) = (source("producer"), source("next"));
+    created.append(&name, &arrival("a")).expect("append");
+    created.ack(&name, at(BASE + 1)).expect("ack");
+    drop(created);
+    other(&dir, Duration::from_secs(5))
+        .execute("UPDATE source SET last = ?1, acked = ?1", [i64::MAX - 1])
+        .expect("raise the source");
+    let handle = IntakeSpool::open(&dir).expect("open");
+    let top = u64::try_from(i64::MAX).expect("fits");
+    assert_eq!(
+        handle.append(&name, &arrival("b")),
+        Ok(at(top)),
+        "2^63 - 1 is taken"
+    );
+    let batch = handle.read(&name, at(top - 1), 4).expect("read");
+    assert_eq!(
+        (batch.arrivals(), batch.position()),
+        (&[arrival("b")][..], at(top))
+    );
+    let empty = handle
+        .read(&name, at(top), 4)
+        .expect("an empty read at the top");
+    assert_eq!((empty.arrivals().len(), empty.position()), (0, at(top)));
+    let refused = handle.append(&name, &arrival("c")).expect_err("refused");
+    assert_eq!(refused.kind(), PortErrorKind::Refused, "past 2^63 - 1");
+    assert_eq!(handle.last(&name), Ok(at(top)), "the refusal leaves last");
+    assert_eq!(
+        handle
+            .read(&name, at(top - 1), 4)
+            .expect("read")
+            .arrivals()
+            .len(),
+        1
+    );
+    assert_eq!(
+        handle.append(&next, &arrival("d")),
+        Ok(at(BASE + 1)),
+        "the handle goes on"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_stored_row_past_the_bounds_is_damage() {
+    let mut case = case("stored-bounds");
+    let (dir, created) = spool(&mut case);
+    let (payload, subjects) = (source("payload"), source("subjects"));
+    for name in [&payload, &subjects] {
+        created.append(name, &arrival("a")).expect("append");
+    }
+    drop(created);
+    let id = SubjectId::mint(Timestamp::from_millis(NOW), 7).expect("a subject");
+    let blob: Vec<u8> = (0..=MAX_SUBJECTS).flat_map(|_| id.to_bytes()).collect();
+    let edit = other(&dir, Duration::from_secs(5));
+    let long = i64::try_from(MAX_BODY_LEN + 1).expect("fits");
+    edit.execute(
+        "UPDATE delivery SET payload = zeroblob(?2) WHERE source = ?1",
+        params![payload.as_str().as_bytes(), long],
+    )
+    .expect("lengthen the payload");
+    edit.execute(
+        "UPDATE delivery SET subjects = ?2 WHERE source = ?1",
+        params![subjects.as_str().as_bytes(), blob],
+    )
+    .expect("lengthen the subjects");
+    drop(edit);
+    for name in [&payload, &subjects] {
+        let handle = IntakeSpool::open(&dir).expect("open");
+        assert!(
+            unavailable(handle.read(name, Position::START, 1)),
+            "a row past a bound is damage"
+        );
+        assert!(handle.lock().is_none(), "damage closes the handle");
+    }
+    case.remove();
+}
+
+#[test]
+fn a_row_past_last_is_damage() {
+    let mut case = case("past-last");
+    let (dir, created) = spool(&mut case);
+    let (lowered, unlisted) = (source("lowered"), source("unlisted"));
+    for key in ["a", "b"] {
+        created.append(&lowered, &arrival(key)).expect("append");
+    }
+    created.append(&unlisted, &arrival("a")).expect("append");
+    drop(created);
+    let edit = other(&dir, Duration::from_secs(5));
+    let base = i64::try_from(BASE).expect("fits");
+    edit.execute(
+        "UPDATE source SET last = ?2 WHERE name = ?1",
+        params![lowered.as_str().as_bytes(), base + 1],
+    )
+    .expect("lower last");
+    edit.execute(
+        "DELETE FROM source WHERE name = ?1",
+        [unlisted.as_str().as_bytes()],
+    )
+    .expect("delete the source row");
+    drop(edit);
+    let handle = IntakeSpool::open(&dir).expect("open");
+    let window = handle
+        .read(&lowered, Position::START, 1)
+        .expect("a window short of the row");
+    assert_eq!(
+        window.position(),
+        at(BASE + 1),
+        "a window that max cuts short reads"
+    );
+    for name in [&lowered, &unlisted] {
+        let handle = IntakeSpool::open(&dir).expect("open");
+        assert!(
+            unavailable(handle.read(name, Position::START, 8)),
+            "a row past last is damage"
+        );
+        assert!(handle.lock().is_none(), "damage closes the handle");
+    }
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_refused_ack_commit_is_outcome_unknown_and_releases_nothing() {
+    let mut case = case("refused-ack");
+    let (dir, handle) = spool(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        handle.append(&name, &arrival(key)).expect("append");
+    }
+    let refuse = Arc::new(AtomicBool::new(true));
+    let once = Arc::clone(&refuse);
+    handle
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .commit_hook(Some(move || once.swap(false, Ordering::Relaxed)))
+        .expect("install the commit hook");
+    let answer = handle.ack(&name, at(BASE + 1)).expect_err("refused");
+    assert_eq!(answer.kind(), PortErrorKind::OutcomeUnknown);
+    assert!(
+        !refuse.load(Ordering::Relaxed),
+        "the hook refused the ack's commit"
+    );
+    assert!(
+        unavailable(handle.read(&name, Position::START, 4)),
+        "the handle closed"
+    );
+    let second = IntakeSpool::open(&dir).expect("a second handle opens");
+    assert_eq!(second.acked(&name), Ok(at(BASE)), "acked did not move");
+    let batch = second.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("a"), arrival("b")],
+        "every delivery stands"
+    );
+    drop((handle, second));
+    case.remove();
+}
+
+#[test]
+fn an_extended_busy_code_keeps_the_handle_and_the_locked_code_closes_it() {
+    let mut case = case("busy-codes");
+    let (_, handle) = spool(&mut case);
+    let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+    let mut slot = handle.lock();
+    let answer = Fault::Engine(super::RANGE, failure(261)).settle(&mut slot);
+    assert_eq!(answer.kind(), PortErrorKind::Unavailable);
+    assert!(slot.is_some(), "busy recovery, code 261, keeps the handle");
+    let answer = Fault::Engine(super::RANGE, failure(6)).settle(&mut slot);
+    assert_eq!(answer.kind(), PortErrorKind::Unavailable);
+    assert!(slot.is_none(), "the locked code 6 closes the handle");
+    drop(slot);
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn adopt_raises_a_lowered_synchronous_to_full() {
+    let mut case = case("adopt-full");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let lowered = other(&dir, Duration::from_secs(5));
+    lowered
+        .execute_batch("PRAGMA synchronous = OFF")
+        .expect("lower the level");
+    let handle = IntakeSpool::adopt(lowered, None).expect("adopt");
+    let level: i64 = handle
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .expect("read");
+    assert_eq!(level, 2, "adopt sets FULL on the connection it keeps");
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_refusal_whose_rollback_fails_closes_the_handle() {
+    let mut case = case("failed-rollback");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    other(&dir, Duration::from_secs(5))
+        .execute("UPDATE source SET last = ?1, acked = ?1", [i64::MAX])
+        .expect("raise the source");
+    let mut connection = other(&dir, Duration::from_millis(20));
+    connection
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Transaction {
+                operation: TransactionOperation::Rollback,
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .expect("install the authorizer");
+    let handle = IntakeSpool::adopt(connection, None).expect("adopt");
+    let refused = handle.append(&name, &arrival("b")).expect_err("refused");
+    assert_eq!(
+        refused.kind(),
+        PortErrorKind::Refused,
+        "the answer keeps its kind"
+    );
+    assert!(
+        handle.lock().is_none(),
+        "a connection left in its transaction closes"
+    );
+    let second = IntakeSpool::open(&dir).expect("open");
+    let next = source("next");
+    assert_eq!(
+        second.append(&next, &arrival("c")),
+        Ok(at(BASE + 1)),
+        "the lock is free"
+    );
+    drop((handle, second));
+    case.remove();
+}
+
+#[test]
+fn a_spool_under_a_linked_ancestor_creates_and_reopens() {
+    let mut case = case("linked-ancestor");
+    let real = case.dir(case.path().join("real"));
+    std::fs::create_dir(&real).expect("make a directory");
+    let link = case.file(case.path().join("link"));
+    std::os::unix::fs::symlink(&real, &link).expect("link to it");
+    case.spool("real/spool");
+    let dir = link.join("spool");
+    let name = source("producer");
+    let created = IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    let reopened = IntakeSpool::open(&dir).expect("open through the link");
+    let batch = reopened.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("a")],
+        "the same spool reads back"
+    );
+    drop(reopened);
+    case.remove();
+}
+
+fn literal<T>(kind: RecordKind, bytes: [u8; 16], pick: fn(Key) -> Option<T>) -> T {
+    pick(Key::from_bytes(kind, &bytes).expect("valid id bytes")).expect("an id of the kind")
+}
+
+#[test]
+fn a_delivery_row_holds_the_pinned_bytes() {
+    const A: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    const B: [u8; 16] = [
+        0xa0, 0xb1, 0xc2, 0xd3, 0xe4, 0xf5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ];
+    const C: [u8; 16] = [0, 0, 1, 0x7f, 2, 3, 4, 5, 0xfe, 9, 8, 7, 6, 5, 4, 0];
+    const T: [u8; 16] = [0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0x80, 0xff];
+    let subject = |bytes| {
+        literal(RecordKind::Subject, bytes, |key| match key {
+            Key::Subject(id) => Some(id),
+            _ => None,
+        })
+    };
+    let correlation = literal(RecordKind::Wait, C, |key| match key {
+        Key::Wait(id) => Some(id),
+        _ => None,
+    });
+    let task = literal(RecordKind::Task, T, |key| match key {
+        Key::Task(id) => Some(id),
+        _ => None,
+    });
+    let kind = EventKind::new("failure-bundle").expect("a kind");
+    let full = Arrival::new(
+        DeliveryKey::new("key-7").expect("a key"),
+        kind.clone(),
+        vec![subject(A), subject(B), subject(A)],
+        b"\x00\xffpay".to_vec(),
+    )
+    .with_correlation_id(correlation)
+    .with_task(task);
+    let bare = Arrival::new(
+        DeliveryKey::new("bare").expect("a key"),
+        kind,
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut case = case("known-answer");
+    let (dir, handle) = spool(&mut case);
+    let name = source("producer");
+    for arrival in [&full, &bare] {
+        handle.append(&name, arrival).expect("append");
+    }
+    drop(handle);
+    type Stored = (
+        Vec<u8>,
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    );
+    let connection = other(&dir, Duration::from_secs(5));
+    let mut statement = connection
+        .prepare("SELECT source, position, key, kind, subjects, payload, correlation, task FROM delivery ORDER BY position")
+        .expect("prepare");
+    let rows: Vec<Stored> = statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("read the rows");
+    let base = i64::try_from(BASE).expect("fits");
+    let expected: [Stored; 2] = [
+        (
+            b"producer".to_vec(),
+            base + 1,
+            b"key-7".to_vec(),
+            b"failure-bundle".to_vec(),
+            [A, B, A].concat(),
+            vec![0, 0xff, b'p', b'a', b'y'],
+            Some(C.to_vec()),
+            Some(T.to_vec()),
+        ),
+        (
+            b"producer".to_vec(),
+            base + 2,
+            b"bare".to_vec(),
+            b"failure-bundle".to_vec(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        ),
+    ];
+    assert_eq!(rows, expected, "each column holds the pinned bytes");
+    drop(statement);
+    drop(connection);
     case.remove();
 }

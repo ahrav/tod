@@ -2689,23 +2689,27 @@ position order; nothing orders two sources.
 ### Positions start from a base
 
 This entry replaces the sentence "Adapters number deliveries from 1" of "Position zero is reserved for the
-start cursor"; the rest of that entry stands, and the core's comment on `Position` now says that an adapter
-numbers its deliveries upward from a start of its own choosing above 0. The spool's base B is the creation
+start cursor"; the rest of that entry stands, its rule that an adapter decodes a stored cursor of 0 as `START`
+among it, and the core's comment on `Position` now says that an adapter numbers its deliveries upward from a
+first position of its own choosing above 0. The spool's base B is the creation
 time `now` in milliseconds times 2^20, and the k-th append of a source takes B + k; each source counts alone,
 and its count lives in its `source` row, which an acknowledgement never deletes. A source with no row reads in
 every call as `last = acked = B`. `create` refuses a `now` of 0 or of 2^43 milliseconds or more, so B stays
 below 2^63 and fits the engine's signed integer; a position above 2^63 - 1 in a call is `Refused`, a read's
-`max` above it is clamped, and an append to a source whose `last` is 2^63 - 1 is `Refused`. A spool created d milliseconds later than an earlier one
-stands past every position the earlier one gave a source that took fewer than d times 2^20 appends, so a
-cursor the earlier spool left reads every delivery of the later one. A spool created with an earlier or equal
-`now` beside such a cursor is the caller's error: its reads are `Refused` while its `last` stands below the
-cursor.
+`max` above it is clamped, and an append to a source whose `last` is 2^63 - 1 is `Refused`. A spool created d
+milliseconds later than an earlier one stands past every position the earlier one gave a source that took at
+most d times 2^20 appends, so a cursor the earlier spool left reads every delivery of the later one. A source
+that took more appends than that, and a spool created with an earlier or equal `now` beside such a cursor, are
+the caller's error: the later spool's reads are `Refused` while its `last` stands below the cursor, and once its
+`last` reaches the cursor its reads succeed from the cursor on, so the kernel's next acknowledgement prunes the
+deliveries at or below the cursor unread. Nothing in the spool detects that case, since a cursor carries no
+spool identity.
 
 ### The spool takes six file rules
 
-The spool's file `spool.db` takes the six rules that a criterion or the brief observes, and the record store's
-further rules (the journal-mode, schema, engine-file and file-length checks, the adoption of a caller's
-connection, the held close checkpoint) wait for their evidence:
+The spool's file `spool.db` takes the six rules that a criterion of the durable intake specification (issue
+53) or its decision 2 observes, and the record store's further rules (the journal-mode, schema, engine-file and
+file-length checks, the adoption of a caller's connection) wait for their evidence:
 
 1. `create` stands apart from `open`: `create` refuses a path that exists, and `open` creates nothing.
 2. The directory has mode 0700 and the file 0600 whatever the umask, and `open` refuses a group or other bit
@@ -2722,33 +2726,64 @@ connection, the held close checkpoint) wait for their evidence:
 
 `OpenError` has seven reasons: `NowOutOfRange`, `PathExists`, `NoSpoolFile`, `ModeBits`,
 `ApplicationId { found }`, `Layout { found, known }` (above or below this binary's) and `Failed { step, code }`
-for every other engine or filesystem failure, the engine's "not a database" and a file without a base row
-among them. `create` syncs the empty file, then, after the layout's synced commit, the directory and the
-directory's parent; the sync of the parent is a step of `create` and no rule of the file. The directory's sync
-also covers the engine's unlink of the rollback journal that the switch to the write-ahead log used. One
-private constructor ends both `create` and `open`; it keeps the connection's busy timeout and hooks, so the unit
-tests reach a short timeout, a commit count and a refused commit through it.
+for every other engine or filesystem failure, the engine's "not a database", a file without a base row and a
+base that `create` cannot write (one below 2^20 or no multiple of it) among them. `create` syncs the empty
+file, switches to the write-ahead log, syncs the directory and the directory's parent, commits the layout and
+then syncs the directory once more for the entries the layout's transaction made, so every spool that `open`
+accepts stands on synced directory entries; the sync of the parent is a step of `create` and no rule of the
+file. The directory's first sync also covers the engine's unlink of the rollback journal that the switch to
+the write-ahead log used. One private constructor ends both `create` and `open`; it keeps the connection's
+busy timeout and hooks, so the unit tests reach a short timeout, a commit count and a refused commit through
+it. This order replaces the one this entry first recorded, the directory's and the parent's syncs after the
+layout's commit, because a peer could open that spool and append to it before its directory entries were
+synced.
+
+`open` rejects two files before the engine opens them, so that the engine's first read cannot change a file
+the spool refuses: an empty `spool.db` is `ApplicationId { found: 0 }`, since the engine would delete a log
+beside a file of no pages, and a rollback journal beside `spool.db` is `Failed`, since the engine would replay
+it into the file. A spool that `create` made never leaves a rollback journal once its layout has committed.
+Both checks read names, and a name made after them reaches the engine unchecked.
 
 The constructor holds the engine's close checkpoint off through its checks, so a refused file keeps its bytes
-and the frames of a log that a killed writer left; where the log reads empty at the refusal, the close folds
-nothing and removes the empty log and index that the check's read opened, so the directory keeps its names.
-The shared-memory index is the engine's scratch, which any reader rebuilds, and the refusal case compares its
-name alone. `open` resolves a relative path against the working directory before the engine sees it, because
-the compiled-in engine reads a name that starts with `file:` as a URI, and every connection opens with the
-engine's no-follow flag. A busy lock is the engine's primary code 5; the locked code 6, which a private cache
-raises only for a conflict inside one connection, closes the handle as other engine errors do.
+and the frames of a log that a killed writer left. Where `open` found neither log nor index beside the file,
+`synchronous=FULL` read back, and the log reads absent or empty at the refusal, the close folds nothing and
+removes the empty log and index that the check's read made, so the directory keeps its names; a metadata error
+other than an absent name keeps the hold. The one-user boundary covers a peer's commit between that length read
+and the close, which the close would fold. A refused file whose log holds frames keeps the hold, and the
+engine's first read may create or rewrite its shared-memory index; the index is the engine's scratch, which
+any reader rebuilds, and the refusal case compares `spool.db-shm` by name alone. `create` and `open` make the
+path absolute and resolve the links of its parent before the engine sees it, keeping the spool directory's own
+name: the compiled-in engine reads a name that starts with `file:` as a URI, and every connection opens with
+the engine's no-follow flag, which refuses a link anywhere in the path it is given. A busy lock is the
+engine's primary code 5; the locked code 6, which a private cache raises only for a conflict inside one
+connection, closes the handle as other engine errors do. A refusal or busy answer that leaves its connection
+inside a transaction, because the rollback failed, closes the handle too.
 
 Durability rests on the engine's write-ahead log at `synchronous=FULL`, which `create` sets and no call of the
-crate changes, on a local filesystem whose file and directory syncs reach stable storage. The kill cases
-observe a process crash alone, which the page cache survives, so they pass without a sync; power loss, a sync
-the storage does not honor and an I/O failure stay unobserved (the specification's OQ4). The journal-mode check
+crate changes, on a local filesystem whose file and directory syncs reach stable storage, and on storage that
+returns the bytes it was given: the layout holds no checksum of its own, and a page the engine reads through a
+live log index or from the main file is not checked again. The kill cases observe a process crash alone, which
+the page cache survives, so they pass without a sync; power loss, a sync the storage does not honor and an I/O
+failure stay unobserved (issue 53, OQ4). The specification names one power-loss window even where storage
+honors every sync: a killed producer can leave a commit in the log that was never synced, a kernel handle reads
+that delivery and stores its cursor, and a power loss before the spool's next synced commit loses the commit,
+so the next append takes the same position again and the kernel skips it. A log sync before a handle's first
+read closes that window, and it waits on the specification's Deferred list. The journal-mode check
 waits with the record store's other rules, so a file that another program moved to a rollback journal loses
 the guarantee of a synced directory entry for the journal's unlink. The engine syncs the directory when it
 creates a new log and ignores that sync's result; a checked sync there is a further rule that waits. A kill
-inside `create` leaves a directory that `create` refuses as `PathExists` and `open` refuses, mostly as
-`ApplicationId { found: 0 }`; the operator removes that directory and creates the spool again. The spool sets
-no `auto_vacuum` and keeps the engine's default automatic checkpoint, which runs inside a producer's commit, so
-the file keeps its largest backlog's pages; the burst benches measure that path before a policy is set.
+inside `create` before its layout commits leaves a directory that `create` refuses as `PathExists` and that
+`open` refuses (`NoSpoolFile`, `ApplicationId { found: 0 }` or `Failed`); a kill after that commit leaves a
+spool that `open` accepts and producers may already have written to. No case kills inside `create`. The
+operator removes such a directory only where `open` refuses it and no producer has had its path, and creates
+the spool again. The spool sets no `auto_vacuum` and keeps the engine's default automatic checkpoint, which
+runs in whichever commit crosses 1,000 log frames, a producer's `append` or the kernel's `ack`, so the file
+keeps its largest backlog's pages. The engine reports no error of that checkpoint to the commit that ran it;
+the commit's own frames are synced in the log before the checkpoint starts. The two burst benches time the
+kernel's take-in alone and report no file size, so the producer's commit cost and the kept pages wait for a
+measurement of append latency and file bytes before a checkpoint policy is set. The spool has no byte bound of
+its own: a full disk is an engine error that closes the handle, and a drain on a shared filesystem needs room
+for the record store's and blob store's growth beside the spool's high-water size.
 
 ### `append`, `read` and `ack`
 
@@ -2770,21 +2805,32 @@ close a healthy handle. `read` and `ack` have no public inherent form; a caller 
 `ack` reads `acked` without a transaction and returns at once for a `through` at or below it, so a repeat, an
 earlier position and an idle poll take no write lock. Otherwise one `BEGIN IMMEDIATE` transaction reads the
 positions again, refuses a `through` above `last` with a rollback, and sets `acked` and deletes the source's
-deliveries at or below `through` before `COMMIT`.
+deliveries at or below `through` before `COMMIT`. Every connection waits on a held lock through the engine's
+default busy handler, which sleeps with a growing backoff and keeps no queue, so under producer load an `ack`
+can wait its whole busy timeout and answer `Unavailable`; the kernel's next chunk acknowledges again. Calls on
+one handle run one at a time behind its mutex, and the busy timeout bounds each call's wait for the engine's
+lock alone, so each producer thread takes a handle of its own.
 
 ### `append`'s bounds are the kernel's
 
 An arrival's payload is at most 1,048,576 bytes, the core's body bound, and it names at most 65,280 subjects,
-the most an event's stored body holds beside its other fields. `append` refuses anything past either bound, so
-it accepts nothing the kernel cannot commit, and no accepted delivery blocks every later `intake` of its
-source.
+the spool's fixed limit, which at 16 bytes a subject leaves 4,096 bytes of an event's stored body for its other
+fields. `append` refuses anything past either bound, so it accepts nothing the kernel cannot commit, and no
+accepted delivery blocks every later `intake` of its source. `read` answers a stored row past either bound as
+damage.
 
 ### One host, one user; the three stores restore as one unit
 
 Producers and the kernel run on one host under one user, and the spool's owner-only modes hold that
-boundary. The spool, the record store and the blob store are one unit for restore: none is restored or
-recreated alone, except a spool created later under a clock that reads later, which positions from a base
-allow.
+boundary. `create` and `open` check names, not open files: the caller keeps the spool directory and its
+ancestors in place and writable by the owner alone for each call and for each handle's life, and only this
+crate's handles make or replace entries in the spool directory, its engine files among them. A replacement
+after `open`'s checks reaches the engine unchecked. The spool, the record store and the blob store are one
+unit for restore: none is restored or recreated alone, except a spool created later under a clock that reads
+later, which positions from a base allow when every source of the earlier spool took at most d times 2^20
+appends, d the milliseconds between the two creations. A later spool replaces an earlier one only once no
+producer appends to the earlier spool and every one of its sources is acknowledged through its last position;
+where the earlier spool is lost, its unacknowledged deliveries are lost with it.
 
 ### The spool's tests
 
