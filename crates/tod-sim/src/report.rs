@@ -424,6 +424,8 @@ pub fn sweep(
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
     use tod_core::records::ContentHash;
 
@@ -964,8 +966,9 @@ mod tests {
             assert!(out.is_empty(), "no case ran and no line was written");
         }
         let apart = [
-            case("sim::i8::twice", never),
             case("sim::i1::passing", never),
+            case("sim::i8::twice", never),
+            case("sim::i2::drifting", never),
             case("sim::i8::twice", never),
         ];
         let mut out = Vec::new();
@@ -1267,6 +1270,8 @@ mod tests {
             let expected = twin.next_u128() % u128::from(bound);
             assert_eq!(u128::from(below(&stream, bound)), expected, "bound {bound}");
         }
+        let none = catch_unwind(AssertUnwindSafe(|| below(&stream, 0)));
+        assert!(none.is_err(), "a draw among no candidates panics");
     }
 
     #[test]
