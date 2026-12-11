@@ -982,9 +982,9 @@ fn newer_tag(dir: &Path, plan: &Plan) {
     let refusal = store.get(&key).expect_err("a newer tag is refused");
     assert_eq!(refusal.kind(), PortErrorKind::Refused, "{refusal:?}");
     let detail = refusal.detail();
-    assert!(
-        detail.contains("level 2") && detail.contains("binary's 1"),
-        "both numbers: {detail}"
+    assert_eq!(
+        detail, "a stored Subject body is at form level 2, above this binary's 1",
+        "both numbers"
     );
     assert_eq!(
         store
