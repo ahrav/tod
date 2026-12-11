@@ -908,12 +908,14 @@ mod conformance {
 
     mod record_store {
         use tod_core::ports::record_store::{
-            CommitError, Expect, Guard, InMemoryRecordStore, Record, RecordKind, RecordStore,
-            TRANSACTION_BOUND, Transaction, Versioned, conformance,
+            CommitError, Expect, Guard, InMemoryRecordStore, PageLimit, PendingSummary, Record,
+            RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned, conformance,
+            conformance_indexed,
         };
         use tod_core::records::{
-            Alias, CompartmentId, FencingToken, ScopeId, Subject, SubjectId, SubjectKind, TaskId,
-            Timestamp,
+            Alias, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
+            Event, EventId, EventKind, EventStatus, FencingToken, SchemaVersion, ScopeId, SourceId,
+            Subject, SubjectId, SubjectKind, TaskId, Timestamp, Trigger, Wait, WaitState,
         };
 
         #[test]
@@ -957,6 +959,18 @@ mod conformance {
             conformance(&store, &store.worker(), 1);
             conformance(&store, &store.worker(), 1 | 1 << 63);
             conformance(&store, &store.worker(), 2);
+            for run in [3, 4] {
+                let (other, stopped) = (store.worker(), store.worker());
+                stopped.kill_after(0);
+                let rule = "a handle armed before its first commit refuses it";
+                assert_eq!(
+                    stopped.commit(Transaction::new()),
+                    Err(CommitError::Unavailable),
+                    "{rule}"
+                );
+                assert!(stopped.killed(), "{rule}");
+                conformance_indexed(&store, &other, &stopped, run);
+            }
             assert_eq!(
                 store.now(),
                 Ok(start),
@@ -1213,6 +1227,9 @@ mod conformance {
                 assert_eq!(observer.commit(put(&held)), Ok(()), "{rule}");
                 let never = subject(31);
                 let missing = TaskId::mint(later, 3).expect("a time inside the id range");
+                let later_schema = SchemaVersion::INITIAL
+                    .successor()
+                    .expect("a later schema version");
                 let failing = || {
                     [
                         (put(&held), CommitError::Conflict(held.key())),
@@ -1226,6 +1243,13 @@ mod conformance {
                         ),
                         (
                             put(&never).put(never.clone(), Expect::Absent),
+                            CommitError::Invalid,
+                        ),
+                        (
+                            put(&Record::Subject(Subject {
+                                schema_version: later_schema,
+                                ..plain(41)
+                            })),
                             CommitError::Invalid,
                         ),
                     ]
@@ -1405,6 +1429,96 @@ mod conformance {
                     Ok(Some(stored)),
                     "{rule}"
                 );
+            }
+
+            {
+                let observer = InMemoryRecordStore::new();
+                let (task, correlation) = (
+                    TaskId::mint(later, 70).expect("a time inside the id range"),
+                    CorrelationId::mint(later, 71).expect("a time inside the id range"),
+                );
+                let source = SourceId::new("killed-reads").expect("a valid source");
+                let key = DeliveryKey::new("first").expect("a valid key");
+                let delivery = DeliveryId::new(source.clone(), key);
+                let id = EventId::mint(later, 72).expect("a time inside the id range");
+                let kind = EventKind::new("conformance").expect("a valid label");
+                let payload = ContentHash::of(b"killed");
+                let mut event = Event::new(
+                    id,
+                    delivery.clone(),
+                    kind,
+                    payload,
+                    scope,
+                    CompartmentId::of(scope),
+                    later,
+                );
+                event.correlation_id = Some(correlation);
+                let wait_id = CorrelationId::mint(later, 73).expect("a time inside the id range");
+                let (trigger, cancel) = (Trigger::CompletionEvent, CancelRule::WithTask);
+                let wait = Wait::new(
+                    wait_id,
+                    task,
+                    trigger,
+                    later,
+                    cancel,
+                    scope,
+                    CompartmentId::of(scope),
+                    later,
+                );
+                let (pending, open) = (Record::Event(event.clone()), Record::Wait(wait.clone()));
+                let batch = put(&pending).put(open.clone(), Expect::Absent);
+                assert_eq!(observer.commit(batch), Ok(()), "the reads' records land");
+                let worker = observer.worker();
+                worker.kill_after(0);
+                assert_eq!(
+                    worker.commit(put(&subject(74))),
+                    Err(CommitError::Unavailable),
+                    "the kill refuses"
+                );
+                assert!(worker.killed(), "the kill refused a commit");
+                let limit = PageLimit::MAX;
+                let reads = |handle: &InMemoryRecordStore| {
+                    (
+                        handle.event_by_delivery(&delivery),
+                        handle.pending_event_summary(&source),
+                        handle.pending_events_by_correlation(correlation, None, limit),
+                        handle.open_waits_of_task(task, None, limit),
+                    )
+                };
+                let one = PendingSummary::new(1, Some(later)).expect("a valid summary");
+                let expected = (
+                    Ok(Some(Versioned::new(pending.clone(), 1))),
+                    Ok(one),
+                    Ok(vec![Versioned::new(pending, 1)]),
+                    Ok(vec![Versioned::new(open, 1)]),
+                );
+                assert_eq!(
+                    reads(&worker),
+                    expected,
+                    "a killed handle still answers the four reads"
+                );
+                let mut handled = event;
+                handled.status = EventStatus::Handled;
+                let mut settled = wait;
+                settled.state = WaitState::Cancelled;
+                let handled = Record::Event(handled);
+                let settle = Transaction::new()
+                    .put(handled.clone(), Expect::Version(1))
+                    .put(Record::Wait(settled), Expect::Version(1));
+                assert_eq!(
+                    observer.commit(settle),
+                    Ok(()),
+                    "another handle settles both"
+                );
+                let none = PendingSummary::new(0, None).expect("a valid summary");
+                let expected = (
+                    Ok(Some(Versioned::new(handled, 2))),
+                    Ok(none),
+                    Ok(Vec::new()),
+                    Ok(Vec::new()),
+                );
+                let rule = "a killed handle answers the four reads after another handle's commit";
+                assert_eq!(reads(&worker), expected, "{rule}");
             }
         }
     }
