@@ -1078,7 +1078,11 @@ log sync for each new payload, beside the header syncs of a log restart and the 
 promise of a durable put rests on a local journaling filesystem whose file and directory syncs and device
 flushes are honoured, and on storage whose writes are powersafe: the engine opens its log with its
 powersafe-overwrite default, under which it assumes that a power loss during a write changes no byte outside the
-bytes written and pads no log frame to a sector boundary. The crate's tests kill processes, and a kill leaves the page cache in place, so they
+bytes written and pads no log frame to a sector boundary. The promise needs the path down to the root durable
+before the store is used: the caller makes durable the entries that name the root's parent and every directory
+above it, the ancestors it made, renamed or linked among them, and the root's own entry too where it installed
+a store and passes it to `open`, since `create` syncs the root's parent and the root, and `open` runs no sync
+(the fourth delta round's C12, which the second and third delta rounds raised as C32 and C22). The crate's tests kill processes, and a kill leaves the page cache in place, so they
 observe no power loss, no missing sync and no damage beside a write. Before a handle's first put into a compartment returns, the handle
 syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own, so a row that recovery of a
 killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat
