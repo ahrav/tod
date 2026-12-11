@@ -32,3 +32,7 @@ harness = false
 [[bench]]
 name = "cost_per_accepted_report"
 harness = false
+
+[dev-dependencies]
+tod-core = { path = "../tod-core" }
+tod-kernel = { path = "../tod-kernel" }
