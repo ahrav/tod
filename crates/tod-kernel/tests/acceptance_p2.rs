@@ -29,7 +29,7 @@ mod acceptance {
         use tod_core::records::{
             Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, Event,
             EventId, EventKind, EventStatus, IntakeFailure, Key, Locator, Position, Scope, ScopeId,
-            Serves, SourceCursor, SourceId, Task, Timestamp, WorkerId,
+            Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, WorkerId,
         };
         use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
         use tod_kernel::{Kernel, KernelError};
@@ -158,11 +158,15 @@ mod acceptance {
                 after: Position,
                 max: usize,
             ) -> Result<Batch, PortError> {
-                let (source, call) = (source.clone(), source);
-                lock(&self.calls).push(Call::Read { source, after, max });
-                match lock(&self.failures).remove(call) {
+                let call = Call::Read {
+                    source: source.clone(),
+                    after,
+                    max,
+                };
+                lock(&self.calls).push(call);
+                match lock(&self.failures).remove(source) {
                     Some(error) => Err(error),
-                    None => self.inner.read(call, after, max),
+                    None => self.inner.read(source, after, max),
                 }
             }
 
@@ -262,21 +266,8 @@ mod acceptance {
 
             /// Every stored record of every kind, with its version.
             fn state(&self) -> Vec<Versioned> {
-                let kinds = [
-                    RecordKind::Scope,
-                    RecordKind::Event,
-                    RecordKind::Task,
-                    RecordKind::Wait,
-                    RecordKind::Operation,
-                    RecordKind::TraceEntry,
-                    RecordKind::Subject,
-                    RecordKind::Link,
-                    RecordKind::Claim,
-                    RecordKind::SourceCursor,
-                    RecordKind::Note,
-                ];
                 let store = self.ports.record_store();
-                kinds
+                RecordKind::ALL
                     .into_iter()
                     .flat_map(|kind| store.scan(kind).unwrap())
                     .collect()
@@ -306,19 +297,25 @@ mod acceptance {
                     .collect()
             }
 
-            fn blob(&self, hash: &ContentHash) -> Option<Vec<u8>> {
-                self.ports
-                    .ports()
-                    .blob_store
-                    .get(self.compartment, hash)
-                    .unwrap()
+            fn blob(&self, compartment: CompartmentId, hash: &ContentHash) -> Option<Vec<u8>> {
+                let blobs = self.ports.ports().blob_store;
+                blobs.get(compartment, hash).unwrap()
+            }
+
+            fn task(&self, id: TaskId) -> Task {
+                let row = self.ports.record_store().get(&Key::Task(id)).unwrap();
+                match row.expect("a stored task").into_record() {
+                    Record::Task(task) => task,
+                    other => panic!("{other:?} under a task key"),
+                }
             }
 
             fn health(&self, source: &SourceId) -> IntakeHealth {
                 self.kernel.intake_health(source).unwrap()
             }
 
-            /// A failed read of `source` with `error`: `intake` answers `SourceUnreadable`.
+            /// A failed read of `source` with `error`: `intake` answers `SourceUnreadable`. The call asks for two
+            /// chunks, and the kernel's first read asks for one chunk, `COMMIT_BOUND` deliveries.
             fn fail(&self, source: &SourceId, error: &PortError) {
                 self.intake.fail_next_read(source, error.clone());
                 let refused = self.kernel.intake(source, 2 * COMMIT);
@@ -352,15 +349,15 @@ mod acceptance {
             )
         }
 
-        /// A store start and a worker clock skew: the worker's clock reads later than the store's by at least
-        /// a second.
+        /// A store start and a worker clock skew: the worker's clock reads later than the store's by more than
+        /// any case moves the store's clock.
         fn clocks(stream: &mut Stream) -> (u64, u64) {
-            (stream.between(1, 1 << 40), stream.between(1_000, 1 << 30))
+            (stream.between(1, 1 << 40), stream.between(1 << 20, 1 << 30))
         }
 
-        /// A port error of `kind` with a drawn detail of 1 to `PortError::MAX_DETAIL_LEN` bytes.
-        fn port_error(stream: &mut Stream, kind: PortErrorKind) -> PortError {
-            let detail = stream.text(1, PortError::MAX_DETAIL_LEN);
+        /// A port error of `kind` with a drawn detail of `shortest` to `PortError::MAX_DETAIL_LEN` bytes.
+        fn port_error(stream: &mut Stream, kind: PortErrorKind, shortest: usize) -> PortError {
+            let detail = stream.text(shortest, PortError::MAX_DETAIL_LEN);
             let error = PortError::new(kind, &detail);
             assert_eq!(
                 error.detail(),
@@ -417,30 +414,21 @@ mod acceptance {
                         (event.subjects.len(), event.task, event.correlation_id),
                         (0, None, None)
                     );
-                    let bytes = world
-                        .ports
-                        .ports()
-                        .blob_store
-                        .get(cursor.compartment, &hash);
-                    let bytes = bytes
-                        .unwrap()
-                        .expect("the payload in the cursor's compartment");
+                    let bytes = world.blob(cursor.compartment, &hash);
+                    let bytes = bytes.expect("the payload in the cursor's compartment");
                     assert_eq!(bytes, encoding);
                     let key = BundleKey::new(key);
                     assert_eq!(FailureBundle::decode(key, &bytes).as_ref(), Ok(bundle));
                     let task = world.kernel.bind(*id).unwrap().expect("a new task");
                     assert!(!tasks.contains(&task), "each event binds a task of its own");
                     tasks.push(task);
-                    let row = world.ports.record_store().get(&Key::Task(task)).unwrap();
-                    let Record::Task(Task {
+                    // Three fields alone: a later unit adds fields to `Task`.
+                    let Task {
                         serves,
                         scope,
                         compartment,
                         ..
-                    }) = row.expect("a stored task").into_record()
-                    else {
-                        panic!("a task key holds a task");
-                    };
+                    } = world.task(task);
                     assert_eq!(
                         (serves, scope, compartment),
                         (Serves::Goal, cursor.scope, cursor.compartment)
@@ -510,7 +498,7 @@ mod acceptance {
                 );
                 for other in &bytes[1..3] {
                     assert_eq!(
-                        world.blob(&ContentHash::of(other)),
+                        world.blob(world.compartment, &ContentHash::of(other)),
                         None,
                         "a repeat's bytes are not stored"
                     );
@@ -535,22 +523,35 @@ mod acceptance {
                         ..original[0].clone()
                     }]
                 );
-                assert_eq!(world.blob(&ContentHash::of(&bytes[3])), None);
+                assert_eq!(
+                    world.blob(world.compartment, &ContentHash::of(&bytes[3])),
+                    None
+                );
             });
         }
 
         #[test]
         fn stored_failure_is_the_error_the_read_returned() {
             run("stored_failure_is_the_error_the_read_returned", |stream| {
+                // One of the three kinds carries a detail of exactly `MAX_DETAIL_LEN` bytes.
+                let longest = stream.count(0, 2);
                 let plans: Vec<_> = KINDS
-                    .map(|kind| {
+                    .into_iter()
+                    .enumerate()
+                    .map(|(nth, kind)| {
                         let (start, skew) = clocks(stream);
                         let taken = stream.keys("taken", 1, 5);
                         let waiting = stream.keys("waiting", 1, 5);
                         let gap = stream.between(1, 1_000);
-                        (start, skew, taken, waiting, gap, port_error(stream, kind))
+                        let shortest = if nth == longest {
+                            PortError::MAX_DETAIL_LEN
+                        } else {
+                            1
+                        };
+                        let error = port_error(stream, kind, shortest);
+                        (start, skew, taken, waiting, gap, error)
                     })
-                    .into();
+                    .collect();
                 for (start, skew, taken, waiting, gap, error) in plans {
                     let ci = source("ci");
                     let world = World::new(start, skew);
@@ -684,13 +685,15 @@ mod acceptance {
                         let (start, skew) = clocks(stream);
                         let first = stream.count(0, 2);
                         let kinds = [KINDS[first], KINDS[(first + stream.count(1, 2)) % 3]];
-                        let errors = kinds.map(|kind| port_error(stream, kind));
+                        let errors = kinds.map(|kind| port_error(stream, kind, 1));
                         let gaps = [stream.between(1, 5_000), stream.between(1, 5_000)];
-                        let moved = BOUND - gaps[1] - stream.between(0, gaps[0] - 1);
-                        (recovers, start, skew, errors, gaps, moved)
+                        // The clock comes to `past` after the bound of both good checks, at most the first
+                        // gap, so it stays within the bound of the first failure and of the later second.
+                        let past = stream.between(1, gaps[0]);
+                        (recovers, start, skew, errors, gaps, past)
                     })
                     .into();
-                for (recovers, start, skew, errors, gaps, moved) in plans {
+                for (recovers, start, skew, errors, gaps, past) in plans {
                     let sources = [source("ci"), source("ci-peer")];
                     let world = World::new(start, skew);
                     for source in &sources {
@@ -711,11 +714,18 @@ mod acceptance {
                         .clone()
                         .map(|failure| (HealthState::Unreadable, failure));
                     assert_eq!(answers(&world), failing);
-                    world.advance(moved);
-                    assert!(
-                        world.now().as_millis() - start > BOUND,
-                        "past both good checks' bound"
-                    );
+                    world
+                        .ports
+                        .record_store()
+                        .set(Timestamp::from_millis(start + BOUND + past));
+                    let now = world.now().as_millis();
+                    assert!(now - start > BOUND, "past both good checks' bound");
+                    for failure in failures.iter().flatten() {
+                        assert!(
+                            now - failure.at().as_millis() <= BOUND,
+                            "within both failures' bound"
+                        );
+                    }
                     assert_eq!(
                         answers(&world),
                         failing,
@@ -738,52 +748,56 @@ mod acceptance {
         #[test]
         fn staleness_is_each_sources_own() {
             run("staleness_is_each_sources_own", |stream| {
-                let (start, skew) = clocks(stream);
-                let low = stream.between(2, 50_000);
-                let high = low + stream.between(1, 50_000);
-                // The never-checked source takes either bound.
-                let bounds = if stream.draw() % 2 == 0 {
-                    [low, high]
-                } else {
-                    [high, low]
-                };
-                let gap = stream.between(1, low - 1);
-                let taken = stream.keys("taken", 1, 4);
-                let (unchecked, checked) = (source("ci"), source("ci-peer"));
-
-                let world = World::new(start, skew);
-                world.register(&unchecked, bounds[0]);
-                world.register(&checked, bounds[1]);
-                world.advance(gap);
-                for key in &taken {
-                    world.push(&checked, arrival(key, key.as_bytes()));
-                }
-                world.kernel.intake(&checked, COMMIT).unwrap();
-                let alive = [
-                    start,
-                    world.cursor(&checked).checked_at.unwrap().as_millis(),
-                ];
-                assert_eq!(alive[1], start + gap, "the good check is the store's time");
-                assert_eq!(world.cursor(&unchecked).checked_at, None);
-                let mut probes: Vec<u64> = (0..2)
-                    .flat_map(|nth| {
-                        [-1_i64, 0, 1]
-                            .map(|step| (alive[nth] + bounds[nth]).saturating_add_signed(step))
+                // Two variants: the never-checked source takes the lower bound, or the higher.
+                let plans: Vec<_> = [false, true]
+                    .map(|swapped| {
+                        let (start, skew) = clocks(stream);
+                        let low = stream.between(2, 50_000);
+                        let high = low + stream.between(1, 50_000);
+                        let bounds = if swapped { [high, low] } else { [low, high] };
+                        let gap = stream.between(1, low - 1);
+                        (start, skew, bounds, gap, stream.keys("taken", 1, 4))
                     })
-                    .collect();
-                probes.sort_unstable();
-                let calm = [HealthState::Quiet, HealthState::Busy];
-                for at in probes {
-                    world.ports.record_store().set(Timestamp::from_millis(at));
-                    for (nth, source) in [&unchecked, &checked].into_iter().enumerate() {
-                        let stale = at - alive[nth] > bounds[nth];
-                        let state = if stale { HealthState::Stale } else { calm[nth] };
-                        let health = world.health(source);
-                        assert_eq!(
-                            health.state, state,
-                            "{source:?} at {at}, alive at {}, bound {}",
-                            alive[nth], bounds[nth]
-                        );
+                    .into();
+                for (start, skew, bounds, gap, taken) in plans {
+                    let (unchecked, checked) = (source("ci"), source("ci-peer"));
+                    let world = World::new(start, skew);
+                    world.register(&unchecked, bounds[0]);
+                    world.register(&checked, bounds[1]);
+                    world.advance(gap);
+                    for key in &taken {
+                        world.push(&checked, arrival(key, key.as_bytes()));
+                    }
+                    world.kernel.intake(&checked, COMMIT).unwrap();
+                    let alive = [
+                        start,
+                        world.cursor(&checked).checked_at.unwrap().as_millis(),
+                    ];
+                    assert_eq!(alive[1], start + gap, "the good check is the store's time");
+                    assert_eq!(world.cursor(&unchecked).checked_at, None);
+                    // A never-checked source ages from its creation. Each source is probed one millisecond before
+                    // its own bound, at it and one past it; `gap < low` keeps every probe after the good check. The
+                    // store's clock moves forward alone, so the probes run in time order.
+                    let mut probes: Vec<u64> = (0..2)
+                        .flat_map(|nth| {
+                            let bound = alive[nth] + bounds[nth];
+                            [bound - 1, bound, bound + 1]
+                        })
+                        .collect();
+                    probes.sort_unstable();
+                    let calm = [HealthState::Quiet, HealthState::Busy];
+                    for at in probes {
+                        world.ports.record_store().set(Timestamp::from_millis(at));
+                        for (nth, source) in [&unchecked, &checked].into_iter().enumerate() {
+                            let stale = at - alive[nth] > bounds[nth];
+                            let state = if stale { HealthState::Stale } else { calm[nth] };
+                            let health = world.health(source);
+                            assert_eq!(
+                                health.state, state,
+                                "{source:?} at {at}, alive at {}, bound {}",
+                                alive[nth], bounds[nth]
+                            );
+                        }
                     }
                 }
             });
@@ -869,7 +883,7 @@ mod acceptance {
                     let taken = stream.keys("taken", 1, 4);
                     let waiting = stream.keys("waiting", 1, 4);
                     let kind = KINDS[stream.count(0, 2)];
-                    let error = port_error(stream, kind);
+                    let error = port_error(stream, kind, 1);
                     let gap = stream.between(1, 30_000);
                     let (ci, unknown) = (source("ci"), source("ci-unregistered"));
 
@@ -879,12 +893,9 @@ mod acceptance {
                         world.push(&unknown, arrival(key, key.as_bytes()));
                     }
                     let (state, commits) = (world.state(), world.commits());
-                    let missing = Err(KernelError::NotFound(Key::SourceCursor(unknown.clone())));
-                    assert_eq!(world.kernel.intake(&unknown, max), missing);
-                    assert_eq!(
-                        world.kernel.intake_health(&unknown).map(|_| ()),
-                        missing.map(|_: IntakeOutcome| ())
-                    );
+                    let missing = KernelError::NotFound(Key::SourceCursor(unknown.clone()));
+                    assert_eq!(world.kernel.intake(&unknown, max), Err(missing.clone()));
+                    assert_eq!(world.kernel.intake_health(&unknown).err(), Some(missing));
                     assert_eq!((world.commits(), world.state()), (commits, state));
                     assert_eq!(
                         world.intake.calls(),

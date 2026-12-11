@@ -82,10 +82,19 @@ fn take<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, &[u8]), BundleError> {
     postcard::take_from_bytes(bytes).map_err(from_postcard)
 }
 
-/// The text at the start of `bytes`, of 1 to `max` bytes, and the bytes after it.
+/// The text at the start of `bytes`, of 1 to `max` bytes, and the bytes after it. The length is bounded before
+/// the text's bytes are read, so a length past `max` is `TooLong` whatever follows it.
 fn text(bytes: &[u8], max: usize) -> Result<(String, &[u8]), BundleError> {
-    let (text, rest) = postcard::take_from_bytes::<&str>(bytes).map_err(from_postcard)?;
-    check_text(text, max)?;
+    let (len, rest) = take::<u64>(bytes)?;
+    match len {
+        0 => return Err(BundleError::Malformed),
+        len if len > max as u64 => return Err(BundleError::TooLong),
+        _ => {}
+    }
+    let (text, rest) = rest
+        .split_at_checked(len as usize)
+        .ok_or(BundleError::Truncated)?;
+    let text = std::str::from_utf8(text).map_err(|_| BundleError::Malformed)?;
     Ok((text.to_owned(), rest))
 }
 
@@ -140,8 +149,9 @@ impl FailureBundle {
     }
 
     /// The form 1 bytes of the bundle: a function of its build, seed, invariant and artifacts alone, so equal
-    /// fields give equal bytes whatever the key. Refuses, in field order, an empty build or invariant with
-    /// `Malformed`, and a build or invariant past its bound or more than `MAX_ARTIFACTS` artifacts with `TooLong`.
+    /// fields give equal bytes whatever the key, and `decode` of them under the bundle's key returns the bundle.
+    /// Refuses, in field order, an empty build or invariant with `Malformed`, and a build or invariant past its
+    /// bound or more than `MAX_ARTIFACTS` artifacts with `TooLong`.
     pub fn encode(&self) -> Result<Vec<u8>, BundleError> {
         check_text(&self.build, MAX_BUILD_LEN)?;
         check_text(&self.invariant, MAX_INVARIANT_LEN)?;
@@ -155,13 +165,14 @@ impl FailureBundle {
             &self.invariant,
             &self.artifacts,
         );
-        postcard::to_allocvec(&fields).map_err(from_postcard)
+        Ok(postcard::to_allocvec(&fields).expect("a growing `Vec` takes every bundle's bytes"))
     }
 
     /// The bundle under `key` whose form 1 bytes are `bytes`. Reads the tag as a varint into a `u64`, then each
     /// field in order with its bound, and checks for a trailing byte last; of two defects the earlier in that
-    /// order is reported. Accepts a varint that carries a needless byte: the bytes are not compared with their
-    /// re-encoding.
+    /// order is reported. A text's length and the artifact count are bounded before the bytes they count are
+    /// read. Accepts a varint that carries a needless byte: the bytes are not compared with their re-encoding.
+    /// `key` is taken as given; `arrival` checks it as a `DeliveryKey`.
     pub fn decode(key: BundleKey, bytes: &[u8]) -> Result<Self, BundleError> {
         let (found, rest) = take::<u64>(bytes)?;
         if found != FORM {
@@ -339,7 +350,10 @@ mod tests {
         let long_build = bundle("k", &"b".repeat(MAX_BUILD_LEN + 1), 1, "i", &[]);
         let long_invariant = bundle("k", "b", 1, &"i".repeat(MAX_INVARIANT_LEN + 1), &[]);
         let many = bundle("k", "b", 1, "i", &vec!["a"; MAX_ARTIFACTS + 1]);
-        for bundle in [long_build, long_invariant, many] {
+        // 129 characters of two bytes each: the bound counts bytes.
+        let wide = "\u{e9}".repeat(MAX_INVARIANT_LEN / 2 + 1);
+        let wide_invariant = bundle("k", "b", 1, &wide, &[]);
+        for bundle in [long_build, long_invariant, many, wide_invariant] {
             assert_eq!(bundle.encode(), Err(BundleError::TooLong));
             assert_eq!(bundle.arrival(), Err(BundleError::TooLong));
         }
@@ -352,6 +366,7 @@ mod tests {
             unchecked(&"b".repeat(MAX_BUILD_LEN + 1), "i", vec![]),
             unchecked("b", &"i".repeat(MAX_INVARIANT_LEN + 1), vec![]),
             unchecked("b", "i", vec![a(); MAX_ARTIFACTS + 1]),
+            unchecked("b", &wide, vec![]),
         ];
         for bytes in rows {
             assert_eq!(decode(&bytes), Err(BundleError::TooLong));
@@ -381,7 +396,18 @@ mod tests {
 
     #[test]
     fn every_proper_prefix_is_truncated() {
-        for whole in [&FIRST[..], &SECOND[..]] {
+        // The longest bundle holds two-byte length prefixes and many artifacts, so its cuts fall inside a
+        // length varint and between artifacts as well.
+        let longest = bundle(
+            "k",
+            &"b".repeat(MAX_BUILD_LEN),
+            u64::MAX,
+            &"i".repeat(MAX_INVARIANT_LEN),
+            &["a/b"; 3],
+        )
+        .encode()
+        .unwrap();
+        for whole in [&FIRST[..], &SECOND[..], &longest[..]] {
             for end in 0..whole.len() {
                 assert_eq!(
                     decode(&whole[..end]),
@@ -394,6 +420,28 @@ mod tests {
         assert_eq!(decode(&[0x80]), Err(BundleError::Truncated));
     }
 
+    /// `decode` answers every byte string, from a fixed stream of 4,096 strings of up to 64 bytes.
+    #[test]
+    fn decode_answers_arbitrary_bytes() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4096 {
+            let len = (next() % 65) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if let Some(tag) = bytes.first_mut() {
+                *tag = 0x01;
+            }
+            if let Ok(bundle) = decode(&bytes) {
+                assert_eq!(decode(&bundle.encode().unwrap()), Ok(bundle));
+            }
+        }
+    }
+
     #[test]
     fn a_tag_other_than_one_is_another_version() {
         for (tag, found) in [(vec![0x00], 0), (vec![0x02], 2), (vec![0xac, 0x02], 300)] {
@@ -404,6 +452,8 @@ mod tests {
             0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
         ];
         assert_eq!(decode(&longer_than_u64), Err(BundleError::Malformed));
+        let seed_longer_than_u64 = [&FIRST[..3], &longer_than_u64[..], &FIRST[4..]].concat();
+        assert_eq!(decode(&seed_longer_than_u64), Err(BundleError::Malformed));
         let max = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
         assert_eq!(decode(&max), Err(BundleError::Version { found: u64::MAX }));
         // A tag 1 with a needless byte is still the tag 1: the bytes are not compared with their re-encoding.
@@ -454,6 +504,10 @@ mod tests {
         let long_then_bad =
             postcard::to_allocvec(&(1_u64, "b".repeat(MAX_BUILD_LEN + 1), 1_u64, "")).unwrap();
         assert_eq!(decode(&long_then_bad), Err(BundleError::TooLong));
+        let long_then_cut = [&[0x01, 0x81, 0x02][..], &[0x62; 8][..]].concat();
+        assert_eq!(decode(&long_then_cut), Err(BundleError::TooLong));
+        let long_and_not_utf8 = [&[0x01, 0x81, 0x02][..], &[0xff; 257][..]].concat();
+        assert_eq!(decode(&long_and_not_utf8), Err(BundleError::TooLong));
         let many_then_cut = [&FIRST[..6], &[0x41][..]].concat();
         assert_eq!(decode(&many_then_cut), Err(BundleError::TooLong));
         let bad = bundle("", "", 1, "i", &[]);

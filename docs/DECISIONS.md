@@ -1076,8 +1076,9 @@ so the bounds live in `encode` and `decode`.
   order, an empty build or invariant with `Malformed` and a field past its bound with `TooLong`. `decode(key,
   bytes)` reads the tag as a varint into a `u64` (`Truncated` for bytes that end inside it, `Malformed` for a
   varint longer than a `u64`), refuses a tag other than 1 with `Version`, then reads each field in order with
-  its bound, the artifact count before any artifact, and checks for a trailing byte last; of two defects the
-  earlier in that order is reported. Bytes that end inside a field give `Truncated`; text outside UTF-8, an
+  its bound, and checks for a trailing byte last; of two defects the earlier in that order is reported. A text's
+  length and the artifact count are bounded before the bytes they count are read, so a length of 257 is
+  `TooLong` whether its bytes are cut or outside UTF-8. Bytes that end inside a field give `Truncated`; text outside UTF-8, an
   empty text and a locator its type refuses give `Malformed`, so the six variants stay six. The dozen lines of
   helpers this needs (the tag read, the map from the codec's error, the trailing-byte check) are repeated in the
   file: the stored form's helpers are private to their module and return its error.
