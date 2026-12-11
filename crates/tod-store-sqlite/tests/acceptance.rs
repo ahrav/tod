@@ -117,23 +117,30 @@ mod acceptance {
                 connection.execute_batch(sql).expect("edit the copy");
             }
 
-            fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+            type Snapshot = Vec<(PathBuf, u32, Option<Vec<u8>>)>;
+
+            fn snapshot(root: &Path) -> Snapshot {
                 let mut entries = Vec::new();
                 let mut pending = vec![root.to_path_buf()];
                 while let Some(dir) = pending.pop() {
                     for entry in fs::read_dir(&dir).expect("read a fixture directory") {
                         let path = entry.expect("read a directory entry").path();
                         let relative = path.strip_prefix(root).expect("under root").to_path_buf();
-                        let kind = fs::symlink_metadata(&path).expect("stat").file_type();
+                        let found = fs::symlink_metadata(&path).expect("stat");
+                        let (kind, mode) = (found.file_type(), found.permissions().mode() & 0o7777);
                         if kind.is_dir() {
                             pending.push(path);
-                            entries.push((relative, None));
+                            entries.push((relative, mode, None));
                         } else {
                             assert!(
                                 kind.is_file(),
                                 "{relative:?} is a directory or a regular file"
                             );
-                            entries.push((relative, Some(fs::read(&path).expect("read a file"))));
+                            entries.push((
+                                relative,
+                                mode,
+                                Some(fs::read(&path).expect("read a file")),
+                            ));
                         }
                     }
                 }
@@ -317,12 +324,23 @@ mod acceptance {
                 )
                 .and_then(|connection| {
                     connection.execute_batch("PRAGMA synchronous = FULL")?;
-                    connection.query_one("PRAGMA journal_mode = WAL", [], |row| {
+                    let mode = connection.query_one("PRAGMA journal_mode = WAL", [], |row| {
                         row.get::<_, String>(0)
                     })?;
+                    assert_eq!(mode, "wal");
+                    let objects: i64 = connection.query_one(
+                        "SELECT count(*) FROM main.sqlite_schema",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(objects, 0);
                     connection.close().map_err(|(_, error)| error)
                 })
                 .expect("leave a database with no table");
+                let db =
+                    fs::read(at("killed_no_table").join(FILE_NAME)).expect("read the WAL database");
+                assert!(db.starts_with(b"SQLite format 3\0"));
+                assert_eq!(db.get(18..20), Some(&[2, 2][..]), "WAL format on disk");
                 for (name, open) in [
                     ("killed_empty_dir", OpenError::NotRegularFile),
                     ("killed_empty_file", absent_id()),
@@ -337,10 +355,16 @@ mod acceptance {
                 fixtures
             }
 
-            fn lengths(entries: &[(PathBuf, Option<Vec<u8>>)]) -> Vec<(&Path, Option<usize>)> {
+            fn lengths(entries: &Snapshot) -> Vec<(&Path, String, Option<usize>)> {
                 entries
                     .iter()
-                    .map(|(path, bytes)| (path.as_path(), bytes.as_ref().map(Vec::len)))
+                    .map(|(path, mode, bytes)| {
+                        (
+                            path.as_path(),
+                            format!("{mode:o}"),
+                            bytes.as_ref().map(Vec::len),
+                        )
+                    })
                     .collect()
             }
 
@@ -379,9 +403,20 @@ mod acceptance {
                     let root = case.join(fixture.name);
                     let store = root.join("store");
                     let before = snapshot(&root);
+                    let assert_unchanged = |operation: &str| {
+                        let after = snapshot(&root);
+                        assert!(
+                            after == before,
+                            "{operation} changed fixture {}: {:?} became {:?}",
+                            fixture.name,
+                            lengths(&before),
+                            lengths(&after)
+                        );
+                    };
                     let refusal = SqliteStore::open(&store, clock()).expect_err(fixture.name);
                     assert_eq!(refusal, fixture.open, "open of fixture {}", fixture.name);
                     assert_no_path(&refusal, &case, &name);
+                    assert_unchanged("open");
                     if fixture.killed_create {
                         let refusal = SqliteStore::create(&store, clock()).expect_err(fixture.name);
                         assert_eq!(
@@ -391,15 +426,8 @@ mod acceptance {
                             fixture.name
                         );
                         assert_no_path(&refusal, &case, &name);
+                        assert_unchanged("create");
                     }
-                    let after = snapshot(&root);
-                    assert!(
-                        after == before,
-                        "the refusal changed fixture {}: {:?} became {:?}",
-                        fixture.name,
-                        lengths(&before),
-                        lengths(&after)
-                    );
                 }
 
                 let control = case.join("control");

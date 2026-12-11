@@ -78,7 +78,7 @@ pub enum OpenError {
     JournalMode,
     /// The file's schema differs from the schema of its own layout.
     Schema,
-    /// The `meta` row is missing or names a layout other than the file's `user_version`.
+    /// The `meta` row is missing, names another layout than `user_version`, or holds a form level below 1 or a clock mark below 0. commentlint: allow(JUDGE)
     Meta,
     /// `from_connection` received a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
     InTransaction,
@@ -152,10 +152,10 @@ impl fmt::Display for OpenError {
             ),
             Self::JournalMode => f.write_str("the store file is not in write-ahead log mode"),
             Self::Schema => f.write_str("the store file's schema differs from its layout's"),
-            Self::Meta => {
-                f.write_str("the store file's meta row is missing or names another layout")
-            }
-            Self::InTransaction => f.write_str("the connection is inside a transaction"),
+            Self::Meta => f.write_str(
+                "the store file's meta row is missing, names another layout or holds a cell out of range",
+            ),
+            Self::InTransaction => f.write_str("the connection has a transaction or an active statement"),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }
     }
