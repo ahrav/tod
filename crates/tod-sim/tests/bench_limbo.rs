@@ -249,20 +249,29 @@ mod bench {
             assert_control(run);
         }
 
+        /// The fault check of one episode, for each arm and each required row. The control counts no fault and
+        /// every call passes. Every other mode counts a fault and shows its effect on the row's first call; the
+        /// outage shows it on every call of the row and a one-shot fault on no call past the first. The calls
+        /// that show the effect number the faults the wrapper counted.
         pub(crate) fn assert_faults(episode: &Episode, mode: Mode) {
             for (arm, pick) in ARMS {
-                let counts = &pick(episode).faults;
+                let record = pick(episode);
+                let counts = &record.faults;
                 assert_eq!(
                     counts.len(),
                     episode.required.len(),
                     "{mode:?} {arm} fault rows"
                 );
-                let record = pick(episode);
                 assert_eq!(
                     record.calls.len(),
                     record.deliveries.len(),
                     "{mode:?} {arm}: one record for each call"
                 );
+                for (row, to) in episode.required.iter().enumerate() {
+                    let missed = mode != Mode::None && counts[row] == 0;
+                    let at = to.as_str();
+                    assert!(!missed, "{mode:?} {arm} row {row} missed its fault at {at}");
+                }
                 for (row, &count) in counts.iter().enumerate() {
                     let to = &episode.required[row];
                     let at = to.as_str();
@@ -275,23 +284,27 @@ mod bench {
                         );
                         continue;
                     }
-                    assert!(
-                        count > 0,
-                        "{mode:?} {arm} row {row} missed its fault at {at}"
-                    );
-                    let mut here = calls.filter(|(_, call)| call.to == *to);
-                    let shown = |&((sent, _), call): &(&(Timestamp, _), &Call)| {
+                    let here = calls.filter(|(_, call)| call.to == *to);
+                    let show = |((sent, _), call): (&(Timestamp, _), &Call)| {
                         applied(mode, row, *sent, call, to, &record.landed)
                     };
-                    let effect = if mode == Mode::Outage {
-                        let every: Vec<_> = here.collect();
-                        !every.is_empty() && every.iter().all(shown)
-                    } else {
-                        here.any(|pair| shown(&pair))
-                    };
+                    let shown: Vec<bool> = here.map(show).collect();
+                    let owed: Vec<bool> = (0..shown.len())
+                        .map(|n| n == 0 || mode == Mode::Outage)
+                        .collect();
+                    let missed = shown.iter().zip(&owed).any(|(&seen, &due)| due && !seen);
                     assert!(
-                        effect,
+                        !shown.is_empty() && !missed,
                         "{mode:?} {arm} row {row} counted a fault the wrapper did not apply at {at}"
+                    );
+                    assert_eq!(
+                        shown, owed,
+                        "{mode:?} {arm} row {row}: a one-shot fault shown past the row's first call at {at}"
+                    );
+                    let applied = shown.iter().filter(|&&seen| seen).count() as u64;
+                    assert_eq!(
+                        applied, count,
+                        "{mode:?} {arm} row {row}: the calls that show the fault against the faults counted at {at}"
                     );
                 }
             }
