@@ -754,7 +754,7 @@ mod tests {
             destination.deliver(&operation(draw), b"row").unwrap();
         }
         let held = destination.writes(&to());
-        let arm = Arm {
+        let mut arm = Arm {
             writes: vec![
                 held.clone(),
                 held[..3].to_vec(),
@@ -772,6 +772,8 @@ mod tests {
         };
         assert_eq!(arm.duplicates(), 5);
         assert_eq!(arm.completions(), 3);
+        arm.completed = vec![true, false, true, false];
+        assert_eq!(arm.completions(), 2, "a true after a false counts");
     }
 
     #[test]
