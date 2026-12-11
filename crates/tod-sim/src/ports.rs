@@ -1339,6 +1339,22 @@ mod tests {
     }
 
     #[test]
+    fn building_a_slots_ports_takes_no_worker_of_the_family() {
+        let family = Arc::new(InMemoryPorts::new(5));
+        let engine: Arc<Scripted> = Arc::new(Scripted::default());
+        let (_ports, gate) = slot_ports(A, Arc::clone(&family), engine);
+        assert!(!gate.is_dead());
+        let twin = InMemoryPorts::new(5);
+        let next = family.worker().ports().entropy;
+        let expected = twin.worker().ports().entropy;
+        assert_eq!(
+            next.next_u128(),
+            expected.next_u128(),
+            "the family's next worker draws the first worker's stream"
+        );
+    }
+
+    #[test]
     fn the_scripted_engine_refuses_a_second_script_at_one_place() {
         let rig = rig();
         rig.engine.grant(A, 0, Grant::FailBefore);

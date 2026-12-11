@@ -630,6 +630,15 @@ mod tests {
         for (id, text) in ids {
             assert_eq!(id.to_string(), text);
         }
+        let alone = FailureId::End {
+            name: "end_waits".to_owned(),
+            clauses: vec!["I3.e".to_owned()],
+        };
+        assert_eq!(
+            alone.to_string(),
+            "end_waits(I3.e)",
+            "one clause keeps the form"
+        );
     }
 
     const fn rank(word: Word) -> u8 {
@@ -897,20 +906,18 @@ mod tests {
             .parse::<u64>()
             .expect_err("past u64")
             .to_string();
-        let text = run_case(
-            &CASES,
-            "sim::i1::passing",
-            Err(error.clone()),
-            &mut Vec::new(),
-        );
+        let mut out = Vec::new();
+        let text = run_case(&CASES, "sim::i1::passing", Err(error.clone()), &mut out);
         let text = text.expect_err("a seed that did not parse");
         assert!(
             text.contains("sim::i1::passing") && text.contains(&error),
             "{text}"
         );
+        assert!(out.is_empty(), "a seed that did not parse runs no case");
 
-        let text = run_case(&CASES, "sim::i9::absent", Ok(0), &mut Vec::new());
+        let text = run_case(&CASES, "sim::i9::absent", Ok(0), &mut out);
         assert!(text.expect_err("no such case").contains("sim::i9::absent"));
+        assert!(out.is_empty(), "a name the list lacks runs no case");
 
         for part in ["sim::i1::pass", "passing", "sim::i1::passing::more", ""] {
             let mut out = Vec::new();

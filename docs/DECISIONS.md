@@ -2499,6 +2499,24 @@ grant table treats it as it treats `get` and `scan`: a fail-before grant is lega
 not. Of the two units that grew the port and wrapped it, the second to land forwards the new methods, and this
 change is the second.
 
+### What the wrappers' and the report's unit tests pin
+
+A probe planted small defects in the wrappers, the report and the draw, one at a time, and the unit tests were
+strengthened until they saw each defect that lies inside this unit's claims. Five readings came out of it:
+
+- The unit tests arm `kill_after` and `fail_next_reads` on the in-memory adapters as tripwires: an armed kill
+  shows that a commit reaches the store once, and an armed read failure shows that a source read stopped at the
+  wrapper. The rig's own code calls neither.
+- The sweep reads a failed run of the right case and seed as it reads a passing one: its witnesses count toward
+  the requirements, it is compared with the other oracle mode, and its premises are checked. A run is left out
+  only where its report names another case or seed, or its seed lies outside 0 to 63.
+- `slot_ports` takes no worker of the adapters' family and draws nothing from its entropy, so building a slot's
+  ports shifts no later worker's stream.
+- `seed::below` panics at a bound of 0: a decision with no candidate is a defect of the rig.
+- The tests judge that a wrapper returns an adapter's error where the in-memory adapter can produce one: a
+  source read, a `deliver` and a commit. The in-memory store reads, blob calls, `ack` and `lookup` return no
+  error, so no test shows a wrapper forwarding one from them.
+
 ### Seeds and the fault plan
 
 The seed expansion into streams, `TOD_SEED`, and the fault plan as a pure value.
