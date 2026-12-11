@@ -1,8 +1,9 @@
 use super::{Check, Concern, RecordDiff, Snapshot, Tally};
 use crate::ports::record_store::Record;
 use crate::records::{
-    FencingToken, Key, OperationState, Serves, Task, TaskId, TaskState, WaitState,
+    FencingToken, Key, Operation, OperationState, Serves, Task, TaskId, TaskState, WaitState,
 };
+
 pub fn i3_c(before: &Snapshot, after: &Snapshot) -> Tally {
     let mut check = Check::new("i3_c");
     for (key, earlier) in before.records() {
@@ -63,14 +64,16 @@ pub fn i6_h(before: &Snapshot, after: &Snapshot) -> Tally {
 /// replaces an `Intended` operation's task.
 pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
     let mut check = Check::new("i2_a");
-    let intended = OperationState::Intended;
     for operation in before.operations() {
         check.premise();
         let later = after.operation(operation.id);
         let kept = later.is_some_and(|later| {
-            let replaced = operation.state == intended
-                && later.state == intended
-                && one_finding(before.task(operation.task), after.task(later.task));
+            let replaced = [operation.state, later.state] == [OperationState::Intended; 2]
+                && one_finding(
+                    before.task(operation.task),
+                    after.task(later.task),
+                    operation,
+                );
             (later.task == operation.task || replaced)
                 && later.destination == operation.destination
                 && later.compartment == operation.compartment
@@ -82,11 +85,11 @@ pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
     check.tally
 }
 
-fn one_finding(earlier: Option<&Task>, later: Option<&Task>) -> bool {
+fn one_finding(earlier: Option<&Task>, later: Option<&Task>, operation: &Operation) -> bool {
     earlier.zip(later).is_some_and(|(earlier, later)| {
         matches!(earlier.serves, Serves::Finding(_))
             && earlier.serves == later.serves
-            && earlier.compartment == later.compartment
+            && [earlier.compartment, later.compartment] == [operation.compartment; 2]
     })
 }
 
@@ -344,10 +347,21 @@ mod tests {
         serving(&mut first, &[2, 3], finding);
         first.operation(2, "audit", OperationState::Intended, None);
         let mut second = first.clone();
-        second.edit_operation(2, "audit", |operation| operation.task = task_id(3));
+        second.edit_operation(2, "audit", |operation| {
+            operation.task = task_id(3);
+            operation.scope = ScopeId::mint(at(1), 3).expect("a millisecond inside the id range");
+            operation.payload_hash = ContentHash::of(b"a new wording");
+        });
         let (before, after) = (first.snapshot(), second.snapshot());
         let tally = check_step(&before, &after);
         assert!(tally.is_clean(), "{tally:?}");
+        let mut elsewhere = first.clone();
+        let scope = ScopeId::mint(at(1), 2).expect("a millisecond inside the id range");
+        elsewhere.edit_operation(2, "audit", |operation| {
+            operation.compartment = CompartmentId::of(scope);
+        });
+        let mut elsewhere_moved = elsewhere.clone();
+        elsewhere_moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
         let mut marked = first.clone();
         marked.edit_operation(2, "audit", |operation| {
             operation.state = OperationState::Dispatched;
@@ -363,7 +377,12 @@ mod tests {
         serving(&mut other, &[3], Serves::Finding(subject));
         let mut other_moved = other.clone();
         other_moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
-        for (before, after) in [(marked, moved), (goal, goal_moved), (other, other_moved)] {
+        for (before, after) in [
+            (marked, moved),
+            (goal, goal_moved),
+            (other, other_moved),
+            (elsewhere, elsewhere_moved),
+        ] {
             assert_only(&i2_a(&before.snapshot(), &after.snapshot()), "I2.a");
         }
     }

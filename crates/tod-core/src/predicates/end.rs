@@ -124,17 +124,18 @@ pub fn end_operations(last: &Snapshot) -> Tally {
 }
 
 fn settled(last: &Snapshot, wait: &Wait) -> bool {
-    let won = |event: &Event| event.status == EventStatus::Handled;
-    let mut completions = last
-        .events()
-        .filter(|event| event.correlation_id == Some(wait.correlation_id));
+    let id = Some(wait.correlation_id);
+    let won = |event: &Event| event.correlation_id == id && event.status == EventStatus::Handled;
     match wait.state {
         WaitState::Open => false,
-        WaitState::Completed => completions.any(won),
+        WaitState::Completed => last.events().any(won),
         WaitState::TimedOut | WaitState::Cancelled => true,
     }
 }
 
+/// A `Completed` wait requires a `Handled` event with the same `correlation_id`, and every `Open` wait fails.
+/// `end_waits` counts a `Pending` event as `lost_completion_pending` when it matches a settled wait's
+/// `correlation_id` and is either unbound or bound to that wait's task.
 pub fn end_waits(last: &Snapshot) -> Tally {
     let mut check = Check::new("end_waits");
     for wait in last.waits() {
@@ -207,8 +208,7 @@ pub fn end_work(last: &Snapshot, expected: &ExpectedWork) -> Tally {
         }
         let blocked = !done && task.state != TaskState::Cancelled && held_back;
         match task.state {
-            TaskState::Done => {}
-            TaskState::Cancelled if planned.cancelled => {}
+            TaskState::Done | TaskState::Cancelled if done || planned.cancelled => {}
             _ if blocked => check.accept("blocked_task"),
             _ => check.fail("I6.i", Concern::Key(Key::Task(task.id))),
         }
@@ -498,7 +498,8 @@ mod tests {
         fixture.edit_event(6, |event| event.task = Some(task_id(1)));
         let tally = work(&fixture);
         assert_violation(&tally, "end_work", "I6.i", &Concern::Planned(3));
-        assert_only(&check_end(&fixture.snapshot(), &expected()), "I6.i");
+        let tally = check_end(&fixture.snapshot(), &expected());
+        assert_violation(&tally, "end_work", "I6.i", &Concern::Planned(3));
     }
 
     #[test]

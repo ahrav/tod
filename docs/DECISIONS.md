@@ -1887,15 +1887,15 @@ later one's time, since a clock move takes no snapshot of its own.
 
 | Function | Kind | Clause and condition | Premise counted |
 |---|---|---|---|
-| `i1_a` | state | I1.a: each push that the stored length covers has a stored event with its delivery id | each push below the stored length |
-| `i1_b` | state | I1.b: the acknowledged length never passes the stored one | each source acknowledged past 0 |
+| `i1_a` | state | I1.a: each push at or before the stored position has a stored event with its delivery id, and the stored position lies at or before the last push | each push below the stored position |
+| `i1_b` | state | I1.b: the acknowledged position never passes the stored one, both read as push ordinals | each source acknowledged past 0 |
 | `i3_a` | state | I3.a: a `Handled` event with a correlation id has its wait stored and not `Open` | each such event |
 | `i5_e` | state, with a source and the probe's answer | I5.e with I5.f: the answer's state is one the snapshot allows (below) | each call |
 | `i3_c` | step | I3.c: a wait that is not `Open` before the step is equal after it, store version included | each such wait |
 | `i3_d` | step | I3.d: a wait enters `TimedOut` only where the later time is at or past its deadline: the deadline the earlier snapshot stores for the `Open` wait, or the wait's own stored deadline where it is first stored as `TimedOut` | each wait `TimedOut` after and `Open` or absent before |
 | `i6_h` | step | I6.h: a task that enters `Cancelled` stores a higher fencing token than the earlier snapshot stores for it; a task first stored as `Cancelled` fails, since only a cancel of a stored task stores `Cancelled` | each such task |
 | `i6_c` | step, with the task and the token of the lease of the verb in flight | I6.c and I6.d as one id, `I6.c, I6.d`: the snapshot before the difference stores the lease's token for the lease's task; I6.h: that task is not `Cancelled`. A token mismatch reports `I6.c, I6.d` alone, and I6.h stands where the token matches | each difference that is not empty and not exempt |
-| `i2_a` | step | I2.a: an operation stored before the step stands after it under the same id with the same task, destination and compartment; an operation `Intended` in both snapshots may pass to another task that serves the same finding in the same compartment | each operation stored before |
+| `i2_a` | step | I2.a: an operation stored before the step stands after it under the same id with the same task, destination and compartment; an operation `Intended` in both snapshots may pass to another task that serves the same finding, both tasks in the operation's compartment | each operation stored before |
 
 `i6_c` reads no expiry and no time. The caller decides which differences belong to a fenced verb; the function
 judges the one it is given.
@@ -1976,7 +1976,8 @@ classifies a task as blocked by decision 9's own definition: stored neither `Don
 an `Unknown` operation with no write held at its destination. Each operation exempted this way counts as the
 accepted state `operation_of_blocked_task`, so a run in which the exemption carried many rows shows it. A task
 that holds no such `Unknown` operation is no blocked task, and its `Intended` and `Dispatched` operations fail
-I2.m as before. `end_work` classifies blocked by the plan's rows; a planned task that `end_operations` counts as
+I2.m unless the task is stored as `Cancelled`. A task outside the plan is judged by `end_operations` alone, and
+the exemption reads decision 9's snapshot definition for it as for every task. `end_work` classifies blocked by the plan's rows; a planned task that `end_operations` counts as
 blocked through an operation off its rows fails I6.i there.
 
 ### An operation keeps its id between two states

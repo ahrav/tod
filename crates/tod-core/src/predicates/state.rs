@@ -14,6 +14,9 @@ pub fn i1_a(snapshot: &Snapshot) -> Tally {
                 check.fail("I1.a", Concern::Delivery(delivery));
             }
         }
+        if log.stored > log.pushed.len() {
+            check.fail("I1.a", Concern::Source(log.source.clone()));
+        }
     }
     check.tally
 }
@@ -176,6 +179,15 @@ mod tests {
         let alpha = Concern::Source(source("alpha"));
         assert_violation(&i1_b(&fixture.snapshot()), "i1_b", "I1.b", &alpha);
         assert_only(&check_state(&fixture.snapshot()), "I1.b");
+    }
+
+    #[test]
+    fn a_stored_position_past_the_last_push_fails_i1_a() {
+        let mut fixture = history();
+        fixture.push("gamma", &["g1"], 2, 2);
+        let gamma = Concern::Source(source("gamma"));
+        assert_violation(&i1_a(&fixture.snapshot()), "i1_a", "I1.a", &gamma);
+        assert_only(&check_state(&fixture.snapshot()), "I1.a");
     }
 
     #[test]
