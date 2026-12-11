@@ -155,9 +155,12 @@ impl SqliteStore {
     /// when opening the files.
     ///
     /// The caller gives a store whose files the engine can write, as for `from_connection`: `open` reads the
-    /// owner's write bit of each engine file and the main file's access. A store whose log or index is
-    /// read-only for a cause the owner bit does not show (an immutable attribute, a read-only mount) opens, since
-    /// the engine opens such a file read-only, and the engine refuses the handle's first write.
+    /// owner's write bit of the main file and of each engine file, and the main file's access. A store whose
+    /// log or index is read-only for a cause the owner bit does not show (an immutable attribute, a read-only
+    /// mount) opens, since the engine opens such a file read-only, and the engine refuses the handle's first
+    /// write.
+    ///
+    /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
     /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
     /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
@@ -191,7 +194,7 @@ impl SqliteStore {
             return Err(OpenError::NotRegularFile);
         };
         let mut mode = directory.permissions().mode() | file.permissions().mode();
-        let (mut journal, mut protected) = (false, false);
+        let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 mode |= found.permissions().mode();
