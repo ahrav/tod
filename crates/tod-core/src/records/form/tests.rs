@@ -2978,9 +2978,12 @@ fn decode_refuses_by_its_first_broken_rule() {
 fn the_bounded_output_refuses_the_byte_past_the_bound() {
     use super::{Bounded, MAX_BODY_LEN};
     use postcard::ser_flavors::Flavor;
-    let mut output = Bounded(vec![0; MAX_BODY_LEN - 1]);
+    let mut output = Bounded {
+        bytes: vec![0; MAX_BODY_LEN - 1],
+        limit: MAX_BODY_LEN,
+    };
     assert_eq!(output.try_push(7), Ok(()));
-    assert_eq!(output.0.len(), MAX_BODY_LEN);
+    assert_eq!(output.bytes.len(), MAX_BODY_LEN);
     assert_eq!(
         output.try_push(7),
         Err(postcard::Error::SerializeBufferFull)
@@ -2989,31 +2992,31 @@ fn the_bounded_output_refuses_the_byte_past_the_bound() {
         output.try_extend(&[7]),
         Err(postcard::Error::SerializeBufferFull)
     );
-    assert_eq!(output.0.len(), MAX_BODY_LEN);
+    assert_eq!(output.bytes.len(), MAX_BODY_LEN);
 }
 
 #[test]
 fn the_bounded_output_grows_by_doubling_up_to_the_bound() {
     use super::{Bounded, MAX_BODY_LEN};
     use postcard::ser_flavors::Flavor;
-    let mut output = Bounded(Vec::new());
+    let mut output = Bounded::new(MAX_BODY_LEN);
     let (mut capacity, mut growths) = (0, vec![]);
     for len in 1..=300 {
         assert_eq!(output.try_push(7), Ok(()));
-        if output.0.capacity() != capacity {
-            capacity = output.0.capacity();
+        if output.bytes.capacity() != capacity {
+            capacity = output.bytes.capacity();
             growths.push((len, capacity));
         }
     }
     assert_eq!(growths, [(1, 64), (65, 128), (129, 256), (257, 512)]);
     assert_eq!(output.try_extend(&[7; 2000]), Ok(()));
-    assert_eq!(output.0.capacity(), 2300, "a request past the double");
-    while output.0.len() < MAX_BODY_LEN {
-        let room = MAX_BODY_LEN - output.0.len();
+    assert_eq!(output.bytes.capacity(), 2300, "a request past the double");
+    while output.bytes.len() < MAX_BODY_LEN {
+        let room = MAX_BODY_LEN - output.bytes.len();
         assert_eq!(output.try_extend(&[7; 4096][..room.min(4096)]), Ok(()));
-        assert!(output.0.capacity() <= MAX_BODY_LEN);
+        assert!(output.bytes.capacity() <= MAX_BODY_LEN);
     }
-    assert_eq!(output.0.capacity(), MAX_BODY_LEN);
+    assert_eq!(output.bytes.capacity(), MAX_BODY_LEN);
 }
 
 /// A label, a bounded text and a counter each read back their own JSON, a format with transparent newtype
