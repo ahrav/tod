@@ -1708,10 +1708,12 @@ mod tests {
             let once = Transaction::new().put(row(), Expect::Absent);
             once.put(row(), Expect::Absent)
         };
+        let fence_alone = Transaction::new().fence(absent, token);
         let key = Key::Task(task.id);
         let refusals = [
             (fenced(), vec![key.clone()], CommitError::Fenced(absent)),
             (invalid(), vec![key.clone(), key], CommitError::Invalid),
+            (fence_alone, vec![], CommitError::Fenced(absent)),
         ];
         for grant in [Grant::Proceed, Grant::ApplyAndFail] {
             for (transaction, puts, refusal) in refusals.clone() {
@@ -1727,6 +1729,54 @@ mod tests {
                 assert_eq!(rig.engine.seen(), seen, "{grant:?}");
                 assert_eq!(stored(&rig.adapters, &task), None, "{grant:?}");
             }
+            let rig = rig();
+            rig.adapters.record_store().kill_after(0);
+            rig.engine.grant(A, 0, grant);
+            let result = rig.a.record_store.commit(put(&task));
+            assert_eq!(result, Err(CommitError::Unavailable), "{grant:?}");
+            let stopped = Outcome::Refused(CommitError::Unavailable);
+            let seen = before_after(A, &commit_call(&task), stopped);
+            assert_eq!(rig.engine.seen(), seen, "{grant:?}: the store's own answer");
+            assert_eq!(stored(&rig.adapters, &task), None, "{grant:?}");
+        }
+    }
+
+    #[test]
+    fn a_peer_slots_call_of_any_method_nests_inside_before_of_any_method() {
+        for outer in METHODS {
+            let rig = rig();
+            rig.adapters.intake().push(&source(), arrival());
+            let b = rig.b.clone();
+            rig.engine.nest(A, 0, move || {
+                for inner in METHODS {
+                    let nested = invoke(&b, inner);
+                    assert_eq!(nested, None, "{inner:?} inside {outer:?}");
+                }
+            });
+            let own = task(4);
+            let (result, call) = match outer {
+                Method::Commit => {
+                    let result = rig.a.record_store.commit(put(&own));
+                    (
+                        result.err().map(|error| error.to_string()),
+                        commit_call(&own),
+                    )
+                }
+                _ => {
+                    let result = invoke(&rig.a, outer);
+                    (result.map(|kind| kind.to_string()), invoked(outer))
+                }
+            };
+            assert_eq!(result, None, "{outer:?} returns behind the nested calls");
+            let nested = METHODS.map(|inner| before_after(B, &invoked(inner), Outcome::Done));
+            let expected = [
+                vec![Seen::Before(A, call.clone())],
+                nested.concat(),
+                vec![Seen::After(A, call, Outcome::Done)],
+            ]
+            .concat();
+            assert_eq!(rig.engine.seen(), expected, "{outer:?}");
+            assert_eq!(rig.engine.unused(), NONE, "{outer:?}");
         }
     }
 

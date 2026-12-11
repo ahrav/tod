@@ -830,6 +830,24 @@ mod tests {
         report
     }
 
+    fn early(seed: u64, _: Oracle) -> Report {
+        let mut report = Report::new("sim::i0::early", seed);
+        report.witnesses.insert("both", 1);
+        report
+    }
+
+    fn late(seed: u64, _: Oracle) -> Report {
+        let mut report = Report::new("sim::i9::late", seed);
+        report.witnesses.insert("both", 1);
+        report
+    }
+
+    fn marked(seed: u64, _: Oracle) -> Report {
+        let mut report = failed("sim::i6::marked", seed);
+        report.witnesses.insert("seen_failing", 1);
+        report
+    }
+
     fn never(_: u64, _: Oracle) -> Report {
         panic!("a case of a doubled name ran")
     }
@@ -945,6 +963,20 @@ mod tests {
             );
             assert!(out.is_empty(), "no case ran and no line was written");
         }
+        let apart = [
+            case("sim::i8::twice", never),
+            case("sim::i1::passing", never),
+            case("sim::i8::twice", never),
+        ];
+        let mut out = Vec::new();
+        let text = run_case(&apart, "sim::i1::passing", Ok(0), &mut out);
+        assert_eq!(
+            text.expect_err("a doubled name with a case between the two"),
+            "tod-sim: the list holds two cases named sim::i8::twice"
+        );
+        assert!(out.is_empty(), "no case ran and no line was written");
+        let found = sweep(&apart, 0, &[], &[]);
+        assert_eq!(found, ["the list holds two cases named sim::i8::twice"]);
     }
 
     #[test]
@@ -1192,6 +1224,40 @@ mod tests {
             found, expected,
             "both failed runs are named, compared and checked for the premise"
         );
+
+        let marked = [case("sim::i6::marked", marked)];
+        let found = sweep(&marked, 0, &[("seen_failing", Some("sim::i6::"))], &[]);
+        assert_eq!(
+            found.len(),
+            65,
+            "64 failed runs and the failed oracle-on run"
+        );
+        assert!(
+            !found.iter().any(|line| line.contains("seen_failing")),
+            "a failed run of the right case and seed credits its witnesses"
+        );
+    }
+
+    #[test]
+    fn the_sweep_finds_a_witness_in_any_case_under_its_prefix() {
+        let cases = [case("sim::i0::early", early), case("sim::i9::late", late)];
+        let witnesses = [
+            ("both", Some("sim::i9::")),
+            ("both", Some("sim::i0::")),
+            ("both", None),
+        ];
+        let found = sweep(&cases, 0, &witnesses, &[]);
+        assert_eq!(
+            found,
+            Vec::<String>::new(),
+            "each case counts for its prefix"
+        );
+        let found = sweep(&cases, 0, &[("both", Some("sim::i5::"))], &[]);
+        let expected = [
+            "the witness both never occurred in a case under sim::i5:: for seeds 0 to 63; it occurred in \
+             sim::i0::early, sim::i9::late",
+        ];
+        assert_eq!(found, expected);
     }
 
     #[test]
