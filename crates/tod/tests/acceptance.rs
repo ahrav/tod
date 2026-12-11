@@ -1,3 +1,8 @@
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+#[path = "../../tod-blob-fs/tests/support/scratch.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod scratch;
+
 mod acceptance {
     mod p1 {
         mod prompt_rebuilt_exactly {
@@ -1239,11 +1244,33 @@ mod acceptance {
                 use tod_store_sqlite::SqliteStore;
 
                 let seed = seed();
-                let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-                    .join(format!("prompt-rebuilt-exactly-on-disk-{seed}"));
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir).expect("the case's directory is made");
-                let root = dir.join("stores");
+                let dir = crate::scratch::Scratch::new(
+                    std::path::Path::new(env!("CARGO_TARGET_TMPDIR")),
+                    "prompt-rebuilt-exactly-on-disk",
+                    Some(seed),
+                );
+                // The session puts and reads in the compartments of the home and the foreign context alone. commentlint: allow(JUDGE)
+                let databases =
+                    [context(1).compartment, context(2).compartment].map(|compartment| {
+                        let bytes = compartment.scope().to_bytes();
+                        bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                            + ".db"
+                    });
+                let made_blobs = |blobs: std::path::PathBuf| {
+                    let blobs = dir.made_dir(blobs);
+                    dir.made_file(blobs.join("LAYOUT"));
+                    for database in &databases {
+                        dir.made_database(blobs.join(database));
+                    }
+                };
+                let root = dir.made_dir(dir.join("stores"));
+                let records = dir.made_dir(root.join(stores::RECORDS));
+                dir.made_database(records.join("store.db"));
+                made_blobs(root.join(stores::BLOBS));
+                made_blobs(dir.join("new-blobs"));
                 let memory = InMemoryPorts::new(seed);
                 let mut held: Option<(Arc<SqliteStore>, Arc<FsBlobStore>)> = None;
                 let mut opens = 0;
@@ -1309,7 +1336,7 @@ mod acceptance {
                     );
                 }
                 drop(ports);
-                std::fs::remove_dir_all(&dir).expect("the case's directory is removed");
+                dir.finish();
             }
         }
     }

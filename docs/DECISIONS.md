@@ -3027,3 +3027,14 @@ cannot remove, a directory that holds an entry the run did not make among them, 
 names the path, and the directory stays. The check and each removal are separate calls, so the guarantee covers
 each directory as it stood at its check. The bench holds the blob store's file names as the blob store's layout 1
 writes them; a name a later layout adds stays, and the run fails with its directory's path.
+
+The tests of the package `tod` take the blob store's helper, `crates/tod-blob-fs/tests/support/scratch.rs`, through
+a `#[path]` module in each test binary and in the unit tests of `footprint.rs`, so the workspace holds the one
+design of "The tests remove what they made, by name" for both packages; a case's directory name starts with the
+name of the package whose binary includes the helper. The helper's own tests stay in `tod-blob-fs`. Each case of
+`tests/mix.rs`, `tests/relative_root.rs` and `prompt_rebuilt_exactly::on_disk` takes a new directory through
+`Scratch::new` under `CARGO_TARGET_TMPDIR`, the on-disk case with its seed in the name, records each store's
+directory, its file or marker, each compartment's file and the engine's files beside each database file, its
+own fixtures and the directories it makes, and ends with `Scratch::finish`. A case that reopens a store keeps
+the same directory for both opens. This replaces, for those cases, the ticket's words "removed before use and
+after success".

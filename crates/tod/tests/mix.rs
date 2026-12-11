@@ -1,3 +1,8 @@
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+#[path = "../../tod-blob-fs/tests/support/scratch.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod scratch;
+
 mod mix {
     use std::collections::BTreeMap;
 
@@ -347,24 +352,55 @@ mod mix {
         };
         pub use tod_store_sqlite::{SqliteStore, system_clock};
 
+        pub use crate::scratch::Scratch;
+
         /// The values of issue #40, written here apart from the code under test. commentlint: allow(JUDGE)
         pub const START: u64 = 1_800_000_000_000;
         pub const RECORDS: &str = "records";
         pub const BLOBS: &str = "blobs";
 
-        pub fn scratch(name: &str) -> PathBuf {
-            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).expect("the scratch directory is made");
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                .expect("the scratch directory's mode is set");
-            dir
+        /// A new directory of the case under `CARGO_TARGET_TMPDIR`, made with mode 0700 by a call that fails where commentlint: allow(JUDGE)
+        /// the name exists; `Scratch::finish` removes what the case recorded, by name. commentlint: allow(JUDGE)
+        pub fn scratch(case: &str) -> Scratch {
+            Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case, None)
         }
 
-        /// Makes `dir` with mode 0700 whatever the umask. commentlint: allow(JUDGE)
-        pub fn private_dir(dir: &Path) {
-            fs::create_dir(dir).expect("the directory is made");
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        /// Records for teardown the record store at `root/records`: its directory and its file, with the engine's commentlint: allow(JUDGE)
+        /// files. commentlint: allow(JUDGE)
+        pub fn made_records(case: &Scratch, root: &Path) {
+            let records = case.made_dir(root.join(RECORDS));
+            case.made_database(records.join("store.db"));
+        }
+
+        /// Records for teardown the blob store at `root/blobs`: its directory, its marker and the file of each of commentlint: allow(JUDGE)
+        /// `compartments`, with the engine's files. commentlint: allow(JUDGE)
+        pub fn made_blobs(case: &Scratch, root: &Path, compartments: &[CompartmentId]) {
+            let blobs = case.made_dir(root.join(BLOBS));
+            case.made_file(blobs.join("LAYOUT"));
+            for &compartment in compartments {
+                case.made_database(blobs.join(file_name(compartment)));
+            }
+        }
+
+        /// Records for teardown the two stores that a take-in of the mix makes under `root`. commentlint: allow(JUDGE)
+        pub fn made_take(case: &Scratch, root: &Path) {
+            let start = Timestamp::from_millis(START);
+            let compartments: Vec<CompartmentId> = (0..4)
+                .map(|n| {
+                    CompartmentId::of(
+                        ScopeId::mint(start, mint_draw(n)).expect("the start has ids"),
+                    )
+                })
+                .collect();
+            made_records(case, root);
+            made_blobs(case, root, &compartments);
+        }
+
+        /// The compartment of the first scope minted at `START`, which the store cases put in. commentlint: allow(JUDGE)
+        pub fn first_compartment() -> CompartmentId {
+            CompartmentId::of(
+                ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids"),
+            )
         }
 
         /// Every entry under `dir` by its relative path, with a file's bytes and `None` for a directory. commentlint: allow(JUDGE)
@@ -444,6 +480,11 @@ mod mix {
     fn stores_creates_both_stores_under_one_root_and_opens_them_again() {
         let dir = scratch("mix-stores-create");
         fs::create_dir(dir.join("empty")).expect("an empty root is made");
+        for root in ["absent", "empty"] {
+            let root = dir.made_dir(dir.join(root));
+            made_records(&dir, &root);
+            made_blobs(&dir, &root, &[first_compartment()]);
+        }
         fs::set_permissions(dir.join("empty"), fs::Permissions::from_mode(0o755))
             .expect("the empty root's mode is set");
         let wall = || {
@@ -524,7 +565,7 @@ mod mix {
                 "the refused create leaves the pair unchanged"
             );
         }
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
@@ -542,18 +583,18 @@ mod mix {
         let absent = dir.join("absent");
         assert!(nothing(stores::open(&absent)));
         assert!(!absent.exists());
-        fs::write(dir.join("file"), b"kept").expect("a regular file is written");
+        fs::write(dir.made_file(dir.join("file")), b"kept").expect("a regular file is written");
         assert!(nothing(stores::open(&dir.join("file").join("below"))));
         assert_eq!(names(&dir), ["file"]);
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     #[test]
     fn stores_refuses_a_root_with_one_store_of_the_two() {
         let dir = scratch("mix-stores-one");
-        let records_only = dir.join("records-only");
-        private_dir(&records_only);
+        let records_only = dir.owner_dir(dir.join("records-only"));
+        made_records(&dir, &records_only);
         let records = SqliteStore::create(&records_only.join(RECORDS), host())
             .expect("the record store is made");
         let scope = ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids");
@@ -569,8 +610,8 @@ mod mix {
             .commit(Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent))
             .expect("the cursor commits");
         drop(records);
-        let blobs_only = dir.join("blobs-only");
-        private_dir(&blobs_only);
+        let blobs_only = dir.owner_dir(dir.join("blobs-only"));
+        made_blobs(&dir, &blobs_only, &[compartment]);
         let blobs = FsBlobStore::create(&blobs_only.join(BLOBS), Durability::Full)
             .expect("the blob store is made");
         blobs.put(compartment, b"payload").expect("the blob is put");
@@ -612,9 +653,8 @@ mod mix {
             assert_eq!(names(root), [held], "the root keeps its one store alone");
         }
         // A link to nothing at a store name still holds the name. commentlint: allow(JUDGE)
-        let dangling = dir.join("dangling");
-        private_dir(&dangling);
-        std::os::unix::fs::symlink(dir.join("nowhere"), dangling.join(RECORDS))
+        let dangling = dir.owner_dir(dir.join("dangling"));
+        std::os::unix::fs::symlink(dir.join("nowhere"), dir.made_file(dangling.join(RECORDS)))
             .expect("the link is made");
         let taken = take_in(&dangling, 30);
         assert!(
@@ -622,13 +662,15 @@ mod mix {
             "{taken:?}"
         );
         assert_eq!(names(&dangling), [RECORDS]);
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     #[test]
     fn stores_open_refuses_a_blob_store_made_with_nosync() {
         let dir = scratch("mix-stores-nosync");
+        made_records(&dir, &dir);
+        made_blobs(&dir, &dir, &[]);
         drop(SqliteStore::create(&dir.join(RECORDS), host()).expect("the record store is made"));
         drop(
             FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
@@ -641,7 +683,7 @@ mod mix {
             before,
             "the refused open leaves both stores unchanged"
         );
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     /// An empty `records` beside a `NoSync` blob store: judging the blob store first answers `NotFull`, where the commentlint: allow(JUDGE)
@@ -651,6 +693,8 @@ mod mix {
     fn stores_open_judges_the_blob_store_first() {
         let dir = scratch("mix-stores-blob-first");
         fs::create_dir(dir.join(RECORDS)).expect("an empty records directory is made");
+        dir.made_dir(dir.join(RECORDS));
+        made_blobs(&dir, &dir, &[]);
         drop(
             FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
                 .expect("the blob store is made"),
@@ -658,7 +702,7 @@ mod mix {
         let before = snapshot(&dir);
         assert!(matches!(stores::open(&dir), Err(stores::Error::NotFull)));
         assert_eq!(snapshot(&dir), before, "the refused open changes nothing");
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     /// A root that its group can write, and a link at the root's name, are refused by both functions, which make commentlint: allow(JUDGE)
@@ -667,37 +711,33 @@ mod mix {
     #[test]
     fn stores_refuses_a_shared_root_and_a_linked_root() {
         let dir = scratch("mix-stores-private");
-        let shared = dir.join("shared");
-        fs::create_dir(&shared).expect("the root is made");
+        let shared = dir.owner_dir(dir.join("shared"));
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).expect("the mode is set");
-        let target = dir.join("target");
-        fs::create_dir(&target).expect("the link's target is made");
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("the mode is set");
-        let linked = dir.join("linked");
+        let target = dir.owner_dir(dir.join("target"));
+        let linked = dir.made_file(dir.join("linked"));
         std::os::unix::fs::symlink(&target, &linked).expect("the link is made");
         let trailing = PathBuf::from(format!("{}/", linked.display()));
-        let others = dir.join("others");
-        fs::create_dir(&others).expect("the root is made");
+        let others = dir.owner_dir(dir.join("others"));
         fs::set_permissions(&others, fs::Permissions::from_mode(0o702)).expect("the mode is set");
-        let file = dir.join("file");
+        let file = dir.made_file(dir.join("file"));
         fs::write(&file, b"kept").expect("a regular file is written");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("the mode is set");
         // A shared root and a linked root that each hold one store answer `NotPrivate`, judged before the pair. commentlint: allow(JUDGE)
-        let shared_one = dir.join("shared-one");
-        private_dir(&shared_one);
+        let shared_one = dir.owner_dir(dir.join("shared-one"));
+        made_records(&dir, &shared_one);
         drop(
             SqliteStore::create(&shared_one.join(RECORDS), host())
                 .expect("the record store is made"),
         );
         fs::set_permissions(&shared_one, fs::Permissions::from_mode(0o770))
             .expect("the mode is set");
-        let one_target = dir.join("one-target");
-        private_dir(&one_target);
+        let one_target = dir.owner_dir(dir.join("one-target"));
+        made_records(&dir, &one_target);
         drop(
             SqliteStore::create(&one_target.join(RECORDS), host())
                 .expect("the record store is made"),
         );
-        let linked_one = dir.join("linked-one");
+        let linked_one = dir.made_file(dir.join("linked-one"));
         std::os::unix::fs::symlink(&one_target, &linked_one).expect("the link is made");
         let held = [snapshot(&shared_one), snapshot(&one_target)];
         for root in [
@@ -733,7 +773,7 @@ mod mix {
         }
         assert_eq!(names(&shared), Vec::<String>::new());
         assert_eq!(names(&target), Vec::<String>::new());
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     /// `create` syncs the directory that holds the root's entry, opened through `..`: for a root spelled commentlint: allow(JUDGE)
@@ -744,27 +784,27 @@ mod mix {
     #[test]
     fn stores_create_syncs_the_directory_that_holds_the_root() {
         let dir = scratch("mix-stores-parent-sync");
-        let pair = dir.join("pair");
-        private_dir(&pair);
-        let child = pair.join("child");
-        private_dir(&child);
+        let pair = dir.owner_dir(dir.join("pair"));
+        let child = dir.owner_dir(pair.join("child"));
         fs::set_permissions(&child, fs::Permissions::from_mode(0o300)).expect("the mode is set");
         if fs::File::open(&child).is_ok() {
             // The process reads past mode bits, so the case observes nothing. commentlint: allow(JUDGE)
             fs::set_permissions(&child, fs::Permissions::from_mode(0o700))
                 .expect("the mode is set");
-            fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+            dir.finish();
             return;
         }
+        made_records(&dir, &pair);
+        made_blobs(&dir, &pair, &[]);
         let (records, blobs) = stores::create(&child.join("..")).expect("both stores are made");
         drop((records, blobs));
         fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).expect("the mode is set");
         assert_eq!(names(&pair), [BLOBS, "child", RECORDS]);
 
-        let parent = dir.join("parent");
-        private_dir(&parent);
-        let existing = parent.join("existing");
-        private_dir(&existing);
+        let parent = dir.owner_dir(dir.join("parent"));
+        let existing = dir.owner_dir(parent.join("existing"));
+        // The wiring makes an absent root before the parent's sync fails, so the refused call leaves it. commentlint: allow(JUDGE)
+        dir.made_dir(parent.join("absent"));
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).expect("the mode is set");
         for root in [parent.join("absent"), existing.clone()] {
             let refused = stores::create(&root);
@@ -782,9 +822,11 @@ mod mix {
             );
         }
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        made_records(&dir, &existing);
+        made_blobs(&dir, &existing, &[]);
         drop(stores::create(&existing).expect("a retry makes both stores"));
         assert_eq!(names(&existing), [BLOBS, RECORDS]);
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     /// An empty path names no root: each of the three calls refuses it and makes nothing. commentlint: allow(JUDGE)
@@ -808,14 +850,13 @@ mod mix {
     fn the_bench_fails_on_an_unknown_name_and_an_unusable_directory() {
         // Every name resolves inside this fixture, so a bench that lost its guard could reach this fixture alone. commentlint: allow(JUDGE)
         let dir = scratch("mix-bench-refusals");
-        fs::write(dir.join("sentinel"), b"kept").expect("a sentinel is written");
-        let parent = dir.join("parent");
-        private_dir(&parent);
-        fs::write(parent.join("sentinel"), b"kept").expect("a sentinel is written");
-        fs::create_dir(parent.join("burst_intake")).expect("a directory of another name is made");
-        let absolute = dir.join("absolute");
-        private_dir(&absolute);
-        fs::write(absolute.join("sentinel"), b"kept").expect("a sentinel is written");
+        fs::write(dir.made_file(dir.join("sentinel")), b"kept").expect("a sentinel is written");
+        let parent = dir.owner_dir(dir.join("parent"));
+        fs::write(dir.made_file(parent.join("sentinel")), b"kept").expect("a sentinel is written");
+        dir.owner_dir(parent.join("burst_intake"));
+        let absolute = dir.owner_dir(dir.join("absolute"));
+        fs::write(dir.made_file(absolute.join("sentinel")), b"kept")
+            .expect("a sentinel is written");
         let absolute = absolute.display().to_string();
         let before = snapshot(&dir);
         for name in [
@@ -843,7 +884,7 @@ mod mix {
             std::process::ExitCode::FAILURE
         );
         assert_eq!(snapshot(&dir), before, "a file as the parent stays a file");
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
@@ -851,6 +892,7 @@ mod mix {
     fn the_footprint_of_2000_events_equals_a_walk_and_reads_back() {
         const TAKEN: usize = 2_000;
         let dir = scratch("mix-footprint-2000");
+        made_take(&dir, &dir);
         let footprint = take_in(&dir, TAKEN as u64).expect("the footprint takes the events in");
         let events = &events(0)[..TAKEN];
         let mut distinct: BTreeMap<(u64, u64), usize> = BTreeMap::new();
@@ -990,16 +1032,19 @@ mod mix {
                 "compartment {index} holds one row for each distinct payload"
             );
         }
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     #[test]
     fn two_footprints_of_the_same_events_are_equal() {
         let dir = scratch("mix-footprint-twice");
-        let (first, second) = (dir.join("first"), dir.join("second"));
-        private_dir(&first);
-        private_dir(&second);
+        let (first, second) = (
+            dir.owner_dir(dir.join("first")),
+            dir.owner_dir(dir.join("second")),
+        );
+        made_take(&dir, &first);
+        made_take(&dir, &second);
         let one = take_in(&first, 600).expect("the first footprint takes the events in");
         let two = take_in(&second, 600).expect("the second footprint takes the events in");
         // The tallies and every file's name and length agree; allocated blocks can differ between trees. commentlint: allow(JUDGE)
@@ -1018,7 +1063,7 @@ mod mix {
                 .collect()
         };
         assert_eq!(lengths(&first), lengths(&second));
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     /// A reader holds the record store's file open while the footprint runs, so the engine keeps its log and
@@ -1027,6 +1072,7 @@ mod mix {
     #[test]
     fn the_footprint_fails_where_an_engine_log_remains() {
         let dir = scratch("mix-footprint-log");
+        made_take(&dir, &dir);
         let log = dir.join(RECORDS).join("store.db-wal");
         let (opened, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
         let reader = std::thread::spawn({
@@ -1064,7 +1110,7 @@ mod mix {
             .expect("the reader held the file open");
         release.0.send(()).expect("the reader waits");
         reader.join().expect("the reader ends");
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
@@ -1072,6 +1118,7 @@ mod mix {
     #[ignore = "takes the whole mix in; run by name for the split"]
     fn footprint_split() {
         let dir = scratch("mix-footprint-split");
+        made_take(&dir, &dir);
         let footprint = take_in(&dir, EVENTS).expect("the footprint takes the mix in");
         let (records, blobs) = (walk(&dir.join(RECORDS)), walk(&dir.join(BLOBS)));
         let figures = format!("{footprint:?}, records {records}, blobs {blobs}");
@@ -1103,6 +1150,6 @@ mod mix {
             "records {records} blobs {blobs} distinct_bytes {} blobs_beyond_distinct {beyond} distinct_payloads {}",
             footprint.distinct_bytes, footprint.writing_puts
         );
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        dir.finish();
     }
 }
