@@ -3447,6 +3447,14 @@ take indexed reads: the dedupe of `intake` reads `event_by_delivery` for each ar
 reads the task's operations through `records_with` over `OperationTask`. `scan` stays on the port for tests and
 tools.
 
+On the bundled engine the SQLite reads take three shapes the query plans showed. The two time columns take
+partial indexes on `(column, key)`, so `(column, key) > (?, ?)` seeks to the cursor with no sort of a time group;
+the six equality columns take single-column partial indexes like the landed four. `records_with` compares the
+cursor's kind as `?kind <= entry kind AND key > ?key`, binding a zero-length key for a cursor of an earlier kind,
+since the row-value form `(kind, key) > (?, ?)` walks the entry's rows from the start on every page. `records_due`
+maps a cursor of another kind in Rust: an earlier kind starts at the cursor's time with a zero-length key, a later
+kind one millisecond past it, and a later kind at the largest time returns an empty page with no statement.
+
 This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
 index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". It replaces three
 published sentences of the record store's specification: one method and one layout step for each read (two
