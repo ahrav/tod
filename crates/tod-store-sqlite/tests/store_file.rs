@@ -3094,9 +3094,12 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
     assert_refusal_keeps_the_files(&dir, &before, adopted, &refused, "from_connection");
     let actions = seen.lock().expect("lock the record").clone();
     assert!(writes(&actions).is_empty(), "{:?}", writes(&actions));
+    let begin = last_position(&actions, "Transaction", "Begin");
+    let check = position(&actions, "Read", "table_name: \"record\"");
+    let rollback = last_position(&actions, "Transaction", "Rollback");
     assert!(
-        position(&actions, "Transaction", "Begin").is_some(),
-        "the check runs inside the migration's transaction: {actions:?}"
+        matches!((begin, check, rollback), (Some(a), Some(b), Some(c)) if a < b && b < c),
+        "the first read of the record table stands inside the migration's transaction: {actions:?}"
     );
 
     Connection::open(newer.join(FILE_NAME))
