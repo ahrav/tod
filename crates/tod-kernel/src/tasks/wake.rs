@@ -23,9 +23,8 @@ impl Kernel {
     /// lacks the task's compartment.
     pub fn wake_context(&self, task: TaskId) -> Result<WakeContext, KernelError> {
         let (task, _) = self.load::<Task>(&Key::Task(task))?.ok_or(DENIED)?;
-        let chain = self
-            .scope_chain(task.scope, &mut Vec::new())?
-            .ok_or(DENIED)?;
+        let mut rows = Vec::new();
+        let chain = self.scope_chain(task.scope, &mut rows)?.ok_or(DENIED)?;
         if !chain
             .iter()
             .all(|(scope, _)| scope.authority.can_read(task.compartment))
@@ -46,6 +45,9 @@ impl Kernel {
             &IndexEntry::PendingEventTask(task.id),
             |(event, _): (Event, u64)| event.id,
         )?;
+        if !self.unchanged(&rows)? {
+            return Err(KernelError::Contended);
+        }
         Ok(WakeContext::new(
             task,
             goal_versions,

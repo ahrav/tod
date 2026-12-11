@@ -3563,7 +3563,12 @@ and no safety rule, since `settle_wait` judges each offer. The verb commits noth
 `claim` grants a lease and only a settlement or a registration settles a wait.
 
 **The wake context is a projection of the task record.** `wake_context(task)` makes one pass of reads with no
-attempt loop and no second check of versions, and never calls `read`. It returns the task; the goal version of
+attempt loop and never calls `read`. Directly ahead of its return it checks once, through `unchanged`, that every
+scope of the chain still holds the store version it read, and answers `Contended` with nothing served where one
+moved; the task's rows and the lists get no recheck. So the read sets that admit the call held together at one
+instant during it, and a grant moved between two scope loads cannot admit a read that no single instant allowed.
+This amends decision 3 of the specification and the ticket's "One pass" line, which said the verb makes no second
+check of versions, by the lead's ruling after the decision panel's vote. It returns the task; the goal version of
 each scope from the task's scope to the root, through `scope_chain`; every operation of the task through
 `IndexEntry::OperationTask`, ordered `Unknown`, `Dispatched`, `Intended`, `Failed`, `Confirmed` and by id inside a
 state, a rank written out in `tasks/wake.rs` since `OperationState` has no order of its own; every wait through

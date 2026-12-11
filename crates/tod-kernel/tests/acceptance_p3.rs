@@ -5,7 +5,7 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::record_store::{
-    Expect, Guard, InMemoryRecordStore, PageLimit, Record, RecordStore, Versioned,
+    Expect, Guard, InMemoryRecordStore, PageLimit, Record, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -1421,6 +1421,56 @@ mod acceptance {
             let unresolved = fixture_task(&rig, orphan, None);
             let call = || later.kernel.wake_context(unresolved);
             assert_refused(observer, later.records(), &rig.destination, denied, call);
+
+            let (child_row, root_row) = (scope_of(&rig, child), scope_of(&rig, rig.scope));
+            let root_shut = Scope {
+                authority: rig.scope_record(rig.scope, None, &[]).authority,
+                ..root_row.clone()
+            };
+            rig.put(Record::Scope(root_shut));
+            let version = |scope| rig.row(&Key::Scope(scope)).version();
+            let (child_version, root_version) = (version(child), version(rig.scope));
+            let child_shut = Scope {
+                authority: rig.scope_record(child, Some(rig.scope), &[]).authority,
+                ..child_row.clone()
+            };
+            let swap = Transaction::new()
+                .put(Record::Scope(child_shut), Expect::Version(child_version))
+                .put(Record::Scope(root_row), Expect::Version(root_version));
+            let hooked = Hooked::over(rig.worker_store());
+            let sharing = rig.destination.sharing("hooked waker", vec![]);
+            let waker = kernel_of(&rig, hooked.clone(), sharing.clone());
+            let handoff = Handoff::new();
+            let (hand, watch) = (handoff.clone(), rig.worker_store());
+            hooked.after_get(Key::Scope(child), move || {
+                assert_eq!(watch.commit(swap), Ok(()));
+                hand.hand(&watch);
+            });
+            let contended = KernelError::Contended;
+            let call = || waker.wake_context(task);
+            assert_refused_after_hook(
+                observer,
+                hooked.records(),
+                &sharing,
+                &handoff,
+                contended,
+                call,
+            );
+            assert_eq!(
+                hooked.ran().after_get,
+                1,
+                "{run}: the grant moved between the two loads"
+            );
+            let denied = KernelError::Denied(DenialKind::Read);
+            let call = || waker.wake_context(task);
+            assert_refused(observer, hooked.records(), &sharing, denied, call);
+            rig.put(Record::Scope(child_row));
+            let served = quiet(&rig, hooked.records(), || waker.wake_context(task));
+            assert_eq!(
+                served,
+                Ok(expect(parked_order)),
+                "{run}: served once both scopes grant"
+            );
 
             assert_eq!(rig.kernel.cancel_task(task), Ok(()), "{run}");
             let cancelled = wake(&earlier);
