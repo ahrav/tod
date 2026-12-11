@@ -538,6 +538,18 @@ mod tests {
             None,
             "a passing report has none"
         );
+        let text = failed(case, u64::MAX)
+            .failure_text()
+            .expect("a failed report");
+        for line in [
+            "tod-sim: case sim::i6::stale_holder_is_fenced_inside_a_verb failed at seed 18446744073709551615",
+            "replay: TOD_SEED=18446744073709551615 cargo test -p tod-sim -- \
+             sim::i6::stale_holder_is_fenced_inside_a_verb --exact",
+            "replay: cargo run --release --locked --bin tod-sim -- --seed 18446744073709551615 --case \
+             sim::i6::stale_holder_is_fenced_inside_a_verb",
+        ] {
+            assert!(text.lines().any(|held| held == line), "{line}\n{text}");
+        }
     }
 
     #[test]
@@ -665,6 +677,19 @@ mod tests {
                  premises=none accepted=none calls=fault:0,liveness:0"
             )
         );
+        let mut edge = Report::new("sim::i1::a", u64::MAX);
+        edge.trace = trace([1, 2]);
+        edge.witnesses.insert("ack_moved", 0);
+        let bytes = [decision(1).to_bytes(), decision(2).to_bytes()].concat();
+        let digest = hex(&ContentHash::of(&bytes));
+        assert_eq!(
+            edge.line(),
+            format!(
+                "tod-sim case=sim::i1::a seed=18446744073709551615 digest={digest} words=none verdict=pass \
+                 witnesses=ack_moved:0 premises=none accepted=none calls=fault:0,liveness:0"
+            ),
+            "the largest seed, the digest of the run's own trace and a counter stored at zero"
+        );
         assert_eq!(
             hex(&ContentHash::of(&[0])),
             "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
@@ -790,6 +815,21 @@ mod tests {
         report
     }
 
+    fn inner(seed: u64, _: Oracle) -> Report {
+        let mut report = Report::new("outer::sim::i1::inner", seed);
+        report.witnesses.insert("inner_only", 1);
+        report
+    }
+
+    fn broken(seed: u64, oracle: Oracle) -> Report {
+        let mut report = Report::new("sim::i4::broken", seed);
+        report.trace = trace([seed, u64::from(oracle == Oracle::On)]);
+        if seed == 64 {
+            report.failure = failed("sim::i4::broken", seed).failure;
+        }
+        report
+    }
+
     fn never(_: u64, _: Oracle) -> Report {
         panic!("a case of a doubled name ran")
     }
@@ -851,6 +891,14 @@ mod tests {
 
         let text = run_case(&CASES, "sim::i9::absent", Ok(0), &mut Vec::new());
         assert!(text.expect_err("no such case").contains("sim::i9::absent"));
+
+        for part in ["sim::i1::pass", "passing", "sim::i1::passing::more", ""] {
+            let mut out = Vec::new();
+            let text = run_case(&CASES, part, Ok(7), &mut out);
+            let expected = format!("tod-sim: no case of the list is named {part}");
+            assert_eq!(text, Err(expected), "a case is found by its whole name");
+            assert!(out.is_empty(), "no case ran for {part:?}");
+        }
     }
 
     #[test]
@@ -1107,6 +1155,42 @@ mod tests {
         assert!(
             !found.iter().any(|line| line.contains("premise")),
             "a rejected oracle-on run takes no premise check"
+        );
+    }
+
+    #[test]
+    fn the_sweep_reads_a_prefix_at_the_start_of_a_case_name() {
+        let inner = [case("outer::sim::i1::inner", inner)];
+        let witnesses = [("inner_only", Some("sim::i1::"))];
+        let found = sweep(&inner, 0, &witnesses, &[("probe_judged", "sim::i1::")]);
+        let expected = [
+            "the premise probe_judged: no case stands under sim::i1::",
+            "the witness inner_only never occurred in a case under sim::i1:: for seeds 0 to 63; it occurred in \
+             outer::sim::i1::inner",
+        ];
+        assert_eq!(
+            found, expected,
+            "a name that holds the prefix past its start stands outside it"
+        );
+    }
+
+    #[test]
+    fn the_sweep_compares_and_checks_a_failed_comparison_run_too() {
+        let broken_case = [case("sim::i4::broken", broken)];
+        let found = sweep(&broken_case, 64, &[], &[("probe_judged", "sim::i4::")]);
+        let failure = broken(64, Oracle::On)
+            .failure_text()
+            .expect("a failed report");
+        let expected = [
+            "case sim::i4::broken at seed 64 failed with the oracle off: I6.c".to_owned(),
+            format!("case sim::i4::broken at seed 64 failed with the oracle on: I6.c\n{failure}"),
+            "case sim::i4::broken at seed 64: the digest differs between the oracle off and on".to_owned(),
+            "case sim::i4::broken at seed 64: the premise probe_judged stayed at zero with the oracle on"
+                .to_owned(),
+        ];
+        assert_eq!(
+            found, expected,
+            "both failed runs are named, compared and checked for the premise"
         );
     }
 

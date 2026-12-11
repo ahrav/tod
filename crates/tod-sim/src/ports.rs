@@ -600,14 +600,14 @@ mod tests {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{
-        CommitError, Expect, Record, RecordKind, RecordStore, Transaction,
+        CommitError, Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::ports::{blob_store, clock, destination, entropy, intake, record_store};
     use tod_core::records::{
-        CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind,
-        FencingToken, Key, Operation, OperationId, Position, ScopeId, Serves, SourceId, Task,
-        TaskId, Timestamp,
+        CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
+        EffectKind, EventKind, FencingToken, Key, Operation, OperationId, Position, ScopeId,
+        Serves, SourceId, Task, TaskId, Timestamp,
     };
     use tod_core::verbs::{HealthState, IntakeHealth, Lease};
 
@@ -767,9 +767,6 @@ mod tests {
 
     #[test]
     fn the_indexed_store_reads_pass_through_or_fail_before() {
-        use tod_core::ports::record_store::PageLimit;
-        use tod_core::records::{CorrelationId, DeliveryId};
-
         let rig = rig();
         let raw = rig.adapters.ports();
         let key = DeliveryKey::new("d1").expect("a valid delivery key");
@@ -982,6 +979,16 @@ mod tests {
         };
         let payloads: [&[u8]; 2] = [b"first", b"second"];
         destination::conformance(rig.a.destination.as_ref(), &to(), payloads, &observe, 1);
+        let halted = Arc::new(rig.adapters.worker());
+        halted.record_store().kill_after(0);
+        let (stopped, gate_c) = slot_ports(SlotId(2), halted, rig.engine.clone());
+        record_store::conformance_indexed(
+            rig.a.record_store.as_ref(),
+            rig.b.record_store.as_ref(),
+            stopped.record_store.as_ref(),
+            2,
+        );
+        assert!(!gate_c.is_dead(), "the stopped handle's slot stays live");
         assert!(
             !rig.gate.is_dead() && !rig.gate_b.is_dead(),
             "both slots stay live"
@@ -1301,7 +1308,12 @@ mod tests {
             Timestamp::from_millis(40),
             "the clock still answers"
         );
-        let _draw = rig.a.entropy.next_u128();
+        let twin = InMemoryPorts::new(5).ports().entropy;
+        assert_eq!(
+            rig.a.entropy.next_u128(),
+            twin.next_u128(),
+            "the stream still draws the adapter's values"
+        );
         for _ in made..64 {
             assert_eq!(failed(store.now()), unavailable);
         }
@@ -1457,25 +1469,26 @@ mod tests {
         }
     }
 
+    const METHODS: [Method; 14] = [
+        Method::Now,
+        Method::Get,
+        Method::Scan,
+        Method::EventByDelivery,
+        Method::PendingSummary,
+        Method::PendingByCorrelation,
+        Method::OpenWaitsOfTask,
+        Method::Commit,
+        Method::BlobPut,
+        Method::BlobGet,
+        Method::Read,
+        Method::Ack,
+        Method::Deliver,
+        Method::Lookup,
+    ];
+
     #[test]
     fn a_grant_that_the_table_rules_out_panics() {
-        let methods = [
-            Method::Now,
-            Method::Get,
-            Method::Scan,
-            Method::EventByDelivery,
-            Method::PendingSummary,
-            Method::PendingByCorrelation,
-            Method::OpenWaitsOfTask,
-            Method::Commit,
-            Method::BlobPut,
-            Method::BlobGet,
-            Method::Read,
-            Method::Ack,
-            Method::Deliver,
-            Method::Lookup,
-        ];
-        for method in methods {
+        for method in METHODS {
             let (port, fail_before, apply_and_fail) = row(method);
             assert_eq!(method.port(), port, "{method:?}");
             assert!(method.allows(Grant::Proceed), "{method:?}");
@@ -1501,6 +1514,220 @@ mod tests {
         let text = payload.downcast_ref::<String>().map_or("", String::as_str);
         assert!(text.starts_with(ILLEGAL_GRANT), "{text}");
         assert_eq!(rig.engine.seen(), vec![Seen::Before(A, call)]);
+    }
+
+    fn delivery() -> DeliveryId {
+        let key = DeliveryKey::new("d1").expect("a valid delivery key");
+        DeliveryId::new(source(), key)
+    }
+
+    fn correlation() -> CorrelationId {
+        CorrelationId::mint(at(), 9).expect("a time inside the id range")
+    }
+
+    /// `invoke` makes one call of `method` through `ports`, with the arguments that `invoked` and `untouched`
+    /// read: `task(2)`, `operation(3, b"body")` and the blob `x`. It returns `None` for a successful call and
+    /// `Some(kind)` for a `PortError` or a `CommitError::Unavailable`.
+    ///
+    /// # Panics
+    ///
+    /// On a commit that the store refused.
+    fn invoke(ports: &Ports, method: Method) -> Option<PortErrorKind> {
+        let (task, operation) = (task(2), operation(3, b"body"));
+        let (store, limit) = (&ports.record_store, PageLimit::MAX);
+        match method {
+            Method::Now => failed(store.now()),
+            Method::Get => failed(store.get(&Key::Task(task.id))),
+            Method::Scan => failed(store.scan(RecordKind::Task)),
+            Method::EventByDelivery => failed(store.event_by_delivery(&delivery())),
+            Method::PendingSummary => failed(store.pending_event_summary(&source())),
+            Method::PendingByCorrelation => {
+                failed(store.pending_events_by_correlation(correlation(), None, limit))
+            }
+            Method::OpenWaitsOfTask => failed(store.open_waits_of_task(task.id, None, limit)),
+            Method::Commit => match store.commit(put(&task)) {
+                Ok(()) => None,
+                Err(CommitError::Unavailable) => Some(PortErrorKind::Unavailable),
+                Err(refusal) => panic!("the store refused the commit: {refusal}"),
+            },
+            Method::BlobPut => failed(ports.blob_store.put(compartment(), b"x")),
+            Method::BlobGet => failed(ports.blob_store.get(compartment(), &ContentHash::of(b"x"))),
+            Method::Read => failed(ports.intake.read(&source(), Position::START, 4)),
+            Method::Ack => failed(ports.intake.ack(&source(), one())),
+            Method::Deliver => failed(ports.destination.deliver(&operation, b"body")),
+            Method::Lookup => failed(ports.destination.lookup(&operation)),
+        }
+    }
+
+    /// `invoked` predicts the `Call` the engine sees for `invoke`'s call of `method`.
+    fn invoked(method: Method) -> Call {
+        match method {
+            Method::Now
+            | Method::Get
+            | Method::Scan
+            | Method::EventByDelivery
+            | Method::PendingSummary
+            | Method::PendingByCorrelation
+            | Method::OpenWaitsOfTask
+            | Method::BlobPut
+            | Method::BlobGet => plain(method),
+            Method::Commit => commit_call(&task(2)),
+            Method::Read | Method::Ack => source_call(method),
+            Method::Deliver | Method::Lookup => operation_call(method, &operation(3, b"body")),
+        }
+    }
+
+    /// The armed failure lets `untouched` detect an earlier read of the intake adapter.
+    fn armed_rig() -> Rig {
+        let rig = rig();
+        rig.adapters.intake().push(&source(), arrival());
+        rig.adapters.intake().fail_next_reads(&source(), 1);
+        rig
+    }
+
+    /// `untouched` compares slot A's adapters with the state `armed_rig` gave them, and consumes the armed read
+    /// failure.
+    fn untouched(rig: &Rig, why: &str) {
+        let raw = rig.adapters.ports();
+        assert_eq!(stored(&rig.adapters, &task(2)), None, "{why}: the commit");
+        assert_eq!(rig.adapters.record_store().commits(), 0, "{why}");
+        let acked = rig.adapters.intake().acked(&source());
+        assert_eq!(acked, Position::START, "{why}: the ack");
+        assert_eq!(sent(&rig.adapters), [], "{why}: the deliver");
+        let blob = raw.blob_store.get(compartment(), &ContentHash::of(b"x"));
+        assert_eq!(blob, Ok(None), "{why}: the blob put");
+        let armed = raw.intake.read(&source(), Position::START, 4);
+        let unavailable = Some(PortErrorKind::Unavailable);
+        assert_eq!(failed(armed), unavailable, "{why}: the source read");
+    }
+
+    #[test]
+    fn fail_before_ends_every_legal_method_but_deliver_at_before() {
+        let mut failed_before = 0;
+        for method in METHODS {
+            let (_, legal, _) = row(method);
+            if !legal || method == Method::Deliver {
+                continue;
+            }
+            let rig = armed_rig();
+            rig.engine.grant(A, 0, Grant::FailBefore);
+            let unavailable = Some(PortErrorKind::Unavailable);
+            assert_eq!(invoke(&rig.a, method), unavailable, "{method:?}");
+            let seen = [Seen::Before(A, invoked(method))];
+            assert_eq!(rig.engine.seen(), seen, "{method:?}: one `before`");
+            assert!(!rig.gate.is_dead(), "{method:?}: the slot stays live");
+            assert_eq!(rig.engine.unused(), NONE, "{method:?}");
+            untouched(&rig, &format!("fail-before on {method:?}"));
+            failed_before += 1;
+        }
+        assert_eq!(
+            failed_before, 10,
+            "the ten rows of the table's first column"
+        );
+    }
+
+    #[test]
+    fn a_crash_grant_on_any_method_reaches_no_adapter_and_every_later_call_is_dead() {
+        for crashed in METHODS {
+            let rig = armed_rig();
+            rig.engine.grant(A, 0, Grant::Crash);
+            let unavailable = Some(PortErrorKind::Unavailable);
+            assert_eq!(invoke(&rig.a, crashed), unavailable, "{crashed:?}");
+            assert!(rig.gate.is_dead(), "{crashed:?}");
+            let seen = [Seen::Before(A, invoked(crashed))];
+            assert_eq!(rig.engine.seen(), seen, "{crashed:?}");
+            for method in METHODS {
+                let dead = invoke(&rig.a, method);
+                assert_eq!(dead, unavailable, "{method:?} after {crashed:?}");
+            }
+            assert_eq!(rig.engine.seen(), seen, "{crashed:?}: the dead calls");
+            assert!(!rig.gate_b.is_dead(), "{crashed:?}: the peer slot");
+            untouched(&rig, &format!("a crash on {crashed:?}"));
+        }
+    }
+
+    #[test]
+    fn every_grant_that_the_table_rules_out_panics_before_the_adapter() {
+        let mut refused = 0;
+        for method in METHODS {
+            let (_, fail_before, apply_and_fail) = row(method);
+            let grants = [
+                (Grant::FailBefore, fail_before),
+                (Grant::ApplyAndFail, apply_and_fail),
+            ];
+            for (grant, _) in grants.into_iter().filter(|(_, legal)| !legal) {
+                let rig = armed_rig();
+                rig.engine.grant(A, 0, grant);
+                let call = catch_unwind(AssertUnwindSafe(|| invoke(&rig.a, method)));
+                let payload = call.expect_err("the wrapper panics");
+                let text = payload.downcast_ref::<String>().map_or("", String::as_str);
+                let place = format!("{grant:?} on {method:?}");
+                assert!(text.starts_with(ILLEGAL_GRANT), "{place}: {text}");
+                let seen = [Seen::Before(A, invoked(method))];
+                assert_eq!(rig.engine.seen(), seen, "{place}");
+                assert!(!rig.gate.is_dead(), "{place}: the slot stays live");
+                untouched(&rig, &place);
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 15, "3 fail-before rows and 12 apply-and-fail rows");
+    }
+
+    #[test]
+    fn a_commit_reaches_the_store_once() {
+        for grant in [Grant::Proceed, Grant::ApplyAndFail] {
+            let rig = rig();
+            let task = task(2);
+            rig.adapters.record_store().kill_after(1);
+            rig.engine.grant(A, 0, grant);
+            let result = rig.a.record_store.commit(put(&task));
+            let expected = match grant {
+                Grant::ApplyAndFail => Err(CommitError::Unavailable),
+                _ => Ok(()),
+            };
+            assert_eq!(result, expected, "{grant:?}");
+            let row = Some(Record::Task(task.clone()));
+            assert_eq!(stored(&rig.adapters, &task), row, "{grant:?}");
+            let store = rig.adapters.record_store();
+            assert_eq!(store.commits(), 1, "{grant:?}");
+            assert!(!store.killed(), "{grant:?}: a second send meets the kill");
+        }
+    }
+
+    #[test]
+    fn a_refused_commit_returns_the_stores_answer_under_either_grant() {
+        let (task, absent) = (task(2), task(8).id);
+        let token = FencingToken::new(1).expect("a token");
+        let row = || Record::Task(task.clone());
+        let fenced = || {
+            Transaction::new()
+                .fence(absent, token)
+                .put(row(), Expect::Absent)
+        };
+        let invalid = || {
+            let once = Transaction::new().put(row(), Expect::Absent);
+            once.put(row(), Expect::Absent)
+        };
+        let key = Key::Task(task.id);
+        let refusals = [
+            (fenced(), vec![key.clone()], CommitError::Fenced(absent)),
+            (invalid(), vec![key.clone(), key], CommitError::Invalid),
+        ];
+        for grant in [Grant::Proceed, Grant::ApplyAndFail] {
+            for (transaction, puts, refusal) in refusals.clone() {
+                let rig = rig();
+                rig.engine.grant(A, 0, grant);
+                let result = rig.a.record_store.commit(transaction);
+                assert_eq!(result, Err(refusal.clone()), "{grant:?}");
+                let call = Call {
+                    method: Method::Commit,
+                    keys: Keys::Puts(puts),
+                };
+                let seen = before_after(A, &call, Outcome::Refused(refusal));
+                assert_eq!(rig.engine.seen(), seen, "{grant:?}");
+                assert_eq!(stored(&rig.adapters, &task), None, "{grant:?}");
+            }
+        }
     }
 
     #[test]
