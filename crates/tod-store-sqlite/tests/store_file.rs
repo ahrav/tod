@@ -1988,11 +1988,7 @@ fn from_connection_refuses_schema_repair_mode() {
             .expect_err("a root page past the file"),
         OpenError::Damaged { code: 11 }
     );
-    assert_eq!(
-        listing(&dir),
-        before,
-        "the cold refusal leaves the store as it was"
-    );
+    kept_empty_log(&dir, &before);
     let warm = Connection::open(&path).expect("open");
     warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
         .expect("turn on repair mode");
@@ -2013,11 +2009,7 @@ fn from_connection_refuses_schema_repair_mode() {
         SqliteStore::from_connection(warm, clock()).expect_err("a schema cached in repair mode"),
         OpenError::Damaged { code: 11 }
     );
-    assert_eq!(
-        listing(&dir),
-        before,
-        "the warm refusal leaves the store as it was"
-    );
+    kept_empty_log(&dir, &before);
     remove(&parent);
 }
 
@@ -2066,8 +2058,9 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
     remove(&parent);
 }
 
-/// A refusal at the `synchronous` statement, before `FULL` is verified, of a store with no log: the first read
-/// opened an empty log and its index, which hold no frame, so the refused connection's close removes both.
+/// A refusal at the `synchronous` statement, before `FULL` is verified, of a store with no log: the first read commentlint: allow(JUDGE)
+/// opened an empty log and its index, which hold no frame. `open`'s own connection runs at the engine's default commentlint: allow(JUDGE)
+/// `FULL`, so its close removes both; a caller's connection closes with the checkpoint off and keeps both. commentlint: allow(JUDGE)
 #[test]
 fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_was() {
     let parent = fresh("unverified-full");
@@ -2081,9 +2074,35 @@ fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_wa
             OpenError::Damaged { code: 11 },
             "adopted: {adopt}"
         );
+        if adopt {
+            kept_empty_log(&dir, &store_alone(bytes));
+        }
         assert_eq!(listing(&dir), store_alone(bytes), "adopted: {adopt}");
     }
     remove(&parent);
+}
+
+/// A caller's connection refused before `FULL` is verified closes with the checkpoint off: the store file stands commentlint: allow(JUDGE)
+/// as `before` holds it, beside the empty log and the index that its first read opened. A refusal by `open` then commentlint: allow(JUDGE)
+/// closes its own connection, at `FULL`, with the checkpoint, which removes both. commentlint: allow(JUDGE)
+fn kept_empty_log(dir: &Path, before: &[(std::ffi::OsString, Entry)]) {
+    let log = dir.join(format!("{FILE_NAME}-wal"));
+    assert_eq!(fs::symlink_metadata(&log).expect("the kept log").len(), 0);
+    let index = dir.join(format!("{FILE_NAME}-shm"));
+    assert!(
+        index.try_exists().expect("check for the index"),
+        "the kept index"
+    );
+    let engine_files = [log.file_name(), index.file_name()];
+    let mut rest = listing(dir);
+    rest.retain(|(name, _)| !engine_files.contains(&Some(name.as_os_str())));
+    assert_eq!(rest, before, "the store file stands as it was");
+    SqliteStore::open(dir, clock()).expect_err("the store stays refused");
+    assert_eq!(
+        listing(dir),
+        before,
+        "the close at FULL removes the log and index"
+    );
 }
 
 /// A peer's commit at `FULL` can reach the log after a refusal samples it and before the refused connection commentlint: allow(JUDGE)

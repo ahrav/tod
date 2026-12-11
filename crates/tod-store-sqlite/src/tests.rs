@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -527,8 +528,10 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
             .expect("turn the close checkpoint on");
         assert!(!hold(&connection).expect("hold the log"), "{sql}");
-        let refusal = admit(&connection).expect_err("an active statement");
+        let full = Cell::new(false);
+        let refusal = admit(&connection, &full).expect_err("an active statement");
         assert_eq!(refusal, OpenError::InTransaction, "{sql}");
+        assert!(!full.get(), "{sql}: the refusal verifies no FULL");
         assert!(
             refusal.to_string().contains("active statement"),
             "{refusal}"
@@ -539,7 +542,9 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"
         );
     }
-    assert!(admit(&connection).is_ok());
+    let full = Cell::new(false);
+    assert!(admit(&connection, &full).is_ok());
+    assert!(full.get(), "an admitted connection reads back FULL");
     drop(connection);
     remove(&dir);
 }
@@ -554,7 +559,12 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
             "PRAGMA synchronous = OFF; BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;",
         )
         .expect("stage a write at synchronous OFF");
-    assert_eq!(admit(&connection), Err(OpenError::InTransaction));
+    let full = Cell::new(false);
+    assert_eq!(admit(&connection, &full), Err(OpenError::InTransaction));
+    assert!(
+        !full.get(),
+        "a refusal inside a transaction closes with the checkpoint off whatever the rollback did"
+    );
     assert!(connection.is_autocommit());
     let level: i64 = connection
         .query_row("PRAGMA synchronous", [], |row| row.get(0))

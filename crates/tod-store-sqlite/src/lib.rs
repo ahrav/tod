@@ -276,11 +276,15 @@ impl SqliteStore {
     /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the commentlint: allow(JUDGE)
     /// steps still pending. commentlint: allow(JUDGE)
     ///
-    /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where it has commentlint: allow(JUDGE)
-    /// no attached database and the main file's log reads absent or empty as the refusal returns: the connection commentlint: allow(JUDGE)
-    /// then takes back the caller's setting, and a caller's setting that skips the close checkpoint or keeps the commentlint: allow(JUDGE)
-    /// log leaves the empty log and index beside the file. A connection refused for an attachment keeps the commentlint: allow(JUDGE)
-    /// checkpoint off, so an attached database's log keeps every frame it holds. commentlint: allow(JUDGE)
+    /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where it entered commentlint: allow(JUDGE)
+    /// idle, `synchronous=FULL` read back before the refusal, and the main file's log reads absent or empty as the commentlint: allow(JUDGE)
+    /// refusal returns: the connection then takes back the caller's setting, and a caller's setting that skips the commentlint: allow(JUDGE)
+    /// close checkpoint or keeps the log leaves the empty log and index beside the file. Every other refused commentlint: allow(JUDGE)
+    /// connection keeps the checkpoint off whatever its logs hold: one refused before that readback, an attachment commentlint: allow(JUDGE)
+    /// among them, and one refused inside a transaction or with an active statement, whatever the `ROLLBACK` did. A commentlint: allow(JUDGE)
+    /// peer's commit can reach the log after the refusal reads its length, and a close below `FULL` would fold it commentlint: allow(JUDGE)
+    /// without a sync. The empty log and index that such a connection's first read opened stay beside the file until commentlint: allow(JUDGE)
+    /// a connection at `FULL` closes, and an attached database's log keeps every frame it holds. commentlint: allow(JUDGE)
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
@@ -331,16 +335,18 @@ impl SqliteStore {
         steps: &[&str],
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
-        let checked = admit(&connection).and_then(|main| validate(&connection, steps, &main));
-        Self::settle(connection, clock, keep, checked)
+        let full = &std::cell::Cell::new(false);
+        let checked = admit(&connection, full).and_then(|main| validate(&connection, steps, &main));
+        Self::settle(connection, clock, keep || !full.get(), checked)
     }
 
-    /// An admitted handle takes back `keep`, the close checkpoint setting that the connection had before the
-    /// call. A refused connection closes without the checkpoint, except where it has no attached database and commentlint: allow(JUDGE)
-    /// the main file's log reads absent or empty as the refusal returns: that log holds no frame for the commentlint: allow(JUDGE)
-    /// checkpoint to fold, and the close removes the empty log and index that the connection opened. The setting commentlint: allow(JUDGE)
-    /// covers every pager of the connection, and the main log's length says nothing of an attached database's commentlint: allow(JUDGE)
-    /// log, so a connection with an attachment keeps the checkpoint off. commentlint: allow(JUDGE)
+    /// An admitted handle takes back `keep`, the close checkpoint setting that the connection had before the commentlint: allow(JUDGE)
+    /// call. A refused connection closes with `keep` where the main file's log reads absent or empty as the refusal commentlint: allow(JUDGE)
+    /// returns, and without the checkpoint otherwise: that log holds no frame for the checkpoint to fold, and the commentlint: allow(JUDGE)
+    /// close removes the empty log and index that the connection opened. `with_steps` passes a `keep` that holds the commentlint: allow(JUDGE)
+    /// checkpoint off where `admit` left `full` unset, so only a pager at `FULL` closes with the checkpoint. The commentlint: allow(JUDGE)
+    /// attachment check comes before that readback, and the main log's length says nothing of an attached commentlint: allow(JUDGE)
+    /// database's log. commentlint: allow(JUDGE)
     fn settle(
         connection: Connection,
         clock: HostClock,
@@ -348,8 +354,7 @@ impl SqliteStore {
         checked: Result<(Meta, Vec<layout::SchemaRow>), OpenError>,
     ) -> Result<Self, OpenError> {
         let empty = |main: &str| !main.is_empty() && log_len(Path::new(main)).is_ok_and(|n| n == 0);
-        let alone = check_attachment(connection.db_name(2)).is_ok();
-        let released = (checked.is_ok() || (alone && connection.path().is_some_and(empty)))
+        let released = (checked.is_ok() || connection.path().is_some_and(empty))
             .then(|| connection.set_db_config(NO_CHECKPOINT, keep));
         let (meta, schema) = checked?;
         released.transpose().map_err(OpenError::engine(HOLD_LOG))?;
@@ -564,9 +569,11 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
     }
 }
 
-/// `admit` returns the main file's path, empty for a temporary or in-memory database, and the caller's close
-/// checkpoint setting, which the admitted handle takes back.
-fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
+/// `admit` returns the main file's path, empty for a temporary or in-memory database. It sets `full` once commentlint: allow(JUDGE)
+/// `synchronous=FULL` reads back on the main pager of a connection that entered idle, which is the point from commentlint: allow(JUDGE)
+/// which a refused connection may close with the checkpoint; a connection refused inside a transaction or with commentlint: allow(JUDGE)
+/// an active statement closes without it whatever the rollback did. commentlint: allow(JUDGE)
+fn admit(connection: &Connection, full: &std::cell::Cell<bool>) -> Result<PathBuf, OpenError> {
     const WRITES: &str = "check that the connection writes";
     const LOCKING: &str = "check the main locking mode";
     const NAME: &str = "read the store file's name";
@@ -624,6 +631,7 @@ fn admit(connection: &Connection) -> Result<PathBuf, OpenError> {
             .execute_batch("PRAGMA writable_schema = RESET")
             .map_err(OpenError::engine(REPAIR))?;
         set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
+        full.set(entered_idle);
         Ok(main)
     });
     if !entered_idle {
