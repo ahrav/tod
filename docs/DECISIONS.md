@@ -2350,9 +2350,9 @@ is judged. A role step nests inside `before` only: `after` and the marks run no 
 The engine runs on the rig's one thread and keeps decision 2 of the specification for every slot with a frame
 on the call stack: a nested step enters no such slot, and the engine crashes none between verbs and refills
 none. The wrappers check the dead flag once, before `before`, so the engine, the unit that schedules slots,
-keeps that rule. `Gate` holds the engine as an `Arc`. Every strong path to a gate (a slot's `Ports` value, a
-`Kernel` over it, the `Arc<Gate>` that `slot_ports` returns, and a queued nested step or callback that
-captures one) closes a cycle through the engine, so the engine drops each of them when a run ends, on its
+keeps that rule. `Gate` holds the engine as an `Arc`. A cycle forms if the engine retains a strong path back to
+the gate through a slot's `Ports`, a `Kernel` over those ports, the `Arc<Gate>` from `slot_ports`, or a queued
+step or callback that captures one of them. The engine drops those references when a run ends, on its
 normal return and after a caught panic alike. The scripted engine's `release` drops its queued steps and its
 watch for the same reason.
 The verb value carries the arguments that name records (the source, the task, the event id, the correlation id
@@ -2466,6 +2466,12 @@ reproduce, the failure text follows on the next lines. The entry of a report of 
 requested case and seed, the oracle mode, the returned case and seed and any failure id the report carries, and
 prints no replay command. A list that holds two cases of one name returns that one line, and no case runs.
 
+### Sweep failures retain the evidence from the run that failed
+
+This replaces the oracle-off failure format in the preceding entry. Either mode includes the failure detail,
+fault words, digest and trace tail: a failure with the oracle off can pass when rerun with it on. Only
+oracle-on failures include the two replay commands, since both commands enable the oracle.
+
 ### The crate's rules
 
 - `tod-sim` depends on `tod-core` and, from the world and slot unit on, on `tod-kernel`, and on nothing else.
@@ -2507,9 +2513,9 @@ strengthened until they saw each defect that lies inside this unit's claims. Fiv
 - The unit tests arm `kill_after` and `fail_next_reads` on the in-memory adapters as tripwires: an armed kill
   shows that a commit reaches the store once, and an armed read failure shows that a source read stopped at the
   wrapper. The rig's own code calls neither.
-- The sweep reads a failed run of the right case and seed as it reads a passing one: its witnesses count toward
-  the requirements, it is compared with the other oracle mode, and its premises are checked. A run is left out
-  only where its report names another case or seed, or its seed lies outside 0 to 63.
+- The same checks apply to failed and passing reports of the requested case and seed. Only oracle-off runs at
+  seeds 0 to 63 earn witness credit. At the selected comparison seed, even outside that range, the sweep compares
+  both modes' digests and witness counters and checks the oracle-on premises.
 - `slot_ports` takes no worker of the adapters' family and draws nothing from its entropy, so building a slot's
   ports shifts no later worker's stream.
 - `seed::below` panics at a bound of 0: a decision with no candidate is a defect of the rig.

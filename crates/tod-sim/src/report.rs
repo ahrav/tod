@@ -199,7 +199,10 @@ impl Report {
 
     #[must_use]
     pub fn failure_text(&self) -> Option<String> {
-        let failure = self.failure.as_ref()?;
+        Some(self.describe_failure(self.failure.as_ref()?, Oracle::On))
+    }
+
+    fn describe_failure(&self, failure: &Failure, oracle: Oracle) -> String {
         let (case, seed) = (self.case, self.seed);
         let records = self.trace.records();
         let first = records.len().saturating_sub(LAST_DECISIONS);
@@ -216,12 +219,14 @@ impl Report {
         for (index, decision) in records.iter().enumerate().skip(first) {
             let _ = writeln!(text, "  #{index} {decision}");
         }
-        let _ = write!(
-            text,
-            "replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact\n\
+        if oracle == Oracle::On {
+            let _ = write!(
+                text,
+                "replay: TOD_SEED={seed} cargo test -p tod-sim -- {case} --exact\n\
              replay: cargo run --release --locked --bin tod-sim -- --seed {seed} --case {case}\n"
-        );
-        Some(text)
+            );
+        }
+        text
     }
 
     fn word_list(&self) -> String {
@@ -322,14 +327,12 @@ fn observed(case: &Case, seed: u64, oracle: Oracle, found: &mut Vec<String>) -> 
         .ok()?;
     if let Some(failure) = &report.failure {
         let mode = oracle.name();
-        let mut line = format!(
-            "case {} at seed {seed} failed with the oracle {mode}: {}",
-            case.name, failure.id
-        );
-        if oracle == Oracle::On {
-            line = format!("{line}\n{}", report.failure_text().unwrap_or_default());
-        }
-        found.push(line);
+        found.push(format!(
+            "case {} at seed {seed} failed with the oracle {mode}: {}\n{}",
+            case.name,
+            failure.id,
+            report.describe_failure(failure, oracle)
+        ));
     }
     Some(report)
 }
@@ -757,6 +760,7 @@ mod tests {
         report.trace = trace([seed]);
         if oracle == Oracle::Off && seed == 64 {
             report.failure = failed("sim::i4::off_failing", seed).failure;
+            report.words.insert(Word::Delay);
         }
         report
     }
@@ -1055,7 +1059,7 @@ mod tests {
             "64 failed runs, the failed oracle-on run, and the empty prefix"
         );
         assert_eq!(
-            found[0],
+            found[0].lines().next().unwrap(),
             "case sim::i6::failing at seed 0 failed with the oracle off: I6.c"
         );
         let failure = failing(3, Oracle::On)
@@ -1100,12 +1104,33 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(found, expected, "each run receives its own seed");
+        let headers: Vec<_> = found
+            .iter()
+            .map(|text| text.lines().next().unwrap())
+            .collect();
+        assert_eq!(headers, expected, "each run receives its own seed");
 
         let off_failing = [case("sim::i4::off_failing", off_failing)];
         let found = sweep(&off_failing, 64, &[], &[]);
-        let expected = ["case sim::i4::off_failing at seed 64 failed with the oracle off: I6.c"];
-        assert_eq!(found, expected, "the oracle-off comparison run's failure");
+        let [text] = found.as_slice() else {
+            panic!("expected one failure: {found:?}")
+        };
+        for line in [
+            "case sim::i4::off_failing at seed 64 failed with the oracle off: I6.c",
+            "failure: I6.c: a stale lease's commit applied",
+            "words: delay",
+            "the last 1 of 1 decisions, oldest first:",
+            "  #0 kind=3 slot=1 call=40 value=64",
+        ] {
+            assert!(
+                text.lines().any(|actual| actual == line),
+                "missing {line}: {text}"
+            );
+        }
+        assert!(
+            !text.contains("replay:"),
+            "ordinary replay enables the oracle"
+        );
 
         let on_misnamed = [case("sim::i5::on_misnamed", on_misnamed)];
         let found = sweep(&on_misnamed, 64, &[], &[]);
@@ -1224,7 +1249,10 @@ mod tests {
             .failure_text()
             .expect("a failed report");
         let expected = [
-            "case sim::i4::broken at seed 64 failed with the oracle off: I6.c".to_owned(),
+            format!("case sim::i4::broken at seed 64 failed with the oracle off: I6.c\n{}", {
+                let off = broken(64, Oracle::Off);
+                off.describe_failure(off.failure.as_ref().unwrap(), Oracle::Off)
+            }),
             format!("case sim::i4::broken at seed 64 failed with the oracle on: I6.c\n{failure}"),
             "case sim::i4::broken at seed 64: the digest differs between the oracle off and on".to_owned(),
             "case sim::i4::broken at seed 64: the premise probe_judged stayed at zero with the oracle on"
