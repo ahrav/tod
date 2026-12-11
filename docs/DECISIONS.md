@@ -2628,7 +2628,8 @@ one reason for a damaged file"), in its order, with a `meta` row that names this
 open, engine files beside no file (`Unsupported`, for `put` and `get` alike, after a second look at the file's
 name so a builder that published it meanwhile is found), a path or an engine file beside it (the log, its
 shared-memory index, a rollback journal) that holds no regular file (`NotRegularFile`), a group or other mode
-bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a rollback journal, a
+bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a file longer than
+2^41 - 512 bytes (`Length`, below), a rollback journal, a
 file or engine file without its owner's write bit, and a log or index with a second hard link (each
 `Unsupported`), as the record store's `open` checks its engine files; the compartment's file may have a second
 link, which a builder killed between steps 5 and 6 leaves. Then a file the engine reads as damaged or as no database (`Damaged`), a foreign or absent application
@@ -2644,37 +2645,81 @@ configuration, which no authorizer can block, and restores the caller's setting 
 so a refused connection, which `adopt` drops, leaves its log as it was whatever its synchronous level. This
 replaces the rollback and level raise of the review panel's first round, which an authorizer could turn into no
 operation. It then refuses, in this order, a compartment the handle already holds open (`AlreadyOpen`), a
-connection inside a transaction or with an active statement (`InTransaction`), and a connection whose main
+connection inside a transaction or with an active statement (`InTransaction`), a connection with an attached
+database (`Unsupported`, any answer for the third schema slot but "no such slot", read from the connection
+with no statement, so that every connection a later refusal releases holds the main file alone; the ninth
+delta round's C5), and a connection whose main
 database is a file other than the compartment's file under this root (`OtherFile`): the engine's moved-file
 check runs first and refuses, before any statement, a connection whose file name now names another file or
-whose check fails, as on a memory database; then the name the engine holds, read as bytes from
-`PRAGMA database_list`, which loads no schema and which no table of the same name shadows, is compared by the
-resolved directory and the file name, so another root's file and a second hard link are refused. The
+whose check fails, as on a memory database; then the name the engine holds is compared by the resolved
+directory and the file name, so another root's file and a second hard link are refused. The name is the
+engine's own file name of the connection (`Connection::path`), and for a name that is no UTF-8 the bytes of
+`PRAGMA database_list`, which loads no schema and which no table of the same name shadows; such a pragma
+answer that decodes as UTF-8 is refused as `OtherFile`, since the engine converts the text of a connection
+whose encoding is UTF-16 and gives a byte that does not decode back as a character's UTF-8 spelling, so two
+roots whose names differ by that byte would compare equal. A connection set to UTF-16 before its schema loads
+therefore adopts under a root whose name is UTF-8 and is refused under any other. The
 moved-file check compares the inode number at the name with the open file's and leaves the device out, so a
-replacement on another file system whose file has the same inode number passes it; the caller keeps the root in
-place from the connection's open until `adopt` returns. These run before any setting, so a refused connection on another root's file keeps its pager's
-settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a
+replacement on another file system whose file has the same inode number passes it; the caller keeps the root,
+its ancestors, the compartment's file and its engine files in place, and mounts nothing over any of them, from
+the connection's open until `adopt` returns (the second delta round's C17). Then it refuses a compartment's
+file of 0 or 1 bytes, by its metadata and with no statement, as `ApplicationId { found: 0 }`, as the lazy open
+does: the first statement that loads the schema deletes the log beside a file the engine reads as empty, and
+the unix file system of the bundled engine reads a file of 1 byte as empty (the third delta round's C12). By
+the same route, the lazy open and `adopt` refuse by metadata, before any engine call, a compartment's file
+longer than 2^41 - 512 bytes, just under 2 TiB, as `Length { found }` with the file's length (the fourth
+delta round's C18): the engine counts a file's pages in 32 bits, rounding the length up to whole pages, so a
+sparse file within a page of 2^32 pages counts 0 pages and reads as empty, and the first schema load deletes
+its log. 2^32 - 1 pages of 512 bytes, the smallest page size the engine takes, is the longest length that
+counts no 0 at any page size; the lead's ruling named 2^41 bytes, and the bound sits 511 bytes lower because
+the count rounds up, so a length from 2^41 - 511 bytes on wraps at 512-byte pages. A compartment's file of
+1,024-byte pages reaches that length at about 2^31 pages, far past any store this unit serves. Puts through
+the store's own connections stop under that bound, so no acknowledged put through a connection the store
+opened or adopted carries a file past what a later open accepts (the fifth delta round's C8, corrected by the
+sixth and seventh delta rounds' C1 and C3 in "The cleared chunk size and the page cap hold the length
+bound"): the lazy open and `adopt` refuse an attached database before every other statement, and ahead of the
+first check whose refusal gives the close checkpoint back they clear the main file's chunk size and set
+`mmap_size` to 0 (the eighth delta round's C5); after the checks they read the file's page size, refuse as
+`Length` a file whose length, rounded up to whole pages of that size, counts more than 2^31 pages (the ninth
+delta round's C19), read the connection's own `max_page_count`, and set the engine's `max_page_count` to
+the page cap, the byte limb in whole pages of the file's page size or the page limb less one page, whichever
+is lower, 2^31 - 1 at 512-byte and at 1,024-byte pages, or to the connection's own limit where that is lower,
+and read the engine's answer. A put that would grow the file past the cap fails at the upsert, ahead of its commit, with the
+engine's full error, which is `Unavailable` of class full and quarantines the handle, as every engine error
+of the upsert does; a new handle opens the compartment and reads the earlier payloads. The cap is computed
+after the checks because the bound in pages depends on the file's page size, which a statement that loads
+the schema reads, and the checks keep every such statement behind the length check. The guarantee covers the log as `adopt` receives it; a schema read the caller made before `adopt` has already run
+that deletion, and the caller hands the connection over unused. A statement that loads the schema, such as
+`PRAGMA cache_size` or `PRAGMA synchronous`, is such a read, so a caller that configures its connection with
+one before `adopt`, as the kill rule's cache size is, checks the file's length first: the length check stands
+among the caller's duties ahead of such configuration (the fourth delta round's C16). These run before any setting, so a refused
+connection on another root's file keeps its pager's settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a
 connection on a shared cache reads no other connection's uncommitted row; then it refuses, each as
 `Unsupported` with the check's name, a setting read back other than it was set, a read-only or `query_only`
-connection, an attached database (any answer for the third schema slot but "no such slot"), a main locking mode
+connection, a main locking mode
 other than normal, and a connection whose `temp` schema holds an object, since the fixed statement texts name
 `blob` without a schema and a `temp` table or trigger would take their writes; and a check transaction that does
 not start or does not end. The caller of `adopt` opens the connection on a private cache and the engine's
-default file system, finalizes its statements, runs the lazy open's name checks itself, hands over a
-connection that owns its native handle, and installs no authorizer that ignores a read of the `blob` or `meta`
-columns; `adopt` states these duties, because a peer on a shared cache can lower the pager's level later, a
-file system that holds the file locked reads as locking mode normal, an unfinalized statement keeps a closed
-connection's transaction alive, a wrapper from `Connection::from_handle` releases no transaction when the
-handle closes it, and an ignored read of `blob.hash` reads as NULL, so `get` answers none for a stored payload
-and each put fails its check inside the transaction. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
+default file system, finalizes its statements, runs the lazy open's name and length checks itself, hands over a
+connection that owns its native handle, hands it over configured and unused, and hands over a connection with
+no authorizer of its own; `adopt` states these duties, because a peer on a shared cache can lower the pager's
+level later, a file system that holds the file locked reads as locking mode normal, an unfinalized statement
+keeps a closed connection's transaction alive, a wrapper from `Connection::from_handle` releases no transaction
+when the handle closes it, a write or a checkpoint made through the connection before `adopt` at a lower
+`synchronous` level can leave rows in the file that no sync covers (the sync before a handle's first put covers
+the log alone; every other connection that writes or checkpoints the file keeps the store's level, as "Two
+durability modes" states), and an authorizer that ignores a read of any column reads that column as NULL and one that
+ignores a `SELECT` makes the statement return no row. Under an ignored `SELECT` or an ignored read of
+`blob.hash`, `get` answers none for a stored payload; under an ignored read of `blob.hash` the engine refuses
+the upsert, whose conflict target names that column, so a put fails at the step "write the payload" inside its
+transaction and quarantines the handle, which the authorizer case of `tests/adopt.rs` asserts (the second
+delta round's C34, C15 and C14). Configuration such as the cache size, a busy timeout, hooks and limits stays
+the caller's, as the kill rule's cache size before `adopt` is. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
 settings of the connection it is given. Through `put` and `get` the same refusal is a `PortError` of kind
 `Refused`, whose detail holds the reason's name, for that compartment alone; a `Failed` step there is
 `Unavailable`. The engine creates a compartment's log and index under the process's umask and then sets their
-modes, so the umask keeps the owner's read and write bits: while a log or index has the masked mode, an open of
-the compartment can fail, and a process killed in that moment leaves a log or index that fails every open of the
-compartment until its mode is repaired. The same holds for the record store's engine files, so this narrows
-"each file in it 0600 whatever the process's umask" of "One host, and the compiled-in engine alone on a live
-store" to a umask that keeps the owner's read and write bits. The record store reports these connection refusals as a `Failed` step; the blob store gives
+modes, and the lazy open gives 0600 to an empty log or index that a kill between those steps left, as "The
+engine files stand at 0600 whatever the umask" states. The record store reports these connection refusals as a `Failed` step; the blob store gives
 them a variant of their own because through the port a refusal of one compartment's file is `Refused`, and a
 refusal that a retry cannot cure belongs there. Measured on the compiled-in SQLite 3.54.1 with
 1,024-byte pages: a file of 0 bytes reads as an absent application id; random bytes, and a compartment file cut
@@ -2682,6 +2727,306 @@ to 2 to 23 bytes, give "not a database" (code 26); a cut of 24 bytes up to the f
 (code 11). These equal the boundaries the specification measured on SQLite 3.40.0. The open checks, the layout
 transaction, the engine's error classes and the quarantine are written in each of the two adapter crates:
 adapters share code through the core alone, and the core holds no engine code.
+
+### The cleared chunk size and the page cap hold the length bound
+
+This entry stood as "The page cap leaves a chunk's slack under the length bound" until the seventh delta
+round, and the eighth delta round, which read the merges of the base and the commits after them, corrected it
+in place again. It replaces the page limit of the fifth delta round's C8 in "A compartment's file is checked as the
+record store's file is", which set `max_page_count` once at admission to the length bound in pages and read
+it back (the sixth delta round's C1, which the decision panel held). The rule: no sequence of acknowledged
+puts through a connection the store opened or adopted leaves a compartment's file that a later lazy open or
+`adopt` refuses with `Length`. A connection's chunk size (`SQLITE_FCNTL_CHUNK_SIZE`), which `adopt` kept from
+the caller, makes the engine round the file up to a whole chunk when a checkpoint truncates or extends it, and
+a connection that opens a file with an empty log takes the file's length as its size and commits that size
+at its next write, so a rounded tail carries into the next commit and the next connection's chunk rounds it up
+again. The sixth delta round's fix left a slack of 2^31 bytes, the largest chunk a C `int` holds, under the
+bound and set the cap inside each put's write transaction; the seventh delta round's C3 showed that this
+holds for one rounding alone: two store connections in turn, with chunks of 40 KiB and 64 KiB, left 262,144
+bytes past the small bound of 261,632 through a second put that takes no page.
+
+The lazy open and `adopt` now clear the main file's chunk size, through rusqlite's safe
+`Connection::file_control`, and set `mmap_size` to 0 and read it back, on each connection they check, directly
+after the transaction, attachment, file and length checks and before they read whether a log, an index or a journal stands
+beside the file (`made`); both are settings `adopt` changes on the caller's connection. A store connection
+then rounds the file to no chunk, and the file's length is its page count times its page size. The eighth
+delta round's C5 found that the clear, which then ran after the checks, left every refusal between `made` and
+the clear, and the refusal at the cap, to give the close checkpoint back on a connection with the caller's
+chunk size or memory map: the close's checkpoint sends its size hint (`SQLITE_FCNTL_SIZE_HINT`) before it
+reads the interrupt, and the hint rounds the file up to a whole chunk, or under a memory map extends it to the
+log's committed size, so a refused `adopt` changed the file's length. The two settings follow the four checks
+that refuse before `made`, which keep the close checkpoint held and every other setting as the caller gave it:
+the attachment check runs directly after the transaction check, from the connection's database slots with
+no statement (the ninth delta round's C5, its place stated by the tenth delta round's C14), so that every connection a refusal releases holds the main file alone, and the file check runs
+before any setting, as "A compartment's file is checked as the record store's file is"
+states, and the engine answers the chunk control on a memory database with `SQLITE_NOTFOUND`. `mmap_size` is
+set by its pragma, which loads no schema, so that the pager's own limit is 0 as well: the pager hands its
+limit to the file again when it opens the log or changes the page size, which would undo a limit set through
+the file control alone. The case `a_refused_adopt_beside_a_peers_frames_keeps_the_files_length` in
+`tests/adopt.rs` adopts a connection with a chunk of 64 KiB, and one with a memory map of 1 MiB, that
+`query_only` refuses after a peer's put left frames in the log; on its parent the file of 4,096 bytes stood at
+65,536 and at 23,552 bytes after the refusal, and it now keeps its length and bytes.
+
+Admission then refuses as `Length`, after the checks, a file whose length, rounded up to whole pages of its
+page size, counts more pages than the lower of 2^31, the bound's page limb, and its byte limb of 2^41 - 512
+bytes in whole pages (the ninth delta round's C19, critical; both limbs in whole pages by the tenth delta
+round's C5). It then sets `max_page_count` once to the page cap, the byte limb in whole
+pages of the file's page size or the page limb less one page, whichever is lower, or to an adopted
+connection's own limit where that is lower, and reads the engine's answer: an answer under the cap, or no row,
+which an authorizer that ignores the assignment gives, refuses the connection as `Unsupported` at the step
+"bound the file's pages" (the seventh delta round's C5). It then reads `max_page_count` back in a fresh
+statement and refuses as `Length` an answer past the same bound in whole pages (the tenth delta round's C15),
+as the reading below states. The cap is 2^31 - 1 pages at 512-byte and at
+1,024-byte pages, 2^29 - 1 at 4,096-byte pages and 2^25 - 1 at 65,536-byte pages. At the layout's 1,024-byte
+pages the byte limb binds as before; at 512-byte pages the page limb binds, at one tebibyte. The one page the
+page limb's cap keeps free is the one the byte limb's 512 bytes keep free at 1,024-byte pages. The page limb is
+checked after the checks because it needs the file's page size, which a statement that loads the schema reads,
+and it reads the file's length by its metadata a second time; the byte limb, checked by metadata before that
+load, already keeps the engine's count of the file's pages away from 0 at every page size.
+
+The page limb replaces the clamp of the cap to 0xFFFFFFFE of the eighth delta round's C3. The ninth delta
+round's C19 found that the byte limb alone left a loss open at that edge: a file of 512-byte pages at
+0xFFFFFFFF physical pages, which the byte limb admits, raised a connection's limit back to 0xFFFFFFFF at each
+read that found the log empty, a put could then allocate page 0xFFFFFFFF, and the engine's log iterator reads
+that page number as its end marker, so the checkpoint skipped the page and marked the log backfilled, and the
+last close deleted the log with an acknowledged payload in it. The three fixes before this one each closed one
+path at the same edge, a file of 512-byte pages at the engine's 32-bit page limits; the page limb takes the
+edge away. With the cap at most 2^31 - 1 pages, the clamp to 0xFFFFFFFE is dead code, and it is gone: the
+constant and its `min` in the cap, one code line.
+
+Why the bound holds, read on the bundled engine 3.54.1. A connection is admitted only where the engine's
+committed page count for the file is at or under the bound in whole pages, the lower of the page limb and the
+byte limb in whole pages of the file's page size, and no statement of a store connection raises that count
+past it. Admission reads `max_page_count` back in a fresh statement after it assigns the cap; that
+statement's read transaction runs `pagerPagecount`, which raises the connection's limit to the committed page
+count, the page count of the log's last commit or, where the log holds none, the file's length with a partial
+last page counted, so the answer is the larger of the cap and that count, and an answer past the bound is
+`Length`. The pager refuses with `SQLITE_FULL` a page past its limit (`getPageNormal`), so a store commit holds
+at most its connection's limit, and three places raise that limit: an assignment of `max_page_count`, which
+the store makes once, at the cap, and whose answer is the larger of the cap and the image's last page
+(`OP_MaxPgcnt`); the playback of a hot rollback journal, which a compartment's file never runs, since the
+lazy open refuses a journal and a file in write-ahead mode keeps none; and `pagerPagecount` at each read, to
+a count already committed. A store checkpoint, with the chunk size cleared and the memory map off, sets the
+file's length to the log's committed page count in whole pages. So from admission on, every limit, every
+commit and every length a store connection leaves stays at or under the bound, for a file whose other
+writers keep the duties below. This paragraph replaces the pages step's reading, which bounded the file's
+physical page count by admission's metadata read alone: the tenth delta round's C15 found an image in the log
+past the page limb behind a main file inside both limbs, which a store checkpoint copied into the file, and
+its C5 a file with a partial last page at the byte limb, which the engine counts as a page past the byte limb
+in whole pages and a put then grew past the byte limb. Each of the last four rounds found one more way in
+which the engine's count differs from a count computed from the file's length, and the read-back takes the
+engine's own count. `Bound::holds` compares whole pages on both limbs, the length rounded up to a page
+against the lower of the page limb and the byte limb in whole pages, and serves both the metadata check
+after the file checks and the read-back; the byte limb's check by raw length still runs ahead of the first
+schema load. The bound at 512-byte pages still admits 2^31 pages, one tebibyte.
+
+The case `both_limbs_of_the_bound_at_four_page_sizes` gives the cap and the longest admitted file of both
+bounds at 512, 1,024, 4,096 and 65,536-byte pages as literal values; on its parent the cap at 512-byte pages
+read 0xFFFFFFFE. The case `a_file_at_the_page_limb_refuses_the_next_allocating_put` builds, under the unit
+tests' small pair of 256 KiB less 512 bytes and 256 pages, a file of 512-byte pages extended to 256 pages,
+whose reads raise the connection's limit to 256 past the cap of 255; the put that needs page 257 fails as a
+full file ahead of its commit, and a new handle reads every earlier payload. On its parent, with the byte limb
+alone, the puts filled the file to 510 pages. It replaces `a_file_of_512_byte_pages_at_the_bound_opens`, which
+needed a sparse file near 2 TiB and failed on a file system that holds no such file (the ninth delta round's
+C17); it now reads the connection's `max_page_count` and bounds the page count by it, at or under the page
+limb (the tenth delta round's C10).
+
+The read-back and the whole pages have three cases in `src/tests.rs`, each refused with `Length` through the
+lazy open and through `adopt`, with no quarantine and the main file and its log byte for byte as they were.
+`committed_growth_in_the_log_past_the_page_limb_is_refused` builds a main file of 512-byte pages inside both
+limbs of the small pair whose log's last commit counts more than 256 pages; on its parent the lazy open
+admitted it. `a_partial_last_page_past_the_byte_limb_is_refused` builds a file of 1,024-byte pages at 261,632
+bytes, 255.5 pages; on its parent both opens admitted it. `a_file_past_the_page_limb_is_refused_at_admission`
+pads a file of 512-byte pages to 257 pages (the tenth delta round's C9); the page limb stood on its parent, so
+it passed there, and it fails where the page limb is taken out of `holds`. The endpoints of
+`both_limbs_of_the_bound_at_four_page_sizes` at 1,024, 4,096 and 65,536-byte pages are the largest whole-page
+length under the byte limb, 261,120, 258,048 and 196,608 bytes under the small pair; on its parent one byte
+past each was admitted.
+
+The cap is set once at admission, and the engine raises a connection's limit at a read to the file's page
+count, so an adopted connection's own lower limit can stand raised after `adopt` returns by two routes: a read
+after a peer grew the file's image and shrank it again, and a read that counts a padded tail past the image's
+last page. The store's bound holds, since both counts stand under the page limb (the eighth delta round's C4
+and the ninth delta round's C6, disputed).
+
+Measured under the unit tests' small bound with the chunk size cleared, over the crate's 66 cases: (a) with
+the cap at the bound in whole pages and no slack, every case that checks the length bound and the reads
+passes, and two assertions of the slack's own value fail, the oracle of
+`a_put_past_the_page_limit_fails_and_the_compartment_reopens` (2^31 - 2^21 - 1 pages) and the check of
+`a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits` that the file leaves the slack free
+(250,880 bytes used of 261,632); (b) with the cap set once at admission in place of each writing put, every
+case passes, the chunked cases included; (a) and (b) together fail the same two assertions and no other.
+No case of the rule needs either part, so neither stays: the slack and the per-put statement are gone, and
+those two assertions now name the cap at 2^31 - 1 pages and the file at or under the bound. The case that
+needs the cleared chunk size is `a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound`
+(with the round's C8), red on its parent at 262,144 bytes; the case that needs the read of the answer is
+`a_page_cap_the_engine_skips_is_refused` in `tests/adopt.rs`, red on its parent, where `adopt` installed the
+connection.
+
+The bound is `Bound` in `src/file.rs`, private to the crate: production uses 2^41 - 512 bytes and 2^31 pages,
+and the unit tests give a handle 256 KiB - 512 bytes and 256 pages. The tests set a real chunk size through `Connection::file_control`,
+so no test stands in for the engine's rounding. `a_file_filled_to_the_cap_through_a_chunked_connection_reopens`
+fills a compartment through an adopted connection with a chunk of 64 KiB until a put is refused, checkpoints,
+finds the file's length equal to its pages, and then a lazy open and an `adopt` each read every acknowledged
+payload; `chunked_connections_in_turn_keep_the_file_under_the_bound` fills it through a chunk of 40 KiB and
+then one of 64 KiB; `a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits` shows the refused
+put's answer; `the_page_cap_follows_the_files_page_size` builds a file of 4,096-byte pages through a plain
+connection and reads the cap at 63 pages of the small bound through a lazy open and an `adopt`, where a cap
+divided by 1,024 reads 255, and fills it to the cap (the seventh delta round's C9).
+
+The duties of a writer that is no store connection, another program's connection or a peer inside this
+process, stated once here and in the crate's durability section: it keeps the file's length and the log's
+committed size within both limbs of the bound, in whole pages, at admission and after it. The bound's promise
+holds for a file whose other writers keep them. A store connection takes the file's size in whole pages from
+the log's last commit, or from the file's length rounded up to a page where the log is empty, commits that
+size at its next write and truncates the file to it at a checkpoint, so a size such a writer leaves past the
+bound after admission would reach the file through a store checkpoint, and the next admission refuses the
+file. With the chunk size cleared a store checkpoint rounds only to a whole page, so the duty in whole pages
+is enough (the seventh delta round's C4, widened to every such connection by the eighth delta round's C11,
+and to both limbs in whole pages, at admission and after it, by the tenth delta round's C3).
+
+Each return of `admit` and of `release` in `src/file.rs`, with the state of the connection there and what its
+close can do to any file: the compartment's file, its log and index, and every database attached to the
+connection. A close with its checkpoint held runs no checkpoint on any database of the connection, so it copies
+no frame, changes no length and removes no log or index. The attachment check comes second, so from it on the
+connection holds the main file alone.
+
+- `InTransaction`, for a transaction or an active statement: the checkpoint is held and every other setting is
+  the caller's. The close runs no checkpoint on any database, and a transaction of the caller's that it ends is
+  rolled back, which leaves every file's committed pages as they were. A lazy open's connection stands in no
+  transaction there.
+- `Unsupported` for an attached database: held, with the caller's settings. The close runs no checkpoint on the
+  main file or on any attached one, so an attached file in write-ahead mode keeps its length, its bytes and its
+  log, whatever chunk size or memory map the caller gave it (the ninth delta round's C5).
+- An engine or filesystem error of the file-name read, and `OtherFile`: held, with the caller's settings, and
+  the main file alone. The close runs no checkpoint on the file the connection names, this root's or another.
+- The length check's metadata error, `ApplicationId { found: 0 }` and `Length`: held, with the caller's
+  settings. The close runs no checkpoint, and the log beside a file of 0 or 1 bytes stays.
+- A failed clear of the chunk size (`Failed`): held, the chunk size as the engine left it, the memory map the
+  caller's. The close runs no checkpoint.
+- A failed assignment of `mmap_size`, or a read-back other than 0 (`Failed` or `Unsupported`): held, the chunk
+  size 0, the memory map as the engine left it. The close runs no checkpoint.
+- A failed metadata read for `made`: `made` stays false and the checkpoint stays held, with the chunk size and
+  the memory map at 0. The close runs no checkpoint.
+- Every return after `made` is read, from the synchronous level to the cap's answer (the two settings and
+  their read-backs, the write check, the locking mode, `temp`, the check transaction, the file checks from
+  `ApplicationId` to `Meta` and the engine's errors inside them, the end of the checks, the page size, the
+  page limb's metadata read and its `Length`, the connection's own limit, the cap's assignment and answer, and
+  the read-back of `max_page_count` and its `Length`):
+  the connection holds the main file alone, and its chunk size and memory map are 0. Where `made` is false the
+  checkpoint is held and the close runs no checkpoint. Where `made` is true, `release` interrupts the
+  connection and gives the checkpoint back; a close that is not the file's last runs no checkpoint. Where
+  frames wait, the file's last close syncs the log, sends its size hint where the log's committed size passes
+  the file's length, which with no chunk size and no memory map changes nothing, and stops before it copies a
+  frame's first page, keeping the log and index; where none wait, it removes the idle log and index, or, where
+  the caller set the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`) on the connection, or where the
+  engine opened the connection read-only, which the write check refuses, leaves both (the ninth delta round's
+  C4 and the tenth delta round's C8). The file's length and bytes stay as they were, and no other file is open on the
+  connection.
+- `admit` returns `Ok`: `install` gives the caller's checkpoint on close back, or the engine's default for the
+  lazy open, and installs the connection, with the chunk size and the memory map at 0; a failure of that step
+  returns `Failed` with the checkpoint held, and the close runs no checkpoint.
+- Ahead of `admit`, `adopt` returns `AlreadyOpen` with the checkpoint held and every other setting the
+  caller's, so the close runs no checkpoint; its read and its setting of the checkpoint on close fail for no
+  option the engine knows, and a failure there returns `Failed` before the store changed any setting, the
+  caller's connection closing as the caller configured it. The lazy open's own connection holds the engine's
+  defaults, no chunk size and no memory map, when its setting of the checkpoint on close returns.
+- `release` has no early return. Where giving the checkpoint back fails, its result is dropped and the
+  checkpoint stays held, so the close runs no checkpoint and an idle log and index stay; otherwise the close
+  does what the return after `made` above states, on the main file alone.
+
+### Two named limits of the owner-only modes
+
+The published sentence is C7 of the package 1 specification: "A store directory has mode 0700 and each file in
+it 0600, whatever the process's umask." The lead rules two named limits on it, for the blob store and the
+record store alike (the second delta round's C28 and C29). First, the umask: the bundled engine creates a log
+and its index under the process's umask and sets their modes afterwards, so the sentence holds under a umask
+that keeps the owner's read and write bits. This is a limit of the bundled engine, enforced before the engine
+is given the file: the open's checks read the modes of the file and its engine files first, so a log or index
+that a process killed in the masked moment left without its owner's write bit is `Unsupported` until its mode
+is repaired, and the engine never opens it; one that kept the write bit and lost the read bit passes those
+checks, and the engine's open of it fails. Second, a default access list: on Linux a
+default access list on a directory sets a new file's initial mode in place of the umask, a root that `create`
+makes inherits its parent's, and setting the root's mode leaves it in place. The crate reads mode bits alone,
+so a default access list on the root is outside what the crate checks, and the caller gives a root without
+one. For the blob store, "The engine files stand at 0600 whatever the umask" replaces both limits; they stand
+for the record store.
+
+### The engine files stand at 0600 whatever the umask
+
+This entry replaces the two limits of "Two named limits of the owner-only modes" for the blob store, since two
+seats of the decision panel held the declines of the second delta round's C28 and C29: a precondition on the
+umask narrows C7 of the package 1 specification, "A store directory has mode 0700 and each file in it 0600,
+whatever the process's umask." The bundled engine opens a log or index with the create flag and the main
+file's mode, 0600, and right after, where the file is empty and its mode differs, sets the mode through its
+handle; a umask or a default access list on the root can only take bits from the requested 0600. Before the
+engine opens a compartment's file, the lazy open, after every other check of the file and its engine files
+passed, takes an empty log or index of one link whose mode lacks an owner bit and holds no group or other bit,
+reads its metadata a second time, compares the device, the inode, one link and zero length with the first
+read, and sets 0600 by path; a file that meanwhile holds bytes at a mode other than 0600, or another file at the
+name, is refused, and a name that vanished between the two reads passes, since the engine creates it again. The
+repair opens no descriptor on the file: closing any descriptor of a file releases every POSIX lock the process
+holds on it, and the engine holds the locks of the log on the index, so an open and a close there by one handle
+would drop the locks of another handle's connection in the same process, and another process could then take
+the writer's lock or rebuild the live index. This replaces the repair through a handle that the fourth delta
+round's fixes made (the fifth delta round's C1); the change by path needs no read or write permission, so an
+empty file at 0000 is repaired too (its C4).
+So a process killed between the engine's create and its mode change leaves no file that fails later opens, and
+a reopen after a cut creation works. A log or index that holds bytes at a mode without the owner's write bit is
+still `Unsupported`, and one with a group or other bit still `ModeBits`, so the changed mode never meets a
+file the engine wrote. Two effects remain, and the crate's documentation states them. Between the engine's
+create and its mode change, another connection's open of the compartment can fail as `Unavailable`, and a
+retry succeeds; a kill there leaves an empty file that the next open repairs. A default access list's named
+entries stay on a file, with no permission: setting 0600 sets the access list's mask to the empty group bits.
+The store makes no engine file ahead of the engine, since the engine's own create and mode change through its
+handle are the same two steps. `modes_are_owner_only` runs children under the umasks 0277 and 0477 that
+create, write, reopen and write again, and finds the root at 0700 and every file at 0600;
+`refused_compartment_files` plants empty logs and indexes at 0400, 0200 and 0000, which the store brings to
+0600 and opens, and ones that hold bytes at 0400, which it refuses. In `src/tests.rs`,
+`the_repair_of_a_mode_keeps_the_locks_a_handle_holds_on_the_index` runs the repair while a second handle of
+the same process holds the writer's lock through the index, and a peer process finds that lock busy before
+the handle commits; `the_repair_of_a_mode_sets_0600_by_path_and_checks_the_file` repairs files at 0000, 0200
+and 0400 and passes a vanished name, and refuses bytes at 0400, a replaced file and a second link.
+
+### A refused lazy open keeps the compartment's file and its log
+
+Issue 38 asks that a refused compartment file keep its bytes. The lazy open turns off the checkpoint on close
+of the connection it opened before the first check, as `adopt` does, and turns it back on at admission. At a
+refusal it turns it back on only where the log reads absent or empty directly before the connection drops, so
+the close, where it is the file's last, removes the empty log and index that the connection opened; otherwise
+the refused connection closes with the file and its log as they were. Frames a peer commits between that read
+and the close can be folded into the file: the read of the log's length and the close are two steps, and that
+window is a stated limit of the blob store. Before this, a refusal such as `NewerLayout` on the last connection folded
+committed frames into the file and removed its log. The acceptance case `refused_compartment_files` builds a
+file whose log holds a newer layout's committed frame and compares the file and the log byte for byte directly
+after each refused `adopt`, `get` and `put`. This replaces the first delta round's decline of C64, whose reason
+rested on a sentence of issue 36 about the record store. The entry below replaces its rule at a refusal.
+
+### A refused open copies no frame into the refused file
+
+This entry replaces the release of the close checkpoint where the log reads absent or empty, of "A refused lazy
+open keeps the compartment's file and its log", since a seat of the decision panel held the decline of the
+first delta round's C64: a peer's commit after that read could still be folded into the refused file at the
+close. Every refused connection, of the lazy open and of `adopt`, keeps its close checkpoint held, so its close
+copies no frame into the file. Before its first read, the open reads whether a log, an index or a journal
+stands beside the file; where none does, the refusal interrupts the connection and gives its close checkpoint
+back. The interrupt stays set until a statement starts, and none runs before the close, so the close's
+checkpoint stops before it copies a frame's first page: where frames wait in the log, the checkpoint fails and
+the close keeps the log and its index, and where none wait and the close is the file's last, which the engine
+learns from a lock on the file that no other connection holds, the engine removes both, except on an adopted
+connection whose caller set the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`), whose close leaves the
+log and index the open made (the ninth delta round's C4), and on a connection the engine opened read-only,
+whose close leaves the log and index its first read made before the write check refused it (the tenth delta
+round's C8). A refused open beside no engine file, on a connection that writes and holds no persistent log,
+thus leaves the root's listing as it found it, and one beside a log or index leaves them as they
+were. The lead's ruling named a removal by name of an empty log or index; the engine sets the index at 3 bytes
+or more when it opens it, and an unlink by name of a log or index that a peer holds open splits that peer from
+later openers, so the removal is the engine's own, under its lock. The behaviour rests on the bundled engine's
+checkpoint, which reads the interrupt before each page it copies. The unit case
+`a_released_close_copies_no_frame_and_removes_only_an_idle_log` commits a peer's frames after the refused
+connection read the file and finds the file's bytes and the log unchanged after the close, with a control close
+that folds them, and `refused_compartment_files` compares the root's listing after each refused `adopt` and
+`get`.
 
 ### A repeat is found by comparing bytes in the engine
 
@@ -2719,8 +3064,9 @@ good on a transient lock before any write.
 is none. Bytes are returned only when the cell is a BLOB whose BLAKE3 hash equals the key; a row whose bytes
 do not match, or whose cell holds another type, is `Refused`, the row stays, and the handle stays usable, so a put of the same bytes through the same handle
 repairs the row. The hash check runs after the handle's lock is released. An adopted connection whose authorizer
-ignores a read of `blob.hash` reads the key as NULL, so `get` answers none for a stored payload; `adopt` names
-this among the caller's duties.
+ignores a read of `blob.hash` reads the key as NULL, and one whose authorizer ignores a `SELECT` returns no row,
+so under either `get` answers none for a stored payload; `adopt` takes a connection with no authorizer of the
+caller's and names this among the caller's duties.
 
 ### The quarantine and its results
 
@@ -2738,7 +3084,8 @@ oversized row included), and a later `get` on the compartment opens the file aga
 connection serves reads alone, since the handle puts nothing more. A refusal or a `Failed` step of the lazy
 open leaves the handle usable for `put` as for `get`: the open has begun no write. A sync inside the engine's
 automatic checkpoint reports no result to the adapter, so its failure quarantines nothing; the log keeps the
-committed frames until a checkpoint completes its database sync. `fault()` is none until a quarantine; afterwards it gives the failed step, the error's class (busy,
+committed frames until a checkpoint completes its database sync, except the frames of a pass that ended before
+the log's live end, the second limit of "Two durability modes". `fault()` is none until a quarantine; afterwards it gives the failed step, the error's class (busy,
 full, I/O, corrupt, other) and the engine's extended code or the operating system's error number, with no path
 and no message text. Two results are the blob store's own: an engine error from `COMMIT` is `OutcomeUnknown`,
 and a failed sync while building, or of the root before a first put returns, is `Unavailable`; both
@@ -2754,16 +3101,50 @@ log sync for each new payload, beside the header syncs of a log restart and the 
 promise of a durable put rests on a local journaling filesystem whose file and directory syncs and device
 flushes are honoured, and on storage whose writes are powersafe: the engine opens its log with its
 powersafe-overwrite default, under which it assumes that a power loss during a write changes no byte outside the
-bytes written and pads no log frame to a sector boundary. The crate's tests kill processes, and a kill leaves the page cache in place, so they
+bytes written and pads no log frame to a sector boundary. The promise needs the path down to the root durable
+before the store is used: the caller makes durable the entries that name the root's parent and every directory
+above it, the ancestors it made, renamed or linked among them, and the root's own entry too where it installed
+a store and passes it to `open`, since `create` syncs the root's parent and the root, and `open` runs no sync
+(the fourth delta round's C12, which the second and third delta rounds raised as C32 and C22). In both modes,
+a restore copies one snapshot of the root into a new directory, places the marker last, so that a restore
+cut off before the marker leaves a root that `open` refuses, and closes every descriptor it opened on a
+restored file before any connection opens that file (the ninth delta round's C3). Under `Full` the restore
+first syncs each
+compartment's file and any log beside it, and the root; then it writes the marker under a private name and
+syncs it, renames it to `LAYOUT` last and syncs the root again; it leaves no marker where a sync failed before
+the rename; and every sync
+succeeds before any connection opens a restored file, by `open`, by `adopt` or by any other program, and a
+destination whose last root sync failed is not used (the tenth delta round's C2), as "A
+restore places the marker last, behind the syncs" states. The crate's documentation states both parts beside
+the path sentence, and `open` and `adopt` point to them; the syncs alone are a duty of `Full` (the fifth delta
+round's C5, split by the sixth delta round's C6, with its C2 and C3, and ordered by the seventh delta round's
+C1). The crate's tests kill processes, and a kill leaves the page cache in place, so they
 observe no power loss, no missing sync and no damage beside a write. Before a handle's first put into a compartment returns, the handle
 syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own, so a row that recovery of a
 killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat
-acknowledges it; a failed sync there quarantines. The log is the one engine file the adapter opens beside the
-engine, since the engine holds its locks on the database file and the shared-memory index. Beyond those
-conditions one limit stays:
+acknowledges it while it stands in the log; a failed sync there quarantines. The log is the one engine file the adapter opens beside the
+engine, since the engine holds its locks on the database file and the shared-memory index, and closing any
+descriptor of a file releases every POSIX lock the process holds on it; the repair of a log's or an index's
+mode at open works by path, as "The engine files stand at 0600 whatever the umask" states. Beyond those
+conditions three limits stay, and the crate's documentation states each beside the order for callers. First,
 where an earlier sync of that log failed, the kernel can have marked its pages clean, and a new sync then
-covers nothing; the crate's documentation states this exception beside the order for callers, and a
-checkpoint that rewrites the recovered frames would take a write lock on every first repeat. `NoSync` skips
+covers nothing; a checkpoint that rewrites the recovered frames would take a write lock on every first repeat.
+Second, a checkpoint pass that ends before the log's live end, because it stopped at a reader's mark or
+because another connection committed while it ran, advances the log's backfill mark with no sync of the
+compartment's file; where writeback of that pass's pages then failed, as a later failed sync of the file
+reports, the kernel can have marked them clean: a later checkpoint copies only the frames past that mark, and
+the engine then reuses the log, so those pages never reach the disk (the second delta round's C35, widened to
+a pass a writer overtook by the third delta round's C21). The adapter observes no result of the engine's automatic checkpoint and runs none of its own, since
+issue 38 has `adopt` set no checkpoint pragma and an adopted connection keeps its checkpoint settings. Third, a
+write or a checkpoint made through a connection before its adoption at a lower `synchronous` level can leave
+rows in the compartment's file that no sync covers; that is the caller's duty, since `adopt` takes a connection
+configured and unused (the second delta round's C34). The promise also needs every connection that writes or
+checkpoints a compartment's file to run at the store's `synchronous` level: a peer that no handle holds, lazy or
+adopted handles of other processes, and the checkpoint at the last close of a connection that only read, since
+the engine checkpoints and removes the log at that close; a write or a checkpoint at a lower level can leave
+acknowledged rows, those of earlier puts included, in pages that no sync covers (the third delta round's C20).
+Configuration before `adopt`, such as the cache size, a busy timeout, hooks and limits, stays the caller's. The
+crate's tests kill processes and observe none of the three limits and not this condition. `NoSync` skips
 the log sync, since it promises nothing after a power loss, and sets `synchronous=NORMAL`, under which the engine syncs at checkpoints and when the
 log starts or restarts, and skips the sync at each commit; it exists for a bench of single puts, and the wiring of the package 1 specification's decision 11 refuses a store that is not `Full`.
 Each connection's setting is set and read back when its compartment's file opens. Under `NoSync` an
@@ -2801,11 +3182,54 @@ its engine files by name before the engine opens the same names. The caller ther
 ancestors in place, writable by the owner alone, for each call and for the life of a handle, and lets
 processes of this binary alone create or replace entries in the root, as the record store asks of its
 directory; the crate's documentation states it. A connection handed to `adopt` is checked by the inode number
-alone, so the caller also keeps the root in place from that connection's open until `adopt` returns. A compartment's file and its log are one unit: the engine ties
+alone, so the caller also keeps the root, its ancestors, the compartment's file and its engine files in place,
+with no mount over any of them, from that connection's open until `adopt` returns. A compartment's file and its log are one unit: the engine ties
 a log to its database by nothing but its name, so a log copied beside another compartment's file of the same
 page size can replay that compartment's rows under the wrong name. The layout is fixed verbatim by the ticket
-and carries no per-row compartment, so the adapter does not detect such a pairing; a copy or restore moves a
-compartment's file only with its own log, or after a clean close, which leaves no log.
+and carries no per-row compartment, so the adapter does not detect such a pairing. A copy or restore moves a
+compartment's file together with any log beside it, both from one snapshot, since two files copied one after
+the other while they change are no consistent pair: the copy is one atomic snapshot of the root, or no
+connection of any process is open on the file across both copy steps, from before the file's first byte is
+read until the log or its absence has been read, since a checkpoint, the last close of a connection that only
+read included, changes both files (the fourth delta round's C24). The copy leaves the log out only where no
+log stood beside the file across both steps. A restore goes into a new directory, so that no log, index or
+journal of an earlier store stands at the destination, since the engine replays any log it finds under a
+file's name (C23). Before a store at the full sync level uses the restored files, the restore syncs each file
+it placed, the marker, each compartment's file and any log beside it, and then the root, since the first put
+of a handle syncs the root and the log alone, and a repeat acknowledges a row it finds in the file with no
+sync of that file (C25); the entry that names the new root is the caller's, as "Two durability modes" states
+for the path down to the root. A close leaves the log in
+place where it is not the file's last, where its connection keeps the checkpoint on close off, which `adopt`
+keeps from the caller, and where a refused connection closes with frames in its log (the third delta round's
+C27).
+
+### A restore places the marker last, behind the syncs
+
+This entry replaces the restore rule of "The root's namespace and the engine files that travel together", the
+sentence that begins "Before a store at the full sync level uses the restored files", which listed the marker
+first among the syncs and bounded them by the store's use of the files alone (the seventh delta round's C1 and
+C2). A marker placed before the syncs of the files it covers can stand after a power loss over a compartment's
+file, a log or a root entry that no sync covered, and `open` reads the marker alone, so `get` could answer
+none for a payload that a committed record names. Every other line of the replaced entry stands: one snapshot,
+a compartment's file moved with any log beside it, and a new directory.
+
+In both modes a restore copies one snapshot of the root into a new directory and places the marker last, so
+that a restore cut off before the marker leaves a root that `open` refuses. Under the full sync level the
+restore first syncs each compartment's file it placed, any log beside it, and the root; then it writes the
+marker under a private name and syncs it, renames it to `LAYOUT` last and syncs the root again, as `create`
+publishes its own marker from a private name, so that a marker a power loss leaves rests on synced files,
+logs, entries and marker bytes. The restore leaves no marker where a sync failed before the rename (the eighth
+delta round's C1; the text before placed the marker and then synced it, and promised no marker for any failed
+sync). A failed sync of the root after the rename is a failed restore that leaves a marker `open` accepts, and
+a power loss can erase the rename (the ninth delta round's C1), so a destination whose last root sync failed
+is not used. Every sync succeeds, and the restore closes its descriptors of the restored files, before any connection of any
+program opens a restored file, by `open`, by `adopt` or otherwise, a connection the caller opens and
+configures before `adopt` included, since closing a descriptor of a file releases every POSIX lock the process
+holds on it. The first put of a handle syncs the root and the log alone, and a repeat acknowledges a row it
+finds in the file with no sync of that file (C25 of the fourth delta round), so the restore's syncs are what
+cover the restored rows. Under `NoSync` the restore runs no sync. The entry that names the new root is the
+caller's, as "Two durability modes" states for the path down to the root. The crate's documentation states the
+order, and `open` and `adopt` point to it.
 
 ### The order for callers
 
@@ -2839,8 +3263,15 @@ on a mount point and on a directory that holds an entry the case did not record.
 mounted parent removes the name that the parent then holds, so the case keeps each directory it recorded in
 place until the teardown, and before its first unlink the teardown checks that the case's directory, each
 recorded directory and each parent of a recorded name is a directory and no link, and that the case's directory
-and each recorded directory that existed when the case recorded it keep their device and inode; a bind mount
-over such a directory changes its inode. The check fails the case with the path and removes nothing; a
+and each recorded directory keep the device and inode they had when the case recorded them after they existed;
+a bind mount over such a directory changes its inode. A store root is recorded before `create` makes it and once
+more after, through the test files' `create` helpers, so its device and inode are known from then on; a case
+that itself puts a new directory at a recorded name records it again (the second delta round's C1). A
+recorded directory that stands at its name with no device and inode recorded after it existed is refused, and
+one absent at its name passes, as a reserved root that a case never made (the third delta round's C2 and C3);
+an existing parent of a recorded name below the case's directory that the case never recorded is refused in
+the same way, one absent at its name passes, and a lookup error other than an absent entry fails the case with
+the path (the fourth delta round's C27 and C26). The check fails the case with the path and removes nothing; a
 replacement made between the check and an unlink stays outside it. Setup makes each directory with mode 0700
 and changes no mode by path afterwards: it reads the new entry without following a link and fails the case
 where the umask took an owner bit. A teardown that cannot finish fails the case with the
@@ -2850,7 +3281,8 @@ links, since such a guard is judged by every form it misses, and it answers the 
 and C83 and C84 (round 2); the check of the recorded directories answers C3 and C69 of the delta round and
 narrows that sentence to the case's own directories. One helper, `tests/support/scratch.rs`, holds it for the unit tests and for every
 test binary, and its own tests show a link's target, a linked ancestor's other entries, and the contents of a
-bind mount, a link or another directory put at a recorded directory's name left whole.
+bind mount, a link or another directory put at a recorded directory's name left whole, a store root reserved
+before `create` included.
 
 ## SQLite record store
 

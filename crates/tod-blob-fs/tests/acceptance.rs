@@ -17,6 +17,7 @@ mod acceptance {
             use std::thread::{self, JoinHandle};
             use std::time::{Duration, Instant};
 
+            use rusqlite::config::DbConfig;
             use rusqlite::{Connection, OpenFlags, params};
             use tod_blob_fs::{Durability, ErrorClass, FsBlobStore, OpenError};
             use tod_core::port_error::{PortError, PortErrorKind};
@@ -100,10 +101,28 @@ mod acceptance {
                 Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case, Some(seed()))
             }
 
+            /// The exit status of a child whose case directory resolves to no strict descendant of the
+            /// scratch root.
+            const OUTSIDE: i32 = 3;
+
+            /// `child_dir` gives the case's directory the parent named, resolved, and ends the child with
+            /// `OUTSIDE`, before it writes anything, where it does not resolve strictly beneath the resolved
+            /// scratch root.
             fn child_dir() -> PathBuf {
-                std::env::var_os(CASE_DIR)
-                    .expect("the parent names the case's directory")
-                    .into()
+                let named =
+                    std::env::var_os(CASE_DIR).expect("the parent names the case's directory");
+                let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+                    .expect("resolve the scratch root");
+                let dir = fs::canonicalize(&named).unwrap_or_else(|error| {
+                    panic!("resolve the case's directory {named:?}: {error}")
+                });
+                if dir == base || !dir.starts_with(&base) {
+                    eprintln!(
+                        "the case's directory {named:?} resolves to no strict descendant of the scratch root {base:?}"
+                    );
+                    std::process::exit(OUTSIDE);
+                }
+                dir
             }
 
             fn made_store(dir: &Scratch, root: PathBuf, compartments: &[CompartmentId]) -> PathBuf {
@@ -141,7 +160,7 @@ mod acceptance {
                 root.join(name_of(compartment))
             }
 
-            /// Creates a store at `root` and records `root` again, now that it exists.
+            /// `create` makes a store at a root the case recorded, then records the root's device and inode.
             fn create(dir: &Scratch, root: &Path) -> FsBlobStore {
                 let store = FsBlobStore::create(root, Durability::Full).expect("create a store");
                 dir.made_dir(root);
@@ -240,20 +259,18 @@ mod acceptance {
                     Self::spawn(binary, case, dir, role, stdin).expect("start a child process")
                 }
 
-                /// The shell ignores the file size signal and sets the limit before it runs the test
-                /// binary, so a write that would pass the limit fails in the child with an error.
-                fn start_under_a_file_size_limit(
+                /// The shell runs `setup` and then the test binary, so a child can start under a file size
+                /// limit or a umask of its own.
+                fn start_in_shell(
                     case: &str,
                     dir: &Path,
                     role: &str,
-                    blocks: u32,
+                    setup: &str,
                 ) -> std::io::Result<Self> {
                     let mut shell = Command::new("sh");
                     shell
                         .arg("-c")
-                        .arg(format!(
-                            "trap '' XFSZ; ulimit -f {blocks}; exec \"$0\" \"$@\""
-                        ))
+                        .arg(format!("{setup}; exec \"$0\" \"$@\""))
                         .arg(std::env::current_exe().expect("the test binary"));
                     Self::spawn(shell, case, dir, role, Stdio::null())
                 }
@@ -283,16 +300,7 @@ mod acceptance {
 
                 fn protocol(&mut self) -> Protocol {
                     let stdout = self.child.stdout.take().expect("the child's output pipe");
-                    let (send, lines) = mpsc::channel();
-                    let reader = thread::spawn(move || {
-                        for line in BufReader::new(stdout).lines() {
-                            let Ok(line) = line else { break };
-                            if send.send(line).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    Protocol { lines, reader }
+                    Protocol::new(stdout, DEADLINE)
                 }
 
                 fn wait(&mut self) -> std::process::ExitStatus {
@@ -313,7 +321,7 @@ mod acceptance {
                 fn succeeds(mut self) {
                     let protocol = self.protocol();
                     let status = self.wait();
-                    protocol.finish();
+                    protocol.finish(&self.what);
                     assert!(status.success(), "{}: the child succeeds", self.what);
                 }
             }
@@ -332,46 +340,177 @@ mod acceptance {
                 }
             }
 
+            /// A child writes its protocol lines and the test harness's own lines, far below this bound.
+            const OUTPUT_BUDGET: u64 = 64 * 1024;
+
+            enum Output {
+                Line(String),
+                Overflow,
+                Failed(String),
+            }
+
+            /// `Protocol` reads a child's output on a thread of its own. The thread queues lines until their
+            /// bytes, delimiters included, pass `OUTPUT_BUDGET`, then queues `Overflow` and reads the rest
+            /// to its end without keeping it, so the queue stays bounded and the child never blocks on a
+            /// full pipe. Every wait checks one deadline before it takes the next message.
             struct Protocol {
-                lines: mpsc::Receiver<String>,
+                lines: mpsc::Receiver<Output>,
                 reader: JoinHandle<()>,
+                deadline: Duration,
             }
 
             impl Protocol {
+                fn new(output: impl Read + Send + 'static, deadline: Duration) -> Self {
+                    let (send, lines) = mpsc::channel();
+                    let reader = thread::spawn(move || {
+                        let mut output = BufReader::new(output);
+                        let mut left = OUTPUT_BUDGET;
+                        loop {
+                            let mut line = Vec::new();
+                            let message =
+                                match (&mut output).take(left + 1).read_until(b'\n', &mut line) {
+                                    Ok(0) => return,
+                                    Ok(read) if read as u64 > left => Output::Overflow,
+                                    Ok(read) => {
+                                        left -= read as u64;
+                                        Output::Line(String::from_utf8_lossy(&line).into_owned())
+                                    }
+                                    Err(error) => Output::Failed(error.to_string()),
+                                };
+                            let last = !matches!(message, Output::Line(_));
+                            if send.send(message).is_err() || last {
+                                drop(std::io::copy(&mut output, &mut std::io::sink()));
+                                return;
+                            }
+                        }
+                    });
+                    Self {
+                        lines,
+                        reader,
+                        deadline,
+                    }
+                }
+
+                /// `next` gives the next line, or none once the pipe reached its end, and panics with
+                /// `late` where the deadline passed, whether or not a message waits.
+                fn next(&self, end: Instant, what: &str, late: &str) -> Option<String> {
+                    let left = end.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "{what}: {late}");
+                    match self.lines.recv_timeout(left) {
+                        Ok(Output::Line(line)) => Some(line),
+                        Ok(Output::Overflow) => {
+                            panic!("{what}: the child's output passes {OUTPUT_BUDGET} bytes")
+                        }
+                        Ok(Output::Failed(error)) => {
+                            panic!("{what}: the child's output fails to read: {error}")
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => panic!("{what}: {late}"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                    }
+                }
+
                 fn expect(&self, word: &str, what: &str) {
-                    let end = Instant::now() + DEADLINE;
+                    let end = Instant::now() + self.deadline;
                     let wanted = format!("{TOKEN} {word};");
+                    let late = format!("no line {word} before the deadline");
                     loop {
-                        let left = end.saturating_duration_since(Instant::now());
-                        match self.lines.recv_timeout(left) {
-                            Ok(line) if line.contains(&wanted) => return,
-                            Ok(_) => {}
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                panic!("{what}: no line {word} before the deadline")
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                panic!("{what}: the child ended before {word}")
-                            }
+                        match self.next(end, what, &late) {
+                            Some(line) if line.contains(&wanted) => return,
+                            Some(_) => {}
+                            None => panic!("{what}: the child ended before {word}"),
                         }
                     }
                 }
 
-                fn finish(self) {
-                    let end = Instant::now() + DEADLINE;
-                    loop {
-                        let left = end.saturating_duration_since(Instant::now());
-                        match self.lines.recv_timeout(left) {
-                            Ok(_) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                panic!("the child's pipe reaches its end within the deadline")
-                            }
-                        }
-                    }
+                fn finish(self, what: &str) {
+                    let end = Instant::now() + self.deadline;
+                    let late = "the child's pipe reaches its end within the deadline";
+                    while self.next(end, what, late).is_some() {}
                     self.reader
                         .join()
                         .expect("the reader reads the pipe to its end");
                 }
+            }
+
+            /// `Drained` gives its bytes and then reports, once, that its reader reached the end.
+            struct Drained {
+                bytes: std::io::Cursor<Vec<u8>>,
+                ended: mpsc::Sender<()>,
+            }
+
+            impl Read for Drained {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    let read = self.bytes.read(buf)?;
+                    if read == 0 {
+                        let _ = self.ended.send(());
+                    }
+                    Ok(read)
+                }
+            }
+
+            /// `drained` starts a protocol over `bytes` and returns once its reader has queued all of them.
+            fn drained(bytes: Vec<u8>, deadline: Duration) -> Protocol {
+                let (ended, end) = mpsc::channel();
+                let bytes = std::io::Cursor::new(bytes);
+                let protocol = Protocol::new(Drained { bytes, ended }, deadline);
+                end.recv_timeout(DEADLINE)
+                    .expect("the reader reaches the end of the bytes");
+                protocol
+            }
+
+            fn panic_text(run: impl FnOnce()) -> String {
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                    .expect_err("the wait fails");
+                failed
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .expect("a formatted panic message")
+            }
+
+            #[test]
+            fn a_protocol_wait_fails_at_its_deadline_with_lines_queued() {
+                let what = "a put of 9 bytes killed at site 2";
+                let mut queued = b"unrelated\n".repeat(200);
+                queued.extend_from_slice(format!("{TOKEN} site 2;\n").as_bytes());
+                let protocol = drained(queued.clone(), Duration::ZERO);
+                let text = panic_text(|| protocol.expect("site 2", what));
+                assert!(
+                    text.contains(what) && text.contains("no line site 2 before the deadline"),
+                    "{text}"
+                );
+                let protocol = drained(queued, Duration::ZERO);
+                let text = panic_text(|| protocol.finish(what));
+                assert!(
+                    text.contains(what) && text.contains("reaches its end within the deadline"),
+                    "{text}"
+                );
+            }
+
+            #[test]
+            fn a_protocol_fails_on_output_past_its_budget() {
+                let budget = usize::try_from(OUTPUT_BUDGET).expect("the budget fits usize");
+                let what = "a flooding child";
+                let long = vec![b'x'; budget + 1];
+                let mut short = b"x\n".repeat(budget);
+                short.extend_from_slice(format!("{TOKEN} ready;\n").as_bytes());
+                for (case, bytes) in [("one long line", long), ("many short lines", short)] {
+                    let protocol = drained(bytes.clone(), DEADLINE);
+                    let text = panic_text(|| protocol.expect("ready", what));
+                    assert!(
+                        text.contains(&format!("passes {OUTPUT_BUDGET} bytes")),
+                        "{case}: {text}"
+                    );
+                    let protocol = drained(bytes, DEADLINE);
+                    let text = panic_text(|| protocol.finish(what));
+                    assert!(
+                        text.contains(&format!("passes {OUTPUT_BUDGET} bytes")),
+                        "{case}: {text}"
+                    );
+                }
+                let mut fits = b"x\n".repeat(budget / 4);
+                fits.extend_from_slice(format!("{TOKEN} ready;\n").as_bytes());
+                drained(fits.clone(), DEADLINE).expect("ready", what);
+                drained(fits, DEADLINE).finish(what);
             }
 
             fn report(word: &str) {
@@ -381,7 +520,7 @@ mod acceptance {
             }
 
             fn block() -> ! {
-                let _ = std::io::stdin().read_to_end(&mut Vec::new());
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
                 std::process::exit(3)
             }
 
@@ -931,6 +1070,7 @@ mod acceptance {
                     let hash = hash_of(bytes);
                     let mut running =
                         Running::start(CASE, &dir, &format!("kill:{index}"), Stdio::piped());
+                    running.what = format!("{}, {what}", running.what);
                     let protocol = running.protocol();
                     protocol.expect(&format!("site {site}"), &what);
                     reached += 1;
@@ -941,7 +1081,7 @@ mod acceptance {
                         Some(9),
                         "{what}: the child died of signal 9"
                     );
-                    protocol.finish();
+                    protocol.finish(&running.what);
                     killed += 1;
                     let log_len = fs::metadata(&log).map_or(0, |found| found.len());
                     if *site == 1 && bytes.len() == MIB {
@@ -1303,18 +1443,27 @@ mod acceptance {
                     before,
                     "a refused create leaves the directory as it was"
                 );
+                // The seed runs use the usual umask, 022, under which the new directory holds group and commentlint: allow(JUDGE)
+                // other bits that `create` narrows to 0700. The assertion below checks that the directory commentlint: allow(JUDGE)
+                // holds at least one group or other bit before `create`, so a umask that takes them all fails commentlint: allow(JUDGE)
+                // the case where it would show no narrowing (the second delta round's C7). commentlint: allow(JUDGE)
                 let given = made_store(&dir, dir.join("given"), &[]);
                 DirBuilder::new()
                     .mode(0o755)
                     .create(&given)
                     .expect("make an empty directory");
-                dir.made_dir(&given);
                 let given_dir = fs::symlink_metadata(&given).expect("read the new directory");
                 assert!(
                     given_dir.is_dir() && given_dir.mode() & 0o700 == 0o700,
                     "the process's umask keeps the owner's bits of the new directory"
                 );
+                assert_ne!(
+                    given_dir.mode() & 0o077,
+                    0,
+                    "the new directory holds a group or other bit for create to narrow"
+                );
                 drop(FsBlobStore::create(&given, Durability::NoSync).expect("create in it"));
+                dir.made_dir(&given);
                 let mode = fs::metadata(&given)
                     .expect("stat the root")
                     .permissions()
@@ -1648,13 +1797,27 @@ mod acceptance {
                 assert_eq!(store.put(working, &payload), Ok(hash));
                 let path = file_of(&root, home);
                 let names = engine_files(&path);
+                let listing = || {
+                    let mut names: Vec<_> = fs::read_dir(&root)
+                        .expect("read the root")
+                        .map(|entry| entry.expect("a root entry").file_name())
+                        .collect();
+                    names.sort();
+                    names
+                };
                 for (what, bytes, reason) in fixtures {
                     owner_file(&path, &bytes);
                     let before = snapshot(&names);
+                    let listed = listing();
                     assert_eq!(
                         store.adopt(home, engine_open(&path)),
                         Err(reason.clone()),
                         "{what}: adopt gives the exact reason"
+                    );
+                    assert_eq!(
+                        listing(),
+                        listed,
+                        "{what}: a refused adopt lists what it found"
                     );
                     let refused = store
                         .get(home, &hash)
@@ -1663,6 +1826,11 @@ mod acceptance {
                     assert!(
                         refused.detail().contains(&format!("{reason:?}")),
                         "{what}: {refused}"
+                    );
+                    assert_eq!(
+                        listing(),
+                        listed,
+                        "{what}: a refused get lists what it found"
                     );
                     let case_name = dir
                         .file_name()
@@ -1684,6 +1852,7 @@ mod acceptance {
                         before,
                         "{what}: the file's bytes are unchanged"
                     );
+                    assert_eq!(listing(), listed, "{what}: the root lists what it listed");
                     let more = what.as_bytes();
                     assert_eq!(
                         store.put(working, more),
@@ -1715,6 +1884,135 @@ mod acceptance {
                     }
                 }
                 let [log, shm, journal] = [&names[1], &names[2], &names[3]];
+                owner_file(&path, &base);
+                {
+                    let writer = engine_open(&path);
+                    writer
+                        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                        .expect("keep the log at the writer's close");
+                    writer
+                        .execute_batch("PRAGMA user_version = 2")
+                        .expect("commit a newer layout into the log");
+                }
+                let held = || snapshot(&[path.clone(), log.clone()]);
+                let before = held();
+                assert!(
+                    before[0].is_some() && before[1].is_some_and(|(len, _)| len > 0),
+                    "the file stands and the log holds the newer layout's frames"
+                );
+                assert_eq!(
+                    store.adopt(home, engine_open(&path)),
+                    Err(OpenError::NewerLayout { found: 2 })
+                );
+                assert!(
+                    held() == before,
+                    "a refused adopt leaves the file and its log"
+                );
+                assert_eq!(kind(store.get(home, &hash)), PortErrorKind::Refused);
+                assert!(
+                    held() == before,
+                    "a refused get leaves the file and its log"
+                );
+                assert_eq!(kind(store.put(home, &payload)), PortErrorKind::Refused);
+                assert!(
+                    held() == before,
+                    "a refused put leaves the file and its log"
+                );
+                for name in &names {
+                    if name.exists() {
+                        fs::remove_file(name).expect("remove the fixture");
+                    }
+                }
+                for cut in [0, 1] {
+                    owner_file(&path, &base);
+                    {
+                        let writer = engine_open(&path);
+                        writer
+                            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                            .expect("keep the log at the writer's close");
+                        writer
+                            .execute_batch("PRAGMA user_version = 2")
+                            .expect("commit a newer layout into the log");
+                    }
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| file.set_len(cut))
+                        .expect("cut the compartment's file");
+                    let before = held();
+                    assert!(
+                        before[0].is_some() && before[1].is_some_and(|(len, _)| len > 0),
+                        "{cut} bytes: the file stands and the log holds committed frames"
+                    );
+                    assert_eq!(
+                        store.adopt(home, engine_open(&path)),
+                        Err(OpenError::ApplicationId { found: 0 }),
+                        "{cut} bytes and a log: adopt gives the exact reason"
+                    );
+                    assert!(
+                        held() == before,
+                        "{cut} bytes: a refused adopt leaves the file and its log"
+                    );
+                    for name in &names {
+                        if name.exists() {
+                            fs::remove_file(name).expect("remove the fixture");
+                        }
+                    }
+                }
+                owner_file(&path, &base);
+                {
+                    let writer = engine_open(&path);
+                    writer
+                        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                        .expect("keep the log at the writer's close");
+                    writer
+                        .execute_batch("PRAGMA user_version = 2")
+                        .expect("commit a newer layout into the log");
+                }
+                let frames = fs::read(log).expect("read the log");
+                assert!(!frames.is_empty(), "the log holds committed frames");
+                let sparse = 1_u64 << 41;
+                let grown = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_len(sparse));
+                if let Err(error) = grown {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::FileTooLarge,
+                        "the file system refuses a sparse file of 2^41 bytes, so the case asserts that refusal alone: {error}"
+                    );
+                } else {
+                    let long = OpenError::Length { found: sparse };
+                    assert_eq!(
+                        store.adopt(home, engine_open(&path)),
+                        Err(long.clone()),
+                        "2^41 bytes and a log: adopt gives the exact reason"
+                    );
+                    for refused in [
+                        store.get(home, &hash).map(|_| ()),
+                        store.put(home, &payload).map(|_| ()),
+                    ] {
+                        let refused = refused.expect_err("a file of 2^41 bytes is refused");
+                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+                        assert!(refused.detail().contains(&format!("{long:?}")), "{refused}");
+                    }
+                    assert_eq!(
+                        fs::read(log).expect("read the log"),
+                        frames,
+                        "2^41 bytes: the refusals leave the log's bytes"
+                    );
+                    assert_eq!(
+                        fs::symlink_metadata(&path).expect("stat the file").len(),
+                        sparse,
+                        "2^41 bytes: the refusals leave the file's length"
+                    );
+                }
+                for name in &names {
+                    if name.exists() {
+                        fs::remove_file(name).expect("remove the fixture");
+                    }
+                }
                 type Planted<'a> = (&'a str, &'a [(&'a PathBuf, u32, &'a [u8])], &'a str);
                 let planted: [Planted<'_>; 11] = [
                     (
@@ -1743,13 +2041,13 @@ mod acceptance {
                         "Unsupported",
                     ),
                     (
-                        "a protected log",
-                        &[(&path, 0o600, &base), (log, 0o400, b"")],
+                        "a protected log that holds bytes",
+                        &[(&path, 0o600, &base), (log, 0o400, b"frames")],
                         "Unsupported",
                     ),
                     (
-                        "a protected index",
-                        &[(&path, 0o600, &base), (shm, 0o400, b"")],
+                        "a protected index that holds bytes",
+                        &[(&path, 0o600, &base), (shm, 0o400, b"index")],
                         "Unsupported",
                     ),
                     (
@@ -1791,6 +2089,34 @@ mod acceptance {
                     for &(at, _, _) in files {
                         fs::set_permissions(at, Permissions::from_mode(0o600)).expect("set 0600");
                         fs::remove_file(at).expect("remove the fixture");
+                    }
+                }
+                let mode = |at: &Path| {
+                    fs::symlink_metadata(at)
+                        .expect("stat an engine file")
+                        .permissions()
+                        .mode()
+                        & 0o777
+                };
+                for masked in [0o400, 0o200, 0o000] {
+                    for at in [log, shm] {
+                        owner_file(&path, &base);
+                        owner_file(at, b"");
+                        fs::set_permissions(at, Permissions::from_mode(masked))
+                            .expect("set a masked mode");
+                        let reader = open(&root);
+                        assert_eq!(
+                            reader.get(home, &hash),
+                            Ok(Some(payload.clone())),
+                            "an empty {at:?} at {masked:03o}: the store opens"
+                        );
+                        assert_eq!(mode(at), 0o600, "an empty {at:?} at {masked:03o}: 0600");
+                        drop(reader);
+                        for name in &names {
+                            if name.exists() {
+                                fs::remove_file(name).expect("remove the fixture");
+                            }
+                        }
                     }
                 }
                 for bit in MODE_BITS {
@@ -2305,8 +2631,7 @@ mod acceptance {
                     let index: usize = index.parse().expect("a racer's number");
                     let store = open(&child_dir().join("root"));
                     report("ready");
-                    std::io::stdin()
-                        .read_to_end(&mut Vec::new())
+                    std::io::copy(&mut std::io::stdin(), &mut std::io::sink())
                         .expect("wait for the release");
                     if index == 1 {
                         thread::sleep(STAGGERS[pair]);
@@ -2335,7 +2660,7 @@ mod acceptance {
                 drop(signal);
                 for (child, protocol) in children.iter_mut().zip(protocols) {
                     let status = child.wait();
-                    protocol.finish();
+                    protocol.finish(&child.what);
                     assert!(status.success(), "{}: the racer succeeds", child.what);
                 }
                 let expected = model_rows(own.iter().chain(&shared));
@@ -2361,13 +2686,78 @@ mod acceptance {
                 dir.finish();
             }
 
+            /// `owner_only_files` asserts 0700 on the root and 0600 on each file in it, read while a handle
+            /// holds the compartment open.
+            fn owner_only_files(root: &Path) {
+                let mode = |found: fs::Metadata| found.permissions().mode() & 0o777;
+                assert_eq!(
+                    mode(fs::symlink_metadata(root).expect("stat the root")),
+                    0o700,
+                    "the root"
+                );
+                for entry in fs::read_dir(root).expect("read the root") {
+                    let entry = entry.expect("read a root entry");
+                    let found = fs::symlink_metadata(entry.path()).expect("stat a store file");
+                    assert_eq!(mode(found), 0o600, "{:?}", entry.file_name());
+                }
+            }
+
+            /// Children under a umask that takes the owner's write bit, and one that takes the owner's read
+            /// bit, create the store, write, reopen it and write again, and find every file at 0600.
             #[test]
             fn modes_are_owner_only() {
+                const CASE: &str = "modes_are_owner_only";
+                const UMASKS: [&str; 2] = ["0277", "0477"];
                 let mut draws = Draws::new(11);
                 let [home] = draws.compartments::<1>();
                 let len = draws.within(1, 3000);
                 let payload = draws.bytes(len);
-                let dir = fresh_case("modes_are_owner_only");
+                if let Some(umask) = role()
+                    .as_deref()
+                    .and_then(|role| role.strip_prefix("umask:"))
+                {
+                    let root = child_dir().join(format!("root-{umask}"));
+                    let store =
+                        FsBlobStore::create(&root, Durability::Full).expect("create a store");
+                    assert_eq!(store.put(home, &payload), Ok(hash_of(&payload)));
+                    drop(store);
+                    let store = open(&root);
+                    assert_eq!(
+                        store.get(home, &hash_of(&payload)),
+                        Ok(Some(payload.clone()))
+                    );
+                    let more = draws.bytes(len);
+                    assert_eq!(store.put(home, &more), Ok(hash_of(&more)));
+                    let names: Vec<_> = fs::read_dir(&root)
+                        .expect("read the root")
+                        .map(|entry| entry.expect("a root entry").file_name())
+                        .collect();
+                    assert!(
+                        names.len() >= 4,
+                        "the marker, the file, its log and its index: {names:?}"
+                    );
+                    owner_only_files(&root);
+                    return;
+                }
+                let dir = fresh_case(CASE);
+                for umask in UMASKS {
+                    let root = made_store(&dir, dir.join(format!("root-{umask}")), &[home]);
+                    Running::start_in_shell(
+                        CASE,
+                        &dir,
+                        &format!("umask:{umask}"),
+                        &format!("umask {umask}"),
+                    )
+                    .expect("a shell starts the child under its umask")
+                    .succeeds();
+                    dir.made_dir(&root);
+                    let store = open(&root);
+                    assert_eq!(
+                        store.get(home, &hash_of(&payload)),
+                        Ok(Some(payload.clone()))
+                    );
+                    owner_only_files(&root);
+                }
                 let control = dir.made_file(dir.join("control"));
                 fs::File::create(&control).expect("create a control file with no mode request");
                 let mode = |path: &Path| {
@@ -2682,7 +3072,9 @@ mod acceptance {
 
             /// The case asserts on a building that fails under a file size limit. A run where no shell
             /// starts the child, or where the limit fails no building, ends before that assertion and
-            /// says so on standard error: such a run shows nothing about a failed building.
+            /// says so on standard error: such a run shows nothing about a failed building. First, two
+            /// children refuse their handoff and write nothing, so their panics reach standard error: one
+            /// named the scratch root itself, and one whose probe name already exists.
             #[test]
             fn a_failed_building_removes_its_files() {
                 const CASE: &str = "a_failed_building_removes_its_files";
@@ -2697,8 +3089,15 @@ mod acceptance {
                     let dir = child_dir();
                     let root = dir.join("root");
                     let control = dir.join("control");
-                    let unbound = fs::write(&control, vec![0; 1 << 16]).is_ok();
-                    fs::remove_file(&control).expect("remove the control file");
+                    let mut probe = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&control)
+                        .expect("create the probe file, whose name stands free");
+                    let unbound = probe.write_all(&[0; 1 << 16]).is_ok();
+                    drop(probe);
+                    fs::remove_file(&control).expect("remove the probe file this child made");
                     if unbound {
                         std::process::exit(UNBOUND);
                     }
@@ -2733,11 +3132,37 @@ mod acceptance {
                     return;
                 }
                 let dir = fresh_case(CASE);
-                dir.made_file(dir.join("control"));
+                let control = dir.made_file(dir.join("control"));
                 let root = made_store(&dir, dir.join("root"), &[home]);
                 drop(create(&dir, &root));
+                let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let outside = base.join("control");
+                assert!(!outside.exists(), "the scratch root holds no probe name");
+                owner_file(&control, b"kept");
+                // The scratch root itself is refused by `child_dir`'s guard, and the case's directory by the
+                // probe name that exists there, which fails the child's test with the harness's status 101.
+                for (at, code) in [(base, OUTSIDE), (&*dir, 101)] {
+                    let mut refused = Running::start(CASE, at, "limited", Stdio::null());
+                    let protocol = refused.protocol();
+                    let status = refused.wait();
+                    protocol.finish(&refused.what);
+                    assert_eq!(
+                        status.code(),
+                        Some(code),
+                        "{at:?}: the child refuses the handoff"
+                    );
+                }
+                assert!(!outside.exists(), "a refused handoff writes nothing");
+                assert_eq!(
+                    fs::read(&control).expect("read the existing probe name"),
+                    b"kept",
+                    "a probe name that exists keeps its bytes"
+                );
+                fs::remove_file(&control).expect("free the probe name");
                 let Ok(mut running) =
-                    Running::start_under_a_file_size_limit(CASE, &dir, "limited", 16)
+                    // The shell ignores the file size signal and sets the limit, so a write that would
+                    // pass the limit fails in the child with an error.
+                    Running::start_in_shell(CASE, &dir, "limited", "trap '' XFSZ; ulimit -f 16")
                 else {
                     eprintln!(
                         "{CASE}: no shell starts the child, so the case plants no failed building"
@@ -2747,7 +3172,7 @@ mod acceptance {
                 };
                 let protocol = running.protocol();
                 let status = running.wait();
-                protocol.finish();
+                protocol.finish(&running.what);
                 if status.code() == Some(FIT) {
                     assert_eq!(
                         rows(&root, home),

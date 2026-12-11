@@ -1,20 +1,18 @@
 //! Each test case gets a new scratch directory, and `finish` removes what the case recorded, by name.
 //!
-//! The test binaries of `tod-blob-fs` and of `tod` include this file. A case's directory name starts with the
-//! name of the package whose binary includes it.
-//!
 //! If the scratch path already exists, `Scratch::new` panics and leaves the existing entry untouched.
 //! A failed case leaves its scratch directory for inspection.
 //!
 //! The case keeps each directory it recorded in place until `finish`: an unlink through a replaced or
 //! mounted parent removes the name that the parent then holds. Before its first unlink, `finish` checks
 //! that the case's directory, each recorded directory and each parent of a recorded name below the case's
-//! directory is a directory and no link, and that the case's directory and each recorded directory that
-//! exists keeps the device and inode the case recorded for it. A directory recorded while absent gets its
-//! device and inode from the case's next record of it; one that exists at `finish` with none recorded stops
-//! the teardown, and one still absent counts as removed. A bind mount over a recorded directory, on the same
-//! device or another, changes its inode. A replacement made between that check and an unlink stays outside
-//! the check.
+//! directory is a directory and no link, and that the case's directory and each recorded directory present at
+//! its name keeps the device and inode it had when the case recorded it after it existed: a store root is
+//! recorded before `create` makes it and once more after. A recorded directory that stands at its name with no
+//! device and inode recorded after it existed is refused, and one absent at its name passes. A bind mount over
+//! a recorded directory, on the same device or another, changes its inode. A parent of a recorded name below
+//! the case's directory that stands at its name and that the case never recorded is refused, one absent at its
+//! name passes, and a replacement made between the check and an unlink stays outside the check.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,8 +71,7 @@ impl Scratch {
             .as_nanos();
         let seed = seed.map_or_else(String::new, |seed| format!("-{seed}"));
         let pid = std::process::id();
-        let package = env!("CARGO_PKG_NAME");
-        let dir = base.join(format!("{package}-{case}{seed}-{pid}-{count}-{nanos}"));
+        let dir = base.join(format!("tod-blob-fs-{case}{seed}-{pid}-{count}-{nanos}"));
         let identity = made(&dir);
         Self {
             dir,
@@ -91,15 +88,33 @@ impl Scratch {
         path
     }
 
-    /// Records the directory at `path`, with its device and inode where it exists. A directory recorded while
-    /// absent is recorded again once the call that makes it returns, which fills in its device and inode.
+    /// `made_dir` records a directory of the case, which may be made later. Its first call after the
+    /// directory exists records the directory's device and inode, and later calls keep them. It panics where
+    /// the name exists and holds no directory or its metadata is unreadable.
     pub fn made_dir(&self, path: impl Into<PathBuf>) -> PathBuf {
         let path = self.inside(path.into());
         let mut dirs = self.dirs.borrow_mut();
         let known = dirs.entry(path.clone()).or_default();
         if known.is_none() {
-            *known = identity(&path);
+            *known = match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => panic!("read the recorded directory {path:?}: {error}"),
+                Ok(found) => {
+                    assert!(found.is_dir(), "{path:?} holds a directory");
+                    Some((found.dev(), found.ino()))
+                }
+            };
         }
+        path
+    }
+
+    /// `remade_dir` records the directory the case itself put at a recorded name, with the device and inode
+    /// the name holds now.
+    pub fn remade_dir(&self, path: impl Into<PathBuf>) -> PathBuf {
+        let path = self.inside(path.into());
+        let found = identity(&path);
+        assert!(found.is_some(), "{path:?} holds a directory");
+        self.dirs.borrow_mut().insert(path.clone(), found);
         path
     }
 
@@ -124,8 +139,10 @@ impl Scratch {
         path
     }
 
-    /// `checked` panics, before any removal, on a directory of the case that a link, a mount or another
-    /// directory replaced, and on an existing directory whose device and inode the case never recorded.
+    /// `checked` panics, before any removal, on a recorded directory that a link, a mount or another
+    /// directory replaced, on a recorded directory that stands at its name with no device and inode recorded
+    /// after it existed, on an existing parent of a recorded name that the case never recorded, and on a
+    /// lookup error other than `NotFound`. A recorded directory or a parent absent at its name passes.
     fn checked(&self) {
         let dirs = self.dirs.borrow();
         let known = std::iter::once((&self.dir, Some(self.identity)))
@@ -135,8 +152,9 @@ impl Scratch {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => panic!("the teardown could not read {dir:?}, which stays: {error}"),
                 Ok(found) => assert!(
-                    found.is_dir() && known == Some((found.dev(), found.ino())),
-                    "the teardown found {dir:?} replaced, so the case stays"
+                    found.is_dir()
+                        && known.is_some_and(|known| known == (found.dev(), found.ino())),
+                    "the teardown found {dir:?} replaced or never recorded after it existed, so the case stays"
                 ),
             }
         }
@@ -147,11 +165,15 @@ impl Scratch {
                 .skip(1)
                 .take_while(|parent| *parent != self.dir)
             {
-                if let Ok(found) = fs::symlink_metadata(parent) {
-                    assert!(
-                        found.is_dir(),
-                        "the teardown found {parent:?} no directory, so the case stays"
-                    );
+                match fs::symlink_metadata(parent) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        panic!("the teardown could not read {parent:?}, which stays: {error}")
+                    }
+                    Ok(_) => assert!(
+                        dirs.contains_key(parent),
+                        "the teardown found {parent:?}, a parent of a recorded name that the case never recorded, so the case stays"
+                    ),
                 }
             }
         }
@@ -172,8 +194,8 @@ impl Scratch {
     ///
     /// # Panics
     ///
-    /// `finish` panics with the path, before any removal, on a directory of the case that a link, a mount or
-    /// another directory replaced. It treats `NotFound` as success. On the first other removal error, it
+    /// `finish` panics with the path, before any removal, where `checked` refuses a recorded directory or a
+    /// parent of a recorded name. It treats `NotFound` as success. On the first other removal error, it
     /// panics with the path and error.
     pub fn finish(mut self) {
         self.finished = true;
