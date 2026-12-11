@@ -209,9 +209,15 @@ fn work<'a>(
         }
         let unanswered =
             |held: &&Operation| held.state == Unknown && last.held_write(held).is_none();
-        let blocked = !done && task.state != TaskState::Cancelled && found.iter().any(unanswered);
+        let held_back = found.iter().any(unanswered);
+        let blocked = !done && task.state != TaskState::Cancelled && held_back;
         match task.state {
-            TaskState::Done | TaskState::Cancelled if done || planned.cancelled => {}
+            TaskState::Done => {}
+            TaskState::Cancelled if planned.cancelled => {
+                if held_back {
+                    check.accept("blocked_task");
+                }
+            }
             _ if blocked => {
                 check.accept("blocked_task");
                 behind_blocked.extend(found.iter().map(|held| (task.id, &held.destination)));
@@ -540,6 +546,7 @@ mod tests {
                 let stopped = task == Some(TaskState::Cancelled);
                 let unanswered = operation == Some(Unknown) && !written;
                 let blocked = task.is_some() && !done && !stopped && unanswered;
+                let counted = blocked || stopped && cancelled && unanswered;
                 let mut expected = Vec::new();
                 let settled =
                     wait.is_some_and(|(owner, state)| owner == 1 && state != WaitState::Open);
@@ -564,7 +571,7 @@ mod tests {
                 assert_eq!(clauses, expected, "{case}");
                 assert_eq!(
                     found.accepted_count("blocked_task"),
-                    u64::from(blocked),
+                    u64::from(counted),
                     "{case}"
                 );
                 assert_eq!(
@@ -1154,6 +1161,31 @@ mod tests {
         fixture.edit_wait(3, |wait| wait.state = WaitState::Open);
         let r5 = Concern::Delivery(delivery("alpha", "r5"));
         assert_violation(&work(&fixture), "end_work", "I6.g", &r5);
+    }
+
+    #[test]
+    fn a_planned_cancel_behind_an_unknown_operation_counts_once_as_blocked() {
+        let mut fixture = final_state();
+        fixture.edit_task(4, |task| task.state = TaskState::Cancelled);
+        let last = fixture.snapshot();
+        let mut plan = expected();
+        plan.tasks[3].cancelled = true;
+        let tally = check_end(&last, &plan);
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(tally.accepted_count("blocked_task"), 1, "task 4 once");
+        assert_eq!(
+            tally.accepted_count("pending_event_of_stopped_task"),
+            2,
+            "r5 of task 3 and c3 of task 4, each once"
+        );
+        let tally = end_work(&last, &expected());
+        assert_violation(
+            &tally,
+            "end_work",
+            "I6.i",
+            &Concern::Key(Key::Task(task_id(4))),
+        );
+        assert_eq!(tally.accepted_count("blocked_task"), 0);
     }
 
     #[test]

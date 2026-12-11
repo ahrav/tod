@@ -2534,6 +2534,9 @@ A write is matched to an operation by the operation's stored id, at the operatio
 means that the task is neither `Done` nor `Cancelled` and one row's operation is `Unknown` with no write held. A
 blocked task need not close its other rows under I6.g, while I2.c still judges each of its effect rows. Each
 blocked task counts once as `blocked_task`, also where the plan cancels it and it has yet to reach `Cancelled`.
+A task that the plan cancels and that ends `Cancelled` with one row's operation `Unknown` and no write held
+also counts once as `blocked_task`, in a count beside the cancel that passes I6.i, as the lead ruled on round
+1's C12; its other rows are judged as any cancelled task's.
 The ticket says "not `Done`"; the specification
 says "left unfinished", and a `Cancelled` task is finished, so a task that the plan does not cancel and that
 ends `Cancelled` fails I6.i whatever its operations hold. Only a planned cancel stores `Cancelled`, so a correct
@@ -2547,7 +2550,8 @@ three, because the contract has no rule for them yet, and the fourth, `operation
 or bound to the wait's task; a `Completed` wait counts as settled only beside a `Handled` completion bound to
 the wait's task, which the kernel stores in the commit that completes the wait; the final snapshot shows that
 such a completion exists, and says nothing on which event won), `pending_event_of_stopped_task` (by `end_work`: a
-`Pending` event bound to a task that is `Cancelled` or blocked) and `blocked_task` (by `end_work`).
+`Pending` event bound to a task that is `Cancelled` or blocked) and `blocked_task` (by `end_work`: a blocked
+task, or a planned cancel behind an `Unknown` operation with no write held).
 
 I2.m and the other rows of a blocked task (the lead's answer to request `24-blocked-task-i2m`): for a blocked
 task "nothing is asserted on that task's other rows", and that sentence governs I2.m too, so an `Intended` or
