@@ -265,12 +265,16 @@ mod tests {
 
     #[test]
     fn i3_c_holds_over_every_wait_state_and_change() {
-        for (earlier, change) in WAIT_STATES
+        for (earlier, change, owner) in WAIT_STATES
             .into_iter()
             .flat_map(|earlier| (0..8_usize).map(move |change| (earlier, change)))
+            .flat_map(|(earlier, change)| TASK_STATES.map(|owner| (earlier, change, owner)))
         {
             let mut before = Fixture::new(1_000);
             before.wait(1, 1, 5_000, earlier);
+            if let Some(state) = owner {
+                before.task(1, state, 1);
+            }
             let mut after = before.clone();
             match change {
                 0 => {}
@@ -281,7 +285,7 @@ mod tests {
             }
             let judged = earlier != WaitState::Open;
             let found = i3_c(&before.snapshot(), &after.snapshot());
-            let case = format!("{earlier:?}, change {change}");
+            let case = format!("{earlier:?}, change {change}, task {owner:?}");
             assert_eq!(found.premises["i3_c"], u64::from(judged), "{case}");
             assert_eq!(
                 found.violations.len(),
@@ -299,7 +303,7 @@ mod tests {
         {
             for (now, stored) in [1_999, 2_000, 2_001]
                 .into_iter()
-                .flat_map(|now| [(now, 2_000), (now, 1_000)])
+                .flat_map(|now| [(now, 2_000), (now, 1_000), (now, 3_000)])
             {
                 let mut before = Fixture::new(1_500);
                 if let Some(state) = earlier {
@@ -331,17 +335,17 @@ mod tests {
                 .flatten()
                 .map(move |later| (earlier, later))
         }) {
-            for stored in 4..=7 {
+            for (held, stored) in [(0, 0), (0, 1), (0, 2), (5, 4), (5, 5), (5, 6), (5, 7)] {
                 let mut before = Fixture::new(1_000);
                 if let Some(state) = earlier {
-                    before.task(1, state, 5);
+                    before.task(1, state, held);
                 }
                 let mut after = before.clone();
                 after.task(1, later, stored);
                 let enters = later == TaskState::Cancelled && earlier != Some(TaskState::Cancelled);
-                let kept = earlier.is_none() || stored <= 5;
+                let kept = earlier.is_none() || stored <= held;
                 let found = i6_h(&before.snapshot(), &after.snapshot());
-                let case = format!("{earlier:?} to {later:?}, token 5 to {stored}");
+                let case = format!("{earlier:?} to {later:?}, token {held} to {stored}");
                 assert_eq!(found.premises["i6_h"], u64::from(enters), "{case}");
                 assert_eq!(
                     found.violations.len(),
@@ -359,12 +363,18 @@ mod tests {
             .into_iter()
             .flat_map(|earlier| OPERATION_STATES.map(|later| (earlier, later)))
         {
-            for change in 0..6 {
+            for (change, kept, orphaned) in (0..6)
+                .flat_map(|change| [(change, None), (change, Some(MAIL))])
+                .flat_map(|(change, kept)| [(change, kept, false), (change, kept, true)])
+            {
                 let mut before = Fixture::new(1_000);
                 before.task(1, TaskState::Running, 1);
                 before.task(2, TaskState::Running, 1);
-                before.operation(1, MAIL, earlier, None);
+                before.operation(1, MAIL, earlier, kept);
                 let mut after = before.clone();
+                if orphaned {
+                    after.remove(&Key::Task(task_id(1)));
+                }
                 after.edit_operation(1, MAIL, |operation| {
                     operation.state = later;
                     match change {
@@ -381,7 +391,8 @@ mod tests {
                 let reset =
                     later == OperationState::Intended && earlier != OperationState::Intended;
                 let found = i2_a(&before.snapshot(), &after.snapshot());
-                let case = format!("{earlier:?} to {later:?}, change {change}");
+                let case =
+                    format!("{earlier:?} to {later:?}, change {change}, {kept:?}, {orphaned}");
                 assert_eq!(found.premises["i2_a"], 1, "{case}");
                 assert_eq!(
                     found.violations.len(),
@@ -428,6 +439,13 @@ mod tests {
                 });
                 let mut beside = answered(&before, 1, MAIL, Confirmed);
                 beside.wait(1, 1, 5_000, WaitState::Open);
+                if held.is_some() {
+                    let mut regranted = before.clone();
+                    regranted.edit_task(1, |task| {
+                        (task.state, task.fencing_token) = (TaskState::Running, token(5));
+                    });
+                    differences.push(("its task under the lease's token", regranted, false));
+                }
                 differences.extend([
                     ("a wait", one_wait, false),
                     ("two waits", two_waits, false),

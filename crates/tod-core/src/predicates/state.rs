@@ -186,15 +186,21 @@ mod tests {
 
     #[test]
     fn i1_a_and_i1_b_hold_over_every_position_and_every_set_of_events() {
-        let keys = ["k1", "k2", "k3"];
-        for (mask, stored, acked) in (0..8_usize)
-            .flat_map(|mask| (0..=4_usize).map(move |stored| (mask, stored)))
-            .flat_map(|(mask, stored)| (0..=4_usize).map(move |acked| (mask, stored, acked)))
+        let all = ["k1", "k2", "k3"];
+        for (keys, mask, stored, acked) in [&all[..0], &all[..1], &all[..]]
+            .into_iter()
+            .flat_map(|keys| (0..8_usize).map(move |mask| (keys, mask)))
+            .flat_map(|(keys, mask)| (0..=4_usize).map(move |stored| (keys, mask, stored)))
+            .flat_map(|(keys, mask, stored)| {
+                (0..=4_usize).map(move |acked| (keys, mask, stored, acked))
+            })
         {
-            let case = format!("events {mask:03b}, stored {stored}, acked {acked}");
+            let pushes = keys.len();
+            let case =
+                format!("{pushes} pushes, events {mask:03b}, stored {stored}, acked {acked}");
             let mut fixture = Fixture::new(NOW);
-            fixture.push("alpha", &keys, stored, acked);
-            for (bit, (event, key)) in (1..).zip(keys).enumerate() {
+            fixture.push("alpha", keys, stored, acked);
+            for (bit, (event, key)) in (1..).zip(all).enumerate() {
                 let (status, task) = [
                     (EventStatus::Pending, None),
                     (EventStatus::Handled, Some(1)),

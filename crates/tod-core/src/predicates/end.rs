@@ -491,12 +491,16 @@ mod tests {
     #[test]
     fn end_work_holds_over_every_task_plan_and_pair_of_rows() {
         use OperationState::{Confirmed, Unknown};
-        let waits = [
-            None,
-            Some((1, WaitState::Open)),
-            Some((1, WaitState::Completed)),
+        let states = [
+            WaitState::Open,
+            WaitState::Completed,
+            WaitState::TimedOut,
+            WaitState::Cancelled,
         ];
-        let waits = waits.into_iter().chain([Some((2, WaitState::Completed))]);
+        let waits = [1, 2]
+            .into_iter()
+            .flat_map(|owner| states.map(|state| Some((owner, state))));
+        let waits = [None].into_iter().chain(waits);
         let operations = [None].into_iter().chain(OPERATION_STATES.map(Some));
         let rows: Vec<_> = waits
             .flat_map(|wait| operations.clone().map(move |operation| (wait, operation)))
@@ -537,7 +541,9 @@ mod tests {
                 let unanswered = operation == Some(Unknown) && !written;
                 let blocked = task.is_some() && !done && !stopped && unanswered;
                 let mut expected = Vec::new();
-                if done && wait != Some((1, WaitState::Completed)) {
+                let settled =
+                    wait.is_some_and(|(owner, state)| owner == 1 && state != WaitState::Open);
+                if done && !settled {
                     expected.push("I6.g");
                 }
                 if done && !(arrival == EventStatus::Handled && operation == Some(Confirmed)) {
@@ -773,6 +779,25 @@ mod tests {
             assert_violation(&tally, "end_operations", "I2.m", &operation);
             assert_eq!(tally.accepted_count("operation_of_blocked_task"), 0);
         }
+    }
+
+    #[test]
+    fn a_task_is_blocked_behind_a_later_rows_unknown_operation() {
+        let mut plan = expected();
+        plan.tasks[3]
+            .rows
+            .push(row("r7", RowKind::Effect(destination(MAIL))));
+        let mut fixture = later_row(OperationState::Unknown);
+        fixture.send(4, MAIL);
+        fixture.edit_operation(4, TRACKER, |operation| {
+            operation.state = OperationState::Confirmed;
+            operation.receipt = Some(receipt(TRACKER));
+        });
+        fixture.write(4, TRACKER, TRACKER);
+        let tally = check_end(&fixture.snapshot(), &plan);
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(tally.accepted_count("blocked_task"), 1);
+        assert_eq!(tally.accepted_count("operation_of_blocked_task"), 0);
     }
 
     fn later_row(state: OperationState) -> Fixture {
