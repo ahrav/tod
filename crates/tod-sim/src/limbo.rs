@@ -23,7 +23,7 @@ use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordKind, Rec
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, OperationState,
-    Receipt, ScopeId, Serves, TaskId, Timestamp,
+    Receipt, ScopeId, Serves, Task, TaskId, Timestamp,
 };
 use tod_core::verbs::{EffectRequest, Lease};
 use tod_kernel::{Kernel, KernelError};
@@ -235,6 +235,7 @@ impl Faulty {
             requests: Vec::new(),
             answers: Vec::new(),
             takeover: Vec::new(),
+            task: None,
         }
     }
 }
@@ -327,6 +328,8 @@ pub struct Arm {
     /// Before issuing its requests, the ledger arm's second session reconciles each first-session operation in
     /// first-session request order. `takeover` records the resulting states.
     pub takeover: Vec<OperationState>,
+    /// The ledger arm's task as the store holds it when the episode ends.
+    pub task: Option<Task>,
 }
 
 impl Arm {
@@ -525,11 +528,19 @@ fn ledger(plan: &Plan) -> Arm {
         operations.iter().any(held)
     };
     let completed = plan.required.iter().map(confirmed).collect();
+    let rows = store
+        .scan(RecordKind::Task)
+        .expect("the in-memory store answers");
+    let task = rows.into_iter().find_map(|row| match row.into_record() {
+        Record::Task(task) => Some(task),
+        _ => None,
+    });
     Arm {
         operations,
         requests,
         answers,
         takeover,
+        task,
         ..faulty.arm(&plan.required, completed)
     }
 }
@@ -647,8 +658,8 @@ mod tests {
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::destination::{Destination, InMemoryDestination};
     use tod_core::records::{
-        CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
-        OperationState, ScopeId, Serves, TaskId, Timestamp,
+        CompartmentId, ContentHash, DestinationId, EffectKind, FencingToken, Operation,
+        OperationId, OperationState, ScopeId, Serves, TaskId, TaskState, Timestamp, WorkerId,
     };
     use tod_core::verbs::EffectRequest;
     use tod_kernel::KernelError;
@@ -720,6 +731,7 @@ mod tests {
             requests: Vec::new(),
             answers: Vec::new(),
             takeover: Vec::new(),
+            task: None,
         };
         assert_eq!(arm.duplicates(), 5);
         assert_eq!(arm.completions(), 3);
@@ -995,6 +1007,24 @@ mod tests {
             };
             assert_eq!(ledger.answers, answers, "the dispatches in {mode:?}");
             assert_eq!(baseline.answers, [], "the baseline in {mode:?}");
+            let claims = match mode {
+                Mode::Http503Transient | Mode::RateLimit => 3,
+                Mode::Outage => 4,
+                _ => 2,
+            };
+            let second = WorkerId::mint(Timestamp::from_millis(0), plan.workers[1]).unwrap();
+            let task = ledger.task.expect("the ledger arm's task");
+            assert_ne!(plan.workers[0], plan.workers[1], "two workers in {mode:?}");
+            assert_eq!(
+                (task.lease_holder, task.fencing_token, task.state),
+                (
+                    Some(second),
+                    FencingToken::new(claims).unwrap(),
+                    TaskState::Running
+                ),
+                "the second worker holds the task after {claims} claims in {mode:?}"
+            );
+            assert_eq!(baseline.task, None, "the baseline in {mode:?}");
             let worded = |wording: &str| -> Vec<EffectRequest> {
                 let request = |row| {
                     let to = format!("email-0-row-{row}");

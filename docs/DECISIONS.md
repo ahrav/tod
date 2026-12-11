@@ -2206,9 +2206,10 @@ writes alone.
   line as the grader does; it adds no package to the lock file, as C4 of #52 and C1 of #17 require. The library
   writes its JSON by hand.
 - An arm's value also lists the store time of each send, each request the arm made, the answer of each of the
-  ledger arm's dispatches and the states its second session read at its takeover reconcile. The 30-second wait,
-  the second wording, the takeover reconcile and a dispatch's answer change no end-of-episode figure, so the
-  unit tests of the arms' rules read these four lists; the score line holds none of them. The failing controls of the L-5 check and a replay of the case `score` in a
+  ledger arm's dispatches and the states its second session read at its takeover reconcile, and holds the
+  ledger arm's task row as the episode left it. The 30-second wait, the second wording, the takeover reconcile,
+  a dispatch's answer and the worker that holds the task change no end-of-episode figure, so the unit tests of
+  the arms' rules read these five members; the score line holds none of them. The failing controls of the L-5 check and a replay of the case `score` in a
   fresh process at `TOD_SEED=7` stand in the test file under `controls::`, outside the grader's filter
   `bench::limbo::`.
 
