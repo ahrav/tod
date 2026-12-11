@@ -123,7 +123,9 @@ pub fn case_dir(case: &str, seed: u64) -> Scratch {
 
 /// The case directory the parent names on the child's command, resolved. A child refuses a path that does not commentlint: allow(JUDGE)
 /// resolve strictly beneath the resolved `CARGO_TARGET_TMPDIR`: it reports `REFUSED` and panics before it opens or commentlint: allow(JUDGE)
-/// creates any store, and each child calls this ahead of its first store. commentlint: allow(JUDGE)
+/// creates any store, and each child calls this ahead of its first store. Beneath the resolved directory, the commentlint: allow(JUDGE)
+/// step child follows no link at its pass entry or at the store's file and refuses either one that stands as a commentlint: allow(JUDGE)
+/// link, with the same line. commentlint: allow(JUDGE)
 pub fn child_dir() -> PathBuf {
     let named = PathBuf::from(std::env::var_os(DIR).expect("the parent names the case directory"));
     let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the scratch root");

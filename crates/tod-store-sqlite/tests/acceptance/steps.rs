@@ -3,11 +3,13 @@
 //! reopens the store and compares it whole with its own model.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{
     CommitError, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
@@ -21,7 +23,7 @@ use tod_core::records::{
     SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp,
     TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
-use tod_store_sqlite::{FILE_NAME, OpenError, Phase, SqliteStore};
+use tod_store_sqlite::{FILE_NAME, HostClock, OpenError, Phase, SqliteStore};
 
 use crate::harness::{self, Child, Draws, fixed};
 
@@ -492,6 +494,38 @@ fn pass_dir(case: &Path, site: u8) -> PathBuf {
     case.join(format!("site-{site}"))
 }
 
+/// The step child's connection to the pass's store at `dir`, beneath the case directory that `child_dir` resolved.
+/// The child reads `dir` with `symlink_metadata`, creates the store where `dir` is absent, accepts a real
+/// directory, opens `store.db` read-write without the create flag and with the no-follow flag, and reports
+/// `REFUSED` and panics where `dir` stands as a symbolic link or another non-directory or `store.db` as a
+/// symbolic link. `SqliteStore::create` makes the directory and the file by calls that fail where the name exists.
+fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
+    let refuse = |path: &Path, found: &dyn std::fmt::Debug| -> ! {
+        harness::report(harness::REFUSED);
+        panic!("{path:?} stands as {found:?}, not as the store the child makes or opens");
+    };
+    match fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            drop(SqliteStore::create(dir, Arc::clone(clock)).expect("create the pass's store"));
+        }
+        Ok(found) if found.is_dir() => {}
+        found => refuse(dir, &found),
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let file = dir.join(FILE_NAME);
+    match Connection::open_with_flags(&file, flags) {
+        Ok(connection) => connection,
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK =>
+        {
+            refuse(&file, &error)
+        }
+        Err(error) => panic!("open the store file: {error}"),
+    }
+}
+
 /// A child: it commits the steps the store lacks up to `planned` without arming, arms the hook of `site` for
 /// the planned commit alone and is killed there. The hook counts every firing of the commit hook, armed or not,
 /// and the child sends the count with each acknowledgement.
@@ -506,11 +540,8 @@ fn child(role: &str, seed: u64) -> ! {
     let dir = pass_dir(&harness::child_dir(), site);
     let start = WRITER_CLOCK + 10_000 * u64::try_from(planned).expect("a small step");
     let clock = harness::stepped(start);
-    if !dir.exists() {
-        drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the pass's store"));
-    }
+    let mut connection = open_pass(&dir, &clock);
     let (armed, fired) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicU64::new(0)));
-    let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
     let (hook_armed, hook_fired) = (Arc::clone(&armed), Arc::clone(&fired));
     let commit_hook = move || {
         hook_fired.fetch_add(1, Ordering::SeqCst);

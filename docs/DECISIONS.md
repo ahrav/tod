@@ -2115,6 +2115,18 @@ review rounds). The case `acceptance::children::refuse_a_case_directory_outside_
 child and the commit child with a directory beside the root, a link beneath the root to it, and the root, and
 requires the refusal, the test harness's failure status and an empty directory beside the root.
 
+The step child also follows no link at its pass entry or at the store's file (finding C8 of the closing round,
+taken by the lead after the decision panel's ruling on its decline). It reads the pass entry `site-N` with
+`symlink_metadata`, creates the store only where the entry is absent, by `SqliteStore::create`, whose directory
+and file creates fail where the name exists, accepts a real directory, and refuses anything else. It opens
+`store.db` read-write with the no-mutex and no-follow flags and without the create flag, and refuses a file that
+stands as a link. A refusal reports the same line and panics. The reason: a link planted beneath an ordinary
+case directory would otherwise send the child's writes to a directory or a file outside it. The cases
+`acceptance::children::refuse_a_link_at_the_pass_entry` and
+`acceptance::children::refuse_a_link_at_the_store_file` plant a link at `site-1` to a directory outside the case directory and a link at `site-1/store.db` to a file
+outside it, and require the refusal, the failure status, an outside directory that gains no file and an outside
+file that keeps its bytes.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
