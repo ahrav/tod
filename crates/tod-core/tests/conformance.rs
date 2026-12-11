@@ -1680,6 +1680,22 @@ mod conformance {
 
         #[test]
         #[should_panic(expected = "the sandbox holds the job")]
+        fn append_to_a_job_of_an_ended_instance_panics() {
+            let compute = Arc::new(InMemoryCompute::default());
+            let sandbox = InMemorySandbox::new(Arc::clone(&compute));
+            let owner =
+                TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+            let instance = compute
+                .provision(owner, Timestamp::from_millis(60_000))
+                .expect("provision answers");
+            let submitted = sandbox.submit(instance, job(1), b"\x01ended");
+            assert_eq!(submitted, Ok(Submitted::New), "submit answers");
+            assert_eq!(compute.release(instance), Ok(()), "release answers");
+            sandbox.append(job(1), b"a");
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox holds the job")]
         fn finish_of_a_job_never_submitted_panics() {
             let _arrival =
                 InMemorySandbox::new(Arc::new(InMemoryCompute::default())).finish(job(1), b"r");

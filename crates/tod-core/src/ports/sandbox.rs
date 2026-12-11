@@ -129,7 +129,7 @@ pub struct Submission {
 /// stands in that adapter's live set, so an instance past its `until` that no `reap` has ended reads live. It
 /// declares `Rebuild` for a workspace and `Recompute` for a cache. Its controls set what a peer would do: a
 /// job's output, its result, a failed or lost submit and an authority out of reach. A control that names a job
-/// with no accepted submit panics; a job of an ended instance still takes `append` and `finish`.
+/// the adapter does not hold (no accepted submit, or its instance ended) panics.
 #[derive(Debug)]
 pub struct InMemorySandbox {
     compute: Arc<InMemoryCompute>,
@@ -212,7 +212,11 @@ impl InMemorySandbox {
     /// Extends the log of `job` by `bytes`.
     pub fn append(&self, job: CorrelationId, bytes: &[u8]) {
         let mut state = self.state();
-        let held = state.jobs.get_mut(&job).expect("the sandbox holds the job");
+        let held = state
+            .jobs
+            .get_mut(&job)
+            .filter(|held| self.compute.holds(held.instance))
+            .expect("the sandbox holds the job");
         held.log.extend_from_slice(bytes);
     }
 
@@ -221,8 +225,9 @@ impl InMemorySandbox {
     /// kind `tool-result`, its payload `result` and its correlation id `job`. The job keeps its state: it still
     /// probes `Live` and its log still reads.
     pub fn finish(&self, job: CorrelationId, result: &[u8]) -> Arrival {
+        let held = self.state().jobs.get(&job).map(|held| held.instance);
         assert!(
-            self.state().jobs.contains_key(&job),
+            held.is_some_and(|instance| self.compute.holds(instance)),
             "the sandbox holds the job"
         );
         let mut key = String::with_capacity(32);
@@ -285,7 +290,8 @@ impl Sandbox for InMemorySandbox {
             match fault {
                 Some(Fault::Fail(kind)) => Err(PortError::new(kind, "the submit failed as armed")),
                 Some(Fault::LoseResponse) => {
-                    let _applied = admit_job(&mut state.jobs, live, sandbox, correlation, command);
+                    let _replaced_by_the_lost_answer =
+                        admit_job(&mut state.jobs, live, sandbox, correlation, command);
                     Err(PortError::new(
                         PortErrorKind::OutcomeUnknown,
                         "the submit's response was lost",
