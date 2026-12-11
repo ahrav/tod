@@ -2358,6 +2358,12 @@ fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
             Some(OpenError::ApplicationId { found: 0 }),
         ),
         case(
+            "two_bytes",
+            Some(&base[..2]),
+            OpenError::Damaged { code: 26 },
+            Some(OpenError::Damaged { code: 26 }),
+        ),
+        case(
             "short_header",
             Some(&base[..10]),
             OpenError::Damaged { code: 26 },
