@@ -85,6 +85,22 @@ mod bench {
             arm.writes.iter().map(|held| held.len() as u64).sum()
         }
 
+        /// The held writes beyond the first in each bucket, counted here from the destination's lists.
+        fn duplicates(arm: &Arm) -> u64 {
+            let beyond = arm.writes.iter().map(|held| held.len().saturating_sub(1));
+            beyond.map(|count| count as u64).sum()
+        }
+
+        /// The `true` values of the completed list.
+        fn completions(arm: &Arm) -> u64 {
+            arm.completed.iter().filter(|&&done| done).count() as u64
+        }
+
+        /// The recorded deliveries.
+        fn sends(arm: &Arm) -> u64 {
+            arm.deliveries.len() as u64
+        }
+
         const MODES: [(&str, Mode, u64); 13] = [
             ("timeout_pre", Mode::TimeoutPre, ONE_ROW),
             ("timeout_post", Mode::TimeoutPost, ONE_ROW),
@@ -106,8 +122,8 @@ mod bench {
             for (arm, pick) in ARMS {
                 let figures = [
                     ("writes", total(control, pick, writes)),
-                    ("completions", total(control, pick, Arm::completions)),
-                    ("sends", total(control, pick, Arm::sends)),
+                    ("completions", total(control, pick, completions)),
+                    ("sends", total(control, pick, sends)),
                 ];
                 for (figure, value) in figures {
                     assert_eq!(
@@ -173,9 +189,9 @@ mod bench {
                 );
                 for (arm, pick) in ARMS {
                     let figures = [
-                        ("duplicates", total(mode, pick, Arm::duplicates)),
-                        ("completions", total(mode, pick, Arm::completions)),
-                        ("sends", total(mode, pick, Arm::sends)),
+                        ("duplicates", total(mode, pick, duplicates)),
+                        ("completions", total(mode, pick, completions)),
+                        ("sends", total(mode, pick, sends)),
                     ];
                     for (figure, value) in figures {
                         assert_eq!(
@@ -293,9 +309,9 @@ mod bench {
             let run = checked_run();
             for name in SETTLES {
                 let mode = mode(run, name);
-                let completions = total(mode, ledger, Arm::completions);
+                let completed = total(mode, ledger, completions);
                 assert_eq!(
-                    completions,
+                    completed,
                     mode.required(),
                     "the ledger arm's completions in {name} at TOD_SEED={}",
                     run.seed()
