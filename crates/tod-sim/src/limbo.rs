@@ -7,7 +7,8 @@
 //! every later `deliver` of that effect. The wrapper passes control-arm deliveries through unchanged and
 //! answers every `lookup`. A held request lands when store time reaches or exceeds its landing time.
 //! Destination text identifies each required effect. Each held write after the first at the same destination
-//! counts as a duplicate.
+//! counts as a duplicate. The wrapper records what it did with each call, read off the destination around the
+//! call, and each request it landed late.
 //!
 //! The modes come from the LIMBO paper (<https://arxiv.org/abs/2609.29095>). The `docs/DECISIONS.md` entry
 //! "LIMBO runs twelve fault modes over one keyed destination (decision 17)" separates the paper's fault model
@@ -176,6 +177,22 @@ struct Faults {
     /// Each request in flight with its landing time, in the order the requests left.
     flying: Vec<(Timestamp, Operation, Vec<u8>)>,
     deliveries: Vec<(Timestamp, OperationId)>,
+    calls: Vec<Call>,
+    landed: Vec<(Timestamp, DestinationId)>,
+}
+
+/// What the wrapper did with one `deliver` call, read off the destination around the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub to: DestinationId,
+    /// The kind of the error the wrapper answered, or `None` for a receipt.
+    pub answer: Option<PortErrorKind>,
+    /// The requests that reached the destination during the call.
+    pub reached: usize,
+    /// The writes the destination came to hold during the call.
+    pub written: usize,
+    /// The landing time of the request the call left in flight.
+    pub landing: Option<Timestamp>,
 }
 
 impl Faulty {
@@ -188,6 +205,8 @@ impl Faulty {
             now: Timestamp::from_millis(0),
             flying: Vec::new(),
             deliveries: Vec::new(),
+            calls: Vec::new(),
+            landed: Vec::new(),
         };
         Self {
             inner: InMemoryDestination::new(),
@@ -215,6 +234,7 @@ impl Faulty {
         for (_, operation, payload) in due {
             let landed = self.inner.deliver(&operation, &payload);
             landed.expect("an in-memory destination with no armed control holds the write");
+            self.faults().landed.push((now, operation.destination));
         }
     }
 
@@ -234,6 +254,8 @@ impl Faulty {
                 .map(|to| faults.aimed.get(to).map_or(0, |&(_, n)| n))
                 .collect(),
             deliveries: std::mem::take(&mut faults.deliveries),
+            calls: std::mem::take(&mut faults.calls),
+            landed: std::mem::take(&mut faults.landed),
             requests: Vec::new(),
             answers: Vec::new(),
             takeover: Vec::new(),
@@ -244,11 +266,12 @@ impl Faulty {
 
 impl Destination for Faulty {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
-        let fault = {
+        let to = &operation.destination;
+        let before = (self.inner.sends(to).len(), self.inner.writes(to).len());
+        let (fault, landing) = {
             let mut faults = self.faults();
             let now = faults.now;
             faults.deliveries.push((now, operation.id));
-            let to = &operation.destination;
             let fault = match faults.aimed.get_mut(to) {
                 Some((kind, count)) if *count == 0 || *kind == Fault::Outage => {
                     *count += 1;
@@ -256,15 +279,17 @@ impl Destination for Faulty {
                 }
                 _ => None,
             };
+            let mut landing = None;
             if let Some(Fault::Late(delay)) = fault {
                 let at = Timestamp::from_millis(faults.now.as_millis().saturating_add(delay));
                 faults
                     .flying
                     .push((at, operation.clone(), payload.to_vec()));
+                landing = Some(at);
             }
-            fault
+            (fault, landing)
         };
-        match fault {
+        let answer = match fault {
             None => self.inner.deliver(operation, payload),
             Some(Fault::Lost) => {
                 self.inner.lose_next_response();
@@ -278,10 +303,10 @@ impl Destination for Faulty {
                 PortErrorKind::OutcomeUnknown,
                 "the request is still in flight",
             )),
-            Some(Fault::Twice) => {
-                self.inner.deliver(operation, payload)?;
-                self.inner.deliver(operation, payload)
-            }
+            Some(Fault::Twice) => self
+                .inner
+                .deliver(operation, payload)
+                .and_then(|_| self.inner.deliver(operation, payload)),
             Some(Fault::Unavailable | Fault::Outage) => Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "the service asks for a later retry",
@@ -290,7 +315,15 @@ impl Destination for Faulty {
                 PortErrorKind::Refused,
                 "the service refuses the request's fields",
             )),
-        }
+        };
+        self.faults().calls.push(Call {
+            to: to.clone(),
+            answer: answer.as_ref().err().map(PortError::kind),
+            reached: self.inner.sends(to).len() - before.0,
+            written: self.inner.writes(to).len() - before.1,
+            landing,
+        });
+        answer
     }
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
@@ -320,6 +353,10 @@ pub struct Arm {
     pub faults: Vec<u64>,
     /// Store time and operation id at each call to the destination wrapper, in call order.
     pub deliveries: Vec<(Timestamp, OperationId)>,
+    /// What the wrapper did with each call, in call order.
+    pub calls: Vec<Call>,
+    /// The store time and destination of each request the wrapper landed late, in landing order.
+    pub landed: Vec<(Timestamp, DestinationId)>,
     /// Each effect request the arm made, in call order: the first session's and then the second session's for
     /// the ledger arm, one for each effect for the baseline.
     pub requests: Vec<EffectRequest>,
@@ -765,6 +802,8 @@ mod tests {
             operations: Vec::new(),
             faults: Vec::new(),
             deliveries: Vec::new(),
+            calls: Vec::new(),
+            landed: Vec::new(),
             requests: Vec::new(),
             answers: Vec::new(),
             takeover: Vec::new(),
@@ -804,7 +843,7 @@ mod tests {
         let fault = mode.fault(0, 50_000).expect("a fault mode");
         let faulty = Faulty::new(&BTreeMap::from([(to(), fault)]));
         let sent = operation(2);
-        let answers = (0..3)
+        let answers: Vec<_> = (0..3)
             .map(|_| {
                 let kind = faulty
                     .deliver(&sent, b"row")
@@ -826,6 +865,9 @@ mod tests {
             (fired, 3),
             "{mode:?}"
         );
+        let recorded: Vec<_> = counts.calls.iter().map(|call| call.answer).collect();
+        let answered: Vec<_> = answers.iter().map(|&(kind, ..)| kind).collect();
+        assert_eq!(recorded, answered, "the record of each answer in {mode:?}");
         drop(counts);
         (faulty, answers)
     }

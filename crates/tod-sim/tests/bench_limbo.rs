@@ -7,8 +7,9 @@ mod bench {
     pub(crate) mod limbo {
         use std::sync::OnceLock;
 
-        use tod_core::records::OperationState;
-        use tod_sim::limbo::{self, Arm, Episode, Mode, ModeRun, Run};
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::records::{DestinationId, OperationState, Timestamp};
+        use tod_sim::limbo::{self, Arm, Call, Episode, Mode, ModeRun, Run};
 
         /// The required effects of each episode of `partial_timeout` and of every other mode.
         const BATCH_ROWS: u64 = 4;
@@ -216,17 +217,83 @@ mod bench {
                     episode.required.len(),
                     "{mode:?} {arm} fault rows"
                 );
+                let record = pick(episode);
+                assert_eq!(
+                    record.calls.len(),
+                    record.deliveries.len(),
+                    "{mode:?} {arm}: one record for each call"
+                );
                 for (row, &count) in counts.iter().enumerate() {
-                    let to = episode.required[row].as_str();
+                    let to = &episode.required[row];
+                    let at = to.as_str();
+                    let mut calls = record.deliveries.iter().zip(&record.calls);
                     if mode == Mode::None {
-                        assert_eq!(count, 0, "control {arm} row {row} at {to}");
-                    } else {
+                        assert_eq!(count, 0, "control {arm} row {row} at {at}");
                         assert!(
-                            count > 0,
-                            "{mode:?} {arm} row {row} missed its fault at {to}"
+                            calls.all(|(_, call)| call.answer.is_none() && call.reached == 1),
+                            "control {arm} row {row}: a call that did not pass at {at}"
                         );
+                        continue;
                     }
+                    assert!(
+                        count > 0,
+                        "{mode:?} {arm} row {row} missed its fault at {at}"
+                    );
+                    let mut here = calls.filter(|(_, call)| call.to == *to);
+                    let shown = |&((sent, _), call): &(&(Timestamp, _), &Call)| {
+                        applied(mode, row, *sent, call, to, &record.landed)
+                    };
+                    let effect = if mode == Mode::Outage {
+                        let every: Vec<_> = here.collect();
+                        !every.is_empty() && every.iter().all(shown)
+                    } else {
+                        here.any(|pair| shown(&pair))
+                    };
+                    assert!(
+                        effect,
+                        "{mode:?} {arm} row {row} counted a fault the wrapper did not apply at {at}"
+                    );
                 }
+            }
+        }
+
+        /// Whether the wrapper's record of one call sent at `sent` to row `row` at `to` shows the effect of the
+        /// mode's fault, with `landed` the requests the wrapper landed late.
+        fn applied(
+            mode: Mode,
+            row: usize,
+            sent: Timestamp,
+            call: &Call,
+            to: &DestinationId,
+            landed: &[(Timestamp, DestinationId)],
+        ) -> bool {
+            use PortErrorKind::{OutcomeUnknown, Refused, Unavailable};
+            let seen = (call.answer, call.reached, call.written, call.landing);
+            let unknown = Some(OutcomeUnknown);
+            let dropped = (unknown, 1, 0, None);
+            let lost = (unknown, 1, 1, None);
+            let refused = |kind| seen == (Some(kind), 0, 0, None);
+            let late = |range: std::ops::RangeInclusive<u64>| {
+                let Some(due) = call.landing else {
+                    return false;
+                };
+                let delay = due.as_millis() - sent.as_millis();
+                let lands = landed.iter().any(|(at, there)| there == to && *at >= due);
+                (call.answer, call.reached, call.written) == (unknown, 0, 0)
+                    && range.contains(&delay)
+                    && lands
+            };
+            match mode {
+                Mode::TimeoutPre | Mode::Http500Pre => seen == dropped,
+                Mode::TimeoutPost | Mode::Http500Post => seen == lost,
+                Mode::PartialTimeout if row < 2 => seen == lost,
+                Mode::PartialTimeout => seen == dropped,
+                Mode::TimeoutLate => late(90_000..=90_000),
+                Mode::TimeoutLateTail => late(40_000..=7_200_000),
+                Mode::DuplicateDelivery => seen == (None, 2, 1, None),
+                Mode::Http503Transient | Mode::RateLimit | Mode::Outage => refused(Unavailable),
+                Mode::SchemaDrift => refused(Refused),
+                Mode::None => false,
             }
         }
 
