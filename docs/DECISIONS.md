@@ -441,7 +441,9 @@ for. One covers the stored form: a put whose record's `schema_version` is not `S
 `Invalid` and applies nothing, also beside a guard that would fail. Three cover gaps a real adapter exposes: a
 scan returns key order for ids minted at two times with the later one put first; a reading of `now` on the second
 handle after a commit through the first is not earlier than the first handle's reading before that commit; and
-the stopped handle refuses every commit, applies nothing and answers every read while the live handle commits.
+the stopped handle refuses every commit, applies nothing and answers every read while the live handle commits;
+after each refusal the live handle's whole scan of `Subject` equals its scan before, beside the reads of the
+fixture's keys, so a refused commit that adds, drops or changes another subject's row fails.
 The twelfth rule stands in the core's case beside the two kill rules: a killed handle still answers the four
 reads. The two key-order rules take their expected values from `index_entries`, and the rules on the delivery
 read, the summary and settling state their expected values directly, so an error in the function itself fails

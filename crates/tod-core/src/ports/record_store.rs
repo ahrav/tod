@@ -3729,8 +3729,8 @@ struct Reads {
     waits: Vec<Versioned>,
 }
 
-/// The scan keeps the held and the fresh subject alone, so other subjects of the store leave the comparison
-/// unchanged.
+/// The scan keeps the held and the fresh subject alone, so a comparison with literal rows holds on a store with
+/// other subjects. Each refused commit's check compares the whole scan of the kind beside these reads.
 #[track_caller]
 fn every_read(handle: &dyn RecordStore, subjects: [&Key; 2], event: &Event, task: TaskId) -> Reads {
     let correlation = event
@@ -3823,11 +3823,13 @@ fn stopped_handle_refuses_commits(
         taken,
         checked,
     ];
+    let whole = scan(store, RecordKind::Subject);
     for transaction in refusals {
         let rule = "the stopped handle refuses every commit with Unavailable";
         refused(stopped, transaction, CommitError::Unavailable, rule);
         let rule = "a commit the stopped handle refuses applies nothing";
         assert_eq!(every_read(store, keys, &event, task), before, "{rule}");
+        assert_eq!(scan(store, RecordKind::Subject), whole, "{rule}");
     }
     let handled = PagedRead::settled(&pending);
     let settled = Record::Wait(Wait {
@@ -3865,11 +3867,13 @@ fn stopped_handle_refuses_commits(
     let rule = "the live handle reads its own commit";
     assert_eq!(every_read(store, keys, &event, task), after, "{rule}");
     let retry = put(&with_alias(&held_subject, "retried"), Expect::Version(1));
+    let whole = scan(store, RecordKind::Subject);
     let rule =
         "the stopped handle refuses a commit after it reads a later commit of the live handle";
     refused(stopped, retry, CommitError::Unavailable, rule);
     let rule = "a commit the stopped handle refuses after a live commit applies nothing";
     assert_eq!(every_read(store, keys, &event, task), after, "{rule}");
+    assert_eq!(scan(store, RecordKind::Subject), whole, "{rule}");
 }
 
 #[cfg(test)]
@@ -4298,6 +4302,7 @@ mod tests {
         CachesHits,
         FreezesAtARefusal,
         StoppedJudgesAFence,
+        StoppedWritesAnotherSubject,
         PagesReturnAStrayRow,
     }
 
@@ -4885,6 +4890,13 @@ mod tests {
                 }
             }
             let outcome = self.inner.commit(transaction);
+            if self.fault == Fault::StoppedWritesAnotherSubject
+                && outcome == Err(CommitError::Unavailable)
+            {
+                let other = Record::Subject(Mint::new(Timestamp::from_millis(1_000), 98).subject());
+                let put = Transaction::new().put(other, Expect::Absent);
+                let _ = self.inner.worker().commit(put);
+            }
             if self.fault == Fault::FreezesAtARefusal {
                 let rows = || {
                     let mut rows = self.inner.scan(RecordKind::Event).unwrap_or_default();
@@ -4934,7 +4946,9 @@ mod tests {
             | Fault::DeliveryMissesATaskBoundEvent => {
                 conformance_indexed(&inner, &Faulty::new(&worker, fault), &stopped, 1);
             }
-            Fault::LaggingStoppedClock | Fault::StoppedJudgesAFence => {
+            Fault::LaggingStoppedClock
+            | Fault::StoppedJudgesAFence
+            | Fault::StoppedWritesAnotherSubject => {
                 conformance_indexed(&inner, &worker, &Faulty::new(&stopped, fault), 1);
             }
             _ => conformance_indexed(&Faulty::new(&inner, fault), &worker, &stopped, 1),
@@ -5226,6 +5240,10 @@ mod tests {
             (
                 Fault::StoppedJudgesAFence,
                 "the stopped handle refuses every commit with Unavailable",
+            ),
+            (
+                Fault::StoppedWritesAnotherSubject,
+                "a commit the stopped handle refuses applies nothing",
             ),
             (
                 Fault::SummaryComparesSignedTimes,
