@@ -729,11 +729,16 @@ mod acceptance {
             let lease = holder.kernel.claim(first).unwrap();
             let (comment, label) = (world.kind("comment"), world.kind("label"));
 
-            let stepped = world.payload("stepped");
+            let (stepped, labelled_payload) = (world.payload("stepped"), world.payload("label"));
             let id = world.derived(first, finding, &comment, &tracker());
+            let labelled = world.derived(first, finding, &label, &tracker());
             world.expect_action(first, &tracker(), &stepped, id);
-            let effect = EffectRequest::new(comment.clone(), tracker(), stepped.clone());
-            let step = Step::new(vec![], vec![], vec![effect], StepEnd::Continue);
+            world.expect_action(first, &tracker(), &labelled_payload, labelled);
+            let effects = [(&comment, &stepped), (&label, &labelled_payload)];
+            let effects = effects.map(|(kind, payload)| {
+                EffectRequest::new(kind.clone(), tracker(), payload.clone())
+            });
+            let step = Step::new(vec![], vec![], effects.to_vec(), StepEnd::Continue);
             assert_eq!(holder.kernel.commit_step(&lease, step), Ok(()));
             let ask = |lease: &Lease,
                        serves: Serves,
@@ -753,8 +758,6 @@ mod acceptance {
                 ContentHash::of(&wording)
             );
             let mailed = ask(&lease, finding, &comment, &mail(), &world.payload("mail"));
-            let labelled_payload = world.payload("label");
-            let labelled = ask(&lease, finding, &label, &tracker(), &labelled_payload);
             let goal_lease = holder.kernel.claim(goal).unwrap();
             let goaled = ask(
                 &goal_lease,
