@@ -9,6 +9,7 @@ const SERVES_GOAL: u8 = 0;
 /// The tag byte of `Serves::Finding`, which the subject id's 16 bytes follow.
 const SERVES_FINDING: u8 = 1;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// `OperationId` identifies one logical action on a destination. `derive` hashes four encoded fields with BLAKE3:
 /// the compartment, the `serves` field, the effect kind and the destination. The task's id enters the digest
 /// through the `serves` field alone: for `Serves::Goal`, that field holds the goal tag byte followed by the task
@@ -61,6 +62,10 @@ impl OperationId {
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 }
 

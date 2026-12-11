@@ -2,9 +2,11 @@
 //!
 //! Each struct body holds field lines alone, in the plain form that `docs/DECISIONS.md` records under "The nine
 //! records keep one plain form, frozen at the seal": the words on a struct's fields stand in the doc above its
-//! derive line, and the field names and type texts freeze at the seal. Every record ends with the four common
-//! fields, whose meanings the module doc of `records` gives. Each `new` follows the rule under "What a record's
-//! constructor takes" in `docs/DECISIONS.md`.
+//! derive line, and the field names and type texts freeze at the seal. At stored-form level 1 every record ends
+//! with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its first
+//! write, and `schema_version` is the version of its form. A field added at a later level stands after
+//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/DECISIONS.md` has it. Each `new` follows the rule under "What a record's constructor
+//! takes" in `docs/DECISIONS.md`.
 
 use super::{
     Alias, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
@@ -15,6 +17,7 @@ use super::{
     Trigger, WaitState, WorkerId,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A scope: the bound of a goal, the authority it grants and the budget it may spend.
 ///
 /// `parent` is the delegator's scope and is `None` for a root scope. `authority` is what this scope grants; a
@@ -35,6 +38,7 @@ pub struct Scope {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// An event: one delivery of a source.
 ///
 /// `delivery_id` is the source and the source's own key, by which a redelivery is recognized. `subjects` are
@@ -57,6 +61,7 @@ pub struct Event {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A task: work that one worker at a time holds under a lease.
 ///
 /// `parent_task` is the delegating task. `serves` names the goal or the finding the task works for.
@@ -78,6 +83,7 @@ pub struct Task {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A wait: a task's registered expectation of a completion event.
 ///
 /// `correlation_id` identifies the wait and is the value a completion event carries. `task` is the waiting
@@ -98,6 +104,7 @@ pub struct Wait {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// An operation: the record of an effect from its intent to its receipt.
 ///
 /// `id` is derived from the logical action, so every attempt of one action shares it. `payload_hash` is the
@@ -117,6 +124,7 @@ pub struct Operation {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A trace entry: one step of a run, such as a model call or a tool call.
 ///
 /// `run` is the run that took the step and `kind` the step's label. `model_version` and
@@ -138,6 +146,7 @@ pub struct TraceEntry {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A subject: a thing the agent tracks, such as a failing test, under its `kind` label and its `aliases`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
@@ -150,6 +159,7 @@ pub struct Subject {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A link between two subjects. It reads "`from` `kind` `to`": a `caused_by` link from a failure to a change
 /// says the failure was caused by the change.
 ///
@@ -170,6 +180,7 @@ pub struct Link {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A claim: a statement about a subject, made by the run `origin_run`.
 ///
 /// `evidence` holds the references the claim rests on. `untrusted_origin` is `true` for a claim drawn from
