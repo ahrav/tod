@@ -6,8 +6,10 @@ use crate::records::{
     Receipt, ScopeId, Serves, SubjectId, TaskId, Timestamp,
 };
 
-/// Both methods key on `operation.id`: a destination holds at most one write for each operation id, also when two
-/// `deliver` calls for one id overlap. The caller must supply an `operation.id` derived with
+/// Both methods key on `operation.id`: a destination holds at most one write for each operation id. Within one
+/// destination store, for as long as it holds the write, every `deliver` under one id yields that one held write
+/// and its receipt, across callers, handles and overlapping calls; a second `deliver` under an id is legal, and a
+/// second held write is not. The caller must supply an `operation.id` derived with
 /// [`OperationId::derive`] for `operation.destination`.
 pub trait Destination: Send + Sync {
     /// On success, `deliver` writes `payload` under the operation id and returns the write's receipt. When the id
@@ -253,4 +255,121 @@ pub fn conformance(
     );
     assert_eq!(lookup(&unsent), None, "an unsent key is still absent");
     assert!(held(&unsent).is_empty(), "an unsent key holds no write");
+}
+
+/// The number of ids `conformance_shared` delivers in overlap, and the threads each handle runs for one id.
+const OVERLAPPED_IDS: u16 = 32;
+const THREADS_PER_HANDLE: usize = 4;
+
+/// `conformance_shared` runs the key rule of [`Destination`] across two handles, `destination` and `other`, of
+/// one destination store: a caller over one shared value passes it twice. It derives its operation ids from
+/// `run`, so the caller passes a `run` it gave to no other suite call over that destination. `observe` reads the
+/// payloads the destination itself holds for an id. In sequence, a write delivered through one handle is found
+/// and kept through the other. Then, for each of `OVERLAPPED_IDS` ids, eight threads, four on each handle,
+/// start behind one barrier and deliver under that id, the threads of each handle alternating between the two
+/// `payloads`: every thread gets one receipt, and the destination holds one write with one of the two payloads.
+/// The ids differ by subject, and the two handles deliver records of two tasks that serve one finding. The suite
+/// panics at the first result that departs from the rules of [`Destination`].
+pub fn conformance_shared(
+    destination: &dyn Destination,
+    other: &dyn Destination,
+    to: &DestinationId,
+    payloads: [&[u8]; 2],
+    observe: &dyn Fn(OperationId) -> Vec<Vec<u8>>,
+    run: u64,
+) {
+    let [wording, new_wording] = payloads;
+    assert_ne!(
+        wording, new_wording,
+        "the caller passes two distinct payloads"
+    );
+    let at = Timestamp::from_millis(0);
+    let draw = |n: u16| (u128::from(run) << 16) | u128::from(n);
+    let mint = "time 0 lies inside the id range";
+    let scope = ScopeId::mint(at, draw(0)).expect(mint);
+    let compartment = CompartmentId::of(scope);
+    let kind = EffectKind::new("conformance-shared").expect("a valid label");
+    let tasks = [1, 2].map(|n| TaskId::mint(at, draw(n)).expect(mint));
+    // The record each task's handle delivers for the finding `n`, carrying the hash of `payload`.
+    let records = |n: u16, payload: &[u8]| {
+        let subject = SubjectId::mint(at, draw(3 + n)).expect(mint);
+        tasks.map(|task| {
+            let serves = Serves::Finding(subject);
+            let id = OperationId::derive(compartment, task, serves, &kind, to);
+            let hash = ContentHash::of(payload);
+            let mut operation = Operation::new(id, task, hash, to.clone(), scope, compartment, at);
+            operation.state = OperationState::Dispatched;
+            operation
+        })
+    };
+
+    let [first, other_first] = records(0, wording);
+    assert_eq!(
+        first.id, other_first.id,
+        "two tasks of one finding share the id"
+    );
+    let lookup = |handle: &dyn Destination, operation: &Operation| {
+        handle.lookup(operation).expect("lookup answers")
+    };
+    assert_eq!(lookup(other, &other_first), None, "an unsent key is absent");
+    let receipt = destination
+        .deliver(&first, wording)
+        .expect("deliver answers");
+    assert_eq!(
+        lookup(other, &other_first),
+        Some(receipt.clone()),
+        "the other handle finds the write"
+    );
+    let mut reworded = other_first;
+    reworded.payload_hash = ContentHash::of(new_wording);
+    assert_eq!(
+        other.deliver(&reworded, new_wording),
+        Ok(receipt),
+        "the other handle's delivery under the id keeps the write and its receipt"
+    );
+    assert_eq!(observe(first.id), [wording], "one write under the id");
+
+    for n in 1..=OVERLAPPED_IDS {
+        let sent = [records(n, wording), records(n, new_wording)];
+        let id = sent[0][0].id;
+        let barrier = std::sync::Barrier::new(2 * THREADS_PER_HANDLE);
+        let receipts = std::thread::scope(|threads| {
+            let handles = [destination, other];
+            let running: Vec<_> = (0..2 * THREADS_PER_HANDLE)
+                .map(|thread| {
+                    let (side, wording) = (thread % 2, (thread / 2) % 2);
+                    let (handle, record) = (handles[side], &sent[wording][side]);
+                    let barrier = &barrier;
+                    threads.spawn(move || {
+                        barrier.wait();
+                        handle.deliver(record, payloads[wording])
+                    })
+                })
+                .collect();
+            let joined = running.into_iter().map(|thread| thread.join());
+            joined
+                .map(|delivered| delivered.expect("a delivering thread returns"))
+                .collect::<Vec<_>>()
+        });
+        let receipts: Vec<Receipt> = receipts
+            .into_iter()
+            .map(|delivered| delivered.expect("deliver answers"))
+            .collect();
+        assert!(
+            receipts.iter().all(|receipt| *receipt == receipts[0]),
+            "eight overlapping deliveries under one id get one receipt: {receipts:?}"
+        );
+        let held = observe(id);
+        assert!(
+            held.len() == 1 && payloads.contains(&held[0].as_slice()),
+            "eight overlapping deliveries under one id hold one write of one payload: {held:?}"
+        );
+        for (handle, record) in [(destination, &sent[0][0]), (other, &sent[1][1])] {
+            assert_eq!(
+                lookup(handle, record),
+                Some(receipts[0].clone()),
+                "each handle finds the one write"
+            );
+        }
+    }
 }

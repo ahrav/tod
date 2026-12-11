@@ -87,7 +87,9 @@ mod conformance {
 
     mod destination {
         use tod_core::port_error::PortErrorKind;
-        use tod_core::ports::destination::{Destination, InMemoryDestination, conformance};
+        use tod_core::ports::destination::{
+            Destination, InMemoryDestination, conformance, conformance_shared,
+        };
         use tod_core::records::{
             CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
             OperationState, Receipt, ScopeId, Serves, SubjectId, TaskId, Timestamp,
@@ -107,6 +109,13 @@ mod conformance {
                 };
                 conformance(&destination, to, payloads, &observe, run);
             }
+            // In-memory workers share one destination value, so its two handles are that value twice.
+            let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                let writes = destination.writes(&tracker);
+                let held = writes.iter().filter(|write| write.operation_id() == id);
+                held.map(|write| write.payload().to_vec()).collect()
+            };
+            conformance_shared(&destination, &destination, &tracker, payloads, &observe, 3);
 
             let at = Timestamp::from_millis(9);
             let scope = ScopeId::mint(at, 9).expect("a time inside the id range");

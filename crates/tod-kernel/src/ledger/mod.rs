@@ -1,8 +1,8 @@
 use tod_core::machines;
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::records::{
-    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Task, TaskState,
+    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
@@ -302,6 +302,29 @@ impl Kernel {
             }
             None => Ok(stored.state),
         }
+    }
+
+    /// Reads the task's operations through `OperationTask` to the end and, in ascending id order, looks up each
+    /// one it reads as `Dispatched` or `Unknown`, as `reconcile` does: a held write confirms the operation with
+    /// its receipt, and no call sends. It takes no lease and reads no task row, so an absent task, or one with
+    /// no operation, returns `Ok`. A failed read or lookup ends the call with `Unavailable`, and the
+    /// confirmations stored before it stand; a row that another handle settled first keeps its stored state.
+    pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
+        let held = self.records_holding::<Operation>(&IndexEntry::OperationTask(task))?;
+        let open = held.into_iter().filter(|(operation, _)| {
+            matches!(
+                operation.state,
+                OperationState::Dispatched | OperationState::Unknown
+            )
+        });
+        for (operation, _) in open {
+            let found = self.ports.destination.lookup(&operation);
+            if let Some(receipt) = found.map_err(unavailable)? {
+                let confirmed = OperationState::Confirmed;
+                self.store_outcome(operation.id, confirmed, Some(receipt), None)?;
+            }
+        }
+        Ok(())
     }
 }
 
