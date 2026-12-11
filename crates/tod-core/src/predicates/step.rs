@@ -1,8 +1,8 @@
 use super::{Check, Concern, RecordDiff, Snapshot, Tally};
 use crate::ports::record_store::Record;
-use crate::records::{FencingToken, Key, OperationState, TaskId, TaskState, WaitState};
-
-#[must_use]
+use crate::records::{
+    FencingToken, Key, OperationState, Serves, Task, TaskId, TaskState, WaitState,
+};
 pub fn i3_c(before: &Snapshot, after: &Snapshot) -> Tally {
     let mut check = Check::new("i3_c");
     for (key, earlier) in before.records() {
@@ -18,7 +18,8 @@ pub fn i3_c(before: &Snapshot, after: &Snapshot) -> Tally {
     check.tally
 }
 
-#[must_use]
+/// I3.d judges a timeout against the deadline that the earlier snapshot stores for the `Open` wait, and a wait
+/// first stored as `TimedOut` against its own stored deadline.
 pub fn i3_d(before: &Snapshot, after: &Snapshot) -> Tally {
     let mut check = Check::new("i3_d");
     for wait in after
@@ -28,7 +29,8 @@ pub fn i3_d(before: &Snapshot, after: &Snapshot) -> Tally {
         let earlier = before.wait(wait.correlation_id);
         if earlier.is_none_or(|earlier| earlier.state == WaitState::Open) {
             check.premise();
-            if after.at() < wait.deadline {
+            let deadline = earlier.map_or(wait.deadline, |earlier| earlier.deadline);
+            if after.at() < deadline {
                 check.fail("I3.d", Concern::Key(Key::Wait(wait.correlation_id)));
             }
         }
@@ -36,8 +38,8 @@ pub fn i3_d(before: &Snapshot, after: &Snapshot) -> Tally {
     check.tally
 }
 
-/// A task first observed in `Cancelled` satisfies I6.h with any fencing token.
-#[must_use]
+/// A task that enters `Cancelled` passes I6.h where the earlier snapshot stores it with a lower fencing token. A
+/// task first stored as `Cancelled` fails I6.h, since only a cancel of a stored task stores `Cancelled`.
 pub fn i6_h(before: &Snapshot, after: &Snapshot) -> Tally {
     let mut check = Check::new("i6_h");
     for task in after
@@ -47,7 +49,7 @@ pub fn i6_h(before: &Snapshot, after: &Snapshot) -> Tally {
         let earlier = before.task(task.id);
         if earlier.is_none_or(|earlier| earlier.state != TaskState::Cancelled) {
             check.premise();
-            if earlier.is_some_and(|earlier| task.fencing_token <= earlier.fencing_token) {
+            if earlier.is_none_or(|earlier| task.fencing_token <= earlier.fencing_token) {
                 check.fail("I6.h", Concern::Key(Key::Task(task.id)));
             }
         }
@@ -55,15 +57,23 @@ pub fn i6_h(before: &Snapshot, after: &Snapshot) -> Tally {
     check.tally
 }
 
-/// I2.a treats `operation.id` as the operation's identity across snapshots.
-#[must_use]
+/// I2.a treats `operation.id` as the operation's identity across snapshots: the id stays stored with its
+/// destination and compartment, and with its task, except that an operation `Intended` in both snapshots may
+/// pass from one task to another that serves the same finding in the same compartment, as a later request
+/// replaces an `Intended` operation's task.
 pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
     let mut check = Check::new("i2_a");
+    let intended = OperationState::Intended;
     for operation in before.operations() {
         check.premise();
         let later = after.operation(operation.id);
         let kept = later.is_some_and(|later| {
-            later.task == operation.task && later.destination == operation.destination
+            let replaced = operation.state == intended
+                && later.state == intended
+                && one_finding(before.task(operation.task), after.task(later.task));
+            (later.task == operation.task || replaced)
+                && later.destination == operation.destination
+                && later.compartment == operation.compartment
         });
         if !kept {
             check.fail("I2.a", Concern::Key(Key::Operation(operation.id)));
@@ -72,15 +82,23 @@ pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
     check.tally
 }
 
-/// I6.c and I6.d check that `before` stores `task` with the caller's `token`. With a matching token, a
-/// `Cancelled` task triggers I6.h. The delivery exemption applies when exactly one record changes: an operation
-/// that moves from `Dispatched` or `Unknown` to `Confirmed`, `Failed` or `Unknown`, with every field other than
-/// its state and receipt unchanged.
-#[must_use]
+fn one_finding(earlier: Option<&Task>, later: Option<&Task>) -> bool {
+    earlier.zip(later).is_some_and(|(earlier, later)| {
+        matches!(earlier.serves, Serves::Finding(_))
+            && earlier.serves == later.serves
+            && earlier.compartment == later.compartment
+    })
+}
+
+/// I6.c and I6.d check that `before` stores `task` with the caller's `token`. A token mismatch reports
+/// `I6.c, I6.d` alone; with a matching token, a `Cancelled` task reports I6.h. The delivery exemption applies
+/// when exactly one record changes: an operation of `task` that moves from `Dispatched` or `Unknown` to
+/// `Confirmed`, `Failed` or `Unknown`, with every field other than its state and receipt unchanged. The
+/// exemption reads the shape of the put; the snapshots carry the destination's answer only through it.
 pub fn i6_c(before: &Snapshot, after: &Snapshot, task: TaskId, token: FencingToken) -> Tally {
     let mut check = Check::new("i6_c");
     let diff = RecordDiff::between(before, after);
-    if diff.is_empty() || answers_a_delivery(before, after, &diff) {
+    if diff.is_empty() || answers_a_delivery(before, after, &diff, task) {
         return check.tally;
     }
     check.premise();
@@ -93,7 +111,12 @@ pub fn i6_c(before: &Snapshot, after: &Snapshot, task: TaskId, token: FencingTok
     check.tally
 }
 
-fn answers_a_delivery(before: &Snapshot, after: &Snapshot, diff: &RecordDiff) -> bool {
+fn answers_a_delivery(
+    before: &Snapshot,
+    after: &Snapshot,
+    diff: &RecordDiff,
+    task: TaskId,
+) -> bool {
     use OperationState::{Confirmed, Dispatched, Failed, Unknown};
     let [Key::Operation(id)] = diff.keys() else {
         return false;
@@ -103,7 +126,8 @@ fn answers_a_delivery(before: &Snapshot, after: &Snapshot, diff: &RecordDiff) ->
     };
     let mut answered = earlier.clone();
     (answered.state, answered.receipt) = (later.state, later.receipt.clone());
-    matches!(earlier.state, Dispatched | Unknown)
+    earlier.task == task
+        && matches!(earlier.state, Dispatched | Unknown)
         && matches!(later.state, Confirmed | Failed | Unknown)
         && later.state != earlier.state
         && answered == *later
@@ -113,11 +137,15 @@ fn answers_a_delivery(before: &Snapshot, after: &Snapshot, diff: &RecordDiff) ->
 mod tests {
     use super::super::check_step;
     use super::super::snapshot::fixture::{
-        Fixture, MAIL, TRACKER, assert_only, destination, operation_id, receipt, task_id, token,
+        Fixture, MAIL, TRACKER, assert_clauses, assert_only, assert_violation, at, correlation,
+        destination, operation_id, receipt, task_id, token,
     };
-    use super::super::{Snapshot, Tally};
+    use super::super::{Concern, Snapshot, Tally};
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
-    use crate::records::{ContentHash, Key, OperationState, TaskState, WaitState};
+    use crate::records::{
+        CompartmentId, ContentHash, Key, OperationState, ScopeId, Serves, SubjectId, TaskState,
+        WaitState,
+    };
 
     fn history() -> Vec<Fixture> {
         let mut fixture = Fixture::new(1_000);
@@ -204,8 +232,24 @@ mod tests {
         let mut states = history();
         states[2].edit_wait(1, |_| {});
         let (before, after) = pair(&states, 1);
-        assert_only(&i3_c(&before, &after), "I3.c");
+        let wait = Concern::Key(Key::Wait(correlation(1)));
+        assert_violation(&i3_c(&before, &after), "i3_c", "I3.c", &wait);
         assert_only(&check_step(&before, &after), "I3.c");
+    }
+
+    #[test]
+    fn check_step_reports_in_the_order_of_its_functions() {
+        let mut states = history();
+        states[1].edit_wait(1, |_| {});
+        states[1].remove(&Key::Operation(operation_id(1, MAIL)));
+        let (before, after) = pair(&states, 0);
+        let tally = check_step(&before, &after);
+        let functions: Vec<_> = tally
+            .violations
+            .iter()
+            .map(|found| found.function)
+            .collect();
+        assert_eq!(functions, ["i3_c", "i2_a"], "{tally:?}");
     }
 
     #[test]
@@ -214,19 +258,40 @@ mod tests {
         early[2].at = 1_999;
         let mut stored_early = history();
         stored_early[2].wait(4, 1, 3_000, WaitState::TimedOut);
-        for states in [early, stored_early] {
+        let mut lowered = history();
+        lowered[2].at = 1_999;
+        lowered[2].edit_wait(2, |wait| wait.deadline = at(1_999));
+        for (states, premises) in [(early, 1), (stored_early, 2), (lowered, 1)] {
             let (before, after) = pair(&states, 1);
-            assert_only(&i3_d(&before, &after), "I3.d");
+            let tally = i3_d(&before, &after);
+            assert_only(&tally, "I3.d");
+            assert_eq!(tally.premise_count("i3_d"), premises);
+            let wait = tally.violations[0].concern.clone();
+            assert!(matches!(wait, Concern::Key(Key::Wait(_))), "{tally:?}");
             assert_only(&check_step(&before, &after), "I3.d");
         }
     }
 
     #[test]
-    fn a_cancel_that_keeps_the_token_fails_i6_h() {
+    fn a_cancel_that_keeps_or_lowers_the_token_fails_i6_h() {
+        for held in [1, 0] {
+            let mut states = history();
+            states[3].edit_task(2, |task| task.fencing_token = token(held));
+            let (before, after) = pair(&states, 2);
+            let task = Concern::Key(Key::Task(task_id(2)));
+            assert_violation(&i6_h(&before, &after), "i6_h", "I6.h", &task);
+            assert_only(&check_step(&before, &after), "I6.h");
+        }
+    }
+
+    #[test]
+    fn a_task_first_stored_as_cancelled_fails_i6_h() {
         let mut states = history();
-        states[3].edit_task(2, |task| task.fencing_token = token(1));
-        let (before, after) = pair(&states, 2);
-        assert_only(&i6_h(&before, &after), "I6.h");
+        states[1].task(7, TaskState::Cancelled, 0);
+        let (before, after) = pair(&states, 0);
+        let tally = i6_h(&before, &after);
+        assert_only(&tally, "I6.h");
+        assert_eq!(tally.premise_count("i6_h"), 1);
         assert_only(&check_step(&before, &after), "I6.h");
     }
 
@@ -243,10 +308,63 @@ mod tests {
         moved[1].edit_operation(1, MAIL, |operation| operation.task = task_id(2));
         let mut removed = history();
         removed[1].remove(&Key::Operation(operation_id(1, MAIL)));
-        for states in [swapped, moved, removed] {
+        let mut recompartmented = history();
+        recompartmented[1].edit_operation(1, MAIL, |operation| {
+            let scope = ScopeId::mint(at(1), 2).expect("a millisecond inside the id range");
+            operation.compartment = CompartmentId::of(scope);
+        });
+        let twice = ["I2.a", "I2.a"];
+        for (states, clauses) in [
+            (swapped, &twice[..]),
+            (moved, &twice[..1]),
+            (removed.clone(), &twice[..1]),
+            (recompartmented, &twice[..1]),
+        ] {
             let (before, after) = pair(&states, 0);
-            assert_only(&i2_a(&before, &after), "I2.a");
-            assert_only(&check_step(&before, &after), "I2.a");
+            assert_clauses(&i2_a(&before, &after), clauses);
+            assert_clauses(&check_step(&before, &after), clauses);
+        }
+        let (before, after) = pair(&removed, 0);
+        let gone = Concern::Key(Key::Operation(operation_id(1, MAIL)));
+        assert_violation(&i2_a(&before, &after), "i2_a", "I2.a", &gone);
+    }
+
+    fn serving(states: &mut Fixture, tasks: &[u128], serves: Serves) {
+        for task in tasks {
+            states.edit_task(*task, |held| held.serves = serves);
+        }
+    }
+
+    #[test]
+    fn an_intended_operation_passes_between_tasks_of_one_finding() {
+        let subject = SubjectId::mint(at(1), 1).expect("a millisecond inside the id range");
+        let finding = Serves::Finding(subject);
+        let mut first = history().swap_remove(0);
+        first.task(3, TaskState::Running, 1);
+        serving(&mut first, &[2, 3], finding);
+        first.operation(2, "audit", OperationState::Intended, None);
+        let mut second = first.clone();
+        second.edit_operation(2, "audit", |operation| operation.task = task_id(3));
+        let (before, after) = (first.snapshot(), second.snapshot());
+        let tally = check_step(&before, &after);
+        assert!(tally.is_clean(), "{tally:?}");
+        let mut marked = first.clone();
+        marked.edit_operation(2, "audit", |operation| {
+            operation.state = OperationState::Dispatched;
+        });
+        let mut moved = marked.clone();
+        moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
+        let mut goal = first.clone();
+        serving(&mut goal, &[2, 3], Serves::Goal);
+        let mut goal_moved = goal.clone();
+        goal_moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
+        let mut other = first.clone();
+        let subject = SubjectId::mint(at(1), 2).expect("a millisecond inside the id range");
+        serving(&mut other, &[3], Serves::Finding(subject));
+        let mut other_moved = other.clone();
+        other_moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
+        for (before, after) in [(marked, moved), (goal, goal_moved), (other, other_moved)] {
+            assert_only(&i2_a(&before.snapshot(), &after.snapshot()), "I2.a");
         }
     }
 
@@ -262,10 +380,62 @@ mod tests {
     #[test]
     fn a_difference_under_a_token_one_behind_or_an_unstored_task_fails_i6_c() {
         let (before, after) = pair(&history(), 0);
-        for (task, held) in [(1, 0), (9, 1)] {
+        for (task, held) in [(1, 0), (1, 2), (9, 1)] {
             let tally = i6_c(&before, &after, task_id(task), token(held));
-            assert_only(&tally, "I6.c, I6.d");
+            let lease = Concern::Key(Key::Task(task_id(task)));
+            assert_violation(&tally, "i6_c", "I6.c, I6.d", &lease);
+            assert_eq!(tally.premise_count("i6_c"), 1);
         }
+    }
+
+    #[test]
+    fn an_outcome_on_another_tasks_operation_is_judged_by_i6_c() {
+        let states = snapshots();
+        let (before, after) = (&states[3], &states[4]);
+        let tally = i6_c(before, after, task_id(1), token(0));
+        assert_only(&tally, "I6.c, I6.d");
+        assert_eq!(tally.premise_count("i6_c"), 1);
+        let mut cancelled = history();
+        for state in &mut cancelled[3..5] {
+            state.edit_task(1, |task| task.state = TaskState::Cancelled);
+        }
+        let (before, after) = pair(&cancelled, 3);
+        assert_only(&i6_c(&before, &after, task_id(1), token(1)), "I6.h");
+    }
+
+    #[test]
+    fn a_lone_outcome_of_the_lease_task_is_exempt_from_i6_c() {
+        let states = history();
+        let outcome = |earlier: usize, task: u128, to: &str, state: OperationState| {
+            let mut later = states[earlier].clone();
+            later.edit_operation(task, to, |operation| operation.state = state);
+            later
+        };
+        let unknown = outcome(3, 2, TRACKER, OperationState::Unknown);
+        let refused = outcome(3, 2, TRACKER, OperationState::Failed);
+        let failed = outcome(4, 1, MAIL, OperationState::Failed);
+        for (earlier, later, task, held) in [
+            (3, unknown, 2, 1),
+            (3, refused, 2, 1),
+            (4, failed, 1, 0),
+            (0, states[0].clone(), 1, 0),
+            (3, states[4].clone(), 2, 2),
+        ] {
+            let before = states[earlier].snapshot();
+            let tally = i6_c(&before, &later.snapshot(), task_id(task), token(held));
+            assert!(tally.is_clean(), "step {earlier}: {tally:?}");
+            assert_eq!(tally.premise_count("i6_c"), 0, "step {earlier}");
+        }
+    }
+
+    #[test]
+    fn a_difference_past_the_lease_expiry_without_a_takeover_passes_i6_c() {
+        let mut states = history();
+        states[1].at = 2_000_000;
+        let (before, after) = pair(&states, 0);
+        let tally = i6_c(&before, &after, task_id(1), token(1));
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(tally.premise_count("i6_c"), 1);
     }
 
     #[test]

@@ -3,7 +3,6 @@ use crate::records::{DeliveryId, EventStatus, Key, SourceId, WaitState};
 use crate::verbs::{HealthState, IntakeHealth};
 
 /// I1.a requires a stored event with the same delivery id for each of a source's first `stored` pushes.
-#[must_use]
 pub fn i1_a(snapshot: &Snapshot) -> Tally {
     let mut check = Check::new("i1_a");
     let events = snapshot.events_by_delivery();
@@ -19,7 +18,6 @@ pub fn i1_a(snapshot: &Snapshot) -> Tally {
     check.tally
 }
 
-#[must_use]
 pub fn i1_b(snapshot: &Snapshot) -> Tally {
     let mut check = Check::new("i1_b");
     for log in snapshot.sources().values().filter(|log| log.acked > 0) {
@@ -31,7 +29,6 @@ pub fn i1_b(snapshot: &Snapshot) -> Tally {
     check.tally
 }
 
-#[must_use]
 pub fn i3_a(snapshot: &Snapshot) -> Tally {
     let mut check = Check::new("i3_a");
     for event in snapshot.events() {
@@ -57,7 +54,6 @@ pub fn i3_a(snapshot: &Snapshot) -> Tally {
 /// where the source has a `Pending` event, else `Quiet`. At a greater age `Stale` is allowed, and `Unreadable`
 /// too where the cursor holds a `last_failure`. A wrong answer is I5.f where the cursor holds a `last_failure`
 /// at an age within the bound, else I5.e. A source without a cursor fails I5.e.
-#[must_use]
 pub fn i5_e(snapshot: &Snapshot, source: &SourceId, answer: &IntakeHealth) -> Tally {
     let mut check = Check::new("i5_e");
     check.premise();
@@ -93,9 +89,10 @@ pub fn i5_e(snapshot: &Snapshot, source: &SourceId, answer: &IntakeHealth) -> Ta
 mod tests {
     use super::super::check_state;
     use super::super::snapshot::fixture::{
-        Fixture, STALE_AFTER_MS, assert_only, at, correlation, event_id, source,
+        Fixture, STALE_AFTER_MS, assert_only, assert_violation, at, correlation, delivery,
+        event_id, source,
     };
-    use super::{IntakeHealth, Tally, i1_a, i1_b, i3_a, i5_e};
+    use super::{Concern, IntakeHealth, Tally, i1_a, i1_b, i3_a, i5_e};
     use crate::records::{EventStatus, Key, Position, WaitState};
     use crate::verbs::HealthState;
 
@@ -116,6 +113,7 @@ mod tests {
         fixture.cursor("delta", NOW, None, Some(NOW + 50));
         fixture.event(4, ("beta", "b1"), EventStatus::Pending, Some(2), Some(2));
         fixture.wait(2, 2, 5_000, WaitState::Open);
+        fixture.push("beta", &["b1"], 0, 0);
         fixture
     }
 
@@ -148,7 +146,7 @@ mod tests {
         assert_eq!(
             tally.premise_count("i1_b"),
             2,
-            "alpha and gamma, acknowledged as stored"
+            "alpha and gamma, acknowledged as stored; beta stands at the start"
         );
         assert_eq!(
             tally.premise_count("i3_a"),
@@ -166,7 +164,8 @@ mod tests {
     fn an_event_removed_below_the_stored_position_fails_i1_a() {
         let mut fixture = history();
         fixture.remove(&Key::Event(event_id(1)));
-        assert_only(&i1_a(&fixture.snapshot()), "I1.a");
+        let missing = Concern::Delivery(delivery("alpha", "a1"));
+        assert_violation(&i1_a(&fixture.snapshot()), "i1_a", "I1.a", &missing);
         assert_only(&check_state(&fixture.snapshot()), "I1.a");
     }
 
@@ -174,8 +173,43 @@ mod tests {
     fn an_acknowledgement_past_the_stored_length_fails_i1_b() {
         let mut fixture = history();
         fixture.push("alpha", &["a1", "a2", "a3"], 2, 3);
+        let alpha = Concern::Source(source("alpha"));
+        assert_violation(&i1_b(&fixture.snapshot()), "i1_b", "I1.b", &alpha);
+        assert_only(&check_state(&fixture.snapshot()), "I1.b");
+    }
+
+    #[test]
+    fn an_acknowledgement_past_the_stored_position_beyond_the_last_push_fails_i1_b() {
+        let mut fixture = history();
+        fixture.push("gamma", &["g1"], 1, 2);
         assert_only(&i1_b(&fixture.snapshot()), "I1.b");
         assert_only(&check_state(&fixture.snapshot()), "I1.b");
+    }
+
+    #[test]
+    fn check_state_reports_in_the_order_of_its_functions() {
+        let mut fixture = history();
+        fixture.edit_wait(1, |wait| wait.state = WaitState::Open);
+        fixture.remove(&Key::Event(event_id(2)));
+        let tally = check_state(&fixture.snapshot());
+        let functions: Vec<_> = tally
+            .violations
+            .iter()
+            .map(|found| found.function)
+            .collect();
+        assert_eq!(functions, ["i1_a", "i3_a"], "{tally:?}");
+    }
+
+    #[test]
+    fn a_handled_completion_beside_a_timed_out_or_cancelled_wait_passes_i3_a() {
+        for state in [WaitState::TimedOut, WaitState::Cancelled] {
+            let mut fixture = history();
+            fixture.at = 5_000;
+            fixture.edit_wait(1, |wait| wait.state = state);
+            let tally = i3_a(&fixture.snapshot());
+            assert!(tally.is_clean(), "{state:?}: {tally:?}");
+            assert_eq!(tally.premise_count("i3_a"), 1);
+        }
     }
 
     #[test]
@@ -186,7 +220,8 @@ mod tests {
         assert_only(&check_state(&open.snapshot()), "I3.a");
         let mut absent = history();
         absent.remove(&Key::Wait(correlation(1)));
-        assert_only(&i3_a(&absent.snapshot()), "I3.a");
+        let event = Concern::Key(Key::Event(event_id(1)));
+        assert_violation(&i3_a(&absent.snapshot()), "i3_a", "I3.a", &event);
         assert_only(&check_state(&absent.snapshot()), "I3.a");
     }
 
@@ -194,10 +229,21 @@ mod tests {
     fn an_answer_the_snapshot_forbids_fails_i5_e_or_i5_f() {
         for (name, millis, state, clause) in [
             ("alpha", BOUND + 1, HealthState::Quiet, "I5.e"),
+            ("alpha", BOUND + 1, HealthState::Busy, "I5.e"),
+            ("alpha", BOUND + 1, HealthState::Unreadable, "I5.e"),
             ("alpha", BOUND, HealthState::Stale, "I5.e"),
+            ("alpha", BOUND, HealthState::Busy, "I5.e"),
+            ("alpha", BOUND, HealthState::Unreadable, "I5.e"),
             ("beta", BOUND, HealthState::Quiet, "I5.f"),
+            ("beta", BOUND, HealthState::Busy, "I5.f"),
+            ("beta", BOUND, HealthState::Stale, "I5.f"),
             ("beta", BOUND + 1, HealthState::Quiet, "I5.e"),
+            ("beta", BOUND + 1, HealthState::Busy, "I5.e"),
             ("gamma", BOUND, HealthState::Quiet, "I5.e"),
+            ("gamma", BOUND, HealthState::Unreadable, "I5.e"),
+            ("gamma", BOUND, HealthState::Stale, "I5.e"),
+            ("gamma", BOUND + 1, HealthState::Busy, "I5.e"),
+            ("gamma", BOUND + 1, HealthState::Unreadable, "I5.e"),
             ("delta", NOW + 50, HealthState::Stale, "I5.f"),
         ] {
             let tally = probe(&history(), name, millis, state);
@@ -208,7 +254,9 @@ mod tests {
 
     #[test]
     fn a_probe_of_a_source_without_a_cursor_fails_i5_e() {
-        assert_only(&probe(&history(), "omega", NOW, HealthState::Quiet), "I5.e");
+        let tally = probe(&history(), "omega", NOW, HealthState::Quiet);
+        let omega = Concern::Source(source("omega"));
+        assert_violation(&tally, "i5_e", "I5.e", &omega);
     }
 
     #[test]

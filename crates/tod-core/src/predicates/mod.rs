@@ -5,8 +5,8 @@
 //! final snapshot with the expected work. Each returns a [`Tally`]: its violations, each with exactly one clause
 //! id, and a count of the instances whose premise held, keyed by the function's name. An end condition also
 //! counts the accepted states that the contract leaves open. `docs/DECISIONS.md` states each function's clause
-//! under "The oracle's predicates and end conditions". Every function computes its result from the values it
-//! takes.
+//! under "The oracle's predicates and end conditions" and "The end conditions, and how a row and a task are
+//! found".
 
 mod end;
 mod snapshot;
@@ -53,6 +53,7 @@ impl Violation {
 
 /// Premise counts are keyed by function name and accepted-state counts by state name. Every function that ran
 /// holds a premise entry, also at zero.
+#[must_use]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tally {
     pub violations: Vec<Violation>,
@@ -61,7 +62,6 @@ pub struct Tally {
 }
 
 impl Tally {
-    #[must_use]
     pub const fn new(
         violations: Vec<Violation>,
         premises: BTreeMap<&'static str, u64>,
@@ -99,7 +99,6 @@ impl Tally {
     }
 
     /// `join` keeps the order of the violations, `self`'s first. Each total by name saturates at `u64::MAX`.
-    #[must_use]
     pub fn join(mut self, other: Self) -> Self {
         self.violations.extend(other.violations);
         for (name, count) in other.premises {
@@ -144,18 +143,15 @@ impl Check {
     }
 }
 
-#[must_use]
 pub fn check_state(snapshot: &Snapshot) -> Tally {
     i1_a(snapshot).join(i1_b(snapshot)).join(i3_a(snapshot))
 }
 
-#[must_use]
 pub fn check_step(before: &Snapshot, after: &Snapshot) -> Tally {
     let tally = i3_c(before, after).join(i3_d(before, after));
     tally.join(i6_h(before, after)).join(i2_a(before, after))
 }
 
-#[must_use]
 pub fn check_end(last: &Snapshot, expected: &ExpectedWork) -> Tally {
     let tally = end_intake(last).join(end_operations(last));
     tally.join(end_waits(last)).join(end_work(last, expected))

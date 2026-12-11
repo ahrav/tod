@@ -6,8 +6,9 @@ use crate::records::{
     Receipt, SourceCursor, SourceId, Task, TaskId, Timestamp, Wait,
 };
 
-/// One source's pushed delivery keys in push order. `stored` and `acked` are the counts of pushes that the
-/// stored and the acknowledged position cover.
+/// One source's pushed delivery keys in push order. `stored` and `acked` are the push ordinals of the stored and
+/// the acknowledged position, 0 for the start: a position at the `n`th push holds `n`, and a position past the
+/// last push retains its ordinal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLog {
     pub source: SourceId,
@@ -33,6 +34,7 @@ impl SourceLog {
     }
 }
 
+/// `HeldWrite` pairs the operation id of a destination's `Write` with its receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldWrite {
     pub operation: OperationId,
@@ -78,7 +80,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Where two records share a key, or two logs a name, the later one stands.
+    /// Each map keeps the last input for a given record key, source name or destination name.
     #[must_use]
     pub fn new(
         at: Timestamp,
@@ -86,17 +88,22 @@ impl Snapshot {
         sources: impl IntoIterator<Item = SourceLog>,
         destinations: impl IntoIterator<Item = DestinationLog>,
     ) -> Self {
-        let records = records.into_iter().map(|held| (held.record().key(), held));
-        let sources = sources.into_iter().map(|log| (log.source.clone(), log));
-        let destinations = destinations
-            .into_iter()
-            .map(|log| (log.destination.clone(), log));
-        Self {
+        let mut snapshot = Self {
             at,
-            records: records.collect(),
-            sources: sources.collect(),
-            destinations: destinations.collect(),
+            records: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            destinations: BTreeMap::new(),
+        };
+        for held in records {
+            snapshot.records.insert(held.record().key(), held);
         }
+        for log in sources {
+            snapshot.sources.insert(log.source.clone(), log);
+        }
+        for log in destinations {
+            snapshot.destinations.insert(log.destination.clone(), log);
+        }
+        snapshot
     }
 
     /// The returned snapshot uses `at` as the store's time.
@@ -189,17 +196,14 @@ impl RecordDiff {
 
     #[must_use]
     pub fn between(before: &Snapshot, after: &Snapshot) -> Self {
-        let version =
-            |snapshot: &Snapshot, key: &Key| snapshot.records.get(key).map(Versioned::version);
-        let changed = after
-            .records
-            .keys()
-            .filter(|key| version(before, key) != version(after, key));
+        let changed = after.records.iter().filter(|(key, held)| {
+            before.records.get(*key).map(Versioned::version) != Some(held.version())
+        });
         let gone = before
             .records
             .keys()
-            .filter(|key| !after.records.contains_key(key));
-        Self::new(changed.chain(gone).cloned().collect())
+            .filter(|key| !after.records.contains_key(*key));
+        Self::new(changed.map(|(key, _)| key).chain(gone).cloned().collect())
     }
 
     #[must_use]
@@ -222,7 +226,7 @@ pub(super) mod fixture {
     use super::{DestinationLog, HeldWrite, Snapshot, SourceLog};
     use crate::port_error::{PortError, PortErrorKind};
     use crate::ports::record_store::{Record, Versioned};
-    use crate::predicates::Tally;
+    use crate::predicates::{Concern, Tally};
     use crate::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
         DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken,
@@ -286,7 +290,7 @@ pub(super) mod fixture {
         )
     }
 
-    /// A source's pushes with the counts that its stored and acknowledged positions cover.
+    /// A source's pushes with the push ordinals of its stored and acknowledged positions.
     pub type Pushes = (Vec<DeliveryKey>, usize, usize);
     /// A destination's held writes and sends.
     pub type Held = (Vec<HeldWrite>, Vec<OperationId>);
@@ -502,10 +506,79 @@ pub(super) mod fixture {
     pub const MAIL: &str = "mail";
 
     pub fn assert_only(tally: &Tally, clause: &str) {
-        assert_eq!(tally.clauses(), [clause], "{tally:?}");
+        assert_clauses(tally, &[clause]);
+    }
+
+    pub fn assert_clauses(tally: &Tally, clauses: &[&str]) {
+        let found: Vec<_> = tally.violations.iter().map(|found| found.clause).collect();
+        assert_eq!(found, clauses, "{tally:?}");
+    }
+
+    pub fn assert_violation(tally: &Tally, function: &str, clause: &str, concern: &Concern) {
+        let [found] = tally.violations.as_slice() else {
+            panic!("one violation expected: {tally:?}");
+        };
+        assert_eq!(
+            (found.function, found.clause, &found.concern),
+            (function, clause, concern)
+        );
     }
 
     fn compartment() -> CompartmentId {
         CompartmentId::of(scope())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::{Fixture, MAIL, at, correlation, destination, operation_id, source};
+    use super::{DestinationLog, RecordDiff, Snapshot, SourceLog};
+    use crate::ports::record_store::Versioned;
+    use crate::records::{DeliveryKey, Key, WaitState};
+
+    fn key(text: &str) -> DeliveryKey {
+        DeliveryKey::new(text).expect("a short key")
+    }
+
+    #[test]
+    fn the_later_record_and_the_later_log_under_one_name_stand() {
+        let mut fixture = Fixture::new(10);
+        fixture.wait(1, 1, 50, WaitState::Open);
+        let wait = Key::Wait(correlation(1));
+        let record = fixture.records[&wait].record().clone();
+        let records = [Versioned::new(record.clone(), 2), Versioned::new(record, 1)];
+        let sources = [
+            SourceLog::new(source("alpha"), vec![key("first")], 1, 1),
+            SourceLog::new(source("alpha"), vec![key("second")], 0, 0),
+        ];
+        let destinations = [
+            DestinationLog::new(destination(MAIL), Vec::new(), vec![operation_id(1, MAIL)]),
+            DestinationLog::new(destination(MAIL), Vec::new(), Vec::new()),
+        ];
+        let snapshot = Snapshot::new(at(10), records, sources, destinations);
+        assert_eq!(snapshot.records()[&wait].version(), 1);
+        assert_eq!(snapshot.sources()[&source("alpha")].pushed, [key("second")]);
+        assert!(snapshot.destinations()[&destination(MAIL)].sends.is_empty());
+    }
+
+    #[test]
+    fn a_record_difference_holds_each_key_once_in_key_order() {
+        let (one, two) = (Key::Wait(correlation(1)), Key::Wait(correlation(2)));
+        let mut sorted = vec![one.clone(), two.clone()];
+        sorted.sort();
+        let diff = RecordDiff::new(vec![two.clone(), one.clone(), two]);
+        assert_eq!(diff.keys(), sorted);
+    }
+
+    #[test]
+    fn a_key_that_one_snapshot_lacks_is_in_the_difference_both_ways() {
+        let mut fixture = Fixture::new(10);
+        fixture.wait(1, 1, 50, WaitState::Open);
+        let before = fixture.snapshot();
+        fixture.wait(2, 1, 50, WaitState::Open);
+        let after = fixture.snapshot();
+        let added = [Key::Wait(correlation(2))];
+        assert_eq!(RecordDiff::between(&before, &after).keys(), added);
+        assert_eq!(RecordDiff::between(&after, &before).keys(), added);
     }
 }
