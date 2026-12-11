@@ -155,7 +155,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::snapshot::fixture::{Fixture, source, task_id, token};
-    use super::{ExpectedWork, Tally, check_end, check_state, check_step, i5_e, i6_c};
+    use super::{
+        Concern, ExpectedWork, Tally, Violation, check_end, check_state, check_step, i5_e, i6_c,
+    };
     use crate::records::Position;
     use crate::verbs::{HealthState, IntakeHealth};
 
@@ -186,6 +188,14 @@ mod tests {
             (0, 0)
         );
         assert_eq!(names(probe), [("i5_e", 1)]);
+    }
+
+    #[test]
+    fn join_keeps_every_violation_also_an_equal_one() {
+        let violation = Violation::new("i1_a", "I1.a", Concern::Planned(0));
+        let tally = || Tally::new(vec![violation.clone()], BTreeMap::new(), BTreeMap::new());
+        let joined = tally().join(tally());
+        assert_eq!(joined.violations, [violation.clone(), violation.clone()]);
     }
 
     #[test]

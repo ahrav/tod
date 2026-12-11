@@ -149,8 +149,8 @@ mod tests {
     use super::super::{Concern, Snapshot, Tally};
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
     use crate::records::{
-        CompartmentId, ContentHash, Key, OperationId, OperationState, ScopeId, Serves, SubjectId,
-        Task, TaskState, WaitState,
+        CompartmentId, ContentHash, EventStatus, Key, OperationId, OperationState, ScopeId, Serves,
+        SubjectId, Task, TaskState, WaitState,
     };
 
     fn history() -> Vec<Fixture> {
@@ -446,7 +446,13 @@ mod tests {
                     });
                     differences.push(("its task under the lease's token", regranted, false));
                 }
+                let mut one_event = before.clone();
+                one_event.event(1, ("alpha", "a1"), EventStatus::Handled, Some(1), None);
+                let mut other_task = before.clone();
+                other_task.edit_task(2, |_| {});
                 differences.extend([
+                    ("an event", one_event, false),
+                    ("another task", other_task, false),
                     ("a wait", one_wait, false),
                     ("two waits", two_waits, false),
                     ("its operation removed", removed, false),
@@ -717,6 +723,18 @@ mod tests {
             tally.is_clean(),
             "the giver qualifies in the earlier state: {tally:?}"
         );
+        for (giver, taker) in TASK_STATES.into_iter().flatten().flat_map(|giver| {
+            let takers = TASK_STATES.into_iter().flatten();
+            takers.map(move |taker| (giver, taker))
+        }) {
+            let (mut earlier, mut later) = (first.clone(), second.clone());
+            for state in [&mut earlier, &mut later] {
+                state.edit_task(2, |task| task.state = giver);
+                state.edit_task(3, |task| task.state = taker);
+            }
+            let tally = i2_a(&earlier.snapshot(), &later.snapshot());
+            assert!(tally.is_clean(), "{giver:?} to {taker:?}: {tally:?}");
+        }
         let elsewhere =
             CompartmentId::of(ScopeId::mint(at(1), 2).expect("a millisecond inside the id range"));
         let other =

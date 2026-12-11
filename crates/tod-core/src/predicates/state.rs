@@ -237,9 +237,10 @@ mod tests {
             Some(WaitState::TimedOut),
             Some(WaitState::Cancelled),
         ];
-        for (wait, now) in waits
+        for (wait, now, second) in waits
             .into_iter()
             .flat_map(|wait| [(wait, NOW), (wait, 9_000)])
+            .flat_map(|(wait, now)| [(wait, now, false), (wait, now, true)])
         {
             for status in [EventStatus::Pending, EventStatus::Handled] {
                 for (correlated, bound) in [None, Some(1)].into_iter().flat_map(|correlated| {
@@ -248,6 +249,9 @@ mod tests {
                     let case = format!("{wait:?} at {now}, {status:?}, {correlated:?}, {bound:?}");
                     let mut fixture = Fixture::new(now);
                     fixture.event(1, ("replies", "c1"), status, bound, correlated);
+                    if second {
+                        fixture.event(2, ("replies", "c2"), EventStatus::Pending, None, Some(1));
+                    }
                     if let Some(state) = wait {
                         fixture.wait(1, 1, 5_000, state);
                     }

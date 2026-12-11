@@ -946,6 +946,18 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_entry_without_a_stored_task_or_without_a_row_fails_i6_i() {
+        let mut dangling = final_state();
+        dangling.remove(&Key::Task(task_id(2)));
+        assert_violation(&work(&dangling), "end_work", "I6.i", &Concern::Planned(1));
+        let mut plan = expected();
+        plan.tasks.push(PlannedTask::new(Vec::new(), false));
+        let tally = end_work(&final_state().snapshot(), &plan);
+        assert_violation(&tally, "end_work", "I6.i", &Concern::Planned(4));
+        assert_eq!(tally.premise_count("end_work"), 5);
+    }
+
+    #[test]
     fn a_completion_in_place_of_the_first_arrival_fails_i6_i() {
         let mut fixture = final_state();
         fixture.edit_event(4, |event| event.correlation_id = Some(correlation(2)));
