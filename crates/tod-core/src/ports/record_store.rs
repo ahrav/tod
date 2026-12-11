@@ -4877,8 +4877,8 @@ fn refused_commit_changes_no_read(
     }
 }
 
-/// The test moves the fixture's middle record out of the read through `other`, reads the record under its new
-/// entry, and moves it back. Its key and body come from `paged.rows` and its version from a read by that key,
+/// The test moves the fixture's middle record out of the read through `other`, reads a moved operation or wait commentlint: allow(JUDGE)
+/// under its new entry, and moves it back. Its key and body come from `paged.rows` and its version from a read by that key, commentlint: allow(JUDGE)
 /// so the suite writes only the fixture's own record. The test checks every returned record against
 /// `paged.rows` before the first write.
 fn leaves_in_the_commit_that_changes_it(
@@ -4899,12 +4899,17 @@ fn leaves_in_the_commit_that_changes_it(
             "{rule}"
         );
     }
+    let bodies = |rows: &[Versioned]| -> Vec<Record> {
+        rows.iter().map(|row| row.record().clone()).collect()
+    };
+    let rule = format!("{name}: the read holds every fixture record before one leaves");
+    assert_eq!(bodies(&rows), bodies(&paged.rows), "{rule}");
     let fixture = paged.rows[paged.rows.len() / 2].record();
     let key = fixture.key();
-    let version = get(store, &key)
-        .expect("the fixture's middle row")
-        .version();
-    let row = Versioned::new(fixture.clone(), version);
+    let row = get(store, &key).expect("the fixture's middle row");
+    let rule = format!("{name}: the read by key returns the fixture's middle record");
+    assert_eq!(row.record(), fixture, "{rule}");
+    let rule = format!("{name}: the read holds the fixture's middle record at its stored version");
     assert!(rows.contains(&row), "{rule}");
     let gone = read.leave(row.record());
     let version = row.version();
@@ -4919,6 +4924,13 @@ fn leaves_in_the_commit_that_changes_it(
         after.iter().all(|held| held.record().key() != key),
         "{rule}"
     );
+    let survivors: Vec<Versioned> = rows
+        .iter()
+        .filter(|held| held.record().key() != key)
+        .cloned()
+        .collect();
+    let rule = format!("{name}: the other records stay in the read when one leaves");
+    assert_eq!(after, survivors, "{rule}");
     let entry = read.entry();
     let variant = std::mem::discriminant(&entry);
     let moved = index_entries(&gone);
@@ -6041,6 +6053,8 @@ mod tests {
         WithKeepsAStaleEntry,
         WithCapsATimeEntryAtOnePage,
         WithKeepsARefusedEntry,
+        WithKeepsItsFirstPage,
+        WithHidesARowBesideALeave,
         DueOrdersByKey,
         DueReadsTheClock,
         DueRepeatsTheCursorRow,
@@ -6123,6 +6137,31 @@ mod tests {
                 self.fault,
                 Fault::CachesMisses | Fault::CachesLastMiss | Fault::CachesHits
             )
+        }
+
+        /// `WithKeepsItsFirstPage` replays the saved first page for the same entry and limit.
+        fn first_page(
+            &self,
+            entry: &IndexEntry,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            let query = format!("{entry:?} first {}", limit.get());
+            let rows = self.inner.records_with(entry, None, limit)?;
+            let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+            let kept = answers
+                .iter()
+                .find(|(asked, _)| *asked == query)
+                .and_then(|(_, answer)| answer.downcast_ref::<Vec<Versioned>>());
+            let Some(kept) = kept else {
+                answers.push((query, Box::new(rows.clone())));
+                return Ok(rows);
+            };
+            if self.fault == Fault::WithKeepsItsFirstPage {
+                return Ok(kept.clone());
+            }
+            let held = |key: Key| rows.iter().any(|row| row.record().key() == key);
+            let left = kept.iter().any(|row| !held(row.record().key()));
+            Ok(rows.iter().skip(usize::from(left)).cloned().collect())
         }
 
         fn ignores_after(&self, limit: PageLimit) -> bool {
@@ -6603,6 +6642,11 @@ mod tests {
             match (self.fault, after) {
                 (Fault::StoppedLosesTheNewReads, _) => return Ok(Vec::new()),
                 (Fault::WithDropsLandedEntries, _) if landed => return Ok(Vec::new()),
+                (Fault::WithKeepsItsFirstPage | Fault::WithHidesARowBesideALeave, None)
+                    if !landed =>
+                {
+                    return self.first_page(entry, limit);
+                }
                 (Fault::WithCapsATimeEntryAtOnePage, _)
                     if matches!(
                         entry,
@@ -7350,6 +7394,18 @@ mod tests {
     #[should_panic(expected = "a refused commit changes no indexed read")]
     fn the_second_suite_catches_a_refused_put_that_keeps_its_index_entry() {
         run_faulty(Fault::WithKeepsARefusedEntry);
+    }
+
+    #[test]
+    #[should_panic(expected = "a record leaves the read in the commit that changes its entry")]
+    fn the_second_suite_catches_a_first_page_kept_across_another_handles_commit() {
+        run_faulty(Fault::WithKeepsItsFirstPage);
+    }
+
+    #[test]
+    #[should_panic(expected = "the other records stay in the read when one leaves")]
+    fn the_second_suite_catches_a_row_hidden_while_another_is_out_of_its_entry() {
+        run_faulty(Fault::WithHidesARowBesideALeave);
     }
 
     #[test]
