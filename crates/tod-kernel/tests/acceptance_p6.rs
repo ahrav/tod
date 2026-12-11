@@ -592,6 +592,42 @@ mod acceptance {
                 }
             }
 
+            let plain = put_task(&rig, rig.scope, home);
+            let clean = |after: &str| {
+                assert_eq!(facts(&rig, plain), (false, false), "{run}: after {after}");
+            };
+            let lease = rig.kernel.claim(plain).unwrap();
+            clean("a claim");
+            let sent = expected_id(home, plain, "plain");
+            let requested = rig.kernel.request_effect(&lease, comment("plain", b"z"));
+            assert_eq!(requested, Ok(sent), "{run}");
+            clean("an intent");
+            let delivered = rig.kernel.dispatch(&lease, sent);
+            assert_eq!(delivered, Ok(OperationState::Confirmed), "{run}");
+            clean("a send");
+            let wake = rig.correlation();
+            let park = Step::new(
+                vec![],
+                vec![wait_on(wake, START + 50)],
+                vec![],
+                StepEnd::Park,
+            );
+            assert_eq!(rig.kernel.commit_step(&lease, park), Ok(()), "{run}");
+            clean("a park");
+            let done =
+                rig.take_in(arrival(&format!("plain-{}", rig.draw())).with_correlation_id(wake));
+            assert_eq!(rig.kernel.bind(done), Ok(Some(plain)), "{run}");
+            clean("the bind of its completion");
+            let settled = rig.kernel.settle_wait(wake, Settlement::Completion(done));
+            assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
+            assert_eq!(rig.task(plain).0.state, TaskState::Pending, "{run}");
+            clean("the wake");
+            let lease = rig.kernel.claim(plain).unwrap();
+            let finish = Step::new(vec![done], vec![], vec![], StepEnd::Finish);
+            assert_eq!(rig.kernel.commit_step(&lease, finish), Ok(()), "{run}");
+            assert_eq!(rig.task(plain).0.state, TaskState::Done, "{run}");
+            clean("a finish that lists its handled completion");
+
             let unguarded = put_task(&rig, rig.scope, home);
             let hooked = Hooked::over(rig.worker_store());
             let reader = kernel_on(&rig, hooked.clone());
@@ -1457,7 +1493,18 @@ mod acceptance {
                     .push((*verb.lock().unwrap(), kinds.collect()));
             });
             let applied = hooked.records().commits();
-            let answers = every_verb(&rig, task, &mut |verb| *current.lock().unwrap() = verb);
+            let mut held_before: Vec<(&'static str, (bool, bool))> = vec![];
+            let answers = every_verb(&rig, task, &mut |verb| {
+                *current.lock().unwrap() = verb;
+                held_before.push((verb, facts(&rig, task)));
+            });
+            let read_at = held_before.iter().position(|(verb, _)| *verb == "read");
+            let read_at = read_at.expect("the sweep reads its event");
+            for (at, (verb, held)) in held_before.iter().enumerate() {
+                let owed = (at > read_at, false);
+                assert_eq!(*held, owed, "{run}: the facts before {verb}, call {at}");
+            }
+            assert_eq!(facts(&rig, task), (true, false), "{run}: after the sweep");
             let commits = commits.lock().unwrap().clone();
             assert_eq!(
                 hooked.records().commits() - applied,
@@ -1592,6 +1639,11 @@ mod acceptance {
                     assert_refused(observer, caller, scripted, READ, call);
                     let call = || rig.kernel.read(marked, &key);
                     assert_refused(observer, caller, scripted, READ, call);
+                    if home != rig.scope {
+                        let above = put_task(&rig, rig.scope, CompartmentId::of(rig.scope));
+                        let call = || rig.kernel.read(above, &key);
+                        assert_refused(observer, caller, scripted, READ, call);
+                    }
                 }
                 let served = rig.kernel.read(task, &Key::Claim(twin));
                 let stored = rig.row(&Key::Claim(twin)).into_record();
@@ -1759,6 +1811,15 @@ mod acceptance {
             let registered = rig.correlation();
             let early = take(&mirror, registered, None);
             let completion = take(&neighbor, registered, None);
+            for unregistered in [early, completion] {
+                let (before, commits) = (snapshot(observer), caller.commits());
+                assert_eq!(rig.kernel.bind(unregistered), Ok(None), "{run}");
+                assert_eq!(
+                    (snapshot(observer), caller.commits()),
+                    (before, commits),
+                    "{run}: a completion with no registered wait stays unbound"
+                );
+            }
             assert!(Key::Event(early) < Key::Event(completion), "{run}");
             let arrived = rig.event(completion);
             assert_eq!(
@@ -1869,6 +1930,30 @@ mod acceptance {
                 .settle_wait(behind_id, Settlement::Completion(late));
             let settled = SettleOutcome::AlreadySettled(WaitState::Completed);
             assert_eq!(again, Ok(settled), "{run}");
+
+            let distant = rig.correlation();
+            let state = rig
+                .kernel
+                .register_wait(&lodger, wait_on(distant, START + 1_000_000));
+            assert_eq!(state, Ok(WaitState::Open), "{run}");
+            let arrived = take(&mirror, distant, None);
+            let settled = rig
+                .kernel
+                .settle_wait(distant, Settlement::Completion(arrived));
+            assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
+            assert!(
+                observer.now().unwrap() < rig.wait(distant).deadline,
+                "{run}: the settled wait's deadline lies ahead"
+            );
+            let (before, commits) = (snapshot(observer), caller.commits());
+            let timed = rig.kernel.settle_wait(distant, Settlement::Timeout);
+            let settled = SettleOutcome::AlreadySettled(WaitState::Completed);
+            assert_eq!(timed, Ok(settled), "{run}");
+            assert_eq!(
+                (snapshot(observer), caller.commits()),
+                (before, commits),
+                "{run}"
+            );
         }
     }
 }
