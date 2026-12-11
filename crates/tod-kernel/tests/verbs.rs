@@ -710,7 +710,7 @@ fn an_unreached_destination_keeps_the_mark_and_a_refusal_stores_failed() {
 
 /// A store handle over the rig's records that runs a queued hook before each commit and each scan, last first,
 /// and before or after the first `get` of a named key, so a peer's write lands between a verb's reads and its
-/// commit. It logs the key of each `get`.
+/// commit. It logs the key of each `get` and the result of each commit attempt.
 struct Hooked {
     inner: tod_core::ports::record_store::InMemoryRecordStore,
     before_commit: Mutex<Vec<Hook>>,
@@ -718,6 +718,7 @@ struct Hooked {
     after_get: Mutex<Vec<(Key, Hook)>>,
     before_scan: Mutex<Vec<Hook>>,
     gets: Mutex<Vec<Key>>,
+    commits: Mutex<Vec<Result<(), CommitError>>>,
 }
 
 impl Hooked {
@@ -729,6 +730,7 @@ impl Hooked {
             after_get: Mutex::new(vec![]),
             before_scan: Mutex::new(vec![]),
             gets: Mutex::new(vec![]),
+            commits: Mutex::new(vec![]),
         })
     }
 
@@ -754,6 +756,11 @@ impl Hooked {
             .iter()
             .filter(|read| *read == key)
             .count()
+    }
+
+    /// The result of each commit attempt through this handle, applied or refused, in order.
+    fn commit_attempts(&self) -> Vec<Result<(), CommitError>> {
+        locked(&self.commits).clone()
     }
 }
 
@@ -794,7 +801,9 @@ impl RecordStore for Hooked {
         if let Some(hook) = hook {
             hook();
         }
-        self.inner.commit(transaction)
+        let result = self.inner.commit(transaction);
+        locked(&self.commits).push(result.clone());
+        result
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
@@ -2880,6 +2889,18 @@ fn a_step_keeps_the_last_wording_of_each_action_and_no_superseded_payload() {
         .scan(RecordKind::Operation)
         .unwrap();
     assert_eq!(stored.len(), 2, "one intent for each action");
+    let intent = OperationId::derive(
+        CompartmentId::of(rig.scope),
+        lease.task,
+        Serves::Goal,
+        &EffectKind::new("comment").unwrap(),
+        &tracker(),
+    );
+    assert_eq!(
+        rig.operation(intent).payload_hash,
+        ContentHash::of(&last),
+        "the step stores the last wording"
+    );
     let blobs = rig.ports.ports().blob_store;
     let compartment = CompartmentId::of(rig.scope);
     assert_eq!(blobs.get(compartment, &ContentHash::of(&first)), Ok(None));
@@ -2982,15 +3003,15 @@ fn reads_that_keep_changing_under_a_read_or_a_health_check_end_in_contended() {
         };
         store.after_get(key.clone(), peer_put(&rig, Record::SourceCursor(cursor)));
     }
-    let before = rig.ports.record_store().commits();
+    let before = store.commit_attempts();
     assert_eq!(
         kernel.intake_health(&rig.source),
         Err(KernelError::Contended)
     );
     assert_eq!(
-        rig.ports.record_store().commits(),
+        store.commit_attempts(),
         before,
-        "health itself commits nothing"
+        "health itself commits nothing, applied or refused"
     );
 }
 
