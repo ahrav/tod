@@ -52,7 +52,10 @@
 //! only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a commentlint: allow(JUDGE)
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers. commentlint: allow(JUDGE)
 //! A connection of another program that writes or checkpoints a compartment's file is outside the store's commentlint: allow(JUDGE)
-//! page cap, and its owner keeps the file at or under the length bound of the error section below. commentlint: allow(JUDGE)
+//! page cap, and its owner keeps the file's length and its log's committed size, each rounded up to a commentlint: allow(JUDGE)
+//! whole page, at or under the length bound of the error section below: a store connection takes the commentlint: allow(JUDGE)
+//! file's size in whole pages from the log's last commit, or from the file's length where the log is commentlint: allow(JUDGE)
+//! empty, commits that size at its next write and truncates the file to it at a checkpoint. commentlint: allow(JUDGE)
 //! Under [`Durability::NoSync`], an acknowledged put survives a process kill and can be lost to an
 //! operating system crash or a power loss.
 //!

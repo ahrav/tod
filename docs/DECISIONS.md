@@ -2818,9 +2818,16 @@ fills a compartment through an adopted connection with a chunk of 64 KiB until a
 finds the file's length equal to its pages, and then a lazy open and an `adopt` each read every acknowledged
 payload; `chunked_connections_in_turn_keep_the_file_under_the_bound` fills it through a chunk of 40 KiB and
 then one of 64 KiB; `a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits` shows the refused
-put's answer. A connection of another program that writes or checkpoints a compartment's file is outside the
-store's cap, and its owner keeps the file at or under the bound; the crate's documentation and `adopt` state
-this duty.
+put's answer.
+
+A connection of another program that writes or checkpoints a compartment's file is outside the store's cap.
+Its owner keeps the file's length and its log's committed size, each rounded up to a whole page, at or under
+the bound; the crate's documentation and `adopt` state this duty (the seventh delta round's C4). A store
+connection takes the file's size in whole pages from the log's last commit, or from the file's length rounded
+up to a page where the log is empty, commits that size at its next write and truncates the file to it at a
+checkpoint, so a file that another program leaves with a length or a committed size whose whole pages pass the
+bound would leave a store checkpoint past it. With the chunk size cleared a store checkpoint rounds only to a
+whole page, so the duty in whole pages is enough, and a file within it holds no more pages than the cap.
 
 ### Two named limits of the owner-only modes
 
