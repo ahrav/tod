@@ -2415,6 +2415,17 @@ run as root before this change. `from_connection` still judges the access of the
 row's adoption half hands over a connection opened with the read-only flag and expects the refusal at "check
 that the connection writes".
 
+### The store files' modes stay the caller's for the span of `open`
+
+This entry extends "`open` refuses a main file without the owner's write bit for every process", by the delta
+step on pull request 45 (finding C13 of the review round that read that change).
+
+For the span of the call the caller keeps the store directory, its entries and the mode of each of the store's
+files as they stand: a mode that changes inside the call to one the checks refuse can be missed by that call,
+and the next `open` refuses it. `open` reads each mode by name before the engine opens the file, and a change
+of mode keeps the directory entry, so it passes the check; for a privileged process the engine then opens a
+main file made 0400 writable in that one call, and its log and index take the 0400 mode.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
