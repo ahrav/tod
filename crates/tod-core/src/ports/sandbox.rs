@@ -144,6 +144,8 @@ pub struct Submission {
 pub struct InMemorySandbox {
     compute: Arc<InMemoryCompute>,
     state: Mutex<SandboxState>,
+    #[cfg(test)]
+    release_before_lock: Option<Instance>,
 }
 
 /// Formats no field, so a formatter runs while the adapter holds no lock.
@@ -228,9 +230,7 @@ const TOOL_RESULT: &str = "tool-result";
 
 #[track_caller]
 fn unheld(job: CorrelationId) -> ! {
-    panic!(
-        "the sandbox holds the job {job:?}: an accepted submit names it and its instance is live"
-    )
+    panic!("the sandbox does not hold job {job:?}: no submit was accepted or its instance ended")
 }
 
 impl InMemorySandbox {
@@ -240,10 +240,16 @@ impl InMemorySandbox {
         Self {
             compute,
             state: Mutex::new(SandboxState::default()),
+            #[cfg(test)]
+            release_before_lock: None,
         }
     }
 
     fn state(&self) -> MutexGuard<'_, SandboxState> {
+        #[cfg(test)]
+        if let Some(instance) = self.release_before_lock {
+            super::compute::Compute::release(&*self.compute, instance).expect("release answers");
+        }
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -445,10 +451,10 @@ const fn handle_of(kind: ResourceKind, job: CorrelationId, instance: Instance) -
 /// The recovery suite panics at the first broken rule. `instance` is a live instance, `end` ends it and `reach`
 /// takes the authority out of reach (`false`) and back (`true`). The caller's precondition: the authority is
 /// reached at the start, only `reach` and `end` change its reach or the instance's liveness during the call, and
-/// no earlier submit to this adapter value accepted an id minted from `run`, on any instance, no other caller
-/// submits under those ids, and no fault is armed at the start or during the call. It mints its ids from `run`
-/// as `conformance` does. Each kind must keep its declared recovery once the sandbox holds a job, while the
-/// authority is out of reach and after the instance ended. The suite probes the job, the workspace and the
+/// the ids minted from `run` are fresh across all instances of this adapter value and reserved for the suite.
+/// The caller keeps fault injection disarmed throughout the call. Each kind keeps its first declared recovery
+/// across submissions, loss and restoration of reach, and the end of the instance. Retrying a fresh id after
+/// an unavailable submit must accept a new job on the live instance. The suite probes the job, workspace and
 /// cache of the instance and a job with no accepted submit while the instance is live, while the authority is
 /// out of reach and after it is back; after the instance ended it probes the job, the workspace and the cache
 /// reached, out of reach and reached again. On a normal return it leaves the authority reached and the instance
@@ -460,7 +466,7 @@ pub fn conformance_recovery(
     reach: &dyn Fn(bool),
     run: u64,
 ) {
-    let [a, b, c] = [1, 2, 3].map(|draw| {
+    let [a, b, c, d] = [1, 2, 3, 4].map(|draw| {
         CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
             .expect("time 0 lies inside the id range")
     });
@@ -481,20 +487,18 @@ pub fn conformance_recovery(
     let probe = |handle| sandbox.probe(handle);
     let v1: &[u8] = &[COMMAND_V1];
 
-    for kind in ResourceKind::ALL {
+    let recoveries = || ResourceKind::ALL.map(|kind| sandbox.recovery(kind));
+    let declared = ResourceKind::ALL.map(|kind| {
+        let first = sandbox.recovery(kind);
         assert_eq!(
             sandbox.recovery(kind),
-            sandbox.recovery(kind),
+            first,
             "recovery answers the same value on every call"
         );
-    }
-    assert_eq!(
-        sandbox.recovery(ResourceKind::Job),
-        Recovery::Reattach,
-        "a job reattaches"
-    );
-    let recoveries = || ResourceKind::ALL.map(|kind| sandbox.recovery(kind));
-    let declared = recoveries();
+        first
+    });
+    let [job_recovery, _, _] = declared;
+    assert_eq!(job_recovery, Recovery::Reattach, "a job reattaches");
 
     assert_eq!(
         sandbox.probe(ResourceHandle::Job(a)),
@@ -561,13 +565,20 @@ pub fn conformance_recovery(
         Err(PortErrorKind::Unavailable),
         "a log read while the authority is out of reach is unavailable"
     );
-    assert_eq!(
-        error_kind(sandbox.submit(instance, c, v1)),
-        Err(PortErrorKind::Unavailable),
-        "a submit while the authority is out of reach is unavailable"
-    );
+    for id in [c, d] {
+        assert_eq!(
+            error_kind(sandbox.submit(instance, id, v1)),
+            Err(PortErrorKind::Unavailable),
+            "a submit while the authority is out of reach is unavailable"
+        );
+    }
 
     reach(true);
+    assert_eq!(
+        recoveries(),
+        declared,
+        "a kind declares the same recovery once the authority is back"
+    );
     assert_eq!(
         four.map(probe),
         live,
@@ -577,6 +588,11 @@ pub fn conformance_recovery(
         probe(ResourceHandle::Job(c)),
         Presence::Gone,
         "an unavailable submit accepted nothing"
+    );
+    assert_eq!(
+        error_kind(sandbox.submit(instance, d, v1)),
+        Ok(Submitted::New),
+        "an unavailable submit leaves its id free for a live retry"
     );
     assert_eq!(
         error_kind(sandbox.log(a, 0, 0)),
@@ -613,11 +629,21 @@ pub fn conformance_recovery(
 
     reach(false);
     assert_eq!(
+        recoveries(),
+        declared,
+        "a kind declares the same recovery while the ended instance is out of reach"
+    );
+    assert_eq!(
         three.map(probe),
         [Presence::Unknown; 3],
         "a handle that read gone reads unknown while the authority is out of reach"
     );
     reach(true);
+    assert_eq!(
+        recoveries(),
+        declared,
+        "a kind declares the same recovery once the ended instance is reachable again"
+    );
     assert_eq!(
         three.map(probe),
         [Presence::Gone; 3],
@@ -628,7 +654,7 @@ pub fn conformance_recovery(
 #[cfg(test)]
 mod tests {
     use std::panic::{self, AssertUnwindSafe};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
     use super::{
@@ -686,35 +712,16 @@ mod tests {
     }
 
     #[test]
-    fn a_submit_waiting_on_the_lock_reads_liveness_after_a_release() {
-        for yields in [0, 1, 10, 100, 1_000, 10_000, 10_000, 10_000] {
-            let (compute, sandbox, instance) = provisioned();
-            let id = job(1);
-            let started = AtomicBool::new(false);
-            let answer = std::thread::scope(|scope| {
-                let guard = sandbox.state();
-                let submit = scope.spawn(|| {
-                    started.store(true, Ordering::SeqCst);
-                    sandbox
-                        .submit(instance, id, &[COMMAND_V1])
-                        .map_err(|error| error.kind())
-                });
-                while !started.load(Ordering::SeqCst) {
-                    std::thread::yield_now();
-                }
-                for _ in 0..yields {
-                    std::thread::yield_now();
-                }
-                assert_eq!(compute.release(instance), Ok(()), "release answers");
-                drop(guard);
-                submit.join().expect("the submit returns")
-            });
-            assert_eq!(
-                answer,
-                Err(PortErrorKind::Refused),
-                "a submit that takes the lock after a release reads the instance ended, after {yields} yields"
-            );
-        }
+    fn submit_reads_liveness_after_acquiring_the_lock() {
+        let (_compute, mut sandbox, instance) = provisioned();
+        sandbox.release_before_lock = Some(instance);
+        assert_eq!(
+            sandbox
+                .submit(instance, job(1), &[COMMAND_V1])
+                .map_err(|error| error.kind()),
+            Err(PortErrorKind::Refused),
+            "the instance ended before submit acquired the sandbox lock"
+        );
     }
 
     /// The port's four methods, in the order of `Flipped::counts`.
@@ -744,6 +751,9 @@ mod tests {
         GoneWhenSevered,
         /// A command with this byte 0, or an empty command for `None`, runs as a version 1 command.
         Accepts(Option<u8>),
+        WorkspaceChangesAfterTwoReads,
+        WorkspaceChangesOnConsecutiveRead,
+        WorkspaceChangesWhileRestoredAndLive,
     }
 
     /// An in-memory sandbox that counts its calls by method, answers one of them wrongly and has one standing
@@ -754,6 +764,8 @@ mod tests {
         flaw: Option<Flaw>,
         counts: Mutex<[usize; 4]>,
         probed: Mutex<Vec<ResourceKind>>,
+        workspace_reads: AtomicUsize,
+        restored: AtomicBool,
     }
 
     impl Flipped {
@@ -764,6 +776,8 @@ mod tests {
                 flaw: None,
                 counts: Mutex::default(),
                 probed: Mutex::default(),
+                workspace_reads: AtomicUsize::default(),
+                restored: AtomicBool::default(),
             }
         }
 
@@ -841,13 +855,34 @@ mod tests {
         )]
         fn recovery(&self, kind: ResourceKind) -> Recovery {
             let answer = self.inner.recovery(kind);
+            let flip = self.turn(Method::Recovery);
+            let workspace = kind == ResourceKind::Workspace;
+            let changed = match self.flaw {
+                Some(Flaw::WorkspaceChangesAfterTwoReads) => {
+                    workspace && self.workspace_reads.fetch_add(1, Ordering::Relaxed) < 2
+                }
+                Some(Flaw::WorkspaceChangesOnConsecutiveRead) => {
+                    self.workspace_reads
+                        .swap(usize::from(workspace), Ordering::Relaxed)
+                        == 1
+                        && workspace
+                }
+                Some(Flaw::WorkspaceChangesWhileRestoredAndLive) => {
+                    workspace
+                        && self.restored.load(Ordering::Relaxed)
+                        && !self.inner.compute.live().is_empty()
+                }
+                _ => false,
+            };
+            if changed {
+                return Recovery::Recompute;
+            }
             let others = match answer {
                 Recovery::Reattach => [Recovery::Rebuild, Recovery::Recompute],
                 Recovery::Rebuild => [Recovery::Recompute, Recovery::Reattach],
                 Recovery::Recompute => [Recovery::Reattach, Recovery::Rebuild],
             };
-            self.turn(Method::Recovery)
-                .map_or(answer, |variant| others[variant])
+            flip.map_or(answer, |variant| others[variant])
         }
 
         #[deny(
@@ -883,6 +918,7 @@ mod tests {
         };
         let end = |ended| assert_eq!(compute.release(ended), Ok(()), "release answers");
         let reach = |reached| {
+            sandbox.restored.store(reached, Ordering::Relaxed);
             if reached {
                 sandbox.inner.restore();
             } else {
@@ -903,8 +939,8 @@ mod tests {
         let (calls, probed) = recovery_run(None, None);
         assert_eq!(
             calls,
-            [7, 5, 19, 24],
-            "the suite's seven steps make 7 submits, 5 log reads, 19 recovery reads and 24 probes"
+            [9, 5, 24, 24],
+            "the suite's seven steps make 9 submits, 5 log reads, 24 recovery reads and 24 probes"
         );
         let probes_of = |kind| probed.iter().filter(|&&probed| probed == kind).count();
         assert_eq!(
@@ -938,6 +974,30 @@ mod tests {
             .downcast_ref::<String>()
             .expect("the suite panics with a message")
             .clone()
+    }
+
+    #[test]
+    fn recovery_changes_on_a_consecutive_workspace_read() {
+        let message = broken_rule(Flaw::WorkspaceChangesOnConsecutiveRead);
+        assert!(
+            message.contains("recovery answers the same value on every call"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn recovery_changes_after_two_equal_workspace_reads() {
+        let message = broken_rule(Flaw::WorkspaceChangesAfterTwoReads);
+        assert!(
+            message.contains("once the sandbox holds a job"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn recovery_changes_only_while_restored_and_live() {
+        let message = broken_rule(Flaw::WorkspaceChangesWhileRestoredAndLive);
+        assert!(message.contains("once the authority is back"), "{message}");
     }
 
     #[test]

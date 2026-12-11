@@ -1165,15 +1165,16 @@ refusal of an ended or never-issued instance and of a byte 0 of another version 
 byte, each leaving the id free; a severed log read and submit that a reached authority would refuse; and log
 reads at nonzero offsets of known output. A pass of the two suites does not establish these rules for another
 adapter. They move into the shared suite with the first real sandbox adapter, beside the rules that need the
-in-memory controls. One rule joined the seven steps after a planted defect passed both suites and the case: a
-kind keeps its declared recovery, so `conformance_recovery` reads the recoveries of `ResourceKind::ALL` again
-once it holds a job, while the authority is out of reach and after the instance ended, and compares each read
-with the first. The three reads use the trait alone and leave every other step as the ticket has it.
+in-memory controls. The suite checks each kind's recovery against its first declaration on a second read,
+after a job is accepted, and after each change in reach or instance liveness. A second fresh id in the outage
+step lets the suite retry on the live instance after restore without consuming the id used to test refusal
+after the instance ends.
 
 Each suite function has fault controls in its port file's unit tests, as the record store's suites have. A
 wrapper over the in-memory adapter counts the suite's calls by method and gives one call a wrong answer. The
-control runs the suite once for each call and each wrong answer and expects a panic every time, so an answer the
-suite stops judging fails a test. It also pins what a clean run calls: 7 submits, 5 log reads, 19 recovery reads
+control sweeps each call with the wrong answers listed for that method and expects a panic every time. A
+separate compute case makes the first release report success while leaving the instance live. The tests
+also pin what a clean run calls: 9 submits, 5 log reads, 24 recovery reads
 and 24 probes (12 of a job, 6 of the workspace, 6 of the cache) for `conformance_recovery`, and 5 provisions (three
 for the first owner, then two for the second), 24 `held` reads and 6 releases for the compute suite, so a step
 left out fails a test too. The submit suite's control pins no count, since unit U1 changes the shared helper
@@ -1196,10 +1197,11 @@ after which the next `provision` starts its instance and answers `OutcomeUnknown
 that call consumes the arm and answers `Refused`, as an unarmed call does. The compute suite checks `held` of
 both owners after every provision and release, and first asserts that neither owner holds an instance. Its
 caller reserves both owners to the suite until the call returns and runs it on a backend that serves no workload
-a wrong handle could name, since the cleanup releases every handle the adapter returned. An instance leaves the
-suite's list once `release` answers `Ok(())`, so a release that fails or unwinds leaves it for the cleanup, and
-after `OutcomeUnknown` the suite reads `held` of the owner once and takes each listed instance into the cleanup
-before it reports the failed provision.
+a wrong handle could name, since the cleanup releases every handle the adapter returned. The suite keeps an
+instance in its cleanup list until `release` succeeds and both owners' `held` reads confirm the expected sets.
+If a backend reports success without ending the instance, cleanup attempts the release again. After an
+`OutcomeUnknown` provision the suite reads `held` of the owner once and takes each listed instance into the
+cleanup before it reports the failed provision.
 
 The sandbox's added rules:
 
@@ -1224,11 +1226,10 @@ The sandbox's added rules:
   (`submit`, `log`, `probe`, `append` and `finish`) take the sandbox's lock first and the compute adapter's
   second, and the compute adapter never takes the sandbox's lock, so those acquisitions form no cycle. Both
   adapters format no field in `Debug`, so a caller's formatter runs while neither holds a lock; code that a caller
-  runs under its own locks stays outside this order. A unit test holds the sandbox's lock while an instance is
-  released and shows that a submit waiting on the lock answers `Refused`. It fails on the old order only where
-  the waiting submit read the live set before the release, so it runs eight rounds and gives the submit a rising
-  count of yields, from 0 to 10,000, before each release; on the order under the lock every round passes under
-  any schedule.
+  runs under its own locks stays outside this order. A unit test releases the instance immediately before
+  `submit` acquires the sandbox lock. A liveness read before that boundary sees the instance live and admits
+  the job; a read under the lock sees the release and refuses it. The test needs no thread scheduling, and
+  the release hook is compiled only for unit tests.
 - `log(job, from, max)` returns at most `max` bytes from offset `from` and `next`, the offset after the last
   byte returned: `Unavailable` out of reach, `Refused` for a job the sandbox does not hold (no accepted submit,
   or its instance ended) and for a `from` past the end, even with a `max` of 0, and no bytes with `next ==
@@ -1258,8 +1259,8 @@ The sandbox's added rules:
   `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]`. On the pinned
   toolchain both lints fail the gate's clippy run on a wildcard arm that stands for one variant and on one that
   stands for two.
-- `conformance_recovery(sandbox, instance, end, reach, run)` checks the declared recoveries, at its start and
-  again in its live, severed and ended steps, and probes one handle of each kind, built from `ResourceKind::ALL` by an exhaustive match, and a job with no accepted submit
+- `conformance_recovery(sandbox, instance, end, reach, run)` checks the declared recoveries throughout the
+  seven steps as described above. It probes one handle of each kind, built from `ResourceKind::ALL` by an exhaustive match, and a job with no accepted submit
   while the instance is live, while the authority is out of reach and after it is back; after `end` ended the
   instance it probes the job, the workspace and the cache reached, out of reach and reached again. Its caller
   passes a reached authority; only `reach` and `end` change the reach or the instance during the call; no
@@ -1267,6 +1268,15 @@ The sandbox's added rules:
   and no fault is armed. On a normal return it leaves the authority reached and the instance ended; a broken
   rule panics where it stands. `conformance` holds the same conditions on ids and faults, with the authority
   reached and the instance live for the whole call.
+
+### A probe before the first provision
+
+This clarifies "The sandbox runs jobs on compute instances and declares recovery". For a never-issued handle,
+Tod follows #77's probe table. It supersedes the sentence in that ticket limiting `Gone` to `Live` transitions
+to jobs. A caller can construct `Instance::new(1)` before the first provision. Its workspace and cache are
+absent then and live after provision, even without a job. Treating the first `Gone` as permanent would make a
+later probe contradict the backend's live set. A handle of an issued instance that ended never reads `Live`
+again because the backend never reuses it. A probe still returns `Unknown` while the authority is out of reach.
 
 ### The wiring is three types
 

@@ -183,7 +183,7 @@ impl Held<'_> {
             "two live instances have distinct handles, and a new instance takes no ended instance's handle"
         );
         self.issued.push(instance);
-        self.check_held();
+        self.check_held(None);
         instance
     }
 
@@ -204,22 +204,21 @@ impl Held<'_> {
         }
     }
 
-    /// If `self.compute.release(instance)` returns `Err` or unwinds, the suite retains the instance in `self.live`.
     #[track_caller]
     fn release(&mut self, instance: Instance) {
         assert_eq!(self.compute.release(instance), Ok(()), "release answers");
+        self.check_held(Some(instance));
         self.live.retain(|&(_, held)| held != instance);
-        self.check_held();
     }
 
-    /// `held` of each owner equals the instances the suite holds for it, each with `until`, in handle order.
+    /// A just-released handle stays in cleanup until both owners' lists match the expected sets without it.
     #[track_caller]
-    fn check_held(&self) {
+    fn check_held(&self, released: Option<Instance>) {
         for owner in self.owners {
             let mut expected: Vec<LiveInstance> = self
                 .live
                 .iter()
-                .filter(|&&(holder, _)| holder == owner)
+                .filter(|&&(holder, instance)| holder == owner && Some(instance) != released)
                 .map(|&(_, instance)| LiveInstance {
                     instance,
                     until: self.until,
@@ -284,7 +283,7 @@ pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp)
         Ok(()),
         "releasing an instance that has ended answers Ok"
     );
-    held.check_held();
+    held.check_held(None);
     let third = held.provision(owners[0]);
     held.release(second);
     let fourth = held.provision(owners[1]);
@@ -673,15 +672,11 @@ mod tests {
         variant: usize,
     }
 
-    /// An in-memory backend that counts its calls by method, keeps the owner of each provision and answers one
-    /// call wrongly. The wrapped adapter runs every call, so its live set is that of a sound backend. With
-    /// `keeps_released` a release answers `Ok(())` and leaves the instance live, the second falsifier of
-    /// P5-RECOVERY.
+    /// Release variant 1 returns `Ok(())` and leaves the instance live.
     #[derive(Default)]
     struct Flipped {
         inner: InMemoryCompute,
         flip: Option<Flip>,
-        keeps_released: bool,
         counts: Mutex<[usize; 3]>,
         provisioned_for: Mutex<Vec<TaskId>>,
     }
@@ -742,7 +737,7 @@ mod tests {
 
         fn release(&self, instance: Instance) -> Result<(), PortError> {
             let flip = self.turn(Method::Release);
-            if self.keeps_released {
+            if flip == Some(1) {
                 return Ok(());
             }
             self.inner.release(instance)?;
@@ -757,10 +752,9 @@ mod tests {
     }
 
     /// Runs the suite over a fresh backend and returns its calls by method and the owner of each provision.
-    fn flipped_run(flip: Option<Flip>, keeps_released: bool) -> ([usize; 3], Vec<TaskId>) {
+    fn flipped_run(flip: Option<Flip>) -> ([usize; 3], Vec<TaskId>) {
         let compute = Flipped {
             flip,
-            keeps_released,
             ..Flipped::default()
         };
         conformance(&compute, owners(), Timestamp::from_millis(60_000));
@@ -778,7 +772,7 @@ mod tests {
 
     #[test]
     fn the_compute_suite_judges_every_answer_it_reads() {
-        let (calls, provisioned_for) = flipped_run(None, false);
+        let (calls, provisioned_for) = flipped_run(None);
         assert_eq!(
             calls,
             [5, 24, 6],
@@ -803,7 +797,7 @@ mod tests {
                         index,
                         variant,
                     };
-                    let run = panic::catch_unwind(|| flipped_run(Some(flip), false));
+                    let run = panic::catch_unwind(|| flipped_run(Some(flip)));
                     assert!(
                         run.is_err(),
                         "the suite fails a backend that gives one wrong answer: {flip:?}"
@@ -815,8 +809,18 @@ mod tests {
 
     #[test]
     fn the_compute_suite_fails_a_released_instance_in_held() {
-        let caught = panic::catch_unwind(|| flipped_run(None, true))
-            .expect_err("the suite fails the backend");
+        let compute = Flipped {
+            flip: Some(Flip {
+                method: Method::Release,
+                index: 0,
+                variant: 1,
+            }),
+            ..Flipped::default()
+        };
+        let caught = panic::catch_unwind(|| {
+            conformance(&compute, owners(), Timestamp::from_millis(60_000));
+        })
+        .expect_err("the suite fails the backend");
         let text = message(caught.as_ref());
         assert!(
             text.contains(
@@ -824,5 +828,6 @@ mod tests {
             ),
             "the first held read after a release reports the released instance: {text}"
         );
+        assert_eq!(compute.inner.live(), [], "cleanup leaves no instance live");
     }
 }

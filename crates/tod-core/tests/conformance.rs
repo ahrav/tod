@@ -2345,26 +2345,26 @@ mod conformance {
         }
 
         #[test]
-        #[should_panic(expected = "the sandbox holds the job")]
+        #[should_panic(expected = "the sandbox does not hold job")]
         fn append_to_a_job_never_submitted_panics() {
             InMemorySandbox::new(Arc::new(InMemoryCompute::default())).append(job(1), b"a");
         }
 
         #[test]
-        #[should_panic(expected = "the sandbox holds the job")]
+        #[should_panic(expected = "the sandbox does not hold job")]
         fn append_to_a_job_of_an_ended_instance_panics() {
             ended_job().append(job(1), b"a");
         }
 
         #[test]
-        #[should_panic(expected = "the sandbox holds the job")]
+        #[should_panic(expected = "the sandbox does not hold job")]
         fn finish_of_a_job_never_submitted_panics() {
             let _arrival =
                 InMemorySandbox::new(Arc::new(InMemoryCompute::default())).finish(job(1), b"r");
         }
 
         #[test]
-        #[should_panic(expected = "the sandbox holds the job")]
+        #[should_panic(expected = "the sandbox does not hold job")]
         fn finish_of_a_job_of_an_ended_instance_panics() {
             let _arrival = ended_job().finish(job(1), b"r");
         }
