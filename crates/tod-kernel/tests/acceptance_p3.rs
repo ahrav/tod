@@ -8,9 +8,9 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CompartmentId, CorrelationId, EffectKind, EventId, EventStatus, FencingToken, Key, OperationId,
-    OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState, Timestamp, WaitState,
-    WorkerId,
+    CompartmentId, CorrelationId, EffectKind, EventId, EventStatus, FencingToken, GoalVersion, Key,
+    OperationId, OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState, Timestamp,
+    WaitState, WorkerId,
 };
 use tod_core::verbs::{
     DueWait, EffectRequest, LEASE_TERM_MS, Lease, SettleOutcome, Settlement, Step, StepEnd,
@@ -173,15 +173,16 @@ fn scope_of(rig: &Rig, scope: ScopeId) -> Scope {
 
 const CANCEL: &str = "acceptance::p3::cancel_reaches_task_tree";
 
-/// `members` holds every task of the subtree under `root`, and `waits` every wait of those tasks with its task.
+/// `rows` holds every task of the subtree under `root` as stored before the cancel, and `waits` every wait of
+/// those tasks with its task.
 struct Tree {
     rig: Rig,
     root: TaskId,
     done: TaskId,
-    members: Vec<TaskId>,
     waits: Vec<(CorrelationId, TaskId)>,
     settled: CorrelationId,
     bystanders: Vec<Key>,
+    rows: Vec<(Task, u64)>,
 }
 
 fn kept(tree: &Tree) -> (Vec<Versioned>, Vec<Versioned>) {
@@ -363,8 +364,9 @@ fn tree_of(seed: u64) -> Tree {
         Key::Wait(theirs),
         Key::Operation(intent),
     ];
+    let rows = nodes.iter().map(|&(id, _)| rig.task(id)).collect();
     Tree {
-        members: nodes.into_iter().map(|(id, _)| id).collect(),
+        rows,
         rig,
         root,
         done,
@@ -376,14 +378,31 @@ fn tree_of(seed: u64) -> Tree {
 
 #[track_caller]
 fn ended(tree: &Tree, before: &(Vec<Versioned>, Vec<Versioned>), run: &str) {
-    for &member in &tree.members {
-        let want = if member == tree.done {
-            TaskState::Done
-        } else {
-            TaskState::Cancelled
-        };
-        assert_eq!(tree.rig.task(member).0.state, want, "{run}: {member:?}");
+    for (stored, version) in &tree.rows {
+        let (task, now) = tree.rig.task(stored.id);
+        let id = stored.id;
+        if matches!(stored.state, TaskState::Done | TaskState::Cancelled) {
+            assert_eq!(
+                (&task, now),
+                (stored, *version),
+                "{run}: {id:?} keeps its row"
+            );
+            continue;
+        }
+        let raised = stored.fencing_token.successor();
+        let ended = (task.state, Some(task.fencing_token));
+        assert_eq!(
+            ended,
+            (TaskState::Cancelled, raised),
+            "{run}: {id:?} cancelled once"
+        );
     }
+    let done = tree.rows.iter().find(|(task, _)| task.id == tree.done);
+    assert_eq!(
+        done.map(|(task, _)| task.state),
+        Some(TaskState::Done),
+        "{run}"
+    );
     for &(correlation, owner) in &tree.waits {
         let want = if correlation == tree.settled {
             WaitState::TimedOut
@@ -532,6 +551,12 @@ mod acceptance {
 
             let fresh = fixture_task(&rig, rig.scope, None);
             let ungranted = Lease::new(fresh, FencingToken::INITIAL, at(store_now(&rig)));
+            let unequal = Lease::new(
+                fresh,
+                FencingToken::INITIAL.successor().unwrap(),
+                at(store_now(&rig)),
+            );
+            refused(&holder, KernelError::LeaseLost, &unequal);
             refused(&holder, KernelError::NotLeased, &ungranted);
             let granted = holder.kernel.claim(fresh).unwrap();
             let moved = Lease::new(fresh, granted.token, at(store_now(&rig) + LEASE_TERM_MS));
@@ -611,8 +636,10 @@ mod acceptance {
 
             let claimed_at = store_now(&rig) + 1 + stream.between(0, 5);
             store_at(&rig, claimed_at);
-            let [listed, renewed, waiting] = [(); 3].map(|()| fixture_task(&rig, rig.scope, None));
-            let leases = [listed, renewed, waiting].map(|task| holder.kernel.claim(task).unwrap());
+            let [listed, renewed, waiting, woken] =
+                [(); 4].map(|()| fixture_task(&rig, rig.scope, None));
+            let leases =
+                [listed, renewed, waiting, woken].map(|task| holder.kernel.claim(task).unwrap());
             let expiry = claimed_at + LEASE_TERM_MS;
             assert!(
                 leases.iter().all(|lease| lease.expires_at == at(expiry)),
@@ -626,6 +653,21 @@ mod acceptance {
                 StepEnd::Park,
             );
             assert_eq!(holder.kernel.commit_step(&leases[2], park), Ok(()), "{run}");
+            let beside = Step::new(
+                vec![],
+                vec![wait_on(rig.correlation(), far)],
+                vec![],
+                StepEnd::Continue,
+            );
+            assert_eq!(
+                holder.kernel.commit_step(&leases[0], beside),
+                Ok(()),
+                "{run}"
+            );
+            let alarm = rig.correlation();
+            let wake_at = claimed_at + stream.between(1, LEASE_TERM_MS - 1);
+            let park = Step::new(vec![], vec![wait_on(alarm, wake_at)], vec![], StepEnd::Park);
+            assert_eq!(holder.kernel.commit_step(&leases[3], park), Ok(()), "{run}");
             let renewed_at = claimed_at + stream.between(1, LEASE_TERM_MS - 1);
             store_at(&rig, renewed_at);
             let moved = holder
@@ -635,6 +677,14 @@ mod acceptance {
                 .expires_at
                 .as_millis();
             assert_eq!(moved, renewed_at + LEASE_TERM_MS, "{run}");
+            store_at(&rig, wake_at.max(renewed_at));
+            let settled = holder.kernel.settle_wait(alarm, Settlement::Timeout);
+            assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
+            assert_eq!(
+                rig.task(woken).0.state,
+                TaskState::Pending,
+                "{run}: woken inside the term"
+            );
 
             let poll = |worker: &Worker, rows: usize| {
                 let work = quiet(&rig, worker.records(), || {
@@ -659,7 +709,9 @@ mod acceptance {
 
             store_at(&rig, expiry + 1);
             let mut order = unclaimed.clone();
-            order.push(listed);
+            let mut expired = [listed, woken];
+            expired.sort();
+            order.extend(expired);
             let want = only(order.clone());
             assert_eq!(
                 polls(64),
@@ -709,12 +761,13 @@ mod acceptance {
                 START + stream.between(LEASE_TERM_MS, 9 * LEASE_TERM_MS),
             );
             let behind = Worker::new(&rig, START - stream.between(1, 9 * LEASE_TERM_MS));
-            let poll = |worker: &Worker| {
+            let poll_at = |worker: &Worker, rows: usize| {
                 let work = quiet(&rig, worker.records(), || {
-                    worker.kernel.next_work(PageLimit::MAX)
+                    worker.kernel.next_work(limit(rows))
                 });
                 work.unwrap().due
             };
+            let poll = |worker: &Worker| poll_at(worker, 64);
             let task = fixture_task(&rig, rig.scope, None);
             let bystander = fixture_task(&rig, rig.scope, None);
             let lease = holder.kernel.claim(task).unwrap();
@@ -768,8 +821,13 @@ mod acceptance {
             let offer = vec![DueWait::new(second, Settlement::Completion(completion))];
             assert_eq!(
                 (poll(&ahead), poll(&behind)),
-                (offer.clone(), offer),
+                (offer.clone(), offer.clone()),
                 "{run}"
+            );
+            assert_eq!(
+                poll_at(&behind, 1),
+                offer,
+                "{run}: one page of events at any limit"
             );
             let offered = ahead
                 .kernel
@@ -821,6 +879,12 @@ mod acceptance {
                 .map(|&(_, correlation, _)| DueWait::new(correlation, Settlement::Timeout))
                 .collect();
             assert_eq!(listed, want, "{run}: 64 of 65 in deadline and id order");
+            let rows = 1 + stream.index(63);
+            assert_eq!(
+                poll_at(&ahead, rows),
+                want[..rows],
+                "{run}: the first {rows}"
+            );
             let running = due[..64]
                 .iter()
                 .filter(|&&(_, _, owner)| owner == task)
@@ -847,6 +911,12 @@ mod acceptance {
                 Some(rig.scope),
                 &[rig.scope],
             )));
+            let revised = GoalVersion::new(2 + stream.between(0, 5)).unwrap();
+            let child_scope = Scope {
+                goal_version: revised,
+                ..scope_of(&rig, child)
+            };
+            rig.put(Record::Scope(child_scope));
             let task = fixture_task(&rig, child, None);
             let bystander = fixture_task(&rig, child, None);
             let lease = holder.kernel.claim(task).unwrap();

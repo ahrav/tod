@@ -730,37 +730,37 @@ fn a_claim_refuses_an_expiry_past_the_store_clock_range() {
 fn a_claim_leaves_the_last_fencing_token_to_a_cancel() {
     let seed = tod_seed();
     let mut stream = Stream::new(seed, "a_claim_leaves_the_last_fencing_token_to_a_cancel");
-    let (rig, store) = Rig::over(NoScan::over);
-    let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
-    let claims = stream.between(0, 3);
-    let mut task = Task::new(
-        id,
-        Serves::Goal,
-        rig.scope,
-        CompartmentId::of(rig.scope),
-        rig.at(),
-    );
-    task.fencing_token = FencingToken::new(u64::MAX - 1 - claims).unwrap();
-    rig.put(Record::Task(task));
-    for _ in 0..claims {
-        assert!(rig.kernel.claim(id).is_ok(), "TOD_SEED={seed}");
+    for claims in 0..=3 {
+        let run = format!("TOD_SEED={seed}, {claims} claims");
+        let (rig, store) = Rig::over(NoScan::over);
+        rig.observer()
+            .set(Timestamp::from_millis(START + stream.between(0, 1_000)));
+        let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+        let created = rig.observer().now().unwrap();
+        let compartment = CompartmentId::of(rig.scope);
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.fencing_token = FencingToken::new(u64::MAX - 1 - claims).unwrap();
+        rig.put(Record::Task(task));
+        for _ in 0..claims {
+            assert!(rig.kernel.claim(id).is_ok(), "{run}");
+        }
+        let last = FencingToken::new(u64::MAX - 1).unwrap();
+        assert_eq!(rig.task(id).0.fencing_token, last, "{run}");
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::OutOfRange,
+            || rig.kernel.claim(id),
+        );
+        assert_eq!(rig.kernel.cancel_task(id), Ok(()), "{run}");
+        let (cancelled, _) = rig.task(id);
+        assert_eq!(
+            (cancelled.state, cancelled.fencing_token.get()),
+            (TaskState::Cancelled, u64::MAX),
+            "{run}"
+        );
     }
-    let last = FencingToken::new(u64::MAX - 1).unwrap();
-    assert_eq!(rig.task(id).0.fencing_token, last, "TOD_SEED={seed}");
-    assert_refused(
-        rig.observer(),
-        store.records(),
-        &rig.destination,
-        KernelError::OutOfRange,
-        || rig.kernel.claim(id),
-    );
-    assert_eq!(rig.kernel.cancel_task(id), Ok(()), "TOD_SEED={seed}");
-    let (cancelled, _) = rig.task(id);
-    assert_eq!(
-        (cancelled.state, cancelled.fencing_token.get()),
-        (TaskState::Cancelled, u64::MAX),
-        "TOD_SEED={seed}"
-    );
 }
 
 #[test]
