@@ -374,6 +374,39 @@ mod tests {
             self.inner.scan(kind)
         }
 
+        fn event_by_delivery(
+            &self,
+            delivery: &tod_core::records::DeliveryId,
+        ) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(
+            &self,
+            source: &tod_core::records::SourceId,
+        ) -> Result<tod_core::ports::record_store::PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: tod_core::records::CorrelationId,
+            after: Option<tod_core::records::EventId>,
+            limit: tod_core::ports::record_store::PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<tod_core::records::CorrelationId>,
+            limit: tod_core::ports::record_store::PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
+        }
+
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
             *locked(&self.attempts) += 1;
             self.inner.commit(transaction)?;
