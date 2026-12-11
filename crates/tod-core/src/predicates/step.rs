@@ -98,10 +98,11 @@ fn handed_over(before: &Snapshot, after: &Snapshot, from: &Operation, to: &Opera
 
 /// I6.c and I6.d check that `before` stores `task` with the caller's `token`. A token mismatch reports
 /// `I6.c, I6.d` alone; with a matching token, a `Cancelled` task reports I6.h. The delivery exemption applies
-/// when exactly one record changes: an operation of `task` that moves from `Dispatched` or `Unknown` to
-/// `Confirmed`, `Failed` or `Unknown`, with a receipt exactly where it is `Confirmed` and every field other
-/// than its state and receipt unchanged. The snapshots carry the destination's answer only through the
-/// operation's later state and receipt, so any receipt value meets the receipt rule for `Confirmed`.
+/// when exactly one record changes: an operation of `task` that moves from `Dispatched` or `Unknown` with no
+/// receipt to `Confirmed`, `Failed` or `Unknown`, with every field other than its state and receipt unchanged.
+/// The later operation holds a receipt exactly where its state is `Confirmed`. The snapshots carry the
+/// destination's answer only through the operation's later state and receipt, so any receipt value meets the
+/// receipt rule for `Confirmed`.
 pub fn i6_c(before: &Snapshot, after: &Snapshot, task: TaskId, token: FencingToken) -> Tally {
     let mut check = Check::new("i6_c");
     let diff = RecordDiff::between(before, after);
@@ -137,6 +138,7 @@ fn answers_a_delivery(
         && matches!(earlier.state, Dispatched | Unknown)
         && matches!(later.state, Confirmed | Failed | Unknown)
         && later.state != earlier.state
+        && earlier.receipt.is_none()
         && later.receipt.is_some() == (later.state == Confirmed)
         && answered == *later
 }
@@ -523,6 +525,34 @@ mod tests {
                         found.violations.iter().map(|found| found.clause).collect();
                     assert_eq!(clauses, expected, "{case}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn an_outcome_over_an_operation_that_held_a_receipt_is_judged_by_i6_c() {
+        use OperationState::{Confirmed, Dispatched, Failed, Unknown};
+        let lease = Concern::Key(Key::Task(task_id(1)));
+        for (held, stored, clause) in [
+            (TaskState::Running, 4, "I6.c, I6.d"),
+            (TaskState::Cancelled, 5, "I6.h"),
+        ] {
+            for (earlier, later) in [
+                (Dispatched, Confirmed),
+                (Unknown, Confirmed),
+                (Unknown, Failed),
+            ] {
+                let mut before = Fixture::new(1_000);
+                before.task(1, held, stored);
+                before.operation(1, MAIL, earlier, Some("first"));
+                let mut after = before.clone();
+                after.edit_operation(1, MAIL, |operation| {
+                    operation.state = later;
+                    operation.receipt = (later == Confirmed).then(|| receipt(MAIL));
+                });
+                let tally = i6_c(&before.snapshot(), &after.snapshot(), task_id(1), token(5));
+                assert_violation(&tally, "i6_c", clause, &lease);
+                assert_eq!(tally.premise_count("i6_c"), 1, "{earlier:?} to {later:?}");
             }
         }
     }

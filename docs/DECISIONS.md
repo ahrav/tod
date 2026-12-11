@@ -2485,7 +2485,8 @@ judges the one it is given.
 - `i3_a` says nothing of a completion whose wait is already settled: one that lost to an earlier settlement may
   stay `Pending`.
 - `i6_c` exempts a difference that changes exactly one record, an operation that the snapshot before holds as
-  `Dispatched` or `Unknown` and that the later one stores in another state. That commit records what the
+  `Dispatched` or `Unknown` with no receipt and that the later one stores in another state. That commit
+  records what the
   destination answered and carries no fence, as decided for the reference kernel, so the exemption lifts both
   the token and the cancel half. The exempt operation belongs to the lease's task: an outcome put on another
   task's operation is judged like any other difference. What the destination answered is an outcome, so the
@@ -2493,7 +2494,8 @@ judges the one it is given.
   moves to `Confirmed`, and changes no field but the state and the receipt: the
   reference kernel's outcome commit does exactly that, and a single-record commit that marks a send, rewrites
   the payload's hash, puts a `Confirmed` outcome with no receipt or a `Failed` or `Unknown` one with a receipt,
-  or puts the record again unchanged is judged like any other. The receipt rule recognizes a possible outcome;
+  answers an operation that already held a receipt, or puts the record again unchanged is judged like any
+  other. The receipt rule recognizes a possible outcome;
   it checks no receipt's value against the destination. The exemption reads the
   shape of the put: the snapshots and the lease are its inputs (decision 7), and they carry the destination's
   answer only through that put.
