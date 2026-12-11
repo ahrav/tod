@@ -2330,6 +2330,11 @@ frame, changes no length and removes no log or index.
 - `admit` returns `Ok`: `install` gives the caller's checkpoint on close back, or the engine's default for the
   lazy open, and installs the connection, with the chunk size and the memory map at 0; a failure of that step
   returns `Failed` with the checkpoint held, and the close runs no checkpoint.
+- Ahead of `admit`, `adopt` returns `AlreadyOpen` with the checkpoint held and every other setting the
+  caller's, so the close runs no checkpoint; its read and its setting of the checkpoint on close fail for no
+  option the engine knows, and a failure there returns `Failed` before the store changed any setting, the
+  caller's connection closing as the caller configured it. The lazy open's own connection holds the engine's
+  defaults, no chunk size and no memory map, when its setting of the checkpoint on close returns.
 - `release` has no early return. Where giving the checkpoint back fails, its result is dropped and the
   checkpoint stays held, so the close runs no checkpoint and an idle log and index stay; otherwise the close
   does what the return after `made` above states.
