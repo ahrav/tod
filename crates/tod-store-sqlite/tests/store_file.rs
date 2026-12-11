@@ -248,7 +248,9 @@ const MARK_DAMAGED: &str = "a stored record is damaged";
 
 #[test]
 fn readings_hold_against_a_host_clock_that_steps_back() {
-    let dir = fresh("clock").join("store");
+    let mut case =
+        scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-clock");
+    let dir = case.store("store");
     let host = Arc::new(AtomicU64::new(10_000));
     let reading = Arc::clone(&host);
     let host_clock: HostClock =
@@ -328,7 +330,7 @@ fn readings_hold_against_a_host_clock_that_steps_back() {
         "the detail holds the step and the engine's code, and none of its message"
     );
     drop((store, opened, writer));
-    remove(dir.parent().expect("the test's directory"));
+    case.remove();
 }
 
 #[test]
@@ -1007,8 +1009,12 @@ fn write_meta_cells(path: &Path, assignment: &str) {
 
 #[test]
 fn a_meta_row_with_a_cell_out_of_range_is_refused() {
-    let parent = fresh("meta-cells");
-    let base = base_store(&parent);
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-meta-cells",
+    );
+    case.store("base");
+    let base = base_store(case.path());
     for (name, assignment) in [
         ("null_level", "form_level = NULL"),
         ("text_level", "form_level = 'one'"),
@@ -1017,7 +1023,7 @@ fn a_meta_row_with_a_cell_out_of_range_is_refused() {
         ("real_mark", "clock_mark = 1.5"),
         ("negative_mark", "clock_mark = -1"),
     ] {
-        let dir = parent.join(name);
+        let dir = case.store(name);
         owner_store(&dir, &base);
         write_meta_cells(&dir.join(FILE_NAME), assignment);
         let before = listing(&dir);
@@ -1028,14 +1034,14 @@ fn a_meta_row_with_a_cell_out_of_range_is_refused() {
         );
         assert_eq!(listing(&dir), before, "{assignment}");
     }
-    let dir = parent.join("in_range");
+    let dir = case.store("in_range");
     owner_store(&dir, &base);
     write_meta_cells(&dir.join(FILE_NAME), "form_level = 1, clock_mark = 777");
     let epoch: HostClock = Arc::new(|| Timestamp::from_millis(0));
     let store = SqliteStore::open(&dir, epoch).expect("cells in range, written the same way");
     assert_eq!(store.now().expect("read the clock").as_millis(), 777);
     drop(store);
-    remove(&parent);
+    case.remove();
 }
 
 fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
@@ -2013,6 +2019,7 @@ fn from_connection_refuses_schema_repair_mode() {
         OpenError::Damaged { code: 11 }
     );
     assert_held_empty_log(&dir, &bytes, "the cold refusal before FULL is verified");
+    refused_open_leaves(&dir, &before, "after the cold refusal");
     let warm = Connection::open(&path).expect("open");
     warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
         .expect("turn on repair mode");
@@ -2034,7 +2041,19 @@ fn from_connection_refuses_schema_repair_mode() {
         OpenError::Damaged { code: 11 }
     );
     assert_held_empty_log(&dir, &bytes, "the warm refusal before FULL is verified");
+    refused_open_leaves(&dir, &before, "after the warm refusal");
     case.remove();
+}
+
+/// A refused `open` of the damaged store beside the kept empty log and index closes at `FULL` and leaves the
+/// directory as `before` lists it, its mode and the main file's bytes among it.
+fn refused_open_leaves(dir: &Path, before: &[(std::ffi::OsString, Entry)], case: &str) {
+    assert_eq!(
+        SqliteStore::open(dir, clock()).expect_err(case),
+        OpenError::Damaged { code: 11 },
+        "{case}"
+    );
+    assert_eq!(listing(dir), before, "{case}");
 }
 
 #[test]
@@ -2113,23 +2132,24 @@ fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_
 /// `open` refuses a cleanly closed store with a foreign application id after its first read, which opened an
 /// empty log and index beside the main file. Its close removes both beneath a directory whose name is UTF-8 and
 /// beneath one whose name holds a byte that is no UTF-8, so the directory holds the main file alone, byte for
-/// byte as it was. The parent directory with the byte is the test's own; it stands outside `Scratch`, which
-/// records names that are UTF-8, and the test removes it with `remove_dir`, which removes an empty directory.
+/// byte as it was. The byte stands in the name of the case's own directory, which `Scratch` makes.
 #[test]
 fn a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing() {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStrExt;
 
     for tail in [b"utf8".as_slice(), b"\xff"] {
-        let mut name = OsString::from(format!(
-            "store-file-name-bytes-{}-{}-",
-            std::process::id(),
-            nanos()
-        ));
+        let mut name = OsString::from("store-file-name-bytes-");
         name.push(OsStr::from_bytes(tail));
-        let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        fs::create_dir(&parent).expect("make the parent directory");
-        let mut case = scratch::Scratch::new(&parent, "store-file-no-utf8");
+        let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), &name);
+        assert!(
+            case.path()
+                .as_os_str()
+                .as_bytes()
+                .windows(tail.len())
+                .any(|window| window == tail),
+            "{tail:?} stands in the case's directory name"
+        );
         let dir = case.store("store");
         drop(SqliteStore::create(&dir, clock()).expect("create"));
         Connection::open(dir.join(FILE_NAME))
@@ -2152,7 +2172,6 @@ fn a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing() {
             "{tail:?}: the refusal creates nothing"
         );
         case.remove();
-        fs::remove_dir(&parent).expect("remove the parent directory");
     }
 }
 
@@ -2168,6 +2187,16 @@ fn assert_held_empty_log(dir: &Path, bytes: &[u8], case: &str) {
     );
     assert!(found.contains(&(FILE_NAME.into(), file(bytes))), "{case}");
     assert!(found.contains(&(wal.into(), file(b""))), "{case}");
+    assert!(
+        found.contains(&(".".into(), Entry::Directory(0o700))),
+        "{case}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(name, found)| *name == *shm && matches!(found, Entry::File(..))),
+        "{case}: the index is a regular file"
+    );
 }
 
 /// A checkpoint at `synchronous=OFF` would fold a peer's frames with no sync, so a connection refused before

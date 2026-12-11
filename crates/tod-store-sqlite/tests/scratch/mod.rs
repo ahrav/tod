@@ -1,6 +1,6 @@
 //! `Scratch::new` makes the case's directory under `parent`, requesting mode 0700, and panics where the name commentlint: allow(JUDGE)
-//! exists; the name joins the case's name, the process id, the time in nanoseconds and a count of this commentlint: allow(JUDGE)
-//! process's cases, so no two cases share one. A case records each directory and store it makes beneath that commentlint: allow(JUDGE)
+//! exists; the name joins the case's name, one component whose bytes need not be UTF-8, the process id, the commentlint: allow(JUDGE)
+//! time in nanoseconds and a count of this process's cases, so no two cases share one. A case records each directory and store it makes beneath that commentlint: allow(JUDGE)
 //! directory by a single name inside a directory it recorded before: a name holds no separator and no parent or commentlint: allow(JUDGE)
 //! current component, and a name that fails that check fails the case with the path. commentlint: allow(JUDGE)
 //!
@@ -66,15 +66,18 @@ impl Scratch {
     /// The case's own directory.
     pub const CASE: Dir = Dir(0);
 
-    pub fn new(parent: &Path, name: &str) -> Self {
+    pub fn new(parent: &Path, name: &(impl AsRef<OsStr> + ?Sized)) -> Self {
         static MADE: AtomicU64 = AtomicU64::new(0);
+        let name = name.as_ref();
         single(parent, name);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("a time after the epoch")
             .as_nanos();
         let count = MADE.fetch_add(1, Ordering::Relaxed);
-        let root = parent.join(format!("{name}-{}-{nanos}-{count}", std::process::id()));
+        let mut unique = name.to_owned();
+        unique.push(format!("-{}-{nanos}-{count}", std::process::id()));
+        let root = parent.join(unique);
         make(&root);
         let (identity, born) = match fs::symlink_metadata(&root) {
             Ok(found) if found.is_dir() => ((found.dev(), found.ino()), found.created().ok()),
@@ -113,7 +116,7 @@ impl Scratch {
 
     /// Records `name` inside `within` as a directory that another call makes, such as `create`, and returns it. commentlint: allow(JUDGE)
     pub fn made_dir(&mut self, within: Dir, name: &str) -> Dir {
-        single(&self.dir_path(within), name);
+        single(&self.dir_path(within), OsStr::new(name));
         self.dirs.push(Recorded {
             name: name.to_owned(),
             parent: within.0,
@@ -184,11 +187,11 @@ impl Scratch {
 }
 
 /// A name of one entry inside `within`: one normal component, with no separator. commentlint: allow(JUDGE)
-fn single(within: &Path, name: &str) {
+fn single(within: &Path, name: &OsStr) {
     let mut parts = Path::new(name).components();
     let one = matches!(
         (parts.next(), parts.next()),
-        (Some(Component::Normal(part)), None) if part == OsStr::new(name)
+        (Some(Component::Normal(part)), None) if part == name
     );
     assert!(
         one,

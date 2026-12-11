@@ -247,6 +247,51 @@ fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
     remove(&dir);
 }
 
+/// The bundled engine compiles `FULL` (2) as two defaults: the ordinary default, which a rollback-journal commentlint: allow(JUDGE)
+/// pager runs at, and the write-ahead-log default, which the engine applies when it opens a store's log. commentlint: allow(JUDGE)
+#[test]
+fn the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default() {
+    let options: Vec<String> = Connection::open_in_memory()
+        .and_then(|connection| {
+            let mut statement = connection.prepare("PRAGMA compile_options")?;
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+        .expect("read the compile options");
+    for define in ["DEFAULT_SYNCHRONOUS=2", "DEFAULT_WAL_SYNCHRONOUS=2"] {
+        assert!(
+            options.iter().any(|option| option == define),
+            "{define} in {options:?}"
+        );
+    }
+    let dir = fresh("ordinary-synchronous");
+    fs::create_dir(&dir).expect("make the store directory");
+    let path = dir.join(FILE_NAME);
+    Connection::open(&path)
+        .and_then(|maker| {
+            maker.execute_batch("CREATE TABLE one (id INTEGER PRIMARY KEY)")?;
+            maker.close().map_err(|(_, error)| error)
+        })
+        .expect("make a rollback-journal file");
+    let connection = open_file(&path).expect("reopen the file");
+    let read = |sql: &str| -> String {
+        connection
+            .query_row(sql, [], |row| row.get::<_, rusqlite::types::Value>(0))
+            .map(|value| format!("{value:?}"))
+            .expect("read a setting")
+    };
+    assert_eq!(read("SELECT count(*) FROM sqlite_schema"), "Integer(1)");
+    assert_eq!(read("PRAGMA journal_mode"), "Text(\"delete\")");
+    assert_eq!(
+        read("PRAGMA synchronous"),
+        "Integer(2)",
+        "a rollback-journal pager with no statement that sets the level"
+    );
+    drop(connection);
+    remove(&dir);
+}
+
 #[test]
 fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
     let dir = fresh("busy");

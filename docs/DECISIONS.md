@@ -2048,6 +2048,51 @@ recorded store directory, so teardown unlinks it, its log and its index by name.
 files are the store file unit's and keep the helpers `with_store`, `fresh` and `remove` and their recursive
 removal; bringing them to this rule is an open item of the campaign's follow-ups.
 
+### A unit test pins each default sync level apart
+
+This entry replaces, in "A refused connection closes with the checkpoint only after FULL reads back", the
+sentence that the unit test `open_file_reads_the_engine_default_synchronous_full_on_a_wal_store` pins both
+defaults. That test reads the level of a pager that has opened its log, so it pins the write-ahead-log default
+alone: a build with `-DSQLITE_DEFAULT_SYNCHRONOUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=2` passes it (finding C2 of
+the record store's third delta round). The unit test
+`the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default` pins the two apart: it requires
+`DEFAULT_SYNCHRONOUS=2` and `DEFAULT_WAL_SYNCHRONOUS=2` among the engine's compile options, and it reads
+`synchronous` as 2 on a rollback-journal file that `open_file` opened, with no statement that sets the level,
+after a read that loads the schema. On the build above it fails at the compile options, and with that check
+taken out it fails at the rollback-journal read, which returns 0. The write-ahead-log test stands as the
+behavioral read of the level a store's pager closes at. The tests read the linked engine's defaults; a
+connection that a caller opens and sets stays under the `FULL` readback of `from_connection`.
+
+### The clock and meta cell cases, and the byte case's directory, come under the scratch rule
+
+This entry replaces, in "Scratch teardown checks each recorded directory's device and birth time", the sentence
+that the other cases of `tests/admission.rs` and `tests/store_file.rs` are the store file unit's, and in "A
+refused `open` finds the log by the path it took", the parent directory that its case made outside `Scratch`.
+The record store's merge of the store file unit changed `readings_hold_against_a_host_clock_that_steps_back` and
+`a_meta_row_with_a_cell_out_of_range_is_refused` of `tests/store_file.rs`, so by "The tests' scratch directories
+are new, and teardown removes what the case made by name" they make their directories through `Scratch`: the
+clock case records its store, and the meta case records its base store, each refused store and the `in_range`
+control by name (finding C6 of the record store's third delta round). `Scratch::new` takes the case's name as
+one native path component whose bytes need not be UTF-8, and checks that it is one normal component; the names
+a case records inside its directory stay UTF-8. The case
+`a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing` puts its byte 0xff, or its UTF-8
+control, in the name of the case's own directory, which `Scratch::new` makes at mode 0700 by a call that fails
+where the name exists, and teardown removes it by name with no directory outside `Scratch` (finding C7 of that
+round). The cases of those two files that the record store's unit neither added nor changed keep the helpers
+`with_store`, `fresh` and `remove`.
+
+### The schema repair case reopens beside the kept log
+
+This entry adds to "A refused connection closes with the checkpoint only after FULL reads back". The shared
+check `assert_held_empty_log` replaced, in `from_connection_refuses_schema_repair_mode`, a check that also ran a
+refused `open` beside the kept empty log and index and compared the directory, its mode among it, with the
+listing before the first refusal (finding C14 of the record store's third delta round). After each of the cold
+and the warm adoption refusals the case now checks the kept files with `assert_held_empty_log` and then requires
+`open` to refuse the store as `Damaged { code: 11 }` and leave the directory as that listing holds it, so the warm
+arm starts beside the main file alone. `assert_held_empty_log` also requires the directory at mode 0700 and the
+index as a regular file. With `open` handing `settle` no `FULL` mark, the case passed before this change and
+fails after it.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
