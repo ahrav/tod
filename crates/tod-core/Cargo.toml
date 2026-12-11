@@ -10,3 +10,9 @@ layer = "core"
 
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+tod-kernel = { path = "../tod-kernel" }
