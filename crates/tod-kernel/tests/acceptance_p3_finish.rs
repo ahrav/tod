@@ -13,10 +13,10 @@ use tod_core::ports::record_store::{
     PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
-    Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId, EffectKind,
-    EventId, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind, OperationId, OperationState,
-    Origin, RunId, ScopeId, Serves, SourceId, Statement, Subject, SubjectId, SubjectKind, Task,
-    TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
+    EffectKind, EventId, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind, OperationId,
+    OperationState, Origin, RunId, ScopeId, Serves, SourceId, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     EffectRequest, HealthState, Lease, SettleOutcome, Settlement, Step, StepEnd,
@@ -128,12 +128,25 @@ impl Fx {
         evidence: Vec<EvidenceRef>,
         at: CompartmentId,
     ) {
+        let link = self.new_link(finding, origin, kind, evidence, at);
+        self.rig.put(Record::Link(link));
+    }
+
+    /// The record of `link_of`, left for the caller to store. Its id sorts after every link minted before it.
+    fn new_link(
+        &self,
+        finding: SubjectId,
+        origin: Origin,
+        kind: &str,
+        evidence: Vec<EvidenceRef>,
+        at: CompartmentId,
+    ) -> Link {
         let id = LinkId::mint(self.rig.at(), self.rig.draw()).unwrap();
         let (from, kind) = (self.subject("check"), LinkKind::new(kind).unwrap());
         let scope = self.rig.scope;
         let mut link = Link::new(id, from, finding, kind, origin, scope, at, self.rig.at());
         link.evidence = evidence;
-        self.rig.put(Record::Link(link));
+        link
     }
 
     /// A verifier scope under the rig's scope, whose compartment no scope of a task's chain reads.
@@ -217,8 +230,8 @@ impl Fx {
     }
 }
 
-/// `Probe` logs each `records_with` entry and counts every `pending_events_by_correlation` call, including calls
-/// that return the injected fault. With `fault` set, a correlation read after the wrapped handle's first commit
+/// `Probe` logs each `records_with` entry, the store version each `get` returned, and counts every
+/// `pending_events_by_correlation` call, including calls that return the injected fault. With `fault` set, a correlation read after the wrapped handle's first commit
 /// since construction returns `PortErrorKind::Unavailable`.
 struct Probe {
     inner: Arc<Hooked>,
@@ -231,6 +244,8 @@ struct Probe {
 #[derive(Default)]
 struct ProbeLog {
     entries: Vec<IndexEntry>,
+    /// Each `get` in call order: its key and the store version of the row it returned.
+    gets: Vec<(Key, Option<u64>)>,
     correlation_reads: usize,
     faults: usize,
 }
@@ -259,6 +274,13 @@ impl Probe {
             .filter(|read| *read == entry)
             .count()
     }
+
+    /// The store version that the first `get` of `key` returned to the kernel.
+    fn first_get(&self, key: &Key) -> Option<u64> {
+        let log = self.log();
+        let (_, version) = log.gets.iter().find(|(got, _)| got == key)?;
+        *version
+    }
 }
 
 impl RecordStore for Probe {
@@ -267,7 +289,10 @@ impl RecordStore for Probe {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.inner.get(key)
+        let row = self.inner.get(key)?;
+        let version = row.as_ref().map(Versioned::version);
+        self.log().gets.push((key.clone(), version));
+        Ok(row)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -436,6 +461,51 @@ mod acceptance {
             fx.refused(UNEVIDENCED, commit);
         }
 
+        /// A task that serves a finding holds an `Intended` operation and an owner link with no result. A step
+        /// that continues and a step that parks beside a new wait both commit: the stages judge a finish alone.
+        fn other_ends_unjudged(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let copy = fx.bytes("the protected copy of the check");
+            fx.link(finding, Origin::Owner, &copy, fx.home());
+            let requested = fx
+                .kernel()
+                .request_effect(&lease, fx.effect("comment", "work"));
+            assert!(requested.is_ok(), "the intent is stored");
+            let unjudged = proceed(vec![], vec![]);
+            assert_eq!(fx.kernel().commit_step(&lease, unjudged), Ok(()));
+            let waits = vec![wait_on(fx.rig.correlation(), DEADLINE)];
+            let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+            assert_eq!(fx.kernel().commit_step(&lease, park), Ok(()));
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
+        }
+
+        /// A task holds two operations. With either one `Intended` beside the other `Confirmed`, the finish
+        /// fails `Evidence`; with both `Confirmed`, it commits.
+        fn one_left_unconfirmed(n: u64) {
+            for left in [0, 1] {
+                let fx = Fx::new(n);
+                let lease = fx.task(Serves::Goal);
+                let operations = ["comment", "label"].map(|kind| {
+                    let operation = fx.operation_id(lease.task, Serves::Goal, kind);
+                    let requested = fx.kernel().request_effect(&lease, fx.effect(kind, "work"));
+                    assert_eq!(requested, Ok(operation));
+                    operation
+                });
+                let confirm = |operation| {
+                    let sent = fx.kernel().dispatch(&lease, operation);
+                    assert_eq!(sent, Ok(OperationState::Confirmed));
+                };
+                confirm(operations[1 - left]);
+                let commit = || fx.kernel().commit_step(&lease, finish(vec![], vec![]));
+                fx.refused(UNEVIDENCED, commit);
+                confirm(operations[left]);
+                assert_eq!(commit(), Ok(()), "operation {left} confirmed last");
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+            }
+        }
+
         /// A finishing step that carries a new intent fails `Evidence` and stores no payload; once that
         /// action is confirmed, a finish that names it again commits.
         fn intent_refuses(n: u64) {
@@ -578,20 +648,36 @@ mod acceptance {
             assert_eq!(results, 0, "{blobs} blobs: the results stay unread");
         }
 
-        /// A finishing step whose own new wait is planned `Open` fails the wait check; one whose new wait is
-        /// born `Completed` beside its pending completion commits.
+        /// A finishing step that names another task's settled wait fails the wait check while its own task
+        /// holds a stored `Open` wait. A finishing step whose own new wait is planned `Open` fails the wait
+        /// check; one whose new wait is born `Completed` beside its pending completion commits, also with the
+        /// other task's settled wait named beside it.
         fn own_waits(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let (fresh, answered) = (fx.rig.correlation(), fx.rig.correlation());
-            let waiting = |correlation| {
-                let wait = wait_on(correlation, DEADLINE);
-                Step::new(vec![], vec![wait], vec![], StepEnd::Finish)
+            let waiting = |correlations: &[CorrelationId]| {
+                let wait = |&correlation| wait_on(correlation, DEADLINE);
+                let waits = correlations.iter().map(wait).collect();
+                Step::new(vec![], waits, vec![], StepEnd::Finish)
             };
-            let commit = |correlation| fx.kernel().commit_step(&lease, waiting(correlation));
-            fx.refused(KernelError::IllegalTransition, || commit(fresh));
+            let commit = |correlations: &[CorrelationId]| {
+                fx.kernel().commit_step(&lease, waiting(correlations))
+            };
+            let other = fx.task(Serves::Goal);
+            let (held, theirs) = (fx.rig.correlation(), fx.rig.correlation());
+            for (holder, correlation) in [(&lease, held), (&other, theirs)] {
+                let request = wait_on(correlation, DEADLINE);
+                let registered = fx.kernel().register_wait(holder, request);
+                assert_eq!(registered, Ok(WaitState::Open));
+            }
+            fx.time_out(theirs);
+            fx.refused(KernelError::IllegalTransition, || commit(&[theirs]));
+            let settled = fx.kernel().settle_wait(held, Settlement::Timeout);
+            assert_eq!(settled, Ok(SettleOutcome::Settled));
+            fx.refused(KernelError::IllegalTransition, || commit(&[fresh]));
             let completion = fx.event("answer", None, Some(answered));
-            assert_eq!(commit(answered), Ok(()));
+            assert_eq!(commit(&[answered, theirs]), Ok(()));
             assert_eq!(fx.rig.wait(answered).state, WaitState::Completed);
             assert_eq!(fx.rig.event_status(completion), EventStatus::Handled);
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
@@ -599,7 +685,8 @@ mod acceptance {
 
         /// A task that serves a finding in a scope whose parent is absent fails `ProtectedCheck`; once the
         /// parent is stored, the finish commits beside an owner link that the child scope can read and the
-        /// parent cannot.
+        /// parent cannot, and beside one that the parent can read and the child cannot. That commit checks
+        /// the child scope and the parent scope at the versions stored before the call.
         fn unresolved_chain(n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -607,11 +694,12 @@ mod acceptance {
                 [(); 2].map(|()| ScopeId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
             // The child reads the verifier's compartment and its parent does not, so a link there stays
             // outside the chain's read set.
-            let verifier = fx.verifier();
+            let (verifier, auditor) = (fx.verifier(), fx.verifier());
             let reads = [fx.rig.scope, verifier];
             let scope = fx.rig.scope_record(child, Some(parent), &reads);
             fx.rig.put(Record::Scope(scope));
             let unseen = fx.bytes("a copy the parent cannot read");
+            let hidden = fx.bytes("a copy the child cannot read");
             let id = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
             let serves = Serves::Finding(finding);
             fx.rig.put(Record::Task(Task::new(
@@ -625,13 +713,34 @@ mod acceptance {
             let commit = || fx.kernel().commit_step(&lease, finish(vec![], vec![]));
             fx.refused(UNPROVEN, commit);
             fx.link(finding, Origin::Owner, &unseen, CompartmentId::of(verifier));
-            let root = fx.rig.scope_record(parent, None, &[fx.rig.scope]);
+            fx.link(finding, Origin::Owner, &hidden, CompartmentId::of(auditor));
+            let root = fx.rig.scope_record(parent, None, &[fx.rig.scope, auditor]);
             fx.rig.put(Record::Scope(root));
-            assert_eq!(commit(), Ok(()));
+            let chain = [child, parent].map(|scope| {
+                let key = Key::Scope(scope);
+                let version = fx.rig.row(&key).version();
+                Guard::Check(key, Expect::Version(version))
+            });
+            let (kernel, hooked) = fx.hooked();
+            let commits = Arc::new(Mutex::new(vec![]));
+            let seen = commits.clone();
+            hooked.record_commits(move |transaction| {
+                seen.lock().unwrap().push(transaction.guards().to_vec());
+            });
+            let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
+            assert_eq!(committed, Ok(()));
+            let commits = commits.lock().unwrap();
+            let [guards] = &commits[..] else {
+                panic!("the finish applied {} commits", commits.len())
+            };
+            for scope in &chain {
+                assert!(guards.contains(scope), "the commit checks {scope:?}");
+            }
         }
 
-        /// A passing result that a peer moves to `Disputed` between the finish's reads and its commit fails the
-        /// finish's guard; the fresh judgment fails `ProtectedCheck`.
+        /// Two passing results stand on the link's copy. A peer moves the first in key order to `Disputed`
+        /// between the finish's reads and its commit, which fails the finish's guard; the fresh judgment fails
+        /// `ProtectedCheck`.
         fn moved_result(n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -640,6 +749,8 @@ mod acceptance {
             let copy = fx.bytes("the protected copy");
             fx.link(finding, Origin::Owner, &copy, fx.home());
             let mut moved = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+            let second = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+            assert!(moved.id < second.id, "the moved result is the first");
             moved.state = ClaimState::Disputed;
             let (kernel, hooked) = fx.hooked();
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
@@ -665,7 +776,8 @@ mod acceptance {
         }
 
         /// A verdict over `links` owner links, each with a passing result, puts more guards in the finish's
-        /// commit than the transaction bound holds.
+        /// commit than the transaction bound holds where `links` is 31 or more; over 30 links the finish
+        /// commits.
         fn too_large(n: u64, links: usize) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -677,7 +789,12 @@ mod acceptance {
                 fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
             }
             let commit = || fx.kernel().commit_step(&lease, finish(vec![], vec![]));
-            fx.refused(KernelError::TooLarge, commit);
+            if links > 30 {
+                fx.refused(KernelError::TooLarge, commit);
+            } else {
+                assert_eq!(commit(), Ok(()), "{links} links fit the bound");
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+            }
         }
 
         /// Two tasks serve one finding, and the first holds the effect that the second's finish names. That
@@ -813,6 +930,52 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
         }
 
+        /// After the finish reads its links and its results, and before its second walk of the links, a peer
+        /// stores a further owner `judges` link with no result, which sorts after the counted link; the finish
+        /// fails `ProtectedCheck`.
+        fn link_arrives(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let verifier = fx.verifier();
+            let copy = fx.bytes("the counted copy");
+            fx.link(finding, Origin::Owner, &copy, fx.home());
+            fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+            let later = fx.bytes("a later judge's copy");
+            let evidence = vec![EvidenceRef::Blob(ContentHash::of(&later))];
+            let arriving = fx.new_link(finding, Origin::Owner, "judges", evidence, fx.home());
+            let stored = fx.holding(IndexEntry::OwnerLinkTo(finding));
+            let last = stored.last().map(|row| row.record().key());
+            assert!(
+                last < Some(Key::Link(arriving.id)),
+                "the arriving link sorts last"
+            );
+            let (kernel, hooked) = fx.hooked();
+            let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
+            let put = peer_put(&fx.rig, Record::Link(arriving));
+            let handed = handoff.clone();
+            hooked.before_read(move || {
+                put();
+                handed.hand(&observer);
+            });
+            for _ in 0..4 {
+                hooked.before_read(|| {});
+            }
+            let records = hooked.records();
+            let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
+            let destination = &fx.rig.destination;
+            assert_refused_after_hook(
+                fx.observer(),
+                records,
+                destination,
+                &handoff,
+                UNPROVEN,
+                commit,
+            );
+            assert!(hooked.ran().before_read >= 5, "the peer's commit ran");
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+        }
+
         /// A peer moves a dispute across a page cursor of `ResultOf` in one commit; the finish fails
         /// `ProtectedCheck`.
         fn dispute_across_page(n: u64) {
@@ -866,32 +1029,48 @@ mod acceptance {
             assert!(hooked.ran().before_read >= 5, "the peer's commit ran");
         }
 
-        /// A cancel lands after the finish reads its task, and the finish's commit exceeds the transaction
-        /// bound; the call returns `LeaseLost`.
-        fn too_large_lost(n: u64) {
-            let fx = Fx::new(n);
-            let finding = fx.subject("finding");
-            let lease = fx.task(Serves::Finding(finding));
-            let verifier = fx.verifier();
-            for index in 0..40 {
-                let copy = fx.bytes(&format!("the protected copy of check {index}"));
-                fx.link(finding, Origin::Owner, &copy, fx.home());
-                fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+        /// A cancel lands after the finish reads its task, and the finish returns `LeaseLost`: where its
+        /// commit exceeds the transaction bound over 40 verified links, and where its one link has no result
+        /// and the verdict is `Unproven(ProtectedCheck)`. The finish's first read of the task returns the row
+        /// stored before the cancel.
+        fn finish_lost(n: u64) {
+            for (links, verified) in [(40, true), (1, false)] {
+                let fx = Fx::new(n);
+                let finding = fx.subject("finding");
+                let lease = fx.task(Serves::Finding(finding));
+                let verifier = fx.verifier();
+                for index in 0..links {
+                    let copy = fx.bytes(&format!("the protected copy of check {index}"));
+                    fx.link(finding, Origin::Owner, &copy, fx.home());
+                    if verified {
+                        fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+                    }
+                }
+                let (kernel, probe, hooked) = fx.probed(false);
+                let (peer, _) = fx.worker();
+                let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
+                let (handed, task) = (handoff.clone(), lease.task);
+                let leased = fx.rig.row(&Key::Task(task)).version();
+                hooked.after_get(Key::Task(task), move || {
+                    assert_eq!(peer.cancel_task(task), Ok(()));
+                    handed.hand(&observer);
+                });
+                let records = hooked.records();
+                let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
+                let lost = KernelError::LeaseLost;
+                let destination = &fx.rig.destination;
+                assert_refused_after_hook(
+                    fx.observer(),
+                    records,
+                    destination,
+                    &handoff,
+                    lost,
+                    commit,
+                );
+                assert_eq!(hooked.ran().after_get, 1, "{links} links: the cancel ran");
+                let first = probe.first_get(&Key::Task(task));
+                assert_eq!(first, Some(leased), "the cancel landed after the task read");
             }
-            let (kernel, hooked) = fx.hooked();
-            let (peer, _) = fx.worker();
-            let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
-            let (handed, task) = (handoff.clone(), lease.task);
-            hooked.after_get(Key::Task(task), move || {
-                assert_eq!(peer.cancel_task(task), Ok(()));
-                handed.hand(&observer);
-            });
-            let records = hooked.records();
-            let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
-            let lost = KernelError::LeaseLost;
-            let destination = &fx.rig.destination;
-            assert_refused_after_hook(fx.observer(), records, destination, &handoff, lost, commit);
-            assert_eq!(hooked.ran().after_get, 1, "the cancel ran");
         }
 
         /// A claim applies to a link when its first evidence entry matches the link's blob. A copy cited second
@@ -934,6 +1113,8 @@ mod acceptance {
             for state in states {
                 unconfirmed_refuses(n, state);
             }
+            one_left_unconfirmed(n);
+            other_ends_unjudged(n);
             intent_refuses(n);
             own_waits(n);
             what_counts(&mut stream, n);
@@ -945,12 +1126,78 @@ mod acceptance {
             shared_operation(n);
             results_unread(n);
             link_turns_judge(n);
+            link_arrives(n);
             dispute_across_page(n);
             moved_result(n);
             // A chain of one scope spends 3 of the bound of 64 and each link 2, so 31 links pass it.
             let links = stream.between(31, 40) as usize;
             too_large(n, links);
-            too_large_lost(n);
+            too_large(n, 30);
+            finish_lost(n);
+        }
+
+        /// A step plans a new wait `Open` and lists two events. After the step reads the first, a peer stores
+        /// the second as a pending completion of that wait, bound to the step's task; the step is refused and
+        /// the completion stays `Pending`.
+        fn completion_beside_planned_wait(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let correlation = fx.rig.correlation();
+            let first = fx.event("first", Some(lease.task), None);
+            let mut late = fx.rig.event(first);
+            late.id = EventId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            let key = DeliveryKey::new(&format!("late-{n}")).unwrap();
+            late.delivery_id = DeliveryId::new(fx.rig.source.clone(), key);
+            late.correlation_id = Some(correlation);
+            let completion = late.id;
+            let (kernel, hooked) = fx.hooked();
+            let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
+            let put = peer_put(&fx.rig, Record::Event(late));
+            let handed = handoff.clone();
+            hooked.after_get(Key::Event(first), move || {
+                put();
+                handed.hand(&observer);
+            });
+            let waits = vec![wait_on(correlation, DEADLINE)];
+            let step = Step::new(vec![first, completion], waits, vec![], StepEnd::Continue);
+            let records = hooked.records();
+            let commit = || kernel.commit_step(&lease, step);
+            let destination = &fx.rig.destination;
+            let refused = KernelError::IllegalTransition;
+            assert_refused_after_hook(
+                fx.observer(),
+                records,
+                destination,
+                &handoff,
+                refused,
+                commit,
+            );
+            assert_eq!(hooked.ran().after_get, 1, "the peer's commit ran");
+            assert_eq!(fx.rig.event_status(completion), EventStatus::Pending);
+            let wait = fx.observer().get(&Key::Wait(correlation));
+            assert_eq!(wait, Ok(None), "the refused step stores no wait");
+        }
+
+        /// A registration beside two pending completions of its id stores the wait `Completed` and the earlier
+        /// event `Handled` and bound to its task in one commit, reads the id's pending events once, and leaves
+        /// the later event `Pending` and unbound.
+        fn born_completed(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let correlation = fx.rig.correlation();
+            let earlier = fx.event("earlier", None, Some(correlation));
+            let later = fx.event("later", None, Some(correlation));
+            assert!(earlier < later, "the wait takes the earlier completion");
+            let (kernel, probe, hooked) = fx.probed(false);
+            let commits = hooked.records().commits();
+            let got = kernel.register_wait(&lease, wait_on(correlation, DEADLINE));
+            assert_eq!(got, Ok(WaitState::Completed));
+            assert_eq!(hooked.records().commits(), commits + 1, "one commit");
+            let reads = probe.log().correlation_reads;
+            assert_eq!(reads, 1, "a wait stored `Completed` takes no further look");
+            completed_by(&fx, earlier, lease.task);
+            let left = fx.rig.event(later);
+            assert_eq!((left.status, left.task), (EventStatus::Pending, None));
         }
 
         /// A completion with no wait is refused in a `Continue` and in a `Finish` step, each beside an intent so
@@ -1000,6 +1247,28 @@ mod acceptance {
                 ],
                 stream,
             );
+            let next = || vec![fx.effect("comment", "next")];
+            let listing = |events: Vec<EventId>| {
+                let step = Step::new(events, vec![], next(), StepEnd::Continue);
+                fx.kernel().commit_step(&lease, step)
+            };
+            let plain = fx.event("plain", Some(lease.task), None);
+            fx.refused(KernelError::IllegalTransition, || {
+                listing(vec![plain, open_wait])
+            });
+            let other = fx.task(Serves::Goal);
+            let foreign = fx.event("foreign", Some(other.task), Some(beside));
+            fx.refused(KernelError::WrongTask, || listing(vec![foreign]));
+            let missing = EventId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            let absent = KernelError::NotFound(Key::Event(missing));
+            fx.refused(KernelError::IllegalTransition, || {
+                listing(vec![open_wait, missing])
+            });
+            fx.refused(absent, || listing(vec![missing, open_wait]));
+            let blobs = fx.rig.ports.ports().blob_store;
+            let payload = ContentHash::of(&fx.effect("comment", "next").payload);
+            let stored = blobs.get(fx.home(), &payload);
+            assert_eq!(stored, Ok(None), "a refused step stores no payload");
             fx.time_out(beside);
             let named = step(open_wait, StepEnd::Continue, Some(beside));
             assert_eq!(fx.kernel().commit_step(&lease, named), Ok(()));
@@ -1088,9 +1357,11 @@ mod acceptance {
             assert_eq!(fx.store.records().commits(), commits);
         }
 
-        /// Against a timed-out wait, an event of another correlation id is `NotCorrelated`, one bound to another
-        /// task is `WrongTask` and an absent one is `NotFound`, each left as stored; an event already handled and
-        /// unbound stays as stored, and the home completion ends `Handled`.
+        /// Against a timed-out wait, an event of another correlation id is `NotCorrelated`, also where it is
+        /// bound to another task, one of the wait's id bound to another task is `WrongTask` and an absent one is
+        /// `NotFound`, each left as stored. An absent event offered to an unregistered id answers
+        /// `NotRegistered`. An event already handled and unbound stays as stored, and the home completion ends
+        /// `Handled`.
         fn foreign_offers(n: u64) {
             let fx = Fx::new(n);
             let (lease, other) = (fx.task(Serves::Goal), fx.task(Serves::Goal));
@@ -1106,12 +1377,22 @@ mod acceptance {
                 fx.kernel()
                     .settle_wait(correlation, Settlement::Completion(event))
             };
+            let neither = fx.event("neither", Some(other.task), Some(elsewhere));
             fx.refused(KernelError::NotCorrelated, || offer(uncorrelated));
+            fx.refused(KernelError::NotCorrelated, || offer(neither));
             fx.refused(KernelError::WrongTask, || offer(foreign));
             let missing = EventId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
             fx.refused(KernelError::NotFound(Key::Event(missing)), || {
                 offer(missing)
             });
+            let unregistered = fx.rig.correlation();
+            let (before, commits) = (snapshot(fx.observer()), fx.store.records().commits());
+            let offered = fx
+                .kernel()
+                .settle_wait(unregistered, Settlement::Completion(missing));
+            assert_eq!(offered, Ok(SettleOutcome::NotRegistered));
+            assert_eq!(snapshot(fx.observer()), before);
+            assert_eq!(fx.store.records().commits(), commits);
             // An event already handled and unbound is left as stored.
             let unbound = fx.event("unbound", None, Some(correlation));
             let mut handled = fx.rig.event(unbound);
@@ -1136,7 +1417,7 @@ mod acceptance {
                 (event.status, event.task),
                 (EventStatus::Handled, Some(lease.task))
             );
-            for left in [uncorrelated, foreign] {
+            for left in [uncorrelated, neither, foreign] {
                 assert_eq!(fx.rig.event_status(left), EventStatus::Pending);
             }
         }
@@ -1294,8 +1575,11 @@ mod acceptance {
         }
 
         /// A full page of pending events bound to `other.task` shares the completion's correlation id and sorts
-        /// ahead of it, so the further look finds the completion only by reading past the first page.
-        fn look_past_a_page(n: u64) {
+        /// ahead of it. With `during`, the completion is taken in between the registration's read and its
+        /// commit, and the further look finds it only by reading past the first page. Otherwise it is stored
+        /// before the call, and the registration's first read finds it past the page, so the wait is stored
+        /// `Completed` in the call's one commit.
+        fn look_past_a_page(n: u64, during: bool) {
             let fx = Fx::new(n);
             let (lease, other) = (fx.task(Serves::Goal), fx.task(Serves::Goal));
             let correlation = fx.rig.correlation();
@@ -1326,17 +1610,28 @@ mod acceptance {
             let taken = Arc::new(Mutex::new(vec![]));
             watch_commits(&fx, &hooked, &taken);
             let stored = taken.clone();
-            hooked.before_commit(move || {
+            let take = move || {
                 let outcome = taker.intake(&source, 8).unwrap();
                 assert_eq!(outcome.stored.len(), 1);
                 stored.lock().unwrap().extend(outcome.stored);
-            });
+            };
+            if during {
+                hooked.before_commit(take);
+            } else {
+                take();
+            }
+            let commits = hooked.records().commits();
             let got = kernel.register_wait(&lease, wait_on(correlation, DEADLINE));
             assert_eq!(got, Ok(WaitState::Completed));
             assert_eq!(
                 hooked.ran().before_commit,
-                1,
+                usize::from(during),
                 "the hook ran inside the registration"
+            );
+            assert_eq!(
+                hooked.records().commits() - commits,
+                if during { 2 } else { 1 },
+                "the registration's commits"
             );
             assert!(hooked.ran().recorded > 0, "the commit observer ran");
             let [id] = taken.lock().unwrap()[..] else {
@@ -1513,8 +1808,9 @@ mod acceptance {
 
         /// A `Continue` step handles a pending completion for an already `Completed` wait and preserves the
         /// wait row. A `Continue` step that creates a wait `Completed` from an earlier completion handles a
-        /// later completion with the same correlation id. A `Park` step handles a pending completion for a
-        /// timed-out wait.
+        /// later completion with the same correlation id. A `Continue` step that names a new correlation id
+        /// twice and lists the unbound completion that its wait takes stores the wait `Completed` once and the
+        /// completion `Handled` and bound. A `Park` step handles a pending completion for a timed-out wait.
         fn steps_beside_settled(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -1548,6 +1844,12 @@ mod acceptance {
             for event in [earlier, listed] {
                 assert_eq!(fx.rig.event_status(event), EventStatus::Handled);
             }
+            let taken = fx.rig.correlation();
+            let only = fx.event("only", None, Some(taken));
+            let twice = vec![wait_on(taken, DEADLINE), wait_on(taken, DEADLINE)];
+            let step = Step::new(vec![only], twice, vec![], StepEnd::Continue);
+            assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
+            completed_by(&fx, only, lease.task);
             let timed = fx.rig.correlation();
             let registered = fx.kernel().register_wait(&lease, wait_on(timed, DEADLINE));
             assert_eq!(registered, Ok(WaitState::Open));
@@ -1563,7 +1865,8 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
         }
 
-        /// Repeat registration of an `Open` wait is read-only even when a completion is pending.
+        /// Repeat registration of an `Open` wait is read-only even when a completion is pending, and a step that
+        /// names that stored wait reads no pending completion and leaves the wait's row as stored.
         fn repeat_takes_no_look(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -1574,18 +1877,25 @@ mod acceptance {
             let completion = fx.event("after", None, Some(correlation));
             let (kernel, probe, hooked) = fx.probed(false);
             let (before, commits) = (snapshot(fx.observer()), hooked.records().commits());
-            let repeated = kernel.register_wait(&lease, request);
+            let repeated = kernel.register_wait(&lease, request.clone());
             assert_eq!(repeated, Ok(WaitState::Open));
             assert_eq!(snapshot(fx.observer()), before, "the repeat writes nothing");
             assert_eq!(hooked.records().commits(), commits);
             assert_eq!(probe.log().correlation_reads, 0, "the repeat takes no look");
             assert_eq!(fx.rig.event_status(completion), EventStatus::Pending);
+            let wait = fx.rig.row(&Key::Wait(correlation));
+            let naming = Step::new(vec![], vec![request], vec![], StepEnd::Continue);
+            assert_eq!(kernel.commit_step(&lease, naming), Ok(()));
+            let reads = probe.log().correlation_reads;
+            assert_eq!(reads, 0, "a step that finds its wait stored takes no look");
+            assert_eq!(fx.rig.row(&Key::Wait(correlation)), wait);
+            assert_eq!(fx.rig.event_status(completion), EventStatus::Pending);
         }
 
         /// `commit_step` returns `KernelError::IllegalTransition` for a finish that lists a completion bound to
         /// the finisher while another task holds the correlated wait `Open`; once a timeout settles that wait,
-        /// the same finish commits and marks the completion handled.
-        fn finish_beside_other_tasks_wait(n: u64) {
+        /// or with `cancel` a cancel of its task, the same finish commits and marks the completion handled.
+        fn finish_beside_other_tasks_wait(n: u64, cancel: bool) {
             let fx = Fx::new(n);
             let (finisher, owner) = (fx.task(Serves::Goal), fx.task(Serves::Goal));
             let correlation = fx.rig.correlation();
@@ -1599,7 +1909,12 @@ mod acceptance {
                     .commit_step(&finisher, finish(vec![event], vec![]))
             };
             fx.refused(KernelError::IllegalTransition, commit);
-            fx.time_out(correlation);
+            if cancel {
+                assert_eq!(fx.kernel().cancel_task(owner.task), Ok(()));
+                assert_eq!(fx.rig.wait(correlation).state, WaitState::Cancelled);
+            } else {
+                fx.time_out(correlation);
+            }
             assert_eq!(fx.rig.event_status(event), EventStatus::Pending);
             assert_eq!(commit(), Ok(()));
             assert_eq!(fx.rig.task(finisher.task).0.state, TaskState::Done);
@@ -1642,7 +1957,11 @@ mod acceptance {
             let mut stream = Stream::new(seed, ONCE);
             let n = stream.between(0, u64::from(u32::MAX));
             refused_beside_no_settled_wait(&mut stream, n);
-            finish_beside_other_tasks_wait(n);
+            completion_beside_planned_wait(n);
+            born_completed(n);
+            for cancel in [false, true] {
+                finish_beside_other_tasks_wait(n, cancel);
+            }
             stale_named_wait(n);
             let cancel_first = stream.chance();
             for cancel in [cancel_first, !cancel_first] {
@@ -1656,7 +1975,9 @@ mod acceptance {
             failed_look(n);
             failed_read(n);
             look_meets_a_cancel(n);
-            look_past_a_page(n);
+            for during in [true, false] {
+                look_past_a_page(n, during);
+            }
         }
 
         /// What a run called ahead of its step, named again in the step as that step's continuation.
@@ -1694,7 +2015,9 @@ mod acceptance {
         }
 
         /// A bare `Continue` mark is refused, before the ahead call and after it; after the ahead call, the same
-        /// mark with that request named commits, also where the wait settled in between.
+        /// mark with that request named commits, also where the wait settled in between. A bare mark on an absent
+        /// event is `NotFound` and one on another task's event is `WrongTask`. A continuing step with no mark
+        /// needs no continuation and commits.
         fn named_ahead(n: u64, ahead: Ahead) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -1704,6 +2027,18 @@ mod acceptance {
                     .commit_step(&lease, proceed(vec![event], vec![]))
             };
             fx.refused(KernelError::IllegalTransition, bare);
+            let missing = EventId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            let marking = |event| {
+                fx.kernel()
+                    .commit_step(&lease, proceed(vec![event], vec![]))
+            };
+            let absent = KernelError::NotFound(Key::Event(missing));
+            fx.refused(absent, || marking(missing));
+            let other = fx.task(Serves::Goal);
+            let theirs = fx.event("theirs", Some(other.task), None);
+            fx.refused(KernelError::WrongTask, || marking(theirs));
+            let unmarked = proceed(vec![], vec![]);
+            assert_eq!(fx.kernel().commit_step(&lease, unmarked), Ok(()));
             let correlation = fx.rig.correlation();
             let step = ahead_then_step(&fx, fx.kernel(), &lease, ahead, event, correlation);
             // The stored wait or intent continues the event only where the step names it.
@@ -1807,32 +2142,66 @@ mod acceptance {
             assert_eq!(waits + operations, 1, "{ahead:?}: one continuation");
         }
 
-        /// If the peer cancels the caller's task after the initial task read, `register_wait` returns
-        /// `LeaseLost` even when another task owns the requested correlation id. A `commit_step` call that only
-        /// marks an event handled also returns `LeaseLost`.
+        /// A call whose refusal the task row read at its start justifies, made under a lease that is lost
+        /// after that read.
+        #[derive(Debug, Clone, Copy)]
+        enum Refused {
+            /// `register_wait` on a correlation id that another task registered: `WrongTask`.
+            Registration,
+            /// A bare `Continue` mark: `IllegalTransition`.
+            BareMark,
+            /// A step that marks an absent event: `NotFound`.
+            AbsentEvent,
+            /// A step that marks another task's event: `WrongTask`.
+            ForeignEvent,
+            /// A finish over an `Intended` operation: `Unproven(Evidence)`.
+            Unevidenced,
+        }
+
+        /// If the peer cancels the caller's task after the initial task read, each call of `Refused` returns
+        /// `LeaseLost` in place of its refusal. The call's first read of the task returns the row stored before
+        /// the cancel.
         fn lost_lease(n: u64) {
-            for registration in [true, false] {
+            let rows = [
+                Refused::Registration,
+                Refused::BareMark,
+                Refused::AbsentEvent,
+                Refused::ForeignEvent,
+                Refused::Unevidenced,
+            ];
+            for row in rows {
                 let fx = Fx::new(n);
                 let (lease, owner) = (fx.task(Serves::Goal), fx.task(Serves::Goal));
                 let correlation = fx.rig.correlation();
                 let event = fx.event("lost", Some(lease.task), None);
-                let (kernel, hooked) = fx.hooked();
+                let theirs = fx.event("theirs", Some(owner.task), None);
+                let missing = EventId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+                let next = fx.effect("comment", "next");
+                if matches!(row, Refused::Unevidenced) {
+                    let requested = fx.kernel().request_effect(&lease, next.clone());
+                    assert!(requested.is_ok(), "the intent is stored ahead");
+                }
+                let (kernel, probe, hooked) = fx.probed(false);
                 let (peer, _) = fx.worker();
                 let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
                 let (handed, task) = (handoff.clone(), lease.task);
+                let leased = fx.rig.row(&Key::Task(task)).version();
                 hooked.after_get(Key::Task(task), move || {
                     let request = wait_on(correlation, DEADLINE);
                     assert_eq!(peer.register_wait(&owner, request), Ok(WaitState::Open));
                     assert_eq!(peer.cancel_task(task), Ok(()));
                     handed.hand(&observer);
                 });
-                let call = || {
-                    if registration {
+                let marking = |event| kernel.commit_step(&lease, proceed(vec![event], vec![next]));
+                let call = || match row {
+                    Refused::Registration => {
                         let request = wait_on(correlation, DEADLINE);
                         kernel.register_wait(&lease, request).map(drop)
-                    } else {
-                        kernel.commit_step(&lease, proceed(vec![event], vec![]))
                     }
+                    Refused::BareMark => kernel.commit_step(&lease, proceed(vec![event], vec![])),
+                    Refused::AbsentEvent => marking(missing),
+                    Refused::ForeignEvent => marking(theirs),
+                    Refused::Unevidenced => kernel.commit_step(&lease, finish(vec![], vec![])),
                 };
                 let records = hooked.records();
                 let lost = KernelError::LeaseLost;
@@ -1845,7 +2214,13 @@ mod acceptance {
                     lost,
                     call,
                 );
-                assert_eq!(hooked.ran().after_get, 1, "the peer's commits ran");
+                assert_eq!(hooked.ran().after_get, 1, "{row:?}: the peer's commits ran");
+                let first = probe.first_get(&Key::Task(task));
+                assert_eq!(
+                    first,
+                    Some(leased),
+                    "{row:?}: the cancel landed after the read"
+                );
             }
         }
 
