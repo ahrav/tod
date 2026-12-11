@@ -393,66 +393,148 @@ mod bench {
     }
 }
 
-/// Failing controls of the L-5 check and a replay of the case `score` in a fresh process. The paths stand
-/// outside `bench::limbo::`, so the grader's filter selects the five graded cases alone.
+/// Failing controls of the L-5 check and of the fault check, and a replay of the case `score` in a fresh
+/// process. The paths stand outside `bench::limbo::`, so the grader's filter selects the five graded cases alone.
+/// Each control takes an episode that both checks accept, outside any region whose panic it expects, edits it,
+/// and requires the check under test alone to refuse the edit with its own message.
 mod controls {
+    use std::panic::{self, AssertUnwindSafe};
     use std::process::Command;
 
-    use tod_sim::limbo::{self, Episode};
+    use tod_core::records::{Operation, OperationState};
+    use tod_sim::limbo::{self, Episode, Mode};
 
-    use crate::bench::limbo::{assert_l5, mode, run};
+    use crate::bench::limbo::{assert_faults, assert_l5, mode, run};
 
-    #[test]
-    #[should_panic(expected = "row 3 missed its fault")]
-    fn repeated_fault_on_one_row_cannot_cover_another() {
-        let mut episode = batch();
-        episode.ledger.faults = vec![2, 1, 1, 0];
-        crate::bench::limbo::assert_faults(&episode, limbo::Mode::PartialTimeout);
-    }
-
-    /// The first episode of `partial_timeout`: rows 0 and 1 each hold one write under a `Confirmed` operation,
-    /// and rows 2 and 3 hold none beside an `Unknown` operation. The L-5 check accepts it as the run left it.
-    fn batch() -> Episode {
-        let episode = mode(run(), "partial_timeout").episodes[0].clone();
-        assert_l5("partial_timeout", 0, 0, &episode);
+    /// Episode 0 of `mode` as the run left it, after both checks accept it. A panic here fails the control.
+    fn accepted(mode_of: Mode) -> Episode {
+        let episode = mode(run(), mode_of.name()).episodes[0].clone();
+        l5(&episode);
+        assert_faults(&episode, mode_of);
         episode
     }
 
+    fn l5(episode: &Episode) {
+        assert_l5("partial_timeout", 0, run().seed(), episode);
+    }
+
+    fn faults(episode: &Episode) {
+        assert_faults(episode, Mode::PartialTimeout);
+    }
+
+    /// Requires `check` to panic on `episode` with a message that holds `expected`.
+    fn refuses(check: impl Fn(&Episode), episode: &Episode, expected: &str) {
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| check(episode)));
+        let payload = caught.expect_err("the check refuses the edited episode");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+            })
+            .unwrap_or_default();
+        assert!(
+            message.contains(expected),
+            "the refusal names {expected:?}: {message}"
+        );
+    }
+
+    /// The first episode of `partial_timeout`: rows 0 and 1 each hold one write under a `Confirmed` operation,
+    /// and rows 2 and 3 hold none beside an `Unknown` operation.
+    fn batch() -> Episode {
+        accepted(Mode::PartialTimeout)
+    }
+
+    /// The ledger arm's operation row for row `row` of the batch.
+    fn row(episode: &mut Episode, row: usize) -> &mut Operation {
+        let to = episode.required[row].clone();
+        let operations = episode.ledger.operations.iter_mut();
+        let mut found = operations.filter(|operation| operation.destination == to);
+        found.next().expect("one operation row for the row")
+    }
+
     #[test]
-    #[should_panic(expected = "under its operation's id")]
+    fn repeated_fault_on_one_row_cannot_cover_another() {
+        let mut episode = batch();
+        episode.ledger.faults = vec![2, 1, 1, 0];
+        refuses(faults, &episode, "row 3 missed its fault");
+    }
+
+    #[test]
+    fn a_fault_counted_and_not_applied_is_refused() {
+        let mut episode = batch();
+        let first = &mut episode.baseline.calls[0];
+        (first.answer, first.written) = (None, 1);
+        refuses(
+            faults,
+            &episode,
+            "baseline row 0 counted a fault the wrapper did not apply",
+        );
+    }
+
+    #[test]
+    fn a_fault_counted_in_the_control_is_refused() {
+        let mut episode = accepted(Mode::None);
+        episode.baseline.faults[0] = 1;
+        let control = |episode: &Episode| assert_faults(episode, Mode::None);
+        refuses(control, &episode, "control baseline row 0");
+    }
+
+    #[test]
     fn l5_refuses_a_write_held_beside_another_row() {
         let mut episode = batch();
         episode.ledger.writes.swap(0, 1);
-        assert_l5("partial_timeout", 0, 0, &episode);
+        refuses(l5, &episode, "under its operation's id");
     }
 
     #[test]
-    #[should_panic(expected = "one write bucket for each row")]
     fn l5_refuses_a_missing_write_bucket() {
         let mut episode = batch();
         episode.ledger.writes.pop();
-        assert_l5("partial_timeout", 0, 0, &episode);
+        refuses(l5, &episode, "one write bucket for each row");
     }
 
     #[test]
-    #[should_panic(expected = "an operation Confirmed at")]
     fn l5_refuses_a_confirmed_operation_with_no_write_held() {
         let mut episode = batch();
         episode.ledger.writes[0].clear();
-        assert_l5("partial_timeout", 0, 0, &episode);
+        refuses(l5, &episode, "an operation Confirmed at");
     }
 
     #[test]
-    #[should_panic(expected = "the stored receipt and the held write's")]
     fn l5_refuses_a_receipt_on_an_unknown_operation() {
         let mut episode = batch();
         let receipt = episode.ledger.writes[0][0].receipt().clone();
-        let unknown = episode.required[2].clone();
-        let operations = episode.ledger.operations.iter_mut();
-        for operation in operations.filter(|operation| operation.destination == unknown) {
-            operation.receipt = Some(receipt.clone());
-        }
-        assert_l5("partial_timeout", 0, 0, &episode);
+        row(&mut episode, 2).receipt = Some(receipt);
+        refuses(l5, &episode, "the stored receipt and the held write's");
+    }
+
+    /// A `Confirmed` row that holds the other `Confirmed` row's receipt beside its own held write.
+    #[test]
+    fn l5_refuses_another_writes_receipt_on_a_confirmed_row() {
+        let mut episode = batch();
+        let other = episode.ledger.writes[1][0].receipt().clone();
+        assert_ne!(Some(&other), row(&mut episode, 0).receipt.as_ref());
+        row(&mut episode, 0).receipt = Some(other);
+        refuses(l5, &episode, "the stored receipt and the held write's");
+    }
+
+    /// A row stored `Unknown` beside its own held write and that write's receipt.
+    #[test]
+    fn l5_refuses_a_row_not_confirmed_beside_its_write() {
+        let mut episode = batch();
+        row(&mut episode, 0).state = OperationState::Unknown;
+        refuses(l5, &episode, "an operation Unknown at");
+    }
+
+    #[test]
+    fn l5_refuses_two_rows_at_one_destination() {
+        let mut episode = batch();
+        let twin = row(&mut episode, 0).clone();
+        episode.ledger.operations.push(twin);
+        refuses(l5, &episode, "one operation row for");
     }
 
     /// The child process runs the case `score` alone at `TOD_SEED=7`. Its standard error holds one score line
