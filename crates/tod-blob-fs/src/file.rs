@@ -61,8 +61,10 @@ impl FsBlobStore {
     /// stand raised to the store's cap, and the store's bound holds. An accepted `adopt` leaves these settings commentlint: allow(JUDGE)
     /// changed and gives the caller's checkpoint on close back. A refused `adopt` drops the connection with its commentlint: allow(JUDGE)
     /// checkpoint on close held, or interrupted and given back as `release` states, and with the settings its commentlint: allow(JUDGE)
-    /// checks reached: a refusal at the transaction, file or length check leaves every other setting as the commentlint: allow(JUDGE)
-    /// caller gave it; from the next step on the chunk size is cleared and `mmap_size` is 0, so the close's commentlint: allow(JUDGE)
+    /// checks reached. The transaction and attachment checks inspect the connection. The file check reads the
+    /// main database's name and the length check reads the file's metadata. All four checks preserve the
+    /// connection's settings. `admit` clears the chunk size and sets `mmap_size` to 0 after these four
+    /// checks, so from there on the close's
     /// checkpoint writes whole pages alone, and from the synchronous level on `synchronous` and commentlint: allow(JUDGE)
     /// `read_uncommitted` are set too. commentlint: allow(JUDGE)
     /// The caller opens the connection on a private cache and the engine's default file system, finalizes commentlint: allow(JUDGE)
@@ -106,7 +108,8 @@ impl FsBlobStore {
     /// # Errors
     ///
     /// The refusals, in the order the code runs them: `AlreadyOpen`; `InTransaction` for a connection commentlint: allow(JUDGE)
-    /// inside a transaction or with an active statement; `OtherFile` for a connection whose main database is commentlint: allow(JUDGE)
+    /// inside a transaction or with an active statement; `Unsupported` for an attached database; `OtherFile`
+    /// for a connection whose main database is
     /// a file other than the compartment's file under this root, or whose moved-file check fails or reports commentlint: allow(JUDGE)
     /// a move, which refuses it before any statement runs, or whose file name is no UTF-8 while the engine commentlint: allow(JUDGE)
     /// reads it back as UTF-8, which a connection whose text is UTF-16 does; `ApplicationId { found: 0 }` commentlint: allow(JUDGE)
@@ -200,9 +203,10 @@ impl FsBlobStore {
 
     /// `install` admits the connection, which holds its close checkpoint, and then restores `saved`, or the
     /// engine's default for the lazy open. A refused connection closes with its close checkpoint held, so the
-    /// close copies no frame into the refused file. Where `admit` found no log, index or journal beside the file
-    /// before its first read (`made`), which it reads after it cleared the chunk size and the memory map,
-    /// `release` lets the close remove the log and index that read made.
+    /// refused file keeps its bytes. `admit` refuses an attached database before its first statement, so
+    /// every connection that reaches `release` holds the main file alone. `admit` clears the chunk size and
+    /// the memory map and then reads whether a log, an index or a journal stands beside the file (`made`);
+    /// where none does, `release` lets the close remove the log and index that the first read made.
     fn install(
         &self,
         state: &mut State,
@@ -239,6 +243,12 @@ impl FsBlobStore {
         if !connection.is_autocommit() || connection.is_busy() {
             return Err(OpenError::InTransaction);
         }
+        if !matches!(
+            connection.db_name(2),
+            Err(rusqlite::Error::InvalidDatabaseIndex(_))
+        ) {
+            return Err(OpenError::unsupported("check for attached databases"));
+        }
         if adopted && !names_file(connection, &self.path(compartment))? {
             return Err(OpenError::OtherFile);
         }
@@ -271,12 +281,6 @@ impl FsBlobStore {
             .map_err(OpenError::engine(WRITABLE))?;
         if read_only || scalar::<bool>(connection, "PRAGMA query_only", WRITABLE)? {
             return Err(OpenError::unsupported(WRITABLE));
-        }
-        if !matches!(
-            connection.db_name(2),
-            Err(rusqlite::Error::InvalidDatabaseIndex(_))
-        ) {
-            return Err(OpenError::unsupported("check for attached databases"));
         }
         let locking: String = scalar(connection, "PRAGMA main.locking_mode", LOCKING)?;
         if !locking.eq_ignore_ascii_case("normal") {

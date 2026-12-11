@@ -555,4 +555,87 @@ mod adopt {
             dir.finish();
         }
     }
+
+    /// A refused `adopt` of a connection with an attached database leaves the attached file's length, bytes
+    /// and log as they were. The attached file runs in write-ahead mode, the connection sets its chunk size
+    /// to 64 KiB and holds its shared lock, and a peer commits 20,000 bytes into its log and closes. The
+    /// connection's lock keeps the peer's close from checkpointing, so the connection's close is the attached
+    /// file's last and finds the peer's frames past the file's length. The compartment's file runs in
+    /// rollback mode, so committed write-ahead frames reside only in the attached file's log. `adopt` refuses
+    /// the attachment before every other check and keeps the close checkpoint held; a close checkpoint would
+    /// round the attached file up to 65,536 bytes through its chunk size.
+    #[test]
+    fn a_refused_attachment_keeps_the_attached_files_length_and_log() {
+        let at = compartment(11);
+        let (dir, root) = stored("a_refused_attachment_keeps_the_attached_file", at, b"warm");
+        let path = file_of(&root, at);
+        let mode: String = engine_open(&path)
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .expect("switch the compartment's file to rollback mode");
+        assert_eq!(mode, "delete");
+        let other = dir.made_database(dir.join("other.db"));
+        let mut other_log = other.clone().into_os_string();
+        other_log.push("-wal");
+        let other_log = PathBuf::from(other_log);
+        let made = Connection::open(&other).expect("make the attached file");
+        let mode: String = made
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .expect("switch the attached file to the write-ahead log");
+        assert_eq!(mode, "wal");
+        made.execute_batch("CREATE TABLE item (data BLOB NOT NULL)")
+            .expect("make the attached table");
+        made.close().expect("close the attached file");
+        let connection = engine_open(&path);
+        connection
+            .execute(
+                "ATTACH DATABASE ?1 AS other",
+                [other.to_str().expect("a UTF-8 path")],
+            )
+            .expect("attach the file");
+        connection
+            .file_control(
+                Some("other"),
+                rusqlite::FileControl::ChunkSize(&mut (64 << 10)),
+            )
+            .expect("set the attached file's chunk size");
+        let rows: i64 = connection
+            .query_row("SELECT count(*) FROM other.item", [], |row| row.get(0))
+            .expect("read the attached file");
+        assert_eq!(rows, 0);
+        let peer = Connection::open(&other).expect("open the peer");
+        peer.execute(
+            "INSERT INTO item (data) VALUES (?1)",
+            [vec![0x5A_u8; 20_000]],
+        )
+        .expect("commit the peer's growth");
+        peer.close().expect("close the peer");
+        let file = || fs::read(&other).expect("read the attached file");
+        let log = || fs::read(&other_log).expect("read the attached file's log");
+        let (before, frames) = (file(), log());
+        assert!(
+            before.len() < 20_000,
+            "the peer's frames grow the file past its length: {}",
+            before.len()
+        );
+        let store = open(&root);
+        assert_eq!(
+            store.adopt(at, connection),
+            Err(OpenError::Unsupported {
+                check: "check for attached databases"
+            })
+        );
+        let after = file();
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "the attached file keeps its length"
+        );
+        assert!(after == before, "the attached file's bytes stay");
+        assert!(
+            log() == frames,
+            "the attached file's log keeps the peer's frames"
+        );
+        drop(store);
+        dir.finish();
+    }
 }

@@ -2132,7 +2132,10 @@ configuration, which no authorizer can block, and restores the caller's setting 
 so a refused connection, which `adopt` drops, leaves its log as it was whatever its synchronous level. This
 replaces the rollback and level raise of the review panel's first round, which an authorizer could turn into no
 operation. It then refuses, in this order, a compartment the handle already holds open (`AlreadyOpen`), a
-connection inside a transaction or with an active statement (`InTransaction`), and a connection whose main
+connection inside a transaction or with an active statement (`InTransaction`), a connection with an attached
+database (`Unsupported`, any answer for the third schema slot but "no such slot", read from the connection
+with no statement, so that every connection a later refusal releases holds the main file alone; the ninth
+delta round's C5), and a connection whose main
 database is a file other than the compartment's file under this root (`OtherFile`): the engine's moved-file
 check runs first and refuses, before any statement, a connection whose file name now names another file or
 whose check fails, as on a memory database; then the name the engine holds is compared by the resolved
@@ -2178,7 +2181,7 @@ among the caller's duties ahead of such configuration (the fourth delta round's 
 connection on another root's file keeps its pager's settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a
 connection on a shared cache reads no other connection's uncommitted row; then it refuses, each as
 `Unsupported` with the check's name, a setting read back other than it was set, a read-only or `query_only`
-connection, an attached database (any answer for the third schema slot but "no such slot"), a main locking mode
+connection, a main locking mode
 other than normal, and a connection whose `temp` schema holds an object, since the fixed statement texts name
 `blob` without a schema and a `temp` table or trigger would take their writes; and a check transaction that does
 not start or does not end. The caller of `adopt` opens the connection on a private cache and the engine's
@@ -2229,16 +2232,18 @@ bytes past the small bound of 261,632 through a second put that takes no page.
 
 The lazy open and `adopt` now clear the main file's chunk size, through rusqlite's safe
 `Connection::file_control`, and set `mmap_size` to 0 and read it back, on each connection they check, directly
-after the transaction, file and length checks and before they read whether a log, an index or a journal stands
+after the transaction, attachment, file and length checks and before they read whether a log, an index or a journal stands
 beside the file (`made`); both are settings `adopt` changes on the caller's connection. A store connection
 then rounds the file to no chunk, and the file's length is its page count times its page size. The eighth
 delta round's C5 found that the clear, which then ran after the checks, left every refusal between `made` and
 the clear, and the refusal at the cap, to give the close checkpoint back on a connection with the caller's
 chunk size or memory map: the close's checkpoint sends its size hint (`SQLITE_FCNTL_SIZE_HINT`) before it
 reads the interrupt, and the hint rounds the file up to a whole chunk, or under a memory map extends it to the
-log's committed size, so a refused `adopt` changed the file's length. The two settings follow the three checks
+log's committed size, so a refused `adopt` changed the file's length. The two settings follow the four checks
 that refuse before `made`, which keep the close checkpoint held and every other setting as the caller gave it:
-the file check runs before any setting, as "A compartment's file is checked as the record store's file is"
+the attachment check runs first, from the connection's database slots with no statement (the ninth delta
+round's C5), so that every connection a refusal releases holds the main file alone, and the file check runs
+before any setting, as "A compartment's file is checked as the record store's file is"
 states, and the engine answers the chunk control on a memory database with `SQLITE_NOTFOUND`. `mmap_size` is
 set by its pragma, which loads no schema, so that the pager's own limit is 0 as well: the pager hands its
 limit to the file again when it opens the log or changes the page size, which would undo a limit set through
