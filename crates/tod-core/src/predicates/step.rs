@@ -150,7 +150,7 @@ mod tests {
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
     use crate::records::{
         CompartmentId, ContentHash, EventStatus, Key, OperationId, OperationState, ScopeId, Serves,
-        SubjectId, Task, TaskState, WaitState,
+        SubjectId, Task, TaskState, WaitState, WorkerId,
     };
 
     fn history() -> Vec<Fixture> {
@@ -342,6 +342,13 @@ mod tests {
                 }
                 let mut after = before.clone();
                 after.task(1, later, stored);
+                if stored % 2 == 0 {
+                    let holder = WorkerId::mint(at(1), 1).expect("inside the id range");
+                    after.edit_task(1, |task| {
+                        task.lease_holder = Some(holder);
+                        task.lease_expires_at = Some(at(2_000_000));
+                    });
+                }
                 let enters = later == TaskState::Cancelled && earlier != Some(TaskState::Cancelled);
                 let kept = earlier.is_none() || stored <= held;
                 let found = i6_h(&before.snapshot(), &after.snapshot());
@@ -378,7 +385,10 @@ mod tests {
                 after.edit_operation(1, MAIL, |operation| {
                     operation.state = later;
                     match change {
-                        1 => operation.payload_hash = ContentHash::of(b"other bytes"),
+                        1 => {
+                            operation.payload_hash = ContentHash::of(b"other bytes");
+                            operation.scope = ScopeId::mint(at(1), 3).expect("inside the id range");
+                        }
                         2 => operation.task = task_id(2),
                         3 => operation.destination = destination(TRACKER),
                         4 => operation.compartment = elsewhere,
@@ -455,7 +465,17 @@ mod tests {
                 settled.edit_wait(7, |wait| wait.state = WaitState::Completed);
                 let mut requested = before.clone();
                 requested.operation(1, TRACKER, OperationState::Intended, None);
+                let mut receipted = before.clone();
+                receipted.edit_operation(1, MAIL, |operation| {
+                    operation.receipt = Some(receipt(MAIL));
+                });
+                if held.is_none() {
+                    let mut granted = before.clone();
+                    granted.task(1, TaskState::Running, 5);
+                    differences.push(("its task created under the lease's token", granted, false));
+                }
                 differences.extend([
+                    ("a receipt alone", receipted, false),
                     ("a settlement", settled, false),
                     ("a new operation", requested, false),
                     ("an event", one_event, false),

@@ -502,9 +502,16 @@ mod tests {
 
     #[test]
     fn a_probe_of_a_source_without_a_cursor_fails_i5_e() {
-        let tally = probe(&history(), "omega", NOW, HealthState::Quiet);
         let omega = Concern::Source(source("omega"));
-        assert_violation(&tally, "i5_e", "I5.e", &omega);
+        for state in [
+            HealthState::Quiet,
+            HealthState::Busy,
+            HealthState::Stale,
+            HealthState::Unreadable,
+        ] {
+            let tally = probe(&history(), "omega", NOW, state);
+            assert_violation(&tally, "i5_e", "I5.e", &omega);
+        }
     }
 
     #[test]
