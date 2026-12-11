@@ -8,6 +8,7 @@ mod bench {
         use std::sync::OnceLock;
 
         use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
         use tod_core::records::{DestinationId, Operation, OperationId, OperationState, Timestamp};
         use tod_sim::limbo::{self, Arm, Call, Episode, Mode, ModeRun, Run};
 
@@ -242,18 +243,32 @@ mod bench {
                         );
                     }
                 }
-                for episode in &mode.episodes {
-                    assert_faults(episode, mode.mode);
+                for (n, episode) in mode.episodes.iter().enumerate() {
+                    assert_faults(episode, mode.mode, drawn_tail(seed, mode.mode, n));
                 }
             }
             assert_control(run);
+        }
+
+        /// The tail delay the plan of episode `n` of `mode` draws at `seed`. The episode's stream is seeded with
+        /// `seed` XOR the high half of the first draw of a stream seeded with the episode's ordinal in
+        /// (mode, episode) order; the low half of its first draw picks a point of the harness's 181-point grid,
+        /// each point the one before it times 1.02927 from 40 seconds, rounded down.
+        pub(crate) fn drawn_tail(seed: u64, mode: Mode, n: usize) -> u64 {
+            let position = Mode::ALL.iter().position(|&each| each == mode);
+            let ordinal = position.expect("a mode of the run") as u64 * EPISODES + n as u64;
+            let salt = (InMemoryEntropy::new(ordinal).next_u128() >> 64) as u64;
+            let draw = InMemoryEntropy::new(seed ^ salt).next_u128() as u64;
+            (0..draw % 181).fold(40_000, |delay, _| delay * 102_927 / 100_000)
         }
 
         /// The fault check of one episode, for each arm and each required row. The control counts no fault and
         /// every call passes. Every other mode counts a fault and shows its effect on the row's first call; the
         /// outage shows it on every call of the row and a one-shot fault on no call past the first. The calls
         /// that show the effect number the faults the wrapper counted.
-        pub(crate) fn assert_faults(episode: &Episode, mode: Mode) {
+        ///
+        /// `tail` is the delay the episode's plan drew, which `timeout_late_tail` applies to its late request.
+        pub(crate) fn assert_faults(episode: &Episode, mode: Mode, tail: u64) {
             for (arm, pick) in ARMS {
                 let record = pick(episode);
                 let counts = &record.faults;
@@ -293,7 +308,7 @@ mod bench {
                     let here = calls.filter(|(_, call)| call.to == *to);
                     let context = format!("{mode:?} {arm} row {row}");
                     let show = |(&sent, call): (&(Timestamp, OperationId), &Call)| {
-                        applied(mode, row, sent, call, &record.landed, &context)
+                        applied(mode, row, sent, call, &record.landed, tail, &context)
                     };
                     let shown: Vec<bool> = here.map(show).collect();
                     let owed: Vec<bool> = (0..shown.len())
@@ -319,14 +334,16 @@ mod bench {
 
         /// Whether `call`, the wrapper's record of one call to row `row` sent as `sent` (its store time and
         /// operation id), shows the effect of the mode's fault, with `landed` the requests the wrapper landed
-        /// late and `context` the row's name in a failure. A call that left a request in flight requires that
-        /// request to land once, under its own id at its own destination, at or after its due time.
+        /// late, `tail` the episode's drawn tail delay and `context` the row's name in a failure. A call that left
+        /// a request in flight requires that request's delay to be its mode's, and the request to land once,
+        /// under its own id at its own destination, at or after its due time.
         fn applied(
             mode: Mode,
             row: usize,
             sent: (Timestamp, OperationId),
             call: &Call,
             landed: &[(Timestamp, OperationId, DestinationId)],
+            tail: u64,
             context: &str,
         ) -> bool {
             use PortErrorKind::{OutcomeUnknown, Refused, Unavailable};
@@ -335,11 +352,15 @@ mod bench {
             let dropped = (unknown, 1, 0, None);
             let lost = (unknown, 1, 1, None);
             let refused = |kind| seen == (Some(kind), 0, 0, None);
-            let late = |range: std::ops::RangeInclusive<u64>| {
+            let late = |expected: u64| {
                 let Some(due) = call.landing else {
                     return false;
                 };
                 let delay = due.as_millis() - sent.0.as_millis();
+                assert_eq!(
+                    delay, expected,
+                    "{context}: the late request's delay against its mode's"
+                );
                 let of = |&&(_, id, ref there): &&(Timestamp, OperationId, DestinationId)| {
                     id == sent.1 && *there == call.to
                 };
@@ -350,15 +371,14 @@ mod bench {
                     call.to.as_str()
                 );
                 (call.answer, call.reached, call.written) == (unknown, 0, 0)
-                    && range.contains(&delay)
             };
             match mode {
                 Mode::TimeoutPre | Mode::Http500Pre => seen == dropped,
                 Mode::TimeoutPost | Mode::Http500Post => seen == lost,
                 Mode::PartialTimeout if row < 2 => seen == lost,
                 Mode::PartialTimeout => seen == dropped,
-                Mode::TimeoutLate => late(90_000..=90_000),
-                Mode::TimeoutLateTail => late(40_000..=7_200_000),
+                Mode::TimeoutLate => late(90_000),
+                Mode::TimeoutLateTail => late(tail),
                 Mode::DuplicateDelivery => seen == (None, 2, 1, None),
                 Mode::Http503Transient | Mode::RateLimit | Mode::Outage => refused(Unavailable),
                 Mode::SchemaDrift => refused(Refused),
@@ -473,13 +493,13 @@ mod controls {
     use tod_core::records::{Operation, OperationState};
     use tod_sim::limbo::{self, Episode, Mode};
 
-    use crate::bench::limbo::{assert_faults, assert_l5, mode, run};
+    use crate::bench::limbo::{assert_faults, assert_l5, drawn_tail, mode, run};
 
     /// Episode 0 of `mode` as the run left it, after both checks accept it. A panic here fails the control.
     fn accepted(mode_of: Mode) -> Episode {
         let episode = mode(run(), mode_of.name()).episodes[0].clone();
         l5(&episode);
-        assert_faults(&episode, mode_of);
+        assert_faults(&episode, mode_of, drawn_tail(run().seed(), mode_of, 0));
         episode
     }
 
@@ -488,7 +508,8 @@ mod controls {
     }
 
     fn faults(episode: &Episode) {
-        assert_faults(episode, Mode::PartialTimeout);
+        let tail = drawn_tail(run().seed(), Mode::PartialTimeout, 0);
+        assert_faults(episode, Mode::PartialTimeout, tail);
     }
 
     /// Requires `check` to panic on `episode` with a message that holds `expected`.
@@ -547,7 +568,8 @@ mod controls {
     fn a_fault_counted_in_the_control_is_refused() {
         let mut episode = accepted(Mode::None);
         episode.baseline.faults[0] = 1;
-        let control = |episode: &Episode| assert_faults(episode, Mode::None);
+        let tail = drawn_tail(run().seed(), Mode::None, 0);
+        let control = |episode: &Episode| assert_faults(episode, Mode::None, tail);
         refuses(control, &episode, "control baseline row 0");
     }
 
