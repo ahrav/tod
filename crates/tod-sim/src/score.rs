@@ -83,11 +83,11 @@ impl Score {
         line
     }
 
-    /// Writes the line and its line end to standard error as one string.
+    /// Writes a line end, the line and its line end to standard error as one string, so the line starts a
+    /// line of its own after any partial line, such as the progress marks of a quiet test run.
     pub fn emit(&self) {
-        let mut line = self.line();
-        line.push('\n');
-        eprint!("{line}");
+        let text = format!("\n{}\n", self.line());
+        eprint!("{text}");
     }
 
     fn write(&self, out: &mut String) {
