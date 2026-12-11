@@ -17,6 +17,7 @@ mod acceptance {
             use std::thread::{self, JoinHandle};
             use std::time::{Duration, Instant};
 
+            use rusqlite::config::DbConfig;
             use rusqlite::{Connection, OpenFlags, params};
             use tod_blob_fs::{Durability, ErrorClass, FsBlobStore, OpenError};
             use tod_core::port_error::{PortError, PortErrorKind};
@@ -1715,6 +1716,45 @@ mod acceptance {
                     }
                 }
                 let [log, shm, journal] = [&names[1], &names[2], &names[3]];
+                owner_file(&path, &base);
+                {
+                    let writer = engine_open(&path);
+                    writer
+                        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                        .expect("keep the log at the writer's close");
+                    writer
+                        .execute_batch("PRAGMA user_version = 2")
+                        .expect("commit a newer layout into the log");
+                }
+                let held = || [&path, log].map(|name| fs::read(name).ok());
+                let before = held();
+                assert!(
+                    before[1].as_ref().is_some_and(|log| !log.is_empty()),
+                    "the log holds the newer layout's frames"
+                );
+                assert_eq!(
+                    store.adopt(home, engine_open(&path)),
+                    Err(OpenError::NewerLayout { found: 2 })
+                );
+                assert!(
+                    held() == before,
+                    "a refused adopt leaves the file and its log"
+                );
+                assert_eq!(kind(store.get(home, &hash)), PortErrorKind::Refused);
+                assert!(
+                    held() == before,
+                    "a refused get leaves the file and its log"
+                );
+                assert_eq!(kind(store.put(home, &payload)), PortErrorKind::Refused);
+                assert!(
+                    held() == before,
+                    "a refused put leaves the file and its log"
+                );
+                for name in &names {
+                    if name.exists() {
+                        fs::remove_file(name).expect("remove the fixture");
+                    }
+                }
                 type Planted<'a> = (&'a str, &'a [(&'a PathBuf, u32, &'a [u8])], &'a str);
                 let planted: [Planted<'_>; 11] = [
                     (

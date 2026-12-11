@@ -948,6 +948,20 @@ to 2 to 23 bytes, give "not a database" (code 26); a cut of 24 bytes up to the f
 transaction, the engine's error classes and the quarantine are written in each of the two adapter crates:
 adapters share code through the core alone, and the core holds no engine code.
 
+### A refused lazy open keeps the compartment's file and its log
+
+Issue 38 asks that a refused compartment file keep its bytes. The lazy open turns off the checkpoint on close
+of the connection it opened before the first check, as `adopt` does, and turns it back on at admission. At a
+refusal it turns it back on only where the log reads absent or empty directly before the connection drops, so
+the close folds nothing and removes the empty log and index that the connection opened; otherwise the refused
+connection closes with the file and its log as they were. Frames a peer commits between that read and the
+close are folded into the file: that window is a stated limit, the one the record store's `settle` states on
+its own refused connections. Before this, a refusal such as `NewerLayout` on the last connection folded
+committed frames into the file and removed its log. The acceptance case `refused_compartment_files` builds a
+file whose log holds a newer layout's committed frame and compares the file and the log byte for byte directly
+after each refused `adopt`, `get` and `put`. This replaces the first delta round's decline of C64, whose reason
+rested on a sentence of issue 36 about the record store.
+
 ### A repeat is found by comparing bytes in the engine
 
 `put(compartment, bytes)` hashes the bytes and asks the engine whether a row with that hash holds equal bytes:

@@ -136,11 +136,20 @@ impl FsBlobStore {
             if linked {
                 return Err(OpenError::unsupported("refuse a linked engine file"));
             }
-            self.install(state, compartment, open_file(&path)?, None)?;
+            let connection = open_file(&path)?;
+            connection
+                .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
+                .map_err(OpenError::engine(GUARD))?;
+            self.install(state, compartment, connection, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
 
+    /// `install` admits the connection, which holds its close checkpoint, and then restores `saved`, or the
+    /// engine's default for the lazy open. A connection of the lazy open that the checks refuse takes the
+    /// default back only where the log reads absent or empty as the refusal returns, so its close folds
+    /// nothing and removes the empty log and index it opened; frames a peer commits between that read and the
+    /// close are folded into the file. Any other refused connection closes with its log as it was.
     fn install(
         &self,
         state: &mut State,
@@ -148,20 +157,50 @@ impl FsBlobStore {
         connection: Connection,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
+        let checked = self.admit(&connection, compartment, saved.is_some());
+        if checked.is_err() && saved.is_none() {
+            let log = fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"));
+            if log.map_or_else(
+                |error| error.kind() == ErrorKind::NotFound,
+                |log| log.len() == 0,
+            ) {
+                drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, false));
+            }
+        }
+        checked?;
+        connection
+            .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved.unwrap_or(false))
+            .map_err(OpenError::engine(GUARD))?;
+        state.open.insert(
+            compartment,
+            Compartment {
+                connection,
+                synced: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn admit(
+        &self,
+        connection: &Connection,
+        compartment: CompartmentId,
+        adopted: bool,
+    ) -> Result<(), OpenError> {
         if !connection.is_autocommit() || connection.is_busy() {
             return Err(OpenError::InTransaction);
         }
-        if saved.is_some() && !names_file(&connection, &self.path(compartment))? {
+        if adopted && !names_file(connection, &self.path(compartment))? {
             return Err(OpenError::OtherFile);
         }
         set(
-            &connection,
+            connection,
             "synchronous",
             self.durability.synchronous(),
             "set the synchronous level",
         )?;
         set(
-            &connection,
+            connection,
             "read_uncommitted",
             0,
             "turn off uncommitted reads",
@@ -169,7 +208,7 @@ impl FsBlobStore {
         let read_only = connection
             .is_readonly(rusqlite::MAIN_DB)
             .map_err(OpenError::engine(WRITABLE))?;
-        if read_only || scalar::<bool>(&connection, "PRAGMA query_only", WRITABLE)? {
+        if read_only || scalar::<bool>(connection, "PRAGMA query_only", WRITABLE)? {
             return Err(OpenError::unsupported(WRITABLE));
         }
         if !matches!(
@@ -178,18 +217,18 @@ impl FsBlobStore {
         ) {
             return Err(OpenError::unsupported("check for attached databases"));
         }
-        let locking: String = scalar(&connection, "PRAGMA main.locking_mode", LOCKING)?;
+        let locking: String = scalar(connection, "PRAGMA main.locking_mode", LOCKING)?;
         if !locking.eq_ignore_ascii_case("normal") {
             return Err(OpenError::unsupported(LOCKING));
         }
         if scalar::<bool>(
-            &connection,
+            connection,
             "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)",
             TEMP,
         )? {
             return Err(OpenError::unsupported(TEMP));
         }
-        let guard = Transaction::new_unchecked(&connection, TransactionBehavior::Deferred)
+        let guard = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
             .map_err(OpenError::engine(CHECKS))?;
         if connection.is_autocommit() {
             return Err(OpenError::unsupported(CHECKS));
@@ -199,18 +238,6 @@ impl FsBlobStore {
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));
         }
-        if let Some(saved) = saved {
-            connection
-                .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved)
-                .map_err(OpenError::engine(GUARD))?;
-        }
-        state.open.insert(
-            compartment,
-            Compartment {
-                connection,
-                synced: false,
-            },
-        );
         Ok(())
     }
 }
