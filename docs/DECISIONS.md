@@ -3456,7 +3456,8 @@ maps a cursor of another kind in Rust: an earlier kind starts at the cursor's ti
 kind one millisecond past it, and a later kind at the largest time returns an empty page with no statement. The
 landed entry of a source's pending events is answered by `records_with` through the landed index on
 `(pending_source, pending_since)`, so each page sorts that source's pending events; the verbs read that entry
-through `pending_event_summary` alone.
+through `pending_event_summary` alone. A `records_due` cursor of a later kind at the largest time answers an empty page after the
+handle's checks, so a closed handle answers `Unavailable` as every other read does.
 
 This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
 index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". It replaces three
