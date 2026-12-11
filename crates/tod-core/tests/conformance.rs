@@ -59,7 +59,10 @@ mod conformance {
     }
 
     mod compute {
-        use tod_core::ports::compute::{Compute, InMemoryCompute, Instance, conformance};
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::compute::{
+            Compute, InMemoryCompute, Instance, LiveInstance, conformance,
+        };
         use tod_core::records::{TaskId, Timestamp};
 
         #[test]
@@ -82,6 +85,63 @@ mod conformance {
             assert_eq!(compute.release(next), Ok(()), "release answers");
             conformance(&compute, [a, b], until);
             conformance(&compute, [c, d], until);
+
+            let instance = compute.provision(a, until).expect("provision answers");
+            let live = LiveInstance { instance, until };
+            assert_eq!(compute.held(a), Ok(vec![live]), "held lists the instance");
+            assert_eq!(compute.held(b), Ok(vec![]), "held lists only the owner's");
+            assert_eq!(
+                compute.live(),
+                vec![(a, live)],
+                "live lists it with its owner"
+            );
+            compute.reap(Timestamp::from_millis(59_999));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![live]),
+                "reap before until ends nothing"
+            );
+            assert_eq!(
+                compute.live(),
+                vec![(a, live)],
+                "reap before until ends nothing"
+            );
+            compute.reap(until);
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![]),
+                "reap at until ends the instance"
+            );
+            assert_eq!(compute.live(), vec![], "reap at until ends the instance");
+            assert_eq!(
+                compute.release(instance),
+                Ok(()),
+                "releasing an ended instance answers Ok"
+            );
+
+            compute.answer_unknown_once();
+            assert_eq!(
+                compute.provision(a, until).map_err(|error| error.kind()),
+                Err(PortErrorKind::OutcomeUnknown),
+                "the armed provision answers OutcomeUnknown"
+            );
+            let lost = compute.held(a).expect("held answers");
+            assert_eq!(
+                lost.len(),
+                1,
+                "the instance of the unknown provision stands"
+            );
+            let next = compute
+                .provision(a, until)
+                .expect("the next provision answers");
+            assert_ne!(
+                next, lost[0].instance,
+                "the next provision takes another handle"
+            );
+            for instance in [lost[0].instance, next] {
+                assert_eq!(compute.release(instance), Ok(()), "release answers");
+            }
+            assert_eq!(compute.live(), vec![], "every instance is released");
         }
     }
 
@@ -1367,13 +1427,199 @@ mod conformance {
     }
 
     mod sandbox {
-        use tod_core::ports::sandbox::{InMemorySandbox, conformance};
+        use std::sync::Arc;
+
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::compute::{Compute, InMemoryCompute, Instance};
+        use tod_core::ports::intake::Arrival;
+        use tod_core::ports::sandbox::{
+            InMemorySandbox, JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox,
+            Submission, Submitted, conformance, conformance_recovery,
+        };
+        use tod_core::records::{CorrelationId, DeliveryKey, EventKind, TaskId, Timestamp};
+
+        const COMMANDS: [&[u8]; 2] = [b"\x01first\0\xff request", b"\x01second request"];
+
+        /// A job id the suites never mint: they mint at time 0.
+        fn job(draw: u128) -> CorrelationId {
+            CorrelationId::mint(Timestamp::from_millis(7), draw)
+                .expect("a time inside the id range")
+        }
+
+        fn read(sandbox: &InMemorySandbox, job: CorrelationId, from: u64, max: usize) -> JobLog {
+            sandbox.log(job, from, max).expect("the log reads")
+        }
+
+        fn logged(bytes: &[u8], next: u64) -> JobLog {
+            JobLog {
+                bytes: bytes.to_vec(),
+                next,
+            }
+        }
 
         #[test]
         fn in_memory() {
-            let sandbox = InMemorySandbox::default();
-            conformance(&sandbox, [b"first\0\xff request", b"second request"], 1);
-            conformance(&sandbox, [b"first\0\xff request", b"second request"], 2);
+            let compute = Arc::new(InMemoryCompute::default());
+            let sandbox = InMemorySandbox::new(Arc::clone(&compute));
+            let owner =
+                TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+            let until = Timestamp::from_millis(60_000);
+            let provision = |until| compute.provision(owner, until).expect("provision answers");
+            let instance = provision(until);
+
+            conformance(&sandbox, instance, COMMANDS, 1);
+            conformance(&sandbox, instance, COMMANDS, 2);
+            let fresh = InMemorySandbox::new(Arc::clone(&compute));
+            conformance(&fresh, instance, COMMANDS, 1);
+
+            let reach = |reached| {
+                if reached {
+                    sandbox.restore();
+                } else {
+                    sandbox.sever();
+                }
+            };
+            let release = |ended| assert_eq!(compute.release(ended), Ok(()), "release answers");
+            conformance_recovery(&sandbox, provision(until), &release, &reach, 3);
+            let short = Timestamp::from_millis(30_000);
+            let reap = |_: Instance| compute.reap(short);
+            conformance_recovery(&sandbox, provision(short), &reap, &reach, 4);
+            assert_eq!(sandbox.recovery(ResourceKind::Workspace), Recovery::Rebuild);
+            assert_eq!(sandbox.recovery(ResourceKind::Cache), Recovery::Recompute);
+
+            let logged_job = job(1);
+            let submit = |id, command: &[u8]| {
+                sandbox
+                    .submit(instance, id, command)
+                    .map_err(|error| error.kind())
+            };
+            assert_eq!(submit(logged_job, b"\x01log"), Ok(Submitted::New));
+            sandbox.append(logged_job, b"ab");
+            assert_eq!(read(&sandbox, logged_job, 0, 1), logged(b"a", 1));
+            sandbox.append(logged_job, b"cd");
+            assert_eq!(read(&sandbox, logged_job, 1, 16), logged(b"bcd", 4));
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+            assert_eq!(
+                read(&sandbox, logged_job, 4, 16),
+                logged(b"", 4),
+                "at the end"
+            );
+            assert_eq!(read(&sandbox, logged_job, 2, 0), logged(b"", 2), "max 0");
+            assert_eq!(
+                sandbox.log(logged_job, 5, 1).map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a read past the end is refused"
+            );
+
+            let calls_before = sandbox.submitted().len();
+            let mut calls = Vec::new();
+            let mut call = |correlation, answer| {
+                calls.push(Submission {
+                    instance,
+                    correlation,
+                    answer,
+                });
+            };
+            let kinds = [
+                PortErrorKind::Unavailable,
+                PortErrorKind::Refused,
+                PortErrorKind::OutcomeUnknown,
+            ];
+            for (draw, kind) in (10..).zip(kinds) {
+                let id = job(draw);
+                sandbox.fail_next_submit(kind);
+                assert_eq!(
+                    submit(id, b"\x01failed"),
+                    Err(kind),
+                    "the armed fault fires"
+                );
+                assert_eq!(
+                    sandbox.probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "a failed submit accepts nothing"
+                );
+                assert_eq!(
+                    submit(id, b"\x01failed"),
+                    Ok(Submitted::New),
+                    "the id stays free"
+                );
+                call(id, Err(kind));
+                call(id, Ok(Submitted::New));
+            }
+            let lost = job(20);
+            sandbox.lose_next_submit_response();
+            assert_eq!(
+                submit(lost, b"\x01lost"),
+                Err(PortErrorKind::OutcomeUnknown),
+                "the lost response answers OutcomeUnknown"
+            );
+            assert_eq!(
+                sandbox.probe(ResourceHandle::Job(lost)),
+                Presence::Live,
+                "the submit whose response was lost accepted its job"
+            );
+            assert_eq!(submit(lost, b"\x01lost"), Ok(Submitted::Duplicate));
+            call(lost, Err(PortErrorKind::OutcomeUnknown));
+            call(lost, Ok(Submitted::Duplicate));
+            assert_eq!(
+                sandbox.submitted()[calls_before..],
+                calls[..],
+                "submitted holds each call with its instance, id and answer"
+            );
+
+            let submitted = sandbox.submitted();
+            let live = compute.live();
+            sandbox.sever();
+            for handle in [
+                ResourceHandle::Job(logged_job),
+                ResourceHandle::Workspace(instance),
+                ResourceHandle::Cache(instance),
+            ] {
+                assert_eq!(sandbox.probe(handle), Presence::Unknown, "severed");
+            }
+            assert_eq!(
+                sandbox.log(logged_job, 0, 16).map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable),
+                "severed"
+            );
+            sandbox.restore();
+            assert_eq!(
+                sandbox.submitted(),
+                submitted,
+                "a severed authority changes no job"
+            );
+            assert_eq!(
+                compute.live(),
+                live,
+                "a severed authority changes no instance"
+            );
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+
+            let finished: [(CorrelationId, &[u8], &[u8]); 2] = [
+                (job(30), b"\x01one", b"result one"),
+                (job(31), b"\x01two", b"result two"),
+            ];
+            for (id, command, result) in finished {
+                assert_eq!(submit(id, command), Ok(Submitted::New));
+                sandbox.append(id, command);
+                let before = read(&sandbox, id, 0, 64);
+                let key: String = id
+                    .to_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                assert_eq!(key.len(), 32, "the key is the id's 16 bytes in hexadecimal");
+                let expected = Arrival::new(
+                    DeliveryKey::new(&key).expect("a valid key"),
+                    EventKind::new("tool-result").expect("a valid label"),
+                    vec![],
+                    result.to_vec(),
+                )
+                .with_correlation_id(id);
+                assert_eq!(sandbox.finish(id, result), expected, "the result's arrival");
+                assert_eq!(sandbox.probe(ResourceHandle::Job(id)), Presence::Live);
+                assert_eq!(read(&sandbox, id, 0, 64), before, "finish leaves the log");
+            }
         }
     }
 

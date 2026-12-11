@@ -762,6 +762,60 @@ commits, changes under review and reviews; of build, seed, invariant and artifac
 A provisional port joins the wiring when a verb first calls it. This entry names all nineteen, so the ticket that
 adds the thirteen adds their files and cases and no entry.
 
+### The sandbox runs jobs on compute instances and declares recovery
+
+This entry redefines a provisional method of "Six ports are called at M0 and thirteen are provisional", as
+#1's decision 7 asks of a redefinition, and adds methods to two provisional ports.
+
+`Sandbox::submit` takes the instance as its first parameter: `submit(sandbox, correlation, command)` runs one
+job of that instance under the correlation id. A repeat after a timeout runs in a new instance, and a stale
+holder's late submit names the ended instance and is refused. A second start method would leave two ways to
+start a job. The redefined `submit` forces three changes in `conformance::sandbox::in_memory`: the suite
+function gains its `instance` parameter; the case builds a compute adapter, provisions an instance and builds
+the sandbox with `InMemorySandbox::new(compute)`; and the two command literals gain the version byte. The
+in-memory sandbox is built over an `Arc<InMemoryCompute>` and derives no `Default`, so it departs from the rule
+of #8's ticket that an in-memory adapter derives `Default` and has no `new`: its instances are the compute
+adapter's, and a sandbox without them has nothing to run a job on.
+
+`Compute` gains `held(owner)`, the owner's instances that are neither released nor ended, each with its
+`until`, in handle order; it compares no time. `provision` starts a new instance on every call, and after
+`OutcomeUnknown` the caller finds an instance whose handle it lacks through `held`. A backend ends an instance
+once its own clock reaches `until`; an ended instance stays ended, its handle is never issued again, and it
+leaves `held`. `InMemoryCompute` keeps a live map of each instance's owner and `until` and reads no clock; its
+controls are `live`, `reap(now)`, which ends each instance whose `until` is at or before `now`, and
+`answer_unknown_once`, after which the next `provision` starts its instance and answers `OutcomeUnknown`. The
+compute suite checks `held` of both owners after every provision and release, with the precondition that
+neither owner holds an instance when the call starts.
+
+The sandbox's added rules:
+
+- `submit` judges in this order: an authority out of reach answers `Unavailable`; an id accepted before answers
+  `Duplicate`, whatever instance and command the repeat names; an instance that ended, was released or was
+  never issued answers `Refused`; a command that is empty or whose byte 0 is not `COMMAND_V1` (1) answers
+  `Refused`; otherwise one job is accepted and the answer is `New`. The key is the correlation id alone,
+  across instances. The in-memory adapter reads the compute adapter's live set before it takes its own lock,
+  and checks the accepted ids and inserts the new job under one hold of that lock.
+- `log(job, from, max)` returns at most `max` bytes from offset `from` and `next`, the offset after the last
+  byte returned: `Unavailable` out of reach, `Refused` for a job the sandbox does not hold (no accepted submit,
+  or its instance ended) and for a `from` past the end, and no bytes with `next == from` at the end or for a
+  `max` of 0. A byte at an offset never changes.
+- The resource kinds are a closed set, `Job`, `Workspace` and `Cache`, and `recovery(kind)` answers one value
+  for each on every call. A job is `Reattach`; the in-memory adapter declares `Rebuild` for a workspace and
+  `Recompute` for a cache.
+- `probe(handle)` answers `Unknown`, `Gone` or `Live` and has no error channel, so no caller can map a failed
+  probe to gone. An authority out of reach in the call is `Unknown` for every handle. Reached, a job is `Live`
+  while its submit was accepted and its instance is live, a workspace or a cache while its instance is live,
+  and each is `Gone` otherwise. A handle of an ended instance never reads `Live` again. A probe that answered
+  gone closes nothing: a job id with no accepted submit reads `Live` once a submit under it is accepted, the
+  one step from gone to live. A probe changes nothing and stores no answer.
+- Each function that matches over `ResourceKind`, `ResourceHandle`, `Recovery` or `Presence` carries
+  `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]`. On the pinned
+  toolchain both lints fail the gate's clippy run on a wildcard arm that stands for one variant and on one that
+  stands for two.
+- `conformance_recovery(sandbox, instance, end, reach, run)` checks the declared recoveries and probes one
+  handle of each kind, built from `ResourceKind::ALL` by an exhaustive match, while the instance is live,
+  while the authority is out of reach, after it is back and after `end` ended the instance.
+
 ### The wiring is three types
 
 The wiring stands in `crates/tod-core/src/ports/wiring.rs`, named as `tod_core::ports::wiring`, and the kernel's

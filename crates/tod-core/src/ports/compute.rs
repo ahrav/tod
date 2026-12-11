@@ -2,7 +2,8 @@
 //!
 //! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{TaskId, Timestamp};
@@ -19,85 +20,183 @@ impl Instance {
     }
 }
 
+/// One live instance and the time at which its backend ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveInstance {
+    pub instance: Instance,
+    pub until: Timestamp,
+}
+
+/// An instance belongs to the owner that provisioned it and is live until it is released or its backend ends
+/// it. A backend ends an instance once its own clock reaches the instance's `until`. An ended instance stays
+/// ended, its handle is never issued again, and it leaves `held`.
 pub trait Compute: Send + Sync {
-    /// `provision` starts an instance that `owner` holds until `until` and returns its handle. The handle names
-    /// no other instance provisioned through the same backend, live or ended, across adapter values and restarts
-    /// that accept its handles, so a late release never ends another instance.
+    /// `provision` starts a new instance on every call; it belongs to `owner` and is live until it is released
+    /// or the backend ends it. The handle names no other instance provisioned through the same backend, live or
+    /// ended, across adapter values and restarts that accept its handles, so a late release never ends another
+    /// instance.
     ///
-    /// Each call starts a new instance. After `OutcomeUnknown` an instance may or may not stand, and the caller
-    /// lacks its handle; a repeat of the call may start a second one, so the caller reconciles outside the port
-    /// before it provisions for the same purpose again.
+    /// After `OutcomeUnknown` an instance may stand whose handle the caller lacks, and the caller finds it
+    /// through `held` before it provisions for the same purpose again.
     fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError>;
+
+    /// `held` returns the instances of `owner` that are neither released nor ended, each with its `until`, in
+    /// the order of their handles. It compares no time: an instance past its `until` that the backend has not
+    /// ended yet is listed.
+    fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError>;
 
     /// `release` ends `instance`. Releasing an instance that has ended answers `Ok(())` and changes nothing.
     fn release(&self, instance: Instance) -> Result<(), PortError>;
 }
 
 /// Numbers its instances from 1 in the order of provisioning and reuses no handle; once every `u64` handle is
-/// used, `provision` refuses with `Refused`. Each value is its own backend and numbers independently. It keeps no
-/// live set: `release` answers `Ok(())` for every handle, one it never provisioned included.
+/// used, `provision` refuses with `Refused`. Each value is its own backend and numbers independently. It keeps
+/// the live set of each instance's owner and `until` and reads no clock: an instance ends by `release` or by
+/// the control `reap`. `release` answers `Ok(())` for every handle, one it never provisioned included.
 #[derive(Debug, Default)]
 pub struct InMemoryCompute {
-    last_handle: Mutex<u64>,
+    state: Mutex<ComputeState>,
+}
+
+#[derive(Debug, Default)]
+struct ComputeState {
+    last_handle: u64,
+    live: BTreeMap<Instance, (TaskId, Timestamp)>,
+    unknown_once: bool,
+}
+
+impl InMemoryCompute {
+    fn state(&self) -> MutexGuard<'_, ComputeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every live instance with its owner, in the order of the handles.
+    #[must_use]
+    pub fn live(&self) -> Vec<(TaskId, LiveInstance)> {
+        self.state()
+            .live
+            .iter()
+            .map(|(&instance, &(owner, until))| (owner, LiveInstance { instance, until }))
+            .collect()
+    }
+
+    /// Ends each live instance whose `until` is at or before `now`, as a backend whose clock reads `now` does.
+    pub fn reap(&self, now: Timestamp) {
+        self.state().live.retain(|_, &mut (_, until)| until > now);
+    }
+
+    /// The next `provision` call starts its instance, so `held` lists it, and answers `OutcomeUnknown` in place
+    /// of its handle.
+    pub fn answer_unknown_once(&self) {
+        self.state().unknown_once = true;
+    }
+
+    /// Whether `instance` stands in the live set.
+    pub(crate) fn holds(&self, instance: Instance) -> bool {
+        self.state().live.contains_key(&instance)
+    }
 }
 
 impl Compute for InMemoryCompute {
-    fn provision(&self, _owner: TaskId, _until: Timestamp) -> Result<Instance, PortError> {
-        let mut last_handle = self
-            .last_handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *last_handle = last_handle.checked_add(1).ok_or_else(|| {
+    fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError> {
+        let mut state = self.state();
+        let unknown = std::mem::take(&mut state.unknown_once);
+        state.last_handle = state.last_handle.checked_add(1).ok_or_else(|| {
             PortError::new(PortErrorKind::Refused, "every instance handle is used")
         })?;
-        Ok(Instance(*last_handle))
+        let instance = Instance(state.last_handle);
+        state.live.insert(instance, (owner, until));
+        if unknown {
+            return Err(PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                "the instance started and its handle was lost",
+            ));
+        }
+        Ok(instance)
     }
 
-    fn release(&self, _instance: Instance) -> Result<(), PortError> {
+    fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
+        Ok(self
+            .live()
+            .into_iter()
+            .filter_map(|(holder, live)| (holder == owner).then_some(live))
+            .collect())
+    }
+
+    fn release(&self, instance: Instance) -> Result<(), PortError> {
+        self.state().live.remove(&instance);
         Ok(())
     }
 }
 
-/// The instances the suite holds and every handle it was given. Dropping it, on a broken rule too, attempts once
-/// to release each instance still held, and the broken rule stays the reported failure. When a release unwinds,
-/// the guard leaks the panic payload to skip its destructor and continues with the next held instance. If
-/// `release` aborts, cleanup stops at that instance.
+/// The instances the suite holds with their owners, and every handle it was given. Dropping it, on a broken rule
+/// too, attempts once to release each instance still held, and the broken rule stays the reported failure. When
+/// a release unwinds, the guard leaks the panic payload to skip its destructor and continues with the next held
+/// instance. If `release` aborts, cleanup stops at that instance.
 struct Held<'a> {
     compute: &'a dyn Compute,
-    live: Vec<Instance>,
+    owners: [TaskId; 2],
+    until: Timestamp,
+    live: Vec<(TaskId, Instance)>,
     issued: Vec<Instance>,
 }
 
 impl Held<'_> {
-    /// Provisions an instance and checks that its handle names no instance issued earlier in this run.
-    fn provision(&mut self, owner: TaskId, until: Timestamp) -> Instance {
+    /// Provisions an instance and checks that its handle names no instance issued earlier in this run, then
+    /// that `held` lists what the suite holds.
+    fn provision(&mut self, owner: TaskId) -> Instance {
         let instance = self
             .compute
-            .provision(owner, until)
+            .provision(owner, self.until)
             .expect("provision answers");
-        self.live.push(instance);
+        self.live.push((owner, instance));
         assert!(
             !self.issued.contains(&instance),
             "two live instances have distinct handles, and a new instance takes no ended instance's handle"
         );
         self.issued.push(instance);
+        self.check_held();
         instance
     }
 
-    /// Releases a held instance; on an error the instance stays held, so the drop attempts it again.
+    /// Releases a held instance; on an error the instance stays held, so the drop attempts it again. Then checks
+    /// that `held` lists what the suite holds.
     fn release(&mut self, instance: Instance) {
-        self.live.retain(|held| *held != instance);
+        let at = self.live.iter().position(|&(_, held)| held == instance);
+        let entry = at.map(|at| self.live.remove(at));
         let released = self.compute.release(instance);
         if released.is_err() {
-            self.live.push(instance);
+            self.live.extend(entry);
         }
         assert_eq!(released, Ok(()), "release answers");
+        self.check_held();
+    }
+
+    /// `held` of each owner equals the instances the suite holds for it, each with `until`, in handle order.
+    fn check_held(&self) {
+        for owner in self.owners {
+            let mut expected: Vec<LiveInstance> = self
+                .live
+                .iter()
+                .filter(|&&(holder, _)| holder == owner)
+                .map(|&(_, instance)| LiveInstance {
+                    instance,
+                    until: self.until,
+                })
+                .collect();
+            expected.sort_by_key(|live| live.instance);
+            assert_eq!(
+                self.compute.held(owner),
+                Ok(expected),
+                "held lists the owner's live instances with their limits, in handle order, and no released one"
+            );
+        }
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        for instance in self.live.drain(..) {
+        for (_, instance) in self.live.drain(..) {
             let release = || self.compute.release(instance);
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(release)) {
                 std::mem::forget(payload);
@@ -108,10 +207,12 @@ impl Drop for Held<'_> {
 
 /// The suite panics at the first broken rule, and first attempts to release every instance it holds. `owners`
 /// are two distinct tasks and `until` a time the adapter accepts that stays ahead of the backend's clock while
-/// the suite runs. It holds at most two instances at once. The first owner gets two live instances; after one is
-/// released, twice, the first owner gets a third while the second lives, then the second owner gets a fourth;
-/// after every instance is released, a fifth. Each new handle must differ from every handle of the run. The
-/// suite checks handles and release answers; it observes no instance's liveness.
+/// the suite runs. The caller's precondition: neither owner holds an instance when the call starts. The suite
+/// holds at most two instances at once. The first owner gets two live instances; after one is released, twice,
+/// the first owner gets a third while the second lives, then the second owner gets a fourth; after every
+/// instance is released, a fifth. Each new handle must differ from every handle of the run. After each
+/// provision and each release, `held` of each owner must equal the instances the suite holds for that owner,
+/// each with `until`, in the order of `Instance`.
 pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp) {
     assert_ne!(
         owners[0], owners[1],
@@ -119,23 +220,26 @@ pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp)
     );
     let mut held = Held {
         compute,
+        owners,
+        until,
         live: Vec::new(),
         issued: Vec::new(),
     };
-    let first = held.provision(owners[0], until);
-    let second = held.provision(owners[0], until);
+    let first = held.provision(owners[0]);
+    let second = held.provision(owners[0]);
     held.release(first);
     assert_eq!(
         compute.release(first),
         Ok(()),
         "releasing an instance that has ended answers Ok"
     );
-    let third = held.provision(owners[0], until);
+    held.check_held();
+    let third = held.provision(owners[0]);
     held.release(second);
-    let fourth = held.provision(owners[1], until);
+    let fourth = held.provision(owners[1]);
     held.release(third);
     held.release(fourth);
-    let fifth = held.provision(owners[1], until);
+    let fifth = held.provision(owners[1]);
     held.release(fifth);
 }
 
@@ -145,7 +249,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::{Compute, Instance, conformance};
+    use super::{Compute, Instance, LiveInstance, conformance};
     use crate::port_error::PortError;
     use crate::records::{TaskId, Timestamp};
 
@@ -160,19 +264,35 @@ mod tests {
     }
 
     /// Issues handles 1, 2, then the retired 1 again, records every release, and panics with a `CountsDrops`
-    /// payload on the first release after the third provision.
+    /// payload on the first release after the third provision. It keeps a live list for `held`, so the suite's
+    /// reads pass up to the reused handle; `held` adds no provision and no release to the counts.
     #[derive(Default)]
     struct Recycling {
         provisions: Mutex<u64>,
         releases: Mutex<Vec<Instance>>,
+        live: Mutex<Vec<(TaskId, LiveInstance)>>,
         payload_drops: Arc<AtomicUsize>,
     }
 
     impl Compute for Recycling {
-        fn provision(&self, _owner: TaskId, _until: Timestamp) -> Result<Instance, PortError> {
+        fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError> {
             let mut provisions = self.provisions.lock().expect("no panic holds the lock");
             *provisions += 1;
-            Ok(Instance::new(if *provisions == 2 { 2 } else { 1 }))
+            let instance = Instance::new(if *provisions == 2 { 2 } else { 1 });
+            let mut live = self.live.lock().expect("no panic holds the lock");
+            live.push((owner, LiveInstance { instance, until }));
+            Ok(instance)
+        }
+
+        fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
+            let live = self.live.lock().expect("no panic holds the lock");
+            let mut held: Vec<LiveInstance> = live
+                .iter()
+                .filter(|&&(holder, _)| holder == owner)
+                .map(|&(_, held)| held)
+                .collect();
+            held.sort_by_key(|held| held.instance);
+            Ok(held)
         }
 
         fn release(&self, instance: Instance) -> Result<(), PortError> {
@@ -181,6 +301,10 @@ mod tests {
             releases.push(instance);
             let first_cleanup = after_reuse && releases.len() == 3;
             drop(releases);
+            self.live
+                .lock()
+                .expect("no panic holds the lock")
+                .retain(|&(_, held)| held.instance != instance);
             if first_cleanup {
                 panic::panic_any(CountsDrops(Arc::clone(&self.payload_drops)));
             }
