@@ -1,0 +1,16 @@
+[package]
+name = "tod-intake-spool"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's intake spool: one SQLite file that a producer appends deliveries to while the kernel is stopped, read and acknowledged through the intake port."
+
+[package.metadata.tod]
+layer = "adapter"
+
+[dependencies]
+rusqlite.workspace = true
+tod-core = { path = "../tod-core" }
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }

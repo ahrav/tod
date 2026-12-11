@@ -1,0 +1,222 @@
+//! The kill harness. The parent reruns the test binary with the child's role, the seed and one directory in its
+//! environment. A child reports a line on its standard output, a pipe the parent owns, and blocks by reading its
+//! standard input to the end, so it also ends with its parent. The parent kills the child with SIGKILL and
+//! checks that the signal ended it. Every wait of the parent has a fixed deadline, and a child that ends before
+//! its site fails the case.
+#![allow(
+    dead_code,
+    reason = "each test binary takes the part of the harness it needs"
+)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child as Process, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const ROLE: &str = "TOD_KILL_ROLE";
+const DIR: &str = "TOD_KILL_DIR";
+/// Every protocol line opens with this token, since the test harness prints other text on the same pipe.
+const TOKEN: &str = "@tod-kill ";
+/// Each wait of the parent ends by this deadline, for every seed.
+pub const DEADLINE: Duration = Duration::from_secs(20);
+
+/// The case's seed: `TOD_SEED` as a decimal `u64`, 0 where it is unset. A value that does not parse fails the
+/// case.
+pub fn seed() -> u64 {
+    match std::env::var("TOD_SEED") {
+        Err(std::env::VarError::NotPresent) => 0,
+        Ok(text) => text.parse().expect("TOD_SEED must be a decimal u64"),
+        Err(error) => panic!("TOD_SEED is unreadable: {error}"),
+    }
+}
+
+/// The draws of a seed: SplitMix64.
+#[derive(Debug, Clone)]
+pub struct Draws(u64);
+
+impl Draws {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A draw from `low` to `high`, both included.
+    pub fn within(&mut self, low: u64, high: u64) -> u64 {
+        low + self.next() % (high - low + 1)
+    }
+
+    /// A count from `low` to `high`, both included.
+    pub fn count(&mut self, low: usize, high: usize) -> usize {
+        let value = self.within(low as u64, high as u64);
+        usize::try_from(value).expect("a count fits usize")
+    }
+}
+
+/// The role the parent gave this process, `None` in the parent.
+pub fn role() -> Option<String> {
+    std::env::var(ROLE).ok()
+}
+
+/// The directory the parent gave this child.
+pub fn dir() -> PathBuf {
+    PathBuf::from(std::env::var_os(DIR).expect("the parent names the child's directory"))
+}
+
+/// `report` writes one protocol line to the parent's pipe.
+pub fn report(line: &str) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "\n{TOKEN}{line}").expect("write to the parent's pipe");
+    out.flush().expect("flush the parent's pipe");
+}
+
+/// `block` waits until the parent closes the child's standard input, then ends the process with status 0.
+pub fn block() -> ! {
+    let mut rest = Vec::new();
+    let _ = std::io::stdin().lock().read_to_end(&mut rest);
+    std::process::exit(0)
+}
+
+/// A child process of the case, with the reader of its pipe.
+pub struct Child {
+    process: Process,
+    lines: Receiver<String>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl Child {
+    /// `spawn` reruns this test binary on the one test `test`, with `role`, `seed` and `dir` for the child.
+    pub fn spawn(test: &str, role: &str, seed: u64, dir: &Path) -> Self {
+        let exe = std::env::current_exe().expect("the test binary's path");
+        let mut command = Command::new(exe);
+        command.args([test, "--exact", "--nocapture", "--test-threads=1"]);
+        Self::start(command, role, seed, dir)
+    }
+
+    /// `spawn_under_umask` runs the child as `spawn` does, through `sh`, which sets the umask `mask` first.
+    pub fn spawn_under_umask(test: &str, role: &str, seed: u64, dir: &Path, mask: u32) -> Self {
+        let exe = std::env::current_exe().expect("the test binary's path");
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("umask {mask:03o} && exec \"$0\" \"$@\""))
+            .arg(exe)
+            .args([test, "--exact", "--nocapture", "--test-threads=1"]);
+        Self::start(command, role, seed, dir)
+    }
+
+    fn start(mut command: Command, role: &str, seed: u64, dir: &Path) -> Self {
+        let mut process = command
+            .env(ROLE, role)
+            .env(DIR, dir)
+            .env("TOD_SEED", seed.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start a child");
+        let out = process.stdout.take().expect("the child's pipe");
+        let (send, lines) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if let Some(rest) = line.strip_prefix(TOKEN) {
+                    let _ = send.send(rest.to_owned());
+                }
+            }
+        });
+        Self {
+            process,
+            lines,
+            reader: Some(reader),
+        }
+    }
+
+    /// The child's next protocol line. A timeout, or a child that ends first, fails the case and names `site`.
+    pub fn line(&self, site: &str) -> String {
+        match self.lines.recv_timeout(DEADLINE) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => panic!("the child reached no line by {site} in time"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the child ended before {site}"),
+        }
+    }
+
+    /// `kill` sends SIGKILL and requires that the signal ended the child.
+    pub fn kill(mut self, site: &str) {
+        self.process.kill().expect("signal the child");
+        let status = self.wait(site);
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "SIGKILL ended the child at {site}"
+        );
+        self.join();
+    }
+
+    /// `finish` closes the child's standard input and requires that the child then exits with status 0.
+    pub fn finish(mut self, site: &str) {
+        drop(self.process.stdin.take());
+        let status = self.wait(site);
+        assert!(
+            status.success(),
+            "the child ended cleanly after {site}: {status}"
+        );
+        self.join();
+    }
+
+    fn wait(&mut self, site: &str) -> ExitStatus {
+        let end = Instant::now() + DEADLINE;
+        loop {
+            if let Some(status) = self.process.try_wait().expect("poll the child") {
+                return status;
+            }
+            assert!(Instant::now() < end, "the child ended in time at {site}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The pipe's reader ends at the pipe's end, which the child's exit brings.
+    fn join(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("the pipe's reader ends");
+        }
+    }
+}
+
+/// A parent that fails while a child runs still ends the child.
+impl Drop for Child {
+    fn drop(&mut self) {
+        if let Ok(None) = self.process.try_wait() {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+}
+
+/// The counts of a kill case: sites planned, reached, killed and checked, which the case's end requires equal.
+#[derive(Debug, Default)]
+pub struct Tally {
+    pub planned: usize,
+    pub reached: usize,
+    pub killed: usize,
+    pub checked: usize,
+}
+
+impl Tally {
+    pub fn close(&self) {
+        assert!(self.planned > 0, "the case plans a kill site");
+        assert_eq!(
+            (self.reached, self.killed, self.checked),
+            (self.planned, self.planned, self.planned),
+            "every planned site is reached, killed and checked"
+        );
+    }
+}
