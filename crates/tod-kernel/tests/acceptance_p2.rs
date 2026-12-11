@@ -774,8 +774,12 @@ mod acceptance {
                     let [Call::Read { source, after, max }] = &calls[..] else {
                         panic!("one read and no acknowledgement: {calls:?}");
                     };
-                    assert_eq!((source, *after), (&ci, before.position));
-                    assert!((1..=COMMIT).contains(max), "a read of at most one chunk");
+                    // `fail` asks two chunks, so the kernel's first read asks one whole chunk: `COMMIT`.
+                    assert_eq!(
+                        (source, *after, *max),
+                        (&ci, before.position, COMMIT),
+                        "one read of one whole chunk"
+                    );
                     let after = world.cursor(&ci);
                     let stored = after.last_failure.clone().expect("a stored failure");
                     assert_eq!(
@@ -1107,127 +1111,140 @@ mod acceptance {
                         (subjects, correlation, (nth % 4 < 2).then_some(task))
                     })
                     .collect();
+                // The peer's delivery under the shared key carries the first source's bytes in one leg, so the
+                // source alone tells the two deliveries apart, and other bytes in the other, so a payload looked up
+                // by the delivery key alone fails the first source's whole event.
+                let peer_payloads = [
+                    payloads[shared].clone(),
+                    format!("peer/{}", stream.draw()).into_bytes(),
+                ];
+                assert_ne!(peer_payloads[0], peer_payloads[1]);
                 let (ci, peer) = (source("ci"), source("ci-peer"));
 
-                let world = World::new(start, skew);
-                world.register(&ci, BOUND);
-                world.register(&peer, BOUND);
-                // The peer's delivery under the shared key carries the same bytes, so the source alone tells the
-                // two deliveries apart.
-                world.push(&peer, arrival(&keys[shared], &payloads[shared]));
-                let taken = world.kernel.intake(&peer, COMMIT).unwrap();
-                assert_eq!(taken.stored.len(), 1);
-                world.push(&peer, arrival(&peer_key, b"a further delivery"));
-                let peer_acked = world.acked(&peer);
-                let ends: Vec<Position> = keys
-                    .iter()
-                    .zip(&payloads)
-                    .zip(&named)
-                    .map(|((key, payload), (subjects, correlation, task))| {
-                        let kind = EventKind::new("build").unwrap();
-                        let key = DeliveryKey::new(key).unwrap();
-                        let mut arrival =
-                            Arrival::new(key, kind, subjects.clone(), payload.clone());
-                        if let Some(correlation) = correlation {
-                            arrival = arrival.with_correlation_id(*correlation);
-                        }
-                        if let Some(task) = task {
-                            arrival = arrival.with_task(*task);
-                        }
-                        world.push(&ci, arrival)
-                    })
-                    .collect();
-                world.intake.forget_calls();
-                let outcome = world.kernel.intake(&ci, max).unwrap();
-                // Reads and acknowledgements alternate: each read of at most one chunk starts where the last
-                // acknowledgement ended, and each acknowledgement ends at a pushed position no more than the
-                // read's `max` past its start.
-                let calls = world.intake.calls();
-                let mut through = Position::START;
-                let prefixes: Vec<Position> =
-                    [Position::START].into_iter().chain(ends.clone()).collect();
-                for pair in calls.chunks(2) {
-                    let [
-                        Call::Read { source, after, max },
-                        Call::Ack {
-                            source: acked,
-                            through: end,
-                        },
-                    ] = pair
-                    else {
-                        panic!("a read, then its acknowledgement: {calls:?}");
-                    };
-                    assert_eq!((source, acked, *after), (&ci, &ci, through), "{calls:?}");
-                    assert!(*max <= COMMIT, "a read of at most one chunk: {calls:?}");
-                    let from = prefixes.iter().position(|at| at == after).unwrap();
-                    let to = prefixes
+                for peer_payload in &peer_payloads {
+                    let world = World::new(start, skew);
+                    world.register(&ci, BOUND);
+                    world.register(&peer, BOUND);
+                    world.push(&peer, arrival(&keys[shared], peer_payload));
+                    let taken = world.kernel.intake(&peer, COMMIT).unwrap();
+                    assert_eq!(taken.stored.len(), 1);
+                    world.push(&peer, arrival(&peer_key, b"a further delivery"));
+                    let peer_acked = world.acked(&peer);
+                    let ends: Vec<Position> = keys
                         .iter()
-                        .position(|at| at == end)
-                        .expect("a pushed position");
-                    assert!(from <= to && to - from <= *max, "{calls:?}");
-                    through = *end;
-                }
-                assert!(calls.len() >= 4, "two chunks at least: {calls:?}");
-                assert_eq!(
-                    through,
-                    *ends.last().unwrap(),
-                    "acknowledged through the last delivery"
-                );
-                assert_eq!(
-                    (outcome.stored.len(), outcome.duplicates),
-                    (count, 0),
-                    "every delivery, in two chunks"
-                );
-                assert_eq!(outcome.position, world.cursor(&ci).position);
-                assert_eq!(world.acked(&ci), outcome.position);
-                let now = world.now();
-                let mut ids = Vec::new();
-                for ((key, payload), (subjects, correlation, task)) in
-                    keys.iter().zip(&payloads).zip(&named)
-                {
-                    // Each key's one event, matched by its delivery id: the outcome's order is unspecified.
-                    let events = world.deliveries(&ci, key);
-                    let [event] = &events[..] else {
-                        panic!("one event under {key}: {events:?}");
-                    };
-                    let id = &event.id;
-                    ids.push(*id);
-                    let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
-                    let kind = EventKind::new("build").unwrap();
-                    let mut expected = Event::new(
-                        *id,
-                        delivery,
-                        kind,
-                        ContentHash::of(payload),
-                        world.scope,
-                        world.compartment,
-                        now,
+                        .zip(&payloads)
+                        .zip(&named)
+                        .map(|((key, payload), (subjects, correlation, task))| {
+                            let kind = EventKind::new("build").unwrap();
+                            let key = DeliveryKey::new(key).unwrap();
+                            let mut arrival =
+                                Arrival::new(key, kind, subjects.clone(), payload.clone());
+                            if let Some(correlation) = correlation {
+                                arrival = arrival.with_correlation_id(*correlation);
+                            }
+                            if let Some(task) = task {
+                                arrival = arrival.with_task(*task);
+                            }
+                            world.push(&ci, arrival)
+                        })
+                        .collect();
+                    world.intake.forget_calls();
+                    let outcome = world.kernel.intake(&ci, max).unwrap();
+                    // Reads and acknowledgements alternate: each read of at most one chunk starts where the last
+                    // acknowledgement ended, and each acknowledgement ends at a pushed position no more than the
+                    // read's `max` past its start.
+                    let calls = world.intake.calls();
+                    let mut through = Position::START;
+                    let prefixes: Vec<Position> =
+                        [Position::START].into_iter().chain(ends.clone()).collect();
+                    for pair in calls.chunks(2) {
+                        let [
+                            Call::Read { source, after, max },
+                            Call::Ack {
+                                source: acked,
+                                through: end,
+                            },
+                        ] = pair
+                        else {
+                            panic!("a read, then its acknowledgement: {calls:?}");
+                        };
+                        assert_eq!((source, acked, *after), (&ci, &ci, through), "{calls:?}");
+                        assert!(*max <= COMMIT, "a read of at most one chunk: {calls:?}");
+                        let from = prefixes.iter().position(|at| at == after).unwrap();
+                        let to = prefixes
+                            .iter()
+                            .position(|at| at == end)
+                            .expect("a pushed position");
+                        assert!(from <= to && to - from <= *max, "{calls:?}");
+                        through = *end;
+                    }
+                    assert!(calls.len() >= 4, "two chunks at least: {calls:?}");
+                    assert_eq!(
+                        through,
+                        *ends.last().unwrap(),
+                        "acknowledged through the last delivery"
                     );
-                    expected.subjects.clone_from(subjects);
-                    expected.correlation_id = *correlation;
-                    expected.task = *task;
-                    assert_eq!(world.event(*id), expected, "the whole event");
+                    assert_eq!(
+                        (outcome.stored.len(), outcome.duplicates),
+                        (count, 0),
+                        "every delivery, in two chunks"
+                    );
+                    assert_eq!(outcome.position, world.cursor(&ci).position);
+                    assert_eq!(world.acked(&ci), outcome.position);
+                    let now = world.now();
+                    let mut ids = Vec::new();
+                    for ((key, payload), (subjects, correlation, task)) in
+                        keys.iter().zip(&payloads).zip(&named)
+                    {
+                        // Each key's one event, matched by its delivery id: the outcome's order is unspecified.
+                        let events = world.deliveries(&ci, key);
+                        let [event] = &events[..] else {
+                            panic!("one event under {key}: {events:?}");
+                        };
+                        let id = &event.id;
+                        ids.push(*id);
+                        let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
+                        let kind = EventKind::new("build").unwrap();
+                        let mut expected = Event::new(
+                            *id,
+                            delivery,
+                            kind,
+                            ContentHash::of(payload),
+                            world.scope,
+                            world.compartment,
+                            now,
+                        );
+                        expected.subjects.clone_from(subjects);
+                        expected.correlation_id = *correlation;
+                        expected.task = *task;
+                        assert_eq!(world.event(*id), expected, "the whole event");
+                    }
+                    let mut stored = outcome.stored.clone();
+                    stored.sort_unstable();
+                    ids.sort_unstable();
+                    assert_eq!(stored, ids, "the outcome names each event once");
+                    let both = [
+                        world.deliveries(&ci, &keys[shared]),
+                        world.deliveries(&peer, &keys[shared]),
+                    ];
+                    assert_eq!(
+                        both.each_ref().map(|events| events.len()),
+                        [1, 1],
+                        "the shared key gives two events"
+                    );
+                    assert_eq!(
+                        both.map(|events| events[0].payload_hash),
+                        [&payloads[shared], peer_payload].map(|bytes| ContentHash::of(bytes)),
+                        "each source's event under the shared key holds its own bytes"
+                    );
+                    assert_eq!(world.events().len(), count + 1);
+                    assert_eq!(
+                        world.acked(&peer),
+                        peer_acked,
+                        "the peer's acknowledged position stays"
+                    );
+                    assert_eq!(world.cursor(&peer).position, peer_acked);
                 }
-                let mut stored = outcome.stored.clone();
-                stored.sort_unstable();
-                ids.sort_unstable();
-                assert_eq!(stored, ids, "the outcome names each event once");
-                let both = [
-                    world.deliveries(&ci, &keys[shared]),
-                    world.deliveries(&peer, &keys[shared]),
-                ];
-                assert_eq!(
-                    both.map(|events| events.len()),
-                    [1, 1],
-                    "the shared key gives two events"
-                );
-                assert_eq!(world.events().len(), count + 1);
-                assert_eq!(
-                    world.acked(&peer),
-                    peer_acked,
-                    "the peer's acknowledged position stays"
-                );
-                assert_eq!(world.cursor(&peer).position, peer_acked);
             });
         }
 
