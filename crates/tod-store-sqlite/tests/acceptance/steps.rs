@@ -499,12 +499,14 @@ fn pass_dir(case: &Path, site: u8) -> PathBuf {
 /// The child reads `dir` with `symlink_metadata`: it creates the store where `dir` is absent, accepts a real
 /// directory and refuses any other kind. It reads `store.db`, and the log and the index where they exist, the same
 /// way and accepts a regular file with one link alone. It opens `store.db` read-write without the create flag and
-/// with the no-follow flag. A refusal reports `REFUSED` and panics. `SqliteStore::create` makes the directory and
+/// with the no-follow flag. The child reports `REFUSED` when the directory check fails, `REFUSED_BY_CHECK` when
+/// `plain_store_files` refuses a store file and `REFUSED_BY_ENGINE` when the open meets a link, then panics.
+/// `SqliteStore::create` makes the directory and
 /// the file by calls that fail where the name exists. The checks and the open are separate calls by name, so they
 /// hold for a tree that no other writer changes while the child runs.
 fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
-    let refuse = |path: &Path, found: &dyn std::fmt::Debug| -> ! {
-        harness::report(harness::REFUSED);
+    let refuse = |frame: &str, path: &Path, found: &dyn std::fmt::Debug| -> ! {
+        harness::report(frame);
         panic!("{path:?} stands as {found:?}, not as the store the child makes or opens");
     };
     match fs::symlink_metadata(dir) {
@@ -512,7 +514,7 @@ fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
             drop(SqliteStore::create(dir, Arc::clone(clock)).expect("create the pass's store"));
         }
         Ok(found) if found.is_dir() => {}
-        found => refuse(dir, &found),
+        found => refuse(harness::REFUSED, dir, &found),
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -524,7 +526,7 @@ fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
         Err(rusqlite::Error::SqliteFailure(error, _))
             if error.extended_code == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK =>
         {
-            refuse(&file, &error)
+            refuse(harness::REFUSED_BY_ENGINE, &file, &error)
         }
         Err(error) => panic!("open the store file: {error}"),
     }

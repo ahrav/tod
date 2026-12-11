@@ -446,7 +446,7 @@ mod acceptance {
 
         use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
-        use crate::harness::{Child, fixed, owner_dir, seed};
+        use crate::harness::{Child, REFUSED, REFUSED_BY_CHECK, fixed, owner_dir, seed};
         use crate::scratch::Scratch;
         use crate::steps::files;
 
@@ -475,7 +475,7 @@ mod acceptance {
             for (dir, name) in dirs {
                 for (test, role, store) in children {
                     let site = format!("the child `{role}` under {name}");
-                    Child::spawn(test, role, seed, dir).refused(&site);
+                    Child::spawn(test, role, seed, dir).refused(&site, REFUSED);
                     assert!(
                         fs::symlink_metadata(root.join(store)).is_err(),
                         "{site} makes no store in the root"
@@ -513,7 +513,7 @@ mod acceptance {
             let link = case.path().join("site-1");
             symlink(&store, &link).expect("link the pass entry to a store outside");
             let site = "the step child under a link at site-1";
-            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site);
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site, REFUSED);
             assert_eq!(
                 files(&store),
                 before,
@@ -526,8 +526,9 @@ mod acceptance {
 
         /// The step child is started with an ordinary case directory under the root whose pass directory `site-1`
         /// is a real directory holding `store.db` as a link to the file of a closed store outside the case
-        /// directory. The child reports the refusal, ends with the test harness's failure status, the outside store
-        /// keeps its files and their bytes, and `site-1` holds the link alone.
+        /// directory. The pre-open check `plain_store_files` refuses the link ahead of the engine's no-follow open,
+        /// and the child reports `REFUSED_BY_CHECK` and exits with the test harness's failure status. The outside
+        /// store keeps its files and their bytes, and `site-1` holds the link alone.
         #[test]
         fn refuse_a_link_at_the_store_file() {
             let seed = seed();
@@ -541,7 +542,8 @@ mod acceptance {
             let link = pass.join(FILE_NAME);
             symlink(store.join(FILE_NAME), &link).expect("link the store file to a store outside");
             let site = "the step child under a link at site-1/store.db";
-            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site);
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
             assert_eq!(
                 files(&store),
                 before,
@@ -572,7 +574,8 @@ mod acceptance {
             fs::hard_link(store.join(FILE_NAME), &link)
                 .expect("hard-link the store file to a store outside");
             let site = "the step child under a hard link at site-1/store.db";
-            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site);
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
             fs::remove_file(&link).expect("remove the hard link");
             assert_eq!(
                 files(&store),
@@ -604,7 +607,8 @@ mod acceptance {
                 .expect("hard-link the store file to a store outside");
             let entries = fs::read_dir(&hook).expect("read hook").count();
             let site = "the commit child under a hard link at hook/store.db";
-            Child::spawn(crate::quarantine::TEST, "commit hook 0", seed, case.path()).refused(site);
+            Child::spawn(crate::quarantine::TEST, "commit hook 0", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
             let after = fs::read_dir(&hook).expect("read hook").count();
             fs::remove_file(&link).expect("remove the hard link");
             assert_eq!(
@@ -623,8 +627,9 @@ mod acceptance {
 
         /// The step child is started with an ordinary case directory under the root whose pass directory `site-1`
         /// is a real directory holding `store.db` as a symbolic link to a missing name in a directory outside the
-        /// case directory. The child reports the refusal, ends with the test harness's failure status, the missing
-        /// name stays absent, the outside directory stays empty, and `site-1` holds the link alone.
+        /// case directory. The pre-open check `plain_store_files` refuses the link ahead of the engine's no-follow
+        /// open, and the child reports `REFUSED_BY_CHECK` and exits with the test harness's failure status. The
+        /// missing name stays absent, the outside directory stays empty, and `site-1` holds the link alone.
         #[test]
         fn refuse_a_dangling_link_at_the_store_file() {
             let seed = seed();
@@ -642,7 +647,8 @@ mod acceptance {
             let link = pass.join(FILE_NAME);
             symlink(&target, &link).expect("link the store file to a missing name");
             let site = "the step child under a dangling link at site-1/store.db";
-            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site);
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
             assert!(
                 fs::symlink_metadata(&target).is_err(),
                 "{site} creates no file at the link's target"
@@ -673,7 +679,8 @@ mod acceptance {
             let link = pass.join(FILE_NAME);
             symlink(FILE_NAME, &link).expect("link the store file to itself");
             let site = "the step child under a self-link at site-1/store.db";
-            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site);
+            Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path())
+                .refused(site, REFUSED_BY_CHECK);
             let entries = fs::read_dir(&pass).expect("read site-1").count();
             assert_eq!(entries, 1, "{site} writes no file beside the link");
             fs::remove_file(&link).expect("remove the link");

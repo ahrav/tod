@@ -27,6 +27,10 @@ const DIR: &str = "TOD_ACCEPTANCE_DIR";
 /// same line.
 const TOKEN: &str = "@tod ";
 pub const REFUSED: &str = "refused the case directory";
+/// `plain_store_files` reports this frame when its pre-open check refuses a store file.
+pub const REFUSED_BY_CHECK: &str = "refused the case directory at the pre-open check";
+/// The step child reports this frame when the engine's no-follow open of `store.db` meets a link.
+pub const REFUSED_BY_ENGINE: &str = "refused the case directory at the engine's no-follow open";
 /// The same 60 seconds for every seed: on a shared busy disk a child once reached no line within 20.
 pub const DEADLINE: Duration = Duration::from_secs(60);
 /// 120 seconds for a whole site wait: 60 was sized for one line, and the wait covers every line up to the site.
@@ -124,13 +128,12 @@ pub fn case_dir(case: &str, seed: u64) -> Scratch {
     )
 }
 
-/// The case directory the parent names on the child's command, resolved. A child refuses a path that does not commentlint: allow(JUDGE)
-/// resolve strictly beneath the resolved `CARGO_TARGET_TMPDIR`: it reports `REFUSED` and panics before it opens or commentlint: allow(JUDGE)
-/// creates any store, and each child calls this ahead of its first store. Beneath the resolved directory, the commentlint: allow(JUDGE)
-/// step child checks the kind of its pass entry and opens the store's file with the no-follow flag, and both the commentlint: allow(JUDGE)
-/// step child and the commit child check the store's files through `plain_store_files` before they open the commentlint: allow(JUDGE)
-/// store; a child refuses a pass entry other than a real directory and a file other than a regular file with one commentlint: allow(JUDGE)
-/// link, with the same line. The checks read a tree that no other writer changes while a child runs. commentlint: allow(JUDGE)
+/// The child resolves the case directory named on its command line before it opens any store. If the resolved
+/// path equals or falls outside the resolved `CARGO_TARGET_TMPDIR`, the child reports `REFUSED` and panics.
+/// Inside the case directory, the step child refuses a pass entry other than a real directory with `REFUSED`.
+/// Both children check the store's files through `plain_store_files`, which reports `REFUSED_BY_CHECK`, and the
+/// step child reports `REFUSED_BY_ENGINE` when its no-follow open of `store.db` meets a link. The checks read a
+/// tree that no other writer changes while a child runs.
 pub fn child_dir() -> PathBuf {
     let named = PathBuf::from(std::env::var_os(DIR).expect("the parent names the case directory"));
     let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the scratch root");
@@ -145,9 +148,10 @@ pub fn child_dir() -> PathBuf {
     }
 }
 
-/// Reads `store.db`, and the log `store.db-wal` and the index `store.db-shm`, in `dir` with `symlink_metadata`. An commentlint: allow(JUDGE)
-/// absent name and a regular file with one link pass; any other entry reports `REFUSED` and panics. The check commentlint: allow(JUDGE)
-/// holds for a tree that no other writer changes between it and the engine's open. commentlint: allow(JUDGE)
+/// `plain_store_files` reads the metadata of `store.db`, the log `store.db-wal` and the index `store.db-shm` in
+/// `dir` without following links. It accepts a missing name or a regular file with one link. For any other
+/// entry it reports `REFUSED_BY_CHECK` and panics. The check holds for a tree that no other writer changes
+/// before the engine's open.
 pub fn plain_store_files(dir: &Path) {
     for name in [FILE_NAME, "store.db-wal", "store.db-shm"] {
         let path = dir.join(name);
@@ -155,7 +159,7 @@ pub fn plain_store_files(dir: &Path) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Ok(found) if found.is_file() && found.nlink() == 1 => {}
             found => {
-                report(REFUSED);
+                report(REFUSED_BY_CHECK);
                 panic!("{path:?} stands as {found:?}, not as a store file with one name");
             }
         }
@@ -281,10 +285,10 @@ impl Child {
         self.drain(site);
     }
 
-    /// `refused` requires the refusal line of `child_dir` as the child's first line and a child that then ends commentlint: allow(JUDGE)
-    /// with the test harness's failure status, 101. commentlint: allow(JUDGE)
-    pub fn refused(mut self, site: &str) {
-        assert_eq!(self.line(site), REFUSED, "the child refuses at {site}");
+    /// `refused` requires the child to send `frame` as its first line and exit with the test harness's failure
+    /// status, 101.
+    pub fn refused(mut self, site: &str, frame: &str) {
+        assert_eq!(self.line(site), frame, "the child refuses at {site}");
         drop(self.process.stdin.take());
         let status = self.wait(site);
         assert_eq!(
