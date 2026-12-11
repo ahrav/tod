@@ -1,8 +1,8 @@
 //! The three bounded proofs of the first formal enrollment, compiled only by the prover's build: invariant 3
-//! over the wait's edges, invariant 2 over the operation id's encoding and the operation's edges from a settled
-//! state, and invariant 6 over the fence comparison and the token's successor. Each harness holds its ledger
-//! rows' fixed blocks word for word, each followed by its statement sheet's covers, and calls pure functions of
-//! the core alone.
+//! over the wait's edges, invariant 2 over the operation id's encoding and the operation's edges from `Unknown`,
+//! `Confirmed` and `Failed`, and invariant 6 over the fence comparison and the token's successor. Each harness
+//! holds its ledger rows' fixed blocks word for word, each followed by its statement sheet's covers, and calls
+//! pure functions of the core alone.
 
 #[kani::proof]
 fn kani_i3_wait_settles_once() {
