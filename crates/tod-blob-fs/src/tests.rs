@@ -921,6 +921,54 @@ fn adopt_accepts_its_file_under_a_root_whose_name_is_no_utf8() {
 }
 
 #[test]
+fn adopt_refuses_a_utf16_connection_on_a_root_whose_name_reads_as_another_root() {
+    use std::os::unix::ffi::OsStrExt;
+    let at = compartment(26);
+    let dir = fresh("adopt_refuses_a_utf16_connection_on_another_root");
+    // SQLite reads the lone 0xA9 byte as U+00A9, whose UTF-8 encoding (C2 A9) is the suffix of `spelled`.
+    let lone = dir.join(std::ffi::OsStr::from_bytes(b"root-\xa9"));
+    let spelled = dir.join(std::ffi::OsStr::from_bytes(b"root-\xc2\xa9"));
+    for (root, bytes) in [(&lone, b"lone"), (&spelled, b"utf8")] {
+        made_store(&dir, root, &[at]);
+        assert_eq!(
+            FsBlobStore::create(root, Durability::Full)
+                .expect("create a store")
+                .put(at, bytes),
+            Ok(ContentHash::of(bytes))
+        );
+    }
+    let store = open(&spelled);
+    let foreign = open_file(&open(&lone).path(at)).expect("open the other root's file");
+    foreign
+        .execute_batch("PRAGMA encoding = 'UTF-16le'")
+        .expect("make the connection's text UTF-16 before its schema loads");
+    assert_eq!(store.adopt(at, foreign), Err(OpenError::OtherFile));
+    let own = open_file(&open(&lone).path(at)).expect("open the lone root's file");
+    own.execute_batch("PRAGMA encoding = 'UTF-16le'")
+        .expect("make the connection's text UTF-16");
+    assert_eq!(
+        open(&lone).adopt(at, own),
+        Err(OpenError::OtherFile),
+        "a converted name is refused on its own root as well"
+    );
+    assert_eq!(store.put(at, b"kept"), Ok(ContentHash::of(b"kept")));
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"utf8")),
+        Ok(Some(b"utf8".to_vec()))
+    );
+    assert_eq!(store.get(at, &ContentHash::of(b"lone")), Ok(None));
+    drop(store);
+    let other = open(&lone);
+    assert_eq!(other.get(at, &ContentHash::of(b"kept")), Ok(None));
+    assert_eq!(
+        other.get(at, &ContentHash::of(b"lone")),
+        Ok(Some(b"lone".to_vec()))
+    );
+    drop(other);
+    dir.finish();
+}
+
+#[test]
 fn an_error_takes_the_class_of_its_primary_code() {
     use crate::error::{ErrorClass, Fault};
     for (code, class) in [

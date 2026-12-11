@@ -68,10 +68,12 @@ impl FsBlobStore {
     /// The refusals, in the order the code runs them: `AlreadyOpen`; `InTransaction` for a connection commentlint: allow(JUDGE)
     /// inside a transaction or with an active statement; `OtherFile` for a connection whose main database is commentlint: allow(JUDGE)
     /// a file other than the compartment's file under this root, or whose moved-file check fails or reports commentlint: allow(JUDGE)
-    /// a move, which refuses it before any statement runs; `Unsupported` for a setting whose read-back value commentlint: allow(JUDGE)
-    /// differs from the value set, a read-only or `query_only` connection, an attached database, a locking commentlint: allow(JUDGE)
-    /// mode other than normal, an object in the `temp` schema, and a check transaction that does not start commentlint: allow(JUDGE)
-    /// or does not end; then the file checks, `ApplicationId` through `Meta`. The file-name read loads no commentlint: allow(JUDGE)
+    /// a move, which refuses it before any statement runs, or whose file name is no UTF-8 while the engine commentlint: allow(JUDGE)
+    /// reads it back as UTF-8, which a connection whose text is UTF-16 does; `Unsupported` for a setting commentlint: allow(JUDGE)
+    /// whose read-back value differs from the value set, a read-only or `query_only` connection, an commentlint: allow(JUDGE)
+    /// attached database, a locking mode other than normal, an object in the `temp` schema, and a check commentlint: allow(JUDGE)
+    /// transaction that does not start or does not end; then the file checks, `ApplicationId` through commentlint: allow(JUDGE)
+    /// `Meta`. The file-name read loads no commentlint: allow(JUDGE)
     /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on commentlint: allow(JUDGE)
     /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise. commentlint: allow(JUDGE)
     pub fn adopt(
@@ -326,17 +328,28 @@ fn names_file(connection: &Connection, expected: &Path) -> Result<bool, OpenErro
         return Ok(false);
     }
     let step = "read the connection's file name";
-    let mut statement = connection
-        .prepare("PRAGMA database_list")
-        .map_err(OpenError::engine(step))?;
-    let mut rows = statement.query([]).map_err(OpenError::engine(step))?;
-    let mut name = Vec::new();
-    while let Some(row) = rows.next().map_err(OpenError::engine(step))? {
-        if row.get::<_, i64>(0).map_err(OpenError::engine(step))? == 0 {
-            let file = row.get_ref(2).map_err(OpenError::engine(step))?;
-            name = file.as_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+    let name = match connection.path() {
+        Some(path) => path.as_bytes().to_vec(),
+        None => {
+            let mut statement = connection
+                .prepare("PRAGMA database_list")
+                .map_err(OpenError::engine(step))?;
+            let mut rows = statement.query([]).map_err(OpenError::engine(step))?;
+            let mut name = Vec::new();
+            while let Some(row) = rows.next().map_err(OpenError::engine(step))? {
+                if row.get::<_, i64>(0).map_err(OpenError::engine(step))? == 0 {
+                    let file = row.get_ref(2).map_err(OpenError::engine(step))?;
+                    name = file.as_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+                }
+            }
+            // `path` is none for a native name that is no UTF-8, and a name the engine converted commentlint: allow(JUDGE)
+            // through UTF-16 reads back as UTF-8, which can spell another root's name. commentlint: allow(JUDGE)
+            if std::str::from_utf8(&name).is_ok() {
+                return Ok(false);
+            }
+            name
         }
-    }
+    };
     let expected = resolved(expected).map_err(OpenError::io("resolve the root"))?;
     let found = resolved(Path::new(OsStr::from_bytes(&name)));
     Ok(found.is_ok_and(|found| found == expected))

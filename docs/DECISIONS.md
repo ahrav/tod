@@ -907,9 +907,14 @@ operation. It then refuses, in this order, a compartment the handle already hold
 connection inside a transaction or with an active statement (`InTransaction`), and a connection whose main
 database is a file other than the compartment's file under this root (`OtherFile`): the engine's moved-file
 check runs first and refuses, before any statement, a connection whose file name now names another file or
-whose check fails, as on a memory database; then the name the engine holds, read as bytes from
-`PRAGMA database_list`, which loads no schema and which no table of the same name shadows, is compared by the
-resolved directory and the file name, so another root's file and a second hard link are refused. The
+whose check fails, as on a memory database; then the name the engine holds is compared by the resolved
+directory and the file name, so another root's file and a second hard link are refused. The name is the
+engine's own file name of the connection (`Connection::path`), and for a name that is no UTF-8 the bytes of
+`PRAGMA database_list`, which loads no schema and which no table of the same name shadows; such a pragma
+answer that decodes as UTF-8 is refused as `OtherFile`, since the engine converts the text of a connection
+whose encoding is UTF-16 and gives a byte that does not decode back as a character's UTF-8 spelling, so two
+roots whose names differ by that byte would compare equal. A connection set to UTF-16 before its schema loads
+therefore adopts under a root whose name is UTF-8 and is refused under any other. The
 moved-file check compares the inode number at the name with the open file's and leaves the device out, so a
 replacement on another file system whose file has the same inode number passes it; the caller keeps the root in
 place from the connection's open until `adopt` returns. These run before any setting, so a refused connection on another root's file keeps its pager's
