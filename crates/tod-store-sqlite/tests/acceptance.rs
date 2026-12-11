@@ -437,4 +437,54 @@ mod acceptance {
             }
         }
     }
+
+    mod children {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        use crate::harness::{Child, seed};
+        use crate::scratch::Scratch;
+
+        /// Both kinds of child, the step child and the commit child, are started with three case directories that commentlint: allow(JUDGE)
+        /// resolve outside the scratch root: a directory beside the root, a link beneath the root to that directory, commentlint: allow(JUDGE)
+        /// and the root itself. Each child reports the refusal and ends with the test harness's failure status, and commentlint: allow(JUDGE)
+        /// the directory beside the root stays empty, as do the store names the children would make in the root. commentlint: allow(JUDGE)
+        #[test]
+        fn refuse_a_case_directory_outside_the_scratch_root() {
+            let seed = seed();
+            let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let beside = root.parent().expect("the scratch root has a parent");
+            let outside = Scratch::new(beside, &format!("outside-the-scratch-root-{seed}"));
+            let case = Scratch::new(root, &format!("refuses-outside-{seed}"));
+            let link = case.path().join("link");
+            symlink(outside.path(), &link).expect("link to the directory beside the root");
+            let children = [
+                (crate::steps::TEST, "step 1 1", "site-1"),
+                (crate::quarantine::TEST, "commit hook 0", "hook"),
+            ];
+            let dirs = [
+                (outside.path(), "a directory beside the root"),
+                (link.as_path(), "a link beneath the root to that directory"),
+                (root, "the root itself"),
+            ];
+            for (dir, name) in dirs {
+                for (test, role, store) in children {
+                    let site = format!("the child `{role}` under {name}");
+                    Child::spawn(test, role, seed, dir).refused(&site);
+                    assert!(
+                        fs::symlink_metadata(root.join(store)).is_err(),
+                        "{site} makes no store in the root"
+                    );
+                }
+            }
+            let entries = fs::read_dir(outside.path())
+                .expect("read the directory beside the root")
+                .count();
+            assert_eq!(entries, 0, "no child writes beside the root");
+            fs::remove_file(&link).expect("remove the link");
+            case.remove();
+            outside.remove();
+        }
+    }
 }

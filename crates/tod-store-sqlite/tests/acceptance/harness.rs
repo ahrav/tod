@@ -25,6 +25,7 @@ const DIR: &str = "TOD_ACCEPTANCE_DIR";
 /// Every protocol line holds this token; the test harness may print the child's test name before it on the
 /// same line.
 const TOKEN: &str = "@tod ";
+pub const REFUSED: &str = "refused the case directory";
 /// The parent uses the same 20-second timeout for every seed.
 pub const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -120,9 +121,21 @@ pub fn case_dir(case: &str, seed: u64) -> Scratch {
     )
 }
 
-/// The case directory the parent names on the child's command. commentlint: allow(JUDGE)
+/// The case directory the parent names on the child's command, resolved. A child refuses a path that does not commentlint: allow(JUDGE)
+/// resolve strictly beneath the resolved `CARGO_TARGET_TMPDIR`: it reports `REFUSED` and panics before it opens or commentlint: allow(JUDGE)
+/// creates any store, and each child calls this ahead of its first store. commentlint: allow(JUDGE)
 pub fn child_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os(DIR).expect("the parent names the case directory"))
+    let named = PathBuf::from(std::env::var_os(DIR).expect("the parent names the case directory"));
+    let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the scratch root");
+    match fs::canonicalize(&named) {
+        Ok(dir) if dir != root && dir.starts_with(&root) => dir,
+        resolved => {
+            report(REFUSED);
+            panic!(
+                "the case directory {named:?} resolves to {resolved:?}, not strictly beneath {root:?}"
+            );
+        }
+    }
 }
 
 pub fn report(line: &str) {
@@ -213,6 +226,20 @@ impl Child {
         assert!(
             status.success(),
             "the child ended cleanly after {site}: {status}"
+        );
+        self.drain(site);
+    }
+
+    /// `refused` requires the refusal line of `child_dir` as the child's first line and a child that then ends commentlint: allow(JUDGE)
+    /// with the test harness's failure status, 101. commentlint: allow(JUDGE)
+    pub fn refused(mut self, site: &str) {
+        assert_eq!(self.line(site), REFUSED, "the child refuses at {site}");
+        drop(self.process.stdin.take());
+        let status = self.wait(site);
+        assert_eq!(
+            status.code(),
+            Some(101),
+            "the child ends with the refusal at {site}: {status}"
         );
         self.drain(site);
     }

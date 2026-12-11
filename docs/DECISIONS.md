@@ -2098,6 +2098,18 @@ arm starts beside the main file alone. `assert_held_empty_log` also requires the
 index as a regular file. With `open` handing `settle` no `FULL` mark, the case passed before this change and
 fails after it.
 
+### An acceptance child refuses a case directory outside the scratch root
+
+By the lead's step after the decision panel's rulings on the declines, this entry replaces the item on C36 of "The
+closing round's declines on the record store", which kept the child's trust in the directory its command names.
+A kill case's child resolves that directory and the build's `CARGO_TARGET_TMPDIR`, and refuses a directory that
+does not resolve strictly beneath that root, the root itself among them, before it opens or creates any store:
+it reports the refusal on its pipe and panics. The reason: a child run with inherited variables, or with a path
+that a link sends elsewhere, would otherwise commit into a store no parent made (findings C36 and C12 of two
+review rounds). The case `acceptance::children::refuse_a_case_directory_outside_the_scratch_root` starts the step
+child and the commit child with a directory beside the root, a link beneath the root to it, and the root, and
+requires the refusal, the test harness's failure status and an empty directory beside the root.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

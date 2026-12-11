@@ -26,7 +26,7 @@ use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 use crate::harness::{self, Child, Draws};
 
 const CASE: &str = "quarantines_failed_writer";
-const TEST: &str =
+pub const TEST: &str =
     "acceptance::p1::store_refuses_malformed_quarantines_writer::quarantines_failed_writer";
 const AT: u64 = 1_700_000_000_000;
 const COMMIT_HOOK: i32 = 531;

@@ -26,7 +26,7 @@ use tod_store_sqlite::{FILE_NAME, OpenError, Phase, SqliteStore};
 use crate::harness::{self, Child, Draws, fixed};
 
 const CASE: &str = "step_commits_with_resume_state";
-const TEST: &str = "acceptance::p1::step_commits_with_resume_state::kills_at_three_sites";
+pub const TEST: &str = "acceptance::p1::step_commits_with_resume_state::kills_at_three_sites";
 /// The time every fixture record carries and every id is minted at.
 const AT: u64 = 1_700_000_000_000;
 /// Each child's host clock starts here, past every fixture time, and steps by one millisecond.
