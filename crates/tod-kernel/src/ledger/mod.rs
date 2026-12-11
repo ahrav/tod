@@ -9,6 +9,10 @@ use tod_core::verbs::{EffectRequest, Lease, Question};
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
+/// The store versions of its operation a send needs: the mark, the outcome, and the receipt or lookup that
+/// settles an `Unknown` outcome.
+const SEND_VERSIONS: u64 = 3;
+
 /// What `dispatch` found before any destination call.
 #[expect(
     clippy::large_enum_variant,
@@ -101,7 +105,8 @@ impl Kernel {
 
     /// The put that `request` makes over `current`, the operation its id names as stored or as planned: a new
     /// `Intended` operation, or the replaced task, scope and payload of one still `Intended`. An operation past
-    /// its dispatch mark stays as stored, and the plan is `None`.
+    /// its dispatch mark stays as stored, and the plan is `None`. A replacement whose put would leave fewer
+    /// versions than a send needs returns `OutOfRange` before the payload is stored.
     pub(crate) fn plan_effect(
         &self,
         task: &Task,
@@ -113,6 +118,11 @@ impl Kernel {
             .is_some_and(|(operation, _)| operation.state != OperationState::Intended)
         {
             return Ok(None);
+        }
+        if let Some((_, Expect::Version(version))) = &current
+            && version.checked_add(1 + SEND_VERSIONS).is_none()
+        {
+            return Err(KernelError::OutOfRange);
         }
         let payload = self
             .ports
@@ -220,9 +230,7 @@ impl Kernel {
                 return Ok(Plan::Done(Mark::Held(receipt)));
             }
         }
-        // The mark, the outcome and the receipt or lookup that settles an `Unknown` outcome each take a store
-        // version of the operation.
-        if version.checked_add(3).is_none() {
+        if version.checked_add(SEND_VERSIONS).is_none() {
             return Err(KernelError::OutOfRange);
         }
         let mut transaction = guarded(lease, task_version);

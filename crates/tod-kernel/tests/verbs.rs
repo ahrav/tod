@@ -3308,6 +3308,100 @@ fn a_send_mark_with_two_store_versions_left_is_refused_before_any_send() {
     }
 }
 
+/// A request that rewords `intended_comment`'s effect to `bytes`.
+fn reworded(bytes: &[u8]) -> EffectRequest {
+    EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        bytes.to_vec(),
+    )
+}
+
+/// Replaces the payload of `intended_comment`'s operation with `bytes`, through `request_effect` or through a
+/// continuing `commit_step`, on `kernel`.
+fn replace(kernel: &Kernel, lease: &Lease, by_step: bool, bytes: &[u8]) -> Result<(), KernelError> {
+    if by_step {
+        let step = Step::new(vec![], vec![], vec![reworded(bytes)], StepEnd::Continue);
+        kernel.commit_step(lease, step)
+    } else {
+        kernel.request_effect(lease, reworded(bytes)).map(|_| ())
+    }
+}
+
+#[test]
+fn a_payload_replacement_that_leaves_a_send_too_few_versions_is_refused() {
+    // At three below the largest version the replacement's put would leave two, and a send needs three.
+    for by_step in [false, true] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 3);
+        let (task, held) = (
+            rig.row(&Key::Task(lease.task)),
+            rig.row(&Key::Operation(operation)),
+        );
+        let replaced = replace(&kernel, &lease, by_step, b"y");
+        assert_eq!(replaced, Err(KernelError::OutOfRange), "by step: {by_step}");
+        assert_eq!(rig.row(&Key::Task(lease.task)), task, "by step: {by_step}");
+        assert_eq!(
+            rig.row(&Key::Operation(operation)),
+            held,
+            "by step: {by_step}"
+        );
+        assert_eq!(store.version(), u64::MAX - 3, "by step: {by_step}");
+        let blobs = rig.ports.ports().blob_store;
+        let hash = ContentHash::of(b"y");
+        assert_eq!(
+            blobs.get(CompartmentId::of(rig.scope), &hash),
+            Ok(None),
+            "no blob put: {by_step}"
+        );
+        // A later dispatch sends the bytes the operation held before the refusal.
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Ok(OperationState::Confirmed),
+            "by step: {by_step}"
+        );
+        assert_eq!(
+            calls_of(&destination),
+            vec!["deliver"],
+            "by step: {by_step}"
+        );
+        let writes = rig.ports.destination().writes(&tracker());
+        assert_eq!(writes.len(), 1, "by step: {by_step}");
+        assert_eq!(writes[0].payload(), b"x", "by step: {by_step}");
+    }
+}
+
+#[test]
+fn a_payload_replacement_that_leaves_a_send_three_versions_is_sent() {
+    // At four below the largest version the replacement's put leaves the three a send needs.
+    for by_step in [false, true] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 4);
+        assert_eq!(
+            replace(&kernel, &lease, by_step, b"y"),
+            Ok(()),
+            "by step: {by_step}"
+        );
+        assert_eq!(store.version(), u64::MAX - 3, "by step: {by_step}");
+        assert_eq!(rig.operation(operation).payload_hash, ContentHash::of(b"y"));
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Ok(OperationState::Confirmed),
+            "by step: {by_step}"
+        );
+        assert_eq!(
+            calls_of(&destination),
+            vec!["deliver"],
+            "by step: {by_step}"
+        );
+        let writes = rig.ports.destination().writes(&tracker());
+        assert_eq!(writes.len(), 1, "by step: {by_step}");
+        assert_eq!(writes[0].payload(), b"y", "by step: {by_step}");
+    }
+}
+
 #[test]
 fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
     // A state-only answer writes nothing and stands at the largest version.

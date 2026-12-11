@@ -1631,10 +1631,19 @@ though none of them sends.
 - A state-only answer writes nothing and takes none: `Confirmed` and `Failed` return the state and `Unknown`
   returns `OutcomeUnknown` at every version.
 
-The budget reserves the versions of the call's own commits. A commit of another handle on the row between the
-mark and the settlement, such as a successor's send again, takes one of them; a settlement put under the largest
-version then meets `Conflict` on each attempt and the call ends in `Contended`, as the store's contract has every
-put under `Version(u64::MAX)` conflict.
+A replacement of an `Intended` operation's payload, through `request_effect` or a continuing `commit_step`, takes
+one version ahead of the three its send needs. Where the row's version leaves no room for the four, the verb
+returns `OutOfRange` before it stores the new payload, and the row keeps its payload: at four below the largest
+version a replacement is accepted and sent; at three below it is refused, and a later `dispatch` sends the bytes
+the row held. `plan_effect` and the mark read the three from one constant. Each send attempt takes one version, so
+a send again after an `Unavailable` destination spends one of the row's remaining versions; a row near the
+ceiling can end `Dispatched` with fewer than three left and need a cancel of its task.
+
+The budget reserves the versions of the call's own commits. The three-version check keeps every other send of
+the kernel's verbs off a row whose pending send holds those versions, so only a commit made outside the kernel's
+verbs takes one of them between the mark and the settlement; a settlement put under the largest version then
+meets `Conflict` on each attempt and the call ends in `Contended`, as the store's contract has every put under
+`Version(u64::MAX)` conflict.
 
 The order of `dispatch`'s refusals as the reference kernel has it replaces the one in "Three behaviors of the
 reference kernel's own choice": `NotFound` for the task; `TaskCancelled`, before the fence is consulted;
@@ -1642,8 +1651,9 @@ reference kernel's own choice": `NotFound` for the task; `TaskCancelled`, before
 operation; `WrongTask`; on `Unknown`, `Confirmed` or `Failed` the state-only answer (`OutcomeUnknown` on
 `Unknown`), once the task's version stands across its two reads; `Denied(Publish)`; on `Dispatched` the lookup,
 whose held write is confirmed or, at the largest version, refused with `OutOfRange`; `OutOfRange` for a send with
-fewer than three versions left; and `PayloadMissing`. The commits that follow return `LeaseLost` from the mark's
-fence and `Contended` after eight plans.
+fewer than three versions left; and `PayloadMissing`. A takeover between the plan and the mark fails the mark's
+check on the task's version, and the next plan's fence returns `LeaseLost`; the commits return `Contended` after
+eight plans.
 
 ## Invariant tests
 

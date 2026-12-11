@@ -82,7 +82,8 @@ pub enum KernelError {
     /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
     /// expiry leaves no later store time, or an operation's store version leaves too few versions for
     /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
-    /// its state-only answers and its publish check, which come first.
+    /// its state-only answers and its publish check, which come first. A payload replacement of an `Intended`
+    /// operation that would leave fewer than three is refused the same way.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
@@ -132,7 +133,9 @@ impl fmt::Display for KernelError {
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
             Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
             Self::Contended => f.write_str("the records kept changing under the call"),
-            Self::OutOfRange => f.write_str("a clock or a token is out of range"),
+            Self::OutOfRange => {
+                f.write_str("a clock, a token or an operation's store version is out of range")
+            }
             Self::NotLeased => f.write_str("no claim granted the lease"),
         }
     }
