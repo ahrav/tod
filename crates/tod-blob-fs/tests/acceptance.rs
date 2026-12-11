@@ -252,20 +252,18 @@ mod acceptance {
                     Self::spawn(binary, case, dir, role, stdin).expect("start a child process")
                 }
 
-                /// The shell ignores the file size signal and sets the limit before it runs the test
-                /// binary, so a write that would pass the limit fails in the child with an error.
-                fn start_under_a_file_size_limit(
+                /// The shell runs `setup` and then the test binary, so a child can start under a file size
+                /// limit or a umask of its own.
+                fn start_in_shell(
                     case: &str,
                     dir: &Path,
                     role: &str,
-                    blocks: u32,
+                    setup: &str,
                 ) -> std::io::Result<Self> {
                     let mut shell = Command::new("sh");
                     shell
                         .arg("-c")
-                        .arg(format!(
-                            "trap '' XFSZ; ulimit -f {blocks}; exec \"$0\" \"$@\""
-                        ))
+                        .arg(format!("{setup}; exec \"$0\" \"$@\""))
                         .arg(std::env::current_exe().expect("the test binary"));
                     Self::spawn(shell, case, dir, role, Stdio::null())
                 }
@@ -2016,13 +2014,13 @@ mod acceptance {
                         "Unsupported",
                     ),
                     (
-                        "a protected log",
-                        &[(&path, 0o600, &base), (log, 0o400, b"")],
+                        "a protected log that holds bytes",
+                        &[(&path, 0o600, &base), (log, 0o400, b"frames")],
                         "Unsupported",
                     ),
                     (
-                        "a protected index",
-                        &[(&path, 0o600, &base), (shm, 0o400, b"")],
+                        "a protected index that holds bytes",
+                        &[(&path, 0o600, &base), (shm, 0o400, b"index")],
                         "Unsupported",
                     ),
                     (
@@ -2064,6 +2062,64 @@ mod acceptance {
                     for &(at, _, _) in files {
                         fs::set_permissions(at, Permissions::from_mode(0o600)).expect("set 0600");
                         fs::remove_file(at).expect("remove the fixture");
+                    }
+                }
+                let mode = |at: &Path| {
+                    fs::symlink_metadata(at)
+                        .expect("stat an engine file")
+                        .permissions()
+                        .mode()
+                        & 0o777
+                };
+                for masked in [0o400, 0o200] {
+                    for at in [log, shm] {
+                        owner_file(&path, &base);
+                        owner_file(at, b"");
+                        fs::set_permissions(at, Permissions::from_mode(masked))
+                            .expect("set a masked mode");
+                        let reader = open(&root);
+                        assert_eq!(
+                            reader.get(home, &hash),
+                            Ok(Some(payload.clone())),
+                            "an empty {at:?} at {masked:03o}: the store opens"
+                        );
+                        assert_eq!(mode(at), 0o600, "an empty {at:?} at {masked:03o}: 0600");
+                        drop(reader);
+                        for name in &names {
+                            if name.exists() {
+                                fs::remove_file(name).expect("remove the fixture");
+                            }
+                        }
+                    }
+                }
+                owner_file(&path, &base);
+                owner_file(log, b"");
+                fs::set_permissions(log, Permissions::from_mode(0o000)).expect("set 0000");
+                if fs::File::open(log).is_ok() {
+                    eprintln!(
+                        "refused_compartment_files: the process opens a file without its owner's bits, so the case skips the log it cannot repair"
+                    );
+                } else {
+                    let unopenable = || {
+                        let found = fs::symlink_metadata(log).expect("stat the log");
+                        let others = [&path, shm, journal].map(|name| fs::read(name).ok());
+                        (found.len(), mode(log), others)
+                    };
+                    let before = unopenable();
+                    for refused in [
+                        store.get(home, &hash).map(|_| ()),
+                        store.put(home, &payload).map(|_| ()),
+                    ] {
+                        let refused = refused.expect_err("an unopenable empty log is refused");
+                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+                        assert!(refused.detail().contains("files write"), "{refused}");
+                    }
+                    assert_eq!(unopenable(), before, "an unopenable log: unchanged");
+                }
+                fs::set_permissions(log, Permissions::from_mode(0o600)).expect("set 0600");
+                for name in &names {
+                    if name.exists() {
+                        fs::remove_file(name).expect("remove the fixture");
                     }
                 }
                 for bit in MODE_BITS {
@@ -2633,13 +2689,78 @@ mod acceptance {
                 dir.finish();
             }
 
+            /// `owner_only_files` asserts 0700 on the root and 0600 on each file in it, read while a handle
+            /// holds the compartment open.
+            fn owner_only_files(root: &Path) {
+                let mode = |found: fs::Metadata| found.permissions().mode() & 0o777;
+                assert_eq!(
+                    mode(fs::symlink_metadata(root).expect("stat the root")),
+                    0o700,
+                    "the root"
+                );
+                for entry in fs::read_dir(root).expect("read the root") {
+                    let entry = entry.expect("read a root entry");
+                    let found = fs::symlink_metadata(entry.path()).expect("stat a store file");
+                    assert_eq!(mode(found), 0o600, "{:?}", entry.file_name());
+                }
+            }
+
+            /// Children under a umask that takes the owner's write bit, and one that takes the owner's read
+            /// bit, create the store, write, reopen it and write again, and find every file at 0600.
             #[test]
             fn modes_are_owner_only() {
+                const CASE: &str = "modes_are_owner_only";
+                const UMASKS: [&str; 2] = ["0277", "0477"];
                 let mut draws = Draws::new(11);
                 let [home] = draws.compartments::<1>();
                 let len = draws.within(1, 3000);
                 let payload = draws.bytes(len);
-                let dir = fresh_case("modes_are_owner_only");
+                if let Some(umask) = role()
+                    .as_deref()
+                    .and_then(|role| role.strip_prefix("umask:"))
+                {
+                    let root = child_dir().join(format!("root-{umask}"));
+                    let store =
+                        FsBlobStore::create(&root, Durability::Full).expect("create a store");
+                    assert_eq!(store.put(home, &payload), Ok(hash_of(&payload)));
+                    drop(store);
+                    let store = open(&root);
+                    assert_eq!(
+                        store.get(home, &hash_of(&payload)),
+                        Ok(Some(payload.clone()))
+                    );
+                    let more = draws.bytes(len);
+                    assert_eq!(store.put(home, &more), Ok(hash_of(&more)));
+                    let names: Vec<_> = fs::read_dir(&root)
+                        .expect("read the root")
+                        .map(|entry| entry.expect("a root entry").file_name())
+                        .collect();
+                    assert!(
+                        names.len() >= 4,
+                        "the marker, the file, its log and its index: {names:?}"
+                    );
+                    owner_only_files(&root);
+                    return;
+                }
+                let dir = fresh_case(CASE);
+                for umask in UMASKS {
+                    let root = made_store(&dir, dir.join(format!("root-{umask}")), &[home]);
+                    Running::start_in_shell(
+                        CASE,
+                        &dir,
+                        &format!("umask:{umask}"),
+                        &format!("umask {umask}"),
+                    )
+                    .expect("a shell starts the child under its umask")
+                    .succeeds();
+                    dir.made_dir(&root);
+                    let store = open(&root);
+                    assert_eq!(
+                        store.get(home, &hash_of(&payload)),
+                        Ok(Some(payload.clone()))
+                    );
+                    owner_only_files(&root);
+                }
                 let control = dir.made_file(dir.join("control"));
                 fs::File::create(&control).expect("create a control file with no mode request");
                 let mode = |path: &Path| {
@@ -3036,7 +3157,9 @@ mod acceptance {
                 );
                 fs::remove_file(&control).expect("free the probe name");
                 let Ok(mut running) =
-                    Running::start_under_a_file_size_limit(CASE, &dir, "limited", 16)
+                    // The shell ignores the file size signal and sets the limit, so a write that would
+                    // pass the limit fails in the child with an error.
+                    Running::start_in_shell(CASE, &dir, "limited", "trap '' XFSZ; ulimit -f 16")
                 else {
                     eprintln!(
                         "{CASE}: no shell starts the child, so the case plants no failed building"

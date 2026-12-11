@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -11,6 +11,7 @@ use rusqlite::types::{FromSql, ValueRef};
 use rusqlite::{Connection, FileControl, OpenFlags, Transaction, TransactionBehavior};
 use tod_core::records::CompartmentId;
 
+use crate::root::OWNER_FILE;
 use crate::{Compartment, FsBlobStore, OpenError, State};
 
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
@@ -34,6 +35,7 @@ const SCHEMA: &str = "read the schema";
 const GUARD: &str = "turn off the checkpoint on close";
 const METADATA: &str = "read a compartment file's metadata";
 const ORPHANS: &str = "refuse engine files beside no file";
+const WRITES: &str = "check that the files write";
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -114,8 +116,9 @@ impl FsBlobStore {
     /// no file (`Unsupported`), an entry that is commentlint: allow(JUDGE)
     /// no regular file at the file's name or at an engine file's name (`NotRegularFile`), a group or other
     /// mode bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a file
-    /// longer than 2^41 - 512 bytes (`Length`), a rollback journal, and an engine file without its owner's
-    /// write bit (both `Unsupported`).
+    /// longer than 2^41 - 512 bytes (`Length`), a rollback journal, and an engine file that holds bytes
+    /// without its owner's write bit (both `Unsupported`); then it gives 0600 to an empty log or index at
+    /// another mode through `owner_only`.
     pub(crate) fn opened<'s>(
         &self,
         state: &'s mut State,
@@ -130,12 +133,18 @@ impl FsBlobStore {
             };
             let mut mode = file.permissions().mode();
             let (mut journal, mut protected, mut linked) = (false, mode & 0o200 == 0, false);
+            let mut masked = Vec::new();
             for suffix in ENGINE_FILES {
                 if let Some(found) = regular(&sidecar(&path, suffix))? {
-                    mode |= found.permissions().mode();
-                    protected |= found.permissions().mode() & 0o200 == 0;
+                    let bits = found.permissions().mode();
+                    mode |= bits;
                     linked |= found.nlink() > 1;
                     journal |= suffix == "-journal";
+                    if found.len() == 0 && bits & 0o777 != OWNER_FILE {
+                        masked.push((sidecar(&path, suffix), found));
+                    } else {
+                        protected |= bits & 0o200 == 0;
+                    }
                 }
             }
             if mode & 0o077 != 0 {
@@ -146,10 +155,13 @@ impl FsBlobStore {
                 return Err(OpenError::unsupported("refuse a rollback journal"));
             }
             if protected {
-                return Err(OpenError::unsupported("check that the files write"));
+                return Err(OpenError::unsupported(WRITES));
             }
             if linked {
                 return Err(OpenError::unsupported("refuse a linked engine file"));
+            }
+            for (at, found) in masked {
+                owner_only(&at, &found)?;
             }
             let connection = open_file(&path)?;
             connection
@@ -376,6 +388,27 @@ fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(OpenError::io(METADATA)(error)),
     }
+}
+
+/// `owner_only` gives an empty engine file 0600 through a handle on the file the metadata read found, as the
+/// engine gives a log or index it creates under the umask or a default access list right after its create, so
+/// a process killed between those two steps leaves no file that fails later opens. It refuses a file its
+/// owner can neither read nor write, a file other than the one of one link that the read found, and one that
+/// meanwhile holds bytes at another mode, each as `Unsupported`.
+fn owner_only(path: &Path, found: &Metadata) -> Result<(), OpenError> {
+    let handle = File::open(path)
+        .or_else(|_| OpenOptions::new().write(true).open(path))
+        .map_err(|_| OpenError::unsupported(WRITES))?;
+    let held = handle.metadata().map_err(OpenError::io(METADATA))?;
+    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
+    if same && held.len() == 0 {
+        handle
+            .set_permissions(Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io("set an engine file's mode"))?;
+    } else if !same || held.permissions().mode() & 0o777 != OWNER_FILE {
+        return Err(OpenError::unsupported(WRITES));
+    }
+    Ok(())
 }
 
 fn resolved(path: &Path) -> std::io::Result<PathBuf> {

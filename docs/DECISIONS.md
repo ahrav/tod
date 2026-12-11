@@ -961,12 +961,8 @@ the caller's, as the kill rule's cache size before `adopt` is. `adopt` keeps the
 settings of the connection it is given. Through `put` and `get` the same refusal is a `PortError` of kind
 `Refused`, whose detail holds the reason's name, for that compartment alone; a `Failed` step there is
 `Unavailable`. The engine creates a compartment's log and index under the process's umask and then sets their
-modes, so the umask keeps the owner's read and write bits: while a log or index has the masked mode, an open of
-the compartment can fail, and a process killed in that moment leaves a log or index that fails every open of the
-compartment until its mode is repaired. The same holds for the record store's engine files, so this narrows
-"each file in it 0600 whatever the process's umask" of "One host, and the compiled-in engine alone on a live
-store" to a umask that keeps the owner's read and write bits; "Two named limits of the owner-only modes"
-records the ruling. The record store reports these connection refusals as a `Failed` step; the blob store gives
+modes, and the lazy open gives 0600 to an empty log or index that a kill between those steps left, as "The
+engine files stand at 0600 whatever the umask" states. The record store reports these connection refusals as a `Failed` step; the blob store gives
 them a variant of their own because through the port a refusal of one compartment's file is `Refused`, and a
 refusal that a retry cannot cure belongs there. Measured on the compiled-in SQLite 3.54.1 with
 1,024-byte pages: a file of 0 bytes reads as an absent application id; random bytes, and a compartment file cut
@@ -989,7 +985,35 @@ checks, and the engine's open of it fails. Second, a default access list: on Lin
 default access list on a directory sets a new file's initial mode in place of the umask, a root that `create`
 makes inherits its parent's, and setting the root's mode leaves it in place. The crate reads mode bits alone,
 so a default access list on the root is outside what the crate checks, and the caller gives a root without
-one.
+one. For the blob store, "The engine files stand at 0600 whatever the umask" replaces both limits; they stand
+for the record store.
+
+### The engine files stand at 0600 whatever the umask
+
+This entry replaces the two limits of "Two named limits of the owner-only modes" for the blob store, since two
+seats of the decision panel held the declines of the second delta round's C28 and C29: a precondition on the
+umask narrows C7 of the package 1 specification, "A store directory has mode 0700 and each file in it 0600,
+whatever the process's umask." The bundled engine opens a log or index with the create flag and the main
+file's mode, 0600, and right after, where the file is empty and its mode differs, sets the mode through its
+handle; a umask or a default access list on the root can only take bits from the requested 0600. Before the
+engine opens a compartment's file, the lazy open, after every other check of the file and its engine files
+passed, opens an empty log or index of one link whose mode lacks an owner bit and holds no group or other bit
+through a handle, for reading or else for writing, checks that the handle holds the file the metadata read
+found with one link, and sets 0600 through it; a file that meanwhile holds bytes at another mode is refused.
+So a process killed between the engine's create and its mode change leaves no file that fails later opens, and
+a reopen after a cut creation works. A log or index that holds bytes at a mode without the owner's write bit is
+still `Unsupported`, and one with a group or other bit still `ModeBits`, so the changed mode never meets a
+file the engine wrote. Two effects remain, and the crate's documentation states them. Between the engine's
+create and its mode change, another connection's open of the compartment can fail as `Unavailable`, and a
+retry succeeds; a kill there leaves an empty file that the next open repairs. An empty log or index that its
+owner can neither read nor write, which such a kill under a umask that takes both owner bits leaves, is
+`Unsupported` until its mode is repaired, since an unprivileged process opens no handle on it. A default
+access list's named entries stay on a file, with no permission: setting 0600 sets the access list's mask to
+the empty group bits. The store makes no engine file ahead of the engine, since the engine's own create and
+mode change through its handle are the same two steps. `modes_are_owner_only` runs children under the umasks
+0277 and 0477 that create, write, reopen and write again, and finds the root at 0700 and every file at 0600;
+`refused_compartment_files` plants empty logs and indexes at 0400 and 0200, which the store brings to 0600
+and opens, and ones that hold bytes at 0400, which it refuses.
 
 ### A refused lazy open keeps the compartment's file and its log
 

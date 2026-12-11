@@ -78,14 +78,20 @@
 //! them, so an entry an outside writer replaces between the check and the open reaches the engine commentlint: allow(JUDGE)
 //! unchecked. A connection handed to [`FsBlobStore::adopt`] checks its file by the inode number alone, so commentlint: allow(JUDGE)
 //! the caller also keeps the root, its ancestors, the compartment's file and its engine files in place, commentlint: allow(JUDGE)
-//! with no mount over any of them, from that connection's open until `adopt` returns. The process's umask commentlint: allow(JUDGE)
-//! keeps the owner's read and write bits, since the engine creates its log and index under the umask before commentlint: allow(JUDGE)
-//! it sets their modes: while a log or index has the masked mode, an open of the compartment can fail, and commentlint: allow(JUDGE)
-//! a process killed in that moment leaves a log or index that fails every open of the compartment until its commentlint: allow(JUDGE)
-//! mode is repaired. This narrowing of the owner-only modes is a limit of the bundled engine, and the commentlint: allow(JUDGE)
-//! open's checks of the modes run before the engine is given the file. The crate reads mode bits alone, so commentlint: allow(JUDGE)
-//! a default access list on the root, which sets a new file's mode in place of the umask, is outside what commentlint: allow(JUDGE)
-//! it checks. commentlint: allow(JUDGE)
+//! with no mount over any of them, from that connection's open until `adopt` returns. commentlint: allow(JUDGE)
+//!
+//! # Modes
+//!
+//! The root has mode 0700 and every file in it 0600, whatever the process's umask and whatever default commentlint: allow(JUDGE)
+//! access list the root inherits. `create` sets each mode it makes through a handle or by the root's path. commentlint: allow(JUDGE)
+//! The engine creates a log or index under the umask and the access list, and right after sets 0600 through commentlint: allow(JUDGE)
+//! its handle; before the engine opens a compartment's file, the lazy open gives 0600 through a handle to an commentlint: allow(JUDGE)
+//! empty log or index of one link at another mode without a group or other bit, which a process killed commentlint: allow(JUDGE)
+//! between those two steps leaves. Two effects remain. Between the engine's create and its mode change, commentlint: allow(JUDGE)
+//! another connection's open of the compartment can fail as `Unavailable`, and a retry succeeds. An empty commentlint: allow(JUDGE)
+//! log or index that its owner can neither read nor write, which such a kill under a umask that takes both commentlint: allow(JUDGE)
+//! owner bits leaves, is `Unsupported` until its mode is repaired. A default access list's named entries commentlint: allow(JUDGE)
+//! stay on a file, with no permission under the mode's empty group bits. commentlint: allow(JUDGE)
 
 #![forbid(unsafe_code)]
 
