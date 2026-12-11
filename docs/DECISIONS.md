@@ -3647,15 +3647,25 @@ with its mirror: the edge from `Running` to `Done` in `machines::task` is legal 
 other edge changes. It replaces the sentences on `commit_step`, `register_wait` and `settle_wait` in "The
 reference kernel's verb bodies" where they differ from what follows, and it closes the two questions that
 "`commit_step` refuses two steps, by the decision panel's ruling" left open for the tasks, leases and waits
-package.
+package. It also changes three more entries. In "`propose_change`: a run's one path to a change of a scope or a
+judge record", the stage table's `Evidence` row gains the stored operation of each effect the step names, and its
+`ProtectedCheck` row gains the rules below: a chain that cannot be resolved fails the stage, also where the
+finding has no owner `judges` link, and a counted link fails where its evidence holds other than one blob or a
+`Disputed` claim holds its blob. In "Judges, results, accounts and the finish", a `Disputed` result on a link's
+copy fails the link whatever stands beside it. In "How the cases of I3, I4 and I5 build their fixtures", the OQ2
+question it left open is answered by decision 7 below.
 
 **The order of `commit_step`.** The fence first (`NotFound`, `NotLeased`, `LeaseLost`), then a task that is not
 `Running` (`IllegalTransition`). The step's waits are read: a stored correlation id keeps its stored wait, with
 the wait's task, and a new wait is planned `Open`, or `Completed` beside its pending completion. Each handled
 event in list order: `NotFound`, `WrongTask`, then the completion rule. Then the continuation rule, once. Then a
 park's witness as before, or a finish's wait check, `Unproven(Evidence)` and `Unproven(ProtectedCheck)`. Every
-refusal stands before the first blob put, so a refused step stores nothing; `TooLarge` comes last, from the
-store's answer to the commit.
+refusal the kernel judges stands before the first blob put, so such a refused step stores nothing; `TooLarge`
+comes last, from the store's answer to the commit, and like a port failure after a put it can leave a payload
+blob that no record names. A refusal is answered while the task row still holds the version the fence read; where
+that row moved, the step plans again, so a step refused under a lease lost since that read gets `LeaseLost`, as
+"The reference kernel's verb bodies" records for an answer of `register_wait`. A finishing step plans no effect:
+each effect it names has passed `Evidence` as `Confirmed`.
 
 **A staged finish (decision 6).** A finishing step names the first check it fails and commits nothing, so the task
 stays `Running` and a later finish is judged afresh.
@@ -3664,13 +3674,17 @@ stays `Running` and a later finish is judged afresh.
   born `Completed` passes; one whose new wait is planned `Open` is refused with `IllegalTransition`.
 - `Evidence`: every operation of the task, read through `OperationTask`, and the stored operation of each effect
   the step names, by its derived id, is `Confirmed`. A finish that names a confirmed action again commits; one that
-  carries a new intent is refused. A task with an operation that is `Intended`, `Dispatched`, `Unknown` or `Failed`
-  ends by `cancel_task`. This closes the finish over an `Unknown` operation with no write held, which the reference
-  kernel admitted.
+  carries a new intent is refused. The named ids are loaded by key because a new intent is absent from the store
+  and an operation that serves the task's finding can belong to another task of that finding, outside the task's
+  `OperationTask` page. The refusal keeps the task `Running`. An operation that is `Intended`, `Dispatched` or
+  `Unknown` can still reach `Confirmed` through the ledger's verbs (an `Unknown` one by a lookup or a receipt,
+  never by a second send), and a later finish is judged afresh; a task whose operation is `Failed`, which has no
+  edge out, ends by `cancel_task`, which leaves that outcome as stored. This closes the finish over an `Unknown`
+  operation with no write held, which the reference kernel admitted.
 - `ProtectedCheck`: a task that serves the goal passes. For a task that serves a finding the scope chain is read
   first, and a chain that cannot be resolved fails the stage. A link counts where it stands under `OwnerLinkTo` of
   the finding, its origin is `Owner`, its kind text is `judges` and every scope of the chain can read its
-  compartment. The claims are read under `ResultOf` of the finding. A counted link fails where its evidence holds
+  compartment. The claims are read under `ResultOf` of the finding, only where a link counts. A counted link fails where its evidence holds
   other than one blob, where a `Disputed` claim holds that blob, or where no `Verified` claim holds it; the claim it
   counts is the first `Verified` one in key order. No rule reads a claim's flag, run, scope or compartment. An owner
   link outside the read set does not block; it belongs to the stage `UnseenRun`, which waits.
@@ -3703,13 +3717,20 @@ of that id stored in a state other than `Open`.
 - A `register_wait` or a step whose own commit stored a wait `Open` reads that id's pending events once more, to
   the end, and settles the wait with the completion the matching helper returns, as `settle_wait` does.
   `register_wait` then returns `Completed`, or the state `settle_wait` reports; a parking step returns `Ok` with its
-  task `Pending`. Where that read or that second commit fails, the wait stays stored `Open`, `register_wait` returns
-  `Open` and a step returns `Ok`; the host's poll settles the wait. A registration that finds the wait stored takes
-  no second look.
+  task `Pending`. Where that read or that second commit fails, `register_wait` returns `Open`, the state its first
+  commit stored, and a step returns `Ok`; a second commit that answered `Unavailable` may still have applied, and
+  the host's poll settles a wait still stored `Open`. This is the one failure of a phased verb that the verb does
+  not return. A registration that finds the wait stored takes no second look. In the completion rule, a stored
+  wait that the step read `Open` is read again, so a settlement that landed since the first read admits the mark.
 - `register_wait` refuses a repeat of a stored correlation id by a task other than the stored wait's task with
   `WrongTask`, and a repeat by the wait's own task keeps answering the stored state and writes nothing. This narrows
   the sentence of decision 8 of the contract, "Registering an existing correlation id changes nothing. It returns
-  the stored state.", which the reference kernel followed for any caller.
+  the stored state.", which the reference kernel followed for any caller, by the lead's ruling for this ticket
+  that the decision panel confirmed; it replaces, for another task's wait, the sentence of "The reference kernel's
+  verb bodies" that `register_wait` answers a registered correlation id under any current lease. Both answers read
+  the task row again first, so an answer under a lease lost since the fence read plans again. A step that names
+  another task's stored wait is not refused at its wait read: it puts nothing for that id, and that wait counts
+  for no continuation (decision 8).
 
 **A handled mark names its continuation (decision 8).** A `Continue` step that marks an event handled commits only
 where a wait the step names is stored, or put by its commit, with the lease's task as its task, or the step names
@@ -3719,8 +3740,11 @@ wait does not count, which the reference kernel admitted. Both refusals are `Ill
 an open wait of the task after its commit, and a finishing step with a bare mark stays legal.
 
 What waits: a registration that overlaps a finish under one lease is not seen by that finish, since a
-registration puts no task row; an owner link or a result first committed after a finish read the finding's links is
-ordered after that finish.
+registration puts no task row. An owner link first committed after a finish read the finding's links, and a
+result first committed after it read the finding's results, are ordered after that finish. The finish's reads
+span two entries and their pages with no shared snapshot; its commit checks each scope of the chain, each counted
+link and its counted claim, so a change to one of those rows stops that attempt, and a change to any other row
+after its read stands outside the verdict.
 
 ## Measures
 

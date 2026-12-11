@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn a_task_parks_only_with_an_open_wait_and_its_ends_are_final() {
+    fn a_task_parks_only_with_an_open_wait_finishes_only_with_none_and_its_ends_are_final() {
         use TaskState::{Cancelled, Done, Pending, Running, Waiting};
         let always = [
             (Pending, Running),

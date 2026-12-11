@@ -3,7 +3,10 @@
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
 //! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
 //! batches, and `dispatch` commits its mark before the destination call and the outcome after it; an error in
-//! one phase keeps the commits of the phases before it. On `Conflict`, or where the rows a verb read changed
+//! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
+//! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
+//! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
+//! read changed
 //! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
 //! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
 //! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
@@ -104,12 +107,15 @@ pub enum DenialKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CheckStage {
-    /// Each operation of the task is `Confirmed`.
+    /// Each operation of the task, and the stored operation of each effect the finishing step names, loaded by
+    /// its derived id, is `Confirmed`.
     Evidence,
-    /// Each owner `judges` link to the task's finding that the task may read has a `Verified` result on its
-    /// own copy.
+    /// A task that serves the goal passes. For a task that serves a finding, the scope chain resolves, and each
+    /// owner `judges` link to the finding whose compartment every scope of the chain can read holds exactly one
+    /// blob and has a `Verified` result whose evidence holds that blob. A `Disputed` result that holds the same
+    /// blob fails the link.
     ProtectedCheck,
-    /// Each other owner `judges` link to the task's finding has a `Verified` result on its own copy.
+    /// `UnseenRun` denotes the reserved stage for owner `judges` links outside the task's read set.
     UnseenRun,
 }
 

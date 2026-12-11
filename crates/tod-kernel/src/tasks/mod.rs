@@ -28,6 +28,17 @@ pub(crate) enum Reach {
 /// One row of a read that asks for the first match alone.
 const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 
+/// The refusals that `plan_step` treats as valid for the task version `leased` read.
+fn is_refusal(error: &KernelError) -> bool {
+    matches!(
+        error,
+        KernelError::IllegalTransition
+            | KernelError::WrongTask
+            | KernelError::NotFound(_)
+            | KernelError::Unproven(_)
+    )
+}
+
 /// A wait request judged against the store: a registered correlation id keeps its stored wait, and a new wait
 /// comes with the pending event it completes, if one is stored.
 #[expect(
@@ -59,9 +70,41 @@ impl Kernel {
         Ok(())
     }
 
-    /// One plan of `commit_step`, whose value lists the waits its commit stores `Open`.
+    /// The plan lists the waits that `commit_step` stores as `Open`. A refusal stands while the task row holds
+    /// the version `leased` read. If the task version changes, `plan_step` returns `Plan::Retry` so the next
+    /// attempt revalidates the lease.
     fn plan_step(&self, lease: &Lease, step: &Step) -> Result<Plan<Vec<Wait>>, KernelError> {
-        let (mut task, version) = self.leased(lease)?;
+        let (task, version) = self.leased(lease)?;
+        match self.plan_leased(lease, step, task, version) {
+            Err(refusal) if is_refusal(&refusal) => {
+                self.refusal_under(lease.task, version, refusal)
+            }
+            planned => planned,
+        }
+    }
+
+    /// The version check binds `refusal` to the task state that justified it.
+    fn refusal_under<T>(
+        &self,
+        task: TaskId,
+        version: u64,
+        refusal: KernelError,
+    ) -> Result<Plan<T>, KernelError> {
+        if self.unchanged(&[(Key::Task(task), Some(version))])? {
+            Err(refusal)
+        } else {
+            Ok(Plan::Retry)
+        }
+    }
+
+    /// `leased` supplies `task` and its matching store `version`.
+    fn plan_leased(
+        &self,
+        lease: &Lease,
+        step: &Step,
+        mut task: Task,
+        version: u64,
+    ) -> Result<Plan<Vec<Wait>>, KernelError> {
         if task.state != TaskState::Running {
             return Err(KernelError::IllegalTransition);
         }
@@ -98,13 +141,15 @@ impl Kernel {
             if event.task != Some(task.id) {
                 return Err(KernelError::WrongTask);
             }
-            // A completion leaves `Pending` only beside its settled wait (invariant 3).
+            // A completion can leave `Pending` only if its correlated wait has settled (invariant 3).
+            // `plan_leased` reloads a stored wait it previously read as `Open`, so the completion check sees
+            // any intervening settlement.
             if let Some(correlation) = event.correlation_id
                 && event.status == EventStatus::Pending
             {
                 let state = match named.get(&correlation) {
-                    Some(&(_, state, _)) => Some(state),
-                    None => self
+                    Some(&(_, state, put)) if put || state != WaitState::Open => Some(state),
+                    _ => self
                         .load::<Wait>(&Key::Wait(correlation))?
                         .map(|(wait, _)| wait.state),
                 };
@@ -152,11 +197,12 @@ impl Kernel {
             for (key, expect) in self.judge_finish(&task, requests.keys())? {
                 transaction = transaction.check(key, Expect::Version(expect));
             }
-        }
-        for (id, request) in requests {
-            let current = self.stored_operation(id)?;
-            if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
-                transaction = transaction.put(Record::Operation(operation), expect);
+        } else {
+            for (id, request) in requests {
+                let current = self.stored_operation(id)?;
+                if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
+                    transaction = transaction.put(Record::Operation(operation), expect);
+                }
             }
         }
         for (_, (event, event_version)) in events {
@@ -181,19 +227,25 @@ impl Kernel {
         let registration = self.attempt(|| {
             let (task, version) = self.leased(lease)?;
             let (new, completion) = match self.plan_wait(&task, &wait)? {
+                // The task-version check binds both `WrongTask` and `Registration::Found` to the task version
+                // that `leased` validated.
+                WaitPlan::Registered(_)
+                    if !self.unchanged(&[(Key::Task(task.id), Some(version))])? =>
+                {
+                    return Ok(Plan::Retry);
+                }
                 WaitPlan::Registered(stored) if stored.task != task.id => {
                     return Err(KernelError::WrongTask);
                 }
-                WaitPlan::Registered(stored)
-                    if self.unchanged(&[(Key::Task(task.id), Some(version))])? =>
-                {
+                WaitPlan::Registered(stored) => {
                     return Ok(Plan::Done(Registration::Found(stored.state)));
                 }
-                WaitPlan::Registered(_) => return Ok(Plan::Retry),
                 WaitPlan::New(new, completion) if task.state == TaskState::Running => {
                     (new, completion)
                 }
-                WaitPlan::New(..) => return Err(KernelError::IllegalTransition),
+                WaitPlan::New(..) => {
+                    return self.refusal_under(task.id, version, KernelError::IllegalTransition);
+                }
             };
             let stored = new.clone();
             let mut transaction = guarded(lease, version).put(Record::Wait(new), Expect::Absent);

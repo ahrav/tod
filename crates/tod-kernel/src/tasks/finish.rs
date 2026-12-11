@@ -10,6 +10,7 @@ use tod_core::records::{
     Origin, Serves, Task, TaskId,
 };
 
+use crate::gate::chain_reads;
 use crate::{CheckStage, Kernel, KernelError};
 
 /// The kind text of a judge link.
@@ -79,14 +80,18 @@ impl Kernel {
             .map(|(scope, version)| (Key::Scope(scope.id), *version))
             .collect();
         let links = self.records_holding::<Link>(&IndexEntry::OwnerLinkTo(finding))?;
+        let counted: Vec<(Link, u64)> = links
+            .into_iter()
+            .filter(|(link, _)| {
+                link.origin == Origin::Owner
+                    && link.kind.as_str() == JUDGES
+                    && chain_reads(&chain, link.compartment)
+            })
+            .collect();
+        if counted.is_empty() {
+            return Ok(guards);
+        }
         let results = self.records_holding::<Claim>(&IndexEntry::ResultOf(finding))?;
-        let counted = links.into_iter().filter(|(link, _)| {
-            link.origin == Origin::Owner
-                && link.kind.as_str() == JUDGES
-                && chain
-                    .iter()
-                    .all(|(scope, _)| scope.authority.can_read(link.compartment))
-        });
         for (link, version) in counted {
             let copy = only_blob(&link.evidence).ok_or_else(unproven)?;
             let holds = |claim: &Claim| claim.evidence.contains(&EvidenceRef::Blob(copy));
