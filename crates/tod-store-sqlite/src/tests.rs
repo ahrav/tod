@@ -1486,6 +1486,7 @@ mod adapter {
     /// with the code 0 of a check of its own. commentlint: allow(JUDGE)
     #[test]
     fn an_oversized_stored_body_is_damage() {
+        use tod_core::records::{FormError, decode};
         let bound = tod_core::records::MAX_BODY_LEN;
         for len in [bound + 1, 2 * bound] {
             let (dir, store) = store_with("oversized-body", subject(1));
@@ -1493,13 +1494,20 @@ mod adapter {
                 .commit(put(subject(2)))
                 .expect("a second subject lands");
             drop(store);
-            sql(
-                &dir,
-                &format!(
-                    "UPDATE record SET body = zeroblob({len}) WHERE key = x'{}'",
-                    hex(&subject(1).key().to_bytes())
-                ),
-            );
+            let key = subject(1).key().to_bytes();
+            connect(&dir)
+                .execute(
+                    "UPDATE record SET body = CAST(body || zeroblob(?1 - length(body)) AS BLOB) WHERE key = ?2",
+                    rusqlite::params![i64::try_from(len).expect("a SQLite integer"), key],
+                )
+                .expect("pad the encoded subject past the body bound");
+            let body: Vec<u8> = connect(&dir)
+                .query_row("SELECT body FROM record WHERE key = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .expect("read the stored subject body");
+            assert_eq!(body.len(), len);
+            assert_eq!(decode(RecordKind::Subject, &body), Err(FormError::TooLarge));
             let reader = SqliteStore::open(&dir, clock()).expect("open");
             let read = reader
                 .get(&subject(1).key())
@@ -2022,10 +2030,9 @@ mod adapter {
         }
     }
 
-    /// `MAX_BODY_LEN` bounds the body alone. A row whose every index column is set beside a body of exactly
-    /// `MAX_BODY_LEN` bytes lands by an insert and by a versioned update, and the indexed reads return it whole.
+    /// `MAX_BODY_LEN` bounds the event body alone; all applicable event index columns occupy additional space.
     #[test]
-    fn a_row_with_every_index_column_set_lands_at_the_body_bound() {
+    fn an_event_with_all_applicable_index_columns_set_lands_at_the_body_bound() {
         use tod_core::ports::record_store::{PageLimit, Versioned};
         use tod_core::records::{MAX_BODY_LEN, SubjectId, encode};
         let source = SourceId::new(&"s".repeat(256)).expect("a source of 256 bytes");

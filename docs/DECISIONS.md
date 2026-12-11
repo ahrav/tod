@@ -1783,9 +1783,9 @@ faulty adapter passed without.
   test denies the clock mark's update through the caller's authorizer, then ignores or denies the `ROLLBACK`.
 - **A row is its kind with its key bytes.** A subject and a task whose keys hold the same bytes stand in two
   rows, and an update of one leaves the other.
-- **A row at the body bound with every index column set** lands by an insert and by a versioned update: a
-  pending event of exactly `MAX_BODY_LEN` bytes with a source of 256 bytes, a delivery key of 236 bytes or more
-  and a correlation id.
+- **An event at the body bound** lands with all four event index columns set: a pending event of exactly
+  `MAX_BODY_LEN` bytes with a source of 256 bytes, a delivery key of 236 bytes or more and a correlation id.
+  The wait-only task column remains null. Updating the event to handled clears its pending columns.
 
 Three limits stand. The restart case counts the engine's steps for `from_connection`, `get` and the four indexed
 reads; the reads a commit makes for its own guards and puts are uncounted. No case reads the connection's
@@ -1896,8 +1896,8 @@ primary code everywhere.
 - C35: the case directories stand under the build's target directory; a umask that clears the owner's bits fails
   the first store of a case with a permission error, and no case passes wrongly.
 - C12, C23, C21, C24: the text of a comment or a message, whose rule the code and its case state.
-- C31: the length limit whose slack it names is gone, and the probe's case of a row at the body bound with every
-  index column set stands.
+- C31: the length limit whose slack it names is gone. The probe still tests a pending event at the body bound
+  with all four event index columns set.
 - C30: a failure to build the scratch schema after the layout commits reports the layout step; the store is
   complete, and a retry of `create` returns `PathExists`, which the rustdoc's retry rule covers.
 - C11: a malformed layout or form level in the commit's `meta` read quarantines the handle as every fault there
@@ -1918,6 +1918,17 @@ checkpoint, so the attached log keeps every frame it holds. The case
 log's bytes unchanged after the refusal. The change is to `SqliteStore::settle` and the rustdoc of
 `from_connection`, both of the store file unit's admission, by the lead's ruling on finding C9 of the record
 store's closing round.
+
+### Body validation and the in-memory store lock
+
+This refines "The record store refuses a body past `MAX_BODY_LEN` on both adapters". The in-memory
+store checks transaction shape and counts each body's encoded bytes before taking the shared lock.
+The counter uses the same serializer, schema-version check and size bound as the byte-producing
+encoder. It needs no body buffer. These checks depend only on the caller's transaction, so readers
+can proceed while they run. Under the lock, an unavailable handle still takes precedence over invalid
+input, and all guards, put expectations and row changes see one state. A killed handle can therefore
+count the bytes of up to 64 puts before refusing them. Doing that work outside the lock keeps it off
+other handles' read paths and avoids a second lock acquisition for a successful commit.
 
 ## Measures
 

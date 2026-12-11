@@ -523,10 +523,10 @@ fn child(role: &str, seed: u64) -> ! {
     connection
         .commit_hook(Some(commit_hook))
         .expect("install the commit hook");
-    let log_armed = Arc::clone(&armed);
+    let (log_armed, log_fired) = (Arc::clone(&armed), Arc::clone(&fired));
     let log_hook = move |_: &mut rusqlite::hooks::Wal, _: i32| {
         if log_armed.load(Ordering::SeqCst) == 2 {
-            harness::report("site 2");
+            harness::report(&format!("site 2 {}", log_fired.load(Ordering::SeqCst)));
             harness::block();
         }
         Ok(())
@@ -609,7 +609,11 @@ impl Heard {
                     assert_eq!(fired, "0", "a refused commit fires no commit hook ({name})");
                     self.refused.push(stale.to_owned());
                 }
-                ["site", reached] if reached == site.to_string() => return 1,
+                ["site", "2", fired] if site == 2 => {
+                    assert_eq!(fired, "1", "the commit hook fires once before {name}");
+                    return 1;
+                }
+                ["site", reached] if site != 2 && reached == site.to_string() => return 1,
                 _ => panic!("the child reached {name}, not {line:?}"),
             }
         }

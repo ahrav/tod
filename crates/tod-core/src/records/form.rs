@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use postcard::ser_flavors::Flavor;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -115,10 +116,19 @@ fn whole<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FormError> {
 }
 
 /// A `postcard` output that holds at most `MAX_BODY_LEN` bytes and fails at the first byte past the bound.
+#[derive(Default)]
 struct Bounded(Vec<u8>);
 
-impl postcard::ser_flavors::Flavor for Bounded {
-    type Output = Vec<u8>;
+fn extended_len(len: usize, additional: usize) -> postcard::Result<usize> {
+    if additional > MAX_BODY_LEN - len {
+        Err(postcard::Error::SerializeBufferFull)
+    } else {
+        Ok(len + additional)
+    }
+}
+
+impl Flavor for Bounded {
+    type Output = Self;
 
     fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
         self.try_extend(&[byte])
@@ -128,45 +138,74 @@ impl postcard::ser_flavors::Flavor for Bounded {
     /// it asks for never passes the bound.
     fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
         let len = self.0.len();
-        if bytes.len() > MAX_BODY_LEN - len {
-            return Err(postcard::Error::SerializeBufferFull);
-        }
+        let end = extended_len(len, bytes.len())?;
         if bytes.len() > self.0.capacity() - len {
-            let wanted = (len + bytes.len()).max(2 * self.0.capacity()).max(64);
+            let wanted = end.max(2 * self.0.capacity()).max(64);
             self.0.reserve_exact(wanted.min(MAX_BODY_LEN) - len);
         }
         self.0.extend_from_slice(bytes);
         Ok(())
     }
 
-    fn finalize(self) -> postcard::Result<Vec<u8>> {
-        Ok(self.0)
+    fn finalize(self) -> postcard::Result<Self> {
+        Ok(self)
     }
 }
 
-fn body<T: Serialize>(
+#[derive(Default)]
+struct BoundedSize(usize);
+
+impl Flavor for BoundedSize {
+    type Output = Self;
+
+    fn try_push(&mut self, _: u8) -> postcard::Result<()> {
+        self.0 = extended_len(self.0, 1)?;
+        Ok(())
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        self.0 = extended_len(self.0, bytes.len())?;
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<Self> {
+        Ok(self)
+    }
+}
+
+fn body<T: Serialize, F: Flavor<Output = F> + Default>(
     kind: RecordKind,
     version: SchemaVersion,
     record: &T,
-) -> Result<Vec<u8>, FormError> {
+) -> Result<F, FormError> {
     if version != SchemaVersion::INITIAL {
         return Err(FormError::NotCurrent {
             kind,
             version: version.get(),
         });
     }
-    postcard::serialize_with_flavor(&(version.get(), record), Bounded(Vec::new())).map_err(
-        |error| match error {
+    postcard::serialize_with_flavor(&(version.get(), record), F::default()).map_err(|error| {
+        match error {
             postcard::Error::SerializeBufferFull => FormError::TooLarge,
             other => from_postcard(other),
-        },
-    )
+        }
+    })
 }
 
 /// The stored body of `record`: its tag, then its struct. Equal records give equal bytes. A record whose
 /// `schema_version` is not `SchemaVersion::INITIAL` has no body and gives `NotCurrent`, and a record whose body
 /// would be longer than `MAX_BODY_LEN` gives `TooLarge`.
 pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
+    serialize_body::<Bounded>(record).map(|body| body.0)
+}
+
+impl Record {
+    pub(crate) fn validate_body(&self) -> Result<(), FormError> {
+        serialize_body::<BoundedSize>(self).map(|_| ())
+    }
+}
+
+fn serialize_body<F: Flavor<Output = F> + Default>(record: &Record) -> Result<F, FormError> {
     match record {
         Record::Scope(r) => body(RecordKind::Scope, r.schema_version, r),
         Record::Event(r) => body(RecordKind::Event, r.schema_version, r),

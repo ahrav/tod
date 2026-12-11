@@ -681,6 +681,11 @@ impl RecordStore for InMemoryRecordStore {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let valid = transaction.is_valid()
+            && transaction
+                .puts
+                .iter()
+                .all(|put| put.record.validate_body().is_ok());
         let mut state = self.lock();
         let handle = &mut state.handles[self.handle];
         let fires = match handle.kill {
@@ -691,6 +696,9 @@ impl RecordStore for InMemoryRecordStore {
         if fires {
             handle.kill = Kill::Fired;
             return Err(CommitError::Unavailable);
+        }
+        if !valid {
+            return Err(CommitError::Invalid);
         }
         for (key, row) in judge(&state.rows, transaction)? {
             state.rows.insert(key, row);
@@ -705,17 +713,6 @@ fn judge(
     rows: &BTreeMap<Key, Versioned>,
     transaction: Transaction,
 ) -> Result<Vec<(Key, Versioned)>, CommitError> {
-    if !transaction.is_valid() {
-        return Err(CommitError::Invalid);
-    }
-    // `encode` refuses a `schema_version` other than `SchemaVersion::INITIAL` and a body past `MAX_BODY_LEN`.
-    if !transaction
-        .puts
-        .iter()
-        .all(|put| encode(&put.record).is_ok())
-    {
-        return Err(CommitError::Invalid);
-    }
     let version = |key: &Key| rows.get(key).map(Versioned::version);
     for guard in &transaction.guards {
         match guard {
