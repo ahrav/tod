@@ -78,8 +78,9 @@ impl FsBlobStore {
 
     /// `open` reads the existing store's marker and runs no sync. A compartment's file opens at the first commentlint: allow(JUDGE)
     /// call that names the compartment. A path with a trailing slash names the same entry as without it. commentlint: allow(JUDGE)
-    /// Under [`Durability::Full`], a restored store's files and its root are synced before `open`, as the commentlint: allow(JUDGE)
-    /// crate's restore duty states. commentlint: allow(JUDGE)
+    /// A restore copies one snapshot into a new directory with the marker placed last, and under commentlint: allow(JUDGE)
+    /// [`Durability::Full`] it syncs the restored files and the root before any connection opens a restored commentlint: allow(JUDGE)
+    /// file, `open`'s included, as the crate's restore paragraph states. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///

@@ -1181,11 +1181,14 @@ bytes written and pads no log frame to a sector boundary. The promise needs the 
 before the store is used: the caller makes durable the entries that name the root's parent and every directory
 above it, the ancestors it made, renamed or linked among them, and the root's own entry too where it installed
 a store and passes it to `open`, since `create` syncs the root's parent and the root, and `open` runs no sync
-(the fourth delta round's C12, which the second and third delta rounds raised as C32 and C22). A restore copies
-one snapshot of the root into a new directory and, before a handle opens or adopts the store, syncs the marker,
-each compartment's file and any log beside it, and then the root, as the restore rule of "The root's namespace
-and the engine files that travel together" states; the crate's documentation states this duty beside the path
-sentence, and `open` and `adopt` point to it, a duty of `Full` alone (the fifth delta round's C5). The crate's tests kill processes, and a kill leaves the page cache in place, so they
+(the fourth delta round's C12, which the second and third delta rounds raised as C32 and C22). In both modes,
+a restore copies one snapshot of the root into a new directory and places the marker last, so that an
+interrupted restore leaves a root that `open` refuses. Under `Full` the restore also syncs the marker, each
+compartment's file and any log beside it, and then the root, before any connection opens a restored file, by
+`open`, by `adopt` or by any other program, as the restore rule of "The root's namespace and the engine files
+that travel together" states. The crate's documentation states both parts beside the path sentence, and
+`open` and `adopt` point to them; the syncs alone are a duty of `Full` (the fifth delta round's C5, split by
+the sixth delta round's C6, with its C2 and C3). The crate's tests kill processes, and a kill leaves the page cache in place, so they
 observe no power loss, no missing sync and no damage beside a write. Before a handle's first put into a compartment returns, the handle
 syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own, so a row that recovery of a
 killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat
