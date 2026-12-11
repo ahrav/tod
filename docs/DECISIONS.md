@@ -3573,6 +3573,15 @@ signature, and once the key holds, the token rejects nothing more.
   rule red only by chance; the pull request states the rate a scratch run saw, for a fault inside one handle
   and for a fault that only two handles show. On one CPU two deliveries overlap only where the scheduler
   preempts one inside its window, so the overlapping rule has its power on two CPUs or more.
+- Both suite functions have cases of their own under `conformance::destination` in the core. `conformance`
+  passes a control destination that keeps the key rule, and stops at each of its two faults: a `lookup` that
+  finds no write, and a second write stored under a held id. A recording pair of handles over one in-memory
+  store lists the `deliver` calls of `conformance_shared`: one on each handle in sequence, then eight for each of
+  32 further ids, four on each handle with one payload, the two handles' payloads different and swapped from one
+  id to the next, each record with its handle's task and the hash of its payload. The in-memory case runs both
+  suites a second time over one destination id, each under a run of its own, which holds the ids of two runs
+  apart. The start barrier and the count behind it change how often two deliveries overlap and leave the calls
+  as they are, so their effect is a rate, measured in a scratch run and stated in the pull request.
 
 **`Unknown` is a state, and a successor reconciles first.** `dispatch` returns the state its outcome commit left
 stored: `Unknown` for the call that first meets an outcome it cannot establish, and `Confirmed` where a receipt

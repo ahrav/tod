@@ -86,7 +86,9 @@ mod conformance {
     }
 
     mod destination {
-        use tod_core::port_error::PortErrorKind;
+        use std::sync::Mutex;
+
+        use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::destination::{
             Destination, InMemoryDestination, conformance, conformance_shared,
         };
@@ -101,7 +103,8 @@ mod conformance {
             let tracker = DestinationId::new("tracker").expect("a valid destination");
             let mail = DestinationId::new("mail").expect("a valid destination");
             let payloads: [&[u8]; 2] = [b"first\0\xff wording\r\n", b"second wording"];
-            for (to, run, shared_run) in [(&tracker, 1, 3), (&mail, 2, 4)] {
+            // The third pass runs both suites again over the tracker's held writes, each under a run of its own.
+            for (to, run, shared_run) in [(&tracker, 1, 3), (&mail, 2, 4), (&tracker, 5, 6)] {
                 let observe = |id: OperationId| -> Vec<Vec<u8>> {
                     let writes = destination.writes(to);
                     let held = writes.iter().filter(|write| write.operation_id() == id);
@@ -347,6 +350,197 @@ mod conformance {
                 held.map(|write| write.payload().to_vec()).collect()
             };
             conformance_shared(&first, &second, &tracker, [b"one", b"two"], &observe, 5);
+        }
+
+        /// The fault a `Faulty` destination shows.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Fault {
+            None,
+            /// `lookup` answers `None` for every id.
+            LookupFindsNone,
+            /// A `deliver` under a held id stores a second write and returns the first write's receipt.
+            SecondWrite,
+        }
+
+        /// A destination over its own list of writes, which holds the key rule except for its `fault`.
+        struct Faulty {
+            fault: Fault,
+            writes: Mutex<Vec<(OperationId, Vec<u8>, Receipt)>>,
+        }
+
+        impl Faulty {
+            /// Runs `conformance` over a new `Faulty` destination with `fault`.
+            fn judged(fault: Fault) {
+                let destination = Self {
+                    fault,
+                    writes: Mutex::new(Vec::new()),
+                };
+                let tracker = DestinationId::new("tracker").expect("a valid destination");
+                let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                    let writes = destination.writes.lock().expect("no holder panicked");
+                    let held = writes.iter().filter(|(held, _, _)| *held == id);
+                    held.map(|(_, payload, _)| payload.clone()).collect()
+                };
+                conformance(&destination, &tracker, [b"one", b"two"], &observe, 7);
+            }
+        }
+
+        impl Destination for Faulty {
+            fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+                let mut writes = self.writes.lock().expect("no holder panicked");
+                let held = writes.iter().find(|(held, _, _)| *held == operation.id);
+                let held = held.map(|(_, _, receipt)| receipt.clone());
+                if self.fault != Fault::SecondWrite
+                    && let Some(receipt) = held
+                {
+                    return Ok(receipt);
+                }
+                let text = format!("receipt-{}", writes.len() + 1);
+                let receipt = held.unwrap_or(Receipt::new(&text).expect("a valid receipt"));
+                writes.push((operation.id, payload.to_vec(), receipt.clone()));
+                Ok(receipt)
+            }
+
+            fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+                if self.fault == Fault::LookupFindsNone {
+                    return Ok(None);
+                }
+                let writes = self.writes.lock().expect("no holder panicked");
+                let held = writes.iter().find(|(held, _, _)| *held == operation.id);
+                Ok(held.map(|(_, _, receipt)| receipt.clone()))
+            }
+        }
+
+        #[test]
+        fn suite_passes_the_control_destination_with_no_fault() {
+            Faulty::judged(Fault::None);
+        }
+
+        #[test]
+        #[should_panic(expected = "lookup finds the write")]
+        fn suite_refuses_a_lookup_that_finds_no_write() {
+            Faulty::judged(Fault::LookupFindsNone);
+        }
+
+        #[test]
+        #[should_panic(expected = "a second delivery keeps the first write")]
+        fn suite_refuses_a_second_write_under_one_id() {
+            Faulty::judged(Fault::SecondWrite);
+        }
+
+        /// One `deliver` call as a `Recording` handle received it.
+        struct Call {
+            side: usize,
+            id: OperationId,
+            task: TaskId,
+            hash: ContentHash,
+            payload: Vec<u8>,
+        }
+
+        /// A handle of one in-memory store that lists each `deliver` call before it forwards the call.
+        struct Recording<'a> {
+            side: usize,
+            store: &'a InMemoryDestination,
+            calls: &'a Mutex<Vec<Call>>,
+        }
+
+        impl Destination for Recording<'_> {
+            fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+                self.calls.lock().expect("no holder panicked").push(Call {
+                    side: self.side,
+                    id: operation.id,
+                    task: operation.task,
+                    hash: operation.payload_hash,
+                    payload: payload.to_vec(),
+                });
+                self.store.deliver(operation, payload)
+            }
+
+            fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+                self.store.lookup(operation)
+            }
+        }
+
+        #[test]
+        fn shared_suite_delivers_the_calls_its_rules_name() {
+            let store = InMemoryDestination::new();
+            let calls = Mutex::new(Vec::new());
+            let handle = |side| Recording {
+                side,
+                store: &store,
+                calls: &calls,
+            };
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let payloads: [&[u8]; 2] = [b"one", b"two"];
+            let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                let writes = store.writes(&tracker);
+                let held = writes.iter().filter(|write| write.operation_id() == id);
+                held.map(|write| write.payload().to_vec()).collect()
+            };
+            conformance_shared(&handle(0), &handle(1), &tracker, payloads, &observe, 8);
+
+            let calls = calls.into_inner().expect("no holder panicked");
+            let (sequential, raced) = calls.split_at(2);
+            let sent = |call: &Call| (call.side, call.id, call.payload.clone());
+            let first = sequential[0].id;
+            assert_eq!(
+                sequential.iter().map(sent).collect::<Vec<_>>(),
+                [(0, first, b"one".to_vec()), (1, first, b"two".to_vec())],
+                "in sequence, each handle delivers once under one id, with a payload of its own"
+            );
+            let tasks = [sequential[0].task, sequential[1].task];
+            assert_ne!(tasks[0], tasks[1], "the two handles deliver for two tasks");
+            for call in &calls {
+                assert_eq!(
+                    call.task, tasks[call.side],
+                    "each handle delivers records of one task"
+                );
+                assert_eq!(
+                    call.hash,
+                    ContentHash::of(&call.payload),
+                    "each record names the payload it is delivered with"
+                );
+            }
+
+            assert_eq!(raced.len(), 32 * 8, "32 ids take eight deliveries each");
+            let mut ids = vec![first];
+            let mut earlier: Option<[Vec<u8>; 2]> = None;
+            for round in raced.chunks(8) {
+                let id = round[0].id;
+                assert!(
+                    round.iter().all(|call| call.id == id),
+                    "the eight deliveries of a round share one id"
+                );
+                assert!(!ids.contains(&id), "each round has an id of its own");
+                ids.push(id);
+                let sent = [0, 1].map(|side| {
+                    let mut own = round.iter().filter(|call| call.side == side);
+                    let payload = &own.next().expect("a handle delivers in each round").payload;
+                    assert!(
+                        own.clone().all(|call| call.payload == *payload),
+                        "a handle's deliveries of one round carry one payload"
+                    );
+                    assert_eq!(own.count(), 3, "a handle delivers four times in a round");
+                    payload.clone()
+                });
+                assert!(
+                    sent.iter()
+                        .all(|payload| payloads.contains(&payload.as_slice())),
+                    "the deliveries carry the caller's payloads"
+                );
+                assert_ne!(
+                    sent[0], sent[1],
+                    "the two handles deliver different payloads under one id"
+                );
+                if let Some(earlier) = earlier {
+                    assert_eq!(
+                        [&earlier[1], &earlier[0]],
+                        [&sent[0], &sent[1]],
+                        "the handles' payloads swap from one id to the next"
+                    );
+                }
+                earlier = Some(sent);
+            }
         }
     }
 
