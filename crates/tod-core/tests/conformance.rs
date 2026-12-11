@@ -59,7 +59,10 @@ mod conformance {
     }
 
     mod compute {
-        use tod_core::ports::compute::{Compute, InMemoryCompute, Instance, conformance};
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::compute::{
+            Compute, InMemoryCompute, Instance, LiveInstance, conformance,
+        };
         use tod_core::records::{TaskId, Timestamp};
 
         #[test]
@@ -82,6 +85,133 @@ mod conformance {
             assert_eq!(compute.release(next), Ok(()), "release answers");
             conformance(&compute, [a, b], until);
             conformance(&compute, [c, d], until);
+
+            let instance = compute.provision(a, until).expect("provision answers");
+            let live = LiveInstance { instance, until };
+            assert_eq!(compute.held(a), Ok(vec![live]), "held lists the instance");
+            assert_eq!(compute.held(b), Ok(vec![]), "held lists only the owner's");
+            assert_eq!(
+                compute.live(),
+                vec![(a, live)],
+                "live lists it with its owner"
+            );
+            compute.reap(Timestamp::from_millis(59_999));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![live]),
+                "reap before until ends nothing"
+            );
+            assert_eq!(
+                compute.live(),
+                vec![(a, live)],
+                "reap before until ends nothing"
+            );
+            compute.reap(until);
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![]),
+                "reap at until ends the instance"
+            );
+            assert_eq!(compute.live(), vec![], "reap at until ends the instance");
+            assert_eq!(
+                compute.release(instance),
+                Ok(()),
+                "releasing an ended instance answers Ok"
+            );
+
+            let inside = Timestamp::from_millis(60_500);
+            let instance = compute.provision(a, inside).expect("provision answers");
+            let live = LiveInstance {
+                instance,
+                until: inside,
+            };
+            compute.reap(Timestamp::from_millis(60_499));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![live]),
+                "reap one millisecond before a limit inside a second ends nothing"
+            );
+            compute.reap(inside);
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![]),
+                "reap at a limit inside a second ends the instance"
+            );
+
+            let [late, early, other] =
+                [(a, 90_000), (a, 40_000), (b, 50_000)].map(|(owner, until)| {
+                    let until = Timestamp::from_millis(until);
+                    let instance = compute.provision(owner, until).expect("provision answers");
+                    LiveInstance { instance, until }
+                });
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![late, early]),
+                "held lists each instance with its own limit, in handle order"
+            );
+            assert_eq!(
+                compute.live(),
+                vec![(a, late), (a, early), (b, other)],
+                "live lists every instance with its owner and limit, in handle order"
+            );
+            compute.reap(Timestamp::from_millis(39_999));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![late, early]),
+                "reap reads the time it is given, after a reap at a later time too"
+            );
+            assert_eq!(
+                format!("{compute:?}"),
+                "InMemoryCompute { .. }",
+                "Debug formats no field"
+            );
+            compute.reap(Timestamp::from_millis(60_001));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![late]),
+                "reap past an instance's until ends it and leaves one whose until is later"
+            );
+            assert_eq!(compute.live(), vec![(a, late)], "only the later one lives");
+            assert_eq!(compute.release(late.instance), Ok(()), "release answers");
+            let mark = other.instance;
+
+            compute.answer_unknown_once();
+            compute.answer_unknown_once();
+            assert_eq!(compute.held(a), Ok(vec![]), "the owner holds nothing");
+            assert_eq!(
+                compute.release(Instance::new(u64::MAX)),
+                Ok(()),
+                "release answers"
+            );
+            compute.reap(Timestamp::from_millis(0));
+            assert_eq!(compute.live(), vec![], "no instance is live");
+            assert_eq!(
+                compute.provision(a, until).map_err(|error| error.kind()),
+                Err(PortErrorKind::OutcomeUnknown),
+                "the arm waits for the next provision behind a held read, a release, a reap and a live read"
+            );
+            let lost = compute.held(a).expect("held answers");
+            assert_eq!(
+                lost.len(),
+                1,
+                "the instance of the unknown provision stands"
+            );
+            assert_eq!(lost[0].until, until, "it carries the requested limit");
+            assert!(
+                lost[0].instance > mark,
+                "it takes a handle above every handle issued before it"
+            );
+            let next = compute
+                .provision(a, until)
+                .expect("the next provision answers, after two calls of the control too");
+            assert!(
+                next > lost[0].instance,
+                "the next provision takes another handle"
+            );
+            for instance in [lost[0].instance, next] {
+                assert_eq!(compute.release(instance), Ok(()), "release answers");
+            }
+            assert_eq!(compute.live(), vec![], "every instance is released");
         }
     }
 
@@ -1684,13 +1814,772 @@ mod conformance {
     }
 
     mod sandbox {
-        use tod_core::ports::sandbox::{InMemorySandbox, conformance};
+        use std::sync::Arc;
+
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::compute::{Compute, InMemoryCompute, Instance};
+        use tod_core::ports::intake::Arrival;
+        use tod_core::ports::sandbox::{
+            InMemorySandbox, JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox,
+            Submission, Submitted, conformance, conformance_recovery,
+        };
+        use tod_core::records::{CorrelationId, DeliveryKey, EventKind, TaskId, Timestamp};
+
+        const COMMANDS: [&[u8]; 2] = [b"\x01first\0\xff request", b"\x01second request"];
+
+        /// The 7 ms timestamp distinguishes these job ids from suite ids minted at 0 ms.
+        fn job(draw: u128) -> CorrelationId {
+            CorrelationId::mint(Timestamp::from_millis(7), draw)
+                .expect("a time inside the id range")
+        }
+
+        fn ended_job() -> InMemorySandbox {
+            let compute = Arc::new(InMemoryCompute::default());
+            let sandbox = InMemorySandbox::new(Arc::clone(&compute));
+            let owner =
+                TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+            let instance = compute
+                .provision(owner, Timestamp::from_millis(60_000))
+                .expect("provision answers");
+            let submitted = sandbox.submit(instance, job(1), b"\x01ended");
+            assert_eq!(submitted, Ok(Submitted::New), "submit answers");
+            assert_eq!(
+                sandbox.submitted(),
+                [Submission {
+                    instance: Instance::new(1),
+                    correlation: job(1),
+                    answer: Ok(Submitted::New),
+                }],
+                "submitted holds the one call of a fresh sandbox"
+            );
+            assert_eq!(compute.release(instance), Ok(()), "release answers");
+            sandbox
+        }
 
         #[test]
         fn in_memory() {
-            let sandbox = InMemorySandbox::default();
-            conformance(&sandbox, [b"first\0\xff request", b"second request"], 1);
-            conformance(&sandbox, [b"first\0\xff request", b"second request"], 2);
+            #[track_caller]
+            fn read(
+                sandbox: &InMemorySandbox,
+                job: CorrelationId,
+                from: u64,
+                max: usize,
+            ) -> JobLog {
+                sandbox.log(job, from, max).expect("the log reads")
+            }
+            fn logged(bytes: &[u8], next: u64) -> JobLog {
+                JobLog {
+                    bytes: bytes.to_vec(),
+                    next,
+                }
+            }
+            fn kind_of<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
+                answer.map_err(|error| error.kind())
+            }
+
+            let compute = Arc::new(InMemoryCompute::default());
+            let sandbox = InMemorySandbox::new(Arc::clone(&compute));
+            let owner =
+                TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+            let until = Timestamp::from_millis(60_000);
+            let provision = |until| compute.provision(owner, until).expect("provision answers");
+            let probe = |handle| sandbox.probe(handle);
+
+            assert_eq!(
+                ResourceKind::ALL,
+                [
+                    ResourceKind::Job,
+                    ResourceKind::Workspace,
+                    ResourceKind::Cache
+                ],
+                "ALL holds each kind once, in declaration order"
+            );
+            let mut order = [Presence::Live, Presence::Unknown, Presence::Gone];
+            order.sort();
+            assert_eq!(
+                order,
+                [Presence::Unknown, Presence::Gone, Presence::Live],
+                "presence orders unknown before gone before live"
+            );
+            let first = Instance::new(1);
+            let unissued = [
+                ResourceHandle::Workspace(first),
+                ResourceHandle::Cache(first),
+            ];
+            assert_eq!(
+                unissued.map(probe),
+                [Presence::Gone; 2],
+                "the workspace and the cache of an instance not yet issued are gone"
+            );
+            let instance = provision(until);
+            assert_eq!(instance, first, "handles are numbered from 1");
+            assert_eq!(
+                unissued.map(probe),
+                [Presence::Live; 2],
+                "the workspace and the cache of a live instance with no job are live, after a gone answer too"
+            );
+            let logged_job = job(1);
+            let handles = [
+                ResourceHandle::Job(logged_job),
+                ResourceHandle::Workspace(instance),
+                ResourceHandle::Cache(instance),
+            ];
+            assert_eq!(
+                handles.map(ResourceHandle::kind),
+                [
+                    ResourceKind::Job,
+                    ResourceKind::Workspace,
+                    ResourceKind::Cache
+                ],
+                "each handle names its kind"
+            );
+            let never = Instance::new(u64::MAX);
+            let never_handles = [
+                ResourceHandle::Workspace(never),
+                ResourceHandle::Cache(never),
+            ];
+            assert_eq!(
+                never_handles.map(probe),
+                [Presence::Gone; 2],
+                "never issued"
+            );
+            let zero = Instance::new(0);
+            assert_eq!(
+                [ResourceHandle::Workspace(zero), ResourceHandle::Cache(zero)].map(probe),
+                [Presence::Gone; 2],
+                "the handle 0 is never issued"
+            );
+            assert_eq!(
+                sandbox
+                    .submit(zero, job(60), b"\x01zero")
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a submit on the handle 0 is refused"
+            );
+
+            conformance(&sandbox, instance, COMMANDS, 1);
+            conformance(&sandbox, instance, COMMANDS, 2);
+            let fresh = InMemorySandbox::new(Arc::clone(&compute));
+            conformance(&fresh, instance, COMMANDS, 1);
+
+            let reach = |reached| {
+                if reached {
+                    sandbox.restore();
+                } else {
+                    sandbox.sever();
+                }
+            };
+            let release = |ended| assert_eq!(compute.release(ended), Ok(()), "release answers");
+            conformance_recovery(&sandbox, provision(until), &release, &reach, 3);
+            let short = Timestamp::from_millis(30_000);
+            let reap = |_: Instance| compute.reap(short);
+            let reaped = provision(short);
+            conformance_recovery(&sandbox, reaped, &reap, &reach, 4);
+            assert_eq!(sandbox.recovery(ResourceKind::Workspace), Recovery::Rebuild);
+            assert_eq!(sandbox.recovery(ResourceKind::Cache), Recovery::Recompute);
+
+            let other = provision(until);
+            assert_ne!(other, reaped, "a reaped handle is never issued again");
+            assert_eq!(
+                [
+                    ResourceHandle::Workspace(reaped),
+                    ResourceHandle::Cache(reaped)
+                ]
+                .map(probe),
+                [Presence::Gone; 2],
+                "the resources of a reaped instance stay gone after a later provision"
+            );
+            assert_eq!(compute.release(reaped), Ok(()), "a late release answers Ok");
+            assert_eq!(
+                probe(ResourceHandle::Workspace(other)),
+                Presence::Live,
+                "a late release of a reaped handle ends no other instance"
+            );
+
+            let submit = |id, command: &[u8]| kind_of(sandbox.submit(instance, id, command));
+            let calls_before = sandbox.submitted().len();
+            let mut calls = Vec::new();
+            let mut check = |on: Instance,
+                             id: CorrelationId,
+                             command: &[u8],
+                             expected: Result<Submitted, PortErrorKind>,
+                             rule: &str| {
+                assert_eq!(kind_of(sandbox.submit(on, id, command)), expected, "{rule}");
+                calls.push(Submission {
+                    instance: on,
+                    correlation: id,
+                    answer: expected,
+                });
+            };
+            let accepted = Ok(Submitted::New);
+            let repeated = Ok(Submitted::Duplicate);
+            let refused = Err(PortErrorKind::Refused);
+            let unavailable = Err(PortErrorKind::Unavailable);
+            let unknown = Err(PortErrorKind::OutcomeUnknown);
+
+            check(
+                instance,
+                logged_job,
+                b"\x01log",
+                accepted,
+                "a version 1 command is accepted",
+            );
+            sandbox.append(logged_job, b"ab");
+            assert_eq!(read(&sandbox, logged_job, 0, 1), logged(b"a", 1));
+            sandbox.append(logged_job, b"cd");
+            assert_eq!(read(&sandbox, logged_job, 1, 16), logged(b"bcd", 4));
+            assert_eq!(
+                read(&sandbox, logged_job, 1, usize::MAX),
+                logged(b"bcd", 4),
+                "a max whose sum with the offset passes usize::MAX reads the rest"
+            );
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+            sandbox.append(logged_job, b"");
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "an append of no bytes leaves the log"
+            );
+            assert_eq!(
+                read(&sandbox, logged_job, 1, 2),
+                logged(b"bc", 3),
+                "max counts bytes from the offset"
+            );
+            assert_eq!(read(&sandbox, logged_job, 2, 1), logged(b"c", 3));
+            assert_eq!(
+                read(&sandbox, logged_job, 4, 16),
+                logged(b"", 4),
+                "at the end"
+            );
+            assert_eq!(read(&sandbox, logged_job, 2, 0), logged(b"", 2), "max 0");
+            assert_eq!(
+                read(&sandbox, logged_job, 4, 0),
+                logged(b"", 4),
+                "max 0 at the end"
+            );
+            assert_eq!(
+                kind_of(sandbox.log(logged_job, 5, 1)),
+                Err(PortErrorKind::Refused),
+                "a read past the end is refused"
+            );
+            assert_eq!(
+                kind_of(sandbox.log(logged_job, 5, 0)),
+                Err(PortErrorKind::Refused),
+                "a read past the end is refused before a max of 0 returns nothing"
+            );
+            for from in [1 << 32, (1 << 32) + 1, u64::MAX] {
+                assert_eq!(
+                    kind_of(sandbox.log(logged_job, from, 1)),
+                    Err(PortErrorKind::Refused),
+                    "a read past the end is refused at every width of the offset"
+                );
+            }
+
+            for command in [&b""[..], &[0], &[2]] {
+                let rule = "a repeat answers Duplicate before its command is judged";
+                check(instance, logged_job, command, repeated, rule);
+            }
+            let rule = "the key is the correlation id alone, across instances";
+            check(other, logged_job, b"\x01log elsewhere", repeated, rule);
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "a repeat changes no job"
+            );
+
+            let free = job(2);
+            for (on, command) in [
+                (instance, &b""[..]),
+                (instance, &[2, 1][..]),
+                (never, &b"\x01never"[..]),
+            ] {
+                let rule = "an empty command, a byte 0 of another version and a never-issued instance are refused";
+                check(on, free, command, refused, rule);
+            }
+            assert_eq!(
+                probe(ResourceHandle::Job(free)),
+                Presence::Gone,
+                "a refused submit accepts nothing"
+            );
+            check(instance, free, b"\x01free", accepted, "the id stays free");
+            sandbox.append(free, b"0123456789");
+            sandbox.append(free, b"abcdefgh");
+            assert_eq!(
+                read(&sandbox, free, 0, 64),
+                logged(b"0123456789abcdefgh", 18),
+                "a later append follows the earlier one whole"
+            );
+            sandbox.append(free, b"\xff\0");
+            assert_eq!(
+                read(&sandbox, free, 16, 64),
+                logged(b"gh\xff\0", 20),
+                "a log keeps the bytes of an append as they are, a NUL and a byte that is no text among them"
+            );
+            assert_eq!(
+                read(&sandbox, free, 9, 3),
+                logged(b"9ab", 12),
+                "a read crosses two appends"
+            );
+
+            let ending = provision(until);
+            let stranded = job(40);
+            check(
+                ending,
+                stranded,
+                b"\x01ending",
+                accepted,
+                "a submit on a second instance",
+            );
+            assert_eq!(compute.release(ending), Ok(()), "release answers");
+            assert_eq!(
+                probe(ResourceHandle::Job(stranded)),
+                Presence::Gone,
+                "the job of a released instance is gone"
+            );
+            let rule = "a repeat on a live instance answers Duplicate";
+            check(instance, stranded, b"", repeated, rule);
+            assert_eq!(
+                probe(ResourceHandle::Job(stranded)),
+                Presence::Gone,
+                "a repeat moves no job to its instance"
+            );
+            let late = job(41);
+            let rule = "a submit on a released instance is refused";
+            check(ending, late, b"\x01late", refused, rule);
+            check(
+                instance,
+                late,
+                b"\x01late",
+                accepted,
+                "the refusal left the id free",
+            );
+            assert_eq!(probe(ResourceHandle::Job(late)), Presence::Live);
+            assert_eq!(compute.release(other), Ok(()), "release answers");
+            assert_eq!(
+                probe(ResourceHandle::Job(logged_job)),
+                Presence::Live,
+                "ending the instance a repeat named leaves the job on its own instance"
+            );
+            let rule = "a late repeat on a released instance answers Duplicate";
+            check(other, logged_job, b"", repeated, rule);
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+
+            sandbox.sever();
+            for (id, from) in [(stranded, 0), (job(3), 0), (logged_job, 99)] {
+                assert_eq!(
+                    kind_of(sandbox.log(id, from, 1)),
+                    Err(PortErrorKind::Unavailable),
+                    "a severed log read is unavailable before it is refused"
+                );
+            }
+            let severed = job(42);
+            for (on, id, command) in [
+                (ending, severed, &b"\x01ended"[..]),
+                (instance, severed, &b""[..]),
+                (instance, logged_job, &b"\x01log"[..]),
+            ] {
+                let rule =
+                    "a severed submit is unavailable before it is refused or answered Duplicate";
+                check(on, id, command, unavailable, rule);
+            }
+            sandbox.restore();
+            assert_eq!(
+                probe(ResourceHandle::Job(severed)),
+                Presence::Gone,
+                "a severed submit accepts nothing"
+            );
+
+            for (draw, kind) in (10..).zip([
+                PortErrorKind::Unavailable,
+                PortErrorKind::Refused,
+                PortErrorKind::OutcomeUnknown,
+            ]) {
+                let id = job(draw);
+                sandbox.fail_next_submit(kind);
+                sandbox.append(logged_job, b"");
+                assert_eq!(
+                    read(&sandbox, logged_job, 0, 16),
+                    logged(b"abcd", 4),
+                    "an append and a log read leave the armed fault for the next submit"
+                );
+                assert_eq!(
+                    probe(ResourceHandle::Job(logged_job)),
+                    Presence::Live,
+                    "a probe leaves the armed fault for the next submit"
+                );
+                check(
+                    instance,
+                    id,
+                    b"\x01failed",
+                    Err(kind),
+                    "the armed fault fires",
+                );
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "a failed submit accepts nothing"
+                );
+                check(instance, id, b"\x01failed", accepted, "the id stays free");
+            }
+
+            let spare = provision(until);
+            let lost = job(20);
+            sandbox.lose_next_submit_response();
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "a log read leaves the armed lost response for the next submit"
+            );
+            assert_eq!(
+                probe(ResourceHandle::Job(logged_job)),
+                Presence::Live,
+                "a probe leaves the armed lost response for the next submit"
+            );
+            let rule = "the lost response answers OutcomeUnknown";
+            check(spare, lost, b"\x01lost", unknown, rule);
+            assert_eq!(
+                probe(ResourceHandle::Job(lost)),
+                Presence::Live,
+                "the submit whose response was lost accepted its job"
+            );
+            assert_eq!(
+                read(&sandbox, lost, 0, 16),
+                logged(b"", 0),
+                "the job accepted behind a lost response starts with an empty log"
+            );
+            check(
+                spare,
+                lost,
+                b"\x01lost",
+                repeated,
+                "a retry answers Duplicate",
+            );
+            assert_eq!(compute.release(spare), Ok(()), "release answers");
+            assert_eq!(
+                [ResourceHandle::Job(lost), ResourceHandle::Job(logged_job)].map(probe),
+                [Presence::Gone, Presence::Live],
+                "the lost call's job runs on the instance it named"
+            );
+            for (draw, on, command) in [(25, instance, &b""[..]), (26, ending, &b"\x01ended"[..])] {
+                let id = job(draw);
+                sandbox.lose_next_submit_response();
+                check(on, id, command, unknown, "a lost response hides a refusal");
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "the refused call whose response was lost accepted nothing"
+                );
+                check(instance, id, b"\x01retry", accepted, "the id stays free");
+            }
+            sandbox.lose_next_submit_response();
+            check(
+                instance,
+                logged_job,
+                b"\x01log",
+                unknown,
+                "a lost response hides a Duplicate",
+            );
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "the repeat whose response was lost changes no job"
+            );
+            check(
+                instance,
+                logged_job,
+                b"\x01log",
+                repeated,
+                "the next call is unarmed",
+            );
+
+            sandbox.fail_next_submit(PortErrorKind::Unavailable);
+            let rule = "a reached armed failure fires before Duplicate";
+            check(instance, logged_job, b"\x01log", unavailable, rule);
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "the failed repeat changes no job"
+            );
+            check(
+                instance,
+                logged_job,
+                b"\x01log",
+                repeated,
+                "the next call is unarmed",
+            );
+            for (draw, on, command) in [(27, instance, &b""[..]), (28, ending, &b"\x01ended"[..])] {
+                let id = job(draw);
+                sandbox.fail_next_submit(PortErrorKind::Unavailable);
+                let rule = "a reached armed failure fires before a refusal";
+                check(on, id, command, unavailable, rule);
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "it accepts nothing"
+                );
+                check(
+                    instance,
+                    id,
+                    b"\x01retry",
+                    accepted,
+                    "the next call is unarmed",
+                );
+            }
+
+            let replaced_by_loss = job(34);
+            sandbox.fail_next_submit(PortErrorKind::Refused);
+            sandbox.lose_next_submit_response();
+            check(
+                instance,
+                replaced_by_loss,
+                b"\x01armed",
+                unknown,
+                "the later arm replaces the earlier",
+            );
+            assert_eq!(probe(ResourceHandle::Job(replaced_by_loss)), Presence::Live);
+            check(
+                instance,
+                replaced_by_loss,
+                b"\x01armed",
+                repeated,
+                "one arm stands at a time",
+            );
+            let replaced_by_failure = job(35);
+            sandbox.lose_next_submit_response();
+            sandbox.fail_next_submit(PortErrorKind::Refused);
+            check(
+                instance,
+                replaced_by_failure,
+                b"\x01armed",
+                refused,
+                "the later arm replaces the earlier",
+            );
+            assert_eq!(
+                probe(ResourceHandle::Job(replaced_by_failure)),
+                Presence::Gone
+            );
+            check(
+                instance,
+                replaced_by_failure,
+                b"\x01armed",
+                accepted,
+                "one arm stands at a time",
+            );
+
+            sandbox.fail_next_submit(PortErrorKind::Refused);
+            sandbox.sever();
+            sandbox.restore();
+            let kept = job(22);
+            let rule = "a sever and a restore with no submit between them leave the armed fault";
+            check(instance, kept, b"\x01armed", refused, rule);
+            assert_eq!(probe(ResourceHandle::Job(kept)), Presence::Gone);
+            sandbox.lose_next_submit_response();
+            sandbox.sever();
+            sandbox.restore();
+            let kept_lost = job(24);
+            let rule =
+                "a sever and a restore with no submit between them leave the armed lost response";
+            check(instance, kept_lost, b"\x01armed", unknown, rule);
+            assert_eq!(probe(ResourceHandle::Job(kept_lost)), Presence::Live);
+            for (draw, lose) in [(21, false), (23, true)] {
+                let id = job(draw);
+                if lose {
+                    sandbox.lose_next_submit_response();
+                } else {
+                    sandbox.fail_next_submit(PortErrorKind::Refused);
+                }
+                sandbox.sever();
+                let rule = "a severed call answers Unavailable and consumes the armed fault";
+                check(instance, id, b"\x01severed", unavailable, rule);
+                sandbox.restore();
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "the severed call accepted nothing"
+                );
+                check(
+                    instance,
+                    id,
+                    b"\x01severed",
+                    accepted,
+                    "the fault was consumed",
+                );
+            }
+            assert_eq!(
+                sandbox.submitted()[calls_before..],
+                calls[..],
+                "submitted holds each call with its instance, id and answer"
+            );
+
+            let submitted = sandbox.submitted();
+            let live = compute.live();
+            sandbox.sever();
+            assert_eq!(handles.map(probe), [Presence::Unknown; 3], "severed");
+            assert_eq!(
+                sandbox.submitted(),
+                submitted,
+                "submitted lists every call while the authority is severed"
+            );
+            assert_eq!(
+                never_handles.map(probe),
+                [Presence::Unknown; 2],
+                "a never-issued workspace and cache read unknown while severed"
+            );
+            assert_eq!(
+                kind_of(sandbox.log(logged_job, 0, 16)),
+                Err(PortErrorKind::Unavailable),
+                "severed"
+            );
+            sandbox.sever();
+            assert_eq!(
+                handles.map(probe),
+                [Presence::Unknown; 3],
+                "a second sever leaves the authority out of reach"
+            );
+            sandbox.append(free, b"!");
+            sandbox.restore();
+            sandbox.restore();
+            assert_eq!(
+                handles.map(probe),
+                [Presence::Live; 3],
+                "a second restore leaves the authority reached"
+            );
+            assert_eq!(
+                read(&sandbox, free, 19, 4),
+                logged(b"\0!", 21),
+                "append extends the log while the authority is severed"
+            );
+            assert_eq!(
+                never_handles.map(probe),
+                [Presence::Gone; 2],
+                "once reached they read gone again"
+            );
+            assert_eq!(
+                sandbox.submitted(),
+                submitted,
+                "a severed authority changes no job"
+            );
+            assert_eq!(
+                compute.live(),
+                live,
+                "a severed authority changes no instance"
+            );
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+
+            let finished: [(CorrelationId, &[u8], &[u8], &str); 2] = [
+                (
+                    job(30),
+                    b"\x01one",
+                    b"result one",
+                    "0000000000070000000000000000001e",
+                ),
+                (
+                    job((0xabcd << 64) | 30),
+                    b"\x01two",
+                    b"result\0\xff two",
+                    "000000000007abcd000000000000001e",
+                ),
+            ];
+            let versioned = job(50);
+            for version in (0..=u8::MAX).filter(|&version| version != 1) {
+                assert_eq!(
+                    submit(versioned, &[version, 1]),
+                    Err(PortErrorKind::Refused),
+                    "a command whose byte 0 is {version} is refused"
+                );
+            }
+            assert_eq!(
+                probe(ResourceHandle::Job(versioned)),
+                Presence::Gone,
+                "a refused version accepts nothing"
+            );
+            for (id, command, _, _) in finished {
+                assert_eq!(submit(id, command), Ok(Submitted::New));
+                sandbox.append(id, command);
+            }
+            for (id, command, result, key) in finished {
+                let expected = Arrival::new(
+                    DeliveryKey::new(key).expect("a valid key"),
+                    EventKind::new("tool-result").expect("a valid label"),
+                    vec![],
+                    result.to_vec(),
+                )
+                .with_correlation_id(id);
+                assert_eq!(sandbox.finish(id, result), expected, "the result's arrival");
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Live,
+                    "the first finish leaves the job live"
+                );
+                assert_eq!(
+                    read(&sandbox, id, 0, 64),
+                    logged(command, 4),
+                    "the first finish leaves the log"
+                );
+                sandbox.sever();
+                let severed = sandbox.finish(id, result);
+                sandbox.restore();
+                assert_eq!(
+                    severed, expected,
+                    "finish returns the arrival while the authority is severed"
+                );
+                assert_eq!(probe(ResourceHandle::Job(id)), Presence::Live);
+                assert_eq!(
+                    read(&sandbox, id, 0, 64),
+                    logged(command, 4),
+                    "finish leaves the log, and each job of one instance keeps its own log"
+                );
+            }
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 64),
+                logged(b"abcd", 4),
+                "another job's appends leave this job's log"
+            );
+            for draw in 1_000..1_300 {
+                assert_eq!(submit(job(draw), b"\x01more"), Ok(Submitted::New));
+            }
+            assert_eq!(
+                submit(logged_job, b"\x01log"),
+                Ok(Submitted::Duplicate),
+                "an accepted id answers Duplicate behind 300 later jobs"
+            );
+            assert_eq!(probe(ResourceHandle::Job(logged_job)), Presence::Live);
+            assert_eq!(read(&sandbox, logged_job, 0, 64), logged(b"abcd", 4));
+            assert_eq!(
+                ResourceKind::ALL.map(|kind| sandbox.recovery(kind)),
+                [Recovery::Reattach, Recovery::Rebuild, Recovery::Recompute],
+                "each kind declares its recovery behind every job of the case"
+            );
+            assert_eq!(
+                format!("{sandbox:?}"),
+                "InMemorySandbox { .. }",
+                "Debug formats no field"
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox does not hold job")]
+        fn append_to_a_job_never_submitted_panics() {
+            InMemorySandbox::new(Arc::new(InMemoryCompute::default())).append(job(1), b"a");
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox does not hold job")]
+        fn append_to_a_job_of_an_ended_instance_panics() {
+            ended_job().append(job(1), b"a");
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox does not hold job")]
+        fn finish_of_a_job_never_submitted_panics() {
+            let _arrival =
+                InMemorySandbox::new(Arc::new(InMemoryCompute::default())).finish(job(1), b"r");
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox does not hold job")]
+        fn finish_of_a_job_of_an_ended_instance_panics() {
+            let _arrival = ended_job().finish(job(1), b"r");
         }
     }
 
