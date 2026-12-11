@@ -1246,7 +1246,9 @@ mod acceptance {
                 let root = dir.join("stores");
                 let memory = InMemoryPorts::new(seed);
                 let mut held: Option<(Arc<SqliteStore>, Arc<FsBlobStore>)> = None;
+                let mut opens = 0;
                 scenario(seed, &mut || {
+                    opens += 1;
                     let opened = match held.take() {
                         None => stores::create(&root),
                         Some((records, blobs)) => {
@@ -1274,6 +1276,7 @@ mod acceptance {
                     }
                 });
 
+                assert_eq!(opens, 2, "the scenario reopened the stores once");
                 // Pairing the stored records with a new, empty blob store isolates `MissingManifest`. commentlint: allow(JUDGE)
                 let (records, _) = held.take().expect("the scenario opened the stores");
                 let empty = FsBlobStore::create(&dir.join("new-blobs"), Durability::Full)

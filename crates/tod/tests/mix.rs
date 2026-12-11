@@ -186,7 +186,8 @@ mod mix {
             for event in &events {
                 assert!(
                     event.source / 2 == event.compartment
-                        && event.task % COMPARTMENTS == event.compartment
+                        && event.task % COMPARTMENTS == event.compartment,
+                    "seed {seed}: a source and a task belong to the event's compartment"
                 );
                 match first.get(&event.payload) {
                     Some(compartment) => {
@@ -240,14 +241,37 @@ mod mix {
             (409_600_000, "4096"),
             (409_610_000, "4096.1"),
             (307_200_001, "3072.00001"),
+            (307_200_000, "3072"),
         ] {
             let footprint = Footprint { bytes, ..whole };
             let line = format!(r#"tod-measure {{"measure": "bytes_per_event", "value": {value}}}"#);
             assert_eq!(measure_line("bytes_per_event", &footprint), Some(line));
         }
+        let above = Footprint {
+            distinct_bytes: 307_250_000,
+            bytes: 307_250_000,
+            ..whole
+        };
+        assert_eq!(
+            measure_line("hot_bytes", &above).as_deref(),
+            Some(r#"tod-measure {"measure": "hot_bytes", "value": 307250000}"#)
+        );
         let short = [
             Footprint {
                 events: 99_999,
+                ..whole
+            },
+            Footprint {
+                events: 100_001,
+                ..whole
+            },
+            Footprint {
+                writing_puts: 75_001,
+                ..whole
+            },
+            Footprint {
+                distinct_bytes: 307_300_000,
+                bytes: 307_299_999,
                 ..whole
             },
             Footprint {
@@ -289,8 +313,13 @@ mod mix {
         pub use tod::stores::{self, BLOBS, RECORDS};
         pub use tod_blob_fs::{Durability, FsBlobStore};
         pub use tod_core::ports::blob_store::BlobStore;
-        pub use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-        pub use tod_core::records::{CompartmentId, EventStatus, Timestamp};
+        pub use tod_core::ports::record_store::{
+            Expect, Record, RecordKind, RecordStore, Transaction,
+        };
+        pub use tod_core::records::{
+            CompartmentId, CorrelationId, EventId, EventStatus, Key, ScopeId, SourceCursor,
+            SourceId, SubjectId, TaskId, Timestamp,
+        };
         pub use tod_store_sqlite::{SqliteStore, system_clock};
 
         pub fn scratch(name: &str) -> PathBuf {
@@ -342,35 +371,68 @@ mod mix {
         pub fn host() -> tod_store_sqlite::HostClock {
             Arc::new(system_clock)
         }
+
+        /// The draw of the mix's `n`th mint, computed apart from the footprint's own.
+        pub fn mint_draw(n: u64) -> u128 {
+            let mut draws = super::Stream::keyed(0, 0x6964, n);
+            (u128::from(draws.draw()) << 64) | u128::from(draws.draw())
+        }
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     #[test]
     fn stores_creates_both_stores_under_one_root_and_opens_them_again() {
         let dir = scratch("mix-stores-create");
-        let root = dir.join("root");
-        let (records, blobs) = stores::create(&root).expect("both stores are made");
-        assert_eq!(blobs.durability(), Durability::Full);
-        drop((records, blobs));
-        let mode = fs::metadata(&root)
-            .expect("the root's metadata reads")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o700);
-        assert_eq!(names(&root), [BLOBS, RECORDS]);
-        let (records, blobs) = stores::open(&root).expect("both stores open again");
-        assert_eq!(blobs.durability(), Durability::Full);
-        assert!(
-            records
-                .scan(RecordKind::Event)
-                .expect("the store scans")
-                .is_empty()
-        );
-        drop((records, blobs));
-        assert!(matches!(
-            stores::create(&root),
-            Err(stores::Error::Records(_))
-        ));
+        fs::create_dir(dir.join("empty")).expect("an empty root is made");
+        for root in [dir.join("absent"), dir.join("empty")] {
+            let (records, blobs) = stores::create(&root).expect("both stores are made");
+            assert_eq!(blobs.durability(), Durability::Full);
+            let scope = ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids");
+            let compartment = CompartmentId::of(scope);
+            let hash = blobs.put(compartment, b"payload").expect("the blob is put");
+            let source = SourceId::new("mix-source-0").expect("a source text");
+            let cursor = SourceCursor::new(
+                source.clone(),
+                60_000,
+                scope,
+                compartment,
+                Timestamp::from_millis(START),
+            );
+            let put = Transaction::new().put(Record::SourceCursor(cursor.clone()), Expect::Absent);
+            records.commit(put).expect("the cursor commits");
+            drop((records, blobs));
+            let mode = fs::metadata(&root)
+                .expect("the root's metadata reads")
+                .permissions()
+                .mode();
+            if root.ends_with("absent") {
+                assert_eq!(
+                    mode & 0o777,
+                    0o700,
+                    "create makes an absent root with mode 0700"
+                );
+            }
+            assert_eq!(names(&root), [BLOBS, RECORDS]);
+
+            let (records, blobs) = stores::open(&root).expect("both stores open again");
+            assert_eq!(blobs.durability(), Durability::Full);
+            let read = blobs.get(compartment, &hash).expect("the blob store reads");
+            assert_eq!(read.as_deref(), Some(&b"payload"[..]));
+            let row = records
+                .get(&Key::SourceCursor(source))
+                .expect("the store reads");
+            assert_eq!(
+                row.map(|row| row.into_record()),
+                Some(Record::SourceCursor(cursor))
+            );
+            drop((records, blobs));
+            assert!(matches!(
+                stores::create(&root),
+                Err(stores::Error::Records(
+                    tod_store_sqlite::OpenError::PathExists
+                ))
+            ));
+        }
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 
@@ -378,13 +440,16 @@ mod mix {
     #[test]
     fn stores_open_creates_nothing() {
         let dir = scratch("mix-stores-open-empty");
-        assert!(matches!(stores::open(&dir), Err(stores::Error::Records(_))));
+        let nothing = |found| {
+            matches!(
+                found,
+                Err(stores::Error::Blobs(tod_blob_fs::OpenError::NotDirectory))
+            )
+        };
+        assert!(nothing(stores::open(&dir)));
         assert_eq!(names(&dir), Vec::<String>::new());
         let absent = dir.join("absent");
-        assert!(matches!(
-            stores::open(&absent),
-            Err(stores::Error::Records(_))
-        ));
+        assert!(nothing(stores::open(&absent)));
         assert!(!absent.exists());
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
@@ -443,6 +508,7 @@ mod mix {
         for event in events {
             distinct.insert((event.compartment, event.payload), event.len);
         }
+        assert!(distinct.len() < TAKEN, "the first events hold repeats");
         assert_eq!(footprint.events, TAKEN as u64);
         assert_eq!(footprint.writing_puts, distinct.len() as u64);
         assert_eq!(
@@ -452,25 +518,50 @@ mod mix {
         let (records_dir, blobs_dir) = (dir.join(RECORDS), dir.join(BLOBS));
         assert_eq!(footprint.bytes, walk(&records_dir) + walk(&blobs_dir));
 
+        let start = Timestamp::from_millis(START);
+        let minted = |n| ScopeId::mint(start, mint_draw(n)).expect("the start has ids");
+        let scopes: Vec<ScopeId> = (0..4).map(minted).collect();
+        let tasks: Vec<TaskId> = (4..504)
+            .map(|n| TaskId::mint(start, mint_draw(n)).expect("the start has ids"))
+            .collect();
+        let subjects: Vec<SubjectId> = (504..2_504)
+            .map(|n| SubjectId::mint(start, mint_draw(n)).expect("the start has ids"))
+            .collect();
+
         let records = SqliteStore::open(&records_dir, host()).expect("the record store opens");
         let blobs = FsBlobStore::open(&blobs_dir).expect("the blob store opens");
+        let rows = records.scan(RecordKind::Event).expect("the store scans");
+        assert_eq!(rows.len(), TAKEN, "every event scans back once");
         let mut stored = BTreeMap::new();
-        for row in records.scan(RecordKind::Event).expect("the store scans") {
+        for row in rows {
             let Record::Event(event) = row.into_record() else {
                 panic!("a scan of events returns events");
             };
             stored.insert(event.delivery_id.key().as_str().to_owned(), event);
         }
-        assert_eq!(stored.len(), TAKEN, "every event scans back once");
-        let mut compartments: BTreeMap<u64, CompartmentId> = BTreeMap::new();
         for (at, event) in (0_u64..).zip(events) {
+            let now = Timestamp::from_millis(START + at);
             let found = &stored[&event.delivery_key];
-            let compartment = *compartments
-                .entry(event.compartment)
-                .or_insert(found.compartment);
+            let scope = scopes[event.compartment as usize];
+            let id = EventId::mint(now, mint_draw(2_504 + 2 * at)).expect("the time has ids");
+            let correlation = event.correlated.then(|| {
+                CorrelationId::mint(now, mint_draw(2_505 + 2 * at)).expect("the time has ids")
+            });
             let source = format!("mix-source-{}", event.source);
             let bytes = payload(0, event.payload, event.len);
-            assert_eq!(found.compartment, compartment, "event {at}");
+            assert_eq!(found.id, id, "event {at}");
+            assert_eq!(
+                (found.scope, found.compartment),
+                (scope, CompartmentId::of(scope)),
+                "event {at}"
+            );
+            assert_eq!(
+                found.subjects,
+                [subjects[event.subject as usize]],
+                "event {at}"
+            );
+            assert_eq!(found.task, Some(tasks[event.task as usize]), "event {at}");
+            assert_eq!(found.correlation_id, correlation, "event {at}");
             assert_eq!(found.delivery_id.source().as_str(), source, "event {at}");
             assert_eq!(
                 found.kind.as_str(),
@@ -478,26 +569,43 @@ mod mix {
                 "event {at}"
             );
             assert_eq!(found.payload_hash, ContentHash::of(&bytes), "event {at}");
-            assert_eq!(
-                found.created_at,
-                Timestamp::from_millis(START + at),
-                "event {at}"
-            );
+            assert_eq!(found.created_at, now, "event {at}");
             assert_eq!(found.status, EventStatus::Pending, "event {at}");
-            assert_eq!(
-                found.correlation_id.is_some(),
-                event.correlated,
-                "event {at}"
-            );
-            assert!(
-                found.task.is_some() && found.subjects.len() == 1,
-                "event {at}"
-            );
         }
-        assert_eq!(compartments.len() as u64, COMPARTMENTS);
+
+        let mut model: BTreeMap<String, (SourceCursor, u64)> = BTreeMap::new();
+        for (first, chunk) in (0_u64..).step_by(30).zip(events.chunks(30)) {
+            let lead = &chunk[0];
+            let text = format!("mix-source-{}", lead.source);
+            let scope = scopes[lead.compartment as usize];
+            let created = Timestamp::from_millis(START + first);
+            let source = SourceId::new(&text).expect("a source text");
+            let fresh = SourceCursor::new(source, 60_000, scope, CompartmentId::of(scope), created);
+            model
+                .entry(text)
+                .and_modify(|(_, version)| *version += 1)
+                .or_insert((fresh, 1));
+        }
+        let mut cursors = BTreeMap::new();
+        for row in records
+            .scan(RecordKind::SourceCursor)
+            .expect("the store scans")
+        {
+            let version = row.version();
+            let Record::SourceCursor(cursor) = row.into_record() else {
+                panic!("a scan of cursors returns cursors");
+            };
+            cursors.insert(cursor.source.as_str().to_owned(), (cursor, version));
+        }
+        assert_eq!(
+            cursors, model,
+            "each chunk puts its first event's source cursor"
+        );
+
         for ((compartment, index), len) in &distinct {
             let bytes = payload(0, *index, *len);
-            let read = blobs.get(compartments[compartment], &ContentHash::of(&bytes));
+            let at = CompartmentId::of(scopes[*compartment as usize]);
+            let read = blobs.get(at, &ContentHash::of(&bytes));
             assert_eq!(
                 read.expect("the blob store reads"),
                 Some(bytes),
@@ -506,19 +614,32 @@ mod mix {
         }
         drop((records, blobs));
 
-        for (index, compartment) in &compartments {
-            let file = blobs_dir.join(file_name(*compartment));
+        for (index, scope) in (0_u64..).zip(&scopes) {
+            let file = blobs_dir.join(file_name(CompartmentId::of(*scope)));
             let connection = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .expect("the compartment's file opens");
             let rows: i64 = connection
                 .query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
                 .expect("the row count reads");
-            let held = distinct.keys().filter(|(at, _)| at == index).count() as i64;
+            let held = distinct.keys().filter(|(at, _)| *at == index).count() as i64;
             assert_eq!(
                 rows, held,
                 "compartment {index} holds one row for each distinct payload"
             );
         }
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn two_footprints_of_the_same_events_are_equal() {
+        let dir = scratch("mix-footprint-twice");
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        fs::create_dir(&first).expect("the first directory is made");
+        fs::create_dir(&second).expect("the second directory is made");
+        let one = take_in(&first, 600).expect("the first footprint takes the events in");
+        let two = take_in(&second, 600).expect("the second footprint takes the events in");
+        assert_eq!(one, two);
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 

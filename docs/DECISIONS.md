@@ -2920,7 +2920,19 @@ optional dependencies behind the features `store-sqlite` and `blob-fs`, both on 
 that use them compile only with both features on; the mix, the line function and the budget table need
 neither. The package's `src/` implements no port. No new crate enters the lock file: the three dependencies are
 workspace crates, and `rusqlite` under `[dev-dependencies]` takes the workspace's one declaration, so `cargo
-deny check` and `cargo machete` judge the same graph as before.
+deny check` and `cargo machete` judge the same graph as before. The new direct dependencies, each with its
+reason and its transitive count from `cargo tree -e normal,build`, the crate itself left out:
+
+- `tod-store-sqlite` (optional, `store-sqlite`): the record store that `stores` wires and the footprint
+  commits through; 28 crates, `tod-core` and `rusqlite` with theirs.
+- `tod-blob-fs` (optional, `blob-fs`): the blob store that `stores` wires and the footprint puts through; 28
+  crates, the same graph.
+- `rusqlite` (dev-dependency): the row count of each compartment's file and the held reader of the
+  engine-log case in `tests/mix.rs`, through the test's own connection; 10 crates, all in the lock file
+  already.
+
+`cargo deny --config` with the campaign's policy reports advisories, bans, licenses and sources ok, and `cargo
+machete` finds no unused dependency.
 
 `stores::create(root)` and `stores::open(root)` each return the two handles or the module's own error, which
 holds an adapter's error or the wiring's refusal. The record store stands in `records` and the blob store in

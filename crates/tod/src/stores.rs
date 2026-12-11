@@ -77,12 +77,12 @@ pub fn open(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
     if one_store(root)? {
         return Err(Error::OneStore);
     }
-    let records =
-        SqliteStore::open(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
     let blobs = FsBlobStore::open(&root.join(BLOBS)).map_err(Error::Blobs)?;
     if blobs.durability() != Durability::Full {
         return Err(Error::NotFull);
     }
+    let records =
+        SqliteStore::open(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
     Ok((records, blobs))
 }
 

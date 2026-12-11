@@ -20,23 +20,27 @@ use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind, ScopeId,
-    SourceCursor, SourceId, SubjectId, TaskId, TextError, Timestamp,
+    CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind,
+    ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError, Timestamp,
 };
 use tod_store_sqlite::SqliteStore;
 
+use crate::mix::MixEvent;
 use crate::stores::{BLOBS, RECORDS};
 use crate::{Footprint, measure_line, mix};
 
 /// The mix's clock starts here, in milliseconds, and advances one millisecond for each event. commentlint: allow(JUDGE)
 pub const START: u64 = 1_800_000_000_000;
 /// Every intake commit holds at most this many events. commentlint: allow(JUDGE)
-pub const CHUNK: usize = 30;
-pub const STALE_AFTER_MS: u64 = 60_000;
+const CHUNK: usize = 30;
+const STALE_AFTER_MS: u64 = 60_000;
 const SEED: u64 = 0;
 const ID_TAG: u64 = 0x6964;
-/// The first mint of an event's id; the event `i` mints at `EVENT_MINTS + 2 i`. commentlint: allow(JUDGE)
-const EVENT_MINTS: u64 = 2_504;
+/// The mints of the scopes start at 0, then the tasks', the subjects' and the events'; event `i` mints its commentlint: allow(JUDGE)
+/// id at `EVENT_MINTS + 2 i` and its correlation id at the next. commentlint: allow(JUDGE)
+const TASK_MINTS: u64 = mix::COMPARTMENTS;
+const SUBJECT_MINTS: u64 = TASK_MINTS + mix::TASKS;
+const EVENT_MINTS: u64 = SUBJECT_MINTS + mix::SUBJECTS;
 
 /// Why the footprint returned no counts; each variant holds a named reason or an error kind. commentlint: allow(JUDGE)
 #[derive(Debug)]
@@ -47,9 +51,11 @@ pub enum Error {
     Text(TextError),
     Put(PortError),
     Commit(CommitError),
+    Version,
     /// A file whose name ends in `-wal` or `-shm` remains after both stores were dropped. commentlint: allow(JUDGE)
     EngineFile,
     Walk(ErrorKind),
+    Directory(ErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -61,8 +67,10 @@ impl fmt::Display for Error {
             Self::Text(error) => write!(f, "a text of the mix: {error}"),
             Self::Put(error) => write!(f, "a put: {error}"),
             Self::Commit(error) => write!(f, "a commit: {error}"),
+            Self::Version => f.write_str("a cursor's version has no successor"),
             Self::EngineFile => f.write_str("an engine log file remains"),
             Self::Walk(kind) => write!(f, "the walk of the stores: {kind}"),
+            Self::Directory(kind) => write!(f, "the bench's directory: {kind}"),
         }
     }
 }
@@ -85,7 +93,7 @@ pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
         .recursive(true)
         .mode(0o700)
         .create(&dir)
-        .map_err(|error| Error::Walk(error.kind()))
+        .map_err(|error| Error::Directory(error.kind()))
         .and_then(|()| take_in(&dir, mix::EVENTS));
     let _ = fs::remove_dir_all(&dir);
     let line = match &taken {
@@ -135,76 +143,91 @@ fn take(
     count: u64,
     tallies: &mut Footprint,
 ) -> Result<(), Error> {
-    let scopes = minted(ScopeId::mint, 0..mix::COMPARTMENTS)?;
-    let tasks = minted(TaskId::mint, 4..4 + mix::TASKS)?;
-    let subjects = minted(SubjectId::mint, 504..504 + mix::SUBJECTS)?;
+    let ids = Ids {
+        scopes: minted(ScopeId::mint, 0..TASK_MINTS)?,
+        tasks: minted(TaskId::mint, TASK_MINTS..SUBJECT_MINTS)?,
+        subjects: minted(SubjectId::mint, SUBJECT_MINTS..EVENT_MINTS)?,
+    };
     let events = mix::events(SEED);
+    let taken = &events[..events
+        .len()
+        .min(usize::try_from(count).unwrap_or(usize::MAX))];
     let mut seen = BTreeSet::new();
-    let mut cursors: BTreeMap<u64, (SourceCursor, u64)> = BTreeMap::new();
-    let taken = events
-        .iter()
-        .take(usize::try_from(count).unwrap_or(usize::MAX));
-    for (first, chunk) in (0..)
-        .step_by(CHUNK)
-        .zip(taken.collect::<Vec<_>>().chunks(CHUNK))
-    {
+    let mut cursors = BTreeMap::new();
+    for (first, chunk) in (0_u64..).step_by(CHUNK).zip(taken.chunks(CHUNK)) {
         let mut transaction = Transaction::new();
         for (i, event) in (first..).zip(chunk) {
-            let now = START + i;
-            at.store(now, Ordering::Relaxed);
-            let scope = scopes[event.compartment as usize];
-            let compartment = CompartmentId::of(scope);
+            at.store(START + i, Ordering::Relaxed);
+            let compartment = CompartmentId::of(ids.scopes[event.compartment as usize]);
             let bytes = mix::payload(SEED, event.payload, event.len);
             let hash = blobs.put(compartment, &bytes).map_err(Error::Put)?;
             if seen.insert((compartment, hash)) {
                 tallies.writing_puts += 1;
                 tallies.distinct_bytes += bytes.len() as u64;
             }
-            let delivery = DeliveryId::new(
-                source(event.source)?,
-                DeliveryKey::new(&event.delivery_key)?,
-            );
-            let kind = EventKind::new(&format!("mix.kind.{}", event.kind))?;
-            let id = mint(EventId::mint, now, EVENT_MINTS + 2 * i)?;
-            let mut record = Event::new(
-                id,
-                delivery,
-                kind,
-                hash,
-                scope,
-                compartment,
-                Timestamp::from_millis(now),
-            );
-            record.subjects = vec![subjects[event.subject as usize]];
-            record.task = Some(tasks[event.task as usize]);
-            if event.correlated {
-                record.correlation_id =
-                    Some(mint(CorrelationId::mint, now, EVENT_MINTS + 1 + 2 * i)?);
-            }
+            let record = ids.event(i, event, hash)?;
             transaction = transaction.put(Record::Event(record), Expect::Absent);
         }
-        let lead = chunk[0].source;
-        let (cursor, expect) = match cursors.remove(&lead) {
+        let lead = &chunk[0];
+        let (cursor, expect) = match cursors.remove(&lead.source) {
             Some((cursor, version)) => (cursor, Expect::Version(version)),
-            None => {
-                let scope = scopes[(lead / 2) as usize];
-                let created = Timestamp::from_millis(START + first);
-                let cursor = SourceCursor::new(
-                    source(lead)?,
-                    STALE_AFTER_MS,
-                    scope,
-                    CompartmentId::of(scope),
-                    created,
-                );
-                (cursor, Expect::Absent)
-            }
+            None => (ids.cursor(lead, START + first)?, Expect::Absent),
         };
         transaction = transaction.put(Record::SourceCursor(cursor.clone()), expect);
         records.commit(transaction).map_err(Error::Commit)?;
-        cursors.insert(lead, (cursor, expect.next().ok_or(Error::Mint)?));
+        let version = expect.next().ok_or(Error::Version)?;
+        cursors.insert(lead.source, (cursor, version));
         tallies.events += chunk.len() as u64;
     }
     Ok(())
+}
+
+struct Ids {
+    scopes: Vec<ScopeId>,
+    tasks: Vec<TaskId>,
+    subjects: Vec<SubjectId>,
+}
+
+impl Ids {
+    fn event(&self, i: u64, event: &MixEvent, hash: ContentHash) -> Result<Event, Error> {
+        let now = START + i;
+        let scope = self.scopes[event.compartment as usize];
+        let delivery = DeliveryId::new(
+            source(event.source)?,
+            DeliveryKey::new(&event.delivery_key)?,
+        );
+        let kind = EventKind::new(&format!("mix.kind.{}", event.kind))?;
+        let id = mint(EventId::mint, now, EVENT_MINTS + 2 * i)?;
+        let at = Timestamp::from_millis(now);
+        let mut record = Event::new(
+            id,
+            delivery,
+            kind,
+            hash,
+            scope,
+            CompartmentId::of(scope),
+            at,
+        );
+        record.subjects = vec![self.subjects[event.subject as usize]];
+        record.task = Some(self.tasks[event.task as usize]);
+        if event.correlated {
+            record.correlation_id = Some(mint(CorrelationId::mint, now, EVENT_MINTS + 2 * i + 1)?);
+        }
+        Ok(record)
+    }
+
+    fn cursor(&self, lead: &MixEvent, created: u64) -> Result<SourceCursor, Error> {
+        let scope = self.scopes[lead.compartment as usize];
+        let created = Timestamp::from_millis(created);
+        let compartment = CompartmentId::of(scope);
+        Ok(SourceCursor::new(
+            source(lead.source)?,
+            STALE_AFTER_MS,
+            scope,
+            compartment,
+            created,
+        ))
+    }
 }
 
 /// The `n`th mint of the mix, at `at` milliseconds: two draws of `Stream(0, "id", n)`, the first the high commentlint: allow(JUDGE)
@@ -242,4 +265,28 @@ fn allocated(dir: &Path) -> Result<u64, Error> {
         }
     }
     Ok(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{Error, allocated};
+
+    #[test]
+    fn the_walk_fails_on_each_engine_log_name_and_counts_nested_files() {
+        let dir = std::env::temp_dir().join(format!("tod-footprint-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("nested")).expect("the scratch directory is made");
+        fs::write(dir.join("nested").join("store.db"), [7_u8; 5000]).expect("a file is written");
+        let counted = allocated(&dir).expect("the walk counts the nested file");
+        assert!(counted >= 5000, "the nested file's blocks count: {counted}");
+        for name in ["x.db-wal", "x.db-shm"] {
+            let log = dir.join("nested").join(name);
+            fs::write(&log, b"log").expect("a log file is written");
+            assert!(matches!(allocated(&dir), Err(Error::EngineFile)), "{name}");
+            fs::remove_file(&log).expect("the log file is removed");
+        }
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
 }

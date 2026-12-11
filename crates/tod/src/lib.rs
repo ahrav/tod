@@ -52,6 +52,7 @@ pub struct Footprint {
     pub writing_puts: u64,
     /// The summed length of the payloads of those puts.
     pub distinct_bytes: u64,
+    /// The bytes the filesystem allocates to the files of the two stores. commentlint: allow(JUDGE)
     pub bytes: u64,
 }
 
@@ -79,6 +80,9 @@ pub fn measure_line(measure: &str, footprint: &Footprint) -> Option<String> {
     };
     Some(line(measure, value))
 }
+
+/// `measure_line` prints five decimal places of `bytes / EVENTS`. commentlint: allow(JUDGE)
+const _: () = assert!(mix::EVENTS == 100_000);
 
 fn line(measure: &str, value: impl Display) -> String {
     format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#)
@@ -145,20 +149,22 @@ mod tests {
                 "a bench target keeps the default harness: {table:?}"
             );
             let name = table.iter().find_map(|line| line.strip_prefix("name = "));
-            benches.push(
-                name.expect("each bench target has a name")
-                    .trim_matches('"'),
+            let name = name
+                .expect("each bench target has a name")
+                .trim_matches('"');
+            let gated = table.contains(&r#"required-features = ["store-sqlite", "blob-fs"]"#);
+            assert_eq!(
+                gated,
+                MEASURED.contains(&name),
+                "{name}: a measured bench target, and only one, requires both store features"
             );
+            benches.push(name);
         }
-        let mut expected: Vec<&str> = BUDGETS
-            .map(|(name, _)| name)
-            .into_iter()
-            .chain(MEASURED)
-            .collect();
-        expected.sort_unstable();
-        benches.sort_unstable();
+        let [burst, recovery, oldest, cost] = BUDGETS.map(|(name, _)| name);
+        let [per_event, hot] = MEASURED;
         assert_eq!(
-            benches, expected,
+            benches,
+            [burst, recovery, oldest, per_event, hot, cost],
             "the bench targets differ from the budget table and the measured names"
         );
     }

@@ -146,46 +146,50 @@ pub fn events(seed: u64) -> Vec<MixEvent> {
     }
     let mut held: [Vec<u64>; COMPARTMENTS as usize] = Default::default();
     let (mut made, mut repeats) = (0, 0);
-    (0..EVENTS)
-        .map(|i| {
-            let task = r.draw() % TASKS;
-            let compartment = task % COMPARTMENTS;
-            let source = 2 * compartment + r.draw() % 2;
-            let earlier = &mut held[compartment as usize];
-            let repeat = !earlier.is_empty()
-                && (made == DISTINCT || r.draw() % (EVENTS - i) < REPEATS - repeats);
-            let payload = if repeat {
-                repeats += 1;
-                earlier[(r.draw() % earlier.len() as u64) as usize]
-            } else {
-                made += 1;
-                made - 1
-            };
-            earlier.push(payload);
-            let mut attributes = Stream::keyed(seed, EVENT_TAG, i);
-            let subject = attributes.draw() % SUBJECTS;
-            let kind = attributes.draw() % KINDS;
-            let correlated = attributes.draw().is_multiple_of(8);
-            let key = format!("{:016x}{:016x}", attributes.draw(), attributes.draw());
-            let delivery_key = [
-                &key[..8],
-                &key[8..12],
-                &key[12..16],
-                &key[16..20],
-                &key[20..],
-            ]
-            .join("-");
-            MixEvent {
-                compartment,
-                source,
-                task,
-                subject,
-                kind,
-                correlated,
-                delivery_key,
-                payload,
-                len: sizes[payload as usize] as usize,
-            }
-        })
-        .collect()
+    let mut events = Vec::with_capacity(EVENTS as usize);
+    for i in 0..EVENTS {
+        let task = r.draw() % TASKS;
+        let compartment = task % COMPARTMENTS;
+        let per = SOURCES / COMPARTMENTS;
+        let source = per * compartment + r.draw() % per;
+        let earlier = &mut held[compartment as usize];
+        let repeat = !earlier.is_empty()
+            && (made == DISTINCT || r.draw() % (EVENTS - i) < REPEATS - repeats);
+        let payload = if repeat {
+            repeats += 1;
+            earlier[(r.draw() % earlier.len() as u64) as usize]
+        } else {
+            made += 1;
+            made - 1
+        };
+        earlier.push(payload);
+        let mut attributes = Stream::keyed(seed, EVENT_TAG, i);
+        let subject = attributes.draw() % SUBJECTS;
+        let kind = attributes.draw() % KINDS;
+        let correlated = attributes.draw().is_multiple_of(8);
+        events.push(MixEvent {
+            compartment,
+            source,
+            task,
+            subject,
+            kind,
+            correlated,
+            delivery_key: delivery_key(&mut attributes),
+            payload,
+            len: sizes[payload as usize] as usize,
+        });
+    }
+    events
+}
+
+fn delivery_key(attributes: &mut Stream) -> String {
+    let key = format!("{:016x}{:016x}", attributes.draw(), attributes.draw());
+    [
+        &key[..8],
+        &key[8..12],
+        &key[12..16],
+        &key[16..20],
+        &key[20..],
+    ]
+    .join("-")
 }
