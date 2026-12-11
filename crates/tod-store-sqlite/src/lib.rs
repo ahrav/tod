@@ -152,9 +152,11 @@ impl SqliteStore {
     /// The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call and the
     /// life of the returned handle, and lets processes of this binary alone create or replace entries in
     /// `dir`: `open` checks the database and sidecar paths by name, and the engine resolves those names again
-    /// when opening the files. For the span of the call the caller keeps `dir`, its entries and the mode of each
-    /// of the store's files as they stand: a mode that changes inside the call to one these checks refuse can be
-    /// missed by that call, and the next `open` refuses it.
+    /// when opening the files. For the span of the call the caller keeps the modes as they stand: the mode of the
+    /// store directory itself, of the main file and of each engine file present. A mode that changes inside the
+    /// call to one that `open` refuses can be missed by that call; the next `open` refuses such a mode where it is
+    /// still present when that `open` reads it, since a clean last close removes the log and the index and the
+    /// engine can reset the mode of an empty log or index.
     ///
     /// The caller gives a store whose files the engine can write, as for `from_connection`: `open` reads the
     /// owner's write bit of the main file and of each engine file, and the main file's access. A store whose

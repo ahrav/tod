@@ -114,8 +114,21 @@ fn whole<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FormError> {
     }
 }
 
-/// A `postcard` output that holds at most `MAX_BODY_LEN` bytes and fails at the first byte past the bound.
-struct Bounded(Vec<u8>);
+/// A `postcard` output that holds at most `limit` bytes and fails at the first byte past the bound: a record body
+/// is bounded by `MAX_BODY_LEN` and a trace manifest by its own bound.
+pub(crate) struct Bounded {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Bounded {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
 
 impl postcard::ser_flavors::Flavor for Bounded {
     type Output = Vec<u8>;
@@ -124,23 +137,23 @@ impl postcard::ser_flavors::Flavor for Bounded {
         self.try_extend(&[byte])
     }
 
-    /// The output grows by doubling, as a `Vec` does, with each request capped at `MAX_BODY_LEN`, so the buffer
-    /// it asks for never passes the bound.
+    /// The output grows by doubling, as a `Vec` does, with each request capped at `limit`, so the buffer it asks
+    /// for never passes the bound.
     fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
-        let len = self.0.len();
-        if bytes.len() > MAX_BODY_LEN - len {
+        let len = self.bytes.len();
+        if bytes.len() > self.limit - len {
             return Err(postcard::Error::SerializeBufferFull);
         }
-        if bytes.len() > self.0.capacity() - len {
-            let wanted = (len + bytes.len()).max(2 * self.0.capacity()).max(64);
-            self.0.reserve_exact(wanted.min(MAX_BODY_LEN) - len);
+        if bytes.len() > self.bytes.capacity() - len {
+            let wanted = (len + bytes.len()).max(2 * self.bytes.capacity()).max(64);
+            self.bytes.reserve_exact(wanted.min(self.limit) - len);
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(())
     }
 
     fn finalize(self) -> postcard::Result<Vec<u8>> {
-        Ok(self.0)
+        Ok(self.bytes)
     }
 }
 
@@ -155,7 +168,7 @@ fn body<T: Serialize>(
             version: version.get(),
         });
     }
-    postcard::serialize_with_flavor(&(version.get(), record), Bounded(Vec::new())).map_err(
+    postcard::serialize_with_flavor(&(version.get(), record), Bounded::new(MAX_BODY_LEN)).map_err(
         |error| match error {
             postcard::Error::SerializeBufferFull => FormError::TooLarge,
             other => from_postcard(other),
