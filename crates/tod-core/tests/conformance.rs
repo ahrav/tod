@@ -934,17 +934,22 @@ mod conformance {
             let runs = Arc::new(AtomicUsize::new(0));
             let seen = Arc::new(Mutex::new(Vec::new()));
             let (weak, counted, observed) = (Arc::downgrade(&hooked), runs.clone(), seen.clone());
+            let (asked, len, limit) = (
+                first.model.clone(),
+                first.prompt.len() as u64,
+                first.max_output,
+            );
             hooked.on_call(Box::new(move || {
                 let adapter = weak.upgrade().unwrap();
                 counted.fetch_add(1, Ordering::SeqCst);
                 let last = adapter.calls().last().map(|entry| entry.correlation);
-                let quote = adapter.quote(&ModelVersion::new("model-1").unwrap(), 15, 8);
+                let quote = adapter.quote(&asked, len, limit);
                 observed.lock().unwrap().push((last, quote));
             }));
             let in_flight = fresh_id();
             assert!(hooked.call(in_flight, &first).is_ok());
             assert_eq!(runs.load(Ordering::SeqCst), 1);
-            let quote = hooked.quote(first.model, 15, 8);
+            let quote = hooked.quote(first.model, first.prompt.len() as u64, first.max_output);
             assert_eq!(*seen.lock().unwrap(), [(Some(in_flight), quote)]);
             assert!(hooked.call(in_flight, &first).is_err());
             assert_eq!(runs.load(Ordering::SeqCst), 1, "a spent call runs no hook");

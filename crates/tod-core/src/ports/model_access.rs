@@ -205,7 +205,7 @@ pub struct Sent {
 }
 
 /// The seed, the prompt, the model and the output limit determine the answer. The prompt's length and the
-/// output limit determine the price.
+/// output limit determine the quote, which bounds the answer's cost.
 pub struct InMemoryModelAccess {
     seed: u64,
     state: Mutex<State>,
@@ -255,12 +255,12 @@ impl InMemoryModelAccess {
 
     /// A second `fail_next` replaces the pending error.
     pub fn fail_next(&self, error: ModelError) {
-        self.state().scripted = Some(error);
+        let _replaced = self.state().scripted.replace(error);
     }
 
     /// A later `on_call` replaces the hook.
     pub fn on_call(&self, hook: Box<dyn Fn() + Send + Sync>) {
-        self.state().hook = Some(Arc::from(hook));
+        let _replaced = self.state().hook.replace(Arc::from(hook));
     }
 
     /// `calls` returns an owned snapshot of the call log.
@@ -395,13 +395,14 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
             "rule 2: an answer costs at most its request's quote"
         );
     }
+    // The first id was sent `requests[0]` and the second `requests[1]`.
     for (correlation, request) in ids.into_iter().zip([requests[0], requests[0]]) {
         assert_eq!(
             model
                 .call(correlation, request)
-                .map(|_| ())
-                .map_err(|error| error.fault()),
-            Err(ModelFault::Invalid),
+                .err()
+                .map(|error| error.fault()),
+            Some(ModelFault::Invalid),
             "rule 3: a call under a spent correlation id answers Invalid, with the same request or another"
         );
     }
@@ -411,7 +412,7 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
 mod tests {
     use super::{
         InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRecovery, ModelRequest,
-        StopReason, Usage,
+        StopReason, Submitted, Usage,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{CorrelationId, Cost, InstructionVersion, ModelVersion, Timestamp};
@@ -469,20 +470,21 @@ mod tests {
     fn the_price_reads_lengths_alone_and_bounds_the_answer() {
         let instructions = InstructionVersion::new("instructions-1").unwrap();
         let models = ["model-1", "model-2"].map(|text| ModelVersion::new(text).unwrap());
-        let mut draw = 0;
+        let correlation = CorrelationId::mint(Timestamp::from_millis(1), 1).unwrap();
         for len in [0_u64, 1, 1_000] {
             let prompt = vec![0x5a; usize::try_from(len).unwrap()];
             for limit in [0_u32, 8, 31, 32, 33, u32::MAX] {
                 let quote = InMemoryModelAccess::PRICE_IN * len
                     + InMemoryModelAccess::PRICE_OUT * u64::from(limit);
-                for model in &models {
-                    let stand_in = InMemoryModelAccess::default();
+                for (model, seed) in models
+                    .iter()
+                    .flat_map(|model| [0, 1, u64::MAX].map(|seed| (model, seed)))
+                {
+                    let stand_in = InMemoryModelAccess::new(seed);
                     assert_eq!(
                         stand_in.quote(model, len, limit),
                         Cost::from_billionths(quote)
                     );
-                    draw += 1;
-                    let correlation = CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap();
                     let request = ModelRequest {
                         prompt: &prompt,
                         breakpoints: &[],
@@ -522,5 +524,48 @@ mod tests {
             InMemoryModelAccess::new(5).quote(&models[0], u64::MAX, u32::MAX),
             Cost::from_billionths(u64::MAX)
         );
+    }
+
+    #[test]
+    fn the_output_is_the_framed_digest() {
+        let model = ModelVersion::new("model-1").unwrap();
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let request = ModelRequest {
+            prompt: b"a prompt",
+            breakpoints: &[2],
+            model: &model,
+            instructions: &instructions,
+            max_output: 32,
+        };
+        let mut framed = vec![1];
+        for field in [&9_u64.to_le_bytes()[..], b"model-1", b"a prompt"] {
+            framed.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            framed.extend_from_slice(field);
+        }
+        let correlation = CorrelationId::mint(Timestamp::from_millis(1), 1).unwrap();
+        let answer = InMemoryModelAccess::new(9)
+            .call(correlation, &request)
+            .unwrap();
+        assert_eq!(answer.output, blake3::hash(&framed).as_bytes());
+    }
+
+    #[test]
+    fn submit_and_call_keep_separate_histories() {
+        let model = ModelVersion::new("model-1").unwrap();
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let request = ModelRequest {
+            prompt: b"request",
+            breakpoints: &[],
+            model: &model,
+            instructions: &instructions,
+            max_output: 8,
+        };
+        let [submitted, called] =
+            [1, 2].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
+        let stand_in = InMemoryModelAccess::default();
+        assert_eq!(stand_in.submit(submitted, b"request"), Ok(Submitted::New));
+        assert!(stand_in.call(submitted, &request).is_ok());
+        assert!(stand_in.call(called, &request).is_ok());
+        assert_eq!(stand_in.submit(called, b"request"), Ok(Submitted::New));
     }
 }

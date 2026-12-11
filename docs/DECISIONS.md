@@ -834,10 +834,9 @@ one submit method.
 4. The classes (`ModelFault`), the recoveries (`ModelRecovery`) and the stop reasons (`StopReason`) are closed
    enums with no `#[non_exhaustive]`. Each class has one recovery, one charge and one fixed name, each a total
    function of the core with no wildcard arm, which `#[deny(clippy::wildcard_enum_match_arm,
-   clippy::match_wildcard_for_single_variants)]` keeps so: `Throttled` (`throttled`) and `Overloaded`
-   (`overloaded`) back off, `TooLong` (`too-long`) compacts, `Server` (`server`) and `Unknown` (`unknown`)
-   retry, and `Invalid` (`invalid`) and `Unauthorized` (`unauthorized`) stop. `charge(hold)` is the hold for
-   `Server` and `Unknown` and zero for the rest, so a later unit passes its result to the settle. A refused
+   clippy::match_wildcard_for_single_variants)]` keeps so; a unit table pins the seven rows. `charge(hold)`
+   is the hold for `Server` and `Unknown` and zero for the rest, so a later unit passes its result to the
+   settle. A refused
    answer is no class: it is an answer with `StopReason::Refused`, and it charges its cost as every answer
    does. An adapter that cannot show that a failed request went unbilled reports `Server` or `Unknown`.
 5. `InMemoryModelAccess` is a seeded stand-in and stays the port's one in-memory adapter. `new(seed)` beside
