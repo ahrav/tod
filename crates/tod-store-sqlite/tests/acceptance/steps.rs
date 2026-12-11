@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -496,10 +497,12 @@ fn pass_dir(case: &Path, site: u8) -> PathBuf {
 }
 
 /// The step child's connection to the pass's store at `dir`, beneath the case directory that `child_dir` resolved.
-/// The child reads `dir` with `symlink_metadata`, creates the store where `dir` is absent, accepts a real
-/// directory, opens `store.db` read-write without the create flag and with the no-follow flag, and reports
-/// `REFUSED` and panics where `dir` stands as a symbolic link or another non-directory or `store.db` as a
-/// symbolic link. `SqliteStore::create` makes the directory and the file by calls that fail where the name exists.
+/// The child reads `dir` with `symlink_metadata`: it creates the store where `dir` is absent, accepts a real
+/// directory and refuses any other kind. It reads `store.db`, and the log and the index where they exist, the same
+/// way and accepts a regular file with one link alone. It opens `store.db` read-write without the create flag and
+/// with the no-follow flag. A refusal reports `REFUSED` and panics. `SqliteStore::create` makes the directory and
+/// the file by calls that fail where the name exists. The checks and the open are separate calls by name, so they
+/// hold for a tree that no other writer changes while the child runs.
 fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
     let refuse = |path: &Path, found: &dyn std::fmt::Debug| -> ! {
         harness::report(harness::REFUSED);
@@ -516,6 +519,14 @@ fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let file = dir.join(FILE_NAME);
+    for name in [FILE_NAME, "store.db-wal", "store.db-shm"] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Ok(found) if found.is_file() && found.nlink() == 1 => {}
+            found => refuse(&path, &found),
+        }
+    }
     match Connection::open_with_flags(&file, flags) {
         Ok(connection) => connection,
         Err(rusqlite::Error::SqliteFailure(error, _))

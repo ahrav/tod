@@ -3209,17 +3209,25 @@ review rounds). The case `acceptance::children::refuse_a_case_directory_outside_
 child and the commit child with a directory beside the root, a link beneath the root to it, and the root, and
 requires the refusal, the test harness's failure status and an empty directory beside the root.
 
-The step child also follows no link at its pass entry or at the store's file (finding C8 of the closing round,
-taken by the lead after the decision panel's ruling on its decline). It reads the pass entry `site-N` with
-`symlink_metadata`, creates the store only where the entry is absent, by `SqliteStore::create`, whose directory
-and file creates fail where the name exists, accepts a real directory, and refuses anything else. It opens
-`store.db` read-write with the no-mutex and no-follow flags and without the create flag, and refuses a file that
-stands as a link. A refusal reports the same line and panics. The reason: a link planted beneath an ordinary
-case directory would otherwise send the child's writes to a directory or a file outside it. The cases
-`acceptance::children::refuse_a_link_at_the_pass_entry` and
-`acceptance::children::refuse_a_link_at_the_store_file` plant a link at `site-1` to a directory outside the case directory and a link at `site-1/store.db` to a file
-outside it, and require the refusal, the failure status, an outside directory that gains no file and an outside
-file that keeps its bytes.
+The step child also checks its pass entry and its store's files before it opens the store (finding C8 of the
+closing round, taken by the lead after the decision panel's ruling on its decline, and findings C5, C2, C1 and C3
+of the delta round over the merge of the base, taken by the lead's answer to request `37-delta6-open-findings`).
+It reads the pass entry `site-N` with `symlink_metadata`: it creates the store where the entry is absent, by
+`SqliteStore::create`, whose directory and file creates fail where the name exists, accepts a real directory, and
+refuses any other kind. It then reads `store.db`, and the log `store.db-wal` and the index `store.db-shm` where
+they exist, the same way, and accepts a regular file with one link alone: a symbolic link of any target, one that
+names itself among them, a file with a second hard link and any other kind are refused. It opens `store.db`
+read-write with the no-mutex and no-follow flags and without the create flag, and refuses a file the engine finds
+to be a link. A refusal reports the same line and panics. The reason: a symbolic link or a hard link planted beneath
+an ordinary case directory would otherwise send the child's writes to a store outside it, and a link the engine
+cannot resolve would end the child without the refusal line. The limit that stays: the checks and the open are
+separate calls by name, so they hold for a tree that no other writer changes while the child runs. The cases
+`acceptance::children::refuse_a_link_at_the_pass_entry` and `acceptance::children::refuse_a_link_at_the_store_file`
+plant a symbolic link at `site-1` to a closed, valid store outside the case directory and at `site-1/store.db` to
+that store's file, `acceptance::children::refuse_a_hard_link_at_the_store_file` plants a hard link at
+`site-1/store.db` to such a file, and `acceptance::children::refuse_a_store_file_that_links_to_itself` plants a
+`store.db` that links to itself. Each requires the refusal and the failure status, and the first three require the
+outside store's file names and bytes unchanged.
 
 ## Measures
 
