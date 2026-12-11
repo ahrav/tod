@@ -15,8 +15,11 @@ mod scratch;
 
 use scratch::Scratch;
 
+/// The unit tests' scratch base, found at compile time.
+const SCRATCH_BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
+
 fn fresh(name: &str) -> Scratch {
-    let base = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"));
+    let base = PathBuf::from(SCRATCH_BASE);
     fs::create_dir_all(&base).expect("make the scratch base");
     Scratch::new(&base, name, None)
 }
@@ -1263,8 +1266,30 @@ fn a_released_close_copies_no_frame_and_removes_only_an_idle_log() {
     dir.finish();
 }
 
-/// A child run of this test binary finds a compartment's file in `PEER` and tries the writer's lock on it.
-const PEER: &str = "TOD_BLOB_FS_PEER";
+/// A child run of this test binary takes its role and a compartment's file as one positional argument,
+/// `PEER` and then the path, and tries the writer's lock on that file. Under `--exact` the argument matches
+/// no test name, so the child runs the lock case alone.
+const PEER: &str = "tod-blob-fs-lock-peer=";
+
+/// `peer_path` returns the file a peer run names in its arguments, or none in a run of its own. The path
+/// must resolve beneath the unit tests' scratch base before the engine opens it.
+fn peer_path() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let argument =
+        std::env::args_os().find(|argument| argument.as_bytes().starts_with(PEER.as_bytes()))?;
+    let path = Path::new(std::ffi::OsStr::from_bytes(
+        &argument.as_bytes()[PEER.len()..],
+    ));
+    let base = fs::canonicalize(SCRATCH_BASE).expect("resolve the scratch base");
+    let resolved = fs::canonicalize(path).expect("resolve the peer's file");
+    assert!(
+        resolved.starts_with(&base) && resolved != base,
+        "the peer's file {} lies outside the scratch base {}",
+        resolved.display(),
+        base.display()
+    );
+    Some(resolved)
+}
 
 /// The repair of an engine file's mode runs while a second handle of the same process holds the writer's
 /// lock through the compartment's index. The call takes the metadata of the index from when it stood empty,
@@ -1279,7 +1304,7 @@ fn the_repair_of_a_mode_keeps_the_locks_a_handle_holds_on_the_index() {
 
     use crate::file::{owner_only, sidecar};
     const CASE: &str = "tests::the_repair_of_a_mode_keeps_the_locks_a_handle_holds_on_the_index";
-    if let Some(path) = std::env::var_os(PEER) {
+    if let Some(path) = peer_path() {
         let peer = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .expect("open the file as a peer");
         peer.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
@@ -1340,9 +1365,11 @@ fn the_repair_of_a_mode_keeps_the_locks_a_handle_holds_on_the_index() {
         Ok(()),
         "an index at 0600 with bytes passes"
     );
+    let mut tagged = std::ffi::OsString::from(PEER);
+    tagged.push(&path);
     let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
         .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
-        .env(PEER, &path)
+        .arg(tagged)
         .output()
         .expect("run the peer");
     let said = String::from_utf8_lossy(&output.stdout);
