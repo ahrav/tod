@@ -5,7 +5,8 @@
 //!
 //! A bundle's form 1 is its stored bytes: the tag 1 as a `postcard` varint, then the `postcard` encoding of the
 //! build, the seed, the invariant and the artifacts, in that order, with no framing between them. The key stays
-//! outside the bytes: it is the producer's delivery key, so one bundle under two keys is one blob.
+//! outside the bytes: it is the producer's delivery key, so `encode` gives one bundle under two keys the same
+//! bytes, and the blob store, which keys bytes by compartment and hash, holds them as one blob in a compartment.
 //! `docs/DECISIONS.md` records the form under "Ports".
 
 use std::collections::BTreeMap;
@@ -46,8 +47,8 @@ pub enum BundleError {
     Truncated,
     /// The tag `found` is no form version `decode` reads: 0, or 2 or more.
     Version { found: u64 },
-    /// The build or the invariant is empty, or a field's bytes break the wire format: text outside UTF-8, a
-    /// varint longer than its type, or a locator its type refuses.
+    /// The build or the invariant is empty, or the tag's or a field's bytes break the wire format: text outside
+    /// UTF-8, a varint longer than its type, or a locator its type refuses.
     Malformed,
     /// `decode` read the last field and bytes remain after it.
     TrailingBytes,
@@ -59,7 +60,7 @@ impl fmt::Display for BundleError {
             Self::Key(reason) => write!(f, "the bundle's key is no delivery key: {reason}"),
             Self::TooLong => f.write_str("a field of the bundle is longer than its bound"),
             Self::Truncated => f.write_str("the bytes end inside the bundle"),
-            Self::Version { found } => write!(f, "the bundle's form version {found} is not 1"),
+            Self::Version { found } => write!(f, "the bundle's form version {found} is not {FORM}"),
             Self::Malformed => {
                 f.write_str("a field of the bundle is empty or breaks the wire format")
             }
@@ -82,15 +83,20 @@ fn take<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, &[u8]), BundleError> {
     postcard::take_from_bytes(bytes).map_err(from_postcard)
 }
 
+/// Checks a text's length in bytes: `Malformed` for 0, `TooLong` past `max`.
+fn check_len(len: u64, max: usize) -> Result<(), BundleError> {
+    match len {
+        0 => Err(BundleError::Malformed),
+        len if len > max as u64 => Err(BundleError::TooLong),
+        _ => Ok(()),
+    }
+}
+
 /// The text at the start of `bytes`, of 1 to `max` bytes, and the bytes after it. The length is bounded before
 /// the text's bytes are read, so a length past `max` is `TooLong` whatever follows it.
 fn text(bytes: &[u8], max: usize) -> Result<(String, &[u8]), BundleError> {
     let (len, rest) = take::<u64>(bytes)?;
-    match len {
-        0 => return Err(BundleError::Malformed),
-        len if len > max as u64 => return Err(BundleError::TooLong),
-        _ => {}
-    }
+    check_len(len, max)?;
     let (text, rest) = rest
         .split_at_checked(len as usize)
         .ok_or(BundleError::Truncated)?;
@@ -98,12 +104,19 @@ fn text(bytes: &[u8], max: usize) -> Result<(String, &[u8]), BundleError> {
     Ok((text.to_owned(), rest))
 }
 
-fn check_text(text: &str, max: usize) -> Result<(), BundleError> {
-    match text.len() {
-        0 => Err(BundleError::Malformed),
-        len if len > max => Err(BundleError::TooLong),
-        _ => Ok(()),
+/// The locator at the start of `bytes`, and the bytes after it: `Truncated` when its bytes are not all present,
+/// then `Malformed` for a length past `Locator::MAX_LEN` before its bytes are read as text, for text outside
+/// UTF-8 and for a text `Locator` refuses.
+fn locator(bytes: &[u8]) -> Result<(Locator, &[u8]), BundleError> {
+    let (len, rest) = take::<u64>(bytes)?;
+    let len = usize::try_from(len).map_err(|_| BundleError::Truncated)?;
+    let (text, rest) = rest.split_at_checked(len).ok_or(BundleError::Truncated)?;
+    if len > Locator::MAX_LEN {
+        return Err(BundleError::Malformed);
     }
+    let text = std::str::from_utf8(text).map_err(|_| BundleError::Malformed)?;
+    let locator = Locator::new(text).map_err(|_| BundleError::Malformed)?;
+    Ok((locator, rest))
 }
 
 /// The key of a failure bundle.
@@ -153,8 +166,8 @@ impl FailureBundle {
     /// Refuses, in field order, an empty build or invariant with `Malformed`, and a build or invariant past its
     /// bound or more than `MAX_ARTIFACTS` artifacts with `TooLong`.
     pub fn encode(&self) -> Result<Vec<u8>, BundleError> {
-        check_text(&self.build, MAX_BUILD_LEN)?;
-        check_text(&self.invariant, MAX_INVARIANT_LEN)?;
+        check_len(self.build.len() as u64, MAX_BUILD_LEN)?;
+        check_len(self.invariant.len() as u64, MAX_INVARIANT_LEN)?;
         if self.artifacts.len() > MAX_ARTIFACTS {
             return Err(BundleError::TooLong);
         }
@@ -171,8 +184,17 @@ impl FailureBundle {
     /// The bundle under `key` whose form 1 bytes are `bytes`. Reads the tag as a varint into a `u64`, then each
     /// field in order with its bound, and checks for a trailing byte last; of two defects the earlier in that
     /// order is reported. The build's and the invariant's length and the artifact count are bounded before
-    /// the bytes they count are read. Accepts a varint that carries a needless byte: the bytes are not compared with their re-encoding.
-    /// `key` is taken as given; `arrival` checks it as a `DeliveryKey`.
+    /// the bytes they count are read. Accepts a varint that carries a needless byte: the bytes are not compared
+    /// with their re-encoding. `key` is taken as given; `arrival` checks it as a `DeliveryKey`.
+    ///
+    /// # Errors
+    ///
+    /// In read order: `Truncated` for bytes that end inside the tag, `Malformed` for a tag varint longer than a
+    /// `u64`, and `Version` for a tag other than 1. Then, field by field: `Truncated` for bytes that end inside
+    /// the field; `Malformed` for an empty build or invariant, text outside UTF-8, a varint longer than its type
+    /// or a locator its type refuses; and `TooLong` for a build's or invariant's length or an artifact count
+    /// past its bound, judged before the bytes it counts. Last, `TrailingBytes` for bytes after the last field.
+    /// `decode` never returns `Key`.
     pub fn decode(key: BundleKey, bytes: &[u8]) -> Result<Self, BundleError> {
         let (found, rest) = take::<u64>(bytes)?;
         if found != FORM {
@@ -185,9 +207,9 @@ impl FailureBundle {
         if count > MAX_ARTIFACTS as u64 {
             return Err(BundleError::TooLong);
         }
-        let mut artifacts = Vec::new();
+        let mut artifacts = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let (artifact, after) = take::<Locator>(rest)?;
+            let (artifact, after) = locator(rest)?;
             artifacts.push(artifact);
             rest = after;
         }
@@ -308,6 +330,25 @@ mod tests {
     }
 
     #[test]
+    fn the_artifacts_keep_their_order() {
+        // Two artifacts out of sorted order: a writer or reader that sorts or reverses them changes the bytes.
+        let bytes = [
+            0x01, 0x01, 0x62, 0x01, 0x01, 0x69, 0x02, 0x01, 0x7a, 0x03, 0x61, 0x2f, 0x62,
+        ];
+        let ordered = bundle("k", "b", 1, "i", &["z", "a/b"]);
+        assert_eq!(ordered.encode(), Ok(bytes.to_vec()));
+        assert_eq!(decode(&bytes), Ok(ordered));
+    }
+
+    #[test]
+    fn the_bounds_are_the_working_figures() {
+        assert_eq!(
+            (MAX_BUILD_LEN, MAX_INVARIANT_LEN, MAX_ARTIFACTS),
+            (256, 256, 64)
+        );
+    }
+
+    #[test]
     fn the_arrival_carries_the_key_the_kind_and_the_encoding_alone() {
         assert_eq!(FAILURE_BUNDLE_KIND, "failure-bundle");
         let arrival = bundle("run-9/bundle", "build-7", 300, "i2", &["a/b"])
@@ -376,7 +417,14 @@ mod tests {
             &"i".repeat(MAX_INVARIANT_LEN),
             vec![a(); MAX_ARTIFACTS],
         );
-        assert!(decode(&at_bounds).is_ok());
+        let at_bounds_bundle = bundle(
+            "k",
+            &"b".repeat(MAX_BUILD_LEN),
+            1,
+            &"i".repeat(MAX_INVARIANT_LEN),
+            &vec!["a"; MAX_ARTIFACTS],
+        );
+        assert_eq!(decode(&at_bounds), Ok(at_bounds_bundle));
     }
 
     #[test]
@@ -420,9 +468,9 @@ mod tests {
         assert_eq!(decode(&[0x80]), Err(BundleError::Truncated));
     }
 
-    /// `decode` answers every byte string of a fixed stream of 4,096: the two vectors with one byte changed, cut
-    /// or added, and random bytes after the tag 1. Each string that decodes encodes back to a bundle that
-    /// decodes equal.
+    /// `decode` answers every byte string of a fixed stream of 4,096: either vector with one byte changed or one
+    /// byte inserted, and random bytes after the tag 1. Each string that decodes encodes back to bytes that
+    /// decode to an equal bundle. Cuts stand in `every_proper_prefix_is_truncated`.
     #[test]
     fn decode_answers_arbitrary_bytes() {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -434,11 +482,16 @@ mod tests {
         };
         let mut decoded = 0;
         for nth in 0..4096 {
-            let mut bytes = [&FIRST[..], &SECOND[..]][nth % 2].to_vec();
-            let at = (next() % bytes.len() as u64) as usize;
-            match nth % 4 {
-                0 | 1 => bytes[at] = next() as u8,
-                2 => bytes.truncate(at),
+            let mut bytes = [&FIRST[..], &SECOND[..]][(next() % 2) as usize].to_vec();
+            match nth % 3 {
+                0 => {
+                    let at = (next() % bytes.len() as u64) as usize;
+                    bytes[at] = next() as u8;
+                }
+                1 => {
+                    let at = (next() % (bytes.len() as u64 + 1)) as usize;
+                    bytes.insert(at, next() as u8);
+                }
                 _ => {
                     let len = (next() % 65) as usize;
                     bytes = [0x01]
@@ -475,6 +528,24 @@ mod tests {
     }
 
     #[test]
+    fn a_body_varint_with_a_needless_byte_still_decodes() {
+        // One varint of the second vector padded at a time: the build's length, the seed, the invariant's
+        // length, the artifact count and the locator's length.
+        let padded = [
+            (1, &[0x87, 0x00][..]),
+            (9, &[0xac, 0x82, 0x00][..]),
+            (11, &[0x82, 0x00][..]),
+            (14, &[0x81, 0x00][..]),
+            (15, &[0x83, 0x00][..]),
+        ];
+        for (at, varint) in padded {
+            let width = if at == 9 { 2 } else { 1 };
+            let bytes = [&SECOND[..at], varint, &SECOND[at + width..]].concat();
+            assert_eq!(decode(&bytes), Ok(second()), "{bytes:02x?}");
+        }
+    }
+
+    #[test]
     fn a_refused_locator_and_text_outside_utf8_are_malformed() {
         let empty_locator = [&FIRST[..6], &[0x01, 0x00][..]].concat();
         assert_eq!(decode(&empty_locator), Err(BundleError::Malformed));
@@ -488,6 +559,14 @@ mod tests {
         assert_eq!(decode(&bad_invariant), Err(BundleError::Malformed));
         let bad_locator = [&FIRST[..6], &[0x01, 0x01, 0x80][..]].concat();
         assert_eq!(decode(&bad_locator), Err(BundleError::Malformed));
+        // A locator at its bound decodes; one past it is refused whole and `Truncated` when its bytes are cut.
+        let at_bound = "a".repeat(Locator::MAX_LEN);
+        let longest = bundle("k", "b", 1, "i", &[at_bound.as_str()]);
+        assert_eq!(decode(&longest.encode().unwrap()), Ok(longest));
+        let cut = &long_locator[..long_locator.len() - 1];
+        assert_eq!(decode(cut), Err(BundleError::Truncated));
+        let long_not_utf8 = [&long_locator[..9], &[0xff; Locator::MAX_LEN + 1][..]].concat();
+        assert_eq!(decode(&long_not_utf8), Err(BundleError::Malformed));
     }
 
     #[test]
@@ -525,6 +604,17 @@ mod tests {
         assert_eq!(decode(&many_then_cut), Err(BundleError::TooLong));
         let bad = bundle("", "", 1, "i", &[]);
         assert_eq!(bad.arrival(), Err(BundleError::Key(TextError::Empty)));
+        // `encode` refuses in field order: build before invariant, invariant before the artifact count.
+        let long = "x".repeat(MAX_BUILD_LEN + 1);
+        let many = vec!["a"; MAX_ARTIFACTS + 1];
+        let rows = [
+            (bundle("k", "", 1, &long, &[]), BundleError::Malformed),
+            (bundle("k", &long, 1, "", &[]), BundleError::TooLong),
+            (bundle("k", "b", 1, "", &many), BundleError::Malformed),
+        ];
+        for (bundle, error) in rows {
+            assert_eq!(bundle.encode(), Err(error));
+        }
     }
 
     #[test]
@@ -538,6 +628,15 @@ mod tests {
             longest.arrival().map(|arrival| arrival.payload().to_vec()),
             Ok(FIRST.to_vec())
         );
+        // `encode` and `decode` take the key as given, a key `DeliveryKey` refuses included.
+        for key in [String::new(), "k".repeat(DeliveryKey::MAX_LEN + 1)] {
+            let refused = bundle(&key, "b", 1, "i", &[]);
+            assert_eq!(refused.encode(), Ok(FIRST.to_vec()));
+            assert_eq!(
+                FailureBundle::decode(BundleKey::new(&key), &FIRST),
+                Ok(refused)
+            );
+        }
     }
 
     #[test]
