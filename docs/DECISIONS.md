@@ -2729,8 +2729,9 @@ file-length checks, the adoption of a caller's connection) wait for their eviden
 for every other engine or filesystem failure, the engine's "not a database", a file without a base row and a
 base that `create` cannot write (one below 2^20 or no multiple of it) among them. `create` syncs the empty
 file, switches to the write-ahead log, syncs the directory and the directory's parent, commits the layout and
-then syncs the directory once more for the entries the layout's transaction made, so every spool that `open`
-accepts stands on synced directory entries; the sync of the parent is a step of `create` and no rule of the
+then syncs the directory once more for the entries the layout's transaction made, so the spool's directory and
+its file stand on synced directory entries before `open` can accept the spool; the sync of the parent is a step
+of `create` and no rule of the
 file. The directory's first sync also covers the engine's unlink of the rollback journal that the switch to
 the write-ahead log used. One private constructor ends both `create` and `open`; it keeps the connection's
 busy timeout and hooks, so the unit tests reach a short timeout, a commit count and a refused commit through

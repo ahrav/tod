@@ -176,7 +176,8 @@ impl IntakeSpool {
     /// # Errors
     ///
     /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, or `Layout` for the corresponding validation
-    /// errors. For other failures, `Failed` identifies the step.
+    /// errors. For other failures, `Failed` identifies the step. The mode checks resolve entries by name, so the
+    /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime.
     pub fn open(dir: &Path) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => OpenError::NoSpoolFile,
@@ -440,8 +441,10 @@ impl Intake for IntakeSpool {
 /// core's constructors.
 fn stored(row: &Row<'_>) -> rusqlite::Result<(i64, Option<Arrival>)> {
     let text = |at| {
-        row.get::<_, Vec<u8>>(at)
-            .map(|bytes| String::from_utf8(bytes).ok())
+        row.get_ref(at)?
+            .as_blob()
+            .map(|bytes| std::str::from_utf8(bytes).ok())
+            .map_err(rusqlite::Error::from)
     };
     let (key, kind) = (text(1)?, text(2)?);
     let (subjects, payload) = (row.get_ref(3)?.as_blob()?, row.get_ref(4)?.as_blob()?);
@@ -451,8 +454,8 @@ fn stored(row: &Row<'_>) -> rusqlite::Result<(i64, Option<Arrival>)> {
         if payload.len() > MAX_BODY_LEN || subjects.len() > MAX_SUBJECTS * 16 {
             return None;
         }
-        let key = DeliveryKey::new(&key?).ok()?;
-        let kind = EventKind::new(&kind?).ok()?;
+        let key = DeliveryKey::new(key?).ok()?;
+        let kind = EventKind::new(kind?).ok()?;
         let subjects = subjects
             .chunks(16)
             .map(|bytes| match Key::from_bytes(RecordKind::Subject, bytes) {
