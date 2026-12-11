@@ -1049,11 +1049,8 @@ fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
 }
 
 fn writes(actions: &[String]) -> Vec<&String> {
-    let settings = [
-        "\"synchronous\"",
-        "\"read_uncommitted\"",
-        "\"count_changes\"",
-    ];
+    let settings = ["\"synchronous\"", "\"read_uncommitted\""];
+    let counts_off = "Pragma { pragma_name: \"count_changes\", pragma_value: Some(\"0\") }";
     let reads = [
         "\"application_id\"",
         "\"user_version\"",
@@ -1063,6 +1060,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
         "\"schema_version\"",
         "\"page_size\"",
         "\"page_count\"",
+        "\"count_changes\"",
     ];
     actions
         .iter()
@@ -1075,6 +1073,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
             .any(|write| action.starts_with(write))
                 || (action.starts_with("Pragma")
                     && !settings.iter().any(|name| action.contains(name))
+                    && action.as_str() != counts_off
                     && !action.contains("\"writable_schema\", pragma_value: Some(\"RESET\")")
                     && !(action.contains("pragma_value: None")
                         && reads.iter().any(|name| action.contains(name))))
