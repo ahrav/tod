@@ -241,6 +241,11 @@ dependencies = [
 [[package]]
 name = "tod-sim"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tod-core",
+ "tod-kernel",
+]
 
 [[package]]
 name = "unicode-ident"

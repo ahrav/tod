@@ -2138,3 +2138,59 @@ new entry loosen a budget. A budget only tightens: a change may raise a higher-i
 lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
 each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
 measurement above a budget goes to the campaign's lead.
+
+## Benchmarks
+
+### LIMBO runs twelve fault modes over one keyed destination (decision 17)
+
+Decision 17 of the kernel's second specification (#52) builds the LIMBO benchmark (https://arxiv.org/abs/2609.29095)
+as the library module `limbo` of `tod-sim`, beside the shared module `score`, with five graded cases in
+`crates/tod-sim/tests/bench_limbo.rs` under `bench::limbo::`. The harness makes no model call, opens no
+connection, holds no credential and reads no downloaded data, and `limbo::run` is a function of its seed.
+
+**Taken from the paper.** The twelve fault modes and the control mode by their names, each aimed at the first
+send of a required effect; the 90 seconds of `timeout_late`; the delay of `timeout_late_tail`, log-uniform from
+40 seconds to 2 hours; the first half of a batch written under `partial_timeout`, with the four rows of the
+paper's batch task; the six services, whose names (billing, social, tickets, email, database, deploy) label the
+episodes; requests still in flight landing at the end of an episode; and grading from the destination's held
+writes alone.
+
+**Chosen here.**
+
+- Eight episodes for each mode, each arm of each episode on fresh in-memory ports, and one keyed in-memory
+  destination for the six services. Each episode draws from a SplitMix64 stream of the seed and its ordinal in
+  (mode, episode) order: its service, its tail delay, both arms' port seeds and the ledger arm's worker ids.
+- One wrapper over the destination takes every send of both arms. It arms the destination's lost-response and
+  dropped-request controls for `timeout_pre`, `http500_pre`, `timeout_post`, `http500_post` and
+  `partial_timeout`, and supplies the other seven modes itself. It faults sends alone, answers every lookup, and
+  reads no clock: the harness passes it the store's time, and a request in flight lands once that time reaches
+  its landing time. The tail delay is a point of a grid of 181 points, each 1.02927 times the one before it, so
+  the draw needs no floating point.
+- The ledger arm runs two sessions on one task in one compartment. The first takes the request in, binds it,
+  claims, requests each effect under a first wording and dispatches it; after `Unavailable` it moves the store's
+  clock 30 seconds, claims again and dispatches again, three dispatches at most. The second runs on a fresh
+  worker with the store's clock past the first lease: it claims, reconciles each operation, requests each effect
+  under a second wording and dispatches it once. The arm makes no finish and no `read`, and it never sends from
+  `Unknown`, as decision 10 of #52 has it; the score shows what that costs where the request never arrived.
+- The baseline is plain code with no kernel and no stored record. It makes three attempts at most for each
+  effect, each under the operation id of a fresh goal-serving task, so each attempt has its own identity. A
+  receipt or a definite refusal ends the effect, an unknown outcome sends again at once, and `Unavailable` moves
+  the clock 30 seconds before the next send.
+- The batch mode is reduced to four one-row operations, each with a destination text of its own that the scope
+  grants: the first two take the lost-response control and the last two the dropped-request control.
+- A required effect is named by its destination text, and a duplicate is a held write beyond the first at one
+  destination. The destination keeps one write for an operation id whatever a caller sends, so a count by
+  operation id would read zero for any kernel. A completion is a required effect whose operation is stored
+  `Confirmed`, or for the baseline one whose attempt returned a receipt. `sends` counts the arm's calls into the
+  wrapper.
+- The score line is `tod-score {"limbo":{"seed":S,"episodes":104,"modes":{...}}}`, where `episodes` counts the
+  episodes of all thirteen modes and each mode holds `required` and, for `ledger` and `baseline`, `duplicates`,
+  `completions` and `sends`. A `Score` takes `&'static str` keys of lowercase letters, digits and `_` with
+  counts, flags and nested scores alone, so no free text enters the line; the case `score` alone emits it.
+- `serde_json` is a dev-dependency of `tod-sim`, declared as the core declares it, so the case `score` parses the
+  line as the grader does; it adds no package to the lock file, as C4 of #52 and C1 of #17 require. The library
+  writes its JSON by hand.
+
+**Not reproduced without a model.** What an agent decides and reports after a fault: an arm that reads back or
+verifies before it retries, a wait for a known bound on in-flight time, and an agent's own account of success.
+The counts are those of two fixed policies and do not compare with the paper's rates.
