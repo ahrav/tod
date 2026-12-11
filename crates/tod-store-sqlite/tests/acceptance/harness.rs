@@ -2,6 +2,7 @@
 //! standard output, a pipe the parent owns, and blocks by reading its standard input to the end, so it dies with
 //! its parent. Every wait of the parent has a fixed deadline.
 
+use std::cell::RefCell;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -157,6 +158,8 @@ pub struct Child {
     process: Process,
     lines: Receiver<String>,
     reader: Option<JoinHandle<()>>,
+    /// The last line `line_by` returned; a timeout's message names it.
+    last: RefCell<Option<String>>,
 }
 
 impl Child {
@@ -186,15 +189,35 @@ impl Child {
             process,
             lines,
             reader: Some(reader),
+            last: RefCell::new(None),
         }
     }
 
     /// A timeout, or a child that ends first, fails the case and names `site`.
     pub fn line(&self, site: &str) -> String {
-        match self.lines.recv_timeout(DEADLINE) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => panic!("the child reached no line by {site} in time"),
-            Err(RecvTimeoutError::Disconnected) => panic!("the child ended before {site}"),
+        self.line_by(site, Instant::now() + DEADLINE)
+    }
+
+    /// `line_by` waits for the next line for the time left until `end`. An expired `end`, a timeout, or a
+    /// disconnected `lines` channel with no buffered line panics with `site` and the last line `line_by` returned.
+    pub fn line_by(&self, site: &str, end: Instant) -> String {
+        let left = end
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero());
+        let last = || self.last.borrow().clone();
+        match left.map(|left| self.lines.recv_timeout(left)) {
+            Some(Ok(line)) => {
+                self.last.replace(Some(line.clone()));
+                line
+            }
+            None | Some(Err(RecvTimeoutError::Timeout)) => panic!(
+                "the child reached no line by {site} in time; the last line heard was {:?}",
+                last()
+            ),
+            Some(Err(RecvTimeoutError::Disconnected)) => panic!(
+                "the child ended before {site}; the last line heard was {:?}",
+                last()
+            ),
         }
     }
 

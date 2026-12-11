@@ -546,5 +546,13 @@ mod acceptance {
             case.remove();
             outside.remove();
         }
+
+        /// The step child's site wait is given one second while its child repeats an accepted reading line and commentlint: allow(JUDGE)
+        /// reports no site. The wait ends by its timeout within twenty seconds, and its message names the site and commentlint: allow(JUDGE)
+        /// the last line heard. commentlint: allow(JUDGE)
+        #[test]
+        fn end_a_site_wait_that_hears_no_site() {
+            crate::steps::repeats();
+        }
     }
 }

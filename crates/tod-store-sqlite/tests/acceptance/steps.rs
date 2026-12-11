@@ -8,6 +8,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 use tod_core::port_error::PortErrorKind;
@@ -612,11 +613,12 @@ struct Heard {
 
 impl Heard {
     /// Reads lines until the site, checking each acknowledgement and refusal on the way, and returns 1 for the
-    /// site reached.
-    fn until_site(&mut self, child: &Child, site: u8, planned: usize) -> usize {
+    /// site reached. `within` bounds the whole wait for the site.
+    fn until_site(&mut self, child: &Child, site: u8, planned: usize, within: Duration) -> usize {
         let name = format!("site {site} of step {planned}");
+        let end = Instant::now() + within;
         loop {
-            let line = child.line(&name);
+            let line = child.line_by(&name, end);
             let words: Vec<&str> = line.split(' ').collect();
             match words[..] {
                 ["reading", step, millis] => {
@@ -700,7 +702,7 @@ pub fn case() {
         let mut heard = Heard::default();
         for planned in 1..=steps {
             let child = Child::spawn(TEST, &format!("step {site} {planned}"), seed, &case);
-            reached += heard.until_site(&child, site, planned);
+            reached += heard.until_site(&child, site, planned, harness::DEADLINE);
             let name = format!("site {site} of step {planned}");
             killed += child.kill(&name);
             let acked = heard.acked.expect("commit 0 is acknowledged");
@@ -737,6 +739,43 @@ pub fn case() {
     stored_rows(&pass_dir(&case, 3), &plan, steps);
     raised_form_level(&pass_dir(&case, 3), &plan);
     newer_tag(&pass_dir(&case, 2), &plan);
+    scratch.remove();
+}
+
+pub const REPEATS: &str = "acceptance::children::end_a_site_wait_that_hears_no_site";
+
+/// Repeated `reading 1 0` lines leave the `until_site` end instant unchanged.
+pub fn repeats() {
+    if harness::role().is_some() {
+        loop {
+            harness::report("reading 1 0");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let seed = harness::seed();
+    let scratch = harness::case_dir("repeats", seed);
+    let child = Child::spawn(REPEATS, "repeat a reading", seed, scratch.path());
+    assert_eq!(child.line("the first line"), "reading 1 0");
+    let within = Duration::from_secs(1);
+    let wait = std::thread::spawn(move || Heard::default().until_site(&child, 1, 1, within));
+    let bound = 20 * within;
+    let end = Instant::now() + bound;
+    while !wait.is_finished() {
+        assert!(
+            Instant::now() < end,
+            "the site wait ends within {bound:?} while the child repeats a reading"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let payload = wait.join().expect_err("the site wait fails");
+    let message = payload
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(
+        message.contains("no line by site 1 of step 1 in time")
+            && message.contains("the last line heard was Some(\"reading 1 0\")"),
+        "the timeout names the site and the last line heard: {message}"
+    );
     scratch.remove();
 }
 
