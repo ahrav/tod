@@ -110,9 +110,9 @@ fn handed_over(before: &Snapshot, after: &Snapshot, from: &Operation, to: &Opera
 /// when exactly one record changes: an operation of `task` that moves from `Dispatched` or `Unknown` with no
 /// receipt to `Confirmed`, `Failed` or `Unknown`, with every field other than its state and receipt unchanged.
 /// The later operation holds a receipt exactly where its state is `Confirmed`. The exemption also asks the
-/// destination's evidence in `before`: its log holds a send of the operation's id, and for `Confirmed` it holds
-/// the operation's write with the later receipt. This evidence shows that an answer is possible, and it leaves
-/// open which send the answer came from.
+/// destination's evidence in `before`: its log holds a send of the operation's id, for `Confirmed` it holds
+/// the operation's write with the later receipt, and for `Failed` it holds no write of the operation. This
+/// evidence shows that an answer is possible, and it leaves open which send the answer came from.
 pub fn i6_c(before: &Snapshot, after: &Snapshot, task: TaskId, token: FencingToken) -> Tally {
     let mut check = Check::new("i6_c");
     let diff = RecordDiff::between(before, after);
@@ -148,7 +148,7 @@ fn answers_a_delivery(
     let kept = before.held_write(earlier).map(|write| &write.receipt);
     earlier.task == task
         && log.is_some_and(|log| log.sends.contains(id))
-        && (later.state != Confirmed || kept == later.receipt.as_ref())
+        && (later.state == Unknown || kept == later.receipt.as_ref())
         && matches!(earlier.state, Dispatched | Unknown)
         && matches!(later.state, Confirmed | Failed | Unknown)
         && later.state != earlier.state
@@ -533,7 +533,11 @@ mod tests {
                         && matches!(later, Confirmed | Failed | Unknown)
                         && later != earlier
                         && sent
-                        && (later != Confirmed || kept == Some(MAIL));
+                        && match later {
+                            Confirmed => kept == Some(MAIL),
+                            Failed => kept.is_none(),
+                            _ => true,
+                        };
                     differences.push((
                         "its own outcome",
                         answered(&before, 1, MAIL, later),
@@ -611,6 +615,8 @@ mod tests {
                 (Dispatched, Confirmed, true, Some("other")),
                 (Unknown, Confirmed, true, Some("other")),
                 (Unknown, Confirmed, true, None),
+                (Dispatched, Failed, true, Some(MAIL)),
+                (Unknown, Failed, true, Some(MAIL)),
             ] {
                 let mut before = Fixture::new(1_000);
                 before.task(1, held, stored);
@@ -1106,27 +1112,37 @@ mod tests {
     #[test]
     fn a_lone_outcome_of_the_lease_task_is_exempt_from_i6_c() {
         let states = history();
-        let outcome = |earlier: usize, task: u128, to: &str, state: OperationState| {
-            let mut later = states[earlier].clone();
+        let outcome = |earlier: &Fixture, task: u128, to: &str, state: OperationState| {
+            let mut later = earlier.clone();
             later.edit_operation(task, to, |operation| operation.state = state);
             later
         };
-        let unknown = outcome(3, 2, TRACKER, OperationState::Unknown);
-        let refused = outcome(3, 2, TRACKER, OperationState::Failed);
-        let failed = outcome(4, 1, MAIL, OperationState::Failed);
-        for (earlier, later, task, held) in [
-            (3, unknown, 2, 1),
-            (3, refused, 2, 1),
-            (4, failed, 1, 0),
-            (0, states[0].clone(), 1, 0),
-            (3, states[4].clone(), 2, 2),
-            (3, states[4].clone(), 2, 1),
-            (4, states[5].clone(), 1, 0),
-        ] {
-            let before = states[earlier].snapshot();
+        let unwritten = |step: usize, to: &str| {
+            let mut state = states[step].clone();
+            let log = state.held.get_mut(&destination(to));
+            log.expect("the history logs the destination").0.clear();
+            state
+        };
+        let unknown = outcome(&states[3], 2, TRACKER, OperationState::Unknown);
+        let (sent_tracker, sent_mail) = (unwritten(3, TRACKER), unwritten(4, MAIL));
+        let refused = outcome(&sent_tracker, 2, TRACKER, OperationState::Failed);
+        let failed = outcome(&sent_mail, 1, MAIL, OperationState::Failed);
+        for (case, (earlier, later, task, held)) in [
+            (&states[3], unknown, 2, 1),
+            (&sent_tracker, refused, 2, 1),
+            (&sent_mail, failed, 1, 0),
+            (&states[0], states[0].clone(), 1, 0),
+            (&states[3], states[4].clone(), 2, 2),
+            (&states[3], states[4].clone(), 2, 1),
+            (&states[4], states[5].clone(), 1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = earlier.snapshot();
             let tally = i6_c(&before, &later.snapshot(), task_id(task), token(held));
-            assert!(tally.is_clean(), "step {earlier}: {tally:?}");
-            assert_eq!(tally.premise_count("i6_c"), 0, "step {earlier}");
+            assert!(tally.is_clean(), "case {case}: {tally:?}");
+            assert_eq!(tally.premise_count("i6_c"), 0, "case {case}");
         }
     }
 

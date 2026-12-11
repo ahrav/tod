@@ -2497,8 +2497,11 @@ judges the one it is given.
   answers an operation that already held a receipt, or puts the record again unchanged is judged like any
   other. Before the exemption is granted, the earlier snapshot's log of the operation's own destination holds a
   send of the operation's id, and for a `Confirmed` put a held write of that id with the put's receipt, as the
-  lead ruled on the fourth round's C7. A put that this evidence contradicts, such as a `Failed` put with no send
-  or a `Confirmed` put whose receipt differs from the held write's, is judged like any other difference. The
+  lead ruled on the fourth round's C7. For a `Failed` put the log holds no write of that id: a refusal leaves
+  nothing written, so a held write contradicts it (the delta round on pull request 92's head `21e7f7f`, C1). An
+  `Unknown` put stays exempt beside a held write, since a lost response leaves the write held. A put that this
+  evidence contradicts, such as a `Failed` put with no send or beside a held write, or a `Confirmed` put whose
+  receipt differs from the held write's, is judged like any other difference. The
   snapshots and the lease are the exemption's inputs (decision 7); the logs are cumulative, so the send and the
   write may come from any earlier call, and the evidence shows a possible outcome without naming the send that
   answered.
