@@ -801,9 +801,9 @@ mod acceptance {
                 ["open-a", "open-b", "open-c", "open-d", "open-e"].map(|tag| request(&lease, tag));
             open.sort();
             // `resting` gets the lowest open id to test that reconciliation reaches later rows even when `resting` remains `Unknown`.
-            let [resting, mut roles @ ..] = open;
+            let [resting, killed, mut roles @ ..] = open;
             world.stream.borrow_mut().shuffle(&mut roles);
-            let [killed, lost, peered, skipped] = roles;
+            let [lost, peered, skipped] = roles;
             let intended = request(&lease, "intended");
             let confirmed = request(&lease, "confirmed");
             let failed = request(&lease, "failed");
@@ -881,6 +881,8 @@ mod acceptance {
             }
             let mut looked = [resting, killed, lost, peered];
             looked.sort();
+            let rule = "an Unknown row, then the Dispatched row, lead the id order, so an order by state departs from it";
+            assert_eq!(looked[..2], [resting, killed], "{rule}");
             let rule =
                 "one lookup for each row of the task open at its read, in id order, and no send";
             assert_eq!(successor.destination.calls(), lookups(&looked), "{rule}");
