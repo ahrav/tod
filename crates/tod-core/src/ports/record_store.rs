@@ -34,13 +34,14 @@ pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
 /// [`index_entries`] decides which records each indexed read matches: exactly the records of its kind whose
 /// entries hold the wanted entry. A read's answer comes from
 /// one committed state that holds every commit completed, on any handle, before the read was called. The store
-/// checks a later transaction's guards against the state at commit time. A paged read returns
+/// checks a later transaction's guards against the state at commit time.
 /// [`RecordStore::pending_events_by_correlation`], [`RecordStore::open_waits_of_task`] and
 /// [`RecordStore::records_with`] return at most `limit` matching records in key order, starting strictly after
-/// the supplied key; [`RecordStore::records_due`] orders and continues by the pair of time and key. With `after` of
-/// `None` the read starts at the least matching key. A supplied `after` is an exclusive bound compared by key, so
-/// it may name a record that has left the read or a key that was never stored. A page shorter than its limit is
-/// the last one, and a caller asks for the next page by passing the last key it got as `after`.
+/// the supplied key. For these three reads `after` of `None` starts at the least matching key, a supplied `after`
+/// is an exclusive bound compared by key, so it may name a record that has left the read or a key that was never
+/// stored, and a caller asks for the next page by passing the last key it got as `after`.
+/// [`RecordStore::records_due`] uses the `(time, key)` pair for ordering and pagination. For
+/// all four reads a page shorter than its limit is the last one.
 pub trait RecordStore: Send + Sync {
     /// Readings of `now` on one handle form a nondecreasing sequence.
     fn now(&self) -> Result<Timestamp, PortError>;
@@ -94,8 +95,9 @@ pub trait RecordStore: Send + Sync {
     /// `limit` of them. The store reads no clock for the answer: `through` alone bounds the times. `after` is an
     /// exclusive bound that may name a pair that was never stored, and a page shorter than its limit is the last.
     /// A caller asks for the next page with the pair of the last record's [`DueIndex::time_of`] and its key. The
-    /// key's kind breaks ties only at the cursor's time: a key of a later kind passes every row at that time and
-    /// none at a later time.
+    /// key's kind breaks ties only at the cursor's time. When the cursor key's kind sorts before the index's kind,
+    /// every matching row at the cursor's time sorts after the cursor, so the page starts at the first of them.
+    /// When it sorts after the index's kind, the page starts at the first row of the next time.
     /// A record whose time moves between two pages of a walk may be returned twice or not at all.
     fn records_due(
         &self,
@@ -5782,8 +5784,8 @@ mod tests {
         fixture
     }
 
-    /// A task's rows from the table: a parent gives `ChildOf`; a `Pending` or `Running` task is claimable from
-    /// its `created_at` with no expiry and from one past its expiry with one, and holds no time at the largest
+    /// A task's rows from the table: a parent gives `ChildOf`; a `Pending` or `Running` task holds `ClaimableFrom` commentlint: allow(JUDGE)
+    /// at its `created_at` with no expiry and at one past its expiry with one, and holds no time at the largest commentlint: allow(JUDGE)
     /// expiry; a `Waiting`, `Done` or `Cancelled` task holds no time.
     fn task_rows(mint: &mut Mint) -> Vec<(Record, Vec<IndexEntry>)> {
         let at = |millis: u64| Timestamp::from_millis(millis);
