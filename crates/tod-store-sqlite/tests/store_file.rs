@@ -2110,6 +2110,52 @@ fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_
     case.remove();
 }
 
+/// `open` refuses a cleanly closed store with a foreign application id after its first read, which opened an
+/// empty log and index beside the main file. Its close removes both beneath a directory whose name is UTF-8 and
+/// beneath one whose name holds a byte that is no UTF-8, so the directory holds the main file alone, byte for
+/// byte as it was. The parent directory with the byte is the test's own; it stands outside `Scratch`, which
+/// records names that are UTF-8, and the test removes it with `remove_dir`, which removes an empty directory.
+#[test]
+fn a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+
+    for tail in [b"utf8".as_slice(), b"\xff"] {
+        let mut name = OsString::from(format!(
+            "store-file-name-bytes-{}-{}-",
+            std::process::id(),
+            nanos()
+        ));
+        name.push(OsStr::from_bytes(tail));
+        let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir(&parent).expect("make the parent directory");
+        let mut case = scratch::Scratch::new(&parent, "store-file-no-utf8");
+        let dir = case.store("store");
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        Connection::open(dir.join(FILE_NAME))
+            .and_then(|editor| {
+                editor.execute_batch("PRAGMA application_id = 7")?;
+                editor.close().map_err(|(_, error)| error)
+            })
+            .expect("give the store a foreign application id");
+        let before = listing(&dir);
+        let bytes = fs::read(dir.join(FILE_NAME)).expect("read the closed store");
+        assert_eq!(before, store_alone(&bytes), "{tail:?}: the main file alone");
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).expect_err("a foreign application id"),
+            OpenError::ApplicationId { found: 7 },
+            "{tail:?}"
+        );
+        assert_eq!(
+            listing(&dir),
+            before,
+            "{tail:?}: the refusal creates nothing"
+        );
+        case.remove();
+        fs::remove_dir(&parent).expect("remove the parent directory");
+    }
+}
+
 fn assert_held_empty_log(dir: &Path, bytes: &[u8], case: &str) {
     let found = listing(dir);
     let names: Vec<_> = found.iter().map(|(name, _)| name.clone()).collect();
