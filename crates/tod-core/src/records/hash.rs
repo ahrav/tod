@@ -1,5 +1,6 @@
 //! The content hash.
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The BLAKE3 digest of a byte string: 32 bytes, equal for equal bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContentHash([u8; 32]);

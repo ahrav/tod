@@ -52,6 +52,8 @@ fn check_label(text: &str) -> Result<(), TextError> {
 /// Defines the kind labels: open sets of values, each a short lowercase name.
 macro_rules! kind_label {
     ($($(#[$doc:meta])* $name:ident;)+) => {$(
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = "String")]
         $(#[$doc])*
         ///
         /// An open label: 1 to `MAX_LEN` bytes, each a lowercase ASCII letter, a digit, `_`, `-` or `.`.
@@ -73,6 +75,14 @@ macro_rules! kind_label {
                 &self.0
             }
         }
+
+        impl TryFrom<String> for $name {
+            type Error = TextError;
+
+            fn try_from(text: String) -> Result<Self, TextError> {
+                check_label(&text).map(|()| Self(text))
+            }
+        }
     )+};
 }
 
@@ -92,6 +102,8 @@ kind_label! {
 /// Defines the bounded text types: opaque text of 1 to `MAX_LEN` bytes, compared byte for byte.
 macro_rules! bounded_text {
     ($($(#[$doc:meta])* $name:ident, at most $max:literal bytes;)+) => {$(
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = "String")]
         $(#[$doc])*
         ///
         #[doc = concat!("Opaque text of 1 to ", stringify!($max), " bytes, compared byte for byte.")]
@@ -111,6 +123,14 @@ macro_rules! bounded_text {
             #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = TextError;
+
+            fn try_from(text: String) -> Result<Self, TextError> {
+                check_bound(&text, Self::MAX_LEN).map(|()| Self(text))
             }
         }
     )+};
@@ -139,6 +159,7 @@ bounded_text! {
     Statement, at most 4096 bytes;
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// One delivery of a source: the source and the source's own key for the delivery.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeliveryId {
