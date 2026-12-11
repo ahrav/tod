@@ -1356,7 +1356,9 @@ mod mix {
         let two = take_in(&second, 600).expect("the second footprint takes the events in");
         made_again(&dir, &first);
         made_again(&dir, &second);
-        // The tallies and every file's name and length agree; allocated blocks can differ between trees. commentlint: allow(JUDGE)
+        // The tallies and every file's name and length agree. A file system's speculative preallocation can give
+        // equal-length files different block counts. The test permits an allocation difference of up to 2 percent
+        // of the first run's bytes.
         let logical = |footprint: Footprint| {
             (
                 footprint.events,
@@ -1365,6 +1367,13 @@ mod mix {
             )
         };
         assert_eq!(logical(one), logical(two));
+        const NOISE_PERCENT: u64 = 2;
+        assert!(
+            one.bytes.abs_diff(two.bytes) * 100 <= one.bytes * NOISE_PERCENT,
+            "the allocated bytes agree within the noise bound: {} and {}",
+            one.bytes,
+            two.bytes
+        );
         let lengths = |root: &Path| -> BTreeMap<PathBuf, Option<usize>> {
             snapshot(root)
                 .into_iter()

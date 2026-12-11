@@ -4639,7 +4639,11 @@ count times 512. Directories are left out of the sum, and the routine fails wher
 `-shm` remains. `hot_bytes` is that sum; `bytes_per_event` is that sum divided by 100,000, printed exactly.
 Both are read on a local filesystem with 4 KiB blocks that stores bytes as written. The block count holds what
 the filesystem charges to the file, its blocks of extent maps and any preallocation among them, so two readings
-compare on the same terms only on the same kind of filesystem.
+compare on the same terms only on the same kind of filesystem. The case `two_footprints_of_the_same_events_are_equal`
+takes the same events into two trees on one filesystem and requires their allocated bytes to agree within 2
+percent of the first tree's, the noise bound by which the measure gate compares a head's reading with its base's;
+the bound holds a preallocation that differs between the trees, and a second tree that allocates twice the bytes
+fails it.
 
 One pure function of the library, `measure_line`, returns a measure's line from the routine's result. It
 returns the line only for 100,000 events, 75,000 writing puts, a distinct sum of at least 307,200,000 and a byte
