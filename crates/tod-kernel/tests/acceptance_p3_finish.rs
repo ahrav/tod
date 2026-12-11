@@ -231,8 +231,9 @@ impl Fx {
 }
 
 /// `Probe` logs each `records_with` entry, the store version each `get` returned, and counts every
-/// `pending_events_by_correlation` call, including calls that return the injected fault. With `fault` set, a correlation read after the wrapped handle's first commit
-/// since construction returns `PortErrorKind::Unavailable`.
+/// `pending_events_by_correlation` call, including calls that return the injected fault. With `fault` set, a
+/// correlation read after the wrapped handle's first commit since construction returns
+/// `PortErrorKind::Unavailable`.
 struct Probe {
     inner: Arc<Hooked>,
     fault: bool,
@@ -1138,7 +1139,8 @@ mod acceptance {
 
         /// A step plans a new wait `Open` and lists two events. After the step reads the first, a peer stores
         /// the second as a pending completion of that wait, bound to the step's task; the step is refused and
-        /// the completion stays `Pending`.
+        /// the completion stays `Pending`. The same step, sent again, finds the completion stored, so its wait is
+        /// born `Completed` and the step commits.
         fn completion_beside_planned_wait(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -1161,7 +1163,7 @@ mod acceptance {
             let waits = vec![wait_on(correlation, DEADLINE)];
             let step = Step::new(vec![first, completion], waits, vec![], StepEnd::Continue);
             let records = hooked.records();
-            let commit = || kernel.commit_step(&lease, step);
+            let commit = || kernel.commit_step(&lease, step.clone());
             let destination = &fx.rig.destination;
             let refused = KernelError::IllegalTransition;
             assert_refused_after_hook(
@@ -1176,6 +1178,9 @@ mod acceptance {
             assert_eq!(fx.rig.event_status(completion), EventStatus::Pending);
             let wait = fx.observer().get(&Key::Wait(correlation));
             assert_eq!(wait, Ok(None), "the refused step stores no wait");
+            assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+            completed_by(&fx, completion, lease.task);
+            assert_eq!(fx.rig.event_status(first), EventStatus::Handled);
         }
 
         /// A registration beside two pending completions of its id stores the wait `Completed` and the earlier
