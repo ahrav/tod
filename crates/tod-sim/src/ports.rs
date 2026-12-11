@@ -510,11 +510,16 @@ pub(crate) mod scripted {
         active: Mutex<()>,
     }
 
-    /// `settle` runs `run` in an unwind boundary of its own and keeps the first panic in `first`, so each later
-    /// drop of a series runs outside an unwind and its panic leaves the first one in place.
+    /// `settle` catches the panic of `run` before the next callback of a series runs and keeps the first payload
+    /// in `first`. Dropping a later payload could panic after `catch_unwind` returns, so `settle` leaks each later
+    /// payload. `catch_unwind` catches only unwinding panics.
     fn settle(first: &mut Option<Box<dyn Any + Send>>, run: impl FnOnce()) {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(run)) {
-            first.get_or_insert(payload);
+            if first.is_none() {
+                *first = Some(payload);
+            } else {
+                std::mem::forget(payload);
+            }
         }
     }
 
@@ -1609,6 +1614,53 @@ mod tests {
         );
         assert_eq!(rig.engine.unused(), NONE, "the release took both steps");
         peer_untouched(&rig);
+    }
+
+    /// `failing_payload` builds a capture whose `Drop` panics with a payload whose own `Drop` panics.
+    fn failing_payload() -> OnDrop {
+        OnDrop::new(|| {
+            std::panic::panic_any(OnDrop::new(|| panic!("a later payload's drop fails")));
+        })
+    }
+
+    #[test]
+    fn a_release_keeps_the_first_panic_when_a_later_payload_fails_to_drop() {
+        let rig = rig();
+        let (dropped, drops) = mpsc::channel();
+        let first = OnDrop::new(|| panic!("the first step's capture fails"));
+        let last = OnDrop::new(move || {
+            let _ = dropped.send(());
+        });
+        rig.engine.nest(A, 0, move || drop(first));
+        let second = failing_payload();
+        rig.engine.nest(A, 1, move || drop(second));
+        rig.engine.nest(A, 2, move || drop(last));
+        let released = catch_unwind(AssertUnwindSafe(|| rig.engine.release()));
+        let payload = released.expect_err("the first capture's panic reaches the caller");
+        assert_eq!(message(&*payload), "the first step's capture fails");
+        assert_eq!(drops.try_recv(), Ok(()), "the third step drops");
+        assert_eq!(rig.engine.unused(), NONE, "the release took every step");
+    }
+
+    #[test]
+    fn a_released_watcher_keeps_its_panic_when_a_later_payload_fails_to_drop() {
+        let rig = rig();
+        let engine = Arc::downgrade(&rig.engine);
+        let capture = failing_payload();
+        rig.engine.watch(move |_, _, _| {
+            let _held = &capture;
+            engine
+                .upgrade()
+                .expect("the rig holds the engine")
+                .release();
+            panic!("the watcher fails after its release");
+        });
+        let failed_call = catch_unwind(AssertUnwindSafe(|| {
+            let _ = rig.a.record_store.get(&Key::Task(task(2).id));
+        }));
+        let payload = failed_call.expect_err("the watcher's panic reaches the caller");
+        assert_eq!(message(&*payload), "the watcher fails after its release");
+        assert_eq!(rig.engine.unused(), NONE);
     }
 
     fn message(payload: &(dyn Any + Send)) -> String {

@@ -3260,6 +3260,11 @@ points, and a capture's `Drop` that calls a wrapper or the engine's own registra
 - `after` runs the watcher in an unwind boundary and drops its handle while `active` is still held, then resumes
   the watcher's panic. A watcher that released itself leaves that handle as the last one, so its captures drop
   under the guard, and a wrapper call from them panics before it takes an ordinal, a step or a grant.
+- `release` and `after` keep the first payload their boundaries catch and leak each later one, so a later
+  payload whose own `Drop` panics starts no unwind outside a boundary, and every remaining step and the watch
+  still drop in their own boundaries. The first payload drops wherever the caller of the resumed panic drops
+  it. A callback that aborts the process, or a single destructor that panics inside its own unwind, ends the
+  process as it does anywhere.
 - The engine's own fields drop when its last handle goes, and a capture that reaches the engine through a slot's
   `Ports` holds a handle, so no capture of a dropping engine reaches it.
 
