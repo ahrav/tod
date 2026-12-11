@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -519,14 +518,7 @@ fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let file = dir.join(FILE_NAME);
-    for name in [FILE_NAME, "store.db-wal", "store.db-shm"] {
-        let path = dir.join(name);
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Ok(found) if found.is_file() && found.nlink() == 1 => {}
-            found => refuse(&path, &found),
-        }
-    }
+    harness::plain_store_files(dir);
     match Connection::open_with_flags(&file, flags) {
         Ok(connection) => connection,
         Err(rusqlite::Error::SqliteFailure(error, _))
@@ -629,7 +621,7 @@ impl Heard {
         let name = format!("site {site} of step {planned}");
         let end = Instant::now() + within;
         loop {
-            let line = child.line_by(&name, end);
+            let line = child.line_by(&name, end, within);
             let words: Vec<&str> = line.split(' ').collect();
             match words[..] {
                 ["reading", step, millis] => {
@@ -713,7 +705,7 @@ pub fn case() {
         let mut heard = Heard::default();
         for planned in 1..=steps {
             let child = Child::spawn(TEST, &format!("step {site} {planned}"), seed, &case);
-            reached += heard.until_site(&child, site, planned, harness::DEADLINE);
+            reached += heard.until_site(&child, site, planned, harness::SITE_DEADLINE);
             let name = format!("site {site} of step {planned}");
             killed += child.kill(&name);
             let acked = heard.acked.expect("commit 0 is acknowledged");
@@ -783,9 +775,9 @@ pub fn repeats() {
         .downcast_ref::<String>()
         .expect("a formatted panic message");
     assert!(
-        message.contains("no line by site 1 of step 1 in time")
+        message.contains("no line by site 1 of step 1 within 1s")
             && message.contains("the last line heard was Some(\"reading 1 0\")"),
-        "the timeout names the site and the last line heard: {message}"
+        "the timeout names the site, its budget and the last line heard: {message}"
     );
     scratch.remove();
 }

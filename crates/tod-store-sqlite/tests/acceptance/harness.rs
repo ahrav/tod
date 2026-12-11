@@ -4,8 +4,8 @@
 
 use std::cell::RefCell;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child as Process, Command, ExitStatus, Stdio};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tod_core::records::Timestamp;
-use tod_store_sqlite::HostClock;
+use tod_store_sqlite::{FILE_NAME, HostClock};
 
 use crate::scratch::Scratch;
 
@@ -29,6 +29,8 @@ const TOKEN: &str = "@tod ";
 pub const REFUSED: &str = "refused the case directory";
 /// The same 60 seconds for every seed: on a shared busy disk a child once reached no line within 20.
 pub const DEADLINE: Duration = Duration::from_secs(60);
+/// 120 seconds for a whole site wait: 60 was sized for one line, and the wait covers every line up to the site.
+pub const SITE_DEADLINE: Duration = Duration::from_secs(120);
 
 pub fn seed() -> u64 {
     match std::env::var("TOD_SEED") {
@@ -125,10 +127,10 @@ pub fn case_dir(case: &str, seed: u64) -> Scratch {
 /// The case directory the parent names on the child's command, resolved. A child refuses a path that does not commentlint: allow(JUDGE)
 /// resolve strictly beneath the resolved `CARGO_TARGET_TMPDIR`: it reports `REFUSED` and panics before it opens or commentlint: allow(JUDGE)
 /// creates any store, and each child calls this ahead of its first store. Beneath the resolved directory, the commentlint: allow(JUDGE)
-/// step child checks the kind of its pass entry, and the kind and the link count of the store's file and of its commentlint: allow(JUDGE)
-/// log and index where they exist, and opens the store's file with the no-follow flag; it refuses a pass entry commentlint: allow(JUDGE)
-/// other than a real directory and a file other than a regular file with one link, with the same line. The commentlint: allow(JUDGE)
-/// checks read a tree that no other writer changes while the child runs. commentlint: allow(JUDGE)
+/// step child checks the kind of its pass entry and opens the store's file with the no-follow flag, and both the commentlint: allow(JUDGE)
+/// step child and the commit child check the store's files through `plain_store_files` before they open the commentlint: allow(JUDGE)
+/// store; a child refuses a pass entry other than a real directory and a file other than a regular file with one commentlint: allow(JUDGE)
+/// link, with the same line. The checks read a tree that no other writer changes while a child runs. commentlint: allow(JUDGE)
 pub fn child_dir() -> PathBuf {
     let named = PathBuf::from(std::env::var_os(DIR).expect("the parent names the case directory"));
     let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the scratch root");
@@ -139,6 +141,23 @@ pub fn child_dir() -> PathBuf {
             panic!(
                 "the case directory {named:?} resolves to {resolved:?}, not strictly beneath {root:?}"
             );
+        }
+    }
+}
+
+/// Reads `store.db`, and the log `store.db-wal` and the index `store.db-shm`, in `dir` with `symlink_metadata`. An commentlint: allow(JUDGE)
+/// absent name and a regular file with one link pass; any other entry reports `REFUSED` and panics. The check commentlint: allow(JUDGE)
+/// holds for a tree that no other writer changes between it and the engine's open. commentlint: allow(JUDGE)
+pub fn plain_store_files(dir: &Path) {
+    for name in [FILE_NAME, "store.db-wal", "store.db-shm"] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Ok(found) if found.is_file() && found.nlink() == 1 => {}
+            found => {
+                report(REFUSED);
+                panic!("{path:?} stands as {found:?}, not as a store file with one name");
+            }
         }
     }
 }
@@ -197,12 +216,13 @@ impl Child {
 
     /// A timeout, or a child that ends first, fails the case and names `site`.
     pub fn line(&self, site: &str) -> String {
-        self.line_by(site, Instant::now() + DEADLINE)
+        self.line_by(site, Instant::now() + DEADLINE, DEADLINE)
     }
 
-    /// `line_by` waits for the next line for the time left until `end`. An expired `end`, a timeout, or a
-    /// disconnected `lines` channel with no buffered line panics with `site` and the last line `line_by` returned.
-    pub fn line_by(&self, site: &str, end: Instant) -> String {
+    /// `line_by` waits for the next line for the time left until `end`, the end of the caller's `budget`. An expired
+    /// `end`, a timeout, or a disconnected `lines` channel with no buffered line panics with `site` and the last line
+    /// `line_by` returned, and a timeout's message names `budget`.
+    pub fn line_by(&self, site: &str, end: Instant, budget: Duration) -> String {
         let left = end
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero());
@@ -213,7 +233,7 @@ impl Child {
                 line
             }
             None | Some(Err(RecvTimeoutError::Timeout)) => panic!(
-                "the child reached no line by {site} in time; the last line heard was {:?}",
+                "the child reached no line by {site} within {budget:?}; the last line heard was {:?}",
                 last()
             ),
             Some(Err(RecvTimeoutError::Disconnected)) => panic!(
@@ -229,7 +249,11 @@ impl Child {
             if let Some(status) = self.process.try_wait().expect("poll the child") {
                 return status;
             }
-            assert!(Instant::now() < end, "the child ended in time at {site}");
+            assert!(
+                Instant::now() < end,
+                "the child ended within {DEADLINE:?} at {site}; the last line heard was {:?}",
+                self.last.borrow()
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -271,7 +295,8 @@ impl Child {
         self.drain(site);
     }
 
-    /// Reads the pipe to its end within `DEADLINE`, then joins the reader that has ended.
+    /// Reads the pipe to its end within `DEADLINE`, keeping each line it reads as the last line heard, then joins the
+    /// reader that has ended.
     fn drain(&mut self, site: &str) {
         let end = Instant::now() + DEADLINE;
         loop {
@@ -279,11 +304,14 @@ impl Child {
                 .lines
                 .recv_timeout(end.saturating_duration_since(Instant::now()))
             {
-                Ok(_) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("the child's pipe reached its end in time at {site}")
+                Ok(line) => {
+                    self.last.replace(Some(line));
                 }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "the child's pipe reached its end within {DEADLINE:?} at {site}; the last line heard was {:?}",
+                    self.last.borrow()
+                ),
             }
         }
         if let Some(reader) = self.reader.take() {
