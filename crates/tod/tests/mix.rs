@@ -998,6 +998,40 @@ mod mix {
         dir.finish();
     }
 
+    /// Behind the record store's `open`, `open` syncs the record store's directory and checks the result: where commentlint: allow(JUDGE)
+    /// its owner can search and write that directory and cannot read it, the record store's own checks pass and commentlint: allow(JUDGE)
+    /// the directory cannot be opened for its sync, so `open` answers `Root` and returns no pair. A second commentlint: allow(JUDGE)
+    /// `open` with the mode back returns both stores. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_open_refuses_a_record_store_whose_directory_sync_fails() {
+        let dir = scratch("mix-stores-records-sync");
+        made_records(&dir, &dir);
+        made_blobs(&dir, &dir, &[]);
+        drop(stores::create(&dir).expect("both stores are made"));
+        made_again(&dir, &dir);
+        let records = dir.join(RECORDS);
+        fs::set_permissions(&records, fs::Permissions::from_mode(0o300)).expect("the mode is set");
+        if fs::File::open(&records).is_ok() {
+            // The process reads past mode bits, so the case observes nothing. commentlint: allow(JUDGE)
+            fs::set_permissions(&records, fs::Permissions::from_mode(0o700))
+                .expect("the mode is set");
+            dir.finish();
+            return;
+        }
+        let refused = stores::open(&dir);
+        fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        assert!(
+            matches!(
+                refused,
+                Err(stores::Error::Root(std::io::ErrorKind::PermissionDenied))
+            ),
+            "{refused:?}"
+        );
+        drop(stores::open(&dir).expect("both stores open with the mode back"));
+        dir.finish();
+    }
+
     /// The snapshot fails on a link, whether it names a file or nothing, and reads no byte through it. commentlint: allow(JUDGE)
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     #[test]

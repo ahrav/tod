@@ -45,7 +45,8 @@ pub enum Error {
     /// write it. commentlint: allow(JUDGE)
     NotPrivate,
     /// Resolving the root, reading the metadata of the root or of either store entry, making the root or setting commentlint: allow(JUDGE)
-    /// its mode, or syncing the root's parent or the blob store's directory failed with this kind. commentlint: allow(JUDGE)
+    /// its mode, or syncing the root's parent, the blob store's directory or, behind the record store's `open`, commentlint: allow(JUDGE)
+    /// the record store's directory failed with this kind. commentlint: allow(JUDGE)
     Root(ErrorKind),
 }
 
@@ -109,14 +110,18 @@ pub fn create(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
 /// refusal comes before the record store's `open` runs; `open` then syncs the blob store's directory, so its commentlint: allow(JUDGE)
 /// marker's entry is behind a completed sync before a record handle exists. The record store's engine opens its commentlint: allow(JUDGE)
 /// log and index beside an existing store file, and the record store's `open` runs any pending layout step. commentlint: allow(JUDGE)
+/// `open` then syncs the record store's directory and checks the result before it returns the pair: after a clean commentlint: allow(JUDGE)
+/// close the engine removes its log, makes it again at its first read, and discards the result of its own sync commentlint: allow(JUDGE)
+/// of that directory, so the new log's entry is behind a checked sync before the record handle commits. commentlint: allow(JUDGE)
 ///
 /// # Errors
 ///
 /// - `NotPrivate` for an existing root that is a link, another entry that is not a directory, or a directory that commentlint: allow(JUDGE)
 ///   its group or others can write. commentlint: allow(JUDGE)
 /// - `OneStore` for a root that holds one store name of the two. commentlint: allow(JUDGE)
-/// - `Root` if `open` fails to resolve `root`, read metadata of the root or either store entry, or sync the blob commentlint: allow(JUDGE)
-///   store's directory. commentlint: allow(JUDGE)
+/// - `Root` if `open` fails to resolve `root`, read metadata of the root or either store entry, sync the blob commentlint: allow(JUDGE)
+///   store's directory, or, behind the record store's `open`, sync the record store's directory; the record commentlint: allow(JUDGE)
+///   handle is then dropped. commentlint: allow(JUDGE)
 /// - The adapters' refusals, the blob store's `NotDirectory` among them for a root that holds neither store. commentlint: allow(JUDGE)
 /// - `NotFull` when the blob store's durability is other than `Durability::Full`. commentlint: allow(JUDGE)
 pub fn open(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
@@ -130,6 +135,7 @@ pub fn open(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
     sync_dir(&root.join(BLOBS)).map_err(Error::Root)?;
     let records =
         SqliteStore::open(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
+    sync_dir(&root.join(RECORDS)).map_err(Error::Root)?;
     Ok((records, blobs))
 }
 

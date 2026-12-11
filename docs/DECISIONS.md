@@ -2979,7 +2979,11 @@ adapter's call can redirect a lookup or publish a store beside the other; the wi
 beside an existing store file, and the record store's `open` runs any pending layout step. `open` opens and
 judges the blob store first, so a `NotFull` refusal comes before the record store's `open` could run a layout
 step on a pair the wiring refuses, and then syncs the blob store's directory, so the marker's entry is behind a
-completed sync before a record handle exists. A record store handle whose rollback left its transaction open answers
+completed sync before a record handle exists. Behind the record store's `open` and ahead of the returned pair,
+`open` syncs the record store's directory and answers `Root` with the failure's kind, dropping the record handle:
+after a clean close the engine removes its log, makes it again at the first read of that `open`, and discards
+the result of its own sync of that directory, so the wiring's checked sync puts the new log's entry behind a
+completed sync before the record handle can acknowledge a commit through that log. A record store handle whose rollback left its transaction open answers
 `Unavailable` to its record calls and `now`, and its `fault()` keeps the first fault; an ordinary quarantined
 handle still reads. The caller drops both handles and calls `stores::open` again, whose `SqliteStore::open` runs
 its own path checks, opens a connection of its own with no authorizer, and then runs the store validation that
