@@ -2482,10 +2482,10 @@ conjunction of its conjuncts.
 | `opId` (salt from the worker) | `oneRow`; `i2` | `oneRow`: two rows, one under each worker's id |
 | `destinationKey` (key from the worker) | `oneWrite` | two held writes for the action |
 | `markSource` (admits `Unknown`) | `noMarkFromUnknown` | `hist.admits` holds `Unknown` |
-| `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write: a first send is refused, the other worker's send again lands, then the refused send's outcome commits |
+| `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write: a send again is refused, the other worker's first send lands, then the refused send's outcome commits |
 | `uncertainDeliveryTarget` (`Failed`) | `unknownIfUnestablished` | `hist.uncertain` holds `Failed` after a dropped request, with no held write |
 | `settleEligible` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | `TimedOut` over a first `Completed`; a second applied settlement |
-| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | a stale pick over a first `Cancelled`; a second applied settlement of one pick; a stale pick over a first `Cancelled` with a second applied settlement |
+| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | a stale pick over a first `Cancelled`; a second applied settlement of one pick, for `i3` and for `not(hist.appliedTwice)` |
 | `fencePasses` (always `true`) | `fencedPuts`; `i6` | `hist.fenced` holds `(1, 2)` |
 | `grantToken` (the read token) | `grantsRise` | `hist.grants` holds `(0, 0)` |
 | `claimVersionOK` (always `true`) | `distinctGrants` | both workers hold token 1 |
