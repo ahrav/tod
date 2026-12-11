@@ -119,6 +119,25 @@ mod conformance {
                 "releasing an ended instance answers Ok"
             );
 
+            let inside = Timestamp::from_millis(60_500);
+            let instance = compute.provision(a, inside).expect("provision answers");
+            let live = LiveInstance {
+                instance,
+                until: inside,
+            };
+            compute.reap(Timestamp::from_millis(60_499));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![live]),
+                "reap one millisecond before a limit inside a second ends nothing"
+            );
+            compute.reap(inside);
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![]),
+                "reap at a limit inside a second ends the instance"
+            );
+
             let [late, early, other] =
                 [(a, 90_000), (a, 40_000), (b, 50_000)].map(|(owner, until)| {
                     let until = Timestamp::from_millis(until);
@@ -134,6 +153,17 @@ mod conformance {
                 compute.live(),
                 vec![(a, late), (a, early), (b, other)],
                 "live lists every instance with its owner and limit, in handle order"
+            );
+            compute.reap(Timestamp::from_millis(39_999));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![late, early]),
+                "reap reads the time it is given, after a reap at a later time too"
+            );
+            assert_eq!(
+                format!("{compute:?}"),
+                "InMemoryCompute { .. }",
+                "Debug formats no field"
             );
             compute.reap(Timestamp::from_millis(60_001));
             assert_eq!(
@@ -1779,6 +1809,18 @@ mod conformance {
                 "a max whose sum with the offset passes usize::MAX reads the rest"
             );
             assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+            sandbox.append(logged_job, b"");
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "an append of no bytes leaves the log"
+            );
+            assert_eq!(
+                read(&sandbox, logged_job, 1, 2),
+                logged(b"bc", 3),
+                "max counts bytes from the offset"
+            );
+            assert_eq!(read(&sandbox, logged_job, 2, 1), logged(b"c", 3));
             assert_eq!(
                 read(&sandbox, logged_job, 4, 16),
                 logged(b"", 4),
@@ -1795,6 +1837,13 @@ mod conformance {
                 Err(PortErrorKind::Refused),
                 "a read past the end is refused before a max of 0 returns nothing"
             );
+            for from in [1 << 32, (1 << 32) + 1, u64::MAX] {
+                assert_eq!(
+                    kind_of(sandbox.log(logged_job, from, 1)),
+                    Err(PortErrorKind::Refused),
+                    "a read past the end is refused at every width of the offset"
+                );
+            }
 
             for command in [&b""[..], &[0], &[2]] {
                 let rule = "a repeat answers Duplicate before its command is judged";
@@ -1823,6 +1872,18 @@ mod conformance {
                 "a refused submit accepts nothing"
             );
             check(instance, free, b"\x01free", accepted, "the id stays free");
+            sandbox.append(free, b"0123456789");
+            sandbox.append(free, b"abcdefgh");
+            assert_eq!(
+                read(&sandbox, free, 0, 64),
+                logged(b"0123456789abcdefgh", 18),
+                "a later append follows the earlier one whole"
+            );
+            assert_eq!(
+                read(&sandbox, free, 9, 3),
+                logged(b"9ab", 12),
+                "a read crosses two appends"
+            );
 
             let ending = provision(until);
             let stranded = job(40);
@@ -1899,6 +1960,16 @@ mod conformance {
             ]) {
                 let id = job(draw);
                 sandbox.fail_next_submit(kind);
+                assert_eq!(
+                    read(&sandbox, logged_job, 0, 16),
+                    logged(b"abcd", 4),
+                    "a log read leaves the armed fault for the next submit"
+                );
+                assert_eq!(
+                    probe(ResourceHandle::Job(logged_job)),
+                    Presence::Live,
+                    "a probe leaves the armed fault for the next submit"
+                );
                 check(
                     instance,
                     id,
@@ -1917,6 +1988,16 @@ mod conformance {
             let spare = provision(until);
             let lost = job(20);
             sandbox.lose_next_submit_response();
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "a log read leaves the armed lost response for the next submit"
+            );
+            assert_eq!(
+                probe(ResourceHandle::Job(logged_job)),
+                Presence::Live,
+                "a probe leaves the armed lost response for the next submit"
+            );
             let rule = "the lost response answers OutcomeUnknown";
             check(spare, lost, b"\x01lost", unknown, rule);
             assert_eq!(
@@ -2098,6 +2179,11 @@ mod conformance {
             sandbox.sever();
             assert_eq!(handles.map(probe), [Presence::Unknown; 3], "severed");
             assert_eq!(
+                sandbox.submitted(),
+                submitted,
+                "submitted lists every call while the authority is severed"
+            );
+            assert_eq!(
                 never_handles.map(probe),
                 [Presence::Unknown; 2],
                 "a never-issued workspace and cache read unknown while severed"
@@ -2107,7 +2193,25 @@ mod conformance {
                 Err(PortErrorKind::Unavailable),
                 "severed"
             );
+            sandbox.sever();
+            assert_eq!(
+                handles.map(probe),
+                [Presence::Unknown; 3],
+                "a second sever leaves the authority out of reach"
+            );
+            sandbox.append(free, b"!");
             sandbox.restore();
+            sandbox.restore();
+            assert_eq!(
+                handles.map(probe),
+                [Presence::Live; 3],
+                "a second restore leaves the authority reached"
+            );
+            assert_eq!(
+                read(&sandbox, free, 17, 4),
+                logged(b"h!", 19),
+                "append extends the log while the authority is severed"
+            );
             assert_eq!(
                 never_handles.map(probe),
                 [Presence::Gone; 2],
@@ -2139,6 +2243,19 @@ mod conformance {
                     "000000000007abcd000000000000001e",
                 ),
             ];
+            let versioned = job(50);
+            for version in (0..=u8::MAX).filter(|&version| version != 1) {
+                assert_eq!(
+                    submit(versioned, &[version, 1]),
+                    Err(PortErrorKind::Refused),
+                    "a command whose byte 0 is {version} is refused"
+                );
+            }
+            assert_eq!(
+                probe(ResourceHandle::Job(versioned)),
+                Presence::Gone,
+                "a refused version accepts nothing"
+            );
             for (id, command, _, _) in finished {
                 assert_eq!(submit(id, command), Ok(Submitted::New));
                 sandbox.append(id, command);
@@ -2152,6 +2269,13 @@ mod conformance {
                 )
                 .with_correlation_id(id);
                 assert_eq!(sandbox.finish(id, result), expected, "the result's arrival");
+                sandbox.sever();
+                let severed = sandbox.finish(id, result);
+                sandbox.restore();
+                assert_eq!(
+                    severed, expected,
+                    "finish returns the arrival while the authority is severed"
+                );
                 assert_eq!(probe(ResourceHandle::Job(id)), Presence::Live);
                 assert_eq!(
                     read(&sandbox, id, 0, 64),
@@ -2163,6 +2287,21 @@ mod conformance {
                 read(&sandbox, logged_job, 0, 64),
                 logged(b"abcd", 4),
                 "another job's appends leave this job's log"
+            );
+            for draw in 1_000..1_300 {
+                assert_eq!(submit(job(draw), b"\x01more"), Ok(Submitted::New));
+            }
+            assert_eq!(
+                submit(logged_job, b"\x01log"),
+                Ok(Submitted::Duplicate),
+                "an accepted id answers Duplicate behind 300 later jobs"
+            );
+            assert_eq!(probe(ResourceHandle::Job(logged_job)), Presence::Live);
+            assert_eq!(read(&sandbox, logged_job, 0, 64), logged(b"abcd", 4));
+            assert_eq!(
+                format!("{sandbox:?}"),
+                "InMemorySandbox { .. }",
+                "Debug formats no field"
             );
         }
 

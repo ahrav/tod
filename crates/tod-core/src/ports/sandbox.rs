@@ -247,7 +247,7 @@ impl InMemorySandbox {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Extends the log of `job` by `bytes`.
+    /// Extends the log of `job` by `bytes`, whether or not the authority is severed.
     ///
     /// # Panics
     ///
@@ -447,11 +447,12 @@ const fn handle_of(kind: ResourceKind, job: CorrelationId, instance: Instance) -
 /// reached at the start, only `reach` and `end` change its reach or the instance's liveness during the call, and
 /// no earlier submit to this adapter value accepted an id minted from `run`, on any instance, no other caller
 /// submits under those ids, and no fault is armed at the start or during the call. It mints its ids from `run`
-/// as `conformance` does. It checks the declared recoveries, then probes the job, the workspace and the cache of
-/// the instance and a job with no accepted submit while the instance is live, while the authority is out of
-/// reach and after it is back; after the instance ended it probes the job, the workspace and the cache reached,
-/// out of reach and reached again. On a normal return it leaves the authority reached and the instance ended; a
-/// broken rule panics at once and can leave the authority out of reach or the instance live.
+/// as `conformance` does. Each kind must keep its declared recovery once the sandbox holds a job, while the
+/// authority is out of reach and after the instance ended. The suite probes the job, the workspace and the
+/// cache of the instance and a job with no accepted submit while the instance is live, while the authority is
+/// out of reach and after it is back; after the instance ended it probes the job, the workspace and the cache
+/// reached, out of reach and reached again. On a normal return it leaves the authority reached and the instance
+/// ended; a broken rule panics at once and can leave the authority out of reach or the instance live.
 pub fn conformance_recovery(
     sandbox: &dyn Sandbox,
     instance: Instance,
@@ -492,6 +493,8 @@ pub fn conformance_recovery(
         Recovery::Reattach,
         "a job reattaches"
     );
+    let recoveries = || ResourceKind::ALL.map(|kind| sandbox.recovery(kind));
+    let declared = recoveries();
 
     assert_eq!(
         sandbox.probe(ResourceHandle::Job(a)),
@@ -536,8 +539,18 @@ pub fn conformance_recovery(
         Err(PortErrorKind::Refused),
         "the log of a job never submitted is refused"
     );
+    assert_eq!(
+        recoveries(),
+        declared,
+        "a kind declares the same recovery once the sandbox holds a job"
+    );
 
     reach(false);
+    assert_eq!(
+        recoveries(),
+        declared,
+        "a kind declares the same recovery while the authority is out of reach"
+    );
     assert_eq!(
         four.map(probe),
         [Presence::Unknown; 4],
@@ -592,6 +605,11 @@ pub fn conformance_recovery(
         Ok(Submitted::Duplicate),
         "a repeat under an accepted id answers Duplicate, an ended instance included"
     );
+    assert_eq!(
+        recoveries(),
+        declared,
+        "a kind declares the same recovery after the instance ended"
+    );
 
     reach(false);
     assert_eq!(
@@ -610,11 +628,14 @@ pub fn conformance_recovery(
 #[cfg(test)]
 mod tests {
     use std::panic::{self, AssertUnwindSafe};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
 
-    use super::{COMMAND_V1, InMemorySandbox, Sandbox, Submitted};
-    use crate::port_error::PortErrorKind;
+    use super::{
+        COMMAND_V1, InMemorySandbox, JobLog, Presence, Recovery, ResourceHandle, ResourceKind,
+        Sandbox, Submitted, conformance, conformance_recovery,
+    };
+    use crate::port_error::{PortError, PortErrorKind};
     use crate::ports::compute::{Compute, InMemoryCompute, Instance};
     use crate::records::{CorrelationId, TaskId, Timestamp};
 
@@ -666,27 +687,305 @@ mod tests {
 
     #[test]
     fn a_submit_waiting_on_the_lock_reads_liveness_after_a_release() {
-        let (compute, sandbox, instance) = provisioned();
-        let started = AtomicBool::new(false);
-        let answer = std::thread::scope(|scope| {
-            let guard = sandbox.state();
-            let submit = scope.spawn(|| {
-                started.store(true, Ordering::SeqCst);
-                sandbox
-                    .submit(instance, job(1), &[COMMAND_V1])
-                    .map_err(|error| error.kind())
+        for yields in [0, 1, 10, 100, 1_000, 10_000, 10_000, 10_000] {
+            let (compute, sandbox, instance) = provisioned();
+            let id = job(1);
+            let started = AtomicBool::new(false);
+            let answer = std::thread::scope(|scope| {
+                let guard = sandbox.state();
+                let submit = scope.spawn(|| {
+                    started.store(true, Ordering::SeqCst);
+                    sandbox
+                        .submit(instance, id, &[COMMAND_V1])
+                        .map_err(|error| error.kind())
+                });
+                while !started.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..yields {
+                    std::thread::yield_now();
+                }
+                assert_eq!(compute.release(instance), Ok(()), "release answers");
+                drop(guard);
+                submit.join().expect("the submit returns")
             });
-            while !started.load(Ordering::SeqCst) {
-                std::thread::yield_now();
+            assert_eq!(
+                answer,
+                Err(PortErrorKind::Refused),
+                "a submit that takes the lock after a release reads the instance ended, after {yields} yields"
+            );
+        }
+    }
+
+    /// The port's four methods, in the order of `Flipped::counts`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Method {
+        Submit,
+        Log,
+        Recovery,
+        Probe,
+    }
+
+    const METHODS: [Method; 4] = [Method::Submit, Method::Log, Method::Recovery, Method::Probe];
+
+    /// One wrong answer: the call of `method` at `index`, counted from 0, answers wrongly in the way that
+    /// `variant`, 0 or 1, selects.
+    #[derive(Debug, Clone, Copy)]
+    struct Flip {
+        method: Method,
+        index: usize,
+        variant: usize,
+    }
+
+    /// A standing flaw of a sandbox.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Flaw {
+        /// Every probe that did not reach the authority answers `Gone`, the first falsifier of P5-RECOVERY.
+        GoneWhenSevered,
+        /// A command with this byte 0, or an empty command for `None`, runs as a version 1 command.
+        Accepts(Option<u8>),
+    }
+
+    /// An in-memory sandbox that counts its calls by method, answers one of them wrongly and has one standing
+    /// flaw. The wrapped adapter runs every call, so its jobs and logs are those of a sound sandbox.
+    struct Flipped {
+        inner: InMemorySandbox,
+        flip: Option<Flip>,
+        flaw: Option<Flaw>,
+        counts: Mutex<[usize; 4]>,
+        probed: Mutex<Vec<ResourceKind>>,
+    }
+
+    impl Flipped {
+        fn over(inner: InMemorySandbox, flip: Option<Flip>) -> Self {
+            Self {
+                inner,
+                flip,
+                flaw: None,
+                counts: Mutex::default(),
+                probed: Mutex::default(),
             }
-            assert_eq!(compute.release(instance), Ok(()), "release answers");
-            drop(guard);
-            submit.join().expect("the submit returns")
-        });
+        }
+
+        /// Counts one call of `method` and returns the variant of its wrong answer where this call takes one.
+        fn turn(&self, method: Method) -> Option<usize> {
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+            let index = counts[method as usize];
+            counts[method as usize] += 1;
+            self.flip
+                .filter(|flip| flip.method == method && flip.index == index)
+                .map(|flip| flip.variant)
+        }
+
+        fn counts(&self) -> [usize; 4] {
+            *self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    fn flipped(kind: PortErrorKind) -> PortError {
+        PortError::new(kind, "a flipped answer")
+    }
+
+    impl Sandbox for Flipped {
+        fn submit(
+            &self,
+            sandbox: Instance,
+            correlation: CorrelationId,
+            command: &[u8],
+        ) -> Result<Submitted, PortError> {
+            let command = match self.flaw {
+                Some(Flaw::Accepts(version)) if command.first().copied() == version => {
+                    &[COMMAND_V1][..]
+                }
+                _ => command,
+            };
+            let answer = self.inner.submit(sandbox, correlation, command);
+            let kind = answer.as_ref().map_err(PortError::kind);
+            match (self.turn(Method::Submit), kind) {
+                (None, _) => answer,
+                (Some(0), Ok(Submitted::New)) => Ok(Submitted::Duplicate),
+                (Some(0), Ok(Submitted::Duplicate)) => Ok(Submitted::New),
+                (Some(0), Err(PortErrorKind::Refused)) => Err(flipped(PortErrorKind::Unavailable)),
+                (Some(0), Err(_)) => Err(flipped(PortErrorKind::Refused)),
+                (Some(_), Ok(_)) => Err(flipped(PortErrorKind::Unavailable)),
+                (Some(_), Err(_)) => Ok(Submitted::New),
+            }
+        }
+
+        fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
+            let answer = self.inner.log(job, from, max);
+            match (self.turn(Method::Log), answer) {
+                (None, answer) => answer,
+                (Some(0), Ok(log)) => Ok(JobLog {
+                    next: log.next + 1,
+                    ..log
+                }),
+                (Some(_), Ok(mut log)) => {
+                    log.bytes.push(0);
+                    Ok(log)
+                }
+                (Some(0), Err(error)) if error.kind() == PortErrorKind::Refused => {
+                    Err(flipped(PortErrorKind::Unavailable))
+                }
+                (Some(0), Err(_)) => Err(flipped(PortErrorKind::Refused)),
+                (Some(_), Err(_)) => Ok(JobLog {
+                    bytes: Vec::new(),
+                    next: from,
+                }),
+            }
+        }
+
+        #[deny(
+            clippy::wildcard_enum_match_arm,
+            clippy::match_wildcard_for_single_variants
+        )]
+        fn recovery(&self, kind: ResourceKind) -> Recovery {
+            let answer = self.inner.recovery(kind);
+            let others = match answer {
+                Recovery::Reattach => [Recovery::Rebuild, Recovery::Recompute],
+                Recovery::Rebuild => [Recovery::Recompute, Recovery::Reattach],
+                Recovery::Recompute => [Recovery::Reattach, Recovery::Rebuild],
+            };
+            self.turn(Method::Recovery)
+                .map_or(answer, |variant| others[variant])
+        }
+
+        #[deny(
+            clippy::wildcard_enum_match_arm,
+            clippy::match_wildcard_for_single_variants
+        )]
+        fn probe(&self, handle: ResourceHandle) -> Presence {
+            self.probed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(handle.kind());
+            let answer = self.inner.probe(handle);
+            let others = match answer {
+                Presence::Unknown => [Presence::Gone, Presence::Live],
+                Presence::Gone => [Presence::Live, Presence::Unknown],
+                Presence::Live => [Presence::Unknown, Presence::Gone],
+            };
+            let flip = self.turn(Method::Probe);
+            if self.flaw == Some(Flaw::GoneWhenSevered) && answer == Presence::Unknown {
+                return Presence::Gone;
+            }
+            flip.map_or(answer, |variant| others[variant])
+        }
+    }
+
+    /// Runs the recovery suite over a fresh pair, ended by `release`, and returns its calls by method and the
+    /// kind of each handle it probed.
+    fn recovery_run(flip: Option<Flip>, flaw: Option<Flaw>) -> ([usize; 4], Vec<ResourceKind>) {
+        let (compute, inner, instance) = provisioned();
+        let sandbox = Flipped {
+            flaw,
+            ..Flipped::over(inner, flip)
+        };
+        let end = |ended| assert_eq!(compute.release(ended), Ok(()), "release answers");
+        let reach = |reached| {
+            if reached {
+                sandbox.inner.restore();
+            } else {
+                sandbox.inner.sever();
+            }
+        };
+        conformance_recovery(&sandbox, instance, &end, &reach, 1);
+        let probed = sandbox
+            .probed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (sandbox.counts(), probed)
+    }
+
+    #[test]
+    fn the_recovery_suite_judges_every_answer_it_reads() {
+        let (calls, probed) = recovery_run(None, None);
         assert_eq!(
-            answer,
-            Err(PortErrorKind::Refused),
-            "a submit that takes the lock after a release reads the instance ended"
+            calls,
+            [7, 5, 19, 24],
+            "the suite's seven steps make 7 submits, 5 log reads, 19 recovery reads and 24 probes"
         );
+        let probes_of = |kind| probed.iter().filter(|&&probed| probed == kind).count();
+        assert_eq!(
+            ResourceKind::ALL.map(probes_of),
+            [12, 6, 6],
+            "the suite probes a job 12 times and the workspace and the cache 6 times each"
+        );
+        for (method, count) in METHODS.into_iter().zip(calls) {
+            for index in 0..count {
+                for variant in 0..2 {
+                    let flip = Flip {
+                        method,
+                        index,
+                        variant,
+                    };
+                    let run = panic::catch_unwind(|| recovery_run(Some(flip), None));
+                    assert!(
+                        run.is_err(),
+                        "the suite fails a sandbox that gives one wrong answer: {flip:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The message of the rule that fails a sandbox with the standing flaw `flaw`.
+    fn broken_rule(flaw: Flaw) -> String {
+        let caught = panic::catch_unwind(|| recovery_run(None, Some(flaw)))
+            .expect_err("the suite fails the sandbox");
+        caught
+            .downcast_ref::<String>()
+            .expect("the suite panics with a message")
+            .clone()
+    }
+
+    #[test]
+    fn the_recovery_suite_fails_a_failed_probe_mapped_to_gone() {
+        let message = broken_rule(Flaw::GoneWhenSevered);
+        assert!(
+            message
+                .contains("every probe while the authority is out of reach is unknown, never gone"),
+            "the severed step reports the failed probe mapped to gone: {message}"
+        );
+    }
+
+    #[test]
+    fn the_recovery_suite_fails_a_sandbox_that_runs_a_command_of_another_version() {
+        for accepted in [None, Some(0), Some(COMMAND_V1 + 1)] {
+            let message = broken_rule(Flaw::Accepts(accepted));
+            assert!(
+                message.contains("a command that is empty or of another version is refused"),
+                "the live step reports the accepted command with byte 0 {accepted:?}: {message}"
+            );
+        }
+    }
+
+    /// Runs the submit suite over a fresh pair and returns the count of its submits.
+    fn submit_run(flip: Option<Flip>) -> usize {
+        let (_compute, inner, instance) = provisioned();
+        let sandbox = Flipped::over(inner, flip);
+        conformance(&sandbox, instance, [b"\x01one", b"\x01two"], 1);
+        sandbox.counts()[Method::Submit as usize]
+    }
+
+    #[test]
+    fn the_submit_suite_judges_every_answer_it_reads() {
+        let submits = submit_run(None);
+        assert!(submits > 0, "the suite submits through the sandbox");
+        for index in 0..submits {
+            for variant in 0..2 {
+                let flip = Flip {
+                    method: Method::Submit,
+                    index,
+                    variant,
+                };
+                let run = panic::catch_unwind(|| submit_run(Some(flip)));
+                assert!(
+                    run.is_err(),
+                    "the suite fails a sandbox that gives one wrong answer: {flip:?}"
+                );
+            }
+        }
     }
 }

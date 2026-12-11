@@ -1165,7 +1165,22 @@ refusal of an ended or never-issued instance and of a byte 0 of another version 
 byte, each leaving the id free; a severed log read and submit that a reached authority would refuse; and log
 reads at nonzero offsets of known output. A pass of the two suites does not establish these rules for another
 adapter. They move into the shared suite with the first real sandbox adapter, beside the rules that need the
-in-memory controls.
+in-memory controls. One rule joined the seven steps after a planted defect passed both suites and the case: a
+kind keeps its declared recovery, so `conformance_recovery` reads the recoveries of `ResourceKind::ALL` again
+once it holds a job, while the authority is out of reach and after the instance ended, and compares each read
+with the first. The three reads use the trait alone and leave every other step as the ticket has it.
+
+Each suite function has fault controls in its port file's unit tests, as the record store's suites have. A
+wrapper over the in-memory adapter counts the suite's calls by method and gives one call a wrong answer. The
+control runs the suite once for each call and each wrong answer and expects a panic every time, so an answer the
+suite stops judging fails a test. It also pins what a clean run calls: 7 submits, 5 log reads, 19 recovery reads
+and 24 probes (12 of a job, 6 of the workspace, 6 of the cache) for `conformance_recovery`, and 5 provisions (three
+for the first owner, then two for the second), 24 `held` reads and 6 releases for the compute suite, so a step
+left out fails a test too. The submit suite's control pins no count, since unit U1 changes the shared helper
+`submits_once`. Both falsifiers of P5-RECOVERY stand as named controls: a sandbox that answers `Gone` to a probe
+that did not reach the authority fails the severed step, and a backend whose `release` leaves the instance in
+`held` fails the first `held` read after a release. A sandbox that runs an empty command, or one whose byte 0 is
+0 or 2, fails the live step.
 
 `Compute` gains `held(owner)`, the owner's instances that are neither released nor ended, each with its
 `until`, in handle order; it compares no time. `provision` starts a new instance on every call, and after
@@ -1210,8 +1225,10 @@ The sandbox's added rules:
   second, and the compute adapter never takes the sandbox's lock, so those acquisitions form no cycle. Both
   adapters format no field in `Debug`, so a caller's formatter runs while neither holds a lock; code that a caller
   runs under its own locks stays outside this order. A unit test holds the sandbox's lock while an instance is
-  released and shows that a submit waiting on the lock answers `Refused`; it fails on the old order only where
-  the waiting submit read the live set before the release.
+  released and shows that a submit waiting on the lock answers `Refused`. It fails on the old order only where
+  the waiting submit read the live set before the release, so it runs eight rounds and gives the submit a rising
+  count of yields, from 0 to 10,000, before each release; on the order under the lock every round passes under
+  any schedule.
 - `log(job, from, max)` returns at most `max` bytes from offset `from` and `next`, the offset after the last
   byte returned: `Unavailable` out of reach, `Refused` for a job the sandbox does not hold (no accepted submit,
   or its instance ended) and for a `from` past the end, even with a `max` of 0, and no bytes with `next ==
@@ -1234,15 +1251,15 @@ The sandbox's added rules:
   an armed one, and the next `submit` call consumes the arm whatever that call is. A severed call answers
   `Unavailable` and accepts nothing; a reached call under `fail_next_submit` accepts nothing and answers the
   armed kind, before a `Duplicate` or a refusal, and one under `lose_next_submit_response` judges as it would
-  unarmed and answers `OutcomeUnknown`. `append` and `finish` act whether or not the authority is severed, change
+  unarmed and answers `OutcomeUnknown`. A log read and a probe leave the arm for the next submit. `append` and `finish` act whether or not the authority is severed, change
   no job state, and panic, at their caller's line and after they drop the lock, for a job the adapter does not
   hold.
 - Each function that matches over `ResourceKind`, `ResourceHandle`, `Recovery` or `Presence` carries
   `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]`. On the pinned
   toolchain both lints fail the gate's clippy run on a wildcard arm that stands for one variant and on one that
   stands for two.
-- `conformance_recovery(sandbox, instance, end, reach, run)` checks the declared recoveries and probes one
-  handle of each kind, built from `ResourceKind::ALL` by an exhaustive match, and a job with no accepted submit
+- `conformance_recovery(sandbox, instance, end, reach, run)` checks the declared recoveries, at its start and
+  again in its live, severed and ended steps, and probes one handle of each kind, built from `ResourceKind::ALL` by an exhaustive match, and a job with no accepted submit
   while the instance is live, while the authority is out of reach and after it is back; after `end` ended the
   instance it probes the job, the workspace and the cache reached, out of reach and reached again. Its caller
   passes a reached authority; only `reach` and `end` change the reach or the instance during the call; no

@@ -494,23 +494,57 @@ mod tests {
         }
     }
 
+    /// An in-memory backend that arms `answer_unknown_once` before its provision at `unknown_at`, counted from 0.
+    #[derive(Default)]
+    struct UnknownAt {
+        inner: InMemoryCompute,
+        unknown_at: usize,
+        provisions: AtomicUsize,
+    }
+
+    impl Compute for UnknownAt {
+        fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError> {
+            if self.provisions.fetch_add(1, Ordering::SeqCst) == self.unknown_at {
+                self.inner.answer_unknown_once();
+            }
+            self.inner.provision(owner, until)
+        }
+
+        fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
+            self.inner.held(owner)
+        }
+
+        fn release(&self, instance: Instance) -> Result<(), PortError> {
+            self.inner.release(instance)
+        }
+    }
+
     #[test]
     fn cleanup_releases_the_instance_of_an_unknown_provision() {
-        let compute = InMemoryCompute::default();
-        compute.answer_unknown_once();
-        let until = Timestamp::from_millis(60_000);
-        let caught =
-            panic::catch_unwind(AssertUnwindSafe(|| conformance(&compute, owners(), until)))
-                .expect_err("the unknown provision breaks the suite");
-        assert!(
-            message(caught.as_ref()).starts_with("provision answers"),
-            "the failed provision stays the reported failure"
-        );
-        assert_eq!(
-            compute.live(),
-            [],
-            "cleanup released the instance that started"
-        );
+        for unknown_at in 0..5 {
+            let compute = UnknownAt {
+                unknown_at,
+                ..UnknownAt::default()
+            };
+            let until = Timestamp::from_millis(60_000);
+            let caught =
+                panic::catch_unwind(AssertUnwindSafe(|| conformance(&compute, owners(), until)))
+                    .expect_err("the unknown provision breaks the suite");
+            assert!(
+                message(caught.as_ref()).starts_with("provision answers"),
+                "the failed provision stays the reported failure"
+            );
+            assert_eq!(
+                compute.provisions.load(Ordering::SeqCst),
+                unknown_at + 1,
+                "the suite stops at the unknown provision"
+            );
+            assert_eq!(
+                compute.inner.live(),
+                [],
+                "cleanup released the instance that started and every instance the suite held"
+            );
+        }
     }
 
     #[test]
@@ -561,5 +595,234 @@ mod tests {
             .provision(owners[1], until)
             .expect("provision answers");
         conformance(&compute, owners, until);
+    }
+
+    #[test]
+    #[should_panic(expected = "the caller passes two distinct owners")]
+    fn two_equal_owners_break_the_precondition() {
+        let [owner, _] = owners();
+        let until = Timestamp::from_millis(60_000);
+        conformance(&InMemoryCompute::default(), [owner, owner], until);
+    }
+
+    /// A backend whose every provision answers `OutcomeUnknown` and whose third `held` read, the one the suite
+    /// makes to adopt the unknown provision's instance, unwinds with a `CountsDrops` payload.
+    #[derive(Default)]
+    struct HeldUnwinds {
+        helds: AtomicUsize,
+        payload_drops: Arc<AtomicUsize>,
+    }
+
+    impl Compute for HeldUnwinds {
+        fn provision(&self, _owner: TaskId, _until: Timestamp) -> Result<Instance, PortError> {
+            Err(PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                "the handle was lost",
+            ))
+        }
+
+        fn held(&self, _owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
+            if self.helds.fetch_add(1, Ordering::SeqCst) == 2 {
+                panic::panic_any(CountsDrops(Arc::clone(&self.payload_drops)));
+            }
+            Ok(Vec::new())
+        }
+
+        fn release(&self, _instance: Instance) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cleanup_runs_no_destructor_of_a_caught_held_panic() {
+        let compute = HeldUnwinds::default();
+        let until = Timestamp::from_millis(60_000);
+        let caught =
+            panic::catch_unwind(AssertUnwindSafe(|| conformance(&compute, owners(), until)))
+                .expect_err("the unknown provision breaks the suite");
+        assert_eq!(
+            compute.helds.load(Ordering::SeqCst),
+            3,
+            "the suite reads held once after the unknown provision"
+        );
+        assert_eq!(
+            compute.payload_drops.load(Ordering::SeqCst),
+            0,
+            "the suite drops no payload of a held read that panics"
+        );
+        assert!(
+            message(caught.as_ref()).starts_with("provision answers"),
+            "the failed provision stays the reported failure"
+        );
+    }
+
+    /// The port's three methods, in the order of `Flipped::counts`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Method {
+        Provision,
+        Held,
+        Release,
+    }
+
+    /// One wrong answer: the call of `method` at `index`, counted from 0, answers wrongly in the way that
+    /// `variant` selects.
+    #[derive(Debug, Clone, Copy)]
+    struct Flip {
+        method: Method,
+        index: usize,
+        variant: usize,
+    }
+
+    /// An in-memory backend that counts its calls by method, keeps the owner of each provision and answers one
+    /// call wrongly. The wrapped adapter runs every call, so its live set is that of a sound backend. With
+    /// `keeps_released` a release answers `Ok(())` and leaves the instance live, the second falsifier of
+    /// P5-RECOVERY.
+    #[derive(Default)]
+    struct Flipped {
+        inner: InMemoryCompute,
+        flip: Option<Flip>,
+        keeps_released: bool,
+        counts: Mutex<[usize; 3]>,
+        provisioned_for: Mutex<Vec<TaskId>>,
+    }
+
+    impl Flipped {
+        /// Counts one call of `method` and returns the variant of its wrong answer where this call takes one.
+        fn turn(&self, method: Method) -> Option<usize> {
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+            let index = counts[method as usize];
+            counts[method as usize] += 1;
+            self.flip
+                .filter(|flip| flip.method == method && flip.index == index)
+                .map(|flip| flip.variant)
+        }
+    }
+
+    impl Compute for Flipped {
+        fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError> {
+            self.provisioned_for
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(owner);
+            let answer = self.inner.provision(owner, until);
+            match (self.turn(Method::Provision), answer) {
+                (Some(1), Ok(instance)) => Ok(Instance::new(instance.0 + 1_000)),
+                (Some(_), _) => Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "a flipped answer",
+                )),
+                (None, answer) => answer,
+            }
+        }
+
+        fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
+            let mut held = self.inner.held(owner)?;
+            match self.turn(Method::Held) {
+                None => {}
+                Some(0) if held.is_empty() => held.push(LiveInstance {
+                    instance: Instance::new(u64::MAX),
+                    until: Timestamp::from_millis(0),
+                }),
+                Some(0) => {
+                    for live in &mut held {
+                        live.until = Timestamp::from_millis(live.until.as_millis() + 1);
+                    }
+                }
+                Some(_) if held.is_empty() => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "a flipped answer",
+                    ));
+                }
+                Some(_) if held.len() == 1 => held.clear(),
+                Some(_) => held.reverse(),
+            }
+            Ok(held)
+        }
+
+        fn release(&self, instance: Instance) -> Result<(), PortError> {
+            let flip = self.turn(Method::Release);
+            if self.keeps_released {
+                return Ok(());
+            }
+            self.inner.release(instance)?;
+            match flip {
+                Some(_) => Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "a flipped answer",
+                )),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Runs the suite over a fresh backend and returns its calls by method and the owner of each provision.
+    fn flipped_run(flip: Option<Flip>, keeps_released: bool) -> ([usize; 3], Vec<TaskId>) {
+        let compute = Flipped {
+            flip,
+            keeps_released,
+            ..Flipped::default()
+        };
+        conformance(&compute, owners(), Timestamp::from_millis(60_000));
+        let counts = *compute
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let provisioned_for = compute
+            .provisioned_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (counts, provisioned_for)
+    }
+
+    #[test]
+    fn the_compute_suite_judges_every_answer_it_reads() {
+        let (calls, provisioned_for) = flipped_run(None, false);
+        assert_eq!(
+            calls,
+            [5, 24, 6],
+            "the suite makes 5 provisions, 24 held reads and 6 releases"
+        );
+        let [first, second] = owners();
+        assert_eq!(
+            provisioned_for,
+            [first, first, first, second, second],
+            "the suite provisions three instances for its first owner, then two for its second"
+        );
+        let wrong_answers = [
+            (Method::Provision, 2),
+            (Method::Held, 2),
+            (Method::Release, 1),
+        ];
+        for ((method, variants), count) in wrong_answers.into_iter().zip(calls) {
+            for index in 0..count {
+                for variant in 0..variants {
+                    let flip = Flip {
+                        method,
+                        index,
+                        variant,
+                    };
+                    let run = panic::catch_unwind(|| flipped_run(Some(flip), false));
+                    assert!(
+                        run.is_err(),
+                        "the suite fails a backend that gives one wrong answer: {flip:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_compute_suite_fails_a_released_instance_in_held() {
+        let caught = panic::catch_unwind(|| flipped_run(None, true))
+            .expect_err("the suite fails the backend");
+        let text = message(caught.as_ref());
+        assert!(
+            text.contains(
+                "held lists the owner's live instances with their limits, in handle order, and no released one"
+            ),
+            "the first held read after a release reports the released instance: {text}"
+        );
     }
 }
