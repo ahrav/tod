@@ -1,3 +1,5 @@
+//! The graded tests share `run_case` and `sweep`.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::io;
@@ -8,14 +10,19 @@ pub const LAST_DECISIONS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
+    /// `docs/DECISIONS.md` assigns each unit the `kind` range it may emit.
     pub kind: u16,
+    /// The slot's number, or `Decision::NO_SLOT` for a decision of the whole run.
     pub slot: u16,
+    /// The count of `slot`'s port calls that reached `Engine::before` before this decision; for `NO_SLOT`, the
+    /// count over all slots.
     pub call: u32,
     pub value: u64,
 }
 
 impl Decision {
     pub const LEN: usize = 16;
+    pub const NO_SLOT: u16 = u16::MAX;
 
     #[must_use]
     pub fn to_bytes(self) -> [u8; Self::LEN] {
@@ -113,6 +120,8 @@ pub struct Failure {
     pub detail: String,
 }
 
+/// A case gives one trace digest and one set of witness counters under either setting; `sweep` checks this at
+/// one seed of each case. A run with the oracle off still fails on a bound or a panic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Oracle {
     On,
@@ -239,29 +248,29 @@ pub struct Case {
     pub run: fn(u64, Oracle) -> Report,
 }
 
+/// `run_case` runs the named case with `Oracle::On` and writes its report line to `out`.
+///
 /// # Errors
 ///
-/// The failure text of a case that failed, or a text that names the case and the parse error of a seed that did
-/// not parse, or the case name that the list lacks.
+/// Before any write: two cases of one name in the list, no case named `name`, a seed that did not parse, or a
+/// report of another case or seed. After the write: the failure text of a failed case. A writer error, for a
+/// passing case too, comes first, followed by any failure text.
 pub fn run_case(
     cases: &[Case],
     name: &str,
     seed: Result<u64, String>,
     out: &mut dyn io::Write,
 ) -> Result<Report, String> {
+    if let Some(twice) = duplicate(cases) {
+        return Err(format!("tod-sim: the list holds two cases named {twice}"));
+    }
     let case = cases
         .iter()
         .find(|case| case.name == name)
         .ok_or_else(|| format!("tod-sim: no case of the list is named {name}"))?;
     let seed =
         seed.map_err(|error| format!("tod-sim: case {name}: TOD_SEED does not parse: {error}"))?;
-    let report = (case.run)(seed, Oracle::On);
-    if report.case != case.name {
-        return Err(format!(
-            "tod-sim: case {name} returned a report named {}",
-            report.case
-        ));
-    }
+    let report = checked(case, seed, Oracle::On).map_err(|error| format!("tod-sim: {error}"))?;
     let written = report.write_line(out);
     match (report.failure_text(), written) {
         (None, Ok(())) => Ok(report),
@@ -273,8 +282,47 @@ pub fn run_case(
     }
 }
 
+fn duplicate(cases: &[Case]) -> Option<&'static str> {
+    let mut names = BTreeSet::new();
+    cases
+        .iter()
+        .map(|case| case.name)
+        .find(|name| !names.insert(*name))
+}
+
+fn checked(case: &Case, seed: u64, oracle: Oracle) -> Result<Report, String> {
+    let report = (case.run)(seed, oracle);
+    if (report.case, report.seed) == (case.name, seed) {
+        return Ok(report);
+    }
+    Err(format!(
+        "case {} at seed {seed} returned a report of case {} at seed {}",
+        case.name, report.case, report.seed
+    ))
+}
+
+fn observed(case: &Case, seed: u64, oracle: Oracle, found: &mut Vec<String>) -> Option<Report> {
+    let report = checked(case, seed, oracle)
+        .map_err(|error| found.push(error))
+        .ok()?;
+    if let Some(failure) = &report.failure {
+        let mode = match oracle {
+            Oracle::On => "on",
+            Oracle::Off => "off",
+        };
+        found.push(format!(
+            "case {} at seed {seed} failed with the oracle {mode}: {}",
+            case.name, failure.id
+        ));
+    }
+    Some(report)
+}
+
 pub const SWEEP_SEEDS: std::ops::Range<u64> = 0..64;
 
+/// Witness occurrence counts the runs of `SWEEP_SEEDS` alone. Where `oracle_seed` lies in `SWEEP_SEEDS`, the
+/// oracle-off side of the comparison is that seed's run. The caller picks an `oracle_seed` whose run reaches a
+/// fault path.
 #[must_use]
 pub fn sweep(
     cases: &[Case],
@@ -282,44 +330,42 @@ pub fn sweep(
     witnesses: &[(&str, Option<&str>)],
     premises: &[(&str, &str)],
 ) -> Vec<String> {
+    if let Some(twice) = duplicate(cases) {
+        return vec![format!("the list holds two cases named {twice}")];
+    }
     let mut found = Vec::new();
     let mut occurred: BTreeMap<&'static str, BTreeSet<&'static str>> = BTreeMap::new();
     for case in cases {
+        let mut off = None;
         for seed in SWEEP_SEEDS {
-            let report = (case.run)(seed, Oracle::Off);
-            if report.case != case.name {
-                found.push(format!(
-                    "case {} returned a report named {}",
-                    case.name, report.case
-                ));
-            }
-            if let Some(failure) = &report.failure {
-                found.push(format!(
-                    "case {} failed at seed {seed} with the oracle off: {}",
-                    case.name, failure.id
-                ));
-            }
+            let Some(report) = observed(case, seed, Oracle::Off, &mut found) else {
+                continue;
+            };
             for (&name, _) in report.witnesses.iter().filter(|(_, count)| **count > 0) {
                 occurred.entry(name).or_default().insert(case.name);
             }
+            if seed == oracle_seed {
+                off = Some(report);
+            }
         }
-        let (off, on) = (
-            (case.run)(oracle_seed, Oracle::Off),
-            (case.run)(oracle_seed, Oracle::On),
-        );
+        if !SWEEP_SEEDS.contains(&oracle_seed) {
+            off = observed(case, oracle_seed, Oracle::Off, &mut found);
+        }
+        let Some(on) = observed(case, oracle_seed, Oracle::On, &mut found) else {
+            continue;
+        };
         let at = format!("case {} at seed {oracle_seed}", case.name);
-        if let Some(failure) = &on.failure {
-            found.push(format!("{at} failed with the oracle on: {}", failure.id));
-        }
-        if on.digest() != off.digest() {
-            found.push(format!(
-                "{at}: the digest differs between the oracle off and on"
-            ));
-        }
-        if on.witnesses != off.witnesses {
-            found.push(format!(
-                "{at}: the witness counters differ between the oracle off and on"
-            ));
+        if let Some(off) = off {
+            if on.digest() != off.digest() {
+                found.push(format!(
+                    "{at}: the digest differs between the oracle off and on"
+                ));
+            }
+            if on.witnesses != off.witnesses {
+                found.push(format!(
+                    "{at}: the witness counters differ between the oracle off and on"
+                ));
+            }
         }
         for &(premise, prefix) in premises {
             let zero = on.premises.get(premise).is_none_or(|count| *count == 0);
@@ -360,10 +406,14 @@ pub fn sweep(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
     use tod_core::records::ContentHash;
 
-    use super::{Case, Decision, Failure, FailureId, Oracle, Report, Trace, Word, run_case, sweep};
+    use super::{
+        Case, Decision, Failure, FailureId, Oracle, Report, Trace, Word, hex, run_case, sweep,
+    };
     use crate::seed::below;
 
     fn decision(value: u64) -> Decision {
@@ -394,6 +444,14 @@ mod tests {
         report
     }
 
+    fn hex_of(hash: &ContentHash) -> String {
+        let mut text = String::new();
+        for byte in hash.as_bytes() {
+            write!(text, "{byte:02x}").expect("a string takes the text");
+        }
+        text
+    }
+
     #[test]
     fn a_decision_is_sixteen_bytes_little_endian() {
         let bytes = Decision {
@@ -420,6 +478,13 @@ mod tests {
             ContentHash::of(&bytes),
             "the hash of the records' bytes"
         );
+        let reversed = [3, 2, 1].map(|value| decision(value).to_bytes()).concat();
+        assert_eq!(trace([3, 2, 1]).digest(), ContentHash::of(&reversed));
+        assert_ne!(
+            trace([3, 2, 1]).digest(),
+            trace([1, 2, 3]).digest(),
+            "the order of the records counts"
+        );
     }
 
     #[test]
@@ -433,8 +498,6 @@ mod tests {
             "failure: I6.c: a stale lease's commit applied",
             "words: crash,delay,skew",
             "the last 16 of 20 decisions, oldest first:",
-            "  #4 kind=3 slot=1 call=40 value=4",
-            "  #19 kind=3 slot=1 call=40 value=19",
             "replay: TOD_SEED=4294967296 cargo test -p tod-sim -- \
              sim::i6::stale_holder_is_fenced_inside_a_verb --exact",
             "replay: cargo run --release --locked --bin tod-sim -- --seed 4294967296 --case \
@@ -442,12 +505,56 @@ mod tests {
         ] {
             assert!(text.lines().any(|held| held == line), "{line}\n{text}");
         }
-        assert!(!text.contains("#3 "), "only the last 16 decisions:\n{text}");
         assert_eq!(
             Report::new(case, 0).failure_text(),
             None,
             "a passing report has none"
         );
+    }
+
+    #[test]
+    fn the_failure_text_shows_the_last_sixteen_decisions_in_order() {
+        for length in [0, 3, 16, 17, 20] {
+            let mut report = failed("sim::i6::a", 9);
+            report.trace = trace(0..length);
+            let text = report.failure_text().expect("a failed report");
+            let lines: Vec<&str> = text.lines().collect();
+            let shown = length.min(16);
+            let header = format!("the last {shown} of {length} decisions, oldest first:");
+            let at = lines
+                .iter()
+                .position(|line| *line == header)
+                .unwrap_or_else(|| panic!("{header}\n{text}"));
+            let expected: Vec<String> = (length - shown..length)
+                .map(|index| format!("  #{index} kind=3 slot=1 call=40 value={index}"))
+                .collect();
+            let rows: Vec<String> = lines[at + 1..lines.len() - 2]
+                .iter()
+                .map(|line| (*line).to_owned())
+                .collect();
+            assert_eq!(rows, expected, "length {length}");
+            assert_eq!(
+                lines[lines.len() - 2],
+                "replay: TOD_SEED=9 cargo test -p tod-sim -- sim::i6::a --exact"
+            );
+            assert_eq!(
+                lines[lines.len() - 1],
+                "replay: cargo run --release --locked --bin tod-sim -- --seed 9 --case sim::i6::a"
+            );
+            let digest = format!("digest: {}", hex_of(&report.digest()));
+            assert!(lines.contains(&digest.as_str()), "{digest}\n{text}");
+        }
+    }
+
+    const fn variant(id: &FailureId) -> u8 {
+        match id {
+            FailureId::Clause(_) => 0,
+            FailureId::End { .. } => 1,
+            FailureId::LivenessBound => 2,
+            FailureId::DeadSlotBound => 3,
+            FailureId::UnclassifiedError => 4,
+            FailureId::Panic => 5,
+        }
     }
 
     #[test]
@@ -464,6 +571,8 @@ mod tests {
             (FailureId::UnclassifiedError, "unclassified-error"),
             (FailureId::Panic, "panic"),
         ];
+        let variants: Vec<u8> = ids.iter().map(|(id, _)| variant(id)).collect();
+        assert_eq!(variants, [0, 1, 2, 3, 4, 5], "one id of each variant");
         for (id, text) in ids {
             assert_eq!(id.to_string(), text);
         }
@@ -477,13 +586,14 @@ mod tests {
             .witnesses
             .extend([("ack_moved", 2), ("read_failed", 1)]);
         report.premises.insert("probe_judged", 3);
+        report.accepted.extend([("settled", 5), ("closed", 4)]);
         report.words.extend([Word::Reorder, Word::Duplicate]);
         report.fault_calls = 600;
         report.liveness_calls = 41;
         let digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
         let expected = format!(
             "tod-sim case=sim::i1::a seed=7 digest={digest} words=crash,duplicate,reorder,delay,skew verdict=fail:I6.c \
-             witnesses=ack_moved:2,read_failed:1 premises=probe_judged:3 accepted=none \
+             witnesses=ack_moved:2,read_failed:1 premises=probe_judged:3 accepted=closed:4,settled:5 \
              calls=fault:600,liveness:41\n"
         );
         let mut out = Vec::new();
@@ -491,6 +601,19 @@ mod tests {
             .write_line(&mut out)
             .expect("a vector takes the line");
         assert_eq!(String::from_utf8(out).expect("the line is text"), expected);
+        let passing = Report::new("sim::i1::a", 7).line();
+        assert_eq!(
+            passing,
+            format!(
+                "tod-sim case=sim::i1::a seed=7 digest={digest} words=none verdict=pass witnesses=none \
+                 premises=none accepted=none calls=fault:0,liveness:0"
+            )
+        );
+        assert_eq!(
+            hex(&ContentHash::of(&[0])),
+            "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            "two digits for each byte, 0x02 among them"
+        );
     }
 
     fn passing(seed: u64, oracle: Oracle) -> Report {
@@ -523,30 +646,91 @@ mod tests {
         report
     }
 
+    fn counted(seed: u64, oracle: Oracle) -> Report {
+        let mut report = Report::new("sim::i4::counted", seed);
+        report.trace = trace([seed]);
+        report.witnesses.insert("zeroed", 0);
+        report
+            .witnesses
+            .insert("counted", if oracle == Oracle::On { 2 } else { 1 });
+        if seed == 63 {
+            report.witnesses.insert("late", 1);
+        }
+        report.premises.insert("zero_premise", 0);
+        report
+    }
+
+    fn off_failing(seed: u64, oracle: Oracle) -> Report {
+        let mut report = Report::new("sim::i4::off_failing", seed);
+        report.trace = trace([seed]);
+        if oracle == Oracle::Off && seed == 64 {
+            report.failure = failed("sim::i4::off_failing", seed).failure;
+        }
+        report
+    }
+
+    fn echoed(seed: u64, oracle: Oracle) -> Report {
+        let mut report = Report::new("sim::i7::echoed", seed);
+        if oracle == Oracle::Off {
+            report.failure = Some(Failure {
+                id: FailureId::Clause(format!("seed-{seed}")),
+                detail: "the seed the case received".to_owned(),
+            });
+        }
+        report
+    }
+
     fn misnamed(seed: u64, _: Oracle) -> Report {
         Report::new("sim::i5::another_name", seed)
+    }
+
+    fn reseeded(seed: u64, _: Oracle) -> Report {
+        Report::new("sim::i5::reseeded", seed + 1)
+    }
+
+    fn on_misnamed(seed: u64, oracle: Oracle) -> Report {
+        let name = match oracle {
+            Oracle::On => "sim::i5::another_name",
+            Oracle::Off => "sim::i5::on_misnamed",
+        };
+        Report::new(name, seed)
+    }
+
+    fn off_misnamed(seed: u64, oracle: Oracle) -> Report {
+        let name = if oracle == Oracle::Off && seed == 64 {
+            "sim::i5::another_name"
+        } else {
+            "sim::i5::off_misnamed"
+        };
+        Report::new(name, seed)
     }
 
     fn failing(seed: u64, _: Oracle) -> Report {
         failed("sim::i6::failing", seed)
     }
 
-    const CASES: [Case; 3] = [
+    fn twice_first(seed: u64, _: Oracle) -> Report {
+        Report::new("sim::i8::twice", seed)
+    }
+
+    fn twice_second(seed: u64, _: Oracle) -> Report {
+        let mut report = Report::new("sim::i8::twice", seed);
+        report.witnesses.insert("second_only", 1);
+        report
+    }
+
+    const fn case(name: &'static str, run: fn(u64, Oracle) -> Report) -> Case {
         Case {
-            name: "sim::i1::passing",
+            name,
             invariant: 1,
-            run: passing,
-        },
-        Case {
-            name: "sim::i2::drifting",
-            invariant: 2,
-            run: drifting,
-        },
-        Case {
-            name: "sim::i6::failing",
-            invariant: 6,
-            run: failing,
-        },
+            run,
+        }
+    }
+
+    const CASES: [Case; 3] = [
+        case("sim::i1::passing", passing),
+        case("sim::i2::drifting", drifting),
+        case("sim::i6::failing", failing),
     ];
 
     #[test]
@@ -567,7 +751,12 @@ mod tests {
         let text =
             run_case(&CASES, "sim::i6::failing", Ok(9), &mut out).expect_err("a failing case");
         assert_eq!(Some(text), failing(9, Oracle::On).failure_text());
-        assert!(!out.is_empty(), "a failing case writes its report line too");
+        let line = format!("{}\n", failing(9, Oracle::On).line());
+        assert_eq!(
+            String::from_utf8(out).expect("text"),
+            line,
+            "one report line"
+        );
 
         let error = "18446744073709551616"
             .parse::<u64>()
@@ -587,17 +776,56 @@ mod tests {
 
         let text = run_case(&CASES, "sim::i9::absent", Ok(0), &mut Vec::new());
         assert!(text.expect_err("no such case").contains("sim::i9::absent"));
+    }
 
-        let misnamed = [Case {
-            name: "sim::i5::misnamed",
-            invariant: 5,
-            run: misnamed,
-        }];
-        let text = run_case(&misnamed, "sim::i5::misnamed", Ok(0), &mut Vec::new());
-        let text = text.expect_err("a report under another name");
-        assert!(text.contains("sim::i5::another_name"), "{text}");
-        let found = sweep(&misnamed, 0, &[], &[]);
-        assert_eq!(found.len(), 64, "each of the 64 runs names the mismatch");
+    #[test]
+    fn the_case_runner_refuses_a_report_of_another_identity_or_a_doubled_name() {
+        for (run, returned) in [
+            (
+                misnamed as fn(u64, Oracle) -> Report,
+                "sim::i5::another_name at seed 3",
+            ),
+            (reseeded, "sim::i5::reseeded at seed 4"),
+        ] {
+            let list = [case("sim::i5::reseeded", run)];
+            let mut out = Vec::new();
+            let text = run_case(&list, "sim::i5::reseeded", Ok(3), &mut out);
+            let text = text.expect_err("a report of another identity");
+            let expected = format!(
+                "tod-sim: case sim::i5::reseeded at seed 3 returned a report of case {returned}"
+            );
+            assert_eq!(text, expected);
+            assert!(out.is_empty(), "the runner writes no line for it");
+        }
+        let twice = [
+            case("sim::i8::twice", twice_first),
+            case("sim::i8::twice", twice_second),
+        ];
+        let text = run_case(&twice, "sim::i8::twice", Ok(0), &mut Vec::new());
+        let text = text.expect_err("a doubled name");
+        assert_eq!(
+            text,
+            "tod-sim: the list holds two cases named sim::i8::twice"
+        );
+    }
+
+    #[test]
+    fn the_case_runner_returns_the_writers_error() {
+        let mut full: &mut [u8] = &mut [];
+        let text = run_case(&CASES, "sim::i6::failing", Ok(9), &mut full);
+        let text = text.expect_err("the writer refuses the line");
+        assert!(text.contains("the report line was not written"), "{text}");
+        let failure = failing(9, Oracle::On)
+            .failure_text()
+            .expect("a failed report");
+        assert!(text.ends_with(&failure), "{text}");
+
+        let mut full: &mut [u8] = &mut [];
+        let text = run_case(&CASES, "sim::i1::passing", Ok(7), &mut full);
+        let text = text.expect_err("a passing case meets the writer's error too");
+        assert!(
+            text.starts_with("tod-sim: case sim::i1::passing: the report line was not written")
+        );
     }
 
     #[test]
@@ -622,11 +850,17 @@ mod tests {
         let found = sweep(&CASES[..1], 7, &witnesses[..1], &premises[..1]);
         assert_eq!(found, Vec::<String>::new(), "every requirement met");
 
-        let switched = [Case {
-            name: "sim::i3::switched",
-            invariant: 3,
-            run: switched,
-        }];
+        let found = sweep(&CASES[..2], 7, &[], &[("probe_judged", "sim::i")]);
+        let expected = [
+            "case sim::i2::drifting at seed 7: the digest differs between the oracle off and on",
+            "case sim::i2::drifting at seed 7: the premise probe_judged stayed at zero with the oracle on",
+        ];
+        assert_eq!(
+            found, expected,
+            "a premise is required in every case under its prefix"
+        );
+
+        let switched = [case("sim::i3::switched", switched)];
         let found = sweep(&switched, 5, &[("off_only", None), ("on_only", None)], &[]);
         let expected = [
             "case sim::i3::switched at seed 5: the witness counters differ between the oracle off and on",
@@ -642,7 +876,7 @@ mod tests {
         );
         assert_eq!(
             found[0],
-            "case sim::i6::failing failed at seed 0 with the oracle off: I6.c"
+            "case sim::i6::failing at seed 0 failed with the oracle off: I6.c"
         );
         assert_eq!(
             found[64],
@@ -652,6 +886,80 @@ mod tests {
             found[65],
             "the premise probe_judged: no case stands under sim::i5::"
         );
+    }
+
+    #[test]
+    fn the_sweep_reads_stored_zeros_and_changed_counts() {
+        let counted = [case("sim::i4::counted", counted)];
+        let witnesses = [("zeroed", None), ("late", Some("sim::i4::"))];
+        let found = sweep(&counted, 5, &witnesses, &[("zero_premise", "sim::i4::")]);
+        let expected = [
+            "case sim::i4::counted at seed 5: the witness counters differ between the oracle off and on",
+            "case sim::i4::counted at seed 5: the premise zero_premise stayed at zero with the oracle on",
+            "the witness zeroed never occurred in any case for seeds 0 to 63",
+        ];
+        assert_eq!(
+            found, expected,
+            "a witness of seed 63 alone meets its requirement"
+        );
+    }
+
+    #[test]
+    fn the_sweep_runs_seeds_0_to_63_and_checks_both_comparison_runs() {
+        let echoed = [case("sim::i7::echoed", echoed)];
+        let found = sweep(&echoed, 100, &[], &[]);
+        let expected: Vec<String> = (0..64)
+            .chain([100])
+            .map(|seed| {
+                format!(
+                    "case sim::i7::echoed at seed {seed} failed with the oracle off: seed-{seed}"
+                )
+            })
+            .collect();
+        assert_eq!(found, expected, "each run receives its own seed");
+
+        let off_failing = [case("sim::i4::off_failing", off_failing)];
+        let found = sweep(&off_failing, 64, &[], &[]);
+        let expected = ["case sim::i4::off_failing at seed 64 failed with the oracle off: I6.c"];
+        assert_eq!(found, expected, "the oracle-off comparison run's failure");
+
+        let on_misnamed = [case("sim::i5::on_misnamed", on_misnamed)];
+        let found = sweep(&on_misnamed, 64, &[], &[]);
+        let expected = [
+            "case sim::i5::on_misnamed at seed 64 returned a report of case sim::i5::another_name at \
+             seed 64",
+        ];
+        assert_eq!(found, expected, "the oracle-on comparison run's identity");
+
+        let off_misnamed = [case("sim::i5::off_misnamed", off_misnamed)];
+        let found = sweep(&off_misnamed, 64, &[], &[]);
+        let expected = [
+            "case sim::i5::off_misnamed at seed 64 returned a report of case sim::i5::another_name at \
+             seed 64",
+        ];
+        assert_eq!(found, expected, "the oracle-off comparison run's identity");
+
+        let reseeded = [case("sim::i5::reseeded", reseeded)];
+        let found = sweep(&reseeded, 0, &[], &[]);
+        assert_eq!(
+            found.len(),
+            65,
+            "the 64 runs and the oracle-on run name the seed"
+        );
+        assert_eq!(
+            found[64],
+            "case sim::i5::reseeded at seed 0 returned a report of case sim::i5::reseeded at seed 1"
+        );
+
+        let misnamed = [case("sim::i5::misnamed", misnamed)];
+        assert_eq!(sweep(&misnamed, 0, &[], &[]).len(), 65);
+
+        let twice = [
+            case("sim::i8::twice", twice_first),
+            case("sim::i8::twice", twice_second),
+        ];
+        let found = sweep(&twice, 0, &[("second_only", None)], &[]);
+        assert_eq!(found, ["the list holds two cases named sim::i8::twice"]);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Tod's deterministic simulation rig. Each simulated worker, a slot, runs the kernel's verbs over its own
-//! `Ports` value, whose wrappers ask one engine what happens at every fallible port call. `ports` holds the
-//! wrappers and the engine trait; `report` holds the trace of a run's decisions, its digest, the report line,
-//! the failure text and the case type. The other modules are filled by the rig's later work units.
+//! `Ports` value. For each fallible port call of a live slot, the wrappers take a grant from one engine.
+//! `ports` holds the wrappers, the engine trait and the lock helper `hold`; `report` holds the trace of a run's
+//! decisions, its digest, the report line, the failure text, the case type, `run_case` and `sweep`; `seed` holds
+//! `below`, a draw below a bound.
 
 #![forbid(unsafe_code)]
 

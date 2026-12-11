@@ -1906,9 +1906,10 @@ below hold each later work unit's.
 ### The rig interposes at the six called ports
 
 Each slot gets a `Ports` value whose six fields are wrappers around the in-memory adapters of one
-`InMemoryPorts` value. Every fallible port method first asks the engine, through one trait, what happens, and
-the engine answers with a grant: the call proceeds, fails before its effect, applies and reports failure, or the
-slot crashes. The legal grants follow the port contracts:
+`InMemoryPorts` value. Every fallible port method of a live slot first asks the engine, through one trait, what
+happens, and the engine answers with a grant: the call proceeds, fails before its effect, applies and reports
+failure, or the slot crashes. A dead slot's calls take the path of the next entry. The legal grants follow the
+port contracts:
 
 | Method | Fail before the effect | Apply and report failure |
 |---|---|---|
@@ -1928,16 +1929,23 @@ The engine trait has four methods, all `&self` on a `Send + Sync` value: `before
 receives the adapter's true result; `start` marks a verb's start with the verb value and its lease where the
 verb takes one; `end` marks a verb's end with the verb, and for `intake_health` the answer and whether the probe
 is judged. A role step nests inside `before` only: `after` and the marks run no role step and call no wrapper.
+The engine runs on the rig's one thread, and a nested step uses a slot that stands on no frame of the call
+stack: the wrappers check the dead flag once, before `before`, so the engine keeps that rule. `Gate` holds the
+engine as an `Arc`, so an engine that retains a slot's `Ports` value releases it at the end of a run.
 The verb value carries the arguments that name records (the source, the task, the event id, the correlation id
-or the operation id; for `commit_step` the handled event ids, the waits' correlation ids and the intents'
+or the operation id; for `settle_wait` the core's `Settlement`, a completion's event id or a timeout; for
+`commit_step` the handled event ids, the waits' correlation ids and the intents'
 destinations). The call descriptor carries the method, from which the port follows, and the call's keys: the
 operation's id and destination for `deliver` and `lookup`, the keys of the puts for `commit`, the source for an
 intake call. The keys enter no trace record.
 
-One wrapper call runs in this order. A dead slot's call counts toward the bound of 64 and returns the port's
-unavailable error with no call on the engine or the adapter; the call past the bound panics with the public
-constant `DEAD_SLOT_PANIC` as its payload, a `&'static str`. Otherwise the wrapper calls `before`. On a crash grant it sets the slot's dead flag
-and returns unavailable; on a fail-before grant of any method but `deliver` it returns unavailable; neither
+One wrapper call runs in this order. A dead slot's fallible call counts toward the bound of 64 and returns the
+port's unavailable error with no call on the engine or the adapter; the call that received the crash grant
+stands outside the count, and `Clock::now` and `Entropy::next_u128` neither fail nor count. The 65th dead call
+panics with the public constant `DEAD_SLOT_PANIC` as its payload, a `&'static str`. Otherwise the wrapper calls
+`before` and asserts the grant against `Method::allows`, panicking with a `String` that starts with
+`ILLEGAL_GRANT` on a grant the table rules out. On a crash grant it sets the slot's dead flag
+and returns unavailable; on a legal fail-before grant of any method but `deliver` it returns unavailable; neither
 calls the adapter or `after`. Otherwise it calls the adapter, then `after` once with the adapter's true result,
 then returns that result, except that a commit that applied under an apply-and-fail grant returns
 `Unavailable`. A commit the store refused under that grant returns its true result.
@@ -1969,19 +1977,28 @@ time.
 
 A case's name is its full libtest path. The trace holds one fixed-width record for each decision of a run: 16
 bytes, four integer fields in little-endian order (`kind` as `u16`, `slot` as `u16`, `call` as `u32`, `value` as
-`u64`), with no `usize`, so a debug and a release build and any host give one encoding. The digest is the
+`u64`), with no `usize`, so a debug and a release build and any host give one encoding. `slot` is the number of
+the slot the decision belongs to, or `Decision::NO_SLOT` (`u16::MAX`) for a decision of the whole run; `call` is
+the count of that slot's port calls that reached `before` ahead of the decision, 0 before its first, and for
+`NO_SLOT` the count over every slot of the run. A nested slot's calls count on that slot. The digest is the
 core's content hash of the records' bytes in order. Addresses, wall-clock time, minted ids and `Debug` text stay
 out of the trace.
 
 The units that push decisions stand side by side, so each keeps to a range of `kind` of its own and defines its
-constants in its own module: the seed expansion and the fault plan `0x0100` to `0x01ff`, the world, slots and
-roles `0x0200` to `0x02ff`, the engine `0x0300` to `0x03ff`, and the scenarios `0x0400` to `0x04ff`. A choice
-among candidates records the number of candidates in the high 32 bits of `value` and the chosen candidate's
-plan ordinal in the low 32 bits, so a run whose candidate set changes gives another digest even where the draw
-picks the same index. `run_case` and `sweep` check that each report carries its case's name, so the replay
-commands name the case that ran.
+constants in the files it fills, whatever their module: U4, the seed expansion and the fault plan, `0x0100` to
+`0x01ff`; U6, the world, the slots and the role core with the pump step, `0x0200` to `0x02ff`; U7, the engine,
+its phases and liveness, `0x0300` to `0x03ff`; U8, the probe step and the `burst` scenario, `0x0400` to
+`0x04ff`; U9, the host and run steps, the task plan and the `tasks` scenario, `0x0500` to `0x05ff`. A choice
+among candidates records the number of candidates in the high 32 bits of `value` and the chosen candidate's plan
+ordinal in the low 32 bits, so a run whose count of candidates or whose chosen ordinal changes gives another
+digest. A change among the unchosen candidates that keeps their count leaves the record as it is; a unit that
+needs the digest to see such a change records the candidates in a decision of its own. `run_case` and `sweep`
+check that each report carries its case's name and seed, so the replay commands name the case and the seed that
+ran, and both refuse a list that holds two cases of one name.
 
-Every run prints one report line on a writer its caller passes in: the case, the seed, the digest, the words
+Every run prints one report line on a writer its caller passes in: the graded tests pass standard error and
+print there any text that `run_case` returns, and the binary writes its report lines to standard output. The
+line holds the case, the seed, the digest, the words
 whose fault changed an event in the order `crash`, `duplicate`, `reorder`, `delay`, `skew`, the verdict with its
 failure id, the counts of witnesses, premises and accepted states by name, and each phase's count of port
 calls. The line holds no elapsed time. The failure ids form a closed list: a clause id, an end condition's name
@@ -1998,16 +2015,26 @@ output; the replay gives the rest.
 ### The case type and the two functions the graded test files share
 
 A case is a name, which is its full libtest path, the invariant it gives evidence for, and a function from a
-seed and an oracle switch to a report. Two functions of `tod_sim::report` stand once for both graded test files.
+seed and an oracle switch to a report. The oracle reads a run and never steers it, so a case gives one trace
+digest and one set of witness counters with the oracle off and on; a run with the oracle off still fails on a
+bound or a panic. Which checks the switch turns off is the engine's entry. Two functions of `tod_sim::report`
+stand once for both graded test files.
 `run_case` runs the case that a list holds under a given name with the whole oracle on. It takes the seed as
 the value its caller read, or the caller's parse error as text, so no other unit imports a type to report a
-failed parse. It writes the report line to the caller's writer and returns the report, or the failure text where
-the case failed, the seed did not parse or the list holds no case of that name. `sweep` runs a list of cases for
+failed parse. It writes the report line to the caller's writer and returns the report. It returns a text in
+place of the report, before it writes anything, where the list holds two cases of one name or none of the given
+name, the seed did not parse, or the report names another case or seed; after the line, the failure text where
+the case failed; and where the writer fails, for a passing case too, the writer's error with any failure text
+behind it. `sweep` runs a list of cases for
 seeds 0 to 63 with the oracle off against a list of required witness counters, each with the case prefix it
 must occur in, or none for any case of the list. For one seed of each case, which its caller passes, it also
-runs the case with the oracle off and on, compares the digests and the witness counters of the two runs, and
+compares the oracle-off and oracle-on runs: the oracle-off run is the loop's own where the seed lies in 0 to 63,
+and a run of its own otherwise, whose witnesses count toward no requirement. It compares the digests and the
+witness counters of the two runs, and
 checks each required premise count on the oracle-on run, which must be one at least in every case under its
-prefix. It returns one line for each requirement that is missing or unequal, and one for each failed run.
+prefix. It returns one line for each requirement that is missing or unequal, one for each failed run, and one
+for each report of another case or seed, whose run it leaves out of every comparison. A list that holds two
+cases of one name returns that one line, and no case runs.
 
 ### The crate's rules
 
@@ -2026,10 +2053,12 @@ prefix. It returns one line for each requirement that is missing or unequal, and
   `std::thread` and `set_hook`, so a run iterates ordered collections, starts no thread, keeps no mutable
   process-wide state and reads no host clock.
 - Every item, field and type that another module or a later unit reads is `pub` in the unit that adds it. The
-  scripted engine of the wrappers' tests stands under `cfg(test)` as `pub(crate)`, so the tests of later units
-  use it and write no second one.
+  scripted engine of the wrappers' tests stands under `cfg(test)` as `pub(crate)`, so the unit tests of later
+  units inside the crate use it and write no second one; the integration tests under `tests/` reach the library
+  alone.
 - A draw below a bound, `seed::below`, is the remainder of a stream's next value, where a stream is one value of
-  the core's seeded generator type. It takes one value of the stream on every call.
+  the core's seeded generator type. It takes one value of the stream on every call, for a bound of 1 too, so a
+  stream's position after a decision is the same however many candidates stood.
 
 ### Seeds and the fault plan
 

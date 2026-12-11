@@ -1,6 +1,9 @@
+//! Draws from the core's seeded generator.
+
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 
-/// `below` consumes one stream value per call and returns its remainder modulo `bound`.
+/// `below` consumes one stream value per call, for a bound of 1 too, and returns its remainder modulo `bound`.
+/// The stream's position after a decision is then the same however many candidates stood.
 ///
 /// # Panics
 ///
