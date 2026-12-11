@@ -6,10 +6,11 @@
 //! The case keeps each directory it recorded in place until `finish`: an unlink through a replaced or
 //! mounted parent removes the name that the parent then holds. Before its first unlink, `finish` checks
 //! that the case's directory, each recorded directory and each parent of a recorded name below the case's
-//! directory is a directory and no link, and that the case's directory and each recorded directory that
-//! existed when the case recorded it keeps the device and inode it had then. A bind mount over such a
-//! directory, on the same device or another, changes its inode. A replacement made between that check and an
-//! unlink stays outside the check.
+//! directory is a directory and no link, and that the case's directory and each recorded directory keeps the
+//! device and inode it had when the case recorded it after it existed: a store root is recorded before
+//! `create` makes it and once more after. A bind mount over such a directory, on the same device or another,
+//! changes its inode. A directory the case never recorded after it existed is checked as a directory alone,
+//! and a replacement made between the check and an unlink stays outside the check.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,12 +86,25 @@ impl Scratch {
         path
     }
 
+    /// `made_dir` records a directory of the case, which may be made later. Its first call after the
+    /// directory exists records the directory's device and inode, and later calls keep them.
     pub fn made_dir(&self, path: impl Into<PathBuf>) -> PathBuf {
         let path = self.inside(path.into());
-        self.dirs
-            .borrow_mut()
-            .entry(path.clone())
-            .or_insert_with(|| identity(&path));
+        let mut dirs = self.dirs.borrow_mut();
+        let known = dirs.entry(path.clone()).or_default();
+        if known.is_none() {
+            *known = identity(&path);
+        }
+        path
+    }
+
+    /// `remade_dir` records the directory the case itself put at a recorded name, with the device and inode
+    /// the name holds now.
+    pub fn remade_dir(&self, path: impl Into<PathBuf>) -> PathBuf {
+        let path = self.inside(path.into());
+        let found = identity(&path);
+        assert!(found.is_some(), "{path:?} holds a directory");
+        self.dirs.borrow_mut().insert(path.clone(), found);
         path
     }
 

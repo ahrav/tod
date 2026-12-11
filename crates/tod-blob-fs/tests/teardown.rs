@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use scratch::Scratch;
+use tod_blob_fs::{Durability, FsBlobStore};
 
 const ROLE: &str = "TOD_BLOB_FS_TEARDOWN_ROLE";
 const CASE: &str = "a_teardown_leaves_a_mount_inside_the_case_and_what_it_holds";
@@ -105,6 +106,42 @@ fn a_teardown_refuses_a_recorded_directory_that_a_link_or_another_directory_repl
         fs::remove_dir(&case).expect("remove the case's directory");
         outside.finish();
     }
+}
+
+#[test]
+fn a_teardown_refuses_a_store_root_recorded_before_create_made_it_and_then_replaced() {
+    let dir = Scratch::new(base(), "teardown-reserved", None);
+    let root = dir.made_dir(dir.join("root"));
+    dir.made_file(root.join("LAYOUT"));
+    drop(FsBlobStore::create(&root, Durability::Full).expect("create a store"));
+    dir.made_dir(&root);
+    let sibling = dir.owner_dir(dir.join("sibling"));
+    let kept = dir.made_file(sibling.join("kept"));
+    fs::write(&kept, b"sibling").expect("write the sibling's file");
+    let moved = dir.join("moved");
+    fs::rename(&root, &moved).expect("move the store root aside");
+    fs::create_dir(&root).expect("put another directory at the root's name");
+    fs::write(root.join("LAYOUT"), b"other").expect("write a file of the marker's name");
+    let case = dir.to_path_buf();
+    refused(dir, &root);
+    assert_eq!(
+        fs::read(root.join("LAYOUT")).expect("read the replacement's file"),
+        b"other"
+    );
+    assert_eq!(
+        fs::read(&kept).expect("read the sibling's file"),
+        b"sibling"
+    );
+    assert!(
+        moved.join("LAYOUT").is_file(),
+        "the moved root keeps its marker"
+    );
+    fs::remove_file(root.join("LAYOUT")).expect("remove the replacement's file");
+    fs::remove_dir(&root).expect("remove the replacement");
+    fs::remove_dir_all(&moved).expect("remove the moved root");
+    fs::remove_file(&kept).expect("remove the sibling's file");
+    fs::remove_dir(&sibling).expect("remove the sibling");
+    fs::remove_dir(&case).expect("remove the case's directory");
 }
 
 #[test]

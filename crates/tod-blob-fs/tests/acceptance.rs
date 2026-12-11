@@ -141,8 +141,11 @@ mod acceptance {
                 root.join(name_of(compartment))
             }
 
-            fn create(root: &Path) -> FsBlobStore {
-                FsBlobStore::create(root, Durability::Full).expect("create a store")
+            /// `create` makes a store at a root the case recorded, then records the root's device and inode.
+            fn create(dir: &Scratch, root: &Path) -> FsBlobStore {
+                let store = FsBlobStore::create(root, Durability::Full).expect("create a store");
+                dir.made_dir(root);
+                store
             }
 
             fn open(root: &Path) -> FsBlobStore {
@@ -527,7 +530,7 @@ mod acceptance {
                 }
                 let dir = fresh_case("repeats_write_nothing");
                 let root = made_store(&dir, dir.join("root"), &schedule.compartments);
-                drop(create(&root));
+                drop(create(&dir, &root));
                 Running::start("repeats_write_nothing", &dir, "first", Stdio::null()).succeeds();
                 for at in 0..2 {
                     assert_eq!(
@@ -631,7 +634,7 @@ mod acceptance {
                 let dir = fresh_case("a_repeat_is_the_stores_knowledge");
                 let root = made_store(&dir, dir.join("root"), &[home]);
                 {
-                    let store = create(&root);
+                    let store = create(&dir, &root);
                     assert_eq!(store.put(home, &bytes), Ok(hash));
                     let deleted = engine_open(&file_of(&root, home))
                         .execute("DELETE FROM blob WHERE hash = ?1", [&hash.as_bytes()[..]])
@@ -715,7 +718,7 @@ mod acceptance {
                 let dir = fresh_case("a_flipped_byte_is_refused_and_repaired");
                 let root = made_store(&dir, dir.join("root"), &[home]);
                 {
-                    let store = create(&root);
+                    let store = create(&dir, &root);
                     for bytes in others.iter().chain([&target]) {
                         assert_eq!(store.put(home, bytes), Ok(hash_of(bytes)));
                     }
@@ -915,7 +918,7 @@ mod acceptance {
                 let dir = fresh_case(CASE);
                 let root = made_store(&dir, dir.join("root"), &[plan.home]);
                 assert_eq!(
-                    create(&root).put(plan.home, &plan.warm),
+                    create(&dir, &root).put(plan.home, &plan.warm),
                     Ok(hash_of(&plan.warm))
                 );
                 let mut held = vec![plan.warm.clone()];
@@ -1027,7 +1030,7 @@ mod acceptance {
                 let unmarked_name = name_of(Draws::new(5).compartment());
                 let dir = fresh_case("refused_roots");
                 let made = made_store(&dir, dir.join("made"), &[]);
-                drop(create(&made));
+                drop(create(&dir, &made));
                 let marker = fs::read(made.join(MARKER)).expect("read the created marker");
                 assert_eq!(
                     marker,
@@ -1255,6 +1258,7 @@ mod acceptance {
                 let nosync = made_store(&dir, dir.join("nosync"), &[]);
                 let created = FsBlobStore::create(&nosync, Durability::NoSync)
                     .expect("create a NoSync store");
+                dir.made_dir(&nosync);
                 assert_eq!(
                     created.durability(),
                     Durability::NoSync,
@@ -1310,6 +1314,7 @@ mod acceptance {
                     "the process's umask keeps the owner's bits of the new directory"
                 );
                 drop(FsBlobStore::create(&given, Durability::NoSync).expect("create in it"));
+                dir.made_dir(&given);
                 let mode = fs::metadata(&given)
                     .expect("stat the root")
                     .permissions()
@@ -1389,7 +1394,7 @@ mod acceptance {
                 let dir = fresh_case("refused_compartment_files");
                 let scratch = made_store(&dir, dir.join("scratch"), &[home, other]);
                 {
-                    let store = create(&scratch);
+                    let store = create(&dir, &scratch);
                     for compartment in [home, other] {
                         assert_eq!(store.put(compartment, &payload), Ok(hash));
                     }
@@ -1639,7 +1644,7 @@ mod acceptance {
                     ),
                 ];
                 let root = made_store(&dir, dir.join("root"), &[working, home]);
-                let store = create(&root);
+                let store = create(&dir, &root);
                 assert_eq!(store.put(working, &payload), Ok(hash));
                 let path = file_of(&root, home);
                 let names = engine_files(&path);
@@ -1957,7 +1962,7 @@ mod acceptance {
                 let templates = dir.owner_dir(dir.join("templates"));
                 let scratch = made_store(&dir, dir.join("scratch"), &[home]);
                 assert_eq!(
-                    create(&scratch).put(home, &sentinel),
+                    create(&dir, &scratch).put(home, &sentinel),
                     Ok(hash_of(&sentinel))
                 );
                 let tableless = dir.made_database(templates.join("tableless"));
@@ -1977,7 +1982,7 @@ mod acceptance {
                         .expect("write a template");
                 }
                 let root = made_store(&dir, dir.join("root"), &[home]);
-                drop(create(&root));
+                drop(create(&dir, &root));
                 let running = Running::start(CASE, &dir, "leftovers", Stdio::null());
                 let pid = running.child.id();
                 for counter in 0..=LEFTOVERS.len() {
@@ -2065,7 +2070,7 @@ mod acceptance {
                 let dir = fresh_case(case);
                 let root = made_store(&dir, dir.join("root"), &[home, second, never]);
                 {
-                    let store = create(&root);
+                    let store = create(&dir, &root);
                     for compartment in [home, second] {
                         assert_eq!(store.put(compartment, &warm), Ok(hash_of(&warm)));
                     }
@@ -2313,7 +2318,7 @@ mod acceptance {
                 }
                 let dir = fresh_case(CASE);
                 let root = made_store(&dir, dir.join("root"), &homes);
-                drop(create(&root));
+                drop(create(&dir, &root));
                 let (release, signal) = std::io::pipe().expect("make the release pipe");
                 let mut children: Vec<Running> = (0..STAGGERS.len() * 2)
                     .map(|racer| {
@@ -2378,7 +2383,7 @@ mod acceptance {
                     );
                 }
                 let root = made_store(&dir, dir.join("root"), &[home]);
-                let store = create(&root);
+                let store = create(&dir, &root);
                 assert_eq!(store.put(home, &payload), Ok(hash_of(&payload)));
                 assert_eq!(mode(&root), 0o700, "the root");
                 let mut files = engine_files(&file_of(&root, home));
@@ -2407,7 +2412,7 @@ mod acceptance {
                 let dir = fresh_case("a_damaged_page_quarantines_the_writer");
                 let root = made_store(&dir, dir.join("root"), &[home, second]);
                 {
-                    let store = create(&root);
+                    let store = create(&dir, &root);
                     for (compartment, bytes) in [(home, &large), (home, &small), (second, &small)] {
                         assert_eq!(store.put(compartment, bytes), Ok(hash_of(bytes)));
                     }
@@ -2487,7 +2492,7 @@ mod acceptance {
                 let third = draws.bytes(len + 2);
                 let dir = fresh_case("a_failed_sync_is_reported");
                 let moved = made_store(&dir, dir.join("moved"), &[home]);
-                assert_eq!(create(&moved).put(home, &bytes), Ok(hash_of(&bytes)));
+                assert_eq!(create(&dir, &moved).put(home, &bytes), Ok(hash_of(&bytes)));
                 let warmed = open(&moved);
                 assert_eq!(warmed.get(home, &hash_of(&bytes)), Ok(Some(bytes.clone())));
                 let away = dir.join("away");
@@ -2537,10 +2542,11 @@ mod acceptance {
                         "a create that failed before the marker's publication leaves no marker"
                     );
                     drop(FsBlobStore::create(&failed, Durability::Full).expect("a retry creates"));
+                    dir.made_dir(&failed);
                     assert_eq!(open(&failed).durability(), Durability::Full);
                 }
                 let root = made_store(&dir, dir.join("root"), &[home, fresh]);
-                assert_eq!(create(&root).put(home, &bytes), Ok(hash_of(&bytes)));
+                assert_eq!(create(&dir, &root).put(home, &bytes), Ok(hash_of(&bytes)));
                 let installed = open(&root);
                 assert_eq!(
                     installed.get(home, &hash_of(&bytes)),
@@ -2596,7 +2602,7 @@ mod acceptance {
                 let hash = hash_of(&bytes);
                 let dir = fresh_case(CASE);
                 let root = made_store(&dir, dir.join("root"), &[home, fresh]);
-                assert_eq!(create(&root).put(home, &bytes), Ok(hash));
+                assert_eq!(create(&dir, &root).put(home, &bytes), Ok(hash));
                 let mode = |path: &Path, mode: u32| {
                     fs::set_permissions(path, Permissions::from_mode(mode)).expect("set a mode");
                 };
@@ -2729,7 +2735,7 @@ mod acceptance {
                 let dir = fresh_case(CASE);
                 dir.made_file(dir.join("control"));
                 let root = made_store(&dir, dir.join("root"), &[home]);
-                drop(create(&root));
+                drop(create(&dir, &root));
                 let Ok(mut running) =
                     Running::start_under_a_file_size_limit(CASE, &dir, "limited", 16)
                 else {

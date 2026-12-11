@@ -29,6 +29,13 @@ fn made_store(dir: &Scratch, root: &Path, compartments: &[CompartmentId]) {
     }
 }
 
+/// `created` makes a store at a root the case recorded, then records the root's device and inode.
+fn created(dir: &Scratch, root: &Path, durability: Durability) -> FsBlobStore {
+    let store = FsBlobStore::create(root, durability).expect("create a store");
+    dir.made_dir(root);
+    store
+}
+
 fn compartment(draw: u128) -> CompartmentId {
     CompartmentId::of(
         ScopeId::mint(Timestamp::from_millis(7), draw).expect("time 7 lies inside the id range"),
@@ -60,7 +67,7 @@ fn adopt_sets_the_synchronous_level_of_the_marker() {
         let (adopted, lazy) = (compartment(1), compartment(2));
         made_store(&dir, &root, &[adopted, lazy]);
         {
-            let store = FsBlobStore::create(&root, durability).expect("create a store");
+            let store = created(&dir, &root, durability);
             for at in [adopted, lazy] {
                 assert_eq!(store.put(at, b"x"), Ok(ContentHash::of(b"x")));
             }
@@ -102,7 +109,7 @@ fn adopt_refuses_a_compartment_the_handle_holds_open() {
     let (lazy, adopted) = (compartment(3), compartment(4));
     made_store(&dir, &root, &[lazy, adopted]);
     {
-        let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+        let store = created(&dir, &root, Durability::Full);
         for at in [lazy, adopted] {
             assert_eq!(store.put(at, b"y"), Ok(ContentHash::of(b"y")));
         }
@@ -142,9 +149,7 @@ fn adopt_refuses_a_connection_it_cannot_own() {
     let at = compartment(5);
     made_store(&dir, &root, &[at]);
     assert_eq!(
-        FsBlobStore::create(&root, Durability::Full)
-            .expect("create a store")
-            .put(at, b"z"),
+        created(&dir, &root, Durability::Full).put(at, b"z"),
         Ok(ContentHash::of(b"z"))
     );
     let store = FsBlobStore::open(&root).expect("open the store");
@@ -198,7 +203,7 @@ fn a_payload_over_the_length_limit_is_refused() {
     let root = dir.join("root");
     let at = compartment(6);
     made_store(&dir, &root, &[at]);
-    drop(FsBlobStore::create(&root, Durability::Full).expect("create a store"));
+    drop(created(&dir, &root, Durability::Full));
     let store = FsBlobStore::open(&root).expect("open the store");
     assert_eq!(store.put(at, b"small"), Ok(ContentHash::of(b"small")));
     drop(store);
@@ -253,7 +258,7 @@ fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (Scratch, PathBuf) {
     let dir = fresh(name);
     let root = dir.join("root");
     made_store(&dir, &root, &[at]);
-    let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+    let store = created(&dir, &root, Durability::Full);
     assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
     (dir, root)
 }
@@ -269,9 +274,7 @@ fn adopt_refuses_the_same_compartment_under_another_root() {
     let second = dir.join("second");
     made_store(&dir, &second, &[at]);
     assert_eq!(
-        FsBlobStore::create(&second, Durability::Full)
-            .expect("create a second store")
-            .put(at, b"b"),
+        created(&dir, &second, Durability::Full).put(at, b"b"),
         Ok(ContentHash::of(b"b"))
     );
     let store = open(&first);
@@ -439,7 +442,7 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
         let dir = fresh(&format!("the_first_put_syncs_the_log_{durability:?}"));
         let root = dir.join("root");
         made_store(&dir, &root, &[at]);
-        let created = FsBlobStore::create(&root, durability).expect("create a store");
+        let created = created(&dir, &root, durability);
         assert_eq!(created.put(at, b"w"), Ok(ContentHash::of(b"w")));
         drop(created);
         let store = open(&root);
@@ -821,12 +824,14 @@ fn adopt_refuses_a_connection_whose_file_moved() {
     let stale = open_file(&open(&root).path(at)).expect("open the old file");
     made_store(&dir, &dir.join("away"), &[at]);
     fs::rename(&root, dir.join("away")).expect("move the old root away");
+    dir.made_dir(dir.join("away"));
     assert_eq!(
         FsBlobStore::create(&root, Durability::Full)
             .expect("create a new root at the same path")
             .put(at, b"new"),
         Ok(ContentHash::of(b"new"))
     );
+    dir.remade_dir(&root);
     let store = open(&root);
     assert_eq!(store.adopt(at, stale), Err(OpenError::OtherFile));
     for suffix in crate::file::ENGINE_FILES {
@@ -855,9 +860,7 @@ fn adopt_reads_the_file_name_past_a_temp_table_of_the_pragmas_name() {
     let second = dir.join("second");
     made_store(&dir, &second, &[at]);
     assert_eq!(
-        FsBlobStore::create(&second, Durability::Full)
-            .expect("create a second store")
-            .put(at, b"s"),
+        created(&dir, &second, Durability::Full).put(at, b"s"),
         Ok(ContentHash::of(b"s"))
     );
     let store = open(&root);
@@ -902,9 +905,7 @@ fn adopt_accepts_its_file_under_a_root_whose_name_is_no_utf8() {
     let root = dir.join(std::ffi::OsStr::from_bytes(b"root-\xff"));
     made_store(&dir, &root, &[at]);
     assert_eq!(
-        FsBlobStore::create(&root, Durability::Full)
-            .expect("create a store")
-            .put(at, b"u"),
+        created(&dir, &root, Durability::Full).put(at, b"u"),
         Ok(ContentHash::of(b"u"))
     );
     let store = open(&root);
@@ -931,9 +932,7 @@ fn adopt_refuses_a_utf16_connection_on_a_root_whose_name_reads_as_another_root()
     for (root, bytes) in [(&lone, b"lone"), (&spelled, b"utf8")] {
         made_store(&dir, root, &[at]);
         assert_eq!(
-            FsBlobStore::create(root, Durability::Full)
-                .expect("create a store")
-                .put(at, bytes),
+            created(&dir, root, Durability::Full).put(at, bytes),
             Ok(ContentHash::of(bytes))
         );
     }

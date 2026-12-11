@@ -1104,8 +1104,11 @@ on a mount point and on a directory that holds an entry the case did not record.
 mounted parent removes the name that the parent then holds, so the case keeps each directory it recorded in
 place until the teardown, and before its first unlink the teardown checks that the case's directory, each
 recorded directory and each parent of a recorded name is a directory and no link, and that the case's directory
-and each recorded directory that existed when the case recorded it keep their device and inode; a bind mount
-over such a directory changes its inode. The check fails the case with the path and removes nothing; a
+and each recorded directory keep the device and inode they had when the case recorded them after they existed;
+a bind mount over such a directory changes its inode. A store root is recorded before `create` makes it and once
+more after, through the test files' `create` helpers, so its device and inode are known from then on; a case
+that itself puts a new directory at a recorded name records it again, and a directory never recorded after it
+existed is checked as a directory alone (the second delta round's C1). The check fails the case with the path and removes nothing; a
 replacement made between the check and an unlink stays outside it. Setup makes each directory with mode 0700
 and changes no mode by path afterwards: it reads the new entry without following a link and fails the case
 where the umask took an owner bit. A teardown that cannot finish fails the case with the
@@ -1115,7 +1118,8 @@ links, since such a guard is judged by every form it misses, and it answers the 
 and C83 and C84 (round 2); the check of the recorded directories answers C3 and C69 of the delta round and
 narrows that sentence to the case's own directories. One helper, `tests/support/scratch.rs`, holds it for the unit tests and for every
 test binary, and its own tests show a link's target, a linked ancestor's other entries, and the contents of a
-bind mount, a link or another directory put at a recorded directory's name left whole.
+bind mount, a link or another directory put at a recorded directory's name left whole, a store root reserved
+before `create` included.
 
 ## SQLite record store
 
