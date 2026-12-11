@@ -1130,6 +1130,156 @@ commits, changes under review and reviews; of build, seed, invariant and artifac
 A provisional port joins the wiring when a verb first calls it. This entry names all nineteen, so the ticket that
 adds the thirteen adds their files and cases and no entry.
 
+### The sandbox runs jobs on compute instances and declares recovery
+
+This entry redefines a provisional method of "Six ports are called at M0 and thirteen are provisional", as
+#1's decision 7 asks of a redefinition, and adds methods to two provisional ports.
+
+`Sandbox::submit` takes the instance as its first parameter: `submit(sandbox, correlation, command)` runs one
+job of that instance under the correlation id. A new tool call made after its stored wait timed out runs in a
+new instance under a new correlation id, while a retry of a submit whose reply was lost or timed out keeps its
+id. A stale holder's late submit names its old instance; once that instance was released or its backend ended
+it, the submit is refused where its id was never accepted, and an id accepted before answers `Duplicate` on any
+instance. A second start method would leave two ways to start a job. The redefined `submit` forces three
+changes in `conformance::sandbox::in_memory`: the suite function gains its `instance` parameter; the case builds
+a compute adapter, provisions an instance and builds the sandbox with `InMemorySandbox::new(compute)`; and the
+two command literals gain the version byte. The in-memory sandbox is built over an `Arc<InMemoryCompute>` and
+derives no `Default`, so it departs from the rule of #8's ticket that an in-memory adapter derives `Default` and
+has no `new`: its instances are the compute adapter's, and a sandbox without them has nothing to run a job on.
+`JobLog`, `LiveInstance` and `Submission` keep the public fields with no constructor that the ticket's Scope
+gives them, which departs from #8's rule that a value type has a constructor; each is a plain answer that a
+caller reads field by field. The rustdoc of `Submitted` in `runner.rs` still says that the in-memory adapters
+model only acceptance; this unit leaves `runner.rs` unchanged, as its ticket bounds it, so `Sandbox::submit`
+states how the sandbox's result arrives and the unit that next edits `runner.rs` rewords that sentence.
+
+The sandbox's module of `crates/tod-core/tests/conformance.rs` departs from "The two list files keep one form"
+in two points. It holds four `#[should_panic]` cases beside `in_memory`, one for each control and each way a job
+leaves the adapter's hold: a `#[should_panic]` case checks its panic message at the test's boundary, so each
+such check is a test of its own, and each name still starts with `conformance::sandbox::`, the prefix the grader
+filters on. It holds two module-level helpers, `job` and `ended_job`, because `in_memory` and the panic cases
+share them; the helpers that only `in_memory` uses stand inside it.
+
+The sandbox's suites depart from "A port's suite asserts what the port's own methods can set up". The ticket
+fixes the seven steps of `conformance_recovery` and the signatures of both suites, so rules that the trait alone
+can set up stand only in `conformance::sandbox::in_memory`: a workspace and a cache live with no job; a repeat
+that answers `Duplicate` before its command is judged, across instances and after either instance ended; a
+refusal of an ended or never-issued instance and of a byte 0 of another version followed by a later version
+byte, each leaving the id free; a severed log read and submit that a reached authority would refuse; and log
+reads at nonzero offsets of known output. A pass of the two suites does not establish these rules for another
+adapter. They move into the shared suite with the first real sandbox adapter, beside the rules that need the
+in-memory controls. The suite checks each kind's recovery against its first declaration on a second read,
+after a job is accepted, and after each change in reach or instance liveness. A second fresh id in the outage
+step lets the suite retry on the live instance after restore without consuming the id used to test refusal
+after the instance ends.
+
+Each suite function has fault controls in its port file's unit tests, as the record store's suites have. A
+wrapper over the in-memory adapter counts the suite's calls by method and gives one call a wrong answer. The
+control sweeps each call with the wrong answers listed for that method and expects a panic every time. A
+separate compute case makes the first release report success while leaving the instance live. The tests
+also pin what a clean run calls: 9 submits, 5 log reads, 24 recovery reads
+and 24 probes (12 of a job, 6 of the workspace, 6 of the cache) for `conformance_recovery`, and 5 provisions (three
+for the first owner, then two for the second), 24 `held` reads and 6 releases for the compute suite, so a step
+left out fails a test too. The submit suite's control pins no count, since unit U1 changes the shared helper
+`submits_once`. Both falsifiers of P5-RECOVERY stand as named controls: a sandbox that answers `Gone` to a probe
+that did not reach the authority fails the severed step, and a backend whose `release` leaves the instance in
+`held` fails the first `held` read after a release. A sandbox that runs an empty command, or one whose byte 0 is
+0 or 2, fails the live step.
+
+`Compute` gains `held(owner)`, the owner's instances that are neither released nor ended, each with its
+`until`, in handle order; it compares no time. `provision` starts a new instance on every call, and after
+`OutcomeUnknown` the caller finds an instance whose handle it lacks through `held`. `held` lists every live
+instance of the owner, the unknown provision's once the backend has started it, and names no request, so the
+caller accounts for every instance it lists; an empty read leaves open whether the failed call took effect or
+will take effect later. A handle carries no backend: it names an instance only in the backend that issued it, and
+each port that takes one judges it against its own backend. A backend ends an instance once its own clock
+reaches `until`; an ended instance stays ended, its handle is never issued again, and it leaves `held`.
+`InMemoryCompute` keeps a live map of each instance's owner and `until` and reads no clock; its controls are
+`live`, `reap(now)`, which ends each instance whose `until` is at or before `now`, and `answer_unknown_once`,
+after which the next `provision` starts its instance and answers `OutcomeUnknown`; where every handle is used,
+that call consumes the arm and answers `Refused`, as an unarmed call does. The compute suite checks `held` of
+both owners after every provision and release, and first asserts that neither owner holds an instance. Its
+caller reserves both owners to the suite until the call returns and runs it on a backend that serves no workload
+a wrong handle could name, since the cleanup releases every handle the adapter returned. The suite keeps an
+instance in its cleanup list until `release` succeeds and both owners' `held` reads confirm the expected sets.
+If a backend reports success without ending the instance, cleanup attempts the release again. After an
+`OutcomeUnknown` provision the suite reads `held` of the owner once and takes each listed instance into the
+cleanup before it reports the failed provision.
+
+The sandbox's added rules:
+
+- `submit` judges in this order: an authority out of reach answers `Unavailable`; an id accepted before answers
+  `Duplicate`, whatever instance and command the repeat names; an instance that ended, was released or was
+  never issued answers `Refused`; a command that is empty or whose byte 0 is not `COMMAND_V1` (1) answers
+  `Refused`; otherwise one job is accepted and the answer is `New`. The key is the correlation id alone,
+  across instances, and `sandbox` names an instance of the sandbox's compute backend. After `OutcomeUnknown` a
+  job may stand under the id; a retry is judged in the same order, and one that succeeds answers `New` or
+  `Duplicate`. The job's result arrives later as an intake event under the correlation id.
+- The in-memory adapter reads the compute adapter's live set under its own lock, in the same hold in which it
+  checks the accepted ids and inserts the new job, and reads it only for an id with no accepted submit. The
+  ticket's Scope placed that read before the lock. That order admits two overlapping submits of one fresh id on
+  one live instance, each reached, unarmed and with a valid command, with a release between them, that answer
+  `New` and `Refused`: the first read the instance live before the release, the second judged after it, found no
+  accepted id and refused the ended instance, and the first then inserted its job. No order of the two calls and
+  the release gives that pair. Under the lock, every read and write of the sandbox's jobs for one call happens in
+  one hold, so the call takes effect at its read of the live set; a release that lands after the read orders
+  after the acceptance, and the job then reads gone, as a job of any released instance does. Overlapping submits
+  of one id accept at most one job; under those conditions the pair answers `New` and `Duplicate`, or `Refused`
+  twice, and a lost response can stand for an accepted job. The adapters' own methods that hold both locks
+  (`submit`, `log`, `probe`, `append` and `finish`) take the sandbox's lock first and the compute adapter's
+  second, and the compute adapter never takes the sandbox's lock, so those acquisitions form no cycle. Both
+  adapters format no field in `Debug`, so a caller's formatter runs while neither holds a lock; code that a caller
+  runs under its own locks stays outside this order. A unit test releases the instance immediately before
+  `submit` acquires the sandbox lock. A liveness read before that boundary sees the instance live and admits
+  the job; a read under the lock sees the release and refuses it. The test needs no thread scheduling, and
+  the release hook is compiled only for unit tests.
+- `log(job, from, max)` returns at most `max` bytes from offset `from` and `next`, the offset after the last
+  byte returned: `Unavailable` out of reach, `Refused` for a job the sandbox does not hold (no accepted submit,
+  or its instance ended) and for a `from` past the end, even with a `max` of 0, and no bytes with `next ==
+  from` at the end or for a `max` of 0. Otherwise it returns at least one byte: the contiguous bytes from
+  `from`, at most `max` of the output in that read's view, with `next` equal to `from` plus their count. A short
+  read is allowed. An empty read with a positive `max` marks the current end of the output, which a live job can
+  extend, and says nothing of whether the job has finished. A byte at an offset never changes.
+- The resource kinds are a closed set, `Job`, `Workspace` and `Cache`, and `recovery(kind)` answers one value
+  for each on every call. A job is `Reattach`; the in-memory adapter declares `Rebuild` for a workspace and
+  `Recompute` for a cache.
+- `probe(handle)` answers `Unknown`, `Gone` or `Live` and has no error channel, so no caller can map a failed
+  probe to gone. An authority out of reach in the call is `Unknown` for every handle, and so is a probe that
+  gets no valid answer from the authority, declined, lost or late. Reached, a job is `Live` while its submit was
+  accepted and its instance is live, a workspace or a cache while its instance is live, and each is `Gone`
+  otherwise. A handle of an issued instance that ended never reads `Live` again. A probe that answered gone
+  closes nothing: a job id with no accepted submit reads `Live` once a submit under it is accepted, and a
+  workspace or a cache of an instance not yet issued reads `Live` once the backend issues it. A probe changes
+  nothing and stores no answer.
+- The in-memory sandbox holds one armed fault: `fail_next_submit` and `lose_next_submit_response` each replace
+  an armed one, and the next `submit` call consumes the arm whatever that call is. A severed call answers
+  `Unavailable` and accepts nothing; a reached call under `fail_next_submit` accepts nothing and answers the
+  armed kind, before a `Duplicate` or a refusal, and one under `lose_next_submit_response` judges as it would
+  unarmed and answers `OutcomeUnknown`. A log read and a probe leave the arm for the next submit. `append` and `finish` act whether or not the authority is severed, change
+  no job state, and panic, at their caller's line and after they drop the lock, for a job the adapter does not
+  hold.
+- Each function that matches over `ResourceKind`, `ResourceHandle`, `Recovery` or `Presence` carries
+  `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]`. On the pinned
+  toolchain both lints fail the gate's clippy run on a wildcard arm that stands for one variant and on one that
+  stands for two.
+- `conformance_recovery(sandbox, instance, end, reach, run)` checks the declared recoveries throughout the
+  seven steps as described above. It probes one handle of each kind, built from `ResourceKind::ALL` by an exhaustive match, and a job with no accepted submit
+  while the instance is live, while the authority is out of reach and after it is back; after `end` ended the
+  instance it probes the job, the workspace and the cache reached, out of reach and reached again. Its caller
+  passes a reached authority; only `reach` and `end` change the reach or the instance during the call; no
+  earlier submit to the adapter value accepted an id minted from `run`, no other caller submits under those ids,
+  and no fault is armed. On a normal return it leaves the authority reached and the instance ended; a broken
+  rule panics where it stands. `conformance` holds the same conditions on ids and faults, with the authority
+  reached and the instance live for the whole call.
+
+### A probe before the first provision
+
+This clarifies "The sandbox runs jobs on compute instances and declares recovery". For a never-issued handle,
+Tod follows #77's probe table. It supersedes the sentence in that ticket limiting `Gone` to `Live` transitions
+to jobs. A caller can construct `Instance::new(1)` before the first provision. Its workspace and cache are
+absent then and live after provision, even without a job. Treating the first `Gone` as permanent would make a
+later probe contradict the backend's live set. A handle of an issued instance that ended never reads `Live`
+again because the backend never reuses it. A probe still returns `Unknown` while the authority is out of reach.
+
 ### The wiring is three types
 
 The wiring stands in `crates/tod-core/src/ports/wiring.rs`, named as `tod_core::ports::wiring`, and the kernel's
@@ -1175,6 +1325,79 @@ the seed formula with the stride written out, for seeds 7 and `u64::MAX`, a work
 ordinals are counted on the shared family, so one seed and one order of `worker()` calls give every worker the
 same stream of draws; the same ids also need the same clock reading at each mint and the same order of draws,
 so a driver that replays ids makes its `worker()` calls from one thread in one order.
+
+### The model access port quotes and calls, with seven fault classes
+
+This entry adds to "Six ports are called at M0 and thirteen are provisional", whose table gives `ModelAccess`
+one submit method.
+
+1. `ModelAccess` gains `quote(model, prompt_len, max_output) -> Cost` and a synchronous
+   `call(correlation, &ModelRequest) -> Result<ModelAnswer, ModelError>`, additions that the provisional ports'
+   rule allows (a method added later is free). `submit` keeps its repeat rule and has no caller. The module's
+   sentence on the wait that an answer settles is true of `submit` alone. `quote` reads the model and the two
+   sizes and needs no prompt byte, so a caller prices a request before it holds or sends one. It is a local
+   calculation that sends no request and leaves the adapter's state as it was, and its result bounds the cost
+   of every answer to such a request without being tight. It returns a bare `Cost`: a quote is the greatest
+   possible cost, and the stand-in prices every model. A request that an adapter cannot price is the first
+   real adapter's question, and a changed return type then takes its own entry.
+2. `call` returns its answer, where the M0 contract has work that outlasts a call complete as an intake event.
+   One model turn is one send, reserved before it and settled after it inside one kernel call, and a call that
+   returns its answer needs no stored state for a request in flight. Its correlation id pairs one reservation
+   with one attempt; it settles no wait, and no completion event follows it. The first `call` under an id
+   makes one synchronous attempt and returns the answer or a fault that the adapter classifies, which can come
+   with no reply from the provider; every later `call` under the id, overlapping the first or after it, sends
+   nothing and answers `Invalid`. The spent ids are one adapter value's history, apart from `submit`'s, and no
+   rule crosses the two: an `Invalid` for a spent id shows only that this call sent nothing, and a caller that
+   lost the history keeps one send per reservation through its own records. The prompt's bytes before the
+   first breakpoint are the host's instruction text, and the adapter gives every later byte no instruction
+   role; with no breakpoint, or with offsets that do not rise inside the prompt, it gives no byte that role.
+3. `call` returns an error type of its own, `ModelError`, as the record store's commit returns `CommitError`.
+   This adds an exception to "One port error, in its own module" and to "Port traits are synchronous and
+   object-safe", which say that every fallible port method but the commit returns `PortError`. The other way
+   was seven kinds added to the `PortErrorKind` that every port shares, where six of them mean nothing to any
+   other port and a caller would need a wildcard arm for the kinds of other ports. `ModelError::new` keeps its
+   detail as `PortError::new` keeps one, so the bound of 1,024 bytes and its cut rule have one home. It has no
+   `Display` and no `std::error::Error`; its detail is for a person at the adapter's side and enters no record
+   and no reply. A later unit stores the class's fixed name with the charge in a fault entry, and the relay
+   acts on the recovery.
+4. The classes (`ModelFault`), the recoveries (`ModelRecovery`) and the stop reasons (`StopReason`) are closed
+   enums with no `#[non_exhaustive]`, so a class added later fails the build at every match over the classes,
+   in the core and outside it; `#[non_exhaustive]` binds only crates outside `tod-core`, where each match
+   would carry a wildcard arm that picks a recovery or a charge for a class it has not seen. Each class has
+   one recovery, one charge and one fixed name, each a total function of the core with no wildcard arm, which
+   `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]` keeps so; a unit
+   table pins the seven rows. `charge(hold)` is the hold for `Server` and `Unknown` and zero for the rest, so
+   a later unit passes its result to the settle. A refused answer is no class: it is an answer with
+   `StopReason::Refused`, and it charges its cost as every answer does. An adapter that cannot show that a
+   failed request went unbilled reports `Server` or `Unknown`. `Overloaded` covers a capacity refusal and a
+   request that the adapter shows never left; a timeout after a possible send is `Unknown`. `BackOff`,
+   `Compact` and `Retry` permit a new call under a fresh id and a fresh reservation, paced by the caller, and
+   `Stop` ends the current run.
+5. `InMemoryModelAccess` is a seeded stand-in and stays the port's one in-memory adapter. `new(seed)` beside
+   `Default`, which is `new(0)`, departs from the rule of the provisional ports (#8) that an in-memory adapter
+   derives `Default` and has no `new`: the seed is what a later unit passes from `InMemoryPorts::new(seed)`,
+   and the stand-in holds it as a number and reads no entropy port, so no id that a seed mints moves. Its
+   answer is a function of the seed and of the request's prompt, model and output limit: up to 32 bytes of a
+   BLAKE3 digest framed as the operation id frames its fields. Its controls are one scripted fault
+   (`fail_next`), a standing hook (`on_call`) and the log of every sent call (`calls`). A sent call logs
+   itself and takes the scripted fault under the lock, then runs the hook with the lock released, so a hook
+   can call `calls`, `quote` and `call`. A spent call is not sent: it adds no log entry, leaves the scripted
+   fault armed and runs no hook. Its prices, `PRICE_IN` of 1,000 and `PRICE_OUT` of 4,000 billionths of a
+   dollar a byte, are working values with no measurement behind them, and its quote reads lengths alone. The
+   stand-in's answer costs at most its quote by construction; a real adapter owes that premise and measures
+   it (OQ4 of the specification in #72).
+
+The suite of the two methods, `conformance_calls(model, requests, run)`, stands beside `conformance`, which
+keeps its parameters. It mints three correlation ids at time 0 from `run` with the draws `0x8000`, `0x8001`
+and `0x8002`, apart from the submit helper's draws, and checks three rules through the trait: equal quotes for
+equal arguments, before and after the calls; an answer under a fresh id that costs at most its quote; and
+`Invalid` for each later call under a spent id. It sends the ids in the submit helper's order, the second, the
+first and the third: it probes the second id with the request not yet sent, sends the first id, fresh below a
+spent one, then the third, fresh above both, and probes each spent id twice, with both requests. An adapter
+that keys spent calls by request, treats every id up to the highest or from the lowest as spent, or forgets an
+id after one `Invalid` thus fails a single run, and a unit test runs the suite over such flawed adapters. The
+ticket named two ids a run; the third id follows the lead's ruling on this ticket, since an adapter that
+treats every id from the lowest spent one as spent passed one run with two ids.
 
 ## Kernel verbs
 
@@ -2994,6 +3217,690 @@ read reaches the engine unchecked, in two windows. For a privileged process the 
 0400 writable in that one call, and where the engine creates the log and the index or finds them empty, they
 take the main file's mode, 0400. A process that holds the main file read-write when its mode changes keeps
 writing through that open file.
+
+### One contract transaction is one SQL transaction
+
+`SqliteStore` implements `RecordStore`, and `commit(transaction)` runs these steps in order. Step 1 takes no
+engine lock and runs no engine operation, under the handle's own mutex: a quarantined handle returns
+`Unavailable`; then an invalid transaction (over 64
+entries, two puts on one key, a check on a key the same transaction puts) or a put whose record `encode` refuses
+(a `schema_version` other than `SchemaVersion::INITIAL`, or a body longer than `MAX_BODY_LEN`) returns
+`Invalid`; then each put's body and its five index columns are built, and the handle's last clock reading is
+converted to the engine's signed 64-bit integer. Step 2 is `BEGIN IMMEDIATE`. Step 3 reads the `meta` row.
+Step 4 judges the guards in list order: a check reads the key's version, a fence reads the task's body, decodes
+it and compares its `fencing_token`. Step 5 runs the puts in list order: under `Absent` an insert with
+`ON CONFLICT (kind, key) DO NOTHING`, under `Version(n)` an update of the row whose key and version match,
+which stores `n + 1`. Step 6 raises the clock mark with
+`UPDATE meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1`, which only raises it, so a handle with an
+older reading never lowers the mark. Step 7 is `COMMIT`. The puts and the mark stand in the one transaction, and
+`commit` answers only after `COMMIT` returns.
+
+Step 3 also compares the rows of `main.sqlite_schema`, cell by cell as the cursor reaches them, with the rows
+the handle's checks validated, so a schema change that another connection made after `open`, a trigger for
+one or an edit of the stored text, quarantines the handle at its next commit, whatever the header's schema
+version holds; a `VACUUM` by a peer, which raises that version and keeps the rows, leaves the handle usable.
+It requires the clock mark to be an integer of 0 or more. `BEGIN IMMEDIATE`, `COMMIT` and `ROLLBACK` are each
+followed by a read of the autocommit state: a statement that returns no error and leaves the state as it was,
+as an authorizer that answers `Ignore` leaves it, is a fault of its phase with class `Other` and code 0, so
+no guard or put runs outside the transaction, a `COMMIT` that left the transaction open never returns `Ok`,
+and a refusal is returned only once the transaction has ended.
+
+| Step | Event | Result | Handle afterwards |
+|---|---|---|---|
+| 1 | The handle is quarantined | `Unavailable` | quarantined; no engine statement ran |
+| 1 | The transaction is invalid, or `encode` refuses a put | `Invalid` | usable; no lock was taken |
+| 1 | The last clock reading does not fit a signed 64-bit value | `Unavailable` | no fault and nothing began; reads still answer, and since `now` never lowers the handle's last reading, every later valid commit on this handle is `Unavailable` too, with `Invalid` still ahead of it; a fresh handle on an in-range clock commits |
+| 2 | Busy at `BEGIN IMMEDIATE` after the timeout, with no transaction begun | `Unavailable` | usable; `fault()` is none |
+| 2 | Any other engine error at `BEGIN IMMEDIATE`, or a `BEGIN` that left the connection in autocommit | `Unavailable` | quarantined |
+| 3 | The `meta` row is missing, its layout or form level differs from the handle's, or the schema's rows differ | `Unavailable` | quarantined |
+| 3 | The clock mark is no integer of 0 or more | `Unavailable` | quarantined |
+| 4 | A check fails | `Conflict(key)` | usable |
+| 4 | A check or a fence reads a stored version that is no integer of 1 or more | `Unavailable` | quarantined |
+| 4 | A fence finds no task row or another token | `Fenced(task)` | usable |
+| 4 | A fence finds a task body that does not decode, also one above the binary's level | `Unavailable` | quarantined |
+| 5 | A put changes no row, or its expected version is 0, or it or the next one does not fit the engine's integer | `Conflict(key)` | usable |
+| 5 | A put that changes no row meets a held version that is no integer of 1 or more | `Unavailable` | quarantined |
+| 3 to 6 | Any engine error (full, I/O, corruption, constraint, other) | `Unavailable` | quarantined |
+| 7 | `COMMIT` returns an error | `Unavailable` | quarantined; whether it applied is unknown to the handle |
+| 7 | `COMMIT` returns no error and leaves the transaction open | `Unavailable` | quarantined; the handle rolled it back |
+| 7 | `COMMIT` succeeds | applied | usable |
+| 4, 5 | The `ROLLBACK` after a refusal fails or leaves the transaction open | `Unavailable` | quarantined; a transaction still open retires the connection |
+
+A refused guard or put rolls the transaction back; a `ROLLBACK` that fails there quarantines the handle with the
+phase `rollback`. Where `ROLLBACK` leaves the transaction open, the handle closes its connection in the failing
+call, which ends the transaction and frees the write lock at once, and every later read and `now` on the
+handle returns `Unavailable` with a detail that names the closed connection. This is the one case where a
+quarantined handle stops reading: a connection whose transaction stands sees its own staged writes and holds
+the write lock, and the adapter never reopens a connection. Closing frees the lock only for a connection that
+owns its SQLite handle and holds no unfinalized statement, which `from_connection` asks of its caller; a
+close that fails keeps the connection. When `commit` returns, with any result, the handle's
+connection holds no transaction and no active statement, which a unit test checks for each judged result. Where
+a panic between `BEGIN` and its end leaves a transaction open, the handle's next read, or its next commit while
+it holds no fault, rolls it back and quarantines the handle with the phase `rollback`, which frees the write
+lock for other handles; a read refuses with `Unavailable` while the transaction still stands, since it would
+see that transaction's own writes. A commit on a quarantined handle, and `fault()`, read the handle's state
+alone. A fence reads the task row through the read path's own row check and counts every row that check
+refuses as damage, also a task body above
+the binary's level, unlike a read: step 3 found the `meta` row's level equal to the binary's in the
+same transaction, so such a body disagrees with its own store. A version above `i64::MAX` matches no stored
+row, so an expected version that does not fit is a conflict at its turn, as the in-memory adapter answers. The
+adapter's versions stop at `i64::MAX`, the largest version the layout's signed column holds: a matching put on a
+row at that version answers `Conflict`, though the port's unsigned range has a successor and the in-memory adapter
+would store it. That is the layout's exception to the port's successor rule. The adapter's own puts advance a row
+to that version, as a matching put on a row at `i64::MAX - 1` does, and a wider range needs a layout step. The guards are read after `BEGIN IMMEDIATE`, under the write lock, so
+two handles that each check the key the other puts cannot both apply; the conformance case
+`two_handles_at_once` races them for 64 rounds.
+
+The handle keeps the layout number and the form level its checks found, and step 3 requires the `meta` row to
+hold both, so a handle open across a layout step or a raise of the form level by another process is
+quarantined at its next commit and changes nothing. This replaces the sentence of "The store's clock" that the
+mark stays 0 until the unit that adds commits: every applied commit now raises the mark to the committing
+handle's last reading, so a second handle or a restarted process reads a time at least that reading.
+
+### The rollback rule
+
+After an engine error inside the transaction the adapter reads the connection's autocommit state, issues
+`ROLLBACK` only while a transaction is open, and keeps the first error as the fault. Measured on the compiled-in
+SQLite 3.54.1, as the specification measured on 3.40.0: a commit that the commit hook refuses (extended code
+531) and a store filled under `max_page_count` (code 13) leave the connection already out of its transaction,
+and a `ROLLBACK` then fails with code 1; a statement on a zeroed page (code 11) leaves the transaction open with
+the write lock held, and `ROLLBACK` then succeeds. Reading the state follows the engine either way, and the case
+`quarantines_failed_writer` shows the rollback: after the zeroed-page fault a second handle commits within its
+busy timeout.
+
+### Index columns from `index_entries`
+
+Every put writes all five index columns, set or null: `delivery`, `pending_source`, `pending_correlation` and
+`open_wait_task` from `index_entries` of the record, and `pending_since` from the event's `created_at` beside
+its source entry, so a record enters and leaves an index in the commit that changes it. The bytes are the
+delivery id's stored form, the source's text, and the 16 bytes of the correlation id and of the task id.
+`pending_since` holds a `created_at` that fits a signed 64-bit value as itself and a later one as its
+two's-complement value, since the column is `INTEGER` in a `STRICT` table. The summary therefore reads
+`min(CASE WHEN pending_since >= 0 THEN pending_since END)` and `min(pending_since)` in its one statement and
+takes the first where it is set, which is the least time compared as an unsigned value. By the lead's ruling
+of 2026-12-10 this replaces, for `pending_since` alone, the specification's resolved question that made a
+`pending_since` past `i64::MAX` a commit `Unavailable`: the second suite function of the indexed reads stores
+pending events at 2^63 ms and more and compares their times as unsigned values, every adapter of the port passes
+that suite, and two adapters that differ on a value the port's types allow would be the difference the suite
+rules out. Every real time is stored as itself. The summary is the one statement that orders or bounds by
+`pending_since`, and a unit test reads it at the boundary: times of 0, `i64::MAX`, 2^63 and `u64::MAX`. The
+handle's clock mark keeps the resolved question's rule: a last reading above `i64::MAX` makes the commit
+`Unavailable` before `BEGIN`, so a store on a real clock writes no such time by itself.
+
+### What a read returns
+
+`get` and `scan` decode each row's body as the row's kind and check that the decoded record's key equals the
+row's key; `scan` orders by the key bytes, whose order within a kind equals the order of `Key`. Each of the four
+indexed reads is one statement that names its index (`INDEXED BY`) and binds its kind code, and the three that
+return records order by key, so a read never walks a whole kind and a missing index fails at once; the two paged reads bind the `after` key's bytes, or
+a zero-length value where `after` is absent, since a null matches no row. A read is one statement, so it reads
+one committed state and returns no partial result; it decodes each row from the engine's bytes as the cursor
+reaches it and stops at the first row it refuses. Busy past the timeout, or an interrupted statement, returns
+`Unavailable` and leaves the handle usable. A row whose tag is above the binary's level returns `Refused` with a
+detail that holds both levels, and a `scan` of its kind fails whole; the row quarantines nothing, since a newer
+binary wrote it. The engine's corruption error, a body that does not decode, a key that does not match, a
+version below 1, a cell of another storage class, a missing required row, a record that lacks the index entry
+its indexed read selected it by, and a summary whose count and time disagree return `Unavailable` and
+quarantine the handle. The entry check finds a row an index column names wrongly; a record whose body holds an
+entry its column lacks stays outside what a read can find. The summary counts the index columns alone and
+decodes no body; its statement adds `HAVING count(*) = count(CASE WHEN typeof(pending_since) = 'integer' THEN
+1 END)`, so a time of another storage class beside valid ones leaves no row, which is damage. A versioned put's
+`UPDATE` adds `AND typeof(version) = 'integer'`, so a damaged version is never taken for a match and repaired.
+`now` reads the clock mark under the same rules, and a missing row or a mark that is no integer of 0 or more is
+damage. The adapter copies no stored body: each row is decoded from the bytes the engine returns. The engine
+itself loads one cell of a row it steps, up to the connection's `SQLITE_LIMIT_LENGTH`, before `decode`
+applies `MAX_BODY_LEN`; a read whose cell passes that limit, or that runs out of memory, returns `Unavailable`
+and quarantines nothing. A per-cell bound below the engine's limit needs a layout that stores a body's length
+or tag apart from the body, which is a layout step. The adapter's statements
+name the schema `main`, as its layout checks do, so a `temp` object can never stand in for a store table; the
+statement texts are otherwise those of the specification.
+
+### A failed writer is quarantined
+
+A handle whose commit met an engine error other than a busy `BEGIN`, whose transaction-control statement left
+the transaction state unchanged, or whose read met damage, is quarantined:
+every later commit returns `Unavailable` without an engine statement, for good, and the crate exports nothing that
+sets or clears a quarantine, so a fault alone sets it. `get`, `scan`, the four reads and `now` still answer, and
+they return what other handles commit later, except on a handle that retired its connection after a `ROLLBACK`
+that left the transaction open; the quarantine of one handle stops no other handle and no other
+process. The adapter never retries a commit or a sync and never reopens its connection. `fault()` is none until
+the quarantine and then holds a `Fault`: the phase (`begin`, `meta row`, `guard`, `put`, `clock mark`, `commit`,
+`rollback` or `read`), the error's class (busy, full, I/O, corrupt, other) and the engine's extended code, which
+is 0 where the fault carries no engine code: class corrupt for damaged stored bytes, class other for a moved
+`meta` row or schema, a transaction-control statement that changed no state, a transaction left open, or an
+error the wrapper raised. It holds no
+path and no message text. A `Conflict`, a `Fenced`, an `Invalid` and a busy start quarantine nothing. Who reads
+`fault()` in a worker loop, a durable quarantine mark and a second read connection are later work.
+
+`from_connection` refuses a connection whose main database is in exclusive locking mode, which would hold the
+store's lock against every other handle, and turns `count_changes` off, since a data statement that returns a
+count row fails the adapter's writes. An authorizer the caller installed that answers `Ignore` or `Deny` for
+the store's data statements or columns is outside the adapter's contract: such a hook can drop a write that
+the engine then reports as done, and the boundary checks above cover only `BEGIN`, `COMMIT` and `ROLLBACK`.
+
+One limit stands: after a failed sync inside `COMMIT` no live handle sees the transaction, but a later recovery
+of the file may apply it. The record store reports that as `Unavailable`, which leaves the outcome open, as the
+port's contract allows.
+
+### The suites' readings of `now` on this adapter
+
+The first suite function's rule on `now` compares readings of its two handles with no commit between them. On
+this adapter that rule holds where both handles share one host clock function, since each handle keeps its own
+last reading; the conformance case gives both handles one stepped clock. The second function's rule, a reading
+on the second handle after a commit through the first is not earlier than the first handle's reading before
+that commit, carries the adapter's own promise: the commit raised the mark to that reading, and the case runs
+it with a second handle whose host clock is fixed below the first's, so the rule passes through the stored
+mark alone. The stopped handle of the second function is a handle quarantined by a commit that the engine's
+commit hook refused, reached through `from_connection`. The case runs both functions on a fresh store with a
+second handle on the same file, then again after every handle is dropped and the store opened again, each call
+with a run number of its own.
+
+### The fourth persistent-store test drops the peer's read before the stop
+
+This entry narrows one sentence of "The record store's contract after the delta round": "it drops the writer's
+reply, lets a peer read the batch, stops the store abruptly and reopens it from its persistent state alone to
+find the whole batch at its versions." The test this adapter runs is the kill of `step_commits_with_resume_state`
+at the second site of a commit, after the commit record and before `COMMIT` returns: the writer's reply is lost,
+the process stops abruptly, and the parent reopens the store from its files alone and finds the whole batch at
+its versions. It holds no peer's read before the stop. On this engine a peer reads a commit from the log file,
+and a process kill keeps the operating system's page cache, so a read before the stop can turn no defect red:
+whatever the peer read, the reopened store reads the same pages. Whether `synchronous` holds at `FULL` is read
+back by the store file unit's test, and power loss is the deploy increment's to test. The race of two handles
+and the overlap of a scan with a commit of many rows stand in `two_handles_at_once`, and the reopen after an
+abrupt stop is the kill at each of the three sites.
+
+### The record store refuses a body past `MAX_BODY_LEN` on both adapters
+
+By the lead's ruling of 2026-12-10 this entry replaces the assignment in "A stored body is a tag and the record's
+struct" of the in-memory refusal and its suite rule to the unit of the indexed reads: the unit of SQLite
+transactions adds both. The in-memory adapter refuses, as `Invalid`, a transaction that holds a put whose
+record `encode` refuses, which covers a body longer than `MAX_BODY_LEN` beside the schema version it already
+refused; the check stands after `Transaction::is_valid` and before any guard is judged, so
+the transaction's result stays one value. The SQLite adapter refuses the same transaction in its step 1. The
+second suite function gains one rule, which both adapters pass: a note whose body is exactly `MAX_BODY_LEN`
+bytes lands and reads back whole, and a transaction that holds a note one byte longer, before or after a fresh
+task, is `Invalid` and applies none of its puts, also where the same transaction holds a failing check, a failing
+fence or a stale put, and also as a matching update of the held note; a stopped handle answers the same
+transaction `Unavailable`. The suite builds the note's length exactly: subjects fill all
+but the last 140 bytes or a little more, and one cursor key, whose length varint takes two bytes, fills the rest.
+Four fault controls in the port's test module fail the rule: a store that refuses a body at the bound, one
+that applies the other puts of a transaction with an oversized body, one that judges the guards before the
+size, and one that checks the size of inserts alone. The record store's suite holds
+twenty-seven rules: the twelve of `conformance`, the twelve of `conformance_indexed` and the three of the core's
+case. This replaces the count of twenty-six in "The record store's contract with indexed reads".
+
+### The form level at `open`
+
+`from_connection` ends its checks with the last refusal of the store file's order: a `meta` row whose form level
+is above the binary's, `SchemaVersion::INITIAL`, is refused as `NewerFormLevel` with both numbers. It reads the
+level in the same statement as the `meta` row's layout, after the check of that row, and the handle keeps the
+level it found for step 3 of every commit. A form level below 1, or one of another storage class, is a
+malformed `meta` row and is refused as `Meta`, whatever the layout cell holds. The crate's form level is now the core's constant, which replaces the
+private constant of "One table for all kinds, with index columns". Raising a lower level at `open` arrives with
+the first level 2. The store file's unit tests used a form level of 9 as a marker that a layout step keeps the
+`meta` row's other columns; that marker is now refused, so they use the clock mark alone as the marker.
+
+### The kill harness and the facts it measured
+
+The kill cases run the test binary itself as the child, with its role in `TOD_ACCEPTANCE_ROLE`, which only files
+under `tests/` read. A child installs the engine's commit hook and log hook on its own connection before
+`from_connection`, and a hook acts only while armed for the one planned commit: it writes its line and blocks
+reading its standard input, so the child dies with its parent. The log hook replaces the engine's automatic
+checkpoint on that connection, and one commit stays far below its threshold. Measured on the compiled-in SQLite
+3.54.1 on the aarch64 host: the commit hook fires once for each committed write transaction, also one that
+changed no page, and never for a read transaction or for `from_connection`'s checks; the log hook fires after
+the commit record is in the log and before `COMMIT` returns, so a kill there leaves the commit applied; and the
+autocommit states of the rollback rule hold as listed there.
+
+`restart_cost_bounded` counts the callbacks of a progress handler of period 1, installed on the case's connection
+after it opens and before `from_connection`: about one for each virtual-machine step that connection runs, and
+none of the pager's page reads or the engine's log recovery. It takes N history commits of 30 records each (handled events and settled waits of the
+current state's source, correlation id and task, with ids minted in rising time order, and one handled event of
+each commit on the delivery id of the measured hit, so the hit's matches grow with history) for store A, and store B
+starts as a copy of store A's closed file and takes 9 N further commits. The opening, `get`, the four indexed
+reads and two misses (a `get` and a delivery read whose keys sort past the whole history) cost the same count of
+engine operations on both stores within 64, and one scan of the event kind costs at least 640 operations more on
+B. N is a measurement that replaces the specification's figure of 200. On the aarch64 host, in a debug build at
+`synchronous=FULL`, one such commit took about 3.6 ms on a small store and about 4.5 ms as the store grew. At
+N = 200 the acceptance binary took about 8 seconds against its 5-second bound; at N = 100, by the lead's first
+ruling, it took about 5 seconds, 4.95 to 5.86 seconds over six runs, with no margin. By the lead's ruling of
+2026-12-10 15:05 UTC, N is 50: store B takes 450 further commits, and the control still fails a restart that
+scans the history by a wide margin. At N = 50 the acceptance binary takes about 2.3 seconds for one seed (2.31 to
+2.36 seconds over six runs of seed 0, and at most 2.40 seconds a seed over the seed set after its first run, which
+also links the test binary). This replaces the N of 100 that this entry named before. The 30 records a
+commit, the 5-second bound and the store's sync mode stay as they ship, and the case adds no knob of its own.
+
+### The record store's adapter after its first review
+
+This entry replaces three sentences of the store file's entries, each for the reason given.
+
+In "`rusqlite` with the engine compiled in; five crates", the role of `crates/tod-store-sqlite`, "the SQLite
+record store: the store file today, the record store port in a later unit", becomes "the SQLite record store:
+the store file and the record store port over it", since this unit adds the port; the crate's manifest
+description says the same.
+
+In "`create` apart from `open`; the check order; one reason for a damaged file", the sentence "beside a reader
+that holds the log back, an open reads a log that grows with the commits since that reader began, which the
+commit unit's checkpoint rule bounds" promised a rule that this unit does not add. The commit path sets no
+checkpoint and `from_connection` keeps the caller's hooks, so beside a reader that holds the log back, or on a
+connection whose hook replaces the automatic checkpoint, the log, and the work of the first open after a killed
+writer, grow with the commits since; no rule of this crate bounds them. `restart_cost_bounded` measures stores
+closed cleanly, with no log, and its progress-handler count does not see the engine's recovery of a log inside
+the pager. A bound on the retained log is later work.
+
+In the same entry, "a foreign catalog of any size costs no memory before the application id check" holds for
+the adapter's own copies: the first check steps the schema table and keeps no row. The engine itself parses the
+schema table when it first prepares a statement, within the connection's limits, which `from_connection` keeps
+as the caller set them.
+
+### A handle whose rollback left its transaction open is retired
+
+By the ruling of the campaign's decision panel of 2026-12-10, three seats of three, this entry amends the
+specification's decision 6 for one state. Decision 6 publishes that a quarantined handle still reads; that holds
+for every quarantine but one. Where a `ROLLBACK` leaves the handle's transaction open, the adapter closes the
+connection in the failing call, and the handle holds no connection in that state and no stand-in for one. Every
+later call on that handle (`commit`, `get`, `scan`, the four indexed reads and `now`) returns `Unavailable`
+without an engine call, and `fault()` keeps the first error as the fault. The reason: a connection left inside its
+transaction holds the write lock against every other handle and process, and its reads see rows that were never
+committed, so a handle that kept it would stop the store's writers and answer reads off uncommitted rows. This
+also replaces the sentence of "One contract transaction is one SQL transaction" that a close that fails keeps the
+connection: the handle drops its connection whatever the close returns. The close fails only for a connection that
+holds an unfinalized statement or is the source of an unfinished backup, and the handle holds neither when it
+closes; a connection that does not own its SQLite handle closes nothing. `from_connection` asks its caller for a
+connection that owns its handle, holds no unfinalized statement and is the source of no unfinished backup. Where a
+caller broke one of those duties and the native close fails, the engine's writer lock can stay held until the
+process ends. The case
+`a_rollback_that_leaves_the_transaction_open_retires_the_connection` reads through each of the calls after the
+retirement.
+
+### Three limits of the adapter stand
+
+By the lead's ruling of 2026-12-10 three findings of the second review stay declined, each as a limit of the
+adapter that this entry states.
+
+- A matching put on a row whose stored version is `i64::MAX`, the largest the layout's signed column holds,
+  answers `Conflict`, though the port's unsigned range has a successor: the layout's exception to the port's
+  successor rule. The stored version is the engine's signed 64-bit integer, and the next version does not fit it.
+  The adapter's own puts advance a row to that version, as a matching put on a row at `i64::MAX - 1` does; a wider
+  range is a layout step. "One contract transaction is one SQL transaction" states the same rule.
+- A VFS that locks the store file for the connection's life is the caller's duty on `from_connection`. The caller
+  passes a connection on a VFS that lets other processes share the store's write-ahead log, as the default unix
+  VFS does, and `open` opens the file on the default VFS. `from_connection` reads `main.locking_mode`, the pager's
+  mode; `rusqlite`'s safe interface names no connection's VFS, so the adapter has no check of it.
+- An authorizer of the caller's that drops column assignments is the caller's rule on a connection it hands over.
+  Such a hook can make an `UPDATE` report success with a column unchanged, and the adapter's boundary checks read
+  the transaction state after `BEGIN`, `COMMIT` and `ROLLBACK` alone. The rustdoc of `from_connection` states that
+  the caller hands over a connection with no authorizer of its own, and "A failed writer is quarantined" states
+  the limit.
+
+### The tests' scratch directories are new, and teardown removes what the case made by name
+
+By the lead's ruling of 2026-12-10 this entry replaces the ticket's line "One directory for each case and seed
+under `CARGO_TARGET_TMPDIR`, removed before use and after success", and the mount and link guard that the review
+rounds added to its removal before use. A guard that detects mounts and links must be reviewed for every form it
+misses, so the tests take a form that needs none. Each case that the record store's unit adds or changes and that
+makes a scratch directory makes a new one through `Scratch::new` of `tests/scratch/mod.rs`, which the unit tests
+of `src/` share by its path: the name joins the case's name (and seed, for the acceptance cases), the process id,
+the time in nanoseconds and a count of the process's cases, and the directory is made, requesting mode 0700, by a
+call that fails where the name exists, so nothing is removed before use. A child process of an acceptance case
+receives the case's directory on its own command beside its role. The case records by name each directory and
+store directory it or `create` makes, and the store file and the engine's three files that can stand in a store
+directory. Teardown, after the case's checks pass, unlinks each recorded file, removes each recorded directory,
+the last recorded first, and then the case's own directory, each with `remove_dir`, which removes an empty
+directory alone. It reads no directory, follows no link, changes no mode and calls no recursive removal. A
+recorded entry that never came to stand is passed over; any other failure fails the case with the path, so an
+entry the case did not make keeps its directory and fails the teardown by name. A case that fails leaves its
+directory in place. The listings that read a closed store's files require each entry to be a regular file before
+reading it.
+
+### The record store's cases hold what a planted defect would change
+
+This entry adds to "One contract transaction is one SQL transaction", "The rollback rule", "What a read returns"
+and "A failed writer is quarantined". A probe planted defects in the adapter one at a time and ran the cases
+against each. The cases caught 206 of 228 at the head before this entry, and the cases below are the ones a
+faulty adapter passed without.
+
+- **Two more races of two handles.** The case `two_handles_at_once` keeps its race of 64 rounds, in which each
+  commit checks the key the other puts. It gains a race on one key, where both commits of a round put the same
+  key under `Absent` and, a round later, under `Version(1)`, and a race on one task's lease, where both commits
+  are fenced under the token the task holds and put the task with the next token. In each round exactly one
+  commit applies; the other returns `Conflict` of the key, or `Fenced` of the task, or `Unavailable` with no fault
+  where its start was busy. An adapter that reads a put's expectation or a fence before `BEGIN IMMEDIATE` and
+  trusts it inside the transaction passes the first race and fails these two.
+- **A read fails once its index is gone.** Each indexed read names its index, so a handle that is open while a
+  peer drops the index returns `Unavailable` from that read. The engine picks the same index for a statement that
+  names none, so the answers and the restart case's counts alone cannot tell the two statements apart.
+- **The error's text.** `fault()` and the detail of a read's error read `<step> failed: <class> error, code
+  <code>`, the step, the class and the engine's code, with no message text of the engine. The quarantine case
+  compares the text after each of its three faults and after the scan of the damaged page, and the interrupted
+  read compares its detail.
+- **Numbers at their edges.** A put under a version above `i64::MAX` conflicts also where its low 63 bits equal
+  the row's version. An invalid transaction is `Invalid` ahead of a last reading that fits no engine integer. A
+  `meta` row whose layout number or form level is below the handle's quarantines the next commit, as a higher one
+  does.
+- **The first error stays the fault** where a `ROLLBACK` fails after an engine error inside the transaction: the
+  test denies the clock mark's update through the caller's authorizer, then ignores or denies the `ROLLBACK`.
+- **A row is its kind with its key bytes.** A subject and a task whose keys hold the same bytes stand in two
+  rows, and an update of one leaves the other.
+- **An event at the body bound** lands with all four event index columns set: a pending event of exactly
+  `MAX_BODY_LEN` bytes with a source of 256 bytes, a delivery key of 236 bytes or more and a correlation id.
+  The wait-only task column remains null. Updating the event to handled clears its pending columns.
+
+Three limits stand. The restart case counts the engine's steps for `from_connection`, `get` and the four indexed
+reads; the reads a commit makes for its own guards and puts are uncounted. No case reads the connection's
+`synchronous` setting after a commit: the store file's unit reads it at adoption, and a missing sync is outside
+what a killed process shows. A summary whose count and time disagree and a read on a connection whose
+transaction stays open are states the adapter's own statements and its rollback at the start of each call
+exclude, so no case reaches the two branches that answer them.
+
+### The engine loads a stored cell up to its own bound
+
+By the lead's ruling of 2026-12-10 on the closing round of the record store's pull request, this entry
+withdraws "The engine's length limit bounds one stored cell" and replaces it. That entry had `from_connection`
+set the engine's length limit on each handle's connection through `rusqlite`'s `limits` feature and read the
+engine's refusal of a longer value as damage. The round showed what the limit costs: `create` returned a handle
+without it, the setting ran after a statement that loads the schema, the engine's refusal of a long value and
+of a long statement were both read as stored damage, and the bound did not hold while the engine seeks and
+compares rows. The limit, the feature and their case are gone, and the three sentences that entry replaced stand
+as they were written.
+
+The bound on a stored body is the adapter's: `put` refuses a body above `MAX_BODY_LEN`, as `encode` does, so the
+adapter never writes a longer cell. A stored cell above `MAX_BODY_LEN`, which only a writer outside the adapter
+can make, is loaded by the engine up to the engine's own bound before the adapter refuses it as damage at
+`decode`. The case `an_oversized_stored_body_is_damage` stores bodies one byte past `MAX_BODY_LEN` and twice
+that bound and reads each as damage with the adapter's own code 0. An engine error with the code for a value
+too long keeps its class from the engine's primary code, as every other engine error does.
+
+### The admission order as the merged code runs it
+
+This entry replaces the order that the second paragraph of "`create` apart from `open`; the check order; one
+reason for a damaged file" gives for `from_connection`, now that the record store's branch holds the store file
+unit's admission. The reason for writing the order out whole is that a reader who follows a shorter list can move
+a check across `synchronous`, and a refusal before that statement must leave the file unread.
+
+`from_connection` runs in this order. It turns the connection's close checkpoint off. It refuses a connection
+inside a transaction or with an active statement (after a `ROLLBACK`; where the rollback leaves the connection
+idle, the refusal comes after the checks up to `synchronous`, and where it leaves the connection in use, no
+further statement runs), then a read-only connection, an attachment, a main file whose name is no UTF-8, a main
+file of 0 or 1 bytes, a rollback journal beside the main file, a connection whose file no longer stands at its
+name, exclusive main locking and the schema repair setting. It drops the cached schema with
+`writable_schema = RESET` and sets and reads back `synchronous=FULL`, the first statement that reads the file.
+It refuses a `query_only` connection, sets and reads back `read_uncommitted=OFF` and `count_changes=OFF`, and
+refuses a `temp` object. In one read transaction it reads the schema table, checks the main file's length
+against its page size and page count, and reads the application id, the layout number, the journal mode, the
+schema rows and the `meta` row, ending with the form level. It then refuses a store that the engine marks
+read-only and runs any pending layout steps. The rustdoc of `from_connection` gives the same order.
+
+The schema comparison, `layout::holds`, orders the catalog with a `LIMIT` of one row past the layout's count, so
+"reading at most one row more than that build holds" in the same entry holds: the bound covers the rows the
+engine's sort keeps, and the engine still scans every catalog row into that sort. The case
+`the_schema_check_sees_one_object_past_the_layout` adds a view, which sorts after every object of the layout,
+and shows that the check reads that one row.
+
+### The scratch helper takes single names and checks each directory before it goes in
+
+This entry replaces the teardown sentences of "The tests' scratch directories are new, and teardown removes what
+the case made by name", whose promise that teardown follows no link held for the last component of each removal
+alone: a case or store directory replaced by a link sent the unlinks into the link's target, and a recorded path
+could be absolute or lie outside the case. Each call of `tests/scratch/mod.rs` that records an entry for teardown
+takes a single name: one normal component, with no separator, no parent or current component and no root. A
+store or directory is recorded inside the case's own directory or inside a directory the case recorded before,
+and the helper joins the name to that directory's path. A name that fails the check fails the case with the path.
+
+Teardown starts at the case's directory and goes one level in at a time. Before it touches an entry inside a
+directory, it reads that directory's metadata with `symlink_metadata`, which follows no link, and requires a
+directory; the case's directory must also keep the device and inode that `Scratch::new` found. Inside a directory
+that passes, it unlinks each recorded file by its name and removes each recorded directory inside it the same
+way, the last recorded first, and removes the directory itself with `remove_dir`. A recorded entry that never came
+to stand is passed over; an entry that stands as no directory where the case recorded one fails the case with the
+path. The check and the removal are separate calls, so the guarantee covers each directory as it stood at its
+check. The unit tests of `src/` and the transactions cases keep the `Scratch` that `fresh` made until `remove`
+ends the case, so no teardown rebuilds a case from a path. The cases of `tests::teardown` plant a link at a
+recorded store directory, at a recorded directory above it and at the case's directory, each beside an outside
+sentinel store file, and show that teardown fails with the path and the sentinel stands; they also show that a
+name of more than one component fails the case.
+
+### The closing round's declines on the record store
+
+By the lead's ruling of 2026-12-10 on the closing round of the record store's pull request, these findings stay
+declined, each as a limit this entry states. The store's files are the adapter's alone, and the increment's fault
+model is a killed process: a second writer that edits the catalog, the rows or the scratch tree during a case is
+outside that model.
+
+- C27, a cached trigger whose catalog row another writer removed: the commit guard compares the catalog rows on
+  disk, and the connection runs the schema it parsed when the schema cookie last changed. A writer that removes a
+  catalog row under `writable_schema` at the same cookie is a writer outside the adapter, so the guard covers the
+  catalog as the adapter and the engine's own statements leave it.
+- C15, a failed close reported as closed: a limit of the retired state. A handle whose `ROLLBACK` failed and whose
+  close then failed is unusable: its reads, `now` and commits return `Unavailable`, and the native connection
+  keeps its transaction and the write lock until the process ends, which frees the lock.
+- C10, an impossible expected version on a damaged row: a put whose expected version is 0 or has no successor
+  conflicts before it reads the row, as the port's top version does, so a damaged version cell on that key,
+  which only a writer outside the adapter makes, answers `Conflict` there; the next read or guard that meets the
+  cell quarantines the handle as damage.
+- C36, a child that writes where its environment names: the parent sets the case directory on the child's own
+  command, the directory is new and owner-only for each case, and no other process writes to it during a case.
+- C18, a damaged-page fixture that may zero a file it did not inspect: the fixture's file stands in the case's new
+  owner-only directory, where no other process replaces it between the engine's open and the descriptor's.
+
+The findings at medium and below other than C5, C7 and C8 stay declined with these reasons. C5 (code 18 classed
+two ways) closes with the length limit's removal, since the engine's code 18 now takes its class from the
+primary code everywhere.
+
+- C13: `fault()` names the first fault and a retired handle's read detail names the closed connection; an
+  accessor for the retired state is an addition to the public interface.
+- C26, C33, C19, C22, C14, C37, C32, C25, C28, C29, C20: each asks for a stronger test of a rule whose case
+  stands; the probe of planted defects measured these cases, and its misses stand in the pull request.
+- C17: the listings read files in the case's new owner-only directory, which no other process changes.
+- C35: the case directories stand under the build's target directory; a umask that clears the owner's bits fails
+  the first store of a case with a permission error, and no case passes wrongly.
+- C12, C23, C21, C24: the text of a comment or a message, whose rule the code and its case state.
+- C31: the length limit whose slack it names is gone. The probe still tests a pending event at the body bound
+  with all four event index columns set.
+- C30: a failure to build the scratch schema after the layout commits reports the layout step; the store is
+  complete, and a retry of `create` returns `PathExists`, which the rustdoc's retry rule covers.
+- C11: a malformed layout or form level in the commit's `meta` read quarantines the handle as every fault there
+  does; only the class in the fault differs.
+- C34: `now` calls the host clock before it takes the handle's lock, as its rustdoc states, on every call.
+
+### A refusal for an attachment keeps the close checkpoint off
+
+This entry replaces the exception of "A refusal closes without the checkpoint from the first check", which gave a
+refused connection back the caller's close checkpoint setting wherever the main file's log read absent or empty.
+That setting covers every pager of the connection, and the main log's length says nothing of an attached
+database's log: a caller connection with an attached database in write-ahead-log mode at `synchronous=OFF`, whose
+log held a peer's commit made at FULL, was refused at "check for attached databases" and its close folded the
+attached log unsynced and removed it. A refused connection now takes back the caller's setting only where it has
+no attached database and the main log reads absent or empty; a connection with an attachment closes without the
+checkpoint, so the attached log keeps every frame it holds. The case
+`an_attachment_refusal_keeps_the_attached_log_beside_an_empty_main_log` of `tests/admission.rs` shows the attached
+log's bytes unchanged after the refusal. The change is to `SqliteStore::settle` and the rustdoc of
+`from_connection`, both of the store file unit's admission, by the lead's ruling on finding C9 of the record
+store's closing round.
+
+### Body validation and the in-memory store lock
+
+This refines "The record store refuses a body past `MAX_BODY_LEN` on both adapters". The in-memory
+store checks transaction shape and counts each body's encoded bytes before taking the shared lock.
+The counter uses the same serializer, schema-version check and size bound as the byte-producing
+encoder. It needs no body buffer. These checks depend only on the caller's transaction, so readers
+can proceed while they run. Under the lock, an unavailable handle still takes precedence over invalid
+input, and all guards, put expectations and row changes see one state. A killed handle can therefore
+count the bytes of up to 64 puts before refusing them. Doing that work outside the lock keeps it off
+other handles' read paths and avoids a second lock acquisition for a successful commit.
+
+### A refused connection closes with the checkpoint only after FULL reads back
+
+This entry replaces the exception of "A refusal closes without the checkpoint from the first check" as "A
+refusal for an attachment keeps the close checkpoint off" narrowed it, for `from_connection`. A refused caller
+connection took back its close checkpoint setting wherever it had no attachment and the main log read absent
+or empty as the refusal returned, also where the refusal came before the adapter read `synchronous=FULL` back
+on the main pager. A peer that commits at `FULL` and closes between that read and the refused connection's close
+leaves the refused connection last, and its close folded the peer's frames into the main file at the caller's
+level (no sync at `OFF`) and removed the log (finding C1 of the record store's delta round). `admit` marks the
+point where `FULL` reads back, and a refused connection takes back the caller's setting only past that mark and
+beside an absent or empty main log. A refusal before the mark, every check up to and including the `synchronous`
+statement among them and a refusal inside a transaction whose `ROLLBACK` left the connection in use, closes with
+the checkpoint off. Such a close leaves the empty log and index that the connection's first read opened beside
+the file; the next connection that closes last checkpoints the log at its own level and removes both. A refusal
+inside a transaction whose `ROLLBACK` left the connection idle runs the checks up to the readback and closes as a
+refusal past the mark, as the store file unit's entry "A refusal before `FULL` reads back keeps the close
+checkpoint off, and a link at the name is refused" rules it; with the merge of that unit's branch its rule
+replaces this entry's first form for that case, which kept the checkpoint off whatever the `ROLLBACK` did. The
+attachment check comes before the mark, so the attachment test of the settle step is gone and an attached log
+still keeps every frame it holds. `open` and `create` run their own connection, which opens at the engine's compiled
+default of `FULL`: in the bundled build `SQLITE_DEFAULT_SYNCHRONOUS` is 2 and `SQLITE_DEFAULT_WAL_SYNCHRONOUS`,
+which the engine applies to a pager when it opens the log of a write-ahead-log store, is defined as
+`SQLITE_DEFAULT_SYNCHRONOUS`. So their refusals keep the cleanup of a cleanly closed store that
+`refuses_malformed` asserts. The unit test `open_file_reads_the_engine_default_synchronous_full_on_a_wal_store`
+pins both defaults: on a connection that `open_file` opened on a created write-ahead-log store, with no
+statement that sets the level, it reads `synchronous` as 2 first, again after the journal mode reads `wal`, and
+again after a read of the `meta` row has loaded the schema and opened the log (finding C18 of the record store's
+second delta round). The first read already loads the schema and opens the log: a build with
+`LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1` fails the test there, and so does a build that lowers
+`SQLITE_DEFAULT_SYNCHRONOUS`, from which the WAL default takes its value, unless it sets the WAL default to 2
+apart, which leaves a pager with an open log at `FULL`.
+
+The case `a_warm_refusal_before_full_is_verified_keeps_the_empty_log_and_index` of `tests/store_file.rs` refuses
+a warm connection at `synchronous=OFF` beside an empty log for the schema repair setting and finds the empty
+log and index after the close; it failed before this change. The adopted arm of
+`a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log` and the cold and warm
+refusals of `from_connection_refuses_schema_repair_mode` find the store file as it was beside the empty log and
+index. The unit cases of `admit` read the mark: unset on an active statement, set after a rollback that took
+effect.
+
+### A refused `open` finds the log by the path it took
+
+This entry adds to "A refused connection closes with the checkpoint only after FULL reads back". `settle` found
+the main file's log through the connection's own name, which the engine's binding reads as no name where the path
+is no UTF-8, so a refusal by `open` after its first read, beneath a directory whose name holds such a byte, kept
+the close checkpoint off and left the empty log and index that the first read opened, where the same refusal
+beneath a UTF-8 name removes both. Decision 3 of issue 19 has a refusal create nothing. `open` and `create` now
+hand `settle` the main file's path as they took it, and `settle` reads the log's length by that path; a caller's
+connection hands none, and `settle` reads the connection's name as before, since `admit` refuses a name that is
+no UTF-8 before the first read. The case `a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing`
+of `tests/store_file.rs` refuses a cleanly closed store with a foreign application id beneath a UTF-8 name and
+beneath a name with the byte 0xff and finds the main file alone, byte for byte, after each close; it failed before
+this change (finding C12 of the record store's second delta round, C2 of the first, by the lead's ruling).
+
+### Scratch teardown checks each recorded directory's device and birth time
+
+This entry adds to "The tests' scratch directories are new, and teardown removes what the case made by name" and
+"The scratch helper takes single names and checks each directory before it goes in". Teardown bound only the
+case's own directory to the device and inode that `Scratch::new` found, and entered any directory that stood at
+a recorded name, so a mount or a directory moved in at a store directory's name lost its store file and engine
+files to the unlinks (finding C5 of the record store's delta round). Teardown now enters a recorded directory
+only where it stands on the case directory's device and, where the filesystem reports birth times, was born no
+earlier than the case directory; any other directory at a recorded name fails the case with its path before any
+unlink inside it. That stops a mount of another filesystem and a directory whose reported birth time is earlier
+than the case directory's, moved or bind-mounted to the name. A directory on the same filesystem whose birth time
+equals or follows the case directory's, one born in the same clock tick among them, is still entered, and so is
+every same-device directory where the filesystem reports no birth time for the case directory: `std` offers no
+removal relative to a directory descriptor, and the case records no directory's identity after `create` makes
+it. A wall clock stepped back while a case runs can make teardown refuse a directory the case made, which leaves
+the case's files in place. The unit case `an_older_directory_at_a_recorded_name_stops_teardown_before_any_unlink`
+moves an older directory with a sentinel store file to a recorded store directory's name and to a recorded
+directory that holds one, and finds the teardown refused with the path and the sentinel's bytes standing; it
+failed before this change. The attached-log case `an_attachment_refusal_keeps_the_attached_log_beside_an_empty_main_log`
+of `tests/admission.rs`, and `from_connection_refuses_schema_repair_mode` and
+`a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log` of `tests/store_file.rs`,
+which the fix of the delta round's C1 changed, make their directories through `Scratch` (finding C21 of the
+second delta round, by the lead's ruling): the attached database stands at the store file's name in a second
+recorded store directory, so teardown unlinks it, its log and its index by name. The other cases of those two
+files are the store file unit's and keep the helpers `with_store`, `fresh` and `remove` and their recursive
+removal; bringing them to this rule is an open item of the campaign's follow-ups.
+
+### A unit test pins each default sync level apart
+
+This entry replaces, in "A refused connection closes with the checkpoint only after FULL reads back", the
+sentence that the unit test `open_file_reads_the_engine_default_synchronous_full_on_a_wal_store` pins both
+defaults, and in "A refusal before `FULL` reads back keeps the close checkpoint off, and a link at the name is
+refused", the sentence that it pins the default `open`'s own connection opens at. That test reads the level of a pager that has opened its log, so it pins the write-ahead-log default
+alone: a build with `-DSQLITE_DEFAULT_SYNCHRONOUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=2` passes it (finding C2 of
+the record store's third delta round). The unit test
+`the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default` pins the two apart: it requires
+`DEFAULT_SYNCHRONOUS=2` and `DEFAULT_WAL_SYNCHRONOUS=2` among the engine's compile options, and it reads
+`synchronous` as 2 on a rollback-journal file that `open_file` opened, with no statement that sets the level,
+after a read that loads the schema. On the build above it fails at the compile options, and with that check
+taken out it fails at the rollback-journal read, which returns 0. It also requires `NO_SYNC` absent from the
+compile options, so an engine built with `-DSQLITE_NO_SYNC`, which keeps both defaults at 2 and performs no
+sync, fails it there; it shows that the engine of the build the tests run under performs its syncs, and whether
+the filesystem and the disk honor a sync stays outside it (finding C6 of the record store's third delta step's
+second round). The write-ahead-log test stands as the
+behavioral read of the level a store's pager closes at. The tests read the linked engine's defaults; a
+connection that a caller opens and sets stays under the `FULL` readback of `from_connection`.
+
+### The clock and meta cell cases, and the byte case's directory, come under the scratch rule
+
+This entry replaces, in "Scratch teardown checks each recorded directory's device and birth time", the sentence
+that the other cases of `tests/admission.rs` and `tests/store_file.rs` are the store file unit's, and in "A
+refused `open` finds the log by the path it took", the parent directory that its case made outside `Scratch`.
+The record store's merge of the store file unit changed `readings_hold_against_a_host_clock_that_steps_back` and
+`a_meta_row_with_a_cell_out_of_range_is_refused` of `tests/store_file.rs`, so by "The tests' scratch directories
+are new, and teardown removes what the case made by name" they make their directories through `Scratch`: the
+clock case records its store, and the meta case records its base store, each refused store and the `in_range`
+control by name (finding C6 of the record store's third delta round). `Scratch::new` takes the case's name as
+one native path component whose bytes need not be UTF-8, and checks that it is one normal component; the names
+a case records inside its directory stay UTF-8. The case
+`a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing` puts its byte 0xff, or its UTF-8
+control, in the name of the case's own directory, which `Scratch::new` makes at mode 0700 by a call that fails
+where the name exists, and teardown removes it by name with no directory outside `Scratch` (finding C7 of that
+round). The cases of those two files that the record store's unit neither added nor changed keep the helpers
+`with_store`, `fresh` and `remove`.
+
+### The schema repair case reopens beside the kept log
+
+This entry adds to "A refused connection closes with the checkpoint only after FULL reads back". The shared
+check `assert_held_empty_log` replaced, in `from_connection_refuses_schema_repair_mode`, a check that also ran a
+refused `open` beside the kept empty log and index and compared the directory, its mode among it, with the
+listing before the first refusal (finding C14 of the record store's third delta round). After each of the cold
+and the warm adoption refusals the case now checks the kept files with `assert_held_empty_log` and then requires
+`open` to refuse the store as `Damaged { code: 11 }` and leave the directory as that listing holds it, so the warm
+arm starts beside the main file alone. `assert_held_empty_log` also requires the directory at mode 0700 and the
+index as a regular file. With `open` handing `settle` no `FULL` mark, the case passed before this change and
+fails after it.
+
+### An acceptance child refuses a case directory outside the scratch root
+
+By the lead's step after the decision panel's rulings on the declines, this entry replaces the item on C36 of "The
+closing round's declines on the record store", which kept the child's trust in the directory its command names.
+A kill case's child resolves that directory and the build's `CARGO_TARGET_TMPDIR`, and refuses a directory that
+does not resolve strictly beneath that root, the root itself among them, before it opens or creates any store:
+it reports the refusal on its pipe and panics. The reason: a child run with inherited variables, or with a path
+that a link sends elsewhere, would otherwise commit into a store no parent made (findings C36 and C12 of two
+review rounds). The case `acceptance::children::refuse_a_case_directory_outside_the_scratch_root` starts the step
+child and the commit child with a directory beside the root, a link beneath the root to it, and the root, and
+requires the refusal, the test harness's failure status and an empty directory beside the root.
+
+The step child also checks its pass entry and its store's files before it opens the store (finding C8 of the
+closing round, taken by the lead after the decision panel's ruling on its decline, and findings C5, C2, C1 and C3
+of the delta round over the merge of the base, taken by the lead's answer to request `37-delta6-open-findings`).
+It reads the pass entry `site-N` with `symlink_metadata`: it creates the store where the entry is absent, by
+`SqliteStore::create`, whose directory and file creates fail where the name exists, accepts a real directory, and
+refuses any other kind. It then reads `store.db`, and the log `store.db-wal` and the index `store.db-shm` where
+they exist, the same way, and accepts a regular file with one link alone: a symbolic link of any target, one that
+names itself or names a missing file among them, a file with a second hard link and any other kind are refused.
+The commit child makes the same check of its store's three names, behind `child_dir` and ahead of
+`SqliteStore::open` (finding C1 of the delta round over the commit `31afa47`, taken by the lead's answer to request
+`37-delta7-commit-child-links`); both children call one test function, `harness::plain_store_files`, and the
+production `SqliteStore::open` keeps its own checks as they stand. The commit child runs while the parent holds
+the store open, so it accepts a log and an index that exist as regular files with one link. The step child opens
+`store.db` read-write with the no-mutex and no-follow flags and without the create flag, and refuses a file the
+engine finds to be a link. A refusal reports the same line and panics. The reason: a symbolic link or a hard link
+planted beneath an ordinary case directory would otherwise send either child's writes to a store outside it, and a
+link the engine cannot resolve would end the child without the refusal line. The limit that stays, for both
+children: the checks and the open are separate calls by name, so they hold for a tree that no other writer changes
+while a child runs. The cases `acceptance::children::refuse_a_link_at_the_pass_entry` and
+`acceptance::children::refuse_a_link_at_the_store_file` plant a symbolic link at `site-1` to a closed, valid
+store outside the case directory and at `site-1/store.db` to that store's file,
+`acceptance::children::refuse_a_hard_link_at_the_store_file` plants a hard link at `site-1/store.db` to such a
+file, and `acceptance::children::refuse_a_store_file_that_links_to_itself` plants a
+`store.db` that links to itself. `acceptance::children::refuse_a_dangling_link_at_the_store_file` plants a
+`site-1/store.db` that links to a missing name outside the case directory and requires that name absent and its
+directory empty after the child ends, and `acceptance::children::refuse_a_hard_link_at_the_commit_child_store_file`
+starts the commit child with the role `commit hook 0` and `hook/store.db` hard-linked to the file of a closed store
+outside the case directory, and removes the link by name before teardown. Each requires the refusal and the failure
+status, and the link cases with a closed outside store require its file names and bytes unchanged.
 
 ## Measures
 

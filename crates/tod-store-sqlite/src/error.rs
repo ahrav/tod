@@ -1,8 +1,6 @@
 use std::fmt;
 use std::io::ErrorKind;
 
-use tod_core::port_error::{PortError, PortErrorKind};
-
 /// The class of an engine error, from the engine's primary result code.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +76,16 @@ pub enum OpenError {
     JournalMode,
     /// The file's schema differs from the schema of its own layout.
     Schema,
-    /// The `meta` row is missing, names another layout than `user_version`, or holds a form level below 1 or a clock mark below 0. commentlint: allow(JUDGE)
+    /// The `meta` row is missing, names another layout than `user_version`, holds a form level or a clock mark commentlint: allow(JUDGE)
+    /// that is no integer, or holds a form level below 1 or a clock mark below 0. commentlint: allow(JUDGE)
     Meta,
+    /// The `meta` row's form level is above the level of the records this binary reads.
+    NewerFormLevel {
+        /// The form level the `meta` row holds.
+        found: i64,
+        /// The form level this binary reads and writes, `SchemaVersion::INITIAL`.
+        known: i64,
+    },
     /// `from_connection` received a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
     InTransaction,
     /// Any other engine or filesystem error, at a named step.
@@ -155,6 +161,10 @@ impl fmt::Display for OpenError {
             Self::Meta => f.write_str(
                 "the store file's meta row is missing, names another layout or holds a cell out of range",
             ),
+            Self::NewerFormLevel { found, known } => write!(
+                f,
+                "the store file's form level {found} is newer than this binary's form level {known}"
+            ),
             Self::InTransaction => f.write_str("the connection has a transaction or an active statement"),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }
@@ -172,16 +182,117 @@ pub(crate) fn extended_code(error: &rusqlite::Error) -> i32 {
     }
 }
 
-fn failed(step: &str, class: ErrorClass, code: i32) -> String {
+fn failed(step: impl fmt::Display, class: ErrorClass, code: i32) -> String {
     format!("{step} failed: {class} error, code {code}")
 }
 
-pub(crate) fn unavailable(step: &'static str) -> impl Fn(rusqlite::Error) -> PortError {
-    move |error| {
-        let code = extended_code(&error);
-        PortError::new(
-            PortErrorKind::Unavailable,
-            &failed(step, ErrorClass::of_code(code), code),
-        )
+/// The step of a commit or a read at which a handle met the fault that quarantined it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// `BEGIN IMMEDIATE` returned a non-busy error or left the connection in autocommit.
+    Begin,
+    /// Reading the `meta` row failed; the row is missing or holds another layout or form level; its clock mark commentlint: allow(JUDGE)
+    /// has a non-integer storage class or a negative value; or the store's schema changed since the handle's commentlint: allow(JUDGE)
+    /// checks. commentlint: allow(JUDGE)
+    Meta,
+    /// A check or a fence failed in the engine, a check read a version below 1, or a fence read a task body that commentlint: allow(JUDGE)
+    /// does not decode. commentlint: allow(JUDGE)
+    Guard,
+    /// An insert or an update of a put failed in the engine.
+    Put,
+    /// Raising the clock mark failed in the engine.
+    ClockMark,
+    /// `COMMIT` failed, and whether the transaction applied is unknown to the handle; or `COMMIT` left the commentlint: allow(JUDGE)
+    /// transaction open, and the handle rolled it back. commentlint: allow(JUDGE)
+    Commit,
+    /// `ROLLBACK` failed or left the transaction open, or a transaction stood open at the handle's next call. commentlint: allow(JUDGE)
+    Rollback,
+    /// A read met the engine's corruption error, a missing required row, a cell of another storage class, a body commentlint: allow(JUDGE)
+    /// that does not decode, a row whose key or version is invalid, or a record that lacks the entry its commentlint: allow(JUDGE)
+    /// indexed read selected it by, a summary whose count and time disagree, or a clock mark that is missing, commentlint: allow(JUDGE)
+    /// negative or of another storage class. commentlint: allow(JUDGE)
+    Read,
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Begin => "begin",
+            Self::Meta => "meta row",
+            Self::Guard => "guard",
+            Self::Put => "put",
+            Self::ClockMark => "clock mark",
+            Self::Commit => "commit",
+            Self::Rollback => "rollback",
+            Self::Read => "read",
+        })
+    }
+}
+
+/// The fault that quarantined a handle: the phase, the error's class and the engine's extended code. A fault commentlint: allow(JUDGE)
+/// that carries no engine code holds 0: class `Corrupt` for damaged stored bytes, class `Other` for a moved commentlint: allow(JUDGE)
+/// `meta` row, a transaction-control statement that left the transaction state unchanged, a transaction left commentlint: allow(JUDGE)
+/// open, or an error the wrapper raised. commentlint: allow(JUDGE)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fault {
+    phase: Phase,
+    class: ErrorClass,
+    code: i32,
+}
+
+impl Fault {
+    pub(crate) fn engine(phase: Phase, error: &rusqlite::Error) -> Self {
+        let code = extended_code(error);
+        Self {
+            phase,
+            class: ErrorClass::of_code(code),
+            code,
+        }
+    }
+
+    /// A stored value that fails the adapter's checks: a body that does not decode, a key, version, entry or commentlint: allow(JUDGE)
+    /// mark that is invalid, a missing required row, or a summary that disagrees with itself. commentlint: allow(JUDGE)
+    pub(crate) const fn damage(phase: Phase) -> Self {
+        Self {
+            phase,
+            class: ErrorClass::Corrupt,
+            code: 0,
+        }
+    }
+
+    /// A fault with no engine error at `phase`: a transaction left open, a moved `meta` row or schema, or a commentlint: allow(JUDGE)
+    /// `BEGIN`, `COMMIT` or `ROLLBACK` that reported success and left the autocommit state unchanged. commentlint: allow(JUDGE)
+    pub(crate) const fn other(phase: Phase) -> Self {
+        Self {
+            phase,
+            class: ErrorClass::Other,
+            code: 0,
+        }
+    }
+
+    /// The step of the commit or the read that met the fault.
+    #[must_use]
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// The class of the engine's error; `Corrupt` for damaged stored bytes and `Other` for a fault with no commentlint: allow(JUDGE)
+    /// engine error. commentlint: allow(JUDGE)
+    #[must_use]
+    pub const fn class(&self) -> ErrorClass {
+        self.class
+    }
+
+    /// The engine's extended result code, or 0 for a fault that carries none. commentlint: allow(JUDGE)
+    #[must_use]
+    pub const fn code(&self) -> i32 {
+        self.code
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&failed(self.phase, self.class, self.code))
     }
 }
