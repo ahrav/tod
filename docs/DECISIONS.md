@@ -2060,7 +2060,11 @@ the record store's third delta round). The unit test
 `DEFAULT_SYNCHRONOUS=2` and `DEFAULT_WAL_SYNCHRONOUS=2` among the engine's compile options, and it reads
 `synchronous` as 2 on a rollback-journal file that `open_file` opened, with no statement that sets the level,
 after a read that loads the schema. On the build above it fails at the compile options, and with that check
-taken out it fails at the rollback-journal read, which returns 0. The write-ahead-log test stands as the
+taken out it fails at the rollback-journal read, which returns 0. It also requires `NO_SYNC` absent from the
+compile options, so an engine built with `-DSQLITE_NO_SYNC`, which keeps both defaults at 2 and performs no
+sync, fails it there; it shows that the engine of the build the tests run under performs its syncs, and whether
+the filesystem and the disk honor a sync stays outside it (finding C6 of the record store's third delta step's
+second round). The write-ahead-log test stands as the
 behavioral read of the level a store's pager closes at. The tests read the linked engine's defaults; a
 connection that a caller opens and sets stays under the `FULL` readback of `from_connection`.
 

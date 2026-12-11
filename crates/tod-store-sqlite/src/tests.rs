@@ -265,6 +265,10 @@ fn the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default() {
             "{define} in {options:?}"
         );
     }
+    assert!(
+        !options.iter().any(|option| option == "NO_SYNC"),
+        "the linked engine compiles its syncs in: NO_SYNC absent from {options:?}"
+    );
     let dir = fresh("ordinary-synchronous");
     fs::create_dir(&dir).expect("make the store directory");
     let path = dir.join(FILE_NAME);
