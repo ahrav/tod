@@ -4150,6 +4150,33 @@ mod tests {
             Ok(rows)
         }
 
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
+        }
+
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
             self.inner.commit(transaction)
         }
@@ -4265,6 +4292,33 @@ mod tests {
                 .filter(|row| !self.hides(row))
                 .map(|row| self.recast(row))
                 .collect())
+        }
+
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
