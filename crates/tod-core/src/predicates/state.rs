@@ -111,6 +111,7 @@ mod tests {
         fixture.cursor("gamma", 900, Some(NOW), None);
         fixture.cursor("delta", NOW, None, Some(NOW + 50));
         fixture.cursor("epsilon", NOW, None, None);
+        fixture.cursor("zeta", 900, Some(NOW), Some(NOW - 50));
         fixture.event(4, ("beta", "b1"), EventStatus::Pending, Some(2), Some(2));
         fixture.wait(2, 2, 5_000, WaitState::Open);
         fixture.push("beta", &["b1"], 0, 0);
@@ -126,7 +127,7 @@ mod tests {
         )
     }
 
-    const PASSING_PROBES: [(&str, u64, HealthState); 8] = [
+    const PASSING_PROBES: [(&str, u64, HealthState); 10] = [
         ("alpha", BOUND, HealthState::Quiet),
         ("alpha", BOUND + 1, HealthState::Stale),
         ("beta", BOUND, HealthState::Unreadable),
@@ -135,6 +136,8 @@ mod tests {
         ("delta", BOUND, HealthState::Unreadable),
         ("epsilon", BOUND, HealthState::Quiet),
         ("epsilon", BOUND + 1, HealthState::Stale),
+        ("zeta", BOUND, HealthState::Unreadable),
+        ("zeta", BOUND + 1, HealthState::Stale),
     ];
 
     #[test]
@@ -188,6 +191,14 @@ mod tests {
         let tally = check_state(&fixture.snapshot());
         assert!(tally.is_clean(), "{tally:?}");
         assert_eq!(tally.premise_count("i1_b"), 2);
+        fixture.push("alpha", &["a1", "a2", "a3"], 2, 0);
+        let tally = check_state(&fixture.snapshot());
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(
+            tally.premise_count("i1_b"),
+            1,
+            "gamma alone is acknowledged"
+        );
     }
 
     #[test]
@@ -236,10 +247,13 @@ mod tests {
 
     #[test]
     fn a_handled_completion_beside_an_open_wait_or_no_wait_fails_i3_a() {
-        let mut open = history();
-        open.edit_wait(1, |wait| wait.state = WaitState::Open);
-        assert_only(&i3_a(&open.snapshot()), "I3.a");
-        assert_only(&check_state(&open.snapshot()), "I3.a");
+        for now in [NOW, 6_000] {
+            let mut open = history();
+            open.at = now;
+            open.edit_wait(1, |wait| wait.state = WaitState::Open);
+            assert_only(&i3_a(&open.snapshot()), "I3.a");
+            assert_only(&check_state(&open.snapshot()), "I3.a");
+        }
         let mut absent = history();
         absent.remove(&Key::Wait(correlation(1)));
         let event = Concern::Key(Key::Event(event_id(1)));
@@ -280,12 +294,24 @@ mod tests {
             ("delta", NOW + 50, HealthState::Stale, "I5.f"),
             ("epsilon", BOUND, HealthState::Stale, "I5.e"),
             ("epsilon", BOUND + 1, HealthState::Quiet, "I5.e"),
+            ("zeta", BOUND, HealthState::Quiet, "I5.f"),
         ] {
             let tally = probe(&history(), name, millis, state);
             let concern = Concern::Source(source(name));
             assert_violation(&tally, "i5_e", clause, &concern);
             assert_eq!(tally.premise_count("i5_e"), 1);
         }
+    }
+
+    #[test]
+    fn a_pending_event_bound_to_a_task_makes_its_source_busy() {
+        let mut fixture = history();
+        fixture.edit_event(3, |event| event.task = Some(task_id(1)));
+        let tally = probe(&fixture, "gamma", BOUND, HealthState::Busy);
+        assert!(tally.is_clean(), "{tally:?}");
+        let tally = probe(&fixture, "gamma", BOUND, HealthState::Quiet);
+        let gamma = Concern::Source(source("gamma"));
+        assert_violation(&tally, "i5_e", "I5.e", &gamma);
     }
 
     #[test]

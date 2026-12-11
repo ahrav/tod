@@ -232,7 +232,7 @@ fn work<'a>(
 mod tests {
     use super::super::snapshot::fixture::{
         Fixture, MAIL, TRACKER, assert_clauses, assert_only, assert_violation, correlation,
-        delivery, destination, event_id, operation_id, receipt, task_id,
+        delivery, destination, event_id, operation_id, receipt, source, task_id,
     };
     use super::super::{Concern, HeldWrite, Tally, check_end, i1_a, i3_a};
     use super::{
@@ -347,6 +347,10 @@ mod tests {
         for fixture in [unstored, stored_short, acked_short] {
             assert_only_end(&fixture, intake, "I1.e");
         }
+        let mut never_pumped = final_state();
+        never_pumped.push("replies", &["c1", "c2", "c3"], 0, 0);
+        let replies = Concern::Source(source("replies"));
+        assert_violation(&intake(&never_pumped), "end_intake", "I1.e", &replies);
         let mut missing = final_state();
         missing.remove(&Key::Event(event_id(4)));
         let r4 = Concern::Delivery(delivery("alpha", "r4"));
@@ -451,6 +455,13 @@ mod tests {
         let operation = Concern::Key(Key::Operation(operation_id(2, MAIL)));
         assert_violation(&operations(&fixture), "end_operations", "I2.e", &operation);
         assert_only(&check_end(&fixture.snapshot(), &expected()), "I2.e");
+        fixture.write(7, MAIL, MAIL);
+        let tally = operations(&fixture);
+        assert_clauses(&tally, &["I2.e", "I2.i"]);
+        assert_eq!(
+            tally.violations[0].concern, operation,
+            "its receipt under another id"
+        );
     }
 
     #[test]
@@ -550,6 +561,10 @@ mod tests {
             .1
             .push(operation_id(4, TRACKER));
         assert_only_end(&fixture, operations, "I2.m");
+        let mut unlogged = final_state();
+        unlogged.operation(9, "audit", OperationState::Unknown, None);
+        let operation = Concern::Key(Key::Operation(operation_id(9, "audit")));
+        assert_violation(&operations(&unlogged), "end_operations", "I2.m", &operation);
     }
 
     #[test]
@@ -705,6 +720,22 @@ mod tests {
         assert_only_end(&fixture, work, "I2.c");
         let r2 = Concern::Delivery(delivery("alpha", "r2"));
         assert_violation(&work(&fixture), "end_work", "I2.c", &r2);
+    }
+
+    #[test]
+    fn a_second_operation_on_a_row_fails_i2_c_in_any_state() {
+        let r2 = Concern::Delivery(delivery("alpha", "r2"));
+        for state in [
+            OperationState::Intended,
+            OperationState::Dispatched,
+            OperationState::Unknown,
+            OperationState::Failed,
+        ] {
+            let mut fixture = final_state();
+            fixture.operation(5, TRACKER, state, None);
+            fixture.edit_operation(5, TRACKER, |operation| operation.task = task_id(1));
+            assert_violation(&work(&fixture), "end_work", "I2.c", &r2);
+        }
     }
 
     #[test]

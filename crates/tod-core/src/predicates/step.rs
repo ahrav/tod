@@ -254,6 +254,20 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_wait_late_in_key_order_is_held_by_i3_c_and_counts_no_timeout() {
+        let mut states = history();
+        for state in &mut states[2..4] {
+            state.wait(9, 1, 500, WaitState::Cancelled);
+        }
+        states[3].edit_wait(9, |wait| wait.state = WaitState::TimedOut);
+        let (before, after) = pair(&states, 2);
+        let wait = Concern::Key(Key::Wait(correlation(9)));
+        let tally = check_step(&before, &after);
+        assert_violation(&tally, "i3_c", "I3.c", &wait);
+        assert_eq!(tally.premise_count("i3_d"), 0, "wait 9 was settled before");
+    }
+
+    #[test]
     fn check_step_reports_in_the_order_of_its_functions() {
         let mut states = history();
         states[2].at = 1_999;
@@ -318,7 +332,7 @@ mod tests {
     #[test]
     fn a_cancel_of_a_task_that_is_not_running_is_judged_by_i6_h() {
         for from in [TaskState::Pending, TaskState::Waiting, TaskState::Done] {
-            for (raised, clean) in [(1, false), (2, true)] {
+            for (raised, clean) in [(1, false), (2, true), (4, true)] {
                 let mut states = history();
                 states[2].task(5, from, 1);
                 states[3].task(5, TaskState::Cancelled, raised);
@@ -412,6 +426,13 @@ mod tests {
         let (before, after) = (first.snapshot(), second.snapshot());
         let tally = check_step(&before, &after);
         assert!(tally.is_clean(), "{tally:?}");
+        let mut giver_rewritten = second.clone();
+        giver_rewritten.edit_task(2, |task| task.serves = Serves::Goal);
+        let tally = check_step(&before, &giver_rewritten.snapshot());
+        assert!(
+            tally.is_clean(),
+            "the giver qualifies in the earlier state: {tally:?}"
+        );
         let elsewhere =
             CompartmentId::of(ScopeId::mint(at(1), 2).expect("a millisecond inside the id range"));
         let other =
@@ -443,6 +464,9 @@ mod tests {
         let mut recompartmented = moved(&first);
         recompartmented.edit_task(3, |task| task.compartment = elsewhere);
         cases.push((first.clone(), recompartmented));
+        let mut giver_goal = first.clone();
+        giver_goal.edit_task(2, |task| task.serves = Serves::Goal);
+        cases.push((giver_goal, moved(&first)));
         let mut absent = first.clone();
         absent.remove(&Key::Task(task_id(3)));
         let mut created = moved(&first);
@@ -563,6 +587,20 @@ mod tests {
     }
 
     #[test]
+    fn a_difference_on_a_task_in_any_state_but_cancelled_passes_i6_c() {
+        for held in [TaskState::Pending, TaskState::Waiting, TaskState::Done] {
+            let mut states = history();
+            for state in &mut states[..2] {
+                state.edit_task(1, |task| task.state = held);
+            }
+            let (before, after) = pair(&states, 0);
+            let tally = i6_c(&before, &after, task_id(1), token(1));
+            assert!(tally.is_clean(), "{held:?}: {tally:?}");
+            assert_eq!(tally.premise_count("i6_c"), 1);
+        }
+    }
+
+    #[test]
     fn a_stale_lease_on_a_cancelled_task_reports_the_token_clause_alone() {
         let mut states = history();
         for state in &mut states[..2] {
@@ -659,7 +697,10 @@ mod tests {
         let refused = moved(&states[3], 2, TRACKER, OperationState::Failed);
         let (confirmed, failed) = (OperationState::Confirmed, OperationState::Failed);
         let (unknown, intended) = (OperationState::Unknown, OperationState::Intended);
+        let mut removed = states[3].clone();
+        removed.remove(&Key::Operation(operation_id(2, TRACKER)));
         let later = [
+            removed,
             moved(&states[4], 2, TRACKER, failed),
             moved(&states[4], 2, TRACKER, unknown),
             moved(&refused, 2, TRACKER, confirmed),
@@ -674,12 +715,13 @@ mod tests {
             (&states[3], &rehashed, 2),
             (&states[4], &resent, 1),
             (&states[4], &unknown_again, 1),
-            (&states[4], &later[0], 2),
+            (&states[3], &later[0], 2),
             (&states[4], &later[1], 2),
-            (&refused, &later[2], 2),
+            (&states[4], &later[2], 2),
             (&refused, &later[3], 2),
-            (&states[3], &later[4], 2),
-            (&states[4], &later[5], 1),
+            (&refused, &later[4], 2),
+            (&states[3], &later[5], 2),
+            (&states[4], &later[6], 1),
         ] {
             let tally = i6_c(
                 &before.snapshot(),

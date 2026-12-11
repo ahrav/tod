@@ -178,6 +178,13 @@ mod tests {
         assert_eq!(names(fenced), zero(&["i6_c"]));
         let answer = IntakeHealth::new(HealthState::Quiet, Position::START, 0);
         let probe = i5_e(&empty, &source("alpha"), &answer);
+        assert_eq!(
+            (
+                probe.premise_count("i1_a"),
+                probe.accepted_count("blocked_task")
+            ),
+            (0, 0)
+        );
         assert_eq!(names(probe), [("i5_e", 1)]);
     }
 
