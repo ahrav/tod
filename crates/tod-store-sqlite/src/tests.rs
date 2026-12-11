@@ -44,9 +44,7 @@ fn fresh(name: &str) -> PathBuf {
     fs::create_dir_all(dir.parent().expect("the unit tests' directory"))
         .expect("make the unit tests' directory");
     fs::create_dir(&dir).expect("make the test's own directory");
-    for owned in [dir.parent().expect("the unit tests' directory"), &dir] {
-        fs::set_permissions(owned, fs::Permissions::from_mode(0o700)).expect("set 0700");
-    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
     dir.join("store")
 }
 
