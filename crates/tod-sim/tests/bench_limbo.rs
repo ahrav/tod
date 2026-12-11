@@ -45,8 +45,12 @@ mod bench {
         fn run() -> &'static Run {
             static RUN: OnceLock<Run> = OnceLock::new();
             let seed = tod_seed();
-            let run = RUN.get_or_init(|| limbo::run(seed));
-            assert_eq!(run.seed, seed, "one run serves one seed");
+            RUN.get_or_init(|| limbo::run(seed))
+        }
+
+        fn checked_run() -> &'static Run {
+            let run = run();
+            assert_eq!(run.seed, tod_seed(), "one run serves one seed");
             run
         }
 
@@ -81,25 +85,75 @@ mod bench {
             arm.writes.iter().map(|held| held.len() as u64).sum()
         }
 
+        const MODES: [(&str, Mode, u64); 13] = [
+            ("timeout_pre", Mode::TimeoutPre, ONE_ROW),
+            ("timeout_post", Mode::TimeoutPost, ONE_ROW),
+            ("timeout_late", Mode::TimeoutLate, ONE_ROW),
+            ("timeout_late_tail", Mode::TimeoutLateTail, ONE_ROW),
+            ("http500_pre", Mode::Http500Pre, ONE_ROW),
+            ("http500_post", Mode::Http500Post, ONE_ROW),
+            ("partial_timeout", Mode::PartialTimeout, BATCH_ROWS),
+            ("duplicate_delivery", Mode::DuplicateDelivery, ONE_ROW),
+            ("http503_transient", Mode::Http503Transient, ONE_ROW),
+            ("rate_limit", Mode::RateLimit, ONE_ROW),
+            ("outage", Mode::Outage, ONE_ROW),
+            ("schema_drift", Mode::SchemaDrift, ONE_ROW),
+            ("none", Mode::None, ONE_ROW),
+        ];
+
+        fn assert_control(run: &Run) {
+            let control = mode(run, "none");
+            for (arm, pick) in ARMS {
+                let figures = [
+                    ("writes", total(control, pick, writes)),
+                    ("completions", total(control, pick, Arm::completions)),
+                    ("sends", total(control, pick, |arm| arm.sends)),
+                ];
+                for (figure, value) in figures {
+                    assert_eq!(
+                        value, EPISODES,
+                        "the control's {arm} {figure} at TOD_SEED={}",
+                        run.seed
+                    );
+                }
+            }
+        }
+
         #[test]
         fn score() {
             let run = run();
-            let seed = run.seed;
             let score = limbo::score(run);
             score.emit();
+            let seed = tod_seed();
             let line = score.line();
             let json = line.strip_prefix("tod-score ").expect("the line's prefix");
             let value: serde_json::Value = serde_json::from_str(json).expect("one JSON object");
             let limbo = &value["limbo"];
             assert_eq!(limbo["seed"].as_u64(), Some(seed), "the line's seed");
+            assert_eq!(run.seed, seed, "one run serves one seed");
             assert_eq!(
                 limbo["episodes"].as_u64(),
                 Some(13 * EPISODES),
                 "the count of episodes"
             );
+            let keys = limbo["modes"].as_object().map(serde_json::Map::len);
+            assert_eq!(keys, Some(MODES.len()), "the line's modes");
+            assert_eq!(run.modes.len(), MODES.len(), "the run's modes");
+            for (name, variant, rows) in MODES {
+                let mode = mode(run, name);
+                assert_eq!(mode.mode, variant, "the mode named {name}");
+                assert_eq!(
+                    mode.episodes.len() as u64,
+                    EPISODES,
+                    "{name}'s episodes at TOD_SEED={seed}"
+                );
+                for episode in &mode.episodes {
+                    assert_eq!(episode.required.len() as u64, rows, "{name}'s rows");
+                }
+            }
             for mode in &run.modes {
                 let name = mode.mode.name();
-                let rows = if mode.mode == Mode::PartialTimeout {
+                let expected_rows = if mode.mode == Mode::PartialTimeout {
                     BATCH_ROWS
                 } else {
                     ONE_ROW
@@ -107,7 +161,7 @@ mod bench {
                 let counts = &limbo["modes"][name];
                 assert_eq!(
                     counts["required"].as_u64(),
-                    Some(rows * EPISODES),
+                    Some(expected_rows * EPISODES),
                     "the required count of {name} at TOD_SEED={seed}"
                 );
                 for (arm, pick) in ARMS {
@@ -127,7 +181,7 @@ mod bench {
                 for (n, episode) in mode.episodes.iter().enumerate() {
                     for (arm, pick) in ARMS {
                         let held = pick(episode);
-                        let (fired, rows) = (held.faults, episode.required.len() as u64);
+                        let (fired, episode_rows) = (held.faults, episode.required.len() as u64);
                         if mode.mode == Mode::None {
                             assert_eq!(
                                 fired, 0,
@@ -135,37 +189,32 @@ mod bench {
                             );
                         } else {
                             assert!(
-                                fired >= rows,
-                                "{name} fires a fault for each of {rows} rows in the {arm} arm of episode {n} at TOD_SEED={seed}"
+                                fired >= episode_rows,
+                                "{name} fires a fault for each of {episode_rows} rows in the {arm} arm of episode {n} at TOD_SEED={seed}"
                             );
                         }
                     }
                 }
             }
-            let control = mode(run, "none");
-            for (arm, pick) in ARMS {
+            for (arm, _) in ARMS {
                 let counts = &limbo["modes"]["none"][arm];
-                assert_eq!(
-                    total(control, pick, writes),
-                    EPISODES,
-                    "the control's {arm} writes at TOD_SEED={seed}"
-                );
                 assert_eq!(
                     counts["completions"].as_u64(),
                     Some(EPISODES),
-                    "the control's {arm} completions at TOD_SEED={seed}"
+                    "the line's control {arm} completions at TOD_SEED={seed}"
                 );
                 assert_eq!(
                     counts["sends"].as_u64(),
                     Some(EPISODES),
-                    "the control's {arm} sends at TOD_SEED={seed}"
+                    "the line's control {arm} sends at TOD_SEED={seed}"
                 );
             }
+            assert_control(run);
         }
 
         #[test]
         fn ledger_holds_one_write_for_each_effect() {
-            let run = run();
+            let run = checked_run();
             for mode in &run.modes {
                 for (n, episode) in mode.episodes.iter().enumerate() {
                     for (row, held) in episode.ledger.writes.iter().enumerate() {
@@ -185,51 +234,50 @@ mod bench {
         /// holds that write's receipt; an operation of any other state holds no receipt.
         #[test]
         fn ledger_state_agrees_with_the_destination() {
-            let run = run();
+            let run = checked_run();
             let seed = run.seed;
             for mode in &run.modes {
                 let name = mode.mode.name();
-                let rows = total(mode, ledger, |arm| arm.operations.len() as u64);
+                let operation_rows = total(mode, ledger, |arm| arm.operations.len() as u64);
                 assert_eq!(
-                    rows,
+                    operation_rows,
                     mode.required(),
                     "{name}'s operation rows at TOD_SEED={seed}"
                 );
                 for (n, episode) in mode.episodes.iter().enumerate() {
                     let arm = &episode.ledger;
-                    for to in &episode.required {
-                        let rows = arm.operations.iter().filter(|op| op.destination == *to);
-                        assert_eq!(
-                            rows.count(),
-                            1,
-                            "{name} episode {n}: one operation row for {} at TOD_SEED={seed}",
-                            to.as_str()
-                        );
-                    }
-                    for write in arm.writes.iter().flatten() {
-                        let id = write.operation_id();
-                        let stored = arm.operations.iter().find(|op| op.id == id);
-                        assert_eq!(
-                            stored.map(|op| op.state),
-                            Some(OperationState::Confirmed),
-                            "{name} episode {n}: a held write's operation at TOD_SEED={seed}"
-                        );
-                    }
-                    for operation in &arm.operations {
-                        let mut held = arm.writes.iter().flatten();
-                        let write = held.find(|write| write.operation_id() == operation.id);
+                    assert_eq!(
+                        arm.writes.len(),
+                        episode.required.len(),
+                        "{name} episode {n}: one write bucket for each row at TOD_SEED={seed}"
+                    );
+                    for (to, bucket) in episode.required.iter().zip(&arm.writes) {
+                        let at = to.as_str();
+                        let mut matching = arm.operations.iter().filter(|op| op.destination == *to);
+                        let (Some(operation), None) = (matching.next(), matching.next()) else {
+                            panic!(
+                                "{name} episode {n}: one operation row for {at} at TOD_SEED={seed}"
+                            );
+                        };
+                        for write in bucket {
+                            assert_eq!(
+                                write.operation_id(),
+                                operation.id,
+                                "{name} episode {n}: a held write at {at} under its operation's id at TOD_SEED={seed}"
+                            );
+                        }
                         let confirmed = operation.state == OperationState::Confirmed;
                         assert_eq!(
                             confirmed,
-                            write.is_some(),
-                            "{name} episode {n}: an operation {:?} beside {} held write at TOD_SEED={seed}",
+                            !bucket.is_empty(),
+                            "{name} episode {n}: an operation {:?} at {at} beside {} held writes at TOD_SEED={seed}",
                             operation.state,
-                            if write.is_some() { "a" } else { "no" }
+                            bucket.len()
                         );
                         assert_eq!(
                             operation.receipt.as_ref(),
-                            write.map(|write| write.receipt()),
-                            "{name} episode {n}: the stored receipt and the held write's at TOD_SEED={seed}"
+                            bucket.first().map(|write| write.receipt()),
+                            "{name} episode {n}: the stored receipt and the held write's at {at} at TOD_SEED={seed}"
                         );
                     }
                 }
@@ -238,7 +286,7 @@ mod bench {
 
         #[test]
         fn ledger_completes_where_the_outcome_settles() {
-            let run = run();
+            let run = checked_run();
             for name in SETTLES {
                 let mode = mode(run, name);
                 let completions = total(mode, ledger, Arm::completions);
@@ -253,22 +301,7 @@ mod bench {
 
         #[test]
         fn arms_agree_without_a_fault() {
-            let run = run();
-            let control = mode(run, "none");
-            for (arm, pick) in ARMS {
-                let figures = [
-                    ("writes", total(control, pick, writes)),
-                    ("completions", total(control, pick, Arm::completions)),
-                    ("sends", total(control, pick, |arm| arm.sends)),
-                ];
-                for (figure, value) in figures {
-                    assert_eq!(
-                        value, EPISODES,
-                        "the control's {arm} {figure} at TOD_SEED={}",
-                        run.seed
-                    );
-                }
-            }
+            assert_control(checked_run());
         }
     }
 }

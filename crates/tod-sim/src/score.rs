@@ -1,8 +1,10 @@
-//! The benchmark score line, the seeded draws and the kernel fixture of the crate's harnesses.
+//! The crate's harnesses share this module's score line and kernel fixture.
 //!
-//! A `Score` holds members under `&'static str` keys whose values are counts, flags or nested scores, so the
-//! line carries no free text. `line` writes the members in the order they were set, as one JSON object behind
-//! the prefix `tod-score `.
+//! A `Score` holds members under `&'static str` keys, and each value is a count, a flag or a nested score. A
+//! key is one or more lowercase ASCII letters, digits and `_`, and is unique among the members of its own
+//! object; a nested score holds keys of its own. `line` writes the members in the order they were set, as one
+//! JSON object behind the prefix `tod-score `. A reader of the line parses its integers exactly, since a count
+//! spans the whole `u64` range.
 
 use std::sync::Arc;
 
@@ -38,6 +40,11 @@ impl Score {
     }
 
     /// This score with the count `value` under `key`.
+    ///
+    /// # Panics
+    ///
+    /// `count`, `flag` and `nested` panic if `key` is empty, holds a byte outside `[a-z0-9_]`, or already
+    /// occurs in the same object.
     #[must_use]
     pub fn count(self, key: &'static str, value: u64) -> Self {
         self.member(key, Value::Count(value))
@@ -62,6 +69,8 @@ impl Score {
             !key.is_empty() && key.bytes().all(plain),
             "a score key is lowercase ASCII letters, digits and underscores"
         );
+        let repeated = self.members.iter().any(|(held, _)| *held == key);
+        assert!(!repeated, "a score object holds each key once");
         self.members.push((key, value));
         self
     }
@@ -97,29 +106,6 @@ impl Score {
             }
         }
         out.push('}');
-    }
-}
-
-/// A SplitMix64 stream that starts at the seed XOR a mix of an ordinal, so each episode draws from a stream of
-/// its own and a run is a function of its seed alone.
-pub(crate) struct Draws {
-    state: u64,
-}
-
-impl Draws {
-    pub(crate) const fn new(seed: u64, ordinal: u64) -> Self {
-        let mut mixer = Self { state: ordinal };
-        Self {
-            state: seed ^ mixer.next(),
-        }
-    }
-
-    pub(crate) const fn next(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
     }
 }
 
@@ -187,7 +173,7 @@ impl Fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::{Draws, Score};
+    use super::Score;
 
     #[test]
     fn the_line_writes_members_in_order_as_one_json_object() {
@@ -211,13 +197,18 @@ mod tests {
     }
 
     #[test]
-    fn draws_are_a_function_of_the_seed_and_the_ordinal() {
-        let take = |seed, ordinal| {
-            let mut draws = Draws::new(seed, ordinal);
-            [draws.next(), draws.next()]
-        };
-        assert_eq!(take(0, 0), take(0, 0));
-        assert_ne!(take(0, 0), take(0, 1));
-        assert_ne!(take(0, 0), take(1, 0));
+    #[should_panic(expected = "a score object holds each key once")]
+    fn a_key_one_object_holds_twice_is_refused() {
+        let _ = Score::new().count("sends", 1).flag("sends", true);
+    }
+
+    #[test]
+    fn two_nested_objects_each_hold_a_key_of_one_name() {
+        let arm = || Score::new().count("sends", 1);
+        let score = Score::new()
+            .nested("ledger", arm())
+            .nested("baseline", arm());
+        let line = r#"tod-score {"ledger":{"sends":1},"baseline":{"sends":1}}"#;
+        assert_eq!(score.line(), line);
     }
 }

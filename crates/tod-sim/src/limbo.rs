@@ -2,16 +2,23 @@
 //! the writes one keyed in-memory destination holds. Two arms run every episode on fresh ports: the kernel's
 //! effect ledger and a baseline that retries blindly under a fresh identity for each attempt.
 //!
-//! A run is a function of its seed. Every `deliver` of both arms passes [`Faulty`], which aims the episode's
-//! fault at the first `deliver` for each required effect, answers every `lookup` and reads no clock: a held
-//! request lands once the harness passes it a store time at or after its landing time. A required effect is
-//! named by its destination text, so a duplicate is a held write beyond the first at one destination.
+//! A run is a function of its seed. Every `deliver` of both arms passes the module's fault wrapper, which
+//! applies the episode's fault to the first `deliver` for each targeted effect; `Fault::Outage` also applies to
+//! every later `deliver` of that effect. The wrapper passes control-arm deliveries through unchanged and
+//! answers every `lookup`. A held request lands when store time reaches or exceeds its landing time.
+//! Destination text identifies each required effect. Each held write after the first at the same destination
+//! counts as a duplicate.
+//!
+//! The modes come from the LIMBO paper (https://arxiv.org/abs/2609.29095). The `docs/DECISIONS.md` entry
+//! "LIMBO runs twelve fault modes over one keyed destination (decision 17)" separates the paper's fault model
+//! from the harness's choices.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::destination::{Destination, InMemoryDestination, Write};
+use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordKind, RecordStore};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
@@ -21,7 +28,7 @@ use tod_core::records::{
 use tod_core::verbs::{EffectRequest, Lease};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::score::{Draws, Fixture, Score};
+use crate::score::{Fixture, Score};
 
 /// The episodes of each mode.
 pub const EPISODES: usize = 8;
@@ -110,6 +117,7 @@ impl Mode {
     }
 
     /// The fault aimed at the first `deliver` of row `row`, with `tail` the episode's seeded tail delay.
+    /// `Fault::Outage` also applies to every later `deliver` of the row.
     const fn fault(self, row: usize, tail: u64) -> Option<Fault> {
         Some(match self {
             Self::TimeoutPre | Self::Http500Pre => Fault::Dropped,
@@ -146,13 +154,12 @@ enum Fault {
     Refused,
 }
 
-/// A delay log-uniform over `TAIL_MS` on a grid of 181 points, each 1.02927 times the one before it.
+/// The 181-point grid approximates a log-uniform delay over `TAIL_MS`. The ideal ratio between neighbouring
+/// points is (7,200,000 / 40,000)^(1/180) = 180^(1/180), about 1.029273. Point `i + 1` is
+/// `point_i * 102_927 / 100_000`, rounded down to a whole millisecond, and the last point is 7,196,962 ms.
 fn tail_delay(draw: u64) -> u64 {
-    let (low, high) = TAIL_MS;
     let steps = draw % 181;
-    (0..steps)
-        .fold(low, |delay, _| delay * 102_927 / 100_000)
-        .min(high)
+    (0..steps).fold(TAIL_MS.0, |delay, _| delay * 102_927 / 100_000)
 }
 
 /// The wrapper over one arm's fresh in-memory destination, which every `deliver` of the arm passes.
@@ -367,23 +374,28 @@ struct Plan {
 }
 
 impl Plan {
+    /// Each episode advances its own ordinal-specific SplitMix64 stream.
     fn new(seed: u64, mode: Mode, ordinal: u64, episode: usize) -> Self {
-        let mut draws = Draws::new(seed, ordinal);
-        let service = SERVICES[(draws.next() % SERVICES.len() as u64) as usize];
-        let tail = tail_delay(draws.next());
+        let split = |draw: u128| [(draw >> 64) as u64, draw as u64];
+        let [salt, _] = split(InMemoryEntropy::new(ordinal).next_u128());
+        let draws = InMemoryEntropy::new(seed ^ salt);
+        let [service, tail] = split(draws.next_u128());
+        let service = SERVICES[(service % SERVICES.len() as u64) as usize];
+        let tail = tail_delay(tail);
         let label = format!("{service}-{episode}");
         let text = |row: usize| format!("{label}-row-{row}");
         let destination = |row| DestinationId::new(&text(row)).expect("a short destination text");
         let required: Vec<_> = (0..mode.rows()).map(destination).collect();
         let rows = required.iter().enumerate();
-        let aimed = rows.filter_map(|(row, to)| Some((to.clone(), mode.fault(row, tail)?)));
-        // The draws keep this order: service, tail, the two port seeds, the two worker ids.
-        let seeds = [draws.next(), draws.next()];
-        let workers = [draws.next().into(), draws.next().into()];
+        let aimed = rows
+            .filter_map(|(row, to)| Some((to.clone(), mode.fault(row, tail)?)))
+            .collect();
+        let seeds = split(draws.next_u128());
+        let workers = split(draws.next_u128()).map(u128::from);
         Self {
-            aimed: aimed.collect(),
             label,
             required,
+            aimed,
             seeds,
             workers,
         }
@@ -399,13 +411,13 @@ impl Plan {
     }
 }
 
-/// Dispatches `id`, and returns whether the destination answered `Unavailable`. Every other error stops the
-/// harness, since the kernel stores each other answer of a send as the operation's state.
-fn dispatched(kernel: &Kernel, lease: &Lease, id: OperationId) -> bool {
+/// `OutcomeUnknown` is either a send whose outcome is unknown or the kernel's refusal to send again from
+/// `Unknown`. Both `Ok` and `OutcomeUnknown` end the first session's retry loop for `id`.
+fn unavailable(kernel: &Kernel, lease: &Lease, id: OperationId) -> bool {
     match kernel.dispatch(lease, id) {
         Ok(_) | Err(KernelError::OutcomeUnknown) => false,
         Err(KernelError::Unavailable) => true,
-        Err(error) => panic!("dispatch answers with a stored state or Unavailable, not {error}"),
+        Err(error) => panic!("dispatch answers Ok, OutcomeUnknown or Unavailable, not {error}"),
     }
 }
 
@@ -444,7 +456,7 @@ fn ledger(plan: &Plan) -> Arm {
         .collect();
     for &id in &ids {
         for attempt in 1..=ATTEMPTS {
-            if !dispatched(&kernel, &lease, id) || attempt == ATTEMPTS {
+            if !unavailable(&kernel, &lease, id) || attempt == ATTEMPTS {
                 break;
             }
             store.advance(RETRY_MS);
@@ -469,7 +481,7 @@ fn ledger(plan: &Plan) -> Arm {
         .map(|r| request(&successor, &lease, r))
         .collect();
     for &id in &again {
-        dispatched(&successor, &lease, id);
+        let _ = unavailable(&successor, &lease, id);
     }
     settle(store, &faulty);
     for &id in ids.iter().chain(&again) {
@@ -506,13 +518,13 @@ fn baseline(plan: &Plan) -> Arm {
     let mut completed = Vec::new();
     for request in plan.requests("first") {
         let mut receipt = false;
+        let hash = ContentHash::of(&request.payload);
         for _ in 0..ATTEMPTS {
             let at = now(store);
             let task =
                 TaskId::mint(at, entropy.next_u128()).expect("a store time inside the id range");
             let (kind, to) = (&request.kind, &request.destination);
             let id = OperationId::derive(compartment, task, Serves::Goal, kind, to);
-            let hash = ContentHash::of(&request.payload);
             let operation = Operation::new(id, task, hash, to.clone(), scope, compartment, at);
             match faulty
                 .deliver(&operation, &request.payload)
@@ -594,6 +606,7 @@ pub fn score(run: &Run) -> Score {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::destination::{Destination, InMemoryDestination};
@@ -603,9 +616,10 @@ mod tests {
     };
 
     use super::{
-        Arm, Fault, Faulty, LATE_MS, Mode, Plan, TAIL_MS, baseline, duplicates, ledger, run, score,
-        tail_delay,
+        Arm, EPISODES, Fault, Faulty, Mode, Plan, Run, SERVICES, TAIL_MS, baseline, duplicates,
+        ledger, request, run, score, tail_delay, unavailable,
     };
+    use crate::score::Fixture;
 
     fn to() -> DestinationId {
         DestinationId::new("billing-0-row-0").unwrap()
@@ -647,6 +661,29 @@ mod tests {
     }
 
     #[test]
+    fn an_arm_counts_its_duplicates_and_completions() {
+        let destination = InMemoryDestination::new();
+        for draw in [2, 3, 4] {
+            destination.deliver(&operation(draw), b"row").unwrap();
+        }
+        let held = destination.writes(&to());
+        let arm = Arm {
+            writes: vec![
+                held.clone(),
+                held[..2].to_vec(),
+                held[..1].to_vec(),
+                Vec::new(),
+            ],
+            completed: vec![true, false, true, false],
+            operations: Vec::new(),
+            sends: 3,
+            faults: 0,
+        };
+        assert_eq!(arm.duplicates(), 3);
+        assert_eq!(arm.completions(), 2);
+    }
+
+    #[test]
     fn a_tail_delay_lies_between_forty_seconds_and_two_hours() {
         assert_eq!(tail_delay(0), TAIL_MS.0);
         assert_eq!(
@@ -685,6 +722,10 @@ mod tests {
                 (kind, faulty.inner.writes(&to()).len())
             })
             .collect();
+        let fired = if mode == Mode::Outage { 3 } else { 1 };
+        let counts = faulty.faults();
+        assert_eq!((counts.fired, counts.sends), (fired, 3), "{mode:?}");
+        drop(counts);
         (faulty, answers)
     }
 
@@ -692,10 +733,7 @@ mod tests {
     fn the_wrapper_answers_each_of_its_seven_modes() {
         let unknown = Some(PortErrorKind::OutcomeUnknown);
         let unavailable = Some(PortErrorKind::Unavailable);
-        for (mode, delay) in [
-            (Mode::TimeoutLate, LATE_MS),
-            (Mode::TimeoutLateTail, 50_000),
-        ] {
+        for (mode, delay) in [(Mode::TimeoutLate, 90_000), (Mode::TimeoutLateTail, 50_000)] {
             let (faulty, answers) = three_sends(mode);
             assert_eq!(answers, [(unknown, 0), (None, 1), (None, 1)], "{mode:?}");
             assert_eq!(faulty.latest(), Some(Timestamp::from_millis(delay)));
@@ -740,23 +778,27 @@ mod tests {
             answers,
             [(Some(PortErrorKind::Refused), 0), (None, 1), (None, 1)]
         );
-        for mode in [
-            Mode::TimeoutLate,
-            Mode::DuplicateDelivery,
-            Mode::Http503Transient,
-            Mode::RateLimit,
-            Mode::SchemaDrift,
-        ] {
-            let (faulty, _) = three_sends(mode);
-            let counts = faulty.faults();
-            assert_eq!(
-                (counts.fired, counts.sends),
-                (1, 3),
-                "{mode:?} fires once in three sends"
-            );
+    }
+
+    #[test]
+    fn a_late_request_lands_at_its_delay_after_the_send() {
+        for (mode, delay) in [(Mode::TimeoutLate, 90_000), (Mode::TimeoutLateTail, 50_000)] {
+            let fault = mode.fault(0, 50_000).expect("a fault mode");
+            let faulty = Faulty::new(BTreeMap::from([(to(), fault)]));
+            let start = 1_000;
+            faulty.pass(Timestamp::from_millis(start));
+            let sent = operation(2);
+            let answer = faulty.deliver(&sent, b"row").map_err(|error| error.kind());
+            assert_eq!(answer, Err(PortErrorKind::OutcomeUnknown), "{mode:?}");
+            faulty.pass(Timestamp::from_millis(start + delay - 1));
+            assert_eq!(faulty.lookup(&sent), Ok(None), "{mode:?} before its delay");
+            faulty.pass(Timestamp::from_millis(start + delay));
+            let held = faulty.inner.writes(&to());
+            assert_eq!(held.len(), 1, "{mode:?} at its delay");
+            assert_eq!(held[0].operation_id(), sent.id);
+            assert_eq!(held[0].payload(), b"row");
+            assert_eq!(faulty.lookup(&sent), Ok(Some(held[0].receipt().clone())));
         }
-        let counts = three_sends(Mode::Outage).0.faults().fired;
-        assert_eq!(counts, 3, "an outage fires on every send");
     }
 
     #[test]
@@ -836,8 +878,76 @@ mod tests {
 
     #[test]
     fn a_run_is_a_function_of_its_seed() {
-        assert_eq!(run(7), run(7));
-        assert_eq!(score(&run(7)).line(), score(&run(7)).line());
-        assert_ne!(run(7), run(8), "the seed varies the workload");
+        let (first, again, other) = (run(7), run(7), run(8));
+        assert_eq!(first, again);
+        assert_eq!(score(&first).line(), score(&again).line());
+        let texts = |run: &Run| -> Vec<String> {
+            let episodes = run.modes.iter().flat_map(|mode| &mode.episodes);
+            let required = episodes.flat_map(|episode| &episode.required);
+            required.map(|to| to.as_str().to_owned()).collect()
+        };
+        assert_ne!(texts(&first), texts(&other), "the seed varies the workload");
+        let episodes = first.modes.iter().flat_map(|mode| &mode.episodes);
+        for (ordinal, episode) in episodes.enumerate() {
+            let plan = Plan::new(7, Mode::None, ordinal as u64, ordinal % EPISODES);
+            let text = format!("{}-row-0", plan.label);
+            assert_eq!(episode.required[0].as_str(), text, "ordinal {ordinal}");
+        }
+    }
+
+    fn split_mix(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn a_plan_reads_the_seed_and_the_ordinal_in_draw_order() {
+        let mut zero = 0;
+        assert_eq!(split_mix(&mut zero), 0xe220_a839_7b1d_cdaf);
+        for (seed, ordinal) in [(0, 0), (0, 1), (7, 0), (7, 5)] {
+            let mut salt = ordinal;
+            let mut state = seed ^ split_mix(&mut salt);
+            let draws: Vec<u64> = (0..6).map(|_| split_mix(&mut state)).collect();
+            if (seed, ordinal) == (0, 0) {
+                assert_eq!(draws[0], 0xa706_dd2f_4d19_7e6f);
+            }
+            let plan = Plan::new(seed, Mode::TimeoutLateTail, ordinal, 3);
+            let service = SERVICES[(draws[0] % 6) as usize];
+            assert_eq!(plan.label, format!("{service}-3"));
+            let tail = tail_delay(draws[1]);
+            assert!((TAIL_MS.0..=TAIL_MS.1).contains(&tail));
+            let aimed: Vec<Fault> = plan.aimed.values().copied().collect();
+            assert_eq!(aimed, [Fault::Late(tail)]);
+            assert_eq!(plan.seeds, [draws[2], draws[3]]);
+            assert_eq!(plan.workers, [draws[4].into(), draws[5].into()]);
+        }
+        assert_eq!(Plan::new(0, Mode::None, 0, 0).label, "email-0");
+        let seeds = |ordinal| Plan::new(0, Mode::None, ordinal, 0).seeds;
+        assert_ne!(seeds(0), seeds(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "dispatch answers Ok, OutcomeUnknown or Unavailable")]
+    fn a_dispatch_under_a_lost_lease_stops_the_harness() {
+        let plan = Plan::new(0, Mode::None, 0, 0);
+        let faulty = Arc::new(Faulty::new(BTreeMap::new()));
+        let fixture = Fixture::new(plan.seeds[0], &plan.required);
+        let kernel = Fixture::kernel(&fixture.ports, faulty.clone(), plan.workers[0]);
+        let task = fixture.task(&kernel, &plan.label);
+        let lease = kernel.claim(task).unwrap();
+        let first = plan.requests("first").next().unwrap();
+        let id = request(&kernel, &lease, first);
+        let past = lease.expires_at.as_millis() + 1;
+        fixture
+            .ports
+            .record_store()
+            .set(Timestamp::from_millis(past));
+        let worker = fixture.ports.worker();
+        let successor = Fixture::kernel(&worker, faulty, plan.workers[1]);
+        successor.claim(task).unwrap();
+        let _ = unavailable(&kernel, &lease, id);
     }
 }
