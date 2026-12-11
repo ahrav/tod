@@ -6,11 +6,13 @@
 
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Transaction};
+use tod_core::records::SchemaVersion;
 
 /// The application id of a Tod record store, `0x546F6452` (`TodR`).
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
 
-const FORM_LEVEL: i64 = 1;
+/// The form level of the records this binary reads and writes, the core's `SchemaVersion::INITIAL`.
+pub(crate) const FORM_LEVEL: i64 = SchemaVersion::INITIAL.get() as i64;
 
 pub(crate) const STEPS: &[&str] = &[STEP_1];
 
@@ -73,6 +75,38 @@ pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
         scratch.execute_batch(step)?;
     }
     schema_rows(&scratch, i64::MAX)
+}
+
+/// `holds` compares `main.sqlite_schema`, in `(type, name)` order, with `expected` cell by cell from the commentlint: allow(JUDGE)
+/// engine's bytes as the cursor reaches each row, and stops at the first difference or at a row past the commentlint: allow(JUDGE)
+/// expected count. Each cell keeps its storage class. The statement's `LIMIT` of one row past the expected commentlint: allow(JUDGE)
+/// count bounds the rows the engine's sort keeps; the engine still scans every catalog row into that sort. commentlint: allow(JUDGE)
+pub(crate) fn holds(connection: &Connection, expected: &[SchemaRow]) -> rusqlite::Result<bool> {
+    let mut statement = connection.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
+    )?;
+    // One row past the expected count shows an added object.
+    let limit = i64::try_from(expected.len().saturating_add(1)).unwrap_or(i64::MAX);
+    let mut rows = statement.query([limit])?;
+    let mut wanted = expected.iter();
+    while let Some(row) = rows.next()? {
+        let Some(cells) = wanted.next() else {
+            return Ok(false);
+        };
+        for (index, (kind, bytes)) in cells.iter().enumerate() {
+            let value = row.get_ref(index)?;
+            let same = match value {
+                ValueRef::Null => bytes.is_empty(),
+                ValueRef::Integer(number) => number.to_le_bytes() == bytes[..],
+                ValueRef::Real(number) => number.to_le_bytes() == bytes[..],
+                ValueRef::Text(found) | ValueRef::Blob(found) => found == &bytes[..],
+            };
+            if value.data_type() != *kind || !same {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(wanted.next().is_none())
 }
 
 /// The caller controls when changes made through `connection` commit.
