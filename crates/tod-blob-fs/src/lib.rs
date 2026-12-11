@@ -49,6 +49,8 @@
 //! lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that commentlint: allow(JUDGE)
 //! only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a commentlint: allow(JUDGE)
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers. commentlint: allow(JUDGE)
+//! A connection of another program that writes or checkpoints a compartment's file is outside the store's commentlint: allow(JUDGE)
+//! page cap, and its owner keeps the file at or under the length bound of the error section below. commentlint: allow(JUDGE)
 //! Under [`Durability::NoSync`], an acknowledged put survives a process kill and can be lost to an
 //! operating system crash or a power loss.
 //!
@@ -59,11 +61,14 @@
 //! refuse by its metadata, before any engine call, a compartment's file longer than 2^41 - 512 bytes, just commentlint: allow(JUDGE)
 //! under 2 TiB, as `Length`: the engine counts a file's pages in 32 bits, so at its smallest page of 512 commentlint: allow(JUDGE)
 //! bytes such a file can count 0 pages, and the engine deletes the log beside a file it reads as empty. commentlint: allow(JUDGE)
-//! Puts stop at the same bound: after the checks, each connection of a handle carries the engine's commentlint: allow(JUDGE)
-//! `max_page_count` at the bound in pages of the file's page size, 2^31 - 1 at the store's 1,024-byte commentlint: allow(JUDGE)
-//! pages, and an adopted connection keeps a lower limit of its own. A put that would grow the file past commentlint: allow(JUDGE)
-//! it fails at the step "write the payload", ahead of its commit, with the engine's full error: commentlint: allow(JUDGE)
-//! `Unavailable` of class full, which quarantines the handle. commentlint: allow(JUDGE)
+//! Puts through the store's own connections keep the file at or under the same bound, whatever their chunk commentlint: allow(JUDGE)
+//! size: a checkpoint rounds the file up to a whole chunk, and a chunk size is a C `int`, below 2^31 bytes. commentlint: allow(JUDGE)
+//! Each put sets the engine's `max_page_count` inside its write transaction to the page cap, the bound commentlint: allow(JUDGE)
+//! less 2^31 bytes in pages of the file's page size, 2^31 - 2^21 - 1 at the store's 1,024-byte pages, and commentlint: allow(JUDGE)
+//! an adopted connection keeps a lower limit of its own; the engine raises its limit to the file's length commentlint: allow(JUDGE)
+//! in pages at each read that finds the log empty, so a limit set once would lapse. A put that would grow commentlint: allow(JUDGE)
+//! the file past the cap fails at the step "write the payload", ahead of its commit, with the engine's commentlint: allow(JUDGE)
+//! full error: `Unavailable` of class full, which quarantines the handle. commentlint: allow(JUDGE)
 //! `Unavailable` names a busy probe or `BEGIN`, a failed engine or filesystem step, and every put of a commentlint: allow(JUDGE)
 //! quarantined handle. `OutcomeUnknown` names an engine error from `COMMIT` and a `COMMIT` that leaves commentlint: allow(JUDGE)
 //! its transaction open. By phase: a refusal or a `Failed` step of the lazy open, and a building error commentlint: allow(JUDGE)
@@ -151,6 +156,7 @@ impl Durability {
 pub struct FsBlobStore {
     root: PathBuf,
     durability: Durability,
+    bound: file::Bound,
     state: Mutex<State>,
 }
 
@@ -165,6 +171,10 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log, commentlint: allow(JUDGE)
     /// since it opened the compartment. commentlint: allow(JUDGE)
     synced: bool,
+    /// `pages` is the page cap each put sets inside its write transaction: the bound less the slack in pages
+    /// of the file's page size, or an adopted connection's lower limit. The engine raises its limit to the
+    /// file's length in pages at each read that finds the log empty, so a limit set once lapses.
+    pages: i64,
 }
 
 impl std::fmt::Debug for FsBlobStore {
@@ -180,6 +190,7 @@ impl FsBlobStore {
         Self {
             root,
             durability,
+            bound: file::BOUND,
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,

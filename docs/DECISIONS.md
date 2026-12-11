@@ -930,16 +930,18 @@ sparse file within a page of 2^32 pages counts 0 pages and reads as empty, and t
 its log. 2^32 - 1 pages of 512 bytes, the smallest page size the engine takes, is the longest length that
 counts no 0 at any page size; the lead's ruling named 2^41 bytes, and the bound sits 511 bytes lower because
 the count rounds up, so a length from 2^41 - 511 bytes on wraps at 512-byte pages. A compartment's file of
-1,024-byte pages reaches that length at about 2^31 pages, far past any store this unit serves. Puts stop at
-that bound, so no acknowledged put carries a file past what a later open accepts (the fifth delta round's C8):
-after the checks, the lazy open and `adopt` read the file's page size and set the engine's `max_page_count`
-to the bound in those pages, 2^31 - 1 at 1,024-byte pages, where the connection's limit is higher, and read it
-back (`Unsupported` where it reads back other than set); an adopted connection keeps a lower limit of its own.
-A put that would grow the file past the limit fails at the upsert, ahead of its commit, with the engine's full
-error, which is `Unavailable` of class full and quarantines the handle, as every engine error of the upsert
-does; a new handle opens the compartment and reads the earlier payloads. The limit is set after the checks
-because the bound in pages depends on the file's page size, which a statement that loads the schema reads,
-and the checks keep every such statement behind the length check. The guarantee covers the log as `adopt` receives it; a schema read the caller made before `adopt` has already run
+1,024-byte pages reaches that length at about 2^31 pages, far past any store this unit serves. Puts through
+the store's own connections stop under that bound, so no acknowledged put through a connection the store
+opened or adopted carries a file past what a later open accepts (the fifth delta round's C8, corrected by the
+sixth delta round's C1 in "The page cap leaves a chunk's slack under the length bound"): after the checks,
+the lazy open and `adopt` read the file's page size and the connection's own `max_page_count`, and each put
+sets the engine's `max_page_count` inside its write transaction to the page cap, the bound less a slack of
+2^31 bytes in those pages, 2^31 - 2^21 - 1 at 1,024-byte pages, or to the connection's own limit where that
+is lower. A put that would grow the file past the cap fails at the upsert, ahead of its commit, with the
+engine's full error, which is `Unavailable` of class full and quarantines the handle, as every engine error
+of the upsert does; a new handle opens the compartment and reads the earlier payloads. The cap is computed
+after the checks because the bound in pages depends on the file's page size, which a statement that loads
+the schema reads, and the checks keep every such statement behind the length check. The guarantee covers the log as `adopt` receives it; a schema read the caller made before `adopt` has already run
 that deletion, and the caller hands the connection over unused. A statement that loads the schema, such as
 `PRAGMA cache_size` or `PRAGMA synchronous`, is such a read, so a caller that configures its connection with
 one before `adopt`, as the kill rule's cache size is, checks the file's length first: the length check stands
@@ -978,6 +980,40 @@ to 2 to 23 bytes, give "not a database" (code 26); a cut of 24 bytes up to the f
 (code 11). These equal the boundaries the specification measured on SQLite 3.40.0. The open checks, the layout
 transaction, the engine's error classes and the quarantine are written in each of the two adapter crates:
 adapters share code through the core alone, and the core holds no engine code.
+
+### The page cap leaves a chunk's slack under the length bound
+
+This replaces the page limit of the fifth delta round's C8 in "A compartment's file is checked as the record
+store's file is", which set `max_page_count` once at admission to the length bound in pages and read it back
+(the sixth delta round's C1, which the decision panel held). The rule: no sequence of acknowledged puts through
+a connection the store opened or adopted leaves a compartment's file that a later lazy open or `adopt`
+refuses. Two engine behaviours broke it. A connection's chunk size (`SQLITE_FCNTL_CHUNK_SIZE`), which `adopt`
+keeps from the caller, makes the engine round the file up to a whole chunk when a checkpoint truncates or
+extends it, so a file whose pages reached the bound grew past it by up to a chunk. A chunk size is a C `int`,
+so a chunk lies below 2^31 bytes, and the cap is the bound less a slack of 2^31 bytes, over the page size: a
+checkpointed file then stays at or under the bound for every chunk size a connection can carry. The engine
+also raises a connection's `max_page_count` to the file's length in pages at each read that finds the log
+empty, so a limit set once lapses after a chunk rounded the file up: the read-back at admission refused such
+a file as `Unsupported`, and without the read-back a connection filled the rounded tail, which the next
+connection's chunk rounded up again, past the bound. Each put therefore sets the cap inside its write
+transaction, after `BEGIN IMMEDIATE` has taken the file's length, and admission sets and reads back no limit;
+the setting answers the larger of the cap and the file's page count, so a file whose pages already pass the
+cap takes no new page. The slack takes 2 GiB of the 2 TiB bound.
+
+The bound and the slack are one pair, `Bound` in `src/file.rs`, private to the crate: production uses 2^41 -
+512 bytes and 2^31 bytes, and the unit tests give a handle 256 KiB - 512 bytes and 64 KiB. The tests set a real
+chunk size through rusqlite's `Connection::file_control`, which is a safe call, so no test stands in for the
+engine's rounding. `a_file_filled_to_the_cap_through_a_chunked_connection_reopens` fills a compartment
+through an adopted connection whose chunk size is the slack until a put is refused, checkpoints, and then a
+lazy open and an `adopt` each read every acknowledged payload; `chunked_connections_in_turn_keep_the_file_under_the_bound`
+fills it through a chunk of 40 KiB and then one of 64 KiB; `a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits`
+shows the refused put's answer. With the cap at the bound alone the first two find the file at 262,144 bytes,
+past the small bound of 261,632, and the third finds the slack used; with the cap set once at admission and no
+read-back the second finds 262,144 bytes. A connection of another program that writes or checkpoints a
+compartment's file is outside the store's cap, and its owner keeps the file at or under the bound; the
+crate's documentation and `adopt` state this duty. Clearing the chunk size on the store's connections would
+give the rule with about as many lines; it changes a setting `adopt` keeps from the caller, and the slack
+needs no setting of the connection.
 
 ### Two named limits of the owner-only modes
 

@@ -1158,7 +1158,9 @@ fn a_case_under_a_linked_ancestor_removes_only_what_it_made() {
 
 #[test]
 fn the_length_check_refuses_a_file_the_engine_can_read_as_empty() {
-    use crate::file::{LONGEST, length};
+    use crate::file::BOUND;
+    const LONGEST: u64 = BOUND.longest;
+    let length = |len| BOUND.length(len);
     // The engine's page count at its smallest page: the length rounded up to 512-byte pages, cut to 32 bits.
     let pages = |len: u64| len.div_ceil(512) % (1 << 32);
     assert_eq!(LONGEST, (1 << 41) - 512);
@@ -1425,16 +1427,20 @@ fn the_repair_of_a_mode_sets_0600_by_path_and_checks_the_file() {
     dir.finish();
 }
 
-/// Each connection of a handle carries the engine's page limit at the length bound in pages, and an adopted
-/// connection keeps a lower limit of its own. Under a lowered limit a put that would grow the file past it
-/// fails as a full file ahead of its commit, and a new handle opens the compartment and reads the earlier
-/// payloads.
+/// Each put of a handle sets the engine's page limit at the length bound less the slack, in pages, and an
+/// adopted connection keeps a lower limit of its own. Under a lowered limit a put that would grow the file
+/// past it fails as a full file ahead of its commit, and a new handle opens the compartment and reads the
+/// earlier payloads.
 #[test]
 fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
     use crate::ErrorClass;
-    use crate::file::LONGEST;
-    let bound = i64::try_from(LONGEST / 1024).expect("the bound in pages fits i64");
-    assert_eq!(bound, (1 << 31) - 1, "the bound at 1,024-byte pages");
+    use crate::file::BOUND;
+    let bound = BOUND.pages(1024);
+    assert_eq!(
+        bound,
+        (1 << 31) - (1 << 21) - 1,
+        "the length bound less the slack of 2^31 bytes, at 1,024-byte pages"
+    );
     let limit = |connection: &rusqlite::Connection| -> i64 {
         connection
             .query_row("PRAGMA max_page_count", [], |row| row.get(0))
@@ -1458,10 +1464,11 @@ fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
         "the engine's default limit passes the bound"
     );
     store.adopt(home, raised).expect("adopt a connection");
+    assert_eq!(store.put(home, b"between"), Ok(ContentHash::of(b"between")));
     assert_eq!(
         pragma(&store, home, "max_page_count"),
         bound,
-        "adopt lowers it"
+        "a put through an adopted connection lowers it"
     );
     drop(store);
     let store = open(&root);
@@ -1473,12 +1480,12 @@ fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
         .execute_batch(&format!("PRAGMA max_page_count = {}", pages + 2))
         .expect("lower the page limit");
     store.adopt(home, lowered).expect("adopt a connection");
+    assert_eq!(store.put(home, second), Ok(ContentHash::of(second)));
     assert_eq!(
         pragma(&store, home, "max_page_count"),
         pages + 2,
-        "adopt keeps it"
+        "a put keeps the adopted connection's lower limit"
     );
-    assert_eq!(store.put(home, second), Ok(ContentHash::of(second)));
     let refused = store
         .put(home, &large)
         .expect_err("a put past the limit fails");
@@ -1503,5 +1510,232 @@ fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
     assert_eq!(reader.get(home, &ContentHash::of(&large)), Ok(None));
     assert_eq!(reader.put(home, &large), Ok(ContentHash::of(&large)));
     drop(reader);
+    dir.finish();
+}
+
+/// A small pair of the length bound and its slack, so that a case fills a compartment to the page cap: 256
+/// KiB less 512 bytes, the shape of the production bound, and a slack of 64 KiB.
+const SMALL: crate::file::Bound = crate::file::Bound {
+    longest: (256 << 10) - 512,
+    slack: 64 << 10,
+};
+
+/// `bounded` opens the store at `root` with the small pair.
+fn bounded(root: &Path) -> FsBlobStore {
+    let mut store = open(root);
+    store.bound = SMALL;
+    store
+}
+
+/// A payload of `len` bytes that the counter `n` makes distinct.
+fn numbered(n: usize, len: usize) -> Vec<u8> {
+    let mut payload = vec![0x5A_u8; len];
+    payload[..8].copy_from_slice(&(n as u64).to_le_bytes());
+    payload
+}
+
+/// `filled` adopts a connection on the compartment's file at `path` whose chunk size is `chunk`, under the
+/// small pair, and puts payloads of 4,000 bytes until a put is refused at the page cap with the port's error
+/// for a full store; it adds each acknowledged payload to `acknowledged`. The adopted connection then
+/// checkpoints, which rounds the file up to a whole chunk where it copies a frame, and the handle is dropped;
+/// `filled` returns the file's length, which it finds at or under the bound.
+fn filled(root: &Path, path: &Path, chunk: u64, acknowledged: &mut Vec<Vec<u8>>) -> u64 {
+    use rusqlite::FileControl;
+    let home = acknowledged_home();
+    let store = bounded(root);
+    let chunked = open_file(path).expect("open the file");
+    let mut size = i32::try_from(chunk).expect("a chunk size is a C int");
+    chunked
+        .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut size))
+        .expect("set the chunk size");
+    store
+        .adopt(home, chunked)
+        .expect("adopt the chunked connection");
+    let refused = loop {
+        assert!(acknowledged.len() < 1024, "a put meets the cap");
+        let payload = numbered(acknowledged.len(), 4000);
+        match store.put(home, &payload) {
+            Ok(hash) => {
+                assert_eq!(hash, ContentHash::of(&payload));
+                acknowledged.push(payload);
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+    assert!(
+        refused
+            .detail()
+            .contains("write the payload failed: full error"),
+        "{refused}"
+    );
+    let busy: i64 = store.lock().open[&home]
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .expect("checkpoint through the adopted connection");
+    assert_eq!(busy, 0, "the checkpoint completes");
+    drop(store);
+    let len = fs::metadata(path).expect("read the file's length").len();
+    assert!(
+        len <= SMALL.longest,
+        "the file stays at or under the bound: {len}"
+    );
+    len
+}
+
+/// The compartment the cases of a chunked connection fill.
+fn acknowledged_home() -> CompartmentId {
+    compartment(43)
+}
+
+/// `reads_all` opens the compartment through a new handle's lazy open and through a second handle's `adopt`,
+/// under the small pair, and each reads every acknowledged payload byte for byte.
+fn reads_all(root: &Path, path: &Path, acknowledged: &[Vec<u8>]) {
+    let home = acknowledged_home();
+    let lazy = bounded(root);
+    let adopting = bounded(root);
+    adopting
+        .adopt(home, open_file(path).expect("open the file"))
+        .expect("adopt the filled file");
+    for reader in [&lazy, &adopting] {
+        for bytes in acknowledged {
+            assert_eq!(
+                reader.get(home, &ContentHash::of(bytes)),
+                Ok(Some(bytes.clone())),
+                "an acknowledged payload"
+            );
+        }
+    }
+}
+
+/// An adopted connection whose chunk size is the slack puts payloads until a put is refused at the page cap,
+/// checkpoints, and is dropped; a new handle then opens the compartment lazily, and a second one adopts it,
+/// and each reads every acknowledged payload byte for byte. The cap leaves the slack under the bound, so the
+/// file the chunk rounds up stays at or under it.
+#[test]
+fn a_file_filled_to_the_cap_through_a_chunked_connection_reopens() {
+    let home = acknowledged_home();
+    let dir = fresh("chunked-cap");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let first = b"first".to_vec();
+    let mut made = created(&dir, &root, Durability::Full);
+    made.bound = SMALL;
+    assert_eq!(made.put(home, &first), Ok(ContentHash::of(&first)));
+    let path = made.path(home);
+    drop(made);
+    let mut acknowledged = vec![first];
+    let len = filled(&root, &path, SMALL.slack, &mut acknowledged);
+    assert_eq!(len % SMALL.slack, 0, "the chunk rounds the file: {len}");
+    reads_all(&root, &path, &acknowledged);
+    dir.finish();
+}
+
+/// The engine raises its page limit to the file's length in pages at each read that finds the log empty, so
+/// each put sets the cap again inside its write transaction. Connections whose chunk sizes differ then fill
+/// the compartment in turn, each past the length the one before rounded the file to, and the file stays at
+/// or under the bound: a limit set once at the open lets each connection fill the rounded tail and round it
+/// up again by its own chunk.
+#[test]
+fn chunked_connections_in_turn_keep_the_file_under_the_bound() {
+    let home = acknowledged_home();
+    let dir = fresh("chunked-turns");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let first = b"first".to_vec();
+    let mut made = created(&dir, &root, Durability::Full);
+    made.bound = SMALL;
+    assert_eq!(made.put(home, &first), Ok(ContentHash::of(&first)));
+    let path = made.path(home);
+    drop(made);
+    let mut acknowledged = vec![first];
+    // A chunk of 40 KiB rounds the file at the cap up by 9 pages, which the next connection can fill.
+    for chunk in [40 << 10, SMALL.slack] {
+        filled(&root, &path, chunk, &mut acknowledged);
+    }
+    reads_all(&root, &path, &acknowledged);
+    dir.finish();
+}
+
+/// A put that would carry the file past the page cap gets the port's error for a full store, `Unavailable` of
+/// class full, and leaves the compartment's file and its log byte for byte as they were. The full error
+/// quarantines the handle, as the crate's error section states, so the handle refuses the next put; a new
+/// handle takes the next smaller put, which fits under the cap, and the file keeps the slack free.
+#[test]
+fn a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits() {
+    use crate::ErrorClass;
+    use crate::file::sidecar;
+    let home = compartment(44);
+    let dir = fresh("refused-at-cap");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let mut store = created(&dir, &root, Durability::Full);
+    store.bound = SMALL;
+    let room = |store: &FsBlobStore| {
+        pragma(store, home, "max_page_count") - pragma(store, home, "page_count")
+    };
+    let mut acknowledged = Vec::new();
+    loop {
+        let payload = numbered(acknowledged.len(), 512);
+        assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
+        acknowledged.push(payload);
+        if room(&store) <= 12 {
+            break;
+        }
+        assert!(acknowledged.len() < 1024, "the puts reach the cap");
+    }
+    let path = store.path(home);
+    let files = || {
+        [path.clone(), sidecar(&path, "-wal")].map(|at| {
+            let bytes = fs::read(at).expect("read the file or its log");
+            (bytes.len(), ContentHash::of(&bytes))
+        })
+    };
+    let (before, pages) = (files(), pragma(&store, home, "page_count"));
+    let large = numbered(acknowledged.len(), 32 << 10);
+    let refused = store
+        .put(home, &large)
+        .expect_err("a put past the cap fails");
+    assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+    assert!(
+        refused
+            .detail()
+            .contains("write the payload failed: full error"),
+        "{refused}"
+    );
+    let fault = store.fault().expect("a full file quarantines the handle");
+    assert_eq!(fault.class, ErrorClass::Full, "{fault}");
+    assert_eq!(pragma(&store, home, "page_count"), pages, "no page added");
+    assert_eq!(files(), before, "the file and its log stay as they were");
+    let smaller = numbered(acknowledged.len(), 2 << 10);
+    let quarantined = store
+        .put(home, &smaller)
+        .expect_err("the handle is quarantined");
+    assert!(
+        quarantined.detail().contains("quarantined"),
+        "{quarantined}"
+    );
+    drop(store);
+    let next = bounded(&root);
+    assert_eq!(next.get(home, &ContentHash::of(&large)), Ok(None));
+    for bytes in &acknowledged {
+        assert_eq!(
+            next.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.clone())),
+            "an acknowledged payload"
+        );
+    }
+    assert_eq!(next.put(home, &smaller), Ok(ContentHash::of(&smaller)));
+    let used = pragma(&next, home, "page_count") * pragma(&next, home, "page_size");
+    let used = u64::try_from(used).expect("a page count is positive");
+    assert!(
+        used + SMALL.slack <= SMALL.longest,
+        "the file leaves the slack under the bound: {used} bytes"
+    );
+    assert_eq!(
+        next.get(home, &ContentHash::of(&smaller)),
+        Ok(Some(smaller))
+    );
+    drop(next);
     dir.finish();
 }
