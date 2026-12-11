@@ -21,6 +21,8 @@ use tod_core::records::{
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement};
 
+use crate::report::Decision;
+
 /// After a crash, the slot's next `DEAD_SLOT_BOUND` fallible calls return the port's unavailable error, and the
 /// call after them panics with `DEAD_SLOT_PANIC`. `Clock::now` and `Entropy::next_u128` stand outside the count.
 pub const DEAD_SLOT_BOUND: u64 = 64;
@@ -30,6 +32,7 @@ pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound o
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
 
+/// `slot_ports` panics when the slot number equals `Decision::NO_SLOT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SlotId(pub u16);
 
@@ -139,13 +142,16 @@ impl Call {
     }
 }
 
+/// `Method::allows` decides which grants are legal for a method, and a wrapper panics with `ILLEGAL_GRANT` at any
+/// other. Proceed and crash are legal on every method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Grant {
     Proceed,
     /// The caller receives the port's unavailable error before the call takes effect. For `deliver`, the
-    /// destination drops the request and the caller receives `OutcomeUnknown`.
+    /// request reaches the destination, which drops it, and the caller receives `OutcomeUnknown`.
     FailBefore,
-    /// An applied commit returns `Unavailable`; for `deliver`, the destination loses the response.
+    /// An applied commit returns `Unavailable`, and a refused commit its own error; for `deliver`, the
+    /// destination loses the response.
     ApplyAndFail,
     /// The slot dies: this call returns the port's unavailable error, and the slot's later fallible calls are
     /// dead calls.
@@ -175,13 +181,13 @@ pub struct Probe {
 }
 
 /// Every `Engine` method runs on the rig's single thread. Among these methods, only `before` may run a role step
-/// or call a wrapper.
+/// or call a wrapper. Each slot keeps its live occupant while any of its frames remain on the stack.
 pub trait Engine: Send + Sync {
     /// For each fallible port call on a live slot, the wrapper calls `before` once, outside its locks and before
     /// the adapter. A nested role step inside `before` uses a slot outside the active call stack.
     fn before(&self, slot: SlotId, call: &Call) -> Grant;
 
-    /// For each call that reached its adapter, the wrapper calls `after` once with the adapter's true result.
+    /// `outcome` is the status of the adapter's own result: `Done` for a commit that applied under `ApplyAndFail`.
     fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome);
 
     fn start(&self, slot: SlotId, verb: &Verb, lease: Option<&Lease>);
@@ -379,12 +385,16 @@ impl Destination for Wrapper<InMemoryPorts> {
     }
 }
 
+/// # Panics
+///
+/// `slot_ports` panics when `slot.0 == Decision::NO_SLOT`.
 #[must_use]
 pub fn slot_ports(
     slot: SlotId,
     adapters: Arc<InMemoryPorts>,
     engine: Arc<dyn Engine>,
 ) -> (Ports, Arc<Gate>) {
+    assert_ne!(slot.0, Decision::NO_SLOT, "slot {} is reserved", slot.0);
     let gate = Arc::new(Gate {
         slot,
         engine,
@@ -406,6 +416,7 @@ pub fn slot_ports(
 #[cfg(test)]
 pub(crate) mod scripted {
     use std::collections::BTreeMap;
+    use std::collections::btree_map::Entry;
     use std::sync::Mutex;
 
     use tod_core::verbs::Lease;
@@ -433,17 +444,34 @@ pub(crate) mod scripted {
         watch: Mutex<Option<Watch>>,
     }
 
+    #[track_caller]
+    fn vacant<V>(entry: Entry<'_, (SlotId, u32), V>, value: V, what: &str) {
+        match entry {
+            Entry::Vacant(vacant) => {
+                vacant.insert(value);
+            }
+            Entry::Occupied(taken) => panic!("a {what} already stands at {:?}", taken.key()),
+        }
+    }
+
     impl Scripted {
+        #[track_caller]
         pub(crate) fn grant(&self, slot: SlotId, nth: u32, grant: Grant) {
-            hold(&self.grants, "grants").insert((slot, nth), grant);
+            let mut grants = hold(&self.grants, "grants");
+            vacant(grants.entry((slot, nth)), grant, "grant");
         }
 
+        #[track_caller]
         pub(crate) fn nest(&self, slot: SlotId, nth: u32, step: impl FnOnce() + Send + 'static) {
-            hold(&self.steps, "steps").insert((slot, nth), Box::new(step));
+            let mut steps = hold(&self.steps, "steps");
+            vacant(steps.entry((slot, nth)), Box::new(step), "step");
         }
 
+        #[track_caller]
         pub(crate) fn watch(&self, watch: impl Fn(SlotId, &Call, &Outcome) + Send + 'static) {
-            *hold(&self.watch, "watch") = Some(Box::new(watch));
+            let mut held = hold(&self.watch, "watch");
+            assert!(held.is_none(), "a watch already stands");
+            *held = Some(Box::new(watch));
         }
 
         pub(crate) fn seen(&self) -> Vec<Seen> {
@@ -460,6 +488,13 @@ pub(crate) mod scripted {
                 .copied()
                 .collect::<Vec<_>>();
             [grants, steps].concat()
+        }
+
+        /// `release` unlocks both mutexes before it drops what the steps and the watch captured.
+        pub(crate) fn release(&self) {
+            let steps = std::mem::take(&mut *hold(&self.steps, "steps"));
+            let watch = hold(&self.watch, "watch").take();
+            drop((steps, watch));
         }
 
         fn record(&self, seen: Seen) {
@@ -512,6 +547,7 @@ mod tests {
         CommitError, Expect, Record, RecordKind, RecordStore, Transaction,
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
+    use tod_core::ports::{blob_store, clock, destination, entropy, intake, record_store};
     use tod_core::records::{
         CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind,
         FencingToken, Key, Operation, OperationId, Position, ScopeId, Serves, SourceId, Task,
@@ -531,24 +567,28 @@ mod tests {
     struct Rig {
         engine: Arc<Scripted>,
         adapters: Arc<InMemoryPorts>,
+        peer: Arc<InMemoryPorts>,
         a: Ports,
         gate: Arc<Gate>,
         b: Ports,
+        gate_b: Arc<Gate>,
     }
 
     fn rig() -> Rig {
         let engine = Arc::new(Scripted::default());
         let first = InMemoryPorts::new(5);
-        let second = Arc::new(first.worker());
+        let peer = Arc::new(first.worker());
         let adapters = Arc::new(first);
         let (a, gate) = slot_ports(A, Arc::clone(&adapters), engine.clone());
-        let (b, _) = slot_ports(B, second, engine.clone());
+        let (b, gate_b) = slot_ports(B, Arc::clone(&peer), engine.clone());
         Rig {
             engine,
             adapters,
+            peer,
             a,
             gate,
             b,
+            gate_b,
         }
     }
 
@@ -583,11 +623,11 @@ mod tests {
         DestinationId::new("tracker").expect("a valid destination id")
     }
 
-    fn operation(draw: u128) -> Operation {
+    fn operation(draw: u128, payload: &[u8]) -> Operation {
         let task = task(draw).id;
         let effect = EffectKind::new("comment").expect("a valid effect kind");
         let id = OperationId::derive(compartment(), task, Serves::Goal, &effect, &to());
-        let hash = ContentHash::of(b"body");
+        let hash = ContentHash::of(payload);
         Operation::new(id, task, hash, to(), scope(), compartment(), at())
     }
 
@@ -608,14 +648,18 @@ mod tests {
         SourceId::new("ci").expect("a valid source id")
     }
 
-    fn arrival() -> Arrival {
-        let key = DeliveryKey::new("d1").expect("a valid delivery key");
+    fn arrival_keyed(key: &str) -> Arrival {
+        let key = DeliveryKey::new(key).expect("a valid delivery key");
         Arrival::new(
             key,
             EventKind::new("build").expect("a valid kind"),
             vec![],
             vec![1],
         )
+    }
+
+    fn arrival() -> Arrival {
+        arrival_keyed("d1")
     }
 
     const fn plain(method: Method) -> Call {
@@ -650,8 +694,19 @@ mod tests {
         result.err().map(|error| error.kind())
     }
 
+    fn position(n: u64) -> Position {
+        Position::new(n).expect("a delivery's position")
+    }
+
     fn one() -> Position {
-        Position::new(1).expect("a delivery's position")
+        position(1)
+    }
+
+    fn before_after(slot: SlotId, call: &Call, outcome: Outcome) -> [Seen; 2] {
+        [
+            Seen::Before(slot, call.clone()),
+            Seen::After(slot, call.clone(), outcome),
+        ]
     }
 
     #[test]
@@ -663,34 +718,35 @@ mod tests {
             stored(&rig.adapters, &task),
             Some(Record::Task(task.clone()))
         );
-        let read = rig
-            .a
-            .record_store
-            .get(&Key::Task(task.id))
-            .expect("a proceeding read");
+        let read = rig.a.record_store.get(&Key::Task(task.id));
+        let raw = rig.adapters.record_store().get(&Key::Task(task.id));
         assert_eq!(
-            read.map(|row| row.into_record()),
-            Some(Record::Task(task.clone()))
+            read, raw,
+            "the wrapped row is the adapter's row, version and all"
         );
-        let expected = vec![
-            Seen::Before(A, commit_call(&task)),
-            Seen::After(A, commit_call(&task), Outcome::Done),
-            Seen::Before(A, plain(Method::Get)),
-            Seen::After(A, plain(Method::Get), Outcome::Done),
-        ];
+        let expected = [
+            before_after(A, &commit_call(&task), Outcome::Done),
+            before_after(A, &plain(Method::Get), Outcome::Done),
+        ]
+        .concat();
         assert_eq!(rig.engine.seen(), expected);
     }
 
     #[test]
     fn every_method_forwards_on_a_live_slot() {
         let rig = rig();
-        let (task, operation) = (task(2), operation(3));
+        let (task, operation) = (task(2), operation(3, b"held"));
+        let raw = rig.adapters.ports();
         rig.adapters.record_store().set(Timestamp::from_millis(70));
-        rig.adapters
-            .record_store()
-            .commit(put(&task))
-            .expect("a direct commit");
-        rig.adapters.intake().push(&source(), arrival());
+        let stored_row = Transaction::new().put(Record::Task(task.clone()), Expect::Version(1));
+        for transaction in [put(&task), stored_row] {
+            raw.record_store
+                .commit(transaction)
+                .expect("a direct commit");
+        }
+        for key in ["d1", "d2", "d3"] {
+            rig.adapters.intake().push(&source(), arrival_keyed(key));
+        }
         let acked = Arc::new(Mutex::new(Vec::new()));
         let (watched, seen_acks) = (Arc::clone(&rig.adapters), Arc::clone(&acked));
         rig.engine.watch(move |_, call, _| {
@@ -700,23 +756,41 @@ mod tests {
         });
         let store = &rig.a.record_store;
         assert_eq!(store.now(), Ok(Timestamp::from_millis(70)));
-        let rows = store.scan(RecordKind::Task).expect("a proceeding scan");
-        let rows: Vec<Record> = rows.into_iter().map(|row| row.into_record()).collect();
-        assert_eq!(rows, [Record::Task(task.clone())]);
+        let row = store.get(&Key::Task(task.id));
+        assert_eq!(row, raw.record_store.get(&Key::Task(task.id)));
+        assert_eq!(row.expect("a read").map(|row| row.version()), Some(2));
+        let rows = store.scan(RecordKind::Task);
+        assert_eq!(rows, raw.record_store.scan(RecordKind::Task));
+        assert_eq!(rows.expect("a scan").len(), 1);
         let hash = rig.a.blob_store.put(compartment(), b"blob").expect("a put");
-        let raw = rig.adapters.ports().blob_store;
-        assert_eq!(raw.get(compartment(), &hash), Ok(Some(b"blob".to_vec())));
+        assert_eq!(
+            raw.blob_store.get(compartment(), &hash),
+            Ok(Some(b"blob".to_vec()))
+        );
         let got = rig.a.blob_store.get(compartment(), &hash);
         assert_eq!(got, Ok(Some(b"blob".to_vec())));
         rig.adapters.intake().fail_next_reads(&source(), 1);
-        let first = rig.a.intake.read(&source(), Position::START, 4);
+        let armed = rig.a.intake.read(&source(), Position::START, 4);
         assert_eq!(
-            failed(first),
+            failed(armed),
             Some(PortErrorKind::Unavailable),
             "the armed read"
         );
-        let batch = rig.a.intake.read(&source(), Position::START, 4);
-        assert_eq!(batch.expect("a proceeding read").arrivals(), [arrival()]);
+        let first = rig.a.intake.read(&source(), Position::START, 1);
+        assert_eq!(first, raw.intake.read(&source(), Position::START, 1));
+        let first = first.expect("a read");
+        assert_eq!(
+            (first.arrivals(), first.position()),
+            (&[arrival()][..], one())
+        );
+        let second = rig.a.intake.read(&source(), one(), 1);
+        assert_eq!(second, raw.intake.read(&source(), one(), 1));
+        let second = second.expect("a read");
+        let expected = [arrival_keyed("d2")];
+        assert_eq!(
+            (second.arrivals(), second.position()),
+            (&expected[..], position(2))
+        );
         assert_eq!(rig.a.intake.ack(&source(), one()), Ok(()));
         assert_eq!(rig.adapters.intake().acked(&source()), one());
         assert_eq!(
@@ -724,52 +798,79 @@ mod tests {
             [one()],
             "`after` sees the moved position"
         );
-        let receipt = rig
-            .a
-            .destination
-            .deliver(&operation, b"held")
-            .expect("a delivery");
+        let receipt = rig.a.destination.deliver(&operation, b"held");
+        let receipt = receipt.expect("a delivery");
+        assert_eq!(
+            raw.destination.lookup(&operation),
+            Ok(Some(receipt.clone()))
+        );
         let looked = rig.a.destination.lookup(&operation);
         assert_eq!(looked, Ok(Some(receipt)), "the lookup finds the held write");
         assert_eq!(held(&rig.adapters, &operation), [b"held".to_vec()]);
-        let twin = InMemoryPorts::new(5);
-        let _ = twin.worker();
+        let twin = InMemoryPorts::new(5).ports().entropy;
         let draws = [rig.a.entropy.next_u128(), rig.a.entropy.next_u128()];
-        let expected = [
-            twin.ports().entropy.next_u128(),
-            twin.ports().entropy.next_u128(),
-        ];
+        let expected = [twin.next_u128(), twin.next_u128()];
         assert_eq!(
             draws, expected,
             "the wrapped stream is the adapter's stream"
         );
-        let calls: Vec<Call> = rig
-            .engine
-            .seen()
-            .into_iter()
-            .filter_map(|seen| match seen {
-                Seen::Before(A, call) => Some(call),
-                _ => None,
-            })
-            .collect();
+        let unavailable = Outcome::Failed(PortErrorKind::Unavailable);
         let expected = [
-            plain(Method::Now),
-            plain(Method::Scan),
-            plain(Method::BlobPut),
-            plain(Method::BlobGet),
-            source_call(Method::Read),
-            source_call(Method::Read),
-            source_call(Method::Ack),
-            operation_call(Method::Deliver, &operation),
-            operation_call(Method::Lookup, &operation),
-        ];
-        assert_eq!(calls, expected, "entropy draws reach no engine call");
+            before_after(A, &plain(Method::Now), Outcome::Done),
+            before_after(A, &plain(Method::Get), Outcome::Done),
+            before_after(A, &plain(Method::Scan), Outcome::Done),
+            before_after(A, &plain(Method::BlobPut), Outcome::Done),
+            before_after(A, &plain(Method::BlobGet), Outcome::Done),
+            before_after(A, &source_call(Method::Read), unavailable),
+            before_after(A, &source_call(Method::Read), Outcome::Done),
+            before_after(A, &source_call(Method::Read), Outcome::Done),
+            before_after(A, &source_call(Method::Ack), Outcome::Done),
+            before_after(
+                A,
+                &operation_call(Method::Deliver, &operation),
+                Outcome::Done,
+            ),
+            before_after(
+                A,
+                &operation_call(Method::Lookup, &operation),
+                Outcome::Done,
+            ),
+        ]
+        .concat();
         assert_eq!(
-            rig.engine.seen().len(),
-            2 * expected.len(),
-            "one `after` for each"
+            rig.engine.seen(),
+            expected,
+            "entropy draws reach no engine call"
         );
     }
+
+    #[test]
+    fn the_wrapped_ports_pass_the_port_conformance_suites() {
+        let rig = rig();
+        record_store::conformance(rig.a.record_store.as_ref(), rig.b.record_store.as_ref(), 1);
+        blob_store::conformance(rig.a.blob_store.as_ref(), 1);
+        clock::conformance(rig.a.clock.as_ref());
+        let twin = InMemoryPorts::new(5).ports().entropy;
+        entropy::conformance(rig.a.entropy.as_ref(), Some(twin.as_ref()));
+        let push = |source: &SourceId, arrival: Arrival| {
+            rig.adapters.intake().push(source, arrival);
+        };
+        intake::conformance(rig.a.intake.as_ref(), &push, 1);
+        let observe = |id: OperationId| -> Vec<Vec<u8>> {
+            let writes = rig.adapters.destination().writes(&to());
+            let writes = writes.iter().filter(|write| write.operation_id() == id);
+            writes.map(|write| write.payload().to_vec()).collect()
+        };
+        let payloads: [&[u8]; 2] = [b"first", b"second"];
+        destination::conformance(rig.a.destination.as_ref(), &to(), payloads, &observe, 1);
+        assert!(
+            !rig.gate.is_dead() && !rig.gate_b.is_dead(),
+            "both slots stay live"
+        );
+        assert_eq!(rig.engine.unused(), []);
+    }
+
+    const NONE: [(SlotId, u32); 0] = [];
 
     #[test]
     fn fail_before_returns_unavailable_and_leaves_the_adapter_unchanged() {
@@ -813,7 +914,7 @@ mod tests {
             expected,
             "four `before` calls and no `after`"
         );
-        assert!(rig.engine.unused().is_empty());
+        assert_eq!(rig.engine.unused(), NONE);
         let raw = rig.adapters.ports().intake;
         let armed = raw.read(&source(), Position::START, 4);
         assert_eq!(
@@ -832,57 +933,77 @@ mod tests {
     #[test]
     fn apply_and_fail_stores_the_commit_and_passes_a_refusal_through() {
         let rig = rig();
-        let task = task(2);
-        let rows = Arc::new(Mutex::new(Vec::new()));
-        let (watched, seen_rows, theirs) =
-            (Arc::clone(&rig.adapters), Arc::clone(&rows), task.clone());
+        let (first, second, guarded) = (task(2), task(4), task(6));
+        let both = || {
+            Transaction::new()
+                .check(Key::Task(guarded.id), Expect::Absent)
+                .put(Record::Task(first.clone()), Expect::Absent)
+                .put(Record::Task(second.clone()), Expect::Absent)
+        };
+        let rows = [
+            Some(Record::Task(first.clone())),
+            Some(Record::Task(second.clone())),
+        ];
+        let (watched, tasks, expected_rows) = (
+            Arc::clone(&rig.adapters),
+            [first.clone(), second.clone()],
+            rows.clone(),
+        );
         rig.engine.watch(move |_, _, _| {
-            hold(&seen_rows, "rows").push(stored(&watched, &theirs));
+            let seen = tasks.each_ref().map(|task| stored(&watched, task));
+            assert_eq!(seen, expected_rows, "`after` sees both applied rows");
         });
         rig.engine.grant(A, 0, Grant::ApplyAndFail);
         rig.engine.grant(A, 1, Grant::ApplyAndFail);
         assert_eq!(
-            rig.a.record_store.commit(put(&task)),
+            rig.a.record_store.commit(both()),
             Err(CommitError::Unavailable)
         );
-        let row = Some(Record::Task(task.clone()));
-        assert_eq!(stored(&rig.adapters, &task), row);
-        let refused = rig.a.record_store.commit(put(&task));
-        let conflict = CommitError::Conflict(Key::Task(task.id));
+        assert_eq!(
+            [first.clone(), second.clone()].map(|task| stored(&rig.adapters, &task)),
+            rows
+        );
+        let refused = rig.a.record_store.commit(both());
+        let conflict = CommitError::Conflict(Key::Task(first.id));
         assert_eq!(
             refused,
             Err(conflict.clone()),
             "a refused commit returns its true result"
         );
-        let expected = vec![
-            Seen::Before(A, commit_call(&task)),
-            Seen::After(A, commit_call(&task), Outcome::Done),
-            Seen::Before(A, commit_call(&task)),
-            Seen::After(A, commit_call(&task), Outcome::Refused(conflict)),
-        ];
-        assert_eq!(rig.engine.seen(), expected);
-        assert!(
-            rig.engine.unused().is_empty(),
+        let call = Call {
+            method: Method::Commit,
+            keys: Keys::Puts(vec![Key::Task(first.id), Key::Task(second.id)]),
+        };
+        let expected = [
+            before_after(A, &call, Outcome::Done),
+            before_after(A, &call, Outcome::Refused(conflict)),
+        ]
+        .concat();
+        assert_eq!(
+            rig.engine.seen(),
+            expected,
+            "the guard's key stays out of the call"
+        );
+        assert_eq!(
+            rig.engine.unused(),
+            NONE,
             "the second grant met the second commit"
         );
-        let rows = hold(&rows, "rows").clone();
-        assert_eq!(rows, [row.clone(), row], "`after` sees the applied row");
     }
 
     #[test]
     fn the_deliver_grants_drop_the_request_or_lose_the_answer() {
         for (grant, writes) in [(Grant::FailBefore, 0), (Grant::ApplyAndFail, 1)] {
             let rig = rig();
-            let operation = operation(3);
-            let views = Arc::new(Mutex::new(Vec::new()));
-            let (watched, seen_views, theirs) = (
-                Arc::clone(&rig.adapters),
-                Arc::clone(&views),
-                operation.clone(),
-            );
+            let operation = operation(3, b"body");
+            let (watched, theirs) = (Arc::clone(&rig.adapters), operation.clone());
             rig.engine.watch(move |_, _, _| {
-                let view = (sent(&watched), held(&watched, &theirs).len());
-                hold(&seen_views, "views").push(view);
+                assert_eq!(sent(&watched), [theirs.id], "{grant:?}: inside `after`");
+                assert_eq!(
+                    held(&watched, &theirs).len(),
+                    writes,
+                    "{grant:?}: inside `after`"
+                );
             });
             rig.engine.grant(A, 0, grant);
             let result = rig.a.destination.deliver(&operation, b"body");
@@ -893,13 +1014,10 @@ mod tests {
             assert_eq!(sent(&rig.adapters), [operation.id], "{grant:?}");
             let call = operation_call(Method::Deliver, &operation);
             let outcome = Outcome::Failed(PortErrorKind::OutcomeUnknown);
-            let expected = vec![Seen::Before(A, call.clone()), Seen::After(A, call, outcome)];
-            assert_eq!(rig.engine.seen(), expected, "{grant:?}");
-            let views = hold(&views, "views").clone();
             assert_eq!(
-                views,
-                [(vec![operation.id], writes)],
-                "{grant:?}: inside `after`"
+                rig.engine.seen(),
+                before_after(A, &call, outcome),
+                "{grant:?}"
             );
         }
     }
@@ -908,7 +1026,7 @@ mod tests {
     fn a_nested_deliver_leaves_the_armed_control_for_the_outer_call() {
         for (grant, writes) in [(Grant::FailBefore, 0), (Grant::ApplyAndFail, 1)] {
             let rig = rig();
-            let (outer, inner) = (operation(3), operation(4));
+            let (outer, inner) = (operation(3, b"outer"), operation(4, b"inner"));
             let (b, nested) = (rig.b.clone(), inner.clone());
             rig.engine.grant(A, 0, grant);
             rig.engine.nest(A, 0, move || {
@@ -929,6 +1047,22 @@ mod tests {
             let payloads = vec![b"outer".to_vec(); writes];
             assert_eq!(held(&rig.adapters, &outer), payloads, "{grant:?}");
             assert_eq!(sent(&rig.adapters), [inner.id, outer.id], "{grant:?}");
+            let (outer_call, inner_call) = (
+                operation_call(Method::Deliver, &outer),
+                operation_call(Method::Deliver, &inner),
+            );
+            let expected = vec![
+                Seen::Before(A, outer_call.clone()),
+                Seen::Before(B, inner_call.clone()),
+                Seen::After(B, inner_call, Outcome::Done),
+                Seen::After(
+                    A,
+                    outer_call,
+                    Outcome::Failed(PortErrorKind::OutcomeUnknown),
+                ),
+            ];
+            assert_eq!(rig.engine.seen(), expected, "{grant:?}");
+            assert_eq!(rig.engine.unused(), NONE, "{grant:?}");
         }
     }
 
@@ -943,10 +1077,31 @@ mod tests {
         );
         assert!(rig.gate.is_dead());
         assert_eq!(stored(&rig.adapters, &task), None);
-        assert_eq!(rig.engine.seen(), [Seen::Before(A, commit_call(&task))]);
+        assert_eq!(
+            rig.b.record_store.commit(put(&task)),
+            Ok(()),
+            "the peer slot stays live"
+        );
+        assert!(!rig.gate_b.is_dead());
+        assert_eq!(
+            stored(&rig.adapters, &task),
+            Some(Record::Task(task.clone()))
+        );
+        let dead = rig.a.record_store.get(&Key::Task(task.id));
+        assert_eq!(failed(dead), Some(PortErrorKind::Unavailable));
+        let expected = [
+            vec![Seen::Before(A, commit_call(&task))],
+            before_after(B, &commit_call(&task), Outcome::Done).to_vec(),
+        ]
+        .concat();
+        assert_eq!(
+            rig.engine.seen(),
+            expected,
+            "the dead read reached no engine call"
+        );
 
         let rig = self::rig();
-        let operation = operation(3);
+        let operation = operation(3, b"body");
         rig.engine.grant(A, 0, Grant::Crash);
         let result = rig.a.destination.deliver(&operation, b"body");
         assert_eq!(failed(result), Some(PortErrorKind::Unavailable));
@@ -962,7 +1117,7 @@ mod tests {
         assert_eq!(DEAD_SLOT_BOUND, 64);
         assert!(DEAD_SLOT_PANIC.ends_with("the bound of 64"));
         let rig = rig();
-        let (task, operation) = (task(2), operation(3));
+        let (task, operation) = (task(2), operation(3, b"body"));
         rig.adapters.intake().push(&source(), arrival());
         rig.adapters.intake().fail_next_reads(&source(), 1);
         rig.engine.grant(A, 0, Grant::Crash);
@@ -1038,6 +1193,77 @@ mod tests {
     }
 
     #[test]
+    fn the_trace_s_run_wide_slot_number_is_refused_as_a_slot() {
+        let engine: Arc<Scripted> = Arc::new(Scripted::default());
+        let adapters = Arc::new(InMemoryPorts::new(5));
+        let refused = catch_unwind(AssertUnwindSafe(|| {
+            let _ = slot_ports(SlotId(u16::MAX), Arc::clone(&adapters), engine.clone());
+        }));
+        assert!(
+            refused.is_err(),
+            "slot u16::MAX is the trace's run-wide mark"
+        );
+        let (_, gate) = slot_ports(SlotId(u16::MAX - 1), adapters, engine);
+        assert!(!gate.is_dead(), "the slot below it is a slot");
+    }
+
+    #[test]
+    fn the_scripted_engine_refuses_a_second_script_at_one_place() {
+        let rig = rig();
+        rig.engine.grant(A, 0, Grant::FailBefore);
+        rig.engine.nest(A, 0, || {});
+        rig.engine.watch(|_, _, _| {});
+        let grant = catch_unwind(AssertUnwindSafe(|| rig.engine.grant(A, 0, Grant::Crash)));
+        assert!(grant.is_err(), "a second grant at (A, 0)");
+        let step = catch_unwind(AssertUnwindSafe(|| rig.engine.nest(A, 0, || {})));
+        assert!(step.is_err(), "a second step at (A, 0)");
+        let watch = catch_unwind(AssertUnwindSafe(|| rig.engine.watch(|_, _, _| {})));
+        assert!(watch.is_err(), "a second watch");
+        let read = rig.a.record_store.get(&Key::Task(task(2).id));
+        assert_eq!(
+            failed(read),
+            Some(PortErrorKind::Unavailable),
+            "the first grant stands"
+        );
+    }
+
+    #[test]
+    fn the_scripted_engine_lists_what_no_call_reached() {
+        let rig = rig();
+        rig.engine.grant(A, 0, Grant::Proceed);
+        rig.engine.grant(A, 3, Grant::FailBefore);
+        rig.engine.nest(B, 1, || {});
+        let _ = rig.a.record_store.now();
+        let _ = rig.b.record_store.now();
+        assert_eq!(rig.engine.unused(), [(A, 3), (B, 1)]);
+    }
+
+    #[test]
+    fn a_released_engine_drops_what_its_scripts_held() {
+        let rig = rig();
+        let (engine, peer) = (Arc::downgrade(&rig.engine), Arc::downgrade(&rig.peer));
+        let (b, watched) = (rig.b.clone(), rig.b.clone());
+        rig.engine.grant(A, 0, Grant::Crash);
+        rig.engine.nest(A, 1, move || {
+            let ports: Ports = b;
+            let _ = ports.record_store.now();
+        });
+        rig.engine.watch(move |_, _, _| {
+            let ports: &Ports = &watched;
+            let _ = ports.record_store.now();
+        });
+        let _ = rig.a.record_store.now();
+        assert!(rig.gate.is_dead(), "the step at (A, 1) stays unreached");
+        rig.engine.release();
+        drop(rig);
+        assert!(engine.upgrade().is_none(), "nothing holds the engine");
+        assert!(
+            peer.upgrade().is_none(),
+            "nothing holds the peer's adapters"
+        );
+    }
+
+    #[test]
     fn a_second_slots_call_from_inside_before_returns() {
         let rig = rig();
         let task = task(2);
@@ -1063,15 +1289,15 @@ mod tests {
             Seen::After(A, plain(Method::Get), Outcome::Done),
         ];
         assert_eq!(rig.engine.seen(), expected);
-        assert!(rig.engine.unused().is_empty());
+        assert_eq!(rig.engine.unused(), NONE);
     }
 
     #[test]
     fn the_engine_records_the_marks() {
         let rig = rig();
-        let task = task(2).id;
+        let task = task(3).id;
         let lease = Lease::new(task, FencingToken::new(1).expect("a token"), at());
-        let dispatch = Verb::Dispatch(operation(3).id);
+        let dispatch = Verb::Dispatch(operation(3, b"body").id);
         let claim = Verb::Claim(task);
         let health = Verb::IntakeHealth(source());
         let probe = Probe {
@@ -1124,7 +1350,7 @@ mod tests {
         ];
         for method in methods {
             let (port, fail_before, apply_and_fail) = row(method);
-            assert_eq!(plain(method).port(), port, "{method:?}");
+            assert_eq!(method.port(), port, "{method:?}");
             assert!(method.allows(Grant::Proceed), "{method:?}");
             assert!(method.allows(Grant::Crash), "{method:?}");
             assert_eq!(method.allows(Grant::FailBefore), fail_before, "{method:?}");
@@ -1135,13 +1361,18 @@ mod tests {
             );
         }
         let rig = rig();
-        let operation = operation(3);
+        let operation = operation(3, b"body");
+        let call = operation_call(Method::Lookup, &operation);
+        assert_eq!(
+            call.port(),
+            Port::Destination,
+            "a call's port is its method's"
+        );
         rig.engine.grant(A, 0, Grant::FailBefore);
         let refused = catch_unwind(AssertUnwindSafe(|| rig.a.destination.lookup(&operation)));
         let payload = refused.expect_err("a fail-before grant on a lookup panics");
         let text = payload.downcast_ref::<String>().map_or("", String::as_str);
         assert!(text.starts_with(ILLEGAL_GRANT), "{text}");
-        let call = operation_call(Method::Lookup, &operation);
         assert_eq!(rig.engine.seen(), vec![Seen::Before(A, call)]);
     }
 

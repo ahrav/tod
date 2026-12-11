@@ -1919,19 +1919,29 @@ port contracts:
 | `lookup`, blob `put` and `get` | no | no |
 
 A crash grant is legal on every row. `Clock::now` and `Entropy::next_u128` pass through, since they touch no
-shared state. A live slot's `deliver` always reaches the adapter, so every attempt stands in `sends`. A `Kernel`
+shared state. A live slot's `deliver` under a proceed, fail-before or apply-and-fail grant reaches the adapter,
+so a dropped request and a lost answer both stand in `sends`; a crash grant or a dead slot's `deliver` reaches
+no adapter and adds no send. A `Kernel`
 handle holds nothing between calls, so every effect on shared state passes a wrapper and the kernel runs
 unchanged. `Method::allows` holds this table once: the wrapper asserts each grant against it and panics with a
 text that starts with the public constant `ILLEGAL_GRANT` on a grant the table rules out, since such a grant is
 a defect of the rig, and the fault plan can draw its grants through the same function.
 
 The engine trait has four methods, all `&self` on a `Send + Sync` value: `before` returns the grant; `after`
-receives the adapter's true result; `start` marks a verb's start with the verb value and its lease where the
+receives the status of the adapter's own result, `Done` for a commit that applied under an apply-and-fail
+grant, for each fallible call whose adapter returns, a dropped delivery included, and for no call stopped before
+the adapter, no adapter panic and no clock or entropy call; `start` marks a verb's start with the verb value and
+its lease where the
 verb takes one; `end` marks a verb's end with the verb, and for `intake_health` the answer and whether the probe
 is judged. A role step nests inside `before` only: `after` and the marks run no role step and call no wrapper.
-The engine runs on the rig's one thread, and a nested step uses a slot that stands on no frame of the call
-stack: the wrappers check the dead flag once, before `before`, so the engine keeps that rule. `Gate` holds the
-engine as an `Arc`, so an engine that retains a slot's `Ports` value releases it at the end of a run.
+The engine runs on the rig's one thread and keeps decision 2 of the specification for every slot with a frame
+on the call stack: a nested step enters no such slot, and the engine crashes none between verbs and refills
+none. The wrappers check the dead flag once, before `before`, so the engine, the unit that schedules slots,
+keeps that rule. `Gate` holds the engine as an `Arc`. Every strong path to a gate (a slot's `Ports` value, a
+`Kernel` over it, the `Arc<Gate>` that `slot_ports` returns, and a queued nested step or callback that
+captures one) closes a cycle through the engine, so the engine drops each of them when a run ends, on its
+normal return and after a caught panic alike. The scripted engine's `release` drops its queued steps and its
+watch for the same reason.
 The verb value carries the arguments that name records (the source, the task, the event id, the correlation id
 or the operation id; for `settle_wait` the core's `Settlement`, a completion's event id or a timeout; for
 `commit_step` the handled event ids, the waits' correlation ids and the intents'
@@ -1994,10 +2004,12 @@ ordinal in the low 32 bits, so a run whose count of candidates or whose chosen o
 digest. A change among the unchosen candidates that keeps their count leaves the record as it is; a unit that
 needs the digest to see such a change records the candidates in a decision of its own. `run_case` and `sweep`
 check that each report carries its case's name and seed, so the replay commands name the case and the seed that
-ran, and both refuse a list that holds two cases of one name.
+ran, and both refuse a list that holds two cases of one name. `slot_ports` refuses `NO_SLOT` as a slot number,
+so the mark of a decision of the whole run names no slot.
 
-Every run prints one report line on a writer its caller passes in: the graded tests pass standard error and
-print there any text that `run_case` returns, and the binary writes its report lines to standard output. The
+`run_case` and the binary print one report line for each run on a writer their caller passes in: the graded
+tests pass standard error and print there any text that `run_case` returns, and the binary writes its report
+lines to standard output. `sweep` prints nothing and returns its findings. The
 line holds the case, the seed, the digest, the words
 whose fault changed an event in the order `crash`, `duplicate`, `reorder`, `delay`, `skew`, the verdict with its
 failure id, the counts of witnesses, premises and accepted states by name, and each phase's count of port
@@ -2015,8 +2027,10 @@ output; the replay gives the rest.
 ### The case type and the two functions the graded test files share
 
 A case is a name, which is its full libtest path, the invariant it gives evidence for, and a function from a
-seed and an oracle switch to a report. The oracle reads a run and never steers it, so a case gives one trace
-digest and one set of witness counters with the oracle off and on; a run with the oracle off still fails on a
+seed and an oracle switch to a report. The oracle reads a run and never steers it, so a case whose run meets no
+oracle violation gives one trace digest and one set of witness counters with the oracle off and on. A violation
+fails the run with the oracle on, which can then stop short of the other run, so its digest and counters can
+differ; the sweep still reports each difference beside the failure. A run with the oracle off still fails on a
 bound or a panic. Which checks the switch turns off is the engine's entry. Two functions of `tod_sim::report`
 stand once for both graded test files.
 `run_case` runs the case that a list holds under a given name with the whole oracle on. It takes the seed as
@@ -2032,9 +2046,12 @@ compares the oracle-off and oracle-on runs: the oracle-off run is the loop's own
 and a run of its own otherwise, whose witnesses count toward no requirement. It compares the digests and the
 witness counters of the two runs, and
 checks each required premise count on the oracle-on run, which must be one at least in every case under its
-prefix. It returns one line for each requirement that is missing or unequal, one for each failed run, and one
-for each report of another case or seed, whose run it leaves out of every comparison. A list that holds two
-cases of one name returns that one line, and no case runs.
+prefix. It returns one entry for each requirement that is missing or unequal, one for each failed run, and one
+for each report of another case or seed, whose run it leaves out of every comparison. The entry of a failed run
+names the case, the seed and the oracle mode; for the oracle-on comparison run, which both replay commands
+reproduce, the failure text follows on the next lines. The entry of a report of another identity names the
+requested case and seed, the oracle mode, the returned case and seed and any failure id the report carries, and
+prints no replay command. A list that holds two cases of one name returns that one line, and no case runs.
 
 ### The crate's rules
 
