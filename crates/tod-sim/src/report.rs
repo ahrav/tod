@@ -206,12 +206,16 @@ impl Report {
     }
 
     fn word_list(&self) -> String {
-        let words: Vec<&str> = self.words.iter().map(|word| word.name()).collect();
-        if words.is_empty() {
-            "none".to_owned()
-        } else {
-            words.join(",")
-        }
+        joined(self.words.iter().map(|word| word.name().to_owned()))
+    }
+}
+
+fn joined(items: impl Iterator<Item = String>) -> String {
+    let items: Vec<String> = items.collect();
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(",")
     }
 }
 
@@ -225,14 +229,7 @@ fn hex(hash: &ContentHash) -> String {
 }
 
 fn counts(counts: &Counts) -> String {
-    if counts.is_empty() {
-        return "none".to_owned();
-    }
-    let pairs: Vec<String> = counts
-        .iter()
-        .map(|(name, count)| format!("{name}:{count}"))
-        .collect();
-    pairs.join(",")
+    joined(counts.iter().map(|(name, count)| format!("{name}:{count}")))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -259,10 +256,21 @@ pub fn run_case(
     let seed =
         seed.map_err(|error| format!("tod-sim: case {name}: TOD_SEED does not parse: {error}"))?;
     let report = (case.run)(seed, Oracle::On);
-    report.write_line(out).map_err(|error| {
-        format!("tod-sim: case {name}: the report line was not written: {error}")
-    })?;
-    report.failure_text().map_or(Ok(report), Err)
+    if report.case != case.name {
+        return Err(format!(
+            "tod-sim: case {name} returned a report named {}",
+            report.case
+        ));
+    }
+    let written = report.write_line(out);
+    match (report.failure_text(), written) {
+        (None, Ok(())) => Ok(report),
+        (Some(text), Ok(())) => Err(text),
+        (text, Err(error)) => Err(format!(
+            "tod-sim: case {name}: the report line was not written: {error}\n{}",
+            text.unwrap_or_default()
+        )),
+    }
 }
 
 pub const SWEEP_SEEDS: std::ops::Range<u64> = 0..64;
@@ -279,6 +287,12 @@ pub fn sweep(
     for case in cases {
         for seed in SWEEP_SEEDS {
             let report = (case.run)(seed, Oracle::Off);
+            if report.case != case.name {
+                found.push(format!(
+                    "case {} returned a report named {}",
+                    case.name, report.case
+                ));
+            }
             if let Some(failure) = &report.failure {
                 found.push(format!(
                     "case {} failed at seed {seed} with the oracle off: {}",
@@ -324,16 +338,16 @@ pub fn sweep(
         }
     }
     for &(witness, prefix) in witnesses {
-        let cases = occurred.get(witness);
+        let found_in = occurred.get(witness);
         let under = |name: &&str| prefix.is_none_or(|prefix| name.starts_with(prefix));
-        if cases.is_some_and(|names| names.iter().any(under)) {
+        if found_in.is_some_and(|names| names.iter().any(under)) {
             continue;
         }
         let place = prefix.map_or_else(
             || "any case".to_owned(),
             |prefix| format!("a case under {prefix}"),
         );
-        let elsewhere = cases.map_or_else(String::new, |names| {
+        let elsewhere = found_in.map_or_else(String::new, |names| {
             let names: Vec<&str> = names.iter().copied().collect();
             format!("; it occurred in {}", names.join(", "))
         });
@@ -347,6 +361,7 @@ pub fn sweep(
 #[cfg(test)]
 mod tests {
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
+    use tod_core::records::ContentHash;
 
     use super::{Case, Decision, Failure, FailureId, Oracle, Report, Trace, Word, run_case, sweep};
     use crate::seed::below;
@@ -399,6 +414,12 @@ mod tests {
         assert_eq!(trace([1, 2, 3]).digest(), trace([1, 2, 3]).digest());
         assert_ne!(trace([1, 2, 3]).digest(), trace([1, 2, 4]).digest());
         assert_ne!(trace([1, 2]).digest(), trace([1, 2, 3]).digest());
+        let bytes = [decision(1).to_bytes(), decision(2).to_bytes()].concat();
+        assert_eq!(
+            trace([1, 2]).digest(),
+            ContentHash::of(&bytes),
+            "the hash of the records' bytes"
+        );
     }
 
     #[test]
@@ -456,11 +477,12 @@ mod tests {
             .witnesses
             .extend([("ack_moved", 2), ("read_failed", 1)]);
         report.premises.insert("probe_judged", 3);
+        report.words.extend([Word::Reorder, Word::Duplicate]);
         report.fault_calls = 600;
         report.liveness_calls = 41;
         let digest = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
         let expected = format!(
-            "tod-sim case=sim::i1::a seed=7 digest={digest} words=crash,delay,skew verdict=fail:I6.c \
+            "tod-sim case=sim::i1::a seed=7 digest={digest} words=crash,duplicate,reorder,delay,skew verdict=fail:I6.c \
              witnesses=ack_moved:2,read_failed:1 premises=probe_judged:3 accepted=none \
              calls=fault:600,liveness:41\n"
         );
@@ -488,6 +510,21 @@ mod tests {
         report.trace = trace([seed, u64::from(oracle == Oracle::On)]);
         report.witnesses.insert("stray", 1);
         report
+    }
+
+    fn switched(seed: u64, oracle: Oracle) -> Report {
+        let mut report = Report::new("sim::i3::switched", seed);
+        let witness = if oracle == Oracle::Off {
+            "off_only"
+        } else {
+            "on_only"
+        };
+        report.witnesses.insert(witness, 1);
+        report
+    }
+
+    fn misnamed(seed: u64, _: Oracle) -> Report {
+        Report::new("sim::i5::another_name", seed)
     }
 
     fn failing(seed: u64, _: Oracle) -> Report {
@@ -550,6 +587,17 @@ mod tests {
 
         let text = run_case(&CASES, "sim::i9::absent", Ok(0), &mut Vec::new());
         assert!(text.expect_err("no such case").contains("sim::i9::absent"));
+
+        let misnamed = [Case {
+            name: "sim::i5::misnamed",
+            invariant: 5,
+            run: misnamed,
+        }];
+        let text = run_case(&misnamed, "sim::i5::misnamed", Ok(0), &mut Vec::new());
+        let text = text.expect_err("a report under another name");
+        assert!(text.contains("sim::i5::another_name"), "{text}");
+        let found = sweep(&misnamed, 0, &[], &[]);
+        assert_eq!(found.len(), 64, "each of the 64 runs names the mismatch");
     }
 
     #[test]
@@ -573,6 +621,18 @@ mod tests {
 
         let found = sweep(&CASES[..1], 7, &witnesses[..1], &premises[..1]);
         assert_eq!(found, Vec::<String>::new(), "every requirement met");
+
+        let switched = [Case {
+            name: "sim::i3::switched",
+            invariant: 3,
+            run: switched,
+        }];
+        let found = sweep(&switched, 5, &[("off_only", None), ("on_only", None)], &[]);
+        let expected = [
+            "case sim::i3::switched at seed 5: the witness counters differ between the oracle off and on",
+            "the witness on_only never occurred in any case for seeds 0 to 63",
+        ];
+        assert_eq!(found, expected, "the sweep's 64 runs take the oracle off");
 
         let found = sweep(&CASES[2..], 3, &[], &[("probe_judged", "sim::i5::")]);
         assert_eq!(

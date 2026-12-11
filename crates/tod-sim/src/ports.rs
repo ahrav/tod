@@ -24,6 +24,8 @@ pub const DEAD_SLOT_BOUND: u64 = 64;
 
 pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound of 64";
 
+pub const ILLEGAL_GRANT: &str = "the engine granted a fault that decision 1 rules out";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SlotId(pub u16);
 
@@ -80,6 +82,15 @@ impl Method {
             Self::BlobPut | Self::BlobGet => Port::BlobStore,
             Self::Read | Self::Ack => Port::Intake,
             Self::Deliver | Self::Lookup => Port::Destination,
+        }
+    }
+
+    #[must_use]
+    pub const fn allows(self, grant: Grant) -> bool {
+        match grant {
+            Grant::Proceed | Grant::Crash => true,
+            Grant::FailBefore => !matches!(self, Self::BlobPut | Self::BlobGet | Self::Lookup),
+            Grant::ApplyAndFail => matches!(self, Self::Commit | Self::Deliver),
         }
     }
 }
@@ -162,6 +173,7 @@ pub trait Engine: Send + Sync {
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>);
 }
 
+#[track_caller]
 pub fn hold<'a, T>(lock: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> {
     match lock.try_lock() {
         Ok(guard) => guard,
@@ -183,11 +195,6 @@ pub struct Gate {
 
 impl Gate {
     #[must_use]
-    pub const fn slot(&self) -> SlotId {
-        self.slot
-    }
-
-    #[must_use]
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
     }
@@ -195,10 +202,18 @@ impl Gate {
     fn admit(&self, call: &Call) -> Option<Grant> {
         if self.is_dead() {
             let earlier = self.dead_calls.fetch_add(1, Ordering::Relaxed);
-            assert!(earlier < DEAD_SLOT_BOUND, "{DEAD_SLOT_PANIC}");
+            if earlier >= DEAD_SLOT_BOUND {
+                std::panic::panic_any(DEAD_SLOT_PANIC);
+            }
             return None;
         }
-        match self.engine.before(self.slot, call) {
+        let grant = self.engine.before(self.slot, call);
+        let method = call.method;
+        assert!(
+            method.allows(grant),
+            "{ILLEGAL_GRANT}: {grant:?} on {method:?}"
+        );
+        match grant {
             Grant::Crash => {
                 self.dead.store(true, Ordering::Relaxed);
                 None
@@ -463,8 +478,8 @@ mod tests {
 
     use super::scripted::{Scripted, Seen};
     use super::{
-        Call, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, Keys, Method, Outcome, Probe, SlotId,
-        Verb, hold, slot_ports,
+        Call, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys, Method, Outcome,
+        Probe, SlotId, Verb, hold, slot_ports,
     };
 
     const A: SlotId = SlotId(0);
@@ -642,10 +657,23 @@ mod tests {
             Position::START,
             "nothing acknowledged"
         );
-        let seen = rig.engine.seen();
+        let plain = |method| Call {
+            method,
+            keys: Keys::None,
+        };
+        let source_call = |method| Call {
+            method,
+            keys: Keys::Source(source()),
+        };
+        let expected = vec![
+            Seen::Before(A, plain(Method::Get)),
+            Seen::Before(A, commit_call(&task)),
+            Seen::Before(A, source_call(Method::Read)),
+            Seen::Before(A, source_call(Method::Ack)),
+        ];
         assert_eq!(
-            (seen.len(), afters(&seen)),
-            (4, 0),
+            rig.engine.seen(),
+            expected,
             "four `before` calls and no `after`"
         );
         let batch = rig
@@ -700,12 +728,13 @@ mod tests {
             assert_eq!(result.map_err(|error| error.kind()), unknown, "{grant:?}");
             assert_eq!(held(&rig.adapters, &operation), writes, "{grant:?}");
             assert_eq!(sent(&rig.adapters, &operation), 1, "{grant:?}");
+            let call = Call {
+                method: Method::Deliver,
+                keys: Keys::Operation(operation.id, to()),
+            };
             let outcome = Outcome::Failed(PortErrorKind::OutcomeUnknown);
-            let seen = rig.engine.seen();
-            assert!(
-                matches!(&seen[..], [_, Seen::After(A, _, done)] if *done == outcome),
-                "{grant:?}"
-            );
+            let expected = vec![Seen::Before(A, call.clone()), Seen::After(A, call, outcome)];
+            assert_eq!(rig.engine.seen(), expected, "{grant:?}");
         }
     }
 
@@ -729,8 +758,10 @@ mod tests {
                 "{grant:?}: the nested call proceeds"
             );
             assert_eq!(held(&rig.adapters, &inner), 1, "{grant:?}");
-            assert!(
-                result.is_err(),
+            let unknown = Err(PortErrorKind::OutcomeUnknown);
+            let outer_kind = result.map_err(|error| error.kind());
+            assert_eq!(
+                outer_kind, unknown,
                 "{grant:?}: the outer call meets its armed control"
             );
             assert_eq!(held(&rig.adapters, &outer), writes, "{grant:?}");
@@ -795,8 +826,7 @@ mod tests {
         }
         let past = catch_unwind(AssertUnwindSafe(|| store.now()));
         let payload = past.expect_err("the call past the bound panics");
-        let text = payload.downcast_ref::<String>().map(String::as_str);
-        assert_eq!(text, Some(DEAD_SLOT_PANIC));
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&DEAD_SLOT_PANIC));
         assert_eq!(
             rig.engine.seen().len(),
             1,
@@ -855,6 +885,35 @@ mod tests {
             Seen::End(A, health, Some(probe)),
         ];
         assert_eq!(rig.engine.seen(), expected);
+    }
+
+    #[test]
+    fn a_grant_that_the_table_rules_out_panics() {
+        let legal = [
+            (Method::Get, Grant::FailBefore, true),
+            (Method::Commit, Grant::ApplyAndFail, true),
+            (Method::Deliver, Grant::ApplyAndFail, true),
+            (Method::Lookup, Grant::Crash, true),
+            (Method::Lookup, Grant::FailBefore, false),
+            (Method::BlobPut, Grant::FailBefore, false),
+            (Method::Ack, Grant::ApplyAndFail, false),
+            (Method::Read, Grant::ApplyAndFail, false),
+        ];
+        for (method, grant, allowed) in legal {
+            assert_eq!(method.allows(grant), allowed, "{grant:?} on {method:?}");
+        }
+        let rig = rig();
+        let operation = operation(3);
+        rig.engine.grant(A, 0, Grant::FailBefore);
+        let refused = catch_unwind(AssertUnwindSafe(|| rig.a.destination.lookup(&operation)));
+        let payload = refused.expect_err("a fail-before grant on a lookup panics");
+        let text = payload.downcast_ref::<String>().map_or("", String::as_str);
+        assert!(text.starts_with(ILLEGAL_GRANT), "{text}");
+        let call = Call {
+            method: Method::Lookup,
+            keys: Keys::Operation(operation.id, to()),
+        };
+        assert_eq!(rig.engine.seen(), vec![Seen::Before(A, call)]);
     }
 
     #[test]

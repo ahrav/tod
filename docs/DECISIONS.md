@@ -1920,7 +1920,9 @@ slot crashes. The legal grants follow the port contracts:
 A crash grant is legal on every row. `Clock::now` and `Entropy::next_u128` pass through, since they touch no
 shared state. A live slot's `deliver` always reaches the adapter, so every attempt stands in `sends`. A `Kernel`
 handle holds nothing between calls, so every effect on shared state passes a wrapper and the kernel runs
-unchanged. The engine keeps to this table; the wrapper applies whatever grant it gets, mechanically.
+unchanged. `Method::allows` holds this table once: the wrapper asserts each grant against it and panics with a
+text that starts with the public constant `ILLEGAL_GRANT` on a grant the table rules out, since such a grant is
+a defect of the rig, and the fault plan can draw its grants through the same function.
 
 The engine trait has four methods, all `&self` on a `Send + Sync` value: `before` returns the grant; `after`
 receives the adapter's true result; `start` marks a verb's start with the verb value and its lease where the
@@ -1934,7 +1936,7 @@ intake call. The keys enter no trace record.
 
 One wrapper call runs in this order. A dead slot's call counts toward the bound of 64 and returns the port's
 unavailable error with no call on the engine or the adapter; the call past the bound panics with the public
-constant `DEAD_SLOT_PANIC`. Otherwise the wrapper calls `before`. On a crash grant it sets the slot's dead flag
+constant `DEAD_SLOT_PANIC` as its payload, a `&'static str`. Otherwise the wrapper calls `before`. On a crash grant it sets the slot's dead flag
 and returns unavailable; on a fail-before grant of any method but `deliver` it returns unavailable; neither
 calls the adapter or `after`. Otherwise it calls the adapter, then `after` once with the adapter's true result,
 then returns that result, except that a commit that applied under an apply-and-fail grant returns
@@ -1970,6 +1972,14 @@ bytes, four integer fields in little-endian order (`kind` as `u16`, `slot` as `u
 `u64`), with no `usize`, so a debug and a release build and any host give one encoding. The digest is the
 core's content hash of the records' bytes in order. Addresses, wall-clock time, minted ids and `Debug` text stay
 out of the trace.
+
+The units that push decisions stand side by side, so each keeps to a range of `kind` of its own and defines its
+constants in its own module: the seed expansion and the fault plan `0x0100` to `0x01ff`, the world, slots and
+roles `0x0200` to `0x02ff`, the engine `0x0300` to `0x03ff`, and the scenarios `0x0400` to `0x04ff`. A choice
+among candidates records the number of candidates in the high 32 bits of `value` and the chosen candidate's
+plan ordinal in the low 32 bits, so a run whose candidate set changes gives another digest even where the draw
+picks the same index. `run_case` and `sweep` check that each report carries its case's name, so the replay
+commands name the case that ran.
 
 Every run prints one report line on a writer its caller passes in: the case, the seed, the digest, the words
 whose fault changed an event in the order `crash`, `duplicate`, `reorder`, `delay`, `skew`, the verdict with its
