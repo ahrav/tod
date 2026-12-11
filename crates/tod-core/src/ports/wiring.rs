@@ -196,9 +196,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{
-        InMemoryPorts, MAX_WORKER_DRAWS, MAX_WORKER_ORDINAL, SPLIT_MIX_INCREMENT, WorkerEntropy,
-    };
+    use super::{InMemoryPorts, MAX_WORKER_DRAWS, SPLIT_MIX_INCREMENT, WorkerEntropy};
     use crate::ports::entropy::{Entropy, InMemoryEntropy};
     use crate::ports::intake::Arrival;
     use crate::ports::record_store::{CommitError, Expect, Record, Transaction};
@@ -291,36 +289,99 @@ mod tests {
         assert_eq!(first.next_u128(), ahead.next_u128());
     }
 
-    #[test]
-    #[should_panic(expected = "a worker of the in-memory ports takes at most 2^31 draws")]
-    fn a_draw_past_the_streams_bound_panics() {
-        let seed = 7;
+    /// The 80 low bits of a draw, which a minted id keeps.
+    const KEPT_BITS: u128 = (1 << 80) - 1;
+
+    /// The first worker of a family of `seed`, with its stream and its count standing `drawn` draws in.
+    fn drawn_to(seed: u64, drawn: u64) -> InMemoryPorts {
         let mut first = InMemoryPorts::new(seed);
-        // The first worker's stream and its count stand one draw below the bound: a draw takes two steps.
-        let drawn = MAX_WORKER_DRAWS - 1;
+        // A draw takes two generator steps.
         first.entropy = Arc::new(WorkerEntropy {
             stream: InMemoryEntropy::new(
                 seed.wrapping_add(drawn.wrapping_mul(2).wrapping_mul(SPLIT_MIX_INCREMENT)),
             ),
             draws: AtomicU64::new(drawn),
         });
+        first
+    }
+
+    #[test]
+    fn the_last_draw_inside_the_streams_bound_answers() {
+        let seed = 7;
+        let bound = 1_u64 << 31;
+        assert_eq!(MAX_WORKER_DRAWS, bound);
+        let first = drawn_to(seed, bound - 1);
         let next_first_draw = first.worker().ports().entropy.next_u128();
-        let refused = InMemoryEntropy::new(
+        // A raw stream standing at draw 2^31 - 1 of the first worker; a draw takes two generator steps.
+        let reference = InMemoryEntropy::new(
             seed.wrapping_add(
-                MAX_WORKER_DRAWS
+                (bound - 1)
                     .wrapping_mul(2)
                     .wrapping_mul(SPLIT_MIX_INCREMENT),
             ),
         );
+        let at_last = reference.next_u128();
         assert_eq!(
-            refused.next_u128(),
+            reference.next_u128(),
             next_first_draw,
             "the draw past the bound would repeat the next worker's first draw"
         );
+        let last = first.ports().entropy.next_u128();
+        assert_eq!(
+            first.entropy.draws.load(Ordering::Relaxed),
+            bound,
+            "the last draw inside the bound brings the count to 2^31, where the draw past it starts"
+        );
+        assert_eq!(
+            last, at_last,
+            "the last draw inside the bound is the stream's draw at 2^31 - 1"
+        );
+        assert_ne!(
+            last & KEPT_BITS,
+            next_first_draw & KEPT_BITS,
+            "the last draw inside the bound mints another id than the next worker's first draw"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a worker of the in-memory ports takes at most 2^31 draws")]
+    fn a_draw_past_the_streams_bound_panics() {
+        let first = drawn_to(7, 1_u64 << 31);
         let entropy = first.ports().entropy;
-        let last = entropy.next_u128();
-        assert_ne!(last, next_first_draw, "the last draw inside the bound");
         let _past = entropy.next_u128();
+    }
+
+    #[test]
+    fn the_last_worker_call_inside_the_familys_bound_answers() {
+        let seed = 7;
+        let last_ordinal = 4_294_967_295_u64;
+        let first = InMemoryPorts::new(seed);
+        let root_first_draw = InMemoryPorts::new(seed).ports().entropy.next_u128();
+        // The family has made all but one of its calls, so the next call has the last ordinal.
+        first.workers.store(last_ordinal - 1, Ordering::Relaxed);
+        let last = first.worker().ports().entropy.next_u128();
+        assert_eq!(
+            first.workers.load(Ordering::Relaxed),
+            4_294_967_295,
+            "the last worker() call inside the bound takes ordinal 4,294,967,295, where the call past it starts"
+        );
+        let seeded = InMemoryEntropy::new(
+            seed.wrapping_add(last_ordinal.wrapping_mul(super::WORKER_STREAM_STRIDE)),
+        );
+        assert_eq!(last, seeded.next_u128(), "the last worker's seed");
+        assert_ne!(
+            last & KEPT_BITS,
+            root_first_draw & KEPT_BITS,
+            "the last worker inside the bound mints another id than the family's first draw"
+        );
+        let refused = InMemoryEntropy::new(
+            seed.wrapping_add((last_ordinal + 1).wrapping_mul(super::WORKER_STREAM_STRIDE)),
+        );
+        assert_eq!(
+            refused.next_u128(),
+            root_first_draw,
+            "ordinal 2^32 would reuse the family's seed"
+        );
     }
 
     #[test]
@@ -328,28 +389,37 @@ mod tests {
         expected = "a family of in-memory ports makes at most 2^32 - 1 calls of worker()"
     )]
     fn a_worker_call_past_the_familys_bound_panics() {
+        let first = InMemoryPorts::new(7);
+        // The family has made every call it may: the last ordinal is taken.
+        first.workers.store(4_294_967_295, Ordering::Relaxed);
+        let _past = first.worker();
+    }
+
+    #[test]
+    fn a_dropped_worker_keeps_its_ordinal() {
         let seed = 7;
-        let first = InMemoryPorts::new(seed);
-        let root_first_draw = InMemoryPorts::new(seed).ports().entropy.next_u128();
-        // The family has made all but one of its calls, so the next call has the last ordinal.
-        first
-            .workers
-            .store(MAX_WORKER_ORDINAL - 1, Ordering::Relaxed);
-        let last = first.worker().ports().entropy.next_u128();
-        let seeded = InMemoryEntropy::new(
-            seed.wrapping_add(MAX_WORKER_ORDINAL.wrapping_mul(super::WORKER_STREAM_STRIDE)),
-        );
-        assert_eq!(last, seeded.next_u128(), "the last worker's seed");
-        assert_ne!(last, root_first_draw, "the last worker inside the bound");
-        let refused = InMemoryEntropy::new(
-            seed.wrapping_add((1_u64 << 32).wrapping_mul(super::WORKER_STREAM_STRIDE)),
+        let family = InMemoryPorts::new(seed);
+        drop(family.worker());
+        let drew = family.worker();
+        let _draw = drew.ports().entropy.next_u128();
+        drop(drew);
+        let third = family.worker();
+        let stream = InMemoryEntropy::new(
+            seed.wrapping_add(3_u64.wrapping_mul(super::WORKER_STREAM_STRIDE)),
         );
         assert_eq!(
-            refused.next_u128(),
-            root_first_draw,
-            "ordinal 2^32 would reuse the family's seed"
+            third.ports().entropy.next_u128(),
+            stream.next_u128(),
+            "the third worker draws the stream of ordinal 3"
         );
-        let _past = first.worker();
+    }
+
+    #[test]
+    fn ports_debug_names_the_type_and_no_field() {
+        let first = InMemoryPorts::new(3);
+        first.record_store().advance(500);
+        first.clock().set(Timestamp::from_millis(40));
+        assert_eq!(format!("{:?}", first.ports()), "Ports { .. }");
     }
 
     #[test]
@@ -431,6 +501,23 @@ mod tests {
         );
         assert_eq!(first_ports.clock.now(), Timestamp::from_millis(0));
         assert_eq!(worker_ports.clock.now(), Timestamp::from_millis(40));
+        first.clock().set(Timestamp::from_millis(70));
+        for (maker, made) in [
+            ("the first worker", first.worker()),
+            ("a worker", worker.worker()),
+        ] {
+            let ports = made.ports();
+            assert_eq!(
+                ports.clock.now(),
+                Timestamp::from_millis(0),
+                "a worker made by {maker} starts its own clock at 0"
+            );
+            assert_eq!(
+                ports.record_store.now(),
+                Ok(Timestamp::from_millis(500)),
+                "a worker made by {maker} reads the store's time"
+            );
+        }
     }
 
     #[test]

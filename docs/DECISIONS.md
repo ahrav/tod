@@ -41,6 +41,14 @@ an outside contribution is accepted. `publish = false` also keeps the workspace'
 dependency policy's license check, because that policy sets its private-crate setting to ignore unpublished
 crates.
 
+### Rust sources are checked out with LF line ends
+
+The root `.gitattributes` holds `*.rs text eol=lf`, so every checkout writes Rust sources with LF line ends,
+one made with `core.autocrlf=true` included. The records test's plain-form case matches the embedded
+`day_one.rs` with patterns that hold `\n`, and a CRLF checkout of a correct text fails it. The index holds LF
+in every file, so the pin changes no blob. The pin keeps that judged case exactly as strict as it is: a test
+that folded line ends would accept texts the case refuses today.
+
 ## Records
 
 ### `blake3` is the core's one dependency
@@ -996,7 +1004,8 @@ lets a burst arrive while the service is stopped (I5). How a pushed source hands
 left to a later package (OQ3), and this port adds nothing for it.
 
 `read` returns up to `max` deliveries after the greater of `after` and the acknowledged position, in push order,
-and consumes nothing, so a repeated read returns the same batch. A batch may hold fewer than `max` deliveries, as a
+and consumes nothing, so each repeated read returns a prefix of the same deliveries and reaches the position of
+its own last arrival. A batch may hold fewer than `max` deliveries, as a
 source that pages its answers does, but it holds at least one when `max` is above zero and a delivery stands past
 that start, so only an empty batch shows the source drained and the kernel reads until one comes back empty. A
 `Batch` holds the read's `Arrival` values in push order and the position the read reached: the last arrival's, or
@@ -1085,6 +1094,22 @@ ids. It runs its calls in sequence and proves nothing about overlapping ones. A 
 control, so the core's case asserts that it still holds the write, with the dropped request, both shots at once,
 a shot on an id that already holds a write, a redelivery with other bytes, `lookup` with a shot armed, the held
 writes right after each faulted call, the numbered receipts, and the two lists.
+
+### The in-memory destination checks a payload's hash, and the first suite reads its scans back
+
+This entry replaces the clause "and the in-memory adapter reads no hash" of "The destination is keyed by the
+operation id"; the rest of that entry stands. `InMemoryDestination::deliver` hashes the payload it is given and
+panics when `ContentHash::of(payload)` differs from `operation.payload_hash`, at the same point as its check of
+the destination's name: after it records the send and consumes every armed shot, before it reads or files a
+write. A caller that breaks the rule of `Destination::deliver` stops at its cause, also where a shot is armed
+or the id already holds a write; the panic is the in-memory adapter's and binds no other `Destination`. The
+first suite of the record store reads each row a scan returns again through `get` and expects that same row,
+after the step's own rule on the rows, so a store that breaks that rule fails it by name. This adds to "A
+port's suite asserts what the port's own methods can set up", whose clause "a scan's other rows are held only
+to their kind and their key order" now also holds them to the row `get` reads, and it narrows what "The record
+store's contract after review" asks of a caller, "keeps other writers clear of those keys": the suite scans
+every kind, and a row another writer changes between the scan and the `get` fails the read-back, so a caller
+runs the suite on a store of its own or keeps every other writer from committing while a call runs.
 
 ### Six ports are called at M0 and thirteen are provisional
 

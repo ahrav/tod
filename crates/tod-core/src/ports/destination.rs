@@ -60,7 +60,8 @@ struct State {
 /// `InMemoryDestination` retains the first write for each `operation.id`, one write for an id across all
 /// destination ids. A `deliver` or `lookup` whose record names another destination than the one that holds the id's
 /// write panics, after `deliver` has recorded the send and consumed every armed shot: such a record breaks the
-/// caller's rule of [`Destination`].
+/// caller's rule of [`Destination`]. A `deliver` whose payload's [`ContentHash`] differs from the record's
+/// `payload_hash` panics at the same point, since it breaks the caller's other rule of [`Destination::deliver`].
 #[derive(Debug, Default)]
 pub struct InMemoryDestination {
     state: Mutex<State>,
@@ -73,13 +74,17 @@ impl InMemoryDestination {
     }
 
     /// The next `deliver` call returns [`PortErrorKind::OutcomeUnknown`]. It retains the write unless
-    /// `drop_next_request` is also set.
+    /// `drop_next_request` is also set. A call that breaks a caller's rule, by a payload that differs from its
+    /// `payload_hash` or a record that names another destination than the one holding the id's write, uses up
+    /// the shot, writes nothing and panics, as the type's doc says.
     pub fn lose_next_response(&self) {
         self.lock().lose_next_response = true;
     }
 
     /// The next `deliver` call records the send, leaves the stored writes unchanged, and returns the same error
-    /// as a lost response.
+    /// as a lost response. A call that breaks a caller's rule, by a payload that differs from its
+    /// `payload_hash` or a record that names another destination than the one holding the id's write, uses up
+    /// the shot and panics, as the type's doc says.
     pub fn drop_next_request(&self) {
         self.lock().drop_next_request = true;
     }
@@ -124,12 +129,17 @@ fn held<'a>(writes: &'a [(DestinationId, Write)], operation: &Operation) -> Opti
 
 impl Destination for InMemoryDestination {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        let named = ContentHash::of(payload) == operation.payload_hash;
         let mut state = self.lock();
         state
             .sends
             .push((operation.destination.clone(), operation.id));
         let lost = std::mem::take(&mut state.lose_next_response);
         let dropped = std::mem::take(&mut state.drop_next_request);
+        assert!(
+            named,
+            "the payload differs from the bytes the operation's payload_hash names"
+        );
         let held = held(&state.writes, operation).map(|write| write.receipt.clone());
         if dropped {
             return Err(outcome_unknown());

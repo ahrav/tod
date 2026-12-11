@@ -191,6 +191,34 @@ mod tests {
             error.to_string(),
             "refused: it's \"no\"\\r\\n\\u{1b}[2J\\t\\u{7f}\\u{85}\\u{9b} \\\\n \\u{2028}\\u{202e} caf\u{e9}\u{2026}"
         );
+        let layout = [
+            ('\u{2028}', '\u{2028}'),
+            ('\u{2029}', '\u{2029}'),
+            ('\u{061c}', '\u{061c}'),
+            ('\u{200e}', '\u{200e}'),
+            ('\u{200f}', '\u{200f}'),
+            ('\u{202a}', '\u{202e}'),
+            ('\u{2066}', '\u{2069}'),
+        ];
+        for (first, last) in layout {
+            for c in first..=last {
+                assert_eq!(
+                    PortError::new(PortErrorKind::Refused, &format!("a{c}b")).to_string(),
+                    format!("refused: a{}b", c.escape_default()),
+                    "{c:?} of the range {first:?} to {last:?} is escaped"
+                );
+            }
+        }
+        for kept in [
+            '\u{2027}', '\u{202f}', '\u{2065}', '\u{206a}', '\u{061b}', '\u{061d}', '\u{200d}',
+            '\u{2010}',
+        ] {
+            assert_eq!(
+                PortError::new(PortErrorKind::Refused, &format!("a{kept}b")).to_string(),
+                format!("refused: a{kept}b"),
+                "{kept:?} beside an escaped character or range is written as it is"
+            );
+        }
         let line_feed = PortError::new(PortErrorKind::Refused, "a\nb").to_string();
         assert_ne!(
             line_feed,

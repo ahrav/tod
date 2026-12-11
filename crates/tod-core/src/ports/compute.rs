@@ -84,14 +84,11 @@ impl Held<'_> {
         instance
     }
 
-    /// Releases a held instance; on an error the instance stays held, so the drop attempts it again.
+    /// Releases a held instance. The instance leaves the live list only behind a release call that returned
+    /// `Ok(())`, so after an error or a release that unwinds it stays held and the drop attempts it again.
     fn release(&mut self, instance: Instance) {
+        assert_eq!(self.compute.release(instance), Ok(()), "release answers");
         self.live.retain(|held| *held != instance);
-        let released = self.compute.release(instance);
-        if released.is_err() {
-            self.live.push(instance);
-        }
-        assert_eq!(released, Ok(()), "release answers");
     }
 }
 
@@ -142,11 +139,11 @@ pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp)
 #[cfg(test)]
 mod tests {
     use std::panic::{self, AssertUnwindSafe};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::{Compute, Instance, conformance};
-    use crate::port_error::PortError;
+    use super::{Compute, Held, Instance, conformance};
+    use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{TaskId, Timestamp};
 
     /// A panic payload that counts its drops. A payload of this kind whose destructor panicked would abort the
@@ -218,5 +215,110 @@ mod tests {
             [Instance::new(1), Instance::new(2)],
             "cleanup attempts every held handle after a release panics"
         );
+    }
+
+    /// The panic payload of a release that unwinds.
+    struct Unwound;
+
+    /// How a double's first release call fails.
+    enum FirstRelease {
+        /// It answers an error.
+        Errs,
+        /// It unwinds with `Unwound`.
+        Unwinds,
+    }
+
+    /// Fails its first release call as `first` names, answers `Ok(())` to every later one, and records every
+    /// release call. Each provision answers a handle of its own.
+    struct FailsOnce {
+        first: FirstRelease,
+        provisions: AtomicU64,
+        releases: Mutex<Vec<Instance>>,
+    }
+
+    impl Compute for FailsOnce {
+        fn provision(&self, _owner: TaskId, _until: Timestamp) -> Result<Instance, PortError> {
+            Ok(Instance::new(
+                self.provisions.fetch_add(1, Ordering::SeqCst) + 7,
+            ))
+        }
+
+        fn release(&self, instance: Instance) -> Result<(), PortError> {
+            let mut releases = self.releases.lock().expect("no panic holds the lock");
+            releases.push(instance);
+            let first = releases.len() == 1;
+            drop(releases);
+            match self.first {
+                FirstRelease::Errs if first => Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "the first release fails",
+                )),
+                FirstRelease::Unwinds if first => panic::panic_any(Unwound),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// Provisions and releases one instance through a guard over a double whose first release fails as `first`
+    /// names. Checks the failure the guard's release raises, that the instance stays held after one release
+    /// call, and that the drop releases it again.
+    fn released_again_at_the_drop(first: FirstRelease) {
+        let compute = FailsOnce {
+            first,
+            provisions: AtomicU64::new(0),
+            releases: Mutex::default(),
+        };
+        let mut held = Held {
+            compute: &compute,
+            live: Vec::new(),
+            issued: Vec::new(),
+        };
+        let owner = TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+        let instance = held.provision(owner, Timestamp::from_millis(60_000));
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| held.release(instance)))
+            .expect_err("the first release fails the guard's release");
+        match compute.first {
+            FirstRelease::Errs => {
+                let message = caught
+                    .downcast_ref::<String>()
+                    .expect("the guard's assertion panics with a message");
+                assert!(
+                    message.contains("release answers"),
+                    "a release that answers an error fails the guard's rule: {message}"
+                );
+            }
+            FirstRelease::Unwinds => {
+                assert!(
+                    caught.is::<Unwound>(),
+                    "the adapter's own unwind reaches the caller"
+                );
+            }
+        }
+        assert_eq!(
+            held.live,
+            [instance],
+            "a failed release leaves the instance held"
+        );
+        assert_eq!(
+            *compute.releases.lock().expect("no panic holds the lock"),
+            [instance],
+            "the guard has called release once before its drop"
+        );
+        drop(held);
+        assert_eq!(
+            *compute.releases.lock().expect("no panic holds the lock"),
+            [instance, instance],
+            "the drop releases the instance again"
+        );
+    }
+
+    #[test]
+    fn a_release_that_unwinds_is_tried_again_at_the_drop() {
+        released_again_at_the_drop(FirstRelease::Unwinds);
+    }
+
+    #[test]
+    fn a_release_that_answers_an_error_is_tried_again_at_the_drop() {
+        released_again_at_the_drop(FirstRelease::Errs);
     }
 }
