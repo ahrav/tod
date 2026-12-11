@@ -351,6 +351,223 @@ The two cross-field rules are pure methods, since the fields are public and a ca
 
 ## Ports
 
+### The record store has four methods and one batch commit
+
+`RecordStore`, in `crates/tod-core/src/ports/record_store.rs`, has four methods: `now`, `get(key)`, `scan(kind)`
+and `commit(transaction)`. `now` reads the store's own clock, which never goes back, and every time the kernel
+stores comes from it. `get` returns the record under a key with its store version, or none; `scan` returns the
+records of one kind in key order. The three reads return their value or a `PortError`, since a real store's read
+can fail; `commit` returns its own result, `CommitError`, with `Conflict(key)`, `Fenced(task)`, `Invalid` and
+`Unavailable`, marked `#[non_exhaustive]`. Records cross the port as `Record`, one variant for each of the nine
+records and the two auxiliary ones, and `RecordKind` names the eleven kinds in `Key`'s order, listed in
+`RecordKind::ALL`; both stay exhaustive. The store version rides in `Versioned`, read by `record()` and `version()`, so the sealed structs
+carry no store field.
+
+A `Transaction` is built from `Transaction::new()` by `check(key, expect)`, `fence(task, token)` and
+`put(record, expect)`, and read by `guards()` and `puts()`, so no caller writes a struct literal. A put derives
+its key from its record. One commit judges every guard and put against the state before it: an invalid
+transaction is `Invalid`; then the guards in list order, then each put's expectation in list order; the first
+failure is the result and nothing applies. `Expect::Absent` holds for an empty key and `Expect::Version(n)` for a
+key at version `n`; a `Fence` holds when the task exists and its `fencing_token` equals the token. A put under
+`Absent` stores version 1 and under `Version(n)` version `n + 1`; `Expect::next` gives that version, and a put
+under `Version(u64::MAX)` conflicts, so a version always rises. `Transaction::is_valid` refuses more than
+`TRANSACTION_BOUND` (64) guards and puts together, two puts on one key and a check on a key the same transaction
+puts, and an adapter calls it rather than restating the rule. Validity is judged first because an invalid
+transaction has no meaning to judge, which makes the result of every transaction one value.
+
+One batch commit, with no separate write method, is the reason the kernel can mark an event handled in the same
+commit as the wait or the operation that continues it (I1), and fence every write of a step with one token (I6).
+The in-memory adapter, `InMemoryRecordStore`, keeps its rows in a `BTreeMap` and its clock in the same lock, so a
+scan iterates in key order and a commit sees one state. Its clock changes only by `advance(millis)` and
+`set(at)`, and `set` to an earlier time changes nothing, so a test moves the store's clock apart from any
+worker's and the clock still never goes back.
+
+### The kill is a crash at a commit boundary
+
+The in-memory store's fault control models a process crash at a commit boundary, the point the invariant cases
+of I1, I2 and I6 sweep. `worker()` hands out a further handle over the same rows and clock, with its own commit
+counter. `kill_after(n)` lets that handle's first `n` applied commits land and refuses every later commit as
+`Unavailable`, applying nothing, for good; `kill_after(0)` refuses the first. A killed handle still answers
+`now`, `get` and `scan`, and every other handle commits as before, because a successor and an observer must read
+what the crashed worker left. `commits()` counts only the commits the handle applied, so a conflicting, fenced,
+invalid or refused commit does not move it, and a clean run's count is the set of kill points a sweep walks.
+`killed()` turns true once the kill has refused a commit, so a case can tell a run the kill reached from one that
+ended first. Once killed, a handle refuses every commit, also after a later `kill_after` with a higher limit,
+because a crashed process does not come back. The kill is judged before the transaction, as a crash before the commit is sent. The handles'
+counters stand in the same lock as the rows, so a commit and its count change together. What the control leaves
+out: a torn write, a commit that applies and reports `Unavailable`, and a failed read.
+
+### A port's suite asserts what the port's own methods can set up
+
+The record store's suite is the public function `conformance(store, other, run)` in
+`crates/tod-core/src/ports/record_store.rs`. It takes the adapter as `&dyn RecordStore`, a second handle over the
+same records as `other`, and a `run` value (`u64`) from which, with the store's clock, it mints every key it writes:
+each id's 80 random bits hold `run` and a 16-bit counter, so two calls with different `run` values never share a
+key, and the suite reads a store that holds other records. It asserts the twelve rules of the port
+that its own methods can set up: empty reads; a put under `Absent`; a put under `Version`; a check guards a key
+it does not write; a failed guard applies nothing; mixed kinds land together; the fence passes the current token
+only; an unfenced put ignores the token; a scan returns one kind in key order; two handles share records; an
+invalid transaction is refused; `now` never goes back. The two kill rules need the in-memory kill control, which
+a real adapter does not have, so the core's case `conformance::record_store::in_memory` asserts them on
+`InMemoryRecordStore` beside its call of the suite, with the clock controls. All fourteen rules of decision 6 of
+the specification are asserted in one of the two places. A later adapter crate runs the same function from its own
+tests, with a fresh `run` value each call. The later port tickets follow the same split.
+
+The suite panics at the first broken rule, with a message that names it, because it runs inside a test. It reads
+every value through the port and compares it with a value it wrote, and it asserts no detail of one adapter: a
+scan's other rows are held only to their kind and their key order. It writes one record of every kind, built by
+an exhaustive match on `RecordKind`, so a new kind fails to build until the suite has an arm for it; adding the
+kind to `RecordKind::ALL` and to the core's own list of kinds is a manual step.
+
+### The two list files keep one form
+
+`crates/tod-core/src/ports/mod.rs` holds one line `pub mod <port_key>;` for each port and nothing else: no item
+and no re-export. A port's items are named by their module path, as in
+`tod_core::ports::record_store::RecordStore`, so the sealed test file's imports fix the paths at the seal and no
+re-export list drifts from the modules. The lines stand in alphabetical order by module name, which is also the
+order rustfmt keeps for adjacent `mod` lines, so the wiring's module takes its alphabetical place among the port
+lines when it comes.
+
+`crates/tod-core/tests/conformance.rs` holds one module `conformance`, which holds one module for each port, named
+by its port key, in alphabetical order, each with the one case `in_memory`. It holds no shared helper, so each
+port's case reads alone and the case's full name is `conformance::<port_key>::in_memory`, the prefix the grader
+filters on. A later port ticket adds one line to the first file and one module to the second.
+
+### The record store's contract after review
+
+This entry adds to "The record store has four methods and one batch commit", "The kill is a crash at a commit
+boundary" and "A port's suite asserts what the port's own methods can set up". It narrows the first entry's
+failure guarantee, states when a fired kill stays fired, and widens what the suite asserts.
+
+The failure guarantee. `Conflict`, `Fenced` and `Invalid` mean the transaction applied none of its puts.
+`Unavailable` says the store could not take the commit, or lost the answer to a commit that may have applied, so
+its outcome can be unknown; it covers what `PortErrorKind` splits into `Unavailable` and `OutcomeUnknown`. It
+takes precedence over every judged result; a commit the store judges keeps the order validity, then guards, then
+puts. The in-memory store returns it from its kill alone, before judging, and applies nothing. A read after an
+`Unavailable` that shows the puts proves they applied; a read that lacks them does not prove they never will,
+so a caller reconciles through the adapter's own guarantees and through stable ids and guards. This replaces the
+earlier rustdoc sentence that every failed commit leaves the store unchanged, which a networked adapter cannot
+keep. A put under `Version(u64::MAX)` conflicts even when its key holds that version, so a retry cannot land.
+
+Isolation, the shared view and durability. A commit judges and applies in one atomic step against every other
+commit, so a guard on an absent key or on a task's token still holds when the puts land. A commit that returns
+`Ok(())` on one handle is visible to every later read and commit on every handle of the store. One scan reads one
+committed state, so it holds all or none of an overlapping commit's puts of its kind; separate reads share no
+snapshot. Readings of `now` that do not overlap never decrease, across handles too. A read changes nothing, and
+an `Err` from a read says nothing about the key. A store that outlives its process returns `Ok(())` only once the
+whole commit survives a restart of that store; the in-memory store's rows live as long as the store value, and
+its kill models a worker's crash, not the store's. The suite runs on one thread, so it checks neither isolation
+nor durability: the ticket of the first persistent adapter adds a test that races two handles on its engine,
+one that overlaps a scan with a multi-row commit, and one that reopens the store after an abrupt stop.
+
+What a caller of the suite provides. The suite leaves its rows in the store. A fresh `run` keeps two calls
+apart; it reserves nothing against other writers, so every key the suite mints, probed keys included, is unused
+when the call starts: a caller runs the suite on a store of its own or keeps other writers clear of those keys.
+`other` comes from the adapter's own way of opening a handle. The fence case gives its task a lease whose
+deadline is 0, which lies in the past on a store whose clock reads above 0 and equals the reading at 0; a store
+whose clock reads 0 still conforms. `Versioned::new` takes any version, 0 included, so a test can build the row it
+expects; a store returns only versions its puts stored, each 1 or more.
+
+What the suite asserts beyond the twelve rules' first form: every scan returns its kind only and each key once,
+in key order, with cursor keys that differ by case sorted by their bytes; for every kind one record as its
+constructor builds it and one with its optional fields, lists and states set, landed by two commits and found by
+one scan, then changed under `Version(1)` and refused under a stale `Version(1)` and under `Absent`; a task and a
+subject minted with the same id bits keep their own rows; versions past 2; checks against a row that moved on;
+empty, guard-only and fence-only transactions; a passing guard before a failing one; failures listed against key
+order; a passing update that a later failure rolls back, read back through get and scan; a fence on a lapsed and
+on a live lease, on a retired token, on a token the same commit puts, on a task the same commit inserts, after an
+unfenced put that lowers or raises the token, and through a second handle that passed the old token; stale puts
+and checks from a handle that read the old version; a cached miss and updates in both directions across handles;
+oversized transactions of puts alone, of guards alone, with a fence and with a failing guard; versioned puts that
+collide; the clock read before the first commit. `RecordKind::ALL` is written by hand beside the enum, and the
+build forces only a fixture arm for a new kind. The core's case compares `ALL` with a list of its own and pins the
+bound at 64, so a kind added to one list and not the other, a repeated kind or a wrong order fails the case;
+adding a new kind to both lists is a manual step.
+
+The in-memory kill has three states: unarmed, armed with a limit, and fired. `kill_after` leaves a fired kill
+unchanged, so a crashed handle stays refused. Before the kill fires, a later `kill_after` replaces the limit,
+which counts the handle's applied commits since it was made; an empty or guard-only commit counts as one.
+
+### The suite's fixtures hold what a lossy store would change
+
+This entry adds to "The record store's contract after review". A planted-defect probe of the suite found that a
+store could pass it while it changed a stored value the fixtures never held: a number above `i64::MAX` or above 32
+bits, a list entry past the first, the order of a list, an entry that stands twice, a text with upper case or a
+character outside ASCII, a text at its length bound, an enum variant neither fixture used, a schema version other
+than the initial one. A persistent adapter stores numbers in signed columns, lists in child rows or sets, texts in
+bounded columns and enums as codes, so each of these is a defect it can have, and the suite is what such an adapter
+proves itself with. The fixture with its fields set now holds `u64::MAX` in each counter, cost, position and
+deadline, and in a cursor's check time, which also exposes a time kept in whole seconds; lists that repeat an entry
+out of sorted order; every text and label at its length bound, the 256-byte ones in ASCII so that they hold 256
+characters, the longer ones and a short alias with upper case and `É`, each free text with a space at both ends and
+a line break; all three evidence variants; a fetchable payload; one note source of every key kind; a scope of its
+own and a compartment of a third scope. After the changed puts under `Version(1)`, which now also raise the schema
+version, each task, wait, operation, claim and link is put once more in every state or origin that its two fixtures
+leave out, and read back through get and scan, and a stale put conflicts in each; in each task state a fence on the
+task's token passes and one on the token beside it is refused. The statement also holds a NUL character. By the
+lead's ruling an adapter keeps a record's bytes whole: the bounded text types accept a NUL, so a record with one is
+a valid record, and an adapter over a store that refuses NUL in a text column stores the text as bytes. The two
+fixtures of a kind set its optional fields together, so a store that changes a field only in a combination they
+leave out passes the suite.
+
+The suite asserts every rule twice in one call, the second time with `store` and `other` exchanged, so a rule
+that holds through one handle and fails through the other fails the suite; a caller's two handles need no
+order. Each pass stores more than 1,000 subjects and reads them through one scan, so a scan that
+stops at a page of 1,000 rows or fewer fails it. The count is a choice: it covers pages of 100 and of 1,000
+rows, sizes that paged store interfaces often default to. A store with a larger page passes this check, and its
+adapter's ticket raises the count. For every kind, on the row at version 2: a failing put and a failing check under `Version` 0, 1, 3 and
+`u64::MAX` and under `Absent`, a passing check, two puts on the key and a check beside a put on it, each refused
+as the rule says. A failing fence, a failing check and an invalid shape each stop a commit that puts a new record
+of every kind. Two events of one delivery id keep their own rows: the store holds no uniqueness beyond the key. Nine records, one of each kind that an id keys, share their id
+bits and land one by one, in key order and in reverse, each key read as empty until its own put. Further cases the
+probe added: a failing check in a transaction of guards alone; a failing check, fence and put as the last entry of a
+transaction at the bound; a put and a check under `Version(u64::MAX)` on an absent key; a failing put behind a passing check and a
+passing fence; a wrong token refused on the first task a call stores; two checks on one key, and two fences on one task,
+that disagree, in both orders; a failing guard or put of one form of expectation ahead of a failing one of the
+other form; versions and tokens that differ only above 32 bits; a put of the record the key
+already holds, which stores the next version; two puts on one key that are not adjacent; a check on a put key
+ahead of another guard; a subject key read as empty beside a task of the same id bits, a subject put beside a
+check on that task, and such a pair landed in one commit; cursor keys of different lengths and one that ends in
+a space, and a key that opens the stored keys read as empty; an unfenced put that replaces the token, the
+holder and the deadline of a live and of a lapsed lease; a fence and a check that commit without a put; exactly
+the bound of guards alone. The suite's versions stay below 8, so it does not
+show how wide a store keeps a version. The core's case adds: a handle made from an armed or a
+killed handle starts unarmed at zero commits and takes a kill of its own; `advance` by 0 and `set` to the current
+reading change nothing; the suite runs at a clock reading above 32 bits, so a store that keeps a time in 32 bits
+fails; a failing check on a handle's first commit; reads past the limit kill nothing; a kill on the store's first
+handle fires there and leaves its workers alone; a limit of seven, and limits past 32 bits; one row put 301 times reads version 301; `advance` on a worker handle, through a
+killed handle and past 32 bits moves the one clock; a transaction
+of one guard is not empty; a transaction's accessors keep list order for puts in descending key order and for
+a fence between two checks; `Versioned::new` keeps version 0; the text of each commit error and of a handle's
+`Debug`; a third call of the suite whose `run` differs from the first in a low bit.
+
+### The record store's contract after the delta round
+
+This entry replaces two sentences of "The record store's contract after review" and adds to the suite's
+entries, because the delta review of the record store found the first overstated what a read proves and the
+second let a persistent store expose a commit before it was durable.
+
+It replaces "A read after an `Unavailable` that shows the puts proves they applied". A read after an
+`Unavailable` shows the current state and not which attempt wrote it: another handle can write the same rows,
+and separate reads share no snapshot. A read that lacks the puts still does not prove they never land. A caller
+that needs to know whether its own attempt applied relies on an adapter's guarantee or on a record unique to the
+attempt that the same commit writes, and otherwise reconciles through stable ids and guards.
+
+It replaces "A store that outlives its process returns `Ok(())` only once the whole commit survives a restart of
+that store". Such a store makes a commit visible to any read or later commit judgment, and returns `Ok(())` for
+it, only once the whole commit, its records and their versions, survives a restart of that store. A reply lost
+after that point leaves the commit durable and the caller with `Unavailable`. The ticket of the first persistent
+adapter adds one more test to the three the earlier entry names: it drops the writer's reply, lets a peer read the
+batch, stops the store abruptly and reopens it from its persistent state alone to find the whole batch at its
+versions. The suite still checks no durability.
+
+The suite compares each reading of `now` it takes, the one its keys are minted from included, with the reading
+before it, across both passes, so a clock that goes back between the mint and the first pass or between the two
+passes fails it. It runs on every store clock: on a store whose clock reads past 2^48 - 1 ms, the last
+millisecond an id holds, its ids carry that millisecond and its records keep the store's reading. The core's unit
+cases run the suite at 2^48 - 1 ms, 2^48 ms and `u64::MAX`, and on a scripted clock that goes back once at the
+mint's reading and once at the second pass's opening.
+
 ## Kernel verbs
 
 ## Invariant tests
