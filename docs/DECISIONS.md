@@ -3561,13 +3561,18 @@ signature, and once the key holds, the token rejects nothing more.
   ids, eight threads, four on each handle, start behind one barrier and deliver under the id, each handle's
   four with one payload and the two handles with different payloads, which swap from one id to the next; all
   eight get one receipt while the destination holds one write of one payload. A worker waits for its permit
-  until all eight are spawned, so a failed spawn ends the call without a round half started. The ids differ
+  until all eight are spawned, so a failed spawn ends the call without a round half started. Past the barrier
+  each worker counts itself and yields until all eight have left it, and then delivers: a barrier releases its
+  waiters over a span longer than a short check-then-store window, and the count starts the two handles'
+  deliveries inside that window. The ids differ
   by subject, since a finding's id leaves the task out, and the two handles deliver records of two tasks that
   serve one finding. The threads run inside the function through `std::thread::scope`, so every adapter's suite
   runs them; they are the first threads in the core's `src/`. The core's case passes the one in-memory value
   twice, since in-memory workers share one destination. `conformance` keeps its parameters and its rules. An
   adapter that checks the key and stores the write with no exclusion between the two turns the overlapping
-  rule red only by chance; the pull request states the rate a scratch run saw.
+  rule red only by chance; the pull request states the rate a scratch run saw, for a fault inside one handle
+  and for a fault that only two handles show. On one CPU two deliveries overlap only where the scheduler
+  preempts one inside its window, so the overlapping rule has its power on two CPUs or more.
 
 **`Unknown` is a state, and a successor reconciles first.** `dispatch` returns the state its outcome commit left
 stored: `Unknown` for the call that first meets an outcome it cannot establish, and `Confirmed` where a receipt

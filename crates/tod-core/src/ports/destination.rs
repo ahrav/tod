@@ -1,4 +1,5 @@
 use std::panic::resume_unwind;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
@@ -348,6 +349,7 @@ pub fn conformance_shared(
         });
         let id = sent[0].0.id;
         let barrier = std::sync::Barrier::new(count);
+        let released = AtomicUsize::new(0);
         let receipts: Vec<Receipt> = std::thread::scope(|threads| {
             // Each worker waits for its permit until every worker is spawned. A failed spawn drops the permits,
             // and each waiting worker then returns without delivering.
@@ -357,9 +359,16 @@ pub fn conformance_shared(
                 for _ in 0..THREADS_PER_HANDLE {
                     let (permit, start) = std::sync::mpsc::channel::<()>();
                     let barrier = &barrier;
+                    let released = &released;
                     running.push(threads.spawn(move || {
                         start.recv().ok()?;
                         barrier.wait();
+                        // The `released` gate keeps every worker out of `deliver` until all workers have returned
+                        // from `barrier.wait()`.
+                        released.fetch_add(1, Ordering::SeqCst);
+                        while released.load(Ordering::SeqCst) < count {
+                            std::thread::yield_now();
+                        }
                         Some(handle.deliver(record, payload))
                     }));
                     permits.push(permit);
