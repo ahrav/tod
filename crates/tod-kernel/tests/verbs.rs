@@ -820,6 +820,35 @@ fn a_cancel_refuses_an_absent_root_and_a_live_task_at_the_last_token() {
     task.fencing_token = FencingToken::new(u64::MAX).unwrap();
     rig.put(Record::Task(task));
     refused(KernelError::OutOfRange, id);
+
+    let fixture = |parent: Option<TaskId>, token: FencingToken| {
+        let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+        let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+        task.parent_task = parent;
+        task.fencing_token = token;
+        rig.put(Record::Task(task));
+        id
+    };
+    let root = fixture(None, FencingToken::INITIAL);
+    let child = fixture(Some(root), FencingToken::new(u64::MAX).unwrap());
+    let grandchild = fixture(Some(child), FencingToken::INITIAL);
+    let below = [rig.row(&Key::Task(child)), rig.row(&Key::Task(grandchild))];
+    assert_eq!(rig.kernel.cancel_task(root), Err(KernelError::OutOfRange));
+    let (cancelled, _) = rig.task(root);
+    assert_eq!(
+        (cancelled.state, cancelled.fencing_token),
+        (
+            TaskState::Cancelled,
+            FencingToken::INITIAL.successor().unwrap()
+        ),
+        "the root's cancel commit stands"
+    );
+    assert_eq!(
+        [rig.row(&Key::Task(child)), rig.row(&Key::Task(grandchild))],
+        below,
+        "the walk stops at the child at the last token"
+    );
+    refused(KernelError::OutOfRange, root);
 }
 
 #[test]

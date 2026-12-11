@@ -177,12 +177,13 @@ fn scope_of(rig: &Rig, scope: ScopeId) -> Scope {
 
 const CANCEL: &str = "acceptance::p3::cancel_reaches_task_tree";
 
-/// `rows` holds every task of the subtree under `root` as stored before the cancel, and `waits` every wait of
-/// those tasks with its task.
+/// `rows` records the subtree under `root` as stored before the cancel. `waits` pairs wait ids with their task
+/// ids. `unswept` identifies the wait registered during the finish commit of `done`.
 struct Tree {
     rig: Rig,
     root: TaskId,
     done: TaskId,
+    unswept: CorrelationId,
     waits: Vec<(CorrelationId, TaskId)>,
     settled: CorrelationId,
     opened: Vec<Wait>,
@@ -273,8 +274,10 @@ fn tree_of(seed: u64) -> Tree {
     let (done_parent, done_depth) = pick(&mut stream, &nodes, 1);
     let done = grow(&rig, &mut nodes, (done_parent, done_depth));
     let done_child = grow(&rig, &mut nodes, (done, done_depth + 1));
-    let [cancelled, dispatched, settling] =
-        [(); 3].map(|()| branch(&rig, &mut stream, &mut nodes, 2));
+    let (cancelled_parent, cancelled_depth) = pick(&mut stream, &nodes, 1);
+    let cancelled = grow(&rig, &mut nodes, (cancelled_parent, cancelled_depth));
+    let orphaned = grow(&rig, &mut nodes, (cancelled, cancelled_depth + 1));
+    let [dispatched, settling] = [(); 2].map(|()| branch(&rig, &mut stream, &mut nodes, 2));
     for _ in 0..stream.index(3) {
         extras.push(branch(&rig, &mut stream, &mut nodes, 2));
     }
@@ -282,15 +285,32 @@ fn tree_of(seed: u64) -> Tree {
     let mut waits = Vec::new();
     live(&rig, &holder, root, Life::Running, &mut waits);
     let finishing = holder.kernel.claim(done).unwrap();
-    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-    assert_eq!(holder.kernel.commit_step(&finishing, finish), Ok(()));
-    live(
+    let far = store_now(&rig) + 100 * LEASE_TERM_MS;
+    let hooked = Hooked::over(rig.worker_store());
+    let finisher = kernel_of(
         &rig,
-        &holder,
-        done_child,
-        LIVES[stream.index(3)],
-        &mut waits,
+        hooked.clone(),
+        rig.destination.sharing("finisher", vec![]),
     );
+    let unswept = rig.correlation();
+    let (registrar, same) = (Worker::new(&rig, START), finishing.clone());
+    hooked.before_commit(move || {
+        let registered = registrar.kernel.register_wait(&same, wait_on(unswept, far));
+        assert_eq!(registered, Ok(WaitState::Open));
+    });
+    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+    assert_eq!(finisher.commit_step(&finishing, finish), Ok(()));
+    assert_eq!(
+        hooked.ran().before_commit,
+        1,
+        "the registration ran inside the finish"
+    );
+    assert_eq!(rig.wait(unswept).state, WaitState::Open);
+    let mut lives = [Life::Pending, Life::Parked];
+    stream.shuffle(&mut lives);
+    for (node, life) in [done_child, orphaned].into_iter().zip(lives) {
+        live(&rig, &holder, node, life, &mut waits);
+    }
     for &extra in &extras {
         live(&rig, &holder, extra, LIVES[stream.index(3)], &mut waits);
     }
@@ -387,6 +407,7 @@ fn tree_of(seed: u64) -> Tree {
         rig,
         root,
         done,
+        unswept,
         waits,
         settled,
         opened,
@@ -429,6 +450,11 @@ fn ended(tree: &Tree, before: &[Versioned], run: &str) {
         tree.rig.wait(tree.settled).state,
         WaitState::TimedOut,
         "{run}: the settled wait"
+    );
+    assert_eq!(
+        tree.rig.wait(tree.unswept).state,
+        WaitState::Open,
+        "{run}: the wait of the Done node"
     );
     assert_eq!(
         kept(tree),
@@ -1159,6 +1185,55 @@ mod acceptance {
                 "{run}"
             );
 
+            let hidden = rig.correlation();
+            let deadline = store_now(&rig) + stream.between(1, 100);
+            let registered = holder
+                .kernel
+                .register_wait(&lease, wait_on(hidden, deadline));
+            assert_eq!(registered, Ok(WaitState::Open), "{run}");
+            let page = PageLimit::MAX.get();
+            let passed_over = |n: usize| {
+                let ahead_of_it = arrival(&format!("passed-over-{n}"))
+                    .with_correlation_id(hidden)
+                    .with_task(bystander);
+                rig.ports.intake().push(&rig.source, ahead_of_it);
+            };
+            (1..page).for_each(passed_over);
+            let stored = behind.kernel.intake(&rig.source, page).unwrap().stored;
+            assert_eq!(stored.len(), page - 1, "{run}");
+            let eligible = rig.take_in(arrival("eligible").with_correlation_id(hidden));
+            assert!(
+                stored.iter().all(|&id| id < eligible),
+                "{run}: the eligible event sorts last"
+            );
+            store_at(&rig, deadline);
+            let offer = vec![DueWait::new(hidden, Settlement::Completion(eligible))];
+            assert_eq!(
+                poll(&ahead),
+                offer,
+                "{run}: the last event of one page is found"
+            );
+            passed_over(page);
+            let stored = behind.kernel.intake(&rig.source, page).unwrap().stored;
+            assert!(
+                matches!(stored[..], [id] if id < eligible),
+                "{run}: a full page stands ahead of the eligible event"
+            );
+            let timeout = vec![DueWait::new(hidden, Settlement::Timeout)];
+            assert_eq!(
+                (poll(&ahead), poll_at(&behind, 1)),
+                (timeout.clone(), timeout),
+                "{run}: the matching read stops after one page"
+            );
+            let offered = ahead.kernel.settle_wait(hidden, Settlement::Timeout);
+            assert_eq!(offered, Ok(SettleOutcome::Settled), "{run}");
+            assert_eq!(rig.wait(hidden).state, WaitState::TimedOut, "{run}");
+            assert_eq!(
+                outcome(eligible),
+                (EventStatus::Pending, None),
+                "{run}: the timeout leaves the eligible event pending"
+            );
+
             let parked = fixture_task(&rig, rig.scope, None);
             let parked_lease = holder.kernel.claim(parked).unwrap();
             let base = store_now(&rig) + 1;
@@ -1367,40 +1442,44 @@ mod acceptance {
                 "{run}: only the state and lease fields differ"
             );
 
-            let chain = [(child, Some(rig.scope)), (rig.scope, None)];
-            let (narrowed, parent) = chain[stream.index(2)];
-            let stored = scope_of(&rig, narrowed);
-            let raised = stored.goal_version.successor().unwrap();
-            let dropped = Scope {
-                authority: rig.scope_record(narrowed, parent, &[]).authority,
-                goal_version: raised,
-                ..stored.clone()
-            };
-            rig.put(Record::Scope(dropped));
+            let mut chain = [(child, Some(rig.scope)), (rig.scope, None)];
+            stream.shuffle(&mut chain);
             let denied = KernelError::Denied(DenialKind::Read);
-            let call = || later.kernel.wake_context(task);
-            assert_refused(
-                observer,
-                later.records(),
-                &rig.destination,
-                denied.clone(),
-                call,
-            );
-            let restored = Scope {
-                goal_version: raised.successor().unwrap(),
-                ..stored
-            };
-            rig.put(Record::Scope(restored));
-            let served = wake(&later);
-            assert_eq!(
-                served,
-                expect(parked_order),
-                "{run}: served after the restoring commit"
-            );
-            assert_ne!(
-                served.goal_versions, third.goal_versions,
-                "{run}: the restored goal version shows"
-            );
+            let mut shown = third.goal_versions.clone();
+            for (narrowed, parent) in chain {
+                let stored = scope_of(&rig, narrowed);
+                let raised = stored.goal_version.successor().unwrap();
+                let dropped = Scope {
+                    authority: rig.scope_record(narrowed, parent, &[]).authority,
+                    goal_version: raised,
+                    ..stored.clone()
+                };
+                rig.put(Record::Scope(dropped));
+                let call = || later.kernel.wake_context(task);
+                assert_refused(
+                    observer,
+                    later.records(),
+                    &rig.destination,
+                    denied.clone(),
+                    call,
+                );
+                let restored = Scope {
+                    goal_version: raised.successor().unwrap(),
+                    ..stored
+                };
+                rig.put(Record::Scope(restored));
+                let served = wake(&later);
+                assert_eq!(
+                    served,
+                    expect(parked_order),
+                    "{run}: served after the commit that restores {narrowed:?}"
+                );
+                assert_ne!(
+                    served.goal_versions, shown,
+                    "{run}: the restored goal version shows"
+                );
+                shown = served.goal_versions;
+            }
 
             let absent = TaskId::mint(rig.at(), rig.draw()).unwrap();
             let call = || later.kernel.wake_context(absent);
@@ -1471,6 +1550,43 @@ mod acceptance {
                 Ok(expect(parked_order)),
                 "{run}: served once both scopes grant"
             );
+
+            for moved in [rig.scope, child] {
+                let stored = scope_of(&rig, moved);
+                let revised = Scope {
+                    goal_version: stored.goal_version.successor().unwrap(),
+                    ..stored
+                };
+                let handoff = Handoff::new();
+                let (hand, watch) = (handoff.clone(), rig.worker_store());
+                let revise = peer_put(&rig, Record::Scope(revised));
+                hooked.before_read(move || {
+                    revise();
+                    hand.hand(&watch);
+                });
+                let ran = hooked.ran().before_read;
+                let contended = KernelError::Contended;
+                let call = || waker.wake_context(task);
+                assert_refused_after_hook(
+                    observer,
+                    hooked.records(),
+                    &sharing,
+                    &handoff,
+                    contended,
+                    call,
+                );
+                assert_eq!(
+                    hooked.ran().before_read,
+                    ran + 1,
+                    "{run}: {moved:?} moved after both scope loads"
+                );
+                let served = quiet(&rig, hooked.records(), || waker.wake_context(task));
+                assert_eq!(
+                    served,
+                    Ok(expect(parked_order)),
+                    "{run}: served with the revised goal version of {moved:?}"
+                );
+            }
 
             assert_eq!(rig.kernel.cancel_task(task), Ok(()), "{run}");
             let cancelled = wake(&earlier);
@@ -1549,6 +1665,7 @@ mod acceptance {
             let root = fixture_task(&rig, rig.scope, None);
             let racing = fixture_task(&rig, rig.scope, Some(root));
             let grandchild = fixture_task(&rig, rig.scope, Some(racing));
+            let deepest = fixture_task(&rig, rig.scope, Some(grandchild));
             let wide: Vec<TaskId> = (0..PageLimit::MAX.get())
                 .map(|_| fixture_task(&rig, rig.scope, Some(root)))
                 .collect();
@@ -1618,11 +1735,11 @@ mod acceptance {
                 "{run}: the finished child keeps the finish's row"
             );
             assert_eq!(rig.task(racing).0.state, TaskState::Done, "{run}");
-            for id in wide.iter().chain([&grandchild, &late, &root]) {
+            for id in wide.iter().chain([&grandchild, &deepest, &late, &root]) {
                 assert_eq!(
                     rig.task(*id).0.state,
                     TaskState::Cancelled,
-                    "{run}: {id:?} past the first page of children"
+                    "{run}: {id:?} under the hooked walk's root"
                 );
             }
         }

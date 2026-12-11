@@ -3654,6 +3654,18 @@ granted at once.
 **The kernel forbids unsafe code.** `crates/tod-kernel/src/lib.rs` carries `#![forbid(unsafe_code)]`, as "The
 core forbids unsafe code" promised with the kernel's first code.
 
+**What the probe of the graded cases added.** Planted defects that the five cases let pass led to these choices.
+The tree case gives its `Done` node an `Open` wait through a registration under the finishing lease that a hook
+places inside the finish's commit, the overlap that the specification's decision 6 names as unseen by a finish, so
+no finish is planned over an `Open` wait and the case shows that the walk leaves that wait as it is. Every seed's
+tree gives the node that a killed cancel left `Cancelled` a live child, holds a `Pending` and a parked node below
+the root, and the hooked walk reaches a node three levels down through the child that finishes inside it. The due
+case reaches the matching read's one page, which the ticket listed as not reached: with 63 events of another task
+ahead of it the eligible completion is offered, and with 64 the timeout. The wake case narrows each scope of the
+chain in turn, and moves each scope's row once after both scope loads, which answers `Contended`. The kernel's
+verb test of a cancel at the last token adds a live child at that token under a live root: the call answers
+`OutOfRange` with the root's commit kept and the child and its own child unchanged.
+
 ### Indexed intake, wait registration and refused opens
 
 This entry revises "Two general indexed reads and eight index entries". Intake completes every delivery lookup
