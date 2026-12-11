@@ -99,8 +99,9 @@ fn handed_over(before: &Snapshot, after: &Snapshot, from: &Operation, to: &Opera
 /// I6.c and I6.d check that `before` stores `task` with the caller's `token`. A token mismatch reports
 /// `I6.c, I6.d` alone; with a matching token, a `Cancelled` task reports I6.h. The delivery exemption applies
 /// when exactly one record changes: an operation of `task` that moves from `Dispatched` or `Unknown` to
-/// `Confirmed`, `Failed` or `Unknown`, with every field other than its state and receipt unchanged. The
-/// exemption reads the shape of the put; the snapshots carry the destination's answer only through it.
+/// `Confirmed`, `Failed` or `Unknown`, with a receipt exactly where it is `Confirmed` and every field other
+/// than its state and receipt unchanged. The snapshots carry the destination's answer only through the
+/// operation's later state and receipt, so any receipt value meets the receipt rule for `Confirmed`.
 pub fn i6_c(before: &Snapshot, after: &Snapshot, task: TaskId, token: FencingToken) -> Tally {
     let mut check = Check::new("i6_c");
     let diff = RecordDiff::between(before, after);
@@ -136,6 +137,7 @@ fn answers_a_delivery(
         && matches!(earlier.state, Dispatched | Unknown)
         && matches!(later.state, Confirmed | Failed | Unknown)
         && later.state != earlier.state
+        && later.receipt.is_some() == (later.state == Confirmed)
         && answered == *later
 }
 
@@ -500,6 +502,12 @@ mod tests {
                         answered(&before, 1, MAIL, later),
                         exempt,
                     ));
+                    let mut malformed = before.clone();
+                    malformed.edit_operation(1, MAIL, |operation| {
+                        operation.state = later;
+                        operation.receipt = (later != Confirmed).then(|| receipt(MAIL));
+                    });
+                    differences.push(("its own outcome with the other receipt", malformed, false));
                 }
                 for (name, after, unjudged) in differences {
                     let found = i6_c(&before.snapshot(), &after.snapshot(), task_id(1), token(5));

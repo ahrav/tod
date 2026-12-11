@@ -2489,10 +2489,12 @@ judges the one it is given.
   destination answered and carries no fence, as decided for the reference kernel, so the exemption lifts both
   the token and the cancel half. The exempt operation belongs to the lease's task: an outcome put on another
   task's operation is judged like any other difference. What the destination answered is an outcome, so the
-  exempt commit moves the operation to `Confirmed`, `Failed` or `Unknown` and changes no field but the state
-  and the receipt: the
+  exempt commit moves the operation to `Confirmed`, `Failed` or `Unknown`, holds a receipt exactly where it
+  moves to `Confirmed`, and changes no field but the state and the receipt: the
   reference kernel's outcome commit does exactly that, and a single-record commit that marks a send, rewrites
-  the payload's hash or puts the record again unchanged is judged like any other. The exemption reads the
+  the payload's hash, puts a `Confirmed` outcome with no receipt or a `Failed` or `Unknown` one with a receipt,
+  or puts the record again unchanged is judged like any other. The receipt rule recognizes a possible outcome;
+  it checks no receipt's value against the destination. The exemption reads the
   shape of the put: the snapshots and the lease are its inputs (decision 7), and they carry the destination's
   answer only through that put.
 - `i6_h` judges the commit in which a task enters `Cancelled`, and no change of the holder or the expiry, so a
