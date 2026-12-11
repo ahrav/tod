@@ -429,10 +429,19 @@ mod tests {
         assert_eq!(kernel.completion_of(&wait, Reach::OnePage), Ok(None));
         let found = kernel.completion_of(&wait, Reach::ToEnd);
         let id = EventId::mint(at, 10 + bound).expect("a time inside the 48-bit range");
-        assert_eq!(found.map(|hit| hit.map(|(event, _)| event.id)), Ok(Some(id)));
-        let bound_here = Wait { task: other, ..wait };
+        assert_eq!(
+            found.map(|hit| hit.map(|(event, _)| event.id)),
+            Ok(Some(id))
+        );
+        let bound_here = Wait {
+            task: other,
+            ..wait
+        };
         let first_id = EventId::mint(at, 10).expect("a time inside the 48-bit range");
         let own = kernel.completion_of(&bound_here, Reach::OnePage);
-        assert_eq!(own.map(|hit| hit.map(|(event, _)| event.id)), Ok(Some(first_id)));
+        assert_eq!(
+            own.map(|hit| hit.map(|(event, _)| event.id)),
+            Ok(Some(first_id))
+        );
     }
 }
