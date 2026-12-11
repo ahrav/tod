@@ -4313,8 +4313,7 @@ mod tests {
         OversizedCommitsInTwoParts,
     }
 
-    /// Each `Fault` injects a `RecordStore` contract violation for `conformance_indexed` to detect. The caching
-    /// faults keep indexed answers by query on their own handle and drop them on that handle's commits.
+    /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
     struct Faulty<'a> {
         inner: &'a InMemoryRecordStore,
         fault: Fault,
@@ -4570,8 +4569,7 @@ mod tests {
             puts.contains(key)
         }
 
-        /// `Some(outcome)` carries the commit result for a fault handled by `first_suite_commit`, including a
-        /// `CommitError`.
+        /// `None` indicates that `first_suite_commit` leaves the transaction unhandled.
         fn first_suite_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
             let held = |key: &Key| self.inner.get(key).ok().flatten();
             let (guards, puts) = (&transaction.guards, &transaction.puts);
@@ -4596,8 +4594,9 @@ mod tests {
                 }
                 Fault::FailedCheckAppliesThePuts => {
                     let outcome = commit(guards, puts);
-                    let checked = guards.iter().any(|guard| matches!(guard, Guard::Check(..)));
-                    if checked && matches!(outcome, Err(CommitError::Conflict(_))) {
+                    let check = |key: &Key, guard: &Guard| matches!(guard, Guard::Check(held, _) if held == key);
+                    let checked = |key: &Key| guards.iter().any(|guard| check(key, guard));
+                    if matches!(&outcome, Err(CommitError::Conflict(key)) if checked(key)) {
                         let _ = commit(&[], puts);
                     }
                     Some(outcome)
@@ -5133,6 +5132,8 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "a scan of SourceCursor returns each key once, in key order")]
+    // Rules that call `scan` share this panic text. Only the scan rule uses cursors whose byte order differs from
+    // their case-insensitive order.
     fn the_first_suite_catches_a_cursor_scan_that_ignores_case() {
         run_first_faulty(Fault::CursorScanIgnoresCase);
     }
