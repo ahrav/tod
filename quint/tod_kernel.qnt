@@ -385,22 +385,22 @@ module main {
 import tod_kernel.*
 
 // Directed run 1, the takeover behind oneRow: w1 claims and requests the effect, the lease expires, w2 claims.
-// w1's next fenced verb is then refused and changes no row.
+// w1's next fenced verb is then refused and changes no row, and w2's first mark logs its fence and its admission.
 run takeoverKeepsOneRowTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1"))
   .then(expire)
   .then(claimRead("w2")).then(claimCommit("w2"))
   .expect(wOneRowStrict)
   .then(staleCommit("w1"))
-  .expect(verdict == "Fenced" and me("w1").held == 0 and wait == "Absent" and ops == Map(opId(LOGICAL_ACTION, "w1") -> { state: "Intended", version: 1 }) and task == { state: "Running", holder: "w2", token: 2, expired: false, ver: 2 })
+  .expect(verdict == "Fenced" and hist.refused and me("w1").held == 0 and wait == "Absent" and ops == Map(opId(LOGICAL_ACTION, "w1") -> { state: "Intended", version: 1 }) and task == { state: "Running", holder: "w2", token: 2, expired: false, ver: 2 }).then(mark("w2")).expect(hist.fenced == Set((1, 1), (2, 2)) and hist.admits == Set("Intended"))
 
 // Directed run 2, the settle race: both workers read the Open wait at one version with different picks, w1
 // commits its pick and w2's commit ends in a version conflict that changes neither row. The checker's trace
-// for wSettleRace reads one pick for both workers, so this run shows the sheet's schedule.
+// for wSettleRace reads one pick for both workers in some of its runs, so this run shows the sheet's schedule.
 run settleRaceTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", false))
   .then(settleRead("w1", "Completed")).then(settleRead("w2", "TimedOut"))
-  .expect(me("w1").p.pick == "Completed" and me("w2").p.pick == "TimedOut" and me("w1").p.waitV == 1 and me("w2").p.waitV == 1 and me("w1").p.taskV == me("w2").p.taskV)
+  .expect(me("w1").p.pick == "Completed" and me("w2").p.pick == "TimedOut" and me("w1").p.waitV == 1 and me("w2").p.waitV == 1 and me("w1").p.taskV == me("w2").p.taskV and hist.fenced == Set((1, 1)))
   .then(settleCommit("w1"))
   .expect(verdict == "Ok" and wFirstCompleted and waitV == 2 and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 2 })
   .then(settleCommit("w2"))
@@ -467,7 +467,7 @@ run takeoverAfterKillTest = init
 // park between w2's settle read and its commit; w2's settle read again then wakes the parked task.
 run taskVersionConflictsTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(expire).then(claimRead("w2")).then(renew("w1")).then(claimCommit("w2"))
-  .expect(verdict == "ClaimConflict" and me("w2").held == 0 and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 1 })
+  .expect(verdict == "ClaimConflict" and me("w2").held == 0 and hist.fenced == Set((1, 1)) and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 1 })
   .then(registerWait("w1", false)).then(settleRead("w2", "Completed")).then(park("w1")).then(settleCommit("w2"))
   .expect(verdict == "SettleConflict" and wait == "Open" and waitV == 1 and task.state == "Waiting")
   .then(settleRead("w2", "Completed")).then(settleCommit("w2"))
@@ -481,4 +481,15 @@ run cancelThenLateReceiptTest = init
   .expect(verdict == "Fenced" and task.token == 2 and task.state == "Cancelled" and rowOf("w1") == { state: "Unknown", version: 3 })
   .then(recordReceipt(opId(LOGICAL_ACTION, "w1")))
   .expect(wLateReceipt and verdict == "Ok" and rowOf("w1") == { state: "Confirmed", version: 4 })
+
+// Steps the sheets disable, each tried where its other guards hold: `.fail()` ends a run, so each has its own,
+// named by the step and the guard that stops it. The last two runs read the fence history at a token's first put.
+run requestAtLookupHitTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(expire).then(claimRead("w2")).then(claimCommit("w2")).expect(wOneRowStrict).then(requestEffect("w2").fail())
+run claimCommitNeedsReadTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(claimCommit("w2").fail())
+run settleCommitNeedsReadTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", false)).then(settleRead("w1", "Completed")).then(settleCommit("w1")).then(settleCommit("w2").fail())
+run secondKillTest = init.then(kill("w1")).then(kill("w2").fail())
+run confirmNeedsWriteTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(mark("w1")).then(send("w1", "dropped")).then(reconcile(opId(LOGICAL_ACTION, "w1")).fail())
+run refusalBesideWriteTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(mark("w1")).then(expire).then(claimRead("w2")).then(claimCommit("w2")).then(mark("w2")).then(send("w1", "delivered")).then(send("w2", "refused").fail())
+run earlyRegistrationAndFinishLogFenceTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", true)).expect(wFirstCompleted and waitV == 1 and hist.fenced == Set((1, 1))).then(expire).then(claimRead("w2")).then(claimCommit("w2")).then(finish("w2")).expect(task.state == "Done" and hist.fenced == Set((1, 1), (2, 2)))
+run parkLogsFenceTest = init.then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", false)).then(expire).then(claimRead("w2")).then(claimCommit("w2")).then(park("w2")).expect(task.state == "Waiting" and hist.fenced == Set((1, 1), (2, 2)))
 }
