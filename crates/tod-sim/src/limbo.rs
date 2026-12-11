@@ -859,15 +859,19 @@ mod tests {
             })
             .collect();
         let fired = if mode == Mode::Outage { 3 } else { 1 };
+        let flying = faulty.latest();
         let counts = faulty.faults();
-        assert_eq!(
-            (counts.aimed[&to()].1, counts.deliveries.len()),
-            (fired, 3),
-            "{mode:?}"
-        );
-        let recorded: Vec<_> = counts.calls.iter().map(|call| call.answer).collect();
-        let answered: Vec<_> = answers.iter().map(|&(kind, ..)| kind).collect();
-        assert_eq!(recorded, answered, "the record of each answer in {mode:?}");
+        let sizes = (counts.deliveries.len(), counts.calls.len());
+        assert_eq!((counts.aimed[&to()].1, sizes), (fired, (3, 3)), "{mode:?}");
+        let mut before = (0, 0);
+        for (n, (call, &(answer, held, sent))) in counts.calls.iter().zip(&answers).enumerate() {
+            let landing = if n == 0 { flying } else { None };
+            let deltas = (held - before.0, sent - before.1);
+            let seen = (call.answer, (call.written, call.reached), call.landing);
+            assert_eq!(call.to, to(), "call {n} in {mode:?}");
+            assert_eq!(seen, (answer, deltas, landing), "call {n} in {mode:?}");
+            before = (held, sent);
+        }
         drop(counts);
         (faulty, answers)
     }
