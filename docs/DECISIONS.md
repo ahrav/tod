@@ -947,6 +947,200 @@ the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a 
 
 ## Invariant tests
 
+### One sealed file tests against the contract alone
+
+`crates/tod-core/tests/invariants.rs` holds every invariant case, each named under `invariant::i1::` to
+`invariant::i6::`, and it is the one file of the workspace that matches `crates/*/tests/invariants*.rs` or
+`tests/invariants*.rs`. The campaign seals its digest, and the next milestone needs it to pass as sealed, so it
+states the contract and nothing beyond it. It names a closed list: `InMemoryPorts` and its controls, `Kernel` and
+its verbs, the record store's `Key`, `Record`, `RecordKind`, `Transaction` and `Expect`, the constructors of the
+records that no verb creates (scopes, source cursors, subjects, claims, notes, delegated tasks and arrivals, as
+decision 3 lists them), the `Authority` builders, the request and outcome types, the four bound constants and six
+refusals of `KernelError`. It builds no event, wait or operation; the cases of I1, I2 and I6 take their tasks from
+`intake` and `bind`. It writes no struct literal of a workspace type, reads no `.0`,
+matches no `#[non_exhaustive]` enum and reads the other enums by `==`, `matches!` or a partial match, so a field,
+a variant or a port method added later leaves it compiling.
+
+Every assertion on stored state reads through an observer store handle that the run leaves alive, the
+destination's `writes`, `sends` and `lookup`, the intake's `acked` and `delivered_through`, and the blob store's
+`get`; expected values are written in the file. Each verb result is asserted where the call is made, through one
+helper, `Call`, whose message names the case, the seed, the run and the call, and a refusal is asserted by its
+exact variant, so `NotBuilt` meets no assertion and every case fails at its first verb call at M0. Two results
+stand unasserted: those of the killable worker in a kill run, which stops at its first error, and that of the
+dispatch that first meets an unknown outcome, whose stored `Unknown` the observer asserts instead, since decision
+8 leaves that call's return value to the reference kernel. The calls of `intake` in the I1 cursor case, the
+killable worker's outside a kill run and the successor's, are each judged against what the call consumed from the
+stored position, read through `delivered_through`: one stored event for each delivery key the call consumed that
+no event held at the call, and every other delivery it consumed counted as a duplicate, a repeat inside the same
+chunk included, as the entry on the verbs' types defines `duplicates`. The fixture's other `intake` calls are
+asserted to succeed and to end by the loop rule.
+
+`tod-core` takes `tod-kernel` as a dev-dependency, a dev-dependency cycle that cargo permits, and only files
+under `crates/tod-core/tests/` name `tod_kernel`.
+
+### The seed and the kill sweep
+
+`TOD_SEED` is a decimal unsigned 64-bit value, 0 when unset; a set value that does not parse fails every case.
+Each case draws its whole schedule, before its first run, from SplitMix64 started at the seed XOR the FNV-1a hash
+of a label written in the case, with wrapping arithmetic, so a failure replays from the seed and the case name
+alone and a case gives the same result under any filter. No schedule decision reads the entropy port, a minted id
+or a clock. Each run builds fresh in-memory ports from the seed; fixture writes and setup verbs go through the
+first handle and a kernel over it, which the run keeps alive.
+
+A kill case runs once clean to count the commits `n` of its killable worker, then once for each kill point `k` in
+`0..n`, for every seed: the seed varies the workload and leaves the kill points whole. The clean run asserts every
+verb result, its end state and at least as many commits as writing verb calls. In a kill run the killable
+worker's store handle refuses every commit after its first `k`; the worker stops at its first error, its results
+stand unasserted, and the sweep asserts that the kill refused a commit. The case then chooses its branch from
+what the observer reads and starts a fresh kernel. The handled-mark and two-workers cases keep the wait
+correlation ids they planned in the fixture, so recovery of those ids from the store stays outside them. A kill
+run's end state is compared by fixture keys with values written in the file. Every takeover goes through one
+helper: where the task has a holder, the store's clock moves to at least one millisecond past the stored expiry,
+and the successor claims.
+The sweep covers every commit boundary the store's kill models, and choosing the branch by observation keeps the
+file independent of how many commits a kernel makes.
+
+### What the cases check beyond decision 11's rows
+
+The two review rounds of the file's first draft named checks a wrong kernel could slip past. Most of the checks
+added restate a rule of decision 8 directly; the bullets below record the ones that needed a reading of the
+specification, and none asks more of a kernel than decision 8 does.
+
+- `cursor_after_durable_intake` draws 3 to 8 deliveries with the repeats counted, keeps one repeat inside the
+  first read at a drawn distance from its original and one across reads, both with changed bytes. Each event keeps
+  the first push's bytes, since dedupe is by delivery. Deliveries 0 and 1 carry equal bytes, so on a schedule of
+  four or more deliveries, which pushes both, an intake that dedupes by payload drops one. At each cut the stored
+  and acknowledged positions are ones the intake issued for their prefixes, the acknowledgement covers no more than
+  the stored position, the events are exactly those of the deliveries the stored position covers, and each
+  event is pending and its blob holds its first pushed bytes, so an intake that commits its events and its cursor
+  apart fails. The cuts fall between record commits, so the blob's state at the moment the source takes an
+  acknowledgement stays outside them.
+- Every takeover asserts that the grant raises the stored token and that the task stores the lease, and bounds
+  the new expiry by the store's time at the claim, read through the observer, and the lease term. I6's statement
+  says each grant raises the token. Decision 6 has a claim commit one put on the task, so every takeover also
+  asserts that each other record and its version, and each destination's sends and writes, read just before the
+  claim, stand unchanged after it. Every observer read of a task asserts that its two lease fields are both set
+  or both empty, decision 3's rule, without saying which a park or a finish leaves.
+- In `kill_around_accept_never_duplicates` the clean run's successor finds `Confirmed` and expects decision 8's
+  behavior on a confirmed operation: `dispatch` returns `Confirmed` and writes nothing. Every successor repeats
+  its request in a third wording and expects the same id, because one action keeps one id in every row. The
+  observer reads the operation after each `dispatch` and `reconcile`, and a `dispatch` on an `Unknown` or
+  `Confirmed` operation leaves every record and version unchanged, as does a `reconcile` on an operation already
+  in the state it returns. A successor's request sends nothing and leaves an operation `Intended` in its wording,
+  or, once marked, as it was. The reconcile-first script reconciles before the
+  takeover, from a worker that holds no lease, since `reconcile` is unfenced. The destination's send history
+  records deliveries, and a lookup on a confirmed retry leaves that history unchanged.
+- `stale_fence_refused` has the new holder commit a step, register a wait, request an effect and dispatch it
+  with the store's clock past that holder's own expiry and no later claim. Decision 8 says `LeaseLost` comes from
+  the store's `Fenced` result alone, so a kernel that refuses a current token on time fails, and an expired
+  holder that no claim replaced still commits. The stale lease is also sent through the current holder's kernel
+  handle for each fenced verb, so a kernel that judges the fence by the worker's identity fails. Both handles
+  call after the takeover has committed, so the case checks refusals made in sequence; a takeover that lands
+  between a kernel's token read and its fenced commit stands outside the case.
+- The kill-cut checks of `handled_mark_shares_transaction` and `two_workers_kill_one_other_finishes` find a
+  step's continuation by its fixture key, the wait's correlation id or the step's destination, whatever task the
+  stored row names, and assert that the row names the step's task. A row under another task fails at the cut
+  rather than reading as absent. Each cut also reads every stored operation before it judges a step: each stands
+  at the destination of an effect step and names that step's task, and each such destination holds at most one,
+  so a row stored at another destination, or a second row at one, fails at the cut. At the two-workers cut the
+  operation of each handled effect step names the hash of that step's own bytes, so a row that holds another
+  step's bytes fails at the cut even where a later commit puts the right hash back.
+- In the one-task cases of I2, `kill_around_accept_never_duplicates` and `late_receipt_settles_after_cancel`,
+  each read of the operations takes every stored operation and asserts first that each names the case's one task,
+  so a row under another task fails where it is read rather than reading as absent. At each kill cut of
+  `kill_around_accept_never_duplicates` the first attempt's one operation names the first destination, the case's
+  compartment and the hash of the first wording, before any successor runs.
+- Every cut of the Dispatched sweep of `late_receipt_settles_after_cancel` is judged before the case picks its
+  branch: every stored operation names the task, which holds at most one operation at each of the two requested
+  destinations and none elsewhere; an absent or `Intended` first operation has no write; a `Dispatched` or
+  `Confirmed` one has at most one write, under its id and in the first wording, and the receipt its state calls
+  for; `Unknown` and `Failed` fail; and a second operation is `Intended` with no receipt. Each operation present
+  names the case's compartment and the hash of the wording requested at its destination, and a second operation
+  stands only beside the first, so an intent stored at the wrong destination or in the wrong wording fails at
+  the cut even where a later commit corrects it.
+- After the completions' intake and after each settlement and dispatch of the two-workers case, each effect
+  step's destination holds exactly the sends of that step's own dispatch, so a verb that delivers another step's
+  operation early fails at the verb that sent it.
+
+### Operations are compared whole at every observation point
+
+This entry extends three bullets of "What the cases check beyond decision 11's rows": the kill-cut checks of
+`handled_mark_shares_transaction` and `two_workers_kill_one_other_finishes`, the one-task cases of I2 with the
+first-attempt read of `kill_around_accept_never_duplicates`, and the cuts of the Dispatched sweep of
+`late_receipt_settles_after_cancel`, together with the kill runs of "The seed and the kill sweep". Each of those
+bullets judged a stored operation by its destination, its task, its compartment or its hash, one field at a
+time, so each review round found one more kernel that stores a wrong row and corrects it in a later commit.
+One rule replaces the series for operations.
+
+At each observation point, every stored operation that the case can see is compared, field by field, with what
+the case already knows of it, and the set of stored operations is exactly the expected set. The fields are the
+id, the task, the scope and the compartment, the destination, the payload hash of the wording requested there,
+and the state and receipt where the case's script fixes them at that point. The id is the one a verb returned
+for that request, or the one the observer first read for that task and destination in the same run; it is
+never derived and never chosen by the kill index.
+
+- The fixture holds the expected operations of the run, one for each task and destination that the case
+  declares before its first request or step. The observer's reads of operations (`rows` of the operation kind
+  and `row` of an operation key, so `operations`, `operations_of`, `operation_at`, `continued`,
+  `operations_placed`, `stands` and the snapshots) judge every stored operation against them. A row matches the
+  expected operation that holds its id, or the one of its task and destination that holds no id yet, which
+  records the row's id at that first sight. A row that matches none, a second row for one expected operation, a
+  field that differs, and the absence of a row seen earlier each fail at that read. Operation rows are never
+  deleted, so a row seen once stands at every later read.
+- After each `request_effect` of the I2 and I6 cases (`first_attempt`, the successor's requests in `succeed`,
+  the requests and the repeat of `distinct_actions_keep_distinct_ids`, and both holders' requests in
+  `stale_fence_refused`), the returned id is compared with the one held for that task and destination, and the
+  store is judged at once. A new or `Intended` row takes the wording's hash and stands `Intended`; a marked row
+  keeps its hash and state. The killable worker's request is judged where it returns `Ok`, since the call has
+  then committed.
+- After each `commit_step` whose effect the handled-mark and two-workers cases request, the row of that step
+  stands from then on and the store is judged at once.
+- The script fixes the state after each asserted `dispatch`, `reconcile` and `record_receipt`, at each
+  `stands`, and where a case reads the state it chose its branch by. A dispatch of the killable worker, or one
+  that meets a fault, leaves the state open until the observer reads it.
+- `handled_mark_shares_transaction` asserts, at the bind, at the cut and during and after recovery, that every
+  event it reads names first the fixture finding of its delivery key, and that the stored events are exactly
+  one for each pushed delivery key, with no further row. These two checks are the ones that left the case when
+  it moved from subjects to fixture delivery keys, restored.
+
+The rule covers operations only. Waits, events and tasks keep the checks the bullets above name, with the two
+event checks of the handled-mark case as the one addition. A verb that writes a wrong row and corrects it before
+it returns is observed only at a kill cut between its two commits: the kill sweeps reach that cut for each verb
+of the killable worker, and every other verb call is observed after it returns.
+
+### An expected operation is taken only after its call starts, and an Intended one holds no send
+
+This entry extends "Operations are compared whole at every observation point" with two rules.
+
+- The first sight of a row by its task and destination counts only once the call that may create it has
+  started. A case marks each declared operation with `Fixture::starts` immediately before the `request_effect`
+  or the effect-bearing `commit_step` that may create it, so at a kill cut the row of the call that was cut may
+  stand or be absent. Before that mark a row of that task and destination matches no expected operation and
+  fails at the read that sees it. A kernel that stores a later request's row ahead of that request (for
+  `distinct_actions_keep_distinct_ids`, the first finding's intent at the second destination stored with its
+  intent at the first) is rejected at the read right after the request that stored it. `requested` and
+  `stepped` fail where a case forgets the mark. `starts` judges the stored operations before it sets the mark,
+  and each judged read clears the mark of an expected operation whose id is still unknown and whose row is
+  absent, so a row that an earlier verb or another event's replayed step stores ahead of the call fails at the
+  next read, and a retried call is marked again by its own `starts`.
+- Where the script fixes an operation as `Intended`, its destination records no send and holds no write under
+  its id. Only `dispatch` sends, and it commits the `Dispatched` mark before any destination call, so an
+  `Intended` row beside a send under its id shows a delivery ahead of the mark, which a later `dispatch` that
+  confirms by lookup would hide. The check reads the destination's send history as well as its writes,
+  because a dropped request leaves a send with no write. It reads only the operation's own id, so another
+  operation dispatched at the same destination passes. `stands` and the judge of every read share this check
+  and the receipt check in `Fixture::holds_receipt_of`.
+
+### A new gate starts in observe mode
+
+`.config/nextest.toml` sets `default-filter = 'not binary_id(=tod-core::invariants)'` under `[profile.default]`,
+so `cargo nextest run --workspace` reports the `invariants` test binary as skipped ("1 binary skipped via
+profile.default.default-filter") and the local gate passes at M0. `cargo test -p tod-core` builds and runs every
+case, and the campaign's grader reads them that way; `cargo nextest run --workspace --ignore-default-filter` runs
+them under nextest on demand. A new gate starts in observe mode and enforces later: the reference kernel's change removes the line, and
+from then on the default run enforces the cases. The setting needs cargo-nextest 0.9.77 or later; the build host
+runs 0.9.152.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
