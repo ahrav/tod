@@ -317,6 +317,7 @@ fn child(role: &str, seed: u64) {
         panic!("a commit child's role names one of the case's stores and a number: {role}");
     };
     let dir = harness::child_dir().join(dir);
+    harness::plain_store_files(&dir);
     let record = Mint::new(seed).subject(number.parse().expect("a record number"));
     let store = SqliteStore::open(&dir, clock()).expect("the child opens the store");
     let landed = store.commit(Transaction::new().put(record, Expect::Absent));

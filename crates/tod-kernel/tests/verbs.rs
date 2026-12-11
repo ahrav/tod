@@ -9,8 +9,8 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
-    DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind,
-    RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
+    CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
+    PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -2077,8 +2077,15 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
     assert_eq!(rig.row(&Key::Operation(operation)), confirmed);
 }
 
-/// `settled_comment` expects `state` to be `Unknown`, `Confirmed`, or `Failed`.
+/// An operation of a leased task settled at `state`, which is `Unknown`, `Confirmed` or `Failed`.
 fn settled_comment(rig: &Rig, state: OperationState) -> (Lease, OperationId) {
+    assert!(
+        matches!(
+            state,
+            OperationState::Unknown | OperationState::Confirmed | OperationState::Failed
+        ),
+        "settled_comment builds no {state:?} operation"
+    );
     let lease = rig.leased_task("start");
     let effect = EffectRequest::new(
         EffectKind::new("comment").unwrap(),
@@ -2104,36 +2111,138 @@ fn settled_comment(rig: &Rig, state: OperationState) -> (Lease, OperationId) {
     (lease, operation)
 }
 
+/// The stored rows of `task` and `operation`, read through a handle of its own.
+fn rows_of(rig: &Rig, task: TaskId, operation: OperationId) -> (Versioned, Versioned) {
+    (
+        rig.row(&Key::Task(task)),
+        rig.row(&Key::Operation(operation)),
+    )
+}
+
+/// A read of the stored rows of a task and an operation through a handle of its own, for a peer's hook.
+fn observer(
+    rig: &Rig,
+) -> impl FnOnce(TaskId, OperationId) -> (Versioned, Versioned) + Send + 'static {
+    let store = rig.ports.record_store().worker();
+    move |task, operation| {
+        let row = |key: Key| store.get(&key).unwrap().expect("a stored record");
+        (row(Key::Task(task)), row(Key::Operation(operation)))
+    }
+}
+
+/// Queues `act` on `store` right after the first task read, or right ahead of the operation read, so that in
+/// the second place a recheck of the task put ahead of the operation read misses it. `act` returns the rows
+/// the peer left, which the returned cell holds once it ran.
+fn between_the_reads(
+    store: &Hooked,
+    (task, operation): (TaskId, OperationId),
+    ahead_of_operation: bool,
+    act: impl FnOnce() -> (Versioned, Versioned) + Send + 'static,
+) -> Arc<Mutex<Option<(Versioned, Versioned)>>> {
+    let left = Arc::new(Mutex::new(None));
+    let cell = left.clone();
+    let hook = move || *locked(&cell) = Some(act());
+    if ahead_of_operation {
+        store.before_get(Key::Operation(operation), hook);
+    } else {
+        store.after_get(Key::Task(task), hook);
+    }
+    left
+}
+
+/// The settled states of an operation before and after a peer's act between the two reads of `dispatch`.
+const RACES: [(OperationState, OperationState); 3] = [
+    (OperationState::Unknown, OperationState::Unknown),
+    (OperationState::Unknown, OperationState::Confirmed),
+    (OperationState::Failed, OperationState::Failed),
+];
+
 #[test]
 fn a_state_only_answer_reads_the_task_again_after_a_cancel_between_its_reads() {
-    // The peer acts between the second dispatch's task read and its operation read.
-    let cases = [
-        (OperationState::Unknown, OperationState::Unknown),
-        (OperationState::Unknown, OperationState::Confirmed),
-        (OperationState::Failed, OperationState::Failed),
-    ];
-    for (before, after) in cases {
+    for ((before, after), ahead_of_operation) in RACES
+        .into_iter()
+        .flat_map(|race| [(race, false), (race, true)])
+    {
+        let case =
+            format!("{before:?} then {after:?}, ahead of the operation read: {ahead_of_operation}");
         let rig = Rig::new();
         let (lease, operation) = settled_comment(&rig, before);
         let store = Hooked::over(rig.worker_store());
         let kernel = kernel_on(&rig, store.clone());
-        let peer = rig.other_worker();
-        let task = lease.task;
-        store.after_get(Key::Task(task), move || {
+        let (peer, observer, task) = (rig.other_worker(), observer(&rig), lease.task);
+        let left = between_the_reads(&store, (task, operation), ahead_of_operation, move || {
             assert_eq!(peer.cancel_task(task), Ok(()));
             if after == OperationState::Confirmed {
                 assert_eq!(peer.reconcile(operation), Ok(after));
             }
+            observer(task, operation)
         });
+        store.before_commit(|| panic!("a refused dispatch commits nothing"));
         let sends = rig.ports.destination().sends(&tracker());
         assert_eq!(
             kernel.dispatch(&lease, operation),
             Err(KernelError::TaskCancelled),
-            "{before:?} then {after:?}"
+            "{case}"
         );
-        assert_eq!(rig.task(task).0.state, TaskState::Cancelled);
-        assert_eq!(rig.operation(operation).state, after);
-        assert_eq!(rig.ports.destination().sends(&tracker()), sends);
+        let left = locked(&left)
+            .clone()
+            .expect("the peer acted between the reads");
+        assert_eq!(
+            rows_of(&rig, task, operation),
+            left,
+            "the refusal wrote nothing: {case}"
+        );
+        assert_eq!(rig.task(task).0.state, TaskState::Cancelled, "{case}");
+        assert_eq!(rig.operation(operation).state, after, "{case}");
+        assert_eq!(rig.ports.destination().sends(&tracker()), sends, "{case}");
+    }
+}
+
+#[test]
+fn a_state_only_answer_reads_the_task_again_after_a_takeover_between_its_reads() {
+    for ((before, after), ahead_of_operation) in RACES
+        .into_iter()
+        .flat_map(|race| [(race, false), (race, true)])
+    {
+        let case =
+            format!("{before:?} then {after:?}, ahead of the operation read: {ahead_of_operation}");
+        let rig = Rig::new();
+        let (lease, operation) = settled_comment(&rig, before);
+        let store = Hooked::over(rig.worker_store());
+        let kernel = kernel_on(&rig, store.clone());
+        let (successor, observer, task) = (rig.other_worker(), observer(&rig), lease.task);
+        let (clock, expiry) = (rig.ports.record_store().worker(), lease.expires_at);
+        let left = between_the_reads(&store, (task, operation), ahead_of_operation, move || {
+            clock.set(Timestamp::from_millis(expiry.as_millis() + 1));
+            assert!(successor.claim(task).is_ok(), "the successor's claim");
+            if after == OperationState::Confirmed {
+                assert_eq!(successor.reconcile(operation), Ok(after));
+            }
+            observer(task, operation)
+        });
+        let sends = rig.ports.destination().sends(&tracker());
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Err(KernelError::LeaseLost),
+            "{case}"
+        );
+        // The refusal's bare fence commits nothing, so the rows stand as the successor left them.
+        let left = locked(&left)
+            .clone()
+            .expect("the successor acted between the reads");
+        assert_eq!(
+            rows_of(&rig, task, operation),
+            left,
+            "the refusal wrote nothing: {case}"
+        );
+        let (held, _) = rig.task(task);
+        assert_eq!(held.state, TaskState::Running, "{case}");
+        assert!(
+            held.fencing_token.get() > lease.token.get(),
+            "the token is raised: {case}"
+        );
+        assert_eq!(rig.operation(operation).state, after, "{case}");
+        assert_eq!(rig.ports.destination().sends(&tracker()), sends, "{case}");
     }
 }
 
@@ -2175,9 +2284,23 @@ fn a_state_only_answer_with_its_task_unchanged_returns_the_state_and_writes_noth
         );
         let after = rows(&rig);
         assert_eq!(after.1, before.1, "the operation's row and version stand");
-        if !touched {
-            assert_eq!(after.0, before.0, "the task's row and version stand");
-        }
+        assert_eq!(
+            after.0.record(),
+            before.0.record(),
+            "the task's record stands"
+        );
+        let put = u64::from(touched);
+        assert_eq!(
+            after.0.version(),
+            before.0.version() + put,
+            "the peer's put landed once, touched: {touched}"
+        );
+        // Each plan reads the operation once, so a second read shows that the touched dispatch planned again.
+        assert_eq!(
+            store.reads(&Key::Operation(operation)),
+            1 + usize::from(touched),
+            "{state:?}, touched: {touched}"
+        );
         assert_eq!(rig.ports.destination().sends(&tracker()), sends);
     }
 }
@@ -2430,6 +2553,18 @@ fn a_step_keeps_the_last_wording_of_each_action_and_no_superseded_payload() {
         .scan(RecordKind::Operation)
         .unwrap();
     assert_eq!(stored.len(), 2, "one intent for each action");
+    let intent = OperationId::derive(
+        CompartmentId::of(rig.scope),
+        lease.task,
+        Serves::Goal,
+        &EffectKind::new("comment").unwrap(),
+        &tracker(),
+    );
+    assert_eq!(
+        rig.operation(intent).payload_hash,
+        ContentHash::of(&last),
+        "the step stores the last wording"
+    );
     let blobs = rig.ports.ports().blob_store;
     let compartment = CompartmentId::of(rig.scope);
     assert_eq!(blobs.get(compartment, &ContentHash::of(&first)), Ok(None));
@@ -2535,9 +2670,15 @@ fn reads_that_keep_changing_under_a_read_or_a_health_check_end_in_contended() {
     }
     let before = rig.ports.record_store().commits();
     let own = store.records().commits();
+    let attempts = store.commit_attempts();
     assert_eq!(
         kernel.intake_health(&rig.source),
         Err(KernelError::Contended)
+    );
+    assert_eq!(
+        store.commit_attempts(),
+        attempts,
+        "health itself commits nothing, applied or refused"
     );
     assert_eq!(
         rig.ports.record_store().commits(),
@@ -3707,4 +3848,441 @@ fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle()
         "the rig's handle made none"
     );
     assert_eq!(rig.destination.log().len(), 1, "one shared log");
+}
+
+/// A store handle over the rig's records that shows the rows of one key `offset` store versions above the
+/// stored ones, so a test puts an operation near the largest version. A put on that key under
+/// `Version(u64::MAX)` conflicts, as the store's contract has it for every key.
+struct Shifted {
+    inner: tod_core::ports::record_store::InMemoryRecordStore,
+    key: Key,
+    offset: u64,
+}
+
+impl Shifted {
+    /// A handle that shows `key`, which stands at its stored version now, at `version`.
+    fn at(rig: &Rig, key: Key, version: u64) -> Arc<Self> {
+        let stored = rig.row(&key).version();
+        Arc::new(Self {
+            inner: rig.ports.record_store().worker(),
+            key,
+            offset: version - stored,
+        })
+    }
+
+    /// The version this handle shows for its key.
+    fn version(&self) -> u64 {
+        self.get(&self.key).unwrap().unwrap().version()
+    }
+
+    fn shown(&self, row: Versioned) -> Versioned {
+        if row.record().key() != self.key {
+            return row;
+        }
+        let version = row.version() + self.offset;
+        Versioned::new(row.into_record(), version)
+    }
+
+    /// The stored expectation for a shown one. `u64::MAX` is a version no stored row of the inner handle
+    /// holds, so a put under it, and a check below the offset, conflict there.
+    fn stored(&self, key: &Key, expect: Expect, put: bool) -> Expect {
+        match expect {
+            Expect::Version(version) if *key == self.key => {
+                let below = version.checked_sub(self.offset);
+                Expect::Version(
+                    below
+                        .filter(|_| !put || version < u64::MAX)
+                        .unwrap_or(u64::MAX),
+                )
+            }
+            expect => expect,
+        }
+    }
+}
+
+impl RecordStore for Shifted {
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        Ok(self.inner.get(key)?.map(|row| self.shown(row)))
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        let rows = self.inner.scan(kind)?;
+        Ok(rows.into_iter().map(|row| self.shown(row)).collect())
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let mut stored = Transaction::new();
+        for guard in transaction.guards() {
+            stored = match guard {
+                Guard::Check(key, expect) => {
+                    stored.check(key.clone(), self.stored(key, *expect, false))
+                }
+                Guard::Fence(task, token) => stored.fence(*task, *token),
+            };
+        }
+        for put in transaction.puts() {
+            let expect = self.stored(&put.key(), put.expect(), true);
+            stored = stored.put(put.record().clone(), expect);
+        }
+        self.inner.commit(stored)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_due(index, through, after, limit)
+    }
+}
+
+/// A kernel over `rig`'s records that shows `operation` at `version`, with a destination that logs each call.
+fn near_the_top(
+    rig: &Rig,
+    operation: OperationId,
+    version: u64,
+) -> (Arc<Shifted>, Arc<Scripted>, Kernel) {
+    let store = Shifted::at(rig, Key::Operation(operation), version);
+    let destination = Scripted::over(rig, vec![]);
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.record_store = store.clone();
+    ports.destination = destination.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    (store, destination, kernel)
+}
+
+/// An `Intended` comment of a task leased by the rig's kernel.
+fn intended_comment(rig: &Rig) -> (Lease, OperationId) {
+    let lease = rig.leased_task("start");
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    (lease, operation)
+}
+
+/// The calls of `destination` by kind, `deliver` or `lookup`.
+fn calls_of(destination: &Scripted) -> Vec<&'static str> {
+    destination
+        .calls()
+        .into_iter()
+        .map(|(call, _, _)| call)
+        .collect()
+}
+
+#[test]
+fn a_send_mark_takes_three_store_versions_so_an_unknown_outcome_still_settles() {
+    // A first send `Intended` and a send again `Dispatched` after an unreached destination, each at three below
+    // the largest version: the mark, a lost response's `Unknown` and the settlement take the three.
+    for (again, by_lookup) in [(false, false), (false, true), (true, false), (true, true)] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        if again {
+            let unreached =
+                kernel_with(&rig, Scripted::over(&rig, vec![PortErrorKind::Unavailable]));
+            assert_eq!(
+                unreached.dispatch(&lease, operation),
+                Err(KernelError::Unavailable)
+            );
+        }
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 3);
+        rig.ports.destination().lose_next_response();
+        let case = format!("send again: {again}, by lookup: {by_lookup}");
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Ok(OperationState::Unknown),
+            "{case}"
+        );
+        assert_eq!(store.version(), u64::MAX - 1, "{case}");
+        let want = if again {
+            vec!["lookup", "deliver"]
+        } else {
+            vec!["deliver"]
+        };
+        assert_eq!(calls_of(&destination), want, "{case}");
+        let receipt = rig.ports.destination().writes(&tracker())[0]
+            .receipt()
+            .clone();
+        let settled = if by_lookup {
+            kernel.reconcile(operation)
+        } else {
+            kernel.record_receipt(operation, receipt.clone())
+        };
+        assert_eq!(settled, Ok(OperationState::Confirmed), "{case}");
+        assert_eq!(store.version(), u64::MAX, "{case}");
+        assert_eq!(
+            rig.operation(operation).receipt,
+            Some(receipt.clone()),
+            "{case}"
+        );
+        // A repeated receipt at the largest version changes nothing.
+        let confirmed = rig.row(&Key::Operation(operation));
+        let repeated = kernel.record_receipt(operation, receipt);
+        assert_eq!(repeated, Ok(OperationState::Confirmed), "{case}");
+        assert_eq!(rig.row(&Key::Operation(operation)), confirmed, "{case}");
+        assert_eq!(
+            rig.ports.destination().sends(&tracker()),
+            vec![operation],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_send_mark_with_two_store_versions_left_is_refused_before_any_send() {
+    for again in [false, true] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        if again {
+            let unreached =
+                kernel_with(&rig, Scripted::over(&rig, vec![PortErrorKind::Unavailable]));
+            assert_eq!(
+                unreached.dispatch(&lease, operation),
+                Err(KernelError::Unavailable)
+            );
+        }
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 2);
+        let (task, held) = (
+            rig.row(&Key::Task(lease.task)),
+            rig.row(&Key::Operation(operation)),
+        );
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Err(KernelError::OutOfRange),
+            "again: {again}"
+        );
+        assert_eq!(rig.row(&Key::Task(lease.task)), task, "again: {again}");
+        assert_eq!(
+            rig.row(&Key::Operation(operation)),
+            held,
+            "no mark: {again}"
+        );
+        assert_eq!(store.version(), u64::MAX - 2);
+        // A send again looks the write up first, and the lookup finds none.
+        let want = if again { vec!["lookup"] } else { vec![] };
+        assert_eq!(calls_of(&destination), want, "no send: {again}");
+        assert_eq!(
+            rig.ports.destination().sends(&tracker()),
+            vec![],
+            "again: {again}"
+        );
+    }
+}
+
+/// A request that rewords `intended_comment`'s effect to `bytes`.
+fn reworded(bytes: &[u8]) -> EffectRequest {
+    EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        bytes.to_vec(),
+    )
+}
+
+/// Replaces the payload of `intended_comment`'s operation with `bytes`, through `request_effect` or through a
+/// continuing `commit_step`, on `kernel`.
+fn replace(kernel: &Kernel, lease: &Lease, by_step: bool, bytes: &[u8]) -> Result<(), KernelError> {
+    if by_step {
+        let step = Step::new(vec![], vec![], vec![reworded(bytes)], StepEnd::Continue);
+        kernel.commit_step(lease, step)
+    } else {
+        kernel.request_effect(lease, reworded(bytes)).map(|_| ())
+    }
+}
+
+#[test]
+fn a_payload_replacement_that_leaves_a_send_too_few_versions_is_refused() {
+    // At three below the largest version the replacement's put would leave two, and a send needs three.
+    for by_step in [false, true] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 3);
+        let (task, held) = (
+            rig.row(&Key::Task(lease.task)),
+            rig.row(&Key::Operation(operation)),
+        );
+        let replaced = replace(&kernel, &lease, by_step, b"y");
+        assert_eq!(replaced, Err(KernelError::OutOfRange), "by step: {by_step}");
+        assert_eq!(rig.row(&Key::Task(lease.task)), task, "by step: {by_step}");
+        assert_eq!(
+            rig.row(&Key::Operation(operation)),
+            held,
+            "by step: {by_step}"
+        );
+        assert_eq!(store.version(), u64::MAX - 3, "by step: {by_step}");
+        let blobs = rig.ports.ports().blob_store;
+        let hash = ContentHash::of(b"y");
+        assert_eq!(
+            blobs.get(CompartmentId::of(rig.scope), &hash),
+            Ok(None),
+            "no blob put: {by_step}"
+        );
+        // A later dispatch sends the bytes the operation held before the refusal.
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Ok(OperationState::Confirmed),
+            "by step: {by_step}"
+        );
+        assert_eq!(
+            calls_of(&destination),
+            vec!["deliver"],
+            "by step: {by_step}"
+        );
+        let writes = rig.ports.destination().writes(&tracker());
+        assert_eq!(writes.len(), 1, "by step: {by_step}");
+        assert_eq!(writes[0].payload(), b"x", "by step: {by_step}");
+    }
+}
+
+#[test]
+fn a_payload_replacement_that_leaves_a_send_three_versions_is_sent() {
+    // At four below the largest version the replacement's put leaves the three a send needs.
+    for by_step in [false, true] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 4);
+        assert_eq!(
+            replace(&kernel, &lease, by_step, b"y"),
+            Ok(()),
+            "by step: {by_step}"
+        );
+        assert_eq!(store.version(), u64::MAX - 3, "by step: {by_step}");
+        assert_eq!(rig.operation(operation).payload_hash, ContentHash::of(b"y"));
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Ok(OperationState::Confirmed),
+            "by step: {by_step}"
+        );
+        assert_eq!(
+            calls_of(&destination),
+            vec!["deliver"],
+            "by step: {by_step}"
+        );
+        let writes = rig.ports.destination().writes(&tracker());
+        assert_eq!(writes.len(), 1, "by step: {by_step}");
+        assert_eq!(writes[0].payload(), b"y", "by step: {by_step}");
+    }
+}
+
+#[test]
+fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
+    // A state-only answer writes nothing and stands at the largest version.
+    for state in [
+        OperationState::Unknown,
+        OperationState::Confirmed,
+        OperationState::Failed,
+    ] {
+        let rig = Rig::new();
+        let (lease, operation) = settled_comment(&rig, state);
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX);
+        let held = rig.row(&Key::Operation(operation));
+        let want = match state {
+            OperationState::Unknown => Err(KernelError::OutcomeUnknown),
+            state => Ok(state),
+        };
+        assert_eq!(kernel.dispatch(&lease, operation), want, "{state:?}");
+        assert_eq!(rig.row(&Key::Operation(operation)), held, "{state:?}");
+        assert_eq!(store.version(), u64::MAX, "{state:?}");
+        assert_eq!(calls_of(&destination), Vec::<&str>::new(), "{state:?}");
+    }
+    // An `Unknown` operation with one version left is settled by its receipt, or by a lookup of its write.
+    for by_lookup in [false, true] {
+        let rig = Rig::new();
+        let (lease, operation) = settled_comment(&rig, OperationState::Unknown);
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - 1);
+        let receipt = rig.ports.destination().writes(&tracker())[0]
+            .receipt()
+            .clone();
+        let settled = if by_lookup {
+            kernel.reconcile(operation)
+        } else {
+            kernel.record_receipt(operation, receipt.clone())
+        };
+        assert_eq!(
+            settled,
+            Ok(OperationState::Confirmed),
+            "by lookup: {by_lookup}"
+        );
+        assert_eq!(store.version(), u64::MAX);
+        assert_eq!(rig.operation(operation).receipt, Some(receipt));
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Ok(OperationState::Confirmed)
+        );
+        let want = if by_lookup { vec!["lookup"] } else { vec![] };
+        assert_eq!(calls_of(&destination), want, "by lookup: {by_lookup}");
+    }
+    // A held write is confirmed by its lookup with one version left; with none left the lookup's confirmation
+    // is refused, and nothing is sent or written.
+    for left in [1, 0] {
+        let rig = Rig::new();
+        let (lease, operation) = intended_comment(&rig);
+        dispatched_with_write(&rig, &lease, operation);
+        let (store, destination, kernel) = near_the_top(&rig, operation, u64::MAX - left);
+        let held = rig.row(&Key::Operation(operation));
+        let want = match left {
+            0 => Err(KernelError::OutOfRange),
+            _ => Ok(OperationState::Confirmed),
+        };
+        assert_eq!(kernel.dispatch(&lease, operation), want, "{left} left");
+        assert_eq!(
+            calls_of(&destination),
+            vec!["lookup"],
+            "a lookup and no send: {left} left"
+        );
+        assert_eq!(rig.ports.destination().sends(&tracker()), vec![operation]);
+        if left == 0 {
+            assert_eq!(rig.row(&Key::Operation(operation)), held);
+        } else {
+            assert_eq!(store.version(), u64::MAX);
+            let writes = rig.ports.destination().writes(&tracker());
+            assert_eq!(
+                rig.operation(operation).receipt.as_ref(),
+                Some(writes[0].receipt())
+            );
+        }
+    }
 }
