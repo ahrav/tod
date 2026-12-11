@@ -346,6 +346,30 @@ fn every_verb(rig: &Rig, task: TaskId, on_verb: &mut dyn FnMut(&'static str)) ->
     sweep.answers
 }
 
+/// The kernel source defines the expected verb set for the scope sweep.
+fn kernel_verbs() -> std::collections::BTreeSet<String> {
+    let mut verbs = std::collections::BTreeSet::new();
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                let rest = line.strip_prefix("    pub fn ");
+                let rest = rest.or_else(|| line.strip_prefix("    pub const fn "));
+                if let Some(name) = rest.and_then(|rest| rest.split(['(', '<']).next()) {
+                    verbs.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    verbs.remove("new");
+    verbs
+}
+
 fn private_row(rig: &Rig, stream: &mut Stream) -> Key {
     let scope = ScopeId::mint(rig.at(), rig.draw()).unwrap();
     let compartment = CompartmentId::of(scope);
@@ -994,6 +1018,12 @@ mod acceptance {
                 rig.destination.faults_ran(),
                 1,
                 "{run}: the unreached send ran"
+            );
+            let swept = answers.iter().map(|(verb, _)| (*verb).to_owned()).collect();
+            assert_eq!(
+                kernel_verbs(),
+                swept,
+                "{run}: the sweep runs every verb of the kernel"
             );
             let writing = [
                 "claim",
