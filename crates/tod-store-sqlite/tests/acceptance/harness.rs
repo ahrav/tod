@@ -303,22 +303,16 @@ impl Child {
     /// child's last frame: a site frame at a kill cut, a refusal frame, or the frame before a clean end. Any
     /// further frame fails the case.
     fn drain(&mut self, site: &str) {
-        let end = Instant::now() + DEADLINE;
-        loop {
-            match self
-                .lines
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-            {
-                Ok(line) => panic!(
-                    "the child sent {line:?} behind its last frame {:?} at {site}",
-                    self.last.borrow()
-                ),
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => panic!(
-                    "the child's pipe reached its end within {DEADLINE:?} at {site}; the last line heard was {:?}",
-                    self.last.borrow()
-                ),
-            }
+        match self.lines.recv_timeout(DEADLINE) {
+            Ok(line) => panic!(
+                "the child sent {line:?} behind its last frame {:?} at {site}",
+                self.last.borrow()
+            ),
+            Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => panic!(
+                "the child's pipe reached its end within {DEADLINE:?} at {site}; the last line heard was {:?}",
+                self.last.borrow()
+            ),
         }
         if let Some(reader) = self.reader.take() {
             reader.join().expect("the pipe's reader ends");
