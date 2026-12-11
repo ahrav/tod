@@ -1,5 +1,5 @@
 use super::{Check, Concern, Snapshot, Tally};
-use crate::records::{DeliveryId, EventStatus, Key, SourceId, WaitState};
+use crate::records::{DeliveryId, Event, EventStatus, Key, SourceId, WaitState};
 use crate::verbs::{HealthState, IntakeHealth};
 
 /// I1.a requires a stored event with the same delivery id for each of a source's first `stored` pushes.
@@ -69,17 +69,13 @@ pub fn i5_e(snapshot: &Snapshot, source: &SourceId, answer: &IntakeHealth) -> Ta
     let elapsed = snapshot.at().as_millis().saturating_sub(since.as_millis());
     let past = elapsed > cursor.stale_after_ms;
     let failed = cursor.last_failure.is_some();
-    let pending = || {
-        let mut events = snapshot.events();
-        events.any(|event| {
-            event.delivery_id.source() == source && event.status == EventStatus::Pending
-        })
-    };
+    let pending = (source, EventStatus::Pending);
+    let waiting = |event: &Event| (event.delivery_id.source(), event.status) == pending;
     let (allowed, clause): (&[HealthState], _) = match (past, failed) {
         (true, true) => (&[HealthState::Stale, HealthState::Unreadable], "I5.e"),
         (true, false) => (&[HealthState::Stale], "I5.e"),
         (false, true) => (&[HealthState::Unreadable], "I5.f"),
-        (false, false) if pending() => (&[HealthState::Busy], "I5.e"),
+        (false, false) if snapshot.events().any(waiting) => (&[HealthState::Busy], "I5.e"),
         (false, false) => (&[HealthState::Quiet], "I5.e"),
     };
     if !allowed.contains(&answer.state) {
@@ -259,7 +255,8 @@ mod tests {
             ("delta", NOW + 50, HealthState::Stale, "I5.f"),
         ] {
             let tally = probe(&history(), name, millis, state);
-            assert_eq!(tally.clauses(), [clause], "{name} at {millis}: {tally:?}");
+            let concern = Concern::Source(source(name));
+            assert_violation(&tally, "i5_e", clause, &concern);
             assert_eq!(tally.premise_count("i5_e"), 1);
         }
     }

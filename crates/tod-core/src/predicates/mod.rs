@@ -13,7 +13,7 @@ mod snapshot;
 mod state;
 mod step;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub use end::{
     ExpectedWork, PlannedTask, Row, RowKind, end_intake, end_operations, end_waits, end_work,
@@ -86,13 +86,6 @@ impl Tally {
         self.accepted.get(state).copied().unwrap_or(0)
     }
 
-    /// `clauses` returns the distinct clause ids in lexicographic order.
-    #[must_use]
-    pub fn clauses(&self) -> Vec<&'static str> {
-        let clauses: BTreeSet<_> = self.violations.iter().map(|found| found.clause).collect();
-        clauses.into_iter().collect()
-    }
-
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.violations.is_empty()
@@ -153,6 +146,6 @@ pub fn check_step(before: &Snapshot, after: &Snapshot) -> Tally {
 }
 
 pub fn check_end(last: &Snapshot, expected: &ExpectedWork) -> Tally {
-    let tally = end_intake(last).join(end_operations(last));
+    let tally = end_intake(last).join(end_operations(last, expected));
     tally.join(end_waits(last)).join(end_work(last, expected))
 }

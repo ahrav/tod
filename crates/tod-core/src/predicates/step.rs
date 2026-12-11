@@ -63,18 +63,14 @@ pub fn i6_h(before: &Snapshot, after: &Snapshot) -> Tally {
 /// pass from one task to another that serves the same finding in the same compartment, as a later request
 /// replaces an `Intended` operation's task.
 pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
+    use OperationState::Intended;
     let mut check = Check::new("i2_a");
     for operation in before.operations() {
         check.premise();
-        let later = after.operation(operation.id);
-        let kept = later.is_some_and(|later| {
-            let replaced = [operation.state, later.state] == [OperationState::Intended; 2]
-                && one_finding(
-                    before.task(operation.task),
-                    after.task(later.task),
-                    operation,
-                );
-            (later.task == operation.task || replaced)
+        let kept = after.operation(operation.id).is_some_and(|later| {
+            let reset = later.state == Intended && operation.state != Intended;
+            (later.task == operation.task || handed_over(before, after, operation, later))
+                && !reset
                 && later.destination == operation.destination
                 && later.compartment == operation.compartment
         });
@@ -85,12 +81,18 @@ pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
     check.tally
 }
 
-fn one_finding(earlier: Option<&Task>, later: Option<&Task>, operation: &Operation) -> bool {
-    earlier.zip(later).is_some_and(|(earlier, later)| {
-        matches!(earlier.serves, Serves::Finding(_))
-            && earlier.serves == later.serves
-            && [earlier.compartment, later.compartment] == [operation.compartment; 2]
-    })
+fn handed_over(before: &Snapshot, after: &Snapshot, from: &Operation, to: &Operation) -> bool {
+    let owners = [
+        before.task(from.task),
+        before.task(to.task),
+        after.task(to.task),
+    ];
+    let serves = owners[0].map(|owner| owner.serves);
+    let eligible =
+        |owner: &Task| Some(owner.serves) == serves && owner.compartment == from.compartment;
+    [from.state, to.state] == [OperationState::Intended; 2]
+        && matches!(serves, Some(Serves::Finding(_)))
+        && owners.iter().all(|owner| owner.is_some_and(eligible))
 }
 
 /// I6.c and I6.d check that `before` stores `task` with the caller's `token`. A token mismatch reports
@@ -146,8 +148,8 @@ mod tests {
     use super::super::{Concern, Snapshot, Tally};
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
     use crate::records::{
-        CompartmentId, ContentHash, Key, OperationState, ScopeId, Serves, SubjectId, TaskState,
-        WaitState,
+        CompartmentId, ContentHash, Key, OperationId, OperationState, ScopeId, Serves, SubjectId,
+        TaskState, WaitState,
     };
 
     fn history() -> Vec<Fixture> {
@@ -340,12 +342,7 @@ mod tests {
 
     #[test]
     fn an_intended_operation_passes_between_tasks_of_one_finding() {
-        let subject = SubjectId::mint(at(1), 1).expect("a millisecond inside the id range");
-        let finding = Serves::Finding(subject);
-        let mut first = history().swap_remove(0);
-        first.task(3, TaskState::Running, 1);
-        serving(&mut first, &[2, 3], finding);
-        first.operation(2, "audit", OperationState::Intended, None);
+        let first = transfer_start();
         let mut second = first.clone();
         second.edit_operation(2, "audit", |operation| {
             operation.task = task_id(3);
@@ -355,35 +352,92 @@ mod tests {
         let (before, after) = (first.snapshot(), second.snapshot());
         let tally = check_step(&before, &after);
         assert!(tally.is_clean(), "{tally:?}");
-        let mut elsewhere = first.clone();
-        let scope = ScopeId::mint(at(1), 2).expect("a millisecond inside the id range");
-        elsewhere.edit_operation(2, "audit", |operation| {
-            operation.compartment = CompartmentId::of(scope);
-        });
-        let mut elsewhere_moved = elsewhere.clone();
-        elsewhere_moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
-        let mut marked = first.clone();
-        marked.edit_operation(2, "audit", |operation| {
-            operation.state = OperationState::Dispatched;
-        });
-        let mut moved = marked.clone();
-        moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
+        let elsewhere =
+            CompartmentId::of(ScopeId::mint(at(1), 2).expect("a millisecond inside the id range"));
+        let other =
+            Serves::Finding(SubjectId::mint(at(1), 2).expect("a millisecond inside the id range"));
+        let moved = |state: &Fixture| {
+            let mut later = state.clone();
+            later.edit_operation(2, "audit", |operation| operation.task = task_id(3));
+            later
+        };
+        let mut cases = Vec::new();
         let mut goal = first.clone();
         serving(&mut goal, &[2, 3], Serves::Goal);
-        let mut goal_moved = goal.clone();
-        goal_moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
-        let mut other = first.clone();
-        let subject = SubjectId::mint(at(1), 2).expect("a millisecond inside the id range");
-        serving(&mut other, &[3], Serves::Finding(subject));
-        let mut other_moved = other.clone();
-        other_moved.edit_operation(2, "audit", |operation| operation.task = task_id(3));
-        for (before, after) in [
-            (marked, moved),
-            (goal, goal_moved),
-            (other, other_moved),
-            (elsewhere, elsewhere_moved),
+        cases.push((goal.clone(), moved(&goal)));
+        let mut other_finding = first.clone();
+        serving(&mut other_finding, &[3], other);
+        cases.push((other_finding.clone(), moved(&other_finding)));
+        let mut recipient_moved = first.clone();
+        recipient_moved.edit_task(3, |task| task.compartment = elsewhere);
+        cases.push((recipient_moved.clone(), moved(&recipient_moved)));
+        let mut giver_moved = first.clone();
+        giver_moved.edit_task(2, |task| task.compartment = elsewhere);
+        cases.push((giver_moved.clone(), moved(&giver_moved)));
+        let mut operation_moved = first.clone();
+        operation_moved.edit_operation(2, "audit", |operation| operation.compartment = elsewhere);
+        cases.push((operation_moved.clone(), moved(&operation_moved)));
+        let mut rewritten = moved(&first);
+        rewritten.edit_task(3, |task| task.serves = other);
+        cases.push((first.clone(), rewritten));
+        let mut recompartmented = moved(&first);
+        recompartmented.edit_task(3, |task| task.compartment = elsewhere);
+        cases.push((first.clone(), recompartmented));
+        let mut absent = first.clone();
+        absent.remove(&Key::Task(task_id(3)));
+        let mut created = moved(&first);
+        created.edit_task(3, |_| {});
+        cases.push((absent, created));
+        for (from, to) in [
+            (OperationState::Intended, OperationState::Dispatched),
+            (OperationState::Dispatched, OperationState::Intended),
+            (OperationState::Dispatched, OperationState::Dispatched),
         ] {
-            assert_only(&i2_a(&before.snapshot(), &after.snapshot()), "I2.a");
+            let mut earlier = first.clone();
+            earlier.edit_operation(2, "audit", |operation| operation.state = from);
+            let mut later = moved(&earlier);
+            later.edit_operation(2, "audit", |operation| operation.state = to);
+            cases.push((earlier, later));
+        }
+        let concern = Concern::Key(Key::Operation(audit_id()));
+        for (index, (before, after)) in cases.iter().enumerate() {
+            let tally = i2_a(&before.snapshot(), &after.snapshot());
+            assert_eq!(tally.violations.len(), 1, "case {index}: {tally:?}");
+            assert_violation(&tally, "i2_a", "I2.a", &concern);
+        }
+    }
+
+    fn transfer_start() -> Fixture {
+        let subject = SubjectId::mint(at(1), 1).expect("a millisecond inside the id range");
+        let mut first = history().swap_remove(0);
+        first.task(3, TaskState::Running, 1);
+        serving(&mut first, &[2, 3], Serves::Finding(subject));
+        first.operation(2, "audit", OperationState::Intended, None);
+        first
+    }
+
+    fn audit_id() -> OperationId {
+        operation_id(2, "audit")
+    }
+
+    #[test]
+    fn a_return_to_intended_fails_i2_a() {
+        for from in [
+            OperationState::Dispatched,
+            OperationState::Unknown,
+            OperationState::Confirmed,
+            OperationState::Failed,
+        ] {
+            let mut earlier = transfer_start();
+            earlier.edit_operation(2, "audit", |operation| operation.state = from);
+            let mut later = earlier.clone();
+            later.edit_operation(2, "audit", |operation| {
+                operation.state = OperationState::Intended;
+            });
+            let (before, after) = (earlier.snapshot(), later.snapshot());
+            let concern = Concern::Key(Key::Operation(audit_id()));
+            assert_violation(&i2_a(&before, &after), "i2_a", "I2.a", &concern);
+            assert_only(&check_step(&before, &after), "I2.a");
         }
     }
 

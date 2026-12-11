@@ -1864,6 +1864,8 @@ and the gate's refusals stay unbuilt. The cycle that makes invariants 7 and 8 pa
 
 ### The oracle's predicates and end conditions
 
+Decision numbers in this entry and the three after it are those of the simulation rig's specification (#17).
+
 The simulation rig judges its runs with pure functions of `tod-core`, in the module `predicates`
 (`crates/tod-core/src/predicates`). They read values alone and call no port, no kernel transition and no
 operation id derivation, so they stand independent of the kernel they judge. Every function returns a `Tally`:
@@ -1895,7 +1897,7 @@ later one's time, since a clock move takes no snapshot of its own.
 | `i3_d` | step | I3.d: a wait enters `TimedOut` only where the later time is at or past its deadline: the deadline the earlier snapshot stores for the `Open` wait, or the wait's own stored deadline where it is first stored as `TimedOut` | each wait `TimedOut` after and `Open` or absent before |
 | `i6_h` | step | I6.h: a task that enters `Cancelled` stores a higher fencing token than the earlier snapshot stores for it; a task first stored as `Cancelled` fails, since only a cancel of a stored task stores `Cancelled` | each such task |
 | `i6_c` | step, with the task and the token of the lease of the verb in flight | I6.c and I6.d as one id, `I6.c, I6.d`: the snapshot before the difference stores the lease's token for the lease's task; I6.h: that task is not `Cancelled`. A token mismatch reports `I6.c, I6.d` alone, and I6.h stands where the token matches | each difference that is not empty and not exempt |
-| `i2_a` | step | I2.a: an operation stored before the step stands after it under the same id with the same task, destination and compartment; an operation `Intended` in both snapshots may pass to another task that serves the same finding, both tasks in the operation's compartment | each operation stored before |
+| `i2_a` | step | I2.a: an operation stored before the step stands after it under the same id with the same task, destination and compartment; an operation `Intended` in both snapshots may pass to another task that serves the same finding, both tasks in the operation's compartment in the earlier snapshot and the receiving one also in the later; a return to `Intended` fails | each operation stored before |
 
 `i6_c` reads no expiry and no time. The caller decides which differences belong to a fenced verb; the function
 judges the one it is given.
@@ -1950,7 +1952,7 @@ task and its wait is stored, belongs to the task and is not `Open`; an effect ro
 |---|---|---|
 | `end_intake` | I1.e: each distinct pushed delivery id has a stored event; the stored and the acknowledged length each cover every push | each distinct pushed delivery id |
 | `end_operations` | I2.i: each held write names a stored operation at the destination that holds it, `Confirmed` with that write's receipt, every held write included. I2.e: a `Confirmed` operation has its write held. I2.m: no operation of a task whose stored state is neither `Cancelled` nor blocked is `Intended` or `Dispatched`, and an `Unknown` operation with no write held has its id in its destination's `sends` | each stored operation |
-| `end_waits` | No wait is `Open`, and a `Completed` wait has a `Handled` event with its correlation id; it has no clause and reports its own name | each stored wait |
+| `end_waits` | No wait is `Open`, and a `Completed` wait has a `Handled` event with its correlation id bound to the wait's task; it has no clause and reports its own name | each stored wait |
 | `end_work` | I6.i: each planned task is `Done`, or `Cancelled` where the plan cancels it, or blocked. I6.g: each row of a `Done` task is closed. I2.c: no row of any planned task has two operations | each planned task |
 
 A write is matched to an operation by the operation's stored id, at the operation's own destination. Blocked
@@ -1963,22 +1965,24 @@ ends `Cancelled` fails I6.i whatever its operations hold. Only a planned cancel 
 kernel meets the stricter reading. Where the specification names two ids for one check, one is reported: I1.e for a
 pushed id with no event, I2.c for two operations of one task at one destination.
 
-Three states are accepted and counted by name, because the contract has no rule for them yet:
+Four states are accepted and counted by name. Decision 9 of the simulation rig's specification (#17) names
+three, because the contract has no rule for them yet, and the fourth, `operation_of_blocked_task` (by
+`end_operations`, one count for each exempted operation), comes from the lead's answer below:
 `lost_completion_pending` (by `end_waits`: a `Pending` event whose correlated wait is stored and settled, unbound
-or bound to the wait's task; a `Completed` wait counts as settled only beside a `Handled` completion, which the
-kernel stores in the commit that completes the wait), `pending_event_of_stopped_task` (by `end_work`: a
+or bound to the wait's task; a `Completed` wait counts as settled only beside a `Handled` completion bound to
+the wait's task, which the kernel stores in the commit that completes the wait; the final snapshot shows that
+such a completion exists, and says nothing on which event won), `pending_event_of_stopped_task` (by `end_work`: a
 `Pending` event bound to a task that is `Cancelled` or blocked) and `blocked_task` (by `end_work`).
 
 I2.m and the other rows of a blocked task (the lead's answer to request `24-blocked-task-i2m`): for a blocked
 task "nothing is asserted on that task's other rows", and that sentence governs I2.m too, so an `Intended` or
-`Dispatched` operation of a blocked task is no failure of I2.m. `end_operations` reads the snapshot alone, so it
-classifies a task as blocked by decision 9's own definition: stored neither `Done` nor `Cancelled`, and holding
-an `Unknown` operation with no write held at its destination. Each operation exempted this way counts as the
-accepted state `operation_of_blocked_task`, so a run in which the exemption carried many rows shows it. A task
-that holds no such `Unknown` operation is no blocked task, and its `Intended` and `Dispatched` operations fail
-I2.m unless the task is stored as `Cancelled`. A task outside the plan is judged by `end_operations` alone, and
-the exemption reads decision 9's snapshot definition for it as for every task. `end_work` classifies blocked by the plan's rows; a planned task that `end_operations` counts as
-blocked through an operation off its rows fails I6.i there.
+`Dispatched` operation on a planned effect row of a blocked task is no failure of I2.m. `end_operations` takes
+the expected work and reads the blocked tasks as `end_work` classifies them, through the same plan-entry match
+and the same rows: the exempt operations are those of a blocked planned task at the destination of one of its
+effect rows. Each operation exempted this way counts as the accepted state `operation_of_blocked_task`, so a
+run in which the exemption carried many rows shows it. An `Intended` or `Dispatched` operation of a task that no
+plan entry matches, of a task that holds no unanswered `Unknown` operation on a planned row, or at a destination
+that none of its rows names, fails I2.m unless the task is stored as `Cancelled`.
 
 ### An operation keeps its id between two states
 
@@ -1989,8 +1993,12 @@ of two snapshots stands in the later one under the same id, with the same task, 
 and a change fails under I2.a. The one change of task it allows is the replace rule of "The operation id hashes
 four inputs and nothing else": while an operation is `Intended`, a later request replaces its task, so an
 operation `Intended` in both snapshots may pass to another task that serves the same finding in the same
-compartment. A goal-serving task's operation id takes the task's id, so a goal-serving operation keeps its task,
-and from the dispatch mark on the task is fixed. An operation's id at one task, effect kind and destination never changes, and two
+compartment. Both tasks qualify in the earlier snapshot, and the receiving task still qualifies in the later
+one, so a commit that rewrites the receiving task's finding or compartment beside the transfer fails. A
+goal-serving task's operation id takes the task's id, so a goal-serving operation keeps its task, and from the
+dispatch mark on the task is fixed: a pair in which an operation returns to `Intended` from any other state
+fails I2.a. A task whose `serves` changes under a kept operation stays outside this rule: the oracle derives no
+id, and the kernel test of issue #61 compares the derived id with the stored one (`24-operation-id-limits`). An operation's id at one task, effect kind and destination never changes, and two
 kinds at one task and destination are two ids. The operation record stores no effect kind, so the rule keys on
 the stored id, which the kind enters, and holds each id to its task and destination; a new id at a task and
 destination that already hold one may be another kind's, and `end_work`'s I2.c judges a row with two at the end.
