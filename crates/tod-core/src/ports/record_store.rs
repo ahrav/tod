@@ -3792,14 +3792,11 @@ fn stopped_handle_refuses_commits(
     assert_eq!(every_read(stopped, keys, &event, task), before, "{rule}");
     let rule =
         "the stopped handle's whole scan of Subject equals the live handle's before the live write";
-    let subject_scans = || {
-        (
-            scan(stopped, RecordKind::Subject),
-            scan(store, RecordKind::Subject),
-        )
-    };
-    let (stopped_scan, live_scan) = subject_scans();
-    assert_eq!(stopped_scan, live_scan, "{rule}");
+    assert_eq!(
+        scan(stopped, RecordKind::Subject),
+        scan(store, RecordKind::Subject),
+        "{rule}"
+    );
     let first_reading = stopped.now().expect("the stopped handle reads the clock");
     let missing = mint.task().id;
     let later = SchemaVersion::INITIAL
@@ -3843,6 +3840,7 @@ fn stopped_handle_refuses_commits(
         assert_eq!(every_read(store, keys, &event, task), before, "{rule}");
         assert_eq!(scan(store, RecordKind::Subject), whole, "{rule}");
     }
+    drop(whole);
     let handled = PagedRead::settled(&pending);
     let settled = Record::Wait(Wait {
         state: WaitState::Cancelled,
@@ -3878,8 +3876,11 @@ fn stopped_handle_refuses_commits(
     assert_eq!(every_read(stopped, keys, &event, task), after, "{rule}");
     let rule =
         "the stopped handle's whole scan of Subject equals the live handle's after the live write";
-    let (stopped_scan, live_scan) = subject_scans();
-    assert_eq!(stopped_scan, live_scan, "{rule}");
+    assert_eq!(
+        scan(stopped, RecordKind::Subject),
+        scan(store, RecordKind::Subject),
+        "{rule}"
+    );
     let rule = "the live handle reads its own commit";
     assert_eq!(every_read(store, keys, &event, task), after, "{rule}");
     let retry = put(&with_alias(&held_subject, "retried"), Expect::Version(1));
