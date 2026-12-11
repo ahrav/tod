@@ -64,8 +64,8 @@ impl Kernel {
 
     /// `protected_check` reads the scope chain first, then the owner links to the finding, then the results for
     /// counted links. A link counts where its origin is `Owner`, its kind text is `judges` and every scope of the
-    /// chain can read its compartment; its result is the first `Verified` claim in key order whose evidence holds
-    /// the link's blob. `protected_check` requires a resolvable scope chain regardless of how many links count.
+    /// chain can read its compartment; its result is the first `Verified` claim in key order whose
+    /// `evidence.first()` is the link's blob. `protected_check` requires a resolvable scope chain regardless of how many links count.
     /// A counted link with other than one blob fails the stage before `protected_check` reads any results.
     fn protected_check(&self, task: &Task) -> Result<Option<Vec<(Key, u64)>>, KernelError> {
         let Serves::Finding(finding) = task.serves else {
@@ -96,7 +96,7 @@ impl Kernel {
         }
         let results = self.records_holding::<Claim>(&IndexEntry::ResultOf(finding))?;
         for &(link, version, copy) in &counted {
-            let holds = |claim: &Claim| claim.evidence.contains(&EvidenceRef::Blob(copy));
+            let holds = |claim: &Claim| claim.evidence.first() == Some(&EvidenceRef::Blob(copy));
             let on_copy = || results.iter().filter(|(claim, _)| holds(claim));
             if on_copy().any(|(claim, _)| claim.state == ClaimState::Disputed) {
                 return Err(unproven());

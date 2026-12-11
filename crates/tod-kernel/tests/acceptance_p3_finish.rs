@@ -894,6 +894,28 @@ mod acceptance {
             assert_eq!(hooked.ran().after_get, 1, "the cancel ran");
         }
 
+        /// A claim applies to a link when its first evidence entry matches the link's blob. A copy cited second
+        /// leaves link attribution unchanged for both `Verified` and `Disputed` claims.
+        fn evidence_roles(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let verifier = fx.verifier();
+            let (a, b) = (fx.bytes("judge A's copy"), fx.bytes("judge B's copy"));
+            let (payload, other) = (fx.bytes("the payload"), fx.bytes("a copy no link holds"));
+            fx.link(finding, Origin::Owner, &a, fx.home());
+            fx.link(finding, Origin::Owner, &b, fx.home());
+            let commit = || fx.kernel().commit_step(&lease, finish(vec![], vec![]));
+            fx.result(finding, verifier, ClaimState::Verified, &[&b, &a]);
+            fx.refused(UNPROVEN, commit);
+            fx.result(finding, verifier, ClaimState::Verified, &[&payload, &a]);
+            fx.refused(UNPROVEN, commit);
+            fx.result(finding, verifier, ClaimState::Disputed, &[&other, &a]);
+            fx.result(finding, verifier, ClaimState::Verified, &[&a, &payload]);
+            assert_eq!(commit(), Ok(()));
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+        }
+
         /// A finish passes the wait check and the stages `Evidence` and `ProtectedCheck` in that order, names
         /// the first that fails and commits nothing then, and guards what its verdict counted.
         #[test]
@@ -915,6 +937,7 @@ mod acceptance {
             intent_refuses(n);
             own_waits(n);
             what_counts(&mut stream, n);
+            evidence_roles(n);
             for blobs in [0, 2] {
                 blob_count(n, blobs);
             }

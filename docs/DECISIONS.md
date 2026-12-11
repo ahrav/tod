@@ -3688,10 +3688,17 @@ stays `Running` and a later finish is judged afresh.
   first, and a chain that cannot be resolved fails the stage. A link counts where it stands under `OwnerLinkTo` of
   the finding, its origin is `Owner`, its kind text is `judges` and every scope of the chain can read its
   compartment. A counted link whose evidence holds other than one blob fails before the claims are read. The claims
-  are read under `ResultOf` of the finding, only where a link counts. A counted link fails where a `Disputed` claim
-  holds its blob, or where no `Verified` claim holds it; the claim it
+  are read under `ResultOf` of the finding, only where a link counts. A claim is a result of a link only where the
+  first entry of its evidence is the link's blob, for `Verified` and `Disputed` alike; a claim with no evidence, or
+  whose first entry is another blob or no blob, is a result of no link. A counted link fails where a `Disputed`
+  result is its own, or where no `Verified` result is; the claim it
   counts is the first `Verified` one in key order. No rule reads a claim's flag, run, scope or compartment. An owner
-  link outside the read set does not block; it belongs to the stage `UnseenRun`, which waits.
+  link outside the read set does not block; it belongs to the stage `UnseenRun`, which waits. The first-entry rule,
+  passed by the decision panel for this ticket, narrows decision 5 of the integrity specification (#23) and decision 6
+  of the tasks, ledger and gate specification, whose words let a result count for any link whose blob its evidence
+  holds: a builder chooses its payload, so a payload equal to one judge's protected copy turned another judge's
+  result into that judge's. A verifier or an auditor writes the checked copy first, and no type enforces that duty;
+  the rustdoc of `Claim.evidence` in the sealed record file states it at the contract's next freeze.
 - The finish reads through indexed entries with the host's own reach, never through `read`. Its commit puts the
   task under the version read first, which guards the set of the task's operations, and checks each scope of the
   chain and each counted link with its counted claim. A moved guard starts a fresh judgment, so a result that turns

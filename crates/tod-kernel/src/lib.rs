@@ -112,8 +112,7 @@ pub enum CheckStage {
     Evidence,
     /// A task that serves the goal passes. For a task that serves a finding, the scope chain resolves, and each
     /// owner `judges` link to the finding whose compartment every scope of the chain can read holds exactly one
-    /// blob and has a `Verified` result whose evidence holds that blob. A `Disputed` result that holds the same
-    /// blob fails the link.
+    /// blob.
     ProtectedCheck,
     /// `UnseenRun` denotes the reserved stage for owner `judges` links outside the task's read set.
     UnseenRun,
