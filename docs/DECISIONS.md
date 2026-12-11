@@ -1236,13 +1236,16 @@ one submit method.
    it (OQ4 of the specification in #72).
 
 The suite of the two methods, `conformance_calls(model, requests, run)`, stands beside `conformance`, which
-keeps its parameters. It mints two correlation ids at time 0 from `run` with the draws `0x8000` and `0x8001`,
-apart from the submit helper's draws, and checks three rules through the trait: equal quotes for equal
-arguments, before and after the calls; an answer under a fresh id that costs at most its quote; and `Invalid`
-for each later call under a spent id. It sends the second id first and probes it with the request not yet
-sent, then sends the first id, fresh below a spent one, and probes each spent id twice, with both requests.
-An adapter that keys spent calls by request, treats every id up to the highest as spent or forgets an id
-after one `Invalid` thus fails a single run, and a unit test runs the suite over such flawed adapters.
+keeps its parameters. It mints three correlation ids at time 0 from `run` with the draws `0x8000`, `0x8001`
+and `0x8002`, apart from the submit helper's draws, and checks three rules through the trait: equal quotes for
+equal arguments, before and after the calls; an answer under a fresh id that costs at most its quote; and
+`Invalid` for each later call under a spent id. It sends the ids in the submit helper's order, the second, the
+first and the third: it probes the second id with the request not yet sent, sends the first id, fresh below a
+spent one, then the third, fresh above both, and probes each spent id twice, with both requests. An adapter
+that keys spent calls by request, treats every id up to the highest or from the lowest as spent, or forgets an
+id after one `Invalid` thus fails a single run, and a unit test runs the suite over such flawed adapters. The
+ticket named two ids a run; the third id follows the lead's ruling on this ticket, since an adapter that
+treats every id from the lowest spent one as spent passed one run with two ids.
 
 ## Kernel verbs
 

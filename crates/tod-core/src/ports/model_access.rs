@@ -381,9 +381,9 @@ pub fn conformance(model: &dyn ModelAccess, requests: [&[u8]; 2], run: u64) {
     );
 }
 
-/// Callers supply two distinct `requests` that `model` can answer. The suite calls under the two correlation
-/// ids it mints from `run` with the draws `0x8000` and `0x8001`, so a caller over a shared adapter passes a
-/// fresh `run` for each call.
+/// Callers supply two distinct `requests` that `model` can answer. The suite calls under the three correlation
+/// ids it mints from `run` with the draws `0x8000`, `0x8001` and `0x8002`, so a caller over a shared adapter
+/// passes a fresh `run` to each invocation of the suite.
 ///
 /// # Panics
 ///
@@ -393,7 +393,7 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
         requests[0], requests[1],
         "the caller passes two distinct requests"
     );
-    let ids = [0x8000, 0x8001].map(|draw| {
+    let ids = [0x8000, 0x8001, 0x8002].map(|draw| {
         CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
             .expect("time 0 lies inside the id range")
     });
@@ -413,12 +413,12 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
         );
         first
     });
-    let fresh = |at: usize| {
+    let fresh = |at: usize, request: &ModelRequest<'_>, quote: Cost| {
         let answer = model
-            .call(ids[at], requests[at])
+            .call(ids[at], request)
             .expect("rule 2: a call under a fresh correlation id answers");
         assert!(
-            answer.cost <= quotes[at],
+            answer.cost <= quote,
             "rule 2: an answer costs at most its request's quote"
         );
     };
@@ -432,13 +432,17 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
             "rule 3: a call under a spent correlation id answers Invalid, with the same request or another"
         );
     };
-    // Spending the higher correlation id leaves the lower id fresh.
-    fresh(1);
+    // The suite checks that `ids[0]` stays fresh after `model` spends `ids[1]`, and that `ids[2]` stays fresh
+    // after `model` spends both lower ids.
+    fresh(1, requests[1], quotes[1]);
     spent(ids[1], requests[0]);
-    fresh(0);
+    fresh(0, requests[0], quotes[0]);
     spent(ids[0], requests[0]);
+    fresh(2, requests[0], quotes[0]);
     spent(ids[1], requests[1]);
     spent(ids[0], requests[1]);
+    spent(ids[2], requests[1]);
+    spent(ids[2], requests[0]);
     for (request, first) in requests.into_iter().zip(quotes) {
         assert_eq!(
             quote(request),
@@ -788,9 +792,14 @@ mod tests {
         let [one, two] =
             [1, 2].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
         let stand_in = InMemoryModelAccess::default();
+        let answer = stand_in
+            .call(one, &irregular)
+            .expect("the stand-in answers irregular offsets");
         assert_eq!(
-            stand_in.call(one, &irregular),
-            InMemoryModelAccess::default().call(one, &regular)
+            answer,
+            InMemoryModelAccess::default()
+                .call(one, &regular)
+                .expect("the stand-in answers rising offsets")
         );
         assert_eq!(
             stand_in.call(two, &empty).map(|answer| answer.output),

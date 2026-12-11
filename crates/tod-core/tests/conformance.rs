@@ -859,6 +859,7 @@ mod conformance {
                     [
                         sent(suite_id(run, 0x8001), &second),
                         sent(suite_id(run, 0x8000), &first),
+                        sent(suite_id(run, 0x8002), &first),
                     ]
                 })
                 .collect();
@@ -874,8 +875,6 @@ mod conformance {
                 CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap()
             };
             let spent = suite_id(3, 0x8000);
-            let duplicate = model.call(spent, &second).unwrap_err();
-            assert_eq!(duplicate.fault(), ModelFault::Invalid);
             let quote = model.quote(first.model, first.prompt.len() as u64, first.max_output);
             // The fresh stand-in supplies the expected answer for `first` when `model` repeats the call after
             // scripted faults and spent calls.
@@ -883,11 +882,7 @@ mod conformance {
                 .call(fresh_id(), &first)
                 .expect("a fresh call answers");
             for fault in ModelFault::ALL {
-                let scripted = if fault == ModelFault::Invalid {
-                    duplicate.clone()
-                } else {
-                    ModelError::new(fault, &format!("scripted {}", fault.as_str()))
-                };
+                let scripted = ModelError::new(fault, &format!("scripted {}", fault.as_str()));
                 let superseded = if fault == ModelFault::Server {
                     ModelFault::Unknown
                 } else {
