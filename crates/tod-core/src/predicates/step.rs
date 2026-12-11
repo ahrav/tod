@@ -61,7 +61,8 @@ pub fn i6_h(before: &Snapshot, after: &Snapshot) -> Tally {
 /// I2.a treats `operation.id` as the operation's identity across snapshots: the id stays stored with its
 /// destination and compartment, and with its task, except that an operation `Intended` in both snapshots may
 /// pass from one task to another that serves the same finding in the same compartment, as a later request
-/// replaces an `Intended` operation's task.
+/// replaces an `Intended` operation's task. An operation that returns to `Intended` from another state fails
+/// I2.a.
 pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
     use OperationState::Intended;
     let mut check = Check::new("i2_a");
@@ -149,7 +150,7 @@ mod tests {
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
     use crate::records::{
         CompartmentId, ContentHash, Key, OperationId, OperationState, ScopeId, Serves, SubjectId,
-        TaskState, WaitState,
+        Task, TaskState, WaitState,
     };
 
     fn history() -> Vec<Fixture> {
@@ -388,6 +389,19 @@ mod tests {
         let mut created = moved(&first);
         created.edit_task(3, |_| {});
         cases.push((absent, created));
+        for edit in [
+            (|task: &mut Task| task.serves = Serves::Goal) as fn(&mut Task),
+            |task: &mut Task| {
+                let scope = ScopeId::mint(at(1), 2).expect("a millisecond inside the id range");
+                task.compartment = CompartmentId::of(scope);
+            },
+        ] {
+            let mut unqualified = first.clone();
+            unqualified.edit_task(3, edit);
+            let (before, after) = (unqualified.snapshot(), moved(&first).snapshot());
+            let concern = Concern::Key(Key::Operation(audit_id()));
+            assert_violation(&check_step(&before, &after), "i2_a", "I2.a", &concern);
+        }
         for (from, to) in [
             (OperationState::Intended, OperationState::Dispatched),
             (OperationState::Dispatched, OperationState::Intended),

@@ -125,7 +125,8 @@ fn settled(last: &Snapshot, wait: &Wait) -> bool {
     }
 }
 
-/// A `Completed` wait requires a `Handled` event with the same `correlation_id`, and every `Open` wait fails.
+/// A `Completed` wait requires a `Handled` event with the same `correlation_id` bound to the wait's task, and
+/// every `Open` wait fails.
 /// `end_waits` counts a `Pending` event as `lost_completion_pending` when it matches a settled wait's
 /// `correlation_id` and is either unbound or bound to that wait's task.
 pub fn end_waits(last: &Snapshot) -> Tally {
@@ -475,6 +476,14 @@ mod tests {
             );
             assert_eq!(tally.accepted_count("operation_of_blocked_task"), 0);
         }
+        let mut unplanned = final_state();
+        unplanned.task(5, TaskState::Running, 1);
+        unplanned.operation(5, TRACKER, OperationState::Unknown, None);
+        unplanned.send(5, TRACKER);
+        unplanned.operation(5, MAIL, OperationState::Dispatched, None);
+        let tally = check_end(&unplanned.snapshot(), &expected());
+        let open = Concern::Key(Key::Operation(operation_id(5, MAIL)));
+        assert_violation(&tally, "end_operations", "I2.m", &open);
     }
 
     #[test]

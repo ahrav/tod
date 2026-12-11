@@ -1933,8 +1933,8 @@ judges the one it is given.
 
 The end conditions take the final snapshot and the plan's `ExpectedWork`: for each planned task its rows in
 order and whether the plan cancels it, and for each row the delivery id of its own arrival and its kind, a wait
-row with its correlation id or an effect row with its destination. `end_work` reads the expected work; the other
-three read the snapshot alone.
+row with its correlation id or an effect row with its destination. `end_work` and `end_operations` read the
+expected work; `end_intake` and `end_waits` read the snapshot alone.
 
 A row's event is the stored event with the row's delivery id that carries no correlation id: a completion is no
 row's event, also in place of the first row's arrival. A planned task's stored task is the task that its first
