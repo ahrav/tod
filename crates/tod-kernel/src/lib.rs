@@ -29,9 +29,8 @@ mod ledger;
 mod router;
 mod tasks;
 
-/// The verb returns `KernelError::Contended` when every one of `ATTEMPTS` plans of one transaction meets
-/// `Conflict` or finds that the rows it read changed under it; a verb that commits in phases gives each phase
-/// this bound.
+/// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
+/// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
 const ATTEMPTS: usize = 8;
 
 #[derive(Debug)]

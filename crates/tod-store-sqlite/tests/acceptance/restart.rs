@@ -2,7 +2,10 @@
 //! after 10 N, run `from_connection` and answer `get`, the four indexed reads, two misses and the reads a verb
 //! makes through the eight later entries with equal results and progress callback counts that differ by at most
 //! 64. The restart bound applies only to stores measured
-//! after a clean close, which removes the write-ahead log.
+//! after a clean close, which removes the write-ahead log. The history grows every kind a later entry reads:
+//! each commit holds handled events and settled waits of the current task, and every fifth commit also holds an
+//! operation, an owner link, a verified claim, a finished child and a settled wait under a task and a subject
+//! of that commit's own.
 
 use std::fs;
 use std::path::Path;
@@ -18,7 +21,7 @@ use tod_core::records::{
     CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId,
     DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key, Link,
     LinkId, LinkKind, Operation, OperationId, Origin, RunId, ScopeId, Serves, SourceId, Statement,
-    SubjectId, Task, TaskId, Timestamp, Trigger, Wait, WaitState,
+    SubjectId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
 };
 use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
 
@@ -28,8 +31,11 @@ const CASE: &str = "restart_cost_bounded";
 /// N: the commits of store A's history. Store B takes 9 N more, 450. By the lead's ruling of 2026-12-10, N is
 /// 50: at N = 200 the acceptance binary took about 8 seconds and at N = 100 about 5, against its bound of 5.
 const HISTORY: usize = 50;
-/// Each history commit holds this many records: handled events and settled waits.
+/// Each history commit holds this many handled events and settled waits of the current state's task.
 const HISTORY_RECORDS: usize = 30;
+/// One history commit in this many also holds the five records of a `Later` under a task of its own: 10 of
+/// store A's commits and 100 of store B's.
+const LATER_EVERY: usize = 5;
 const SLACK: u64 = 64;
 /// One scan of the event kind costs at least this many operations more on B than on A.
 const CONTROL: u64 = 640;
@@ -87,11 +93,15 @@ impl Fixture {
     }
 
     fn wait(&mut self, state: WaitState) -> Wait {
+        self.wait_of(self.task.id, state)
+    }
+
+    fn wait_of(&mut self, task: TaskId, state: WaitState) -> Wait {
         let draw = self.draw();
         let id = CorrelationId::mint(self.minted(), draw).expect("an id time inside the id range");
         let deadline = Timestamp::from_millis(AT + 3_600_000);
         let (trigger, cancel) = (Trigger::CompletionEvent, CancelRule::WithTask);
-        let (task, scope, compartment) = (self.task.id, self.scope, self.compartment);
+        let (scope, compartment) = (self.scope, self.compartment);
         let mut wait = Wait::new(
             id,
             task,
@@ -107,9 +117,19 @@ impl Fixture {
     }
 
     /// One history commit: handled events and settled waits of the current state's source, correlation id and
-    /// task.
-    fn history(&mut self) -> Transaction {
+    /// task. With `later`, the commit also holds the records of a `Later` under a task and a subject of the
+    /// commit's own, its child finished, so the child holds no claimable time.
+    fn history(&mut self, later: bool) -> Transaction {
         let mut transaction = Transaction::new();
+        if later {
+            let draw = self.draw();
+            let other = TaskId::mint(self.minted(), draw).expect("an id time inside the id range");
+            let mut other = Later::under(self, other);
+            other.child.state = TaskState::Done;
+            for record in other.records() {
+                transaction = transaction.put(record, Expect::Absent);
+            }
+        }
         for n in 0..HISTORY_RECORDS {
             let record = if n % 3 == 2 {
                 Record::Wait(self.wait(WaitState::Completed))
@@ -132,9 +152,9 @@ fn stepped() -> HostClock {
 
 fn commit_history(dir: &Path, fixture: &mut Fixture, commits: usize) {
     let store = SqliteStore::open(dir, stepped()).expect("open the store");
-    for _ in 0..commits {
+    for n in 0..commits {
         store
-            .commit(fixture.history())
+            .commit(fixture.history(n % LATER_EVERY == 0))
             .expect("a history commit lands");
     }
 }
@@ -160,7 +180,7 @@ fn copy_store(from: &Path, to: &Path) {
 }
 
 /// What one store answers, with the engine operations each answer cost: the open, `get`, the four indexed reads,
-/// two misses and the eight reads through the later entries.
+/// two misses and the nine reads through the later entries.
 #[derive(Debug)]
 struct Costed {
     answers: (
@@ -170,16 +190,18 @@ struct Costed {
         Vec<Versioned>,
         Vec<Versioned>,
     ),
-    costs: [u64; 16],
+    costs: [u64; 17],
     misses: (Option<Versioned>, Option<Versioned>),
     later: Vec<Vec<Versioned>>,
     scan: u64,
 }
 
-/// The current state's records that hold the later entries: a child of the task, an operation of the task, and
-/// an owner link to a subject with a verified claim of it.
+/// Records that hold the later entries under one task: a child of the task with a settled wait of the child, an
+/// operation of the task, and an owner link to a subject with a verified claim of it. The current state holds
+/// one `Later` under its task, and every fifth history commit one under a task of its own.
 struct Later {
     child: Task,
+    settled: Wait,
     operation: Operation,
     link: Link,
     claim: Claim,
@@ -187,7 +209,12 @@ struct Later {
 
 impl Later {
     fn new(fixture: &mut Fixture) -> Self {
-        let (scope, compartment, task) = (fixture.scope, fixture.compartment, fixture.task.id);
+        let task = fixture.task.id;
+        Self::under(fixture, task)
+    }
+
+    fn under(fixture: &mut Fixture, task: TaskId) -> Self {
+        let (scope, compartment) = (fixture.scope, fixture.compartment);
         let mut id = || {
             let draw = fixture.draw();
             (fixture.minted(), draw)
@@ -238,17 +265,20 @@ impl Later {
             Fixture::at(),
         );
         claim.state = ClaimState::Verified;
+        let settled = fixture.wait_of(child.id, WaitState::Completed);
         Self {
             child,
+            settled,
             operation,
             link,
             claim,
         }
     }
 
-    fn records(&self) -> [Record; 4] {
+    fn records(&self) -> [Record; 5] {
         [
             Record::Task(self.child.clone()),
+            Record::Wait(self.settled.clone()),
             Record::Operation(self.operation.clone()),
             Record::Link(self.link.clone()),
             Record::Claim(self.claim.clone()),
@@ -258,7 +288,8 @@ impl Later {
 
 /// The reads a verb makes through the later entries of the current state's task and subject, each followed by
 /// `cost`. The history's settled waits hold `WaitTask` of the task too, so that read takes its first page of
-/// `open` rows, the open waits, whose keys come before every history key.
+/// `open` rows, the open waits, whose keys come before every history key. The read of the child's waits runs to
+/// the entry's end; the history's waits stand under other tasks and follow the child's wait in key order.
 fn later_reads(
     store: &SqliteStore,
     fixture: &Fixture,
@@ -278,6 +309,7 @@ fn later_reads(
         (IndexEntry::ChildOf(task), limit),
         (IndexEntry::PendingEventTask(task), limit),
         (IndexEntry::WaitTask(task), first),
+        (IndexEntry::WaitTask(later.child.id), limit),
     ] {
         answers.push(
             store
@@ -315,7 +347,7 @@ fn misses(fixture: &Fixture) -> (Key, DeliveryId) {
 fn measure(dir: &Path, fixture: &Fixture, current: &Event, later: &Later, open: usize) -> Costed {
     let mut connection = Connection::open(dir.join(FILE_NAME)).expect("the case's connection");
     let operations = harness::count_operations(&mut connection);
-    let mut costs = [0; 16];
+    let mut costs = [0; 17];
     let mut cost = |index: usize| costs[index] = operations.swap(0, Ordering::Relaxed);
     let store = SqliteStore::from_connection(connection, stepped()).expect("open the store");
     cost(0);
@@ -440,6 +472,7 @@ pub fn case() {
         rows(vec![Record::Task(later.child.clone())]),
         rows(vec![Record::Event(current[0].clone())]),
         waits.clone(),
+        rows(vec![Record::Wait(later.settled.clone())]),
         rows(vec![
             Record::Task(task.clone()),
             Record::Task(later.child.clone()),

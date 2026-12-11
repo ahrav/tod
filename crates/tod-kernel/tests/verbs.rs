@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::destination::Destination;
-use tod_core::ports::intake::{Batch, Intake};
+use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
-    Expect, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
-    TRANSACTION_BOUND, Transaction,
+    DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind,
+    RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -2907,6 +2907,205 @@ fn the_seed_reader_takes_decimal_u64_text_and_refuses_the_rest() {
     }
 }
 
+/// A case that reads its seed fails in a fresh process whose `TOD_SEED` does not parse, and passes under a
+/// decimal value.
+#[test]
+fn a_case_fails_under_a_seed_that_does_not_parse() {
+    let case = |seed: &str| {
+        let binary = std::env::current_exe().expect("the path of this test binary");
+        std::process::Command::new(binary)
+            .args(["--exact", "no_verb_scans_a_record_kind"])
+            .env("TOD_SEED", seed)
+            .output()
+            .expect("the test binary runs")
+    };
+    let refused = case("sixty-three");
+    assert!(!refused.status.success(), "the case fails under a text");
+    let said = String::from_utf8_lossy(&refused.stdout);
+    let rule = "is not a decimal unsigned 64-bit value";
+    assert!(said.contains(rule), "the failure names the seed: {said}");
+    let replayed = case("63");
+    let said = String::from_utf8_lossy(&replayed.stdout);
+    assert!(replayed.status.success(), "the case passes at 63: {said}");
+    assert!(said.contains("1 passed"), "the case ran: {said}");
+}
+
+#[test]
+fn a_stream_follows_its_seed_and_its_label() {
+    let draws = |seed, label| {
+        let mut stream = Stream::new(seed, label);
+        [stream.draw(), stream.draw(), stream.draw()]
+    };
+    assert_eq!(draws(7, "case"), draws(7, "case"), "one seed, one stream");
+    assert_ne!(draws(7, "case"), draws(8, "case"), "another seed");
+    assert_ne!(draws(7, "case"), draws(7, "other"), "another label");
+    let mut stream = Stream::new(7, "case");
+    for _ in 0..64 {
+        assert!((3..=5).contains(&stream.between(3, 5)));
+        assert!(stream.index(4) < 4);
+    }
+}
+
+/// Each of the six indexed reads of the hooked store runs one queued hook before it reads, so the read returns
+/// the record the hook's peer put, and counts the hook; a read with no queued hook counts none.
+#[test]
+fn each_indexed_read_runs_its_queued_hook_first_and_counts_it() {
+    let rig = Rig::new();
+    let store = Hooked::over(rig.worker_store());
+    let compartment = CompartmentId::of(rig.scope);
+    let task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let event = |n: usize| {
+        let id = EventId::mint(rig.at(), rig.draw()).unwrap();
+        let key = DeliveryKey::new(&format!("hooked-{n}")).unwrap();
+        let delivery = DeliveryId::new(rig.source.clone(), key);
+        let kind = EventKind::new("build").unwrap();
+        let hash = ContentHash::of(b"payload");
+        let mut event = Event::new(id, delivery, kind, hash, rig.scope, compartment, rig.at());
+        event.correlation_id = Some(rig.correlation());
+        event
+    };
+    let wait = |deadline: u64| {
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let deadline = Timestamp::from_millis(deadline);
+        let id = rig.correlation();
+        Wait::new(
+            id,
+            task,
+            trigger,
+            deadline,
+            rule,
+            rig.scope,
+            compartment,
+            rig.at(),
+        )
+    };
+    let keys =
+        |rows: Vec<Versioned>| -> Vec<Key> { rows.iter().map(|row| row.record().key()).collect() };
+    type Read = Box<dyn Fn(&Hooked) -> Vec<Key>>;
+    let mut reads: Vec<(&str, Record, Read)> = Vec::new();
+    let by_delivery = event(0);
+    let delivery = by_delivery.delivery_id.clone();
+    reads.push((
+        "event_by_delivery",
+        Record::Event(by_delivery),
+        Box::new(move |store| {
+            keys(
+                store
+                    .event_by_delivery(&delivery)
+                    .unwrap()
+                    .into_iter()
+                    .collect(),
+            )
+        }),
+    ));
+    let correlated = event(1);
+    let correlation = correlated.correlation_id.unwrap();
+    reads.push((
+        "pending_events_by_correlation",
+        Record::Event(correlated),
+        Box::new(move |store| {
+            keys(
+                store
+                    .pending_events_by_correlation(correlation, None, PageLimit::MAX)
+                    .unwrap(),
+            )
+        }),
+    ));
+    let open = wait(START + 10);
+    reads.push((
+        "open_waits_of_task",
+        Record::Wait(open),
+        Box::new(move |store| {
+            keys(
+                store
+                    .open_waits_of_task(task, None, PageLimit::MAX)
+                    .unwrap(),
+            )
+        }),
+    ));
+    let held = wait(START + 20);
+    reads.push((
+        "records_with",
+        Record::Wait(held),
+        Box::new(move |store| {
+            let entry = IndexEntry::OpenWaitDeadline(Timestamp::from_millis(START + 20));
+            keys(store.records_with(&entry, None, PageLimit::MAX).unwrap())
+        }),
+    ));
+    let due = wait(START + 5);
+    reads.push((
+        "records_due",
+        Record::Wait(due),
+        Box::new(move |store| {
+            let through = Timestamp::from_millis(START + 5);
+            keys(
+                store
+                    .records_due(DueIndex::OpenWaitDeadline, through, None, PageLimit::MAX)
+                    .unwrap(),
+            )
+        }),
+    ));
+    for (ran, (name, record, read)) in reads.into_iter().enumerate() {
+        let key = record.key();
+        assert_eq!(
+            read(&store),
+            vec![],
+            "{name}: nothing before the hook's put"
+        );
+        assert_eq!(
+            store.ran().before_read,
+            ran,
+            "{name}: a read with no hook counts none"
+        );
+        store.before_read(peer_put(&rig, record));
+        assert_eq!(
+            read(&store),
+            vec![key],
+            "{name}: the hook's put stands before the read"
+        );
+        assert_eq!(store.ran().before_read, ran + 1, "{name}: the hook counted");
+    }
+    let summarized = event(2);
+    let pending = |store: &Hooked| store.pending_event_summary(&rig.source).unwrap().count();
+    let before = pending(&store);
+    store.before_read(peer_put(&rig, Record::Event(summarized)));
+    assert_eq!(
+        pending(&store),
+        before + 1,
+        "pending_event_summary: the hook's put is counted"
+    );
+    assert_eq!(
+        store.ran().before_read,
+        6,
+        "pending_event_summary: the hook counted"
+    );
+}
+
+/// Two handles that share a log: each handle's `calls` holds its own, and the log holds both under their labels.
+#[test]
+fn handles_that_share_a_log_keep_their_own_calls() {
+    let (rig, _, operation, _) = refusal_control();
+    let peer = rig.destination.sharing("peer", vec![]);
+    assert!(rig.destination.deliver(&operation, b"first").is_ok());
+    assert!(peer.deliver(&operation, b"second").is_ok());
+    assert!(peer.lookup(&operation).is_ok());
+    let id = operation.id;
+    assert_eq!(
+        rig.destination.calls(),
+        vec![("deliver", id, b"first".to_vec())]
+    );
+    let own = vec![("deliver", id, b"second".to_vec()), ("lookup", id, vec![])];
+    assert_eq!(peer.calls(), own);
+    let handles: Vec<&str> = rig
+        .destination
+        .log()
+        .iter()
+        .map(|call| call.handle)
+        .collect();
+    assert_eq!(handles, ["rig", "peer", "peer"], "one log for both handles");
+    assert_eq!(peer.log(), rig.destination.log());
+}
+
 /// A rig whose kernel runs over a handle the control keeps, an operation of a leased task, and a note that no
 /// store holds yet.
 fn refusal_control() -> (Rig, Arc<InMemoryRecordStore>, Operation, Record) {
@@ -3044,4 +3243,468 @@ fn the_scan_guard_panics_on_a_scan() {
 fn the_hooked_store_panics_on_a_scan() {
     let rig = Rig::new();
     let _ = Hooked::over(rig.worker_store()).scan(RecordKind::Task);
+}
+
+fn carrying(key: &str, bytes: &[u8]) -> Arrival {
+    let kind = EventKind::new("build").unwrap();
+    Arrival::new(DeliveryKey::new(key).unwrap(), kind, vec![], bytes.to_vec())
+}
+
+#[test]
+fn a_duplicate_arrival_stores_no_event_and_puts_no_blob() {
+    let rig = Rig::new();
+    let blobs = rig.ports.ports().blob_store;
+    let compartment = CompartmentId::of(rig.scope);
+    let held = |bytes: &[u8]| {
+        let blob = blobs.get(compartment, &ContentHash::of(bytes));
+        blob.map(|blob| blob.is_some())
+    };
+    let handled = rig.take_in(arrival("handled"));
+    let done = Event {
+        status: EventStatus::Handled,
+        ..rig.event(handled)
+    };
+    rig.put(Record::Event(done));
+    rig.take_in(arrival("pending"));
+    let events = || rig.observer().scan(RecordKind::Event).unwrap();
+    let before = events();
+    let read = [
+        ("handled", &b"handled again"[..]),
+        ("pending", b"pending again"),
+        ("new", b"new"),
+        ("new", b"new again"),
+    ];
+    for (key, bytes) in read {
+        rig.ports.intake().push(&rig.source, carrying(key, bytes));
+    }
+    let outcome = rig.kernel.intake(&rig.source, 8).unwrap();
+    assert_eq!(
+        (outcome.stored.len(), outcome.duplicates),
+        (1, 3),
+        "a handled key, a pending key and a repeat inside the read are duplicates"
+    );
+    let after = events();
+    assert_eq!(after.len(), before.len() + 1, "one new event");
+    assert!(
+        before.iter().all(|row| after.contains(row)),
+        "the stored events keep their rows"
+    );
+    assert_eq!(held(b"new"), Ok(true), "the new arrival's payload");
+    for bytes in [&b"handled again"[..], b"pending again", b"new again"] {
+        assert_eq!(held(bytes), Ok(false), "a duplicate puts no payload");
+    }
+    rig.ports
+        .intake()
+        .push(&rig.source, carrying("handled", b"handled later"));
+    let outcome = rig.kernel.intake(&rig.source, 8).unwrap();
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (0, 1));
+    assert_eq!(events(), after, "a redelivered handled key stores no event");
+    assert_eq!(held(b"handled later"), Ok(false));
+}
+
+#[test]
+fn a_failed_second_delivery_lookup_leaves_the_chunk_unstored() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let source = &rig.source;
+    let cursor = || {
+        rig.observer()
+            .get(&Key::SourceCursor(source.clone()))
+            .unwrap()
+    };
+    let before = cursor();
+    for key in ["first", "second"] {
+        rig.ports.intake().push(source, arrival(key));
+    }
+    let faults = store.clone();
+    store.after_read(move || faults.fail_next_read(PortErrorKind::Unavailable));
+
+    assert_eq!(rig.kernel.intake(source, 2), Err(KernelError::Unavailable));
+    assert_eq!((store.ran().after_read, store.ran().read_faults), (1, 1));
+    assert_eq!(cursor(), before);
+    assert_eq!(rig.ports.intake().acked(source), Position::START);
+    assert!(rig.observer().scan(RecordKind::Event).unwrap().is_empty());
+    let blobs = rig.ports.ports().blob_store;
+    for bytes in [&b"first"[..], b"second"] {
+        assert_eq!(
+            blobs.get(CompartmentId::of(rig.scope), &ContentHash::of(bytes)),
+            Ok(None)
+        );
+    }
+}
+
+#[test]
+fn a_failed_indexed_read_ends_each_verb_with_unavailable() {
+    type Call = fn(&Rig, &Lease) -> Result<(), KernelError>;
+    let cases: [(&str, Call); 5] = [
+        ("intake", |rig, _| {
+            rig.kernel.intake(&rig.source, 8).map(drop)
+        }),
+        ("health", |rig, _| {
+            rig.kernel.intake_health(&rig.source).map(drop)
+        }),
+        ("registration", |rig, lease| {
+            let request = wait_on(rig.correlation(), START + 50);
+            rig.kernel.register_wait(lease, request).map(drop)
+        }),
+        ("park", |rig, lease| {
+            let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+            rig.kernel.commit_step(lease, park)
+        }),
+        ("finish", |rig, lease| {
+            let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+            rig.kernel.commit_step(lease, finish)
+        }),
+    ];
+    let fixture = || {
+        let (rig, store) = Rig::over(Hooked::over);
+        let lease = rig.leased_task("goal");
+        let request = wait_on(rig.correlation(), START + 50);
+        let open = rig.kernel.register_wait(&lease, request);
+        assert_eq!(open, Ok(WaitState::Open));
+        rig.ports.intake().push(&rig.source, arrival("goal"));
+        (rig, store, lease)
+    };
+    for (name, call) in cases {
+        let (rig, store, lease) = fixture();
+        store.fail_next_read(PortErrorKind::Unavailable);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::Unavailable,
+            || call(&rig, &lease),
+        );
+        assert_eq!(store.ran().read_faults, 1, "{name}: the failure answered");
+        assert_eq!(call(&rig, &lease), Ok(()), "{name}: the read answers");
+    }
+    let (rig, store, lease) = fixture();
+    let open = || {
+        rig.observer()
+            .open_waits_of_task(lease.task, None, PageLimit::MAX)
+    };
+    let waits = open();
+    assert_eq!(waits.as_ref().map(Vec::len), Ok(1));
+    store.fail_next_read(PortErrorKind::Unavailable);
+    assert_eq!(
+        rig.kernel.cancel_task(lease.task),
+        Err(KernelError::Unavailable)
+    );
+    assert_eq!(store.ran().read_faults, 1, "cancel: the failure answered");
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Cancelled);
+    assert_eq!(open(), waits, "the failed read cancels no wait");
+    assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
+    assert_eq!(open(), Ok(vec![]));
+}
+
+/// Stores a pending event of the rig's source that carries `shared` and is bound to `bound`.
+fn completion(rig: &Rig, key: &str, shared: CorrelationId, bound: Option<TaskId>) -> EventId {
+    let id = EventId::mint(rig.at(), rig.draw()).unwrap();
+    let delivery = DeliveryId::new(rig.source.clone(), DeliveryKey::new(key).unwrap());
+    let (kind, hash) = (EventKind::new("build").unwrap(), ContentHash::of(b"x"));
+    let compartment = CompartmentId::of(rig.scope);
+    let mut event = Event::new(id, delivery, kind, hash, rig.scope, compartment, rig.at());
+    (event.correlation_id, event.task) = (Some(shared), bound);
+    rig.put(Record::Event(event));
+    id
+}
+
+#[test]
+fn registration_selects_the_first_event_of_an_inter_page_peer_commit() {
+    for by_step in [false, true] {
+        let (rig, store) = Rig::over(Hooked::over);
+        let lease = rig.leased_task("goal");
+        let other = rig.leased_task("other");
+        let shared = rig.correlation();
+        let early = EventId::mint(rig.at(), rig.draw()).unwrap();
+        let first = completion(&rig, "theirs", shared, Some(other.task));
+        for n in 1..PageLimit::MAX.get() {
+            completion(&rig, &format!("theirs-{n}"), shared, Some(other.task));
+        }
+        let template = rig.event(first);
+        let late = EventId::mint(rig.at(), rig.draw()).unwrap();
+        let mut insert = Transaction::new();
+        for (id, key) in [(early, "early"), (late, "late")] {
+            let delivery_id = DeliveryId::new(rig.source.clone(), DeliveryKey::new(key).unwrap());
+            let event = Event {
+                id,
+                task: None,
+                delivery_id,
+                ..template.clone()
+            };
+            insert = insert.put(Record::Event(event), Expect::Absent);
+        }
+        let peer = rig.worker_store();
+        store.after_read(move || peer.commit(insert).unwrap());
+        let request = wait_on(shared, START + 50);
+        if by_step {
+            let step = Step::new(vec![], vec![request], vec![], StepEnd::Continue);
+            rig.kernel.commit_step(&lease, step).unwrap();
+        } else {
+            assert_eq!(
+                rig.kernel.register_wait(&lease, request),
+                Ok(WaitState::Completed)
+            );
+        }
+        assert_eq!(store.ran().after_read, 1);
+        assert_eq!(rig.wait(shared).state, WaitState::Completed);
+        assert_eq!(
+            (rig.event_status(early), rig.event_status(late)),
+            (EventStatus::Handled, EventStatus::Pending),
+            "by step: {by_step}"
+        );
+    }
+}
+
+#[test]
+fn a_registration_finds_its_completion_past_a_full_page_of_another_tasks_events() {
+    for by_step in [false, true] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("goal");
+        let other = rig.leased_task("other");
+        let shared = rig.correlation();
+        let theirs: Vec<EventId> = (0..=PageLimit::MAX.get())
+            .map(|n| completion(&rig, &format!("theirs-{n}"), shared, Some(other.task)))
+            .collect();
+        let unbound = completion(&rig, "unbound", shared, None);
+        assert!(
+            theirs.iter().all(|id| *id < unbound),
+            "the unbound event sorts after more than a page of the other task's"
+        );
+        let request = wait_on(shared, START + 50);
+        if by_step {
+            let step = Step::new(vec![], vec![request], vec![], StepEnd::Continue);
+            assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+        } else {
+            let registered = rig.kernel.register_wait(&lease, request);
+            assert_eq!(registered, Ok(WaitState::Completed));
+        }
+        assert_eq!(
+            rig.wait(shared).state,
+            WaitState::Completed,
+            "by a step: {by_step}"
+        );
+        let found = rig.event(unbound);
+        assert_eq!(
+            (found.status, found.task),
+            (EventStatus::Handled, Some(lease.task)),
+            "by a step: {by_step}"
+        );
+        for id in theirs {
+            assert_eq!(rig.event_status(id), EventStatus::Pending);
+        }
+    }
+}
+
+#[test]
+fn health_reads_again_when_its_verdict_changes_after_the_summary_read() {
+    let rig = Rig::new();
+    let source = rig.source.clone();
+    let event = rig.take_in(arrival("a"));
+    rig.ports.record_store().advance(STALE_AFTER_MS);
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let clock = rig.ports.record_store().worker();
+    let handled = Event {
+        status: EventStatus::Handled,
+        ..rig.event(event)
+    };
+    let put = peer_put(&rig, Record::Event(handled));
+    // The summary read finds the pending event; before it returns, the event is handled and the clock
+    // passes the bound.
+    store.after_read(move || {
+        put();
+        clock.advance(1);
+    });
+    let health = kernel.intake_health(&source).unwrap();
+    assert_eq!(store.ran().after_read, 1);
+    assert_eq!(
+        (health.state, health.pending, health.oldest_pending_at),
+        (HealthState::Stale, 0, None),
+        "the stale verdict stands beside the summary of its own instant"
+    );
+}
+
+#[test]
+fn a_verb_over_a_page_that_repeats_returns_unavailable_and_commits_nothing() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let lease = rig.leased_task("goal");
+    let other = rig.leased_task("other");
+    let compartment = CompartmentId::of(rig.scope);
+    for n in 0..PageLimit::MAX.get() {
+        let kind = EffectKind::new(&format!("effect-{n}")).unwrap();
+        let id = OperationId::derive(compartment, lease.task, Serves::Goal, &kind, &tracker());
+        let hash = ContentHash::of(b"x");
+        let (scope, at) = (rig.scope, rig.at());
+        let mut held = Operation::new(id, lease.task, hash, tracker(), scope, compartment, at);
+        held.state = OperationState::Confirmed;
+        held.receipt = Some(Receipt::new("receipt").unwrap());
+        rig.put(Record::Operation(held));
+    }
+    let shared = rig.correlation();
+    for n in 0..PageLimit::MAX.get() {
+        completion(&rig, &format!("theirs-{n}"), shared, Some(other.task));
+    }
+    let finish = || Step::new(vec![], vec![], vec![], StepEnd::Finish);
+    let request = || wait_on(shared, START + 50);
+    store.repeat_pages();
+    let calls: [&dyn Fn() -> Result<(), KernelError>; 3] = [
+        &|| rig.kernel.commit_step(&lease, finish()),
+        &|| rig.kernel.register_wait(&lease, request()).map(drop),
+        &|| {
+            let step = Step::new(vec![], vec![request()], vec![], StepEnd::Continue);
+            rig.kernel.commit_step(&lease, step)
+        },
+    ];
+    for (n, call) in calls.into_iter().enumerate() {
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::Unavailable,
+            call,
+        );
+        assert_eq!(
+            store.ran().repeated,
+            n + 1,
+            "one repeated page ends the walk"
+        );
+    }
+    // The same calls answer over a store whose pages advance.
+    let forward = rig.other_worker();
+    assert_eq!(
+        forward.register_wait(&lease, request()),
+        Ok(WaitState::Open)
+    );
+    assert_eq!(forward.commit_step(&lease, finish()), Ok(()));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
+}
+
+#[test]
+#[should_panic(expected = "a walk over a repeating store ends")]
+fn the_hooked_store_panics_on_a_walk_that_keeps_reading_a_repeated_page() {
+    let rig = Rig::new();
+    let store = Hooked::over(rig.worker_store());
+    store.repeat_pages();
+    let entry = IndexEntry::OperationTask(TaskId::mint(rig.at(), rig.draw()).unwrap());
+    let cursor = Key::Task(TaskId::mint(rig.at(), rig.draw()).unwrap());
+    for _ in 0..8 {
+        let _ = store.records_with(&entry, Some(&cursor), PageLimit::MAX);
+    }
+}
+
+#[test]
+fn a_park_checks_the_first_open_wait_of_its_task_and_no_other() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let lease = rig.leased_task("goal");
+    let mut waits: Vec<CorrelationId> = (0..3).map(|_| rig.correlation()).collect();
+    for &correlation in waits.iter().rev() {
+        let request = wait_on(correlation, START + 50);
+        let registered = rig.kernel.register_wait(&lease, request);
+        assert_eq!(registered, Ok(WaitState::Open));
+    }
+    waits.sort_unstable();
+    let committed = Arc::new(Mutex::new(Vec::new()));
+    let record = committed.clone();
+    store.record_commits(move |transaction| locked(&record).push(transaction.clone()));
+    let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&lease, park), Ok(()));
+    let committed = locked(&committed);
+    let [park] = &committed[..] else {
+        panic!("the park is one commit, got {}", committed.len());
+    };
+    let checked: Vec<&Key> = park
+        .guards()
+        .iter()
+        .filter_map(|guard| match guard {
+            Guard::Check(key, _) => Some(key),
+            Guard::Fence(..) => None,
+        })
+        .collect();
+    assert_eq!(checked, vec![&Key::Wait(waits[0])]);
+    assert_eq!(
+        store.wait_limits(),
+        vec![1],
+        "the witness read asks for one row"
+    );
+    assert_eq!(store.ran().recorded, 1);
+}
+
+#[test]
+fn a_registration_dates_its_wait_before_its_pending_event_read() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let lease = rig.leased_task("goal");
+    let correlation = rig.correlation();
+    let clock = rig.ports.record_store().worker();
+    store.before_read(move || clock.advance(5));
+    let registered = rig
+        .kernel
+        .register_wait(&lease, wait_on(correlation, START + 50));
+    assert_eq!(registered, Ok(WaitState::Open));
+    assert_eq!(
+        store.ran().before_read,
+        1,
+        "the clock moved inside the read"
+    );
+    assert_eq!(rig.wait(correlation).created_at, rig.at());
+    assert_eq!(rig.observer().now(), Ok(Timestamp::from_millis(START + 5)));
+}
+
+const STREAM: &str = "the_stream_draws_inside_its_range_and_shuffles_a_permutation";
+
+#[test]
+fn the_stream_draws_inside_its_range_and_shuffles_a_permutation() {
+    let seed = tod_seed();
+    let mut stream = Stream::new(seed, STREAM);
+    let run = format!("{STREAM} at TOD_SEED={seed}");
+    let mut drawn = [false; 3];
+    for _ in 0..256 {
+        let value = stream.between(3, 5);
+        assert!((3..=5).contains(&value), "{run}: {value} in 3..=5");
+        drawn[(value - 3) as usize] = true;
+    }
+    assert_eq!(drawn, [true; 3], "{run}: every value of the range");
+    assert_eq!(stream.between(9, 9), 9, "{run}");
+    let mut twin = Stream::new(seed, STREAM);
+    let full = Stream::new(seed, STREAM).between(0, u64::MAX);
+    assert_eq!(full, twin.draw(), "{run}: the full range is the draw");
+    let chances: Vec<bool> = (0..256).map(|_| stream.chance()).collect();
+    assert!(chances.contains(&true) && chances.contains(&false), "{run}");
+    let mut items: Vec<u32> = (0..16).collect();
+    stream.shuffle(&mut items);
+    assert_ne!(items, (0..16).collect::<Vec<_>>(), "{run}: a new order");
+    items.sort_unstable();
+    assert_eq!(items, (0..16).collect::<Vec<_>>(), "{run}: a permutation");
+}
+
+#[test]
+#[should_panic(expected = "the range 5..=3 is inverted")]
+fn the_stream_refuses_an_inverted_range() {
+    let _ = Stream::new(tod_seed(), STREAM).between(5, 3);
+}
+
+#[test]
+fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let effect = EffectRequest::new(EffectKind::new("comment").unwrap(), tracker(), b"b".into());
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let failing = rig.destination.sharing("failing", vec![]);
+    failing.fail_next(PortErrorKind::Refused);
+    let kernel = kernel_with(&rig, failing.clone());
+    assert_eq!(
+        kernel.dispatch(&lease, operation),
+        Ok(OperationState::Failed)
+    );
+    assert_eq!(failing.faults_ran(), 1, "the queued refusal answered");
+    assert_eq!(
+        failing.calls(),
+        vec![("deliver", operation, b"b".to_vec())],
+        "the handle's own call"
+    );
+    assert_eq!(
+        rig.destination.calls(),
+        vec![],
+        "the rig's handle made none"
+    );
+    assert_eq!(rig.destination.log().len(), 1, "one shared log");
 }
