@@ -3649,22 +3649,25 @@ scope or a judge record" that refuse by target, that return `NotBuilt`, and that
 `#[expect(unused_variables)]` in an `impl` block of its own: the verb now reads its task row and shares its block
 with `admission`. It extends "Two refusals the integrity cases add to `dispatch` and `read`", "The integrity binary
 starts in observe mode", "`bind` returns an optional task id" and the bullets on `read`, `register_wait` and
-`settle_wait` of "The reference kernel's verb bodies", each as the paragraphs below say; an early completion of
-`register_wait` must now also stand in the wait's compartment, beside the correlation id and the task binding.
+`register_wait` and `settle_wait` of "The reference kernel's verb bodies", each as the paragraphs below say; an early
+completion of `register_wait` must now also stand in the wait's compartment, beside the correlation id and the task
+binding. It extends "Six asserted refusals and `NotBuilt`": its `LeaseLost` bullet gains `propose_change`, which
+answers from its own read of the task row, and its `TaskCancelled` bullet gains `propose_change` beside
+`dispatch`.
 
 **Two facts on the task record.** `Task` gains `exposed: bool` and `read_private: bool`, in that order, after
 `lease_expires_at` and before the four common fields. `Task::new` keeps its five parameters and stores both as
 false. The two fields stand before the common fields at stored-form level 1: "The rules that keep stored bytes
 stable" lets the level 1 shape change until the first store that outlives a test run, and no such store exists, so
-the level stays 1. The goldens `task_plain` and `task_full` change in the same commit, `task_full` with both facts
+the level stays 1; the record module's text on where an added field stands says the same. The goldens `task_plain`
+and `task_full` change in the same commit, `task_full` with both facts
 true, and a case builds a task body with one fact set by hand, so the two fields' places are pinned in bytes. The
 tag stays 1, so nothing marks a body written before this change: a body whose first or second scope id byte is
 above 1 fails to decode, and a body whose first two scope id bytes are 0 or 1 and whose `created_at` takes three
 or more varint bytes decodes as another task. The change rests on no store from before it existing. This also
 answers the sentence of "The stored form's cases hold the values a lossy writer would change" that names the
-`Wait` swap as the one change that passes the form cases. The record module's text on where an added
-field stands says the same. No kernel commit lowers a fact: every put of an existing task starts from the row the
-verb read, so a claim, a renewal, a cancel, a park, a wake and a takeover keep both.
+`Wait` swap as the one change that passes the form cases. No kernel commit lowers a fact: every put of an existing
+task starts from the row the verb read, so a claim, a renewal, a cancel, a park, a wake and a takeover keep both.
 
 **What sets the facts.** `bind` stores `exposed` true on a task it creates from an event. A task that `bind`
 returns for a wait keeps its row, and the `read` that serves the completion sets the fact. `read` judges a closure:
@@ -3699,7 +3702,9 @@ check in the dispatch mark, after the answers that come from the operation's sta
 again. It blocks a send where a scope of the chain lacks the destination or the chain is absent, ill-formed or
 cyclic, and it defers a send of a task row that holds both facts. That row is the one the mark fetched, whose
 version the mark's commit checks, so a private read committed between the admission and the mark makes the mark
-conflict and judge again. The facts are judged at the mark alone: a private read committed after a mark leaves
+conflict and judge again. Before the admission, `dispatch` refuses with `WrongTask` an operation whose
+`compartment` differs from its task's, so a stored row of another compartment never reaches a lookup, a payload
+read or a send. The facts are judged at the mark alone: a private read committed after a mark leaves
 that send standing, and the operation it marked is delivered. `dispatch` returns `Denied(Publish)` for either
 outcome once the rows the mark read hold their versions, and the denying pass writes, looks up and sends nothing.
 A send again of a `Dispatched` operation looks the destination up after its pass is admitted and before its
@@ -3708,14 +3713,13 @@ in `Denied(Publish)` after that one lookup. The owner's restoring commit lifts a
 held intent stays `Intended`, and a held `Dispatched` operation is neither looked up nor sent by a `dispatch` that
 observes the hold, and rests until `reconcile` or a receipt confirms it. `reconcile` and `record_receipt` test no
 fact, and `request_effect` judges no authority, so it stays admitted for a held task. A parker's lease still
-dispatches an intent of its
-`Waiting` or woken task. This extends the `Denied(Publish)` bullet of "Two refusals the integrity cases add to
-`dispatch` and `read`": exposure and the private read are stored facts of the task row, set by `bind` and `read`,
-so a new lease, worker or kernel handle clears neither.
+dispatches an intent of its `Waiting` or woken task. This extends the `Denied(Publish)` bullet of "Two refusals
+the integrity cases add to `dispatch` and `read`": exposure and the private read are stored facts of the task row,
+set by `bind` and `read`, so a new lease, worker or kernel handle clears neither.
 
 **`propose_change` refuses every target.** The verb refuses, in order, an absent task with `NotFound`, a cancelled
-task with `TaskCancelled`, a lease the fence refuses with `NotLeased` or `LeaseLost`, and a task that is not
-`Running` with `IllegalTransition`. Under a current lease of a `Running` task it returns `Denied(Oversight)` for
+task with `TaskCancelled`, a lease its fetched task row refuses with `LeaseLost` or `NotLeased`, and a task that is
+not `Running` with `IllegalTransition`. Under a current lease of a `Running` task it returns `Denied(Oversight)` for
 every target. It reads neither the target nor the payload and writes nothing: no record, store version, commit
 count or blob changes. It judges the lease on the task row it fetched and commits no fence probe: a token other
 than the stored one is `LeaseLost`, and a stored token with no holder, or with one lease field set alone, is
@@ -3745,16 +3749,23 @@ removes it, as "The integrity binary starts in observe mode" has it. The three c
 
 **Limits.** A wait or an operation that one task stores is served to another task of its compartment with no fact.
 The facts do not pass between tasks: a task that requests a held task's `Intended` operation again takes it over
-with its own payload and is judged by its own row. These answer the two open questions of "Two refusals the
-integrity cases add to `dispatch` and `read`". `rebuild_prompt` and `record_model_request` are host operations
-outside the gate: they return event bytes or record event parts with no read check and set no fact, so the hold
-rests on the host serving a run each event through `read` as the receiving task. A completion of another
-compartment than its wait's stays `Pending` under the current kernel: intake health counts it in `pending` and in
-`oldest_pending_at`, so its source's oldest pending age rises with the store clock until the bound that package 8
-adds. Such an event also keeps its entry in the correlation index, so a registration's walk to the end of that
-id reads it, and a one-page read can be filled by such rows; this qualifies the sentence of "One table for all
-kinds, with index columns" that the pending indexes hold the working set alone. An approval that releases a held intent, an alert for a
-refused change request and a mark for a public compartment are later work.
+with its own payload and is judged by its own row. These answer two items that the `Denied(Publish)` bullet of "Two
+refusals the integrity cases add to `dispatch` and `read`" leaves to the gate's package: a private read asked after
+a send, which leaves a committed mark standing, and how the facts pass to other tasks, which they do not.
+`rebuild_prompt` and `record_model_request` are trusted host operations outside the gate, as "A model request
+is a trace entry whose payload is a manifest blob" has the trace: they return or record event, trace and blob parts
+with no read check and set no fact. Before the host serves replayed bytes to a run, it accounts for them for the
+receiving task by routing the
+request entry and each part's record through `read`, so a prompt with no event part from another compartment still
+sets `read_private`, and the hold rests on that routing. An unbound completion of another compartment than its
+wait's stays `Pending` under the current kernel: intake health counts it in `pending`, and in `oldest_pending_at`
+where it is the source's oldest pending event, so that age rises with the store clock until the bound that package
+8 adds. A foreign event that intake already bound to the task is left alone by matching and settlement, and a
+`commit_step` of that task can still mark it handled, which settles no wait. A pending foreign event also keeps its
+entry in the correlation index, so a registration's walk to the end of that id reads it, and a one-page read can be
+filled by such rows; this qualifies the sentence of "One table for all kinds, with index columns" that the pending
+indexes hold the working set alone. An approval that releases a held intent, an alert for a refused change request
+and a mark for a public compartment are later work.
 
 ## Measures
 

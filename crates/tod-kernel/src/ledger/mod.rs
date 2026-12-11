@@ -174,7 +174,7 @@ impl Kernel {
         }
         let (task, task_version) = self.fenced(lease, held)?;
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
-        if operation.task != task.id {
+        if operation.task != task.id || operation.compartment != task.compartment {
             return Err(KernelError::WrongTask);
         }
         // The mark and the outcome commit each take a store version of the operation.

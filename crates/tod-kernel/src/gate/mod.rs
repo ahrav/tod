@@ -25,7 +25,7 @@ struct Pass {
 impl Pass {
     /// `fact_commit` builds a put at `version` for facts missing from the actor's task. It returns `None` when
     /// the task already holds every fact required by the closure.
-    fn fact_commit(&self, mut task: Task, version: u64) -> Option<Transaction> {
+    fn fact_commit(self, mut task: Task, version: u64) -> Option<Transaction> {
         let stored = (task.exposed, task.read_private);
         task.exposed |= self.exposed;
         task.read_private |= self.read_private;

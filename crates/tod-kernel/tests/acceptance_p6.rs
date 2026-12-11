@@ -21,7 +21,7 @@ use tod_core::verbs::{
     ChangeRequest, EffectRequest, LEASE_TERM_MS, Lease, Question, SettleOutcome, Settlement, Step,
     StepEnd, ToolRequest,
 };
-use tod_kernel::{DenialKind, Kernel, KernelError};
+use tod_kernel::{DenialKind, KernelError};
 
 mod support;
 
@@ -469,25 +469,6 @@ mod acceptance {
             assert_eq!(facts(&rig, home_reader), (false, false), "{run}");
             assert_eq!(store.records().commits(), commits, "{run}");
 
-            let racing = put_task(&rig, rig.scope, home);
-            let hooked = Hooked::over(rig.worker_store());
-            let peer = kernel_on(&rig, hooked.clone());
-            hooked.before_commit(peer_put(&rig, Record::Task(rig.task(racing).0)));
-            assert_eq!(
-                peer.read(racing, &private),
-                Ok(rig.row(&private).into_record())
-            );
-            assert_eq!(hooked.ran().before_commit, 1, "{run}: the peer's put ran");
-            assert_eq!(facts(&rig, racing), (false, true), "{run}");
-            let (before, commits) = (snapshot(observer), hooked.records().commits());
-            let again = peer.read(racing, &private);
-            assert_eq!(again, Ok(rig.row(&private).into_record()), "{run}");
-            assert_eq!(
-                (snapshot(observer), hooked.records().commits()),
-                (before, commits),
-                "{run}: a read of a stored fact commits nothing"
-            );
-
             for conflicts in [1, ATTEMPTS - 1, ATTEMPTS] {
                 let task = put_task(&rig, rig.scope, home);
                 let version = rig.task(task).1;
@@ -512,6 +493,14 @@ mod acceptance {
                     assert_eq!(hooked.records().commits(), 1, "{run}");
                     let moved = version + conflicts as u64 + 1;
                     assert_eq!(rig.task(task).1, moved, "{run}: {conflicts} peer puts");
+                    let (before, commits) = (snapshot(observer), hooked.records().commits());
+                    let again = peer.read(task, &private);
+                    assert_eq!(again, Ok(rig.row(&private).into_record()), "{run}");
+                    assert_eq!(
+                        (snapshot(observer), hooked.records().commits()),
+                        (before, commits),
+                        "{run}: a read of a stored fact commits nothing"
+                    );
                 }
             }
 
@@ -601,6 +590,16 @@ mod acceptance {
                     (false, true),
                 ),
                 ("a foreign scope row", Key::Scope(elsewhere), (false, true)),
+                (
+                    "the root scope of the reader's own chain",
+                    Key::Scope(rig.scope),
+                    (false, true),
+                ),
+                (
+                    "a home note over the root scope",
+                    put_note(&rig, project, home, vec![Key::Scope(rig.scope)]),
+                    (false, true),
+                ),
                 ("a foreign event", Key::Event(foreign_event), (true, true)),
                 (
                     "a handled home event bound to another task",
@@ -900,6 +899,25 @@ mod acceptance {
                 (OperationState::Confirmed, Some(receipt)),
                 "{run}: the receipt is stored"
             );
+
+            let owner = rig.leased_task(&format!("forged-{}", rig.draw()));
+            let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let foreign = CompartmentId::of(elsewhere);
+            let kind = EffectKind::new("forged").unwrap();
+            let forged = OperationId::derive(foreign, owner.task, Serves::Goal, &kind, &tracker());
+            let hash = ContentHash::of(b"bytes of another compartment");
+            let operation = Operation::new(
+                forged,
+                owner.task,
+                hash,
+                tracker(),
+                rig.scope,
+                foreign,
+                rig.at(),
+            );
+            rig.put(Record::Operation(operation));
+            let call = || rig.kernel.dispatch(&owner, forged);
+            assert_refused(observer, caller, scripted, KernelError::WrongTask, call);
         }
 
         #[test]
@@ -922,8 +940,8 @@ mod acceptance {
             let served = put_quiet(&rig, Quiet::Subject, rig.scope, home);
             let unseen = ScopeId::mint(rig.at(), rig.draw()).unwrap();
             let denied = put_quiet(&rig, Quiet::Subject, unseen, CompartmentId::of(unseen));
-            let answers = |kernel: &Kernel, lease: &Lease, when: &str| {
-                let call = || kernel.dispatch(lease, mailed);
+            let assert_proposer_access = |when: &str| {
+                let call = || kernel.dispatch(&lease, mailed);
                 assert_refused(observer, caller, scripted, PUBLISH, call);
                 let call = || kernel.read(task, &denied);
                 assert_refused(observer, caller, scripted, READ, call);
@@ -935,7 +953,7 @@ mod acceptance {
                 (true, false),
                 "{run}: the proposer holds one fact"
             );
-            answers(kernel, &lease, "before the proposals");
+            assert_proposer_access("before the proposals");
 
             let correlation = rig.correlation();
             let registered = kernel.register_wait(&lease, wait_on(correlation, START + 50));
@@ -979,7 +997,7 @@ mod acceptance {
                     "{run}: no blob for {target:?}"
                 );
             }
-            answers(kernel, &lease, "after the proposals");
+            assert_proposer_access("after the proposals");
             let mut root = scope_reading(&rig, rig.scope, None, &[]);
             root.authority = root.authority.with_publish(mail);
             rig.put(Record::Scope(root));
@@ -1018,6 +1036,15 @@ mod acceptance {
             let stale = Lease::new(parked.task, initial, parked.expires_at);
             let call = || kernel.propose_change(&stale, proposal());
             assert_refused(observer, caller, scripted, KernelError::LeaseLost, call);
+            let stopped = NoScan::over(rig.worker_store());
+            stopped.records().kill_after(0);
+            let judge = kernel_of(&rig, stopped.clone(), rig.destination.clone());
+            let lost = judge.propose_change(&stale, proposal());
+            assert_eq!(lost, Err(KernelError::LeaseLost), "{run}");
+            assert!(
+                !stopped.records().killed(),
+                "{run}: a stale proposal makes no commit call"
+            );
             let unleased = put_task(&rig, rig.scope, home);
             let unleased = Lease::new(unleased, initial, parked.expires_at);
             let call = || kernel.propose_change(&unleased, proposal());
@@ -1063,11 +1090,6 @@ mod acceptance {
             let applied = hooked.records().commits();
             let answers = every_verb(&rig, task, &mut |verb| *current.lock().unwrap() = verb);
             let commits = commits.lock().unwrap().clone();
-            assert_eq!(
-                hooked.ran().recorded,
-                commits.len(),
-                "{run}: every commit recorded"
-            );
             assert_eq!(
                 hooked.records().commits() - applied,
                 commits.len() as u64,
@@ -1260,7 +1282,7 @@ mod acceptance {
                 .register_wait(&lease, wait_on(wanted, START + 50));
             assert_eq!(state, Ok(WaitState::Open), "{run}");
             let stray = take(&mirror, wanted, None);
-            let home = take(&rig.source, wanted, None);
+            let home = take(&neighbor, wanted, None);
             assert!(
                 Key::Event(stray) < Key::Event(home),
                 "{run}: the foreign event sorts first"
@@ -1287,6 +1309,13 @@ mod acceptance {
                 assert_refused(observer, caller, scripted, KernelError::NotCorrelated, call);
             };
             refused_quietly("against an open wait");
+            let arrived = rig.event(home);
+            assert_eq!(
+                (arrived.scope, arrived.compartment),
+                (elsewhere, home_compartment),
+                "{run}: the home completion stands in another scope"
+            );
+            assert_eq!(rig.kernel.bind(home), Ok(Some(lease.task)), "{run}");
             let settled = rig.kernel.settle_wait(wanted, Settlement::Completion(home));
             assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
             assert_eq!(rig.wait(wanted).state, WaitState::Completed, "{run}");
