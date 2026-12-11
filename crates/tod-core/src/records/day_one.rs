@@ -1,0 +1,450 @@
+//! The nine day-one records and their constructors.
+//!
+//! Each struct body holds field lines alone, in the plain form that `docs/DECISIONS.md` records under "The nine
+//! records keep one plain form, frozen at the seal": the words on a struct's fields stand in the doc above its
+//! derive line, and the field names and type texts freeze at the seal. Every record ends with the four common
+//! fields: `scope` and `compartment` place it, `created_at` is the store's time of its first write, and
+//! `schema_version` is the version of its form. Each `new` follows the rule under "What a record's constructor
+//! takes" in `docs/DECISIONS.md`.
+
+use super::{
+    Alias, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,
+    ContentHash, CorrelationId, Cost, DeliveryId, DestinationId, EventId, EventKind, EventStatus,
+    EvidenceRef, FencingToken, GoalVersion, InstructionVersion, LinkId, LinkKind, ModelVersion,
+    OperationId, OperationState, Origin, PayloadRef, Receipt, RunId, SchemaVersion, ScopeId,
+    Serves, Statement, SubjectId, SubjectKind, TaskId, TaskState, Timestamp, TraceId, TraceKind,
+    Trigger, WaitState, WorkerId,
+};
+
+/// A scope: the bound of a goal, the authority it grants and the budget it may spend.
+///
+/// `parent` is the delegator's scope and is `None` for a root scope. `authority` is what this scope grants; a
+/// task's effective authority is the intersection of the grants from its scope to the root. `budget` holds the
+/// spend cap. A scope's own `scope`
+/// field equals its `id` (see [`Scope::is_well_formed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub id: ScopeId,
+    pub parent: Option<ScopeId>,
+    pub goal_version: GoalVersion,
+    pub authority: Authority,
+    pub budget: Budget,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+/// An event: one delivery of a source.
+///
+/// `delivery_id` is the source and the source's own key, by which a redelivery is recognized. `subjects` are
+/// the subjects the event concerns. `payload_hash` is the hash of the delivered bytes. `task` is the task the
+/// event is bound to, and `correlation_id` the wait correlation the event completes, where it carries one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub id: EventId,
+    pub delivery_id: DeliveryId,
+    pub subjects: Vec<SubjectId>,
+    pub kind: EventKind,
+    pub payload_hash: ContentHash,
+    pub status: EventStatus,
+    pub task: Option<TaskId>,
+    pub correlation_id: Option<CorrelationId>,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+/// A task: work that one worker at a time holds under a lease.
+///
+/// `parent_task` is the delegating task. `serves` names the goal or the finding the task works for.
+/// `lease_holder` is the worker that holds the lease and `lease_expires_at` the store's time after which
+/// another worker may claim; the two are set together (see [`Task::is_well_formed`]). `fencing_token` rises
+/// with each grant of the lease, so a commit under an older token applies nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub id: TaskId,
+    pub parent_task: Option<TaskId>,
+    pub serves: Serves,
+    pub lease_holder: Option<WorkerId>,
+    pub fencing_token: FencingToken,
+    pub state: TaskState,
+    pub lease_expires_at: Option<Timestamp>,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+/// A wait: a task's registered expectation of a completion event.
+///
+/// `correlation_id` identifies the wait and is the value a completion event carries. `task` is the waiting
+/// task. `deadline` is the earliest store time at which a timeout may settle the wait while it is still open; a
+/// wait that completed before the deadline stays completed. `cancel_rule` says when the wait is cancelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub correlation_id: CorrelationId,
+    pub task: TaskId,
+    pub trigger: Trigger,
+    pub deadline: Timestamp,
+    pub cancel_rule: CancelRule,
+    pub state: WaitState,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+/// An operation: the record of an effect from its intent to its receipt.
+///
+/// `id` is derived from the logical action, so every attempt of one action shares it. `payload_hash` is the
+/// hash of the bytes to send, `destination` the destination that receives them, and `receipt` the
+/// destination's own reference for the accepted write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operation {
+    pub id: OperationId,
+    pub task: TaskId,
+    pub payload_hash: ContentHash,
+    pub receipt: Option<Receipt>,
+    pub state: OperationState,
+    pub destination: DestinationId,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+/// A trace entry: one step of a run, such as a model call or a tool call.
+///
+/// `run` is the run that took the step and `kind` the step's label. `model_version` and
+/// `instruction_version` name the model and the instructions where the step used them. `payload_ref` points to
+/// the step's bytes and `cost` is what the step spent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceEntry {
+    pub id: TraceId,
+    pub task: TaskId,
+    pub run: RunId,
+    pub kind: TraceKind,
+    pub model_version: Option<ModelVersion>,
+    pub instruction_version: Option<InstructionVersion>,
+    pub payload_ref: PayloadRef,
+    pub cost: Cost,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+/// A subject: a thing the agent tracks, such as a failing test, under its `kind` label and its `aliases`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subject {
+    pub id: SubjectId,
+    pub aliases: Vec<Alias>,
+    pub kind: SubjectKind,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+/// A link between two subjects. It reads "`from` `kind` `to`": a `caused_by` link from a failure to a change
+/// says the failure was caused by the change.
+///
+/// `origin` says who drew the link. `evidence` holds the references it rests on, and `checked_commit` the
+/// commit at which it was last checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub id: LinkId,
+    pub from: SubjectId,
+    pub to: SubjectId,
+    pub kind: LinkKind,
+    pub origin: Origin,
+    pub evidence: Vec<EvidenceRef>,
+    pub checked_commit: Option<CommitId>,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+/// A claim: a statement about a subject, made by the run `origin_run`.
+///
+/// `evidence` holds the references the claim rests on. `untrusted_origin` is `true` for a claim drawn from
+/// untrusted input. `state` starts at `Claimed`; a claim certifies nothing until it is verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    pub id: ClaimId,
+    pub subject: SubjectId,
+    pub statement: Statement,
+    pub origin_run: RunId,
+    pub evidence: Vec<EvidenceRef>,
+    pub untrusted_origin: bool,
+    pub state: ClaimState,
+    pub scope: ScopeId,
+    pub compartment: CompartmentId,
+    pub created_at: Timestamp,
+    pub schema_version: SchemaVersion,
+}
+
+impl Scope {
+    /// Builds a root scope: `parent` is `None` and `scope` is `id`. A delegated scope is built the same way and
+    /// then given its `parent`.
+    #[must_use]
+    pub fn new(
+        id: ScopeId,
+        authority: Authority,
+        budget: Budget,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            parent: None,
+            goal_version: GoalVersion::INITIAL,
+            authority,
+            budget,
+            scope: id,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+
+    /// `true` when `scope` equals `id`. It reads no other field.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        self.scope == self.id
+    }
+}
+
+impl Event {
+    /// Builds a `Pending` event with no subjects, no task and no correlation id.
+    #[must_use]
+    pub fn new(
+        id: EventId,
+        delivery_id: DeliveryId,
+        kind: EventKind,
+        payload_hash: ContentHash,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            delivery_id,
+            subjects: Vec::new(),
+            kind,
+            payload_hash,
+            status: EventStatus::Pending,
+            task: None,
+            correlation_id: None,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Task {
+    /// Builds a `Pending` task with no parent, no lease and the initial fencing token.
+    #[must_use]
+    pub fn new(
+        id: TaskId,
+        serves: Serves,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            parent_task: None,
+            serves,
+            lease_holder: None,
+            fencing_token: FencingToken::INITIAL,
+            state: TaskState::Pending,
+            lease_expires_at: None,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+
+    /// `true` when `lease_holder` and `lease_expires_at` are both set or both empty. It reads no other field.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        self.lease_holder.is_some() == self.lease_expires_at.is_some()
+    }
+}
+
+impl Wait {
+    /// Builds an `Open` wait.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        correlation_id: CorrelationId,
+        task: TaskId,
+        trigger: Trigger,
+        deadline: Timestamp,
+        cancel_rule: CancelRule,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            correlation_id,
+            task,
+            trigger,
+            deadline,
+            cancel_rule,
+            state: WaitState::Open,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Operation {
+    /// Builds an `Intended` operation with no receipt.
+    #[must_use]
+    pub fn new(
+        id: OperationId,
+        task: TaskId,
+        payload_hash: ContentHash,
+        destination: DestinationId,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            task,
+            payload_hash,
+            receipt: None,
+            state: OperationState::Intended,
+            destination,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl TraceEntry {
+    /// Builds a trace entry with no model version and no instruction version.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        id: TraceId,
+        task: TaskId,
+        run: RunId,
+        kind: TraceKind,
+        payload_ref: PayloadRef,
+        cost: Cost,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            task,
+            run,
+            kind,
+            model_version: None,
+            instruction_version: None,
+            payload_ref,
+            cost,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Subject {
+    /// Builds a subject with no aliases.
+    #[must_use]
+    pub fn new(
+        id: SubjectId,
+        kind: SubjectKind,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            aliases: Vec::new(),
+            kind,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Link {
+    /// Builds a link from `from` to `to` with no evidence and no checked commit.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        id: LinkId,
+        from: SubjectId,
+        to: SubjectId,
+        kind: LinkKind,
+        origin: Origin,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            from,
+            to,
+            kind,
+            origin,
+            evidence: Vec::new(),
+            checked_commit: None,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}
+
+impl Claim {
+    /// Builds a `Claimed` claim with no evidence.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        id: ClaimId,
+        subject: SubjectId,
+        statement: Statement,
+        origin_run: RunId,
+        untrusted_origin: bool,
+        scope: ScopeId,
+        compartment: CompartmentId,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            subject,
+            statement,
+            origin_run,
+            evidence: Vec::new(),
+            untrusted_origin,
+            state: ClaimState::Claimed,
+            scope,
+            compartment,
+            created_at,
+            schema_version: SchemaVersion::INITIAL,
+        }
+    }
+}

@@ -260,6 +260,95 @@ so no part of it needs `unsafe`, and the attribute keeps it that way. It covers 
 `tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks. `tod-kernel`, the other
 crate of the core layer, takes the same attribute with its first code.
 
+### The nine records keep one plain form, frozen at the seal
+
+`Scope`, `Event`, `Task`, `Wait`, `Operation`, `TraceEntry`, `Subject`, `Link` and `Claim` stand once each, in
+`crates/tod-core/src/records/day_one.rs`, in one plain form: `pub struct Name {` on one line with no generic
+parameter and no where clause, each field as `pub name: Type,` on a line of its own, nothing else inside the body,
+and the derives (`Debug`, `Clone`, `PartialEq`, `Eq`) above the struct line. A field's type text is a bare type
+name of the workspace, with `bool`, `Option<..>` and `Vec<..>` as the only std types, and no comma, module path or
+alias. The campaign's grader reads the structs by text pattern and seals the name and the type text of every
+field; after the seal a field changes only by a decision panel's ruling, and a record may gain a field only with
+a default that every existing constructor assigns. Because a body holds no comment, the words on a record's fields
+stand in the doc above its derive line, beside this file and the specification's decision 2. Every record holds the
+four common fields `scope`, `compartment`, `created_at` and `schema_version` as its own fields, the `Scope` record
+included. In each struct the record's own fields come first, in the specification's order, and the four common
+fields last. No second `pub struct` of one of the nine names stands anywhere in the core's `src/`, comments
+included, so a text search finds each record once.
+
+### Four fields beyond the build plan's table
+
+Four fields stand beyond the build plan's table, each read from the record by a verb or an invariant, so that a
+successor works from the record alone: `Task.lease_expires_at`, the store's time after which another worker may
+claim (I6); `Event.task`, the binding of an event to its task (I1); `Event.correlation_id`, by which a wait finds
+a completion that arrived before it registered (I3); and `Operation.destination`, from which a successor
+reconciles an operation without the request that made it (I2, I4). No other field is added.
+
+### Two auxiliary records and `Key`
+
+Two records stand beside the nine, in `crates/tod-core/src/records/auxiliary.rs`, in the same struct layout and
+with the four common fields; `SourceCursor.stale_after_ms` is a `u64`, the one std number the specification gives
+them. `SourceCursor` (`source`, `position`, `checked_at`, `last_failure`,
+`stale_after_ms`) is one record for each source: it registers the source, gives the source's events their scope
+and compartment, and carries the evidence of intake health, the store's time of the last good read, the last
+failed read and the staleness bound in milliseconds. `Note` (`id`, `subjects`, `sources`, `body`) is a derived,
+rebuildable record that lists the records it cites by key and holds the hash of its text; it authorizes nothing
+by itself, and a read of it is checked against every record it cites and, through each cited note, every record
+that note cites, to the note chain depth; an unresolved source or a chain past the depth denies the read. The grader does not seal them; the sealed
+test file freezes what it uses of them.
+
+`Key`, in `records/key.rs`, has one variant for each of the eleven records, in the order of the nine and then
+the two, and each variant holds the record's identity: its id, a `Wait`'s correlation id, and a
+`SourceCursor`'s source, since a source has one cursor. `Key` derives `Ord`, so keys order by record kind in the
+order of the variants and then by identity, a total order the store's scans follow. It carries no
+`#[non_exhaustive]`. When a new record kind is added, the compiler flags each match on `Key` that lists the
+variants and has no catch-all arm; a match with a catch-all arm takes the new kind silently, so the core's own
+matches on `Key` list the variants and use no catch-all arm. A new record kind takes a new variant at the end,
+so the order of the existing kinds stays as it is. It stands here because `Note.sources` names it; `Record` and
+`RecordKind` come with the record store.
+
+### What a record's constructor takes
+
+Each of the eleven records has `new`, which sets `schema_version` to `SchemaVersion::INITIAL` itself and takes
+every other field except these: a field of type `Option<..>` or `Vec<..>` starts empty; a state or status field
+starts at its first value (`TaskState::Pending`, `WaitState::Open`, `OperationState::Intended`,
+`ClaimState::Claimed`, `EventStatus::Pending`); `fencing_token` starts at `FencingToken::INITIAL` and
+`goal_version` at `GoalVersion::INITIAL`; a scope's own `scope` is its `id`; and a source cursor's `position` is
+`Position::START`. A caller sets those fields through the public fields. Decision 3 of the specification says a
+constructor takes the record's required fields; this rule makes "required" exact, because the seal freezes the
+parameter lists that the sealed test file calls (`Scope`, `SourceCursor`, `Subject`, `Claim`, `Note` and `Task`)
+and later tickets build against them. The parameters follow the struct's field order, so the record's own fields
+come first and `scope`, `compartment` and `created_at` last:
+
+| Record | `new` takes |
+|---|---|
+| `Scope` | `id`, `authority`, `budget`, `compartment`, `created_at` |
+| `Event` | `id`, `delivery_id`, `kind`, `payload_hash`, `scope`, `compartment`, `created_at` |
+| `Task` | `id`, `serves`, `scope`, `compartment`, `created_at` |
+| `Wait` | `correlation_id`, `task`, `trigger`, `deadline`, `cancel_rule`, `scope`, `compartment`, `created_at` |
+| `Operation` | `id`, `task`, `payload_hash`, `destination`, `scope`, `compartment`, `created_at` |
+| `TraceEntry` | `id`, `task`, `run`, `kind`, `payload_ref`, `cost`, `scope`, `compartment`, `created_at` |
+| `Subject` | `id`, `kind`, `scope`, `compartment`, `created_at` |
+| `Link` | `id`, `from`, `to`, `kind`, `origin`, `scope`, `compartment`, `created_at` |
+| `Claim` | `id`, `subject`, `statement`, `origin_run`, `untrusted_origin`, `scope`, `compartment`, `created_at` |
+| `SourceCursor` | `source`, `stale_after_ms`, `scope`, `compartment`, `created_at` |
+| `Note` | `id`, `body`, `scope`, `compartment`, `created_at` |
+
+The four constructors over clippy's limit of seven arguments (`Wait`, `TraceEntry`, `Link`, `Claim`) carry
+`#[allow(clippy::too_many_arguments)]`, as the ticket asks, so that all eleven take their fields the same way.
+Of the four, the sealed file calls `Claim::new` alone, and a parameter struct for it would add a type the seal
+would also freeze. A field added later gets a default that every existing constructor assigns, so no
+parameter list changes. The constructors are plain functions, not `const fn`, so such a default may be a value that only a
+runtime call builds, such as a checked label. `Scope::new` builds a root scope; a delegated scope is built by
+the same call and then given its `parent`, the delegator's scope, through the public field. `Claim::new` takes
+`untrusted_origin` as the `bool` the field holds, `true` for a claim drawn from untrusted input. A `Link` reads
+"`from` `kind` `to`": a `caused_by` link from a failure to a change says the failure was caused by the change, and
+`Link::new` takes `from` before `to`.
+
+The two cross-field rules are pure methods, since the fields are public and a caller can break either:
+`Scope::is_well_formed` holds when `scope` equals `id`, and `Task::is_well_formed` when `lease_holder` and
+`lease_expires_at` are both set or both empty. A constructor's output passes both.
+
 ## Ports
 
 ## Kernel verbs
