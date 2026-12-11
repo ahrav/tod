@@ -2091,7 +2091,7 @@ mod acceptance {
                         .mode()
                         & 0o777
                 };
-                for masked in [0o400, 0o200] {
+                for masked in [0o400, 0o200, 0o000] {
                     for at in [log, shm] {
                         owner_file(&path, &base);
                         owner_file(at, b"");
@@ -2110,36 +2110,6 @@ mod acceptance {
                                 fs::remove_file(name).expect("remove the fixture");
                             }
                         }
-                    }
-                }
-                owner_file(&path, &base);
-                owner_file(log, b"");
-                fs::set_permissions(log, Permissions::from_mode(0o000)).expect("set 0000");
-                if fs::File::open(log).is_ok() {
-                    eprintln!(
-                        "refused_compartment_files: the process opens a file without its owner's bits, so the case skips the log it cannot repair"
-                    );
-                } else {
-                    let unopenable = || {
-                        let found = fs::symlink_metadata(log).expect("stat the log");
-                        let others = [&path, shm, journal].map(|name| fs::read(name).ok());
-                        (found.len(), mode(log), others)
-                    };
-                    let before = unopenable();
-                    for refused in [
-                        store.get(home, &hash).map(|_| ()),
-                        store.put(home, &payload).map(|_| ()),
-                    ] {
-                        let refused = refused.expect_err("an unopenable empty log is refused");
-                        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
-                        assert!(refused.detail().contains("files write"), "{refused}");
-                    }
-                    assert_eq!(unopenable(), before, "an unopenable log: unchanged");
-                }
-                fs::set_permissions(log, Permissions::from_mode(0o600)).expect("set 0600");
-                for name in &names {
-                    if name.exists() {
-                        fs::remove_file(name).expect("remove the fixture");
                     }
                 }
                 for bit in MODE_BITS {

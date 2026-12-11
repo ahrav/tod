@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata, OpenOptions, Permissions};
+use std::fs::{self, Metadata, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -119,7 +119,7 @@ impl FsBlobStore {
     /// no regular file at the file's name or at an engine file's name (`NotRegularFile`), a group or other
     /// mode bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a file
     /// longer than 2^41 - 512 bytes (`Length`), a rollback journal, and an engine file that holds bytes
-    /// without its owner's write bit (both `Unsupported`); then it gives 0600 to an empty log or index at
+    /// without its owner's write bit (both `Unsupported`); then it gives 0600 by path to an empty log or index at commentlint: allow(JUDGE)
     /// another mode through `owner_only`.
     pub(crate) fn opened<'s>(
         &self,
@@ -398,20 +398,20 @@ fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
     }
 }
 
-/// `owner_only` gives an empty engine file 0600 through a handle on the file the metadata read found, as the
-/// engine gives a log or index it creates under the umask or a default access list right after its create, so
-/// a process killed between those two steps leaves no file that fails later opens. It refuses a file its
-/// owner can neither read nor write, a file other than the one of one link that the read found, and one that
-/// meanwhile holds bytes at another mode, each as `Unsupported`.
-fn owner_only(path: &Path, found: &Metadata) -> Result<(), OpenError> {
-    let handle = File::open(path)
-        .or_else(|_| OpenOptions::new().write(true).open(path))
-        .map_err(|_| OpenError::unsupported(WRITES))?;
-    let held = handle.metadata().map_err(OpenError::io(METADATA))?;
+/// `owner_only` sets 0600 by path when a second metadata read finds an empty, singly linked file with commentlint: allow(JUDGE)
+/// `found`'s device and inode. The engine sets 0600 on a log or index right after it creates one under the commentlint: allow(JUDGE)
+/// umask, so this repairs the mode where a process died between the create and the mode change. The change commentlint: allow(JUDGE)
+/// by path keeps the process's POSIX locks on the file, which a close of any descriptor of it releases; the commentlint: allow(JUDGE)
+/// engine holds its log locks on the index. A mode change by path needs no read or write permission, so a commentlint: allow(JUDGE)
+/// file at 0000 is repaired too. A name that vanished between the reads passes, and the engine creates it commentlint: allow(JUDGE)
+/// again. Another file, and one that meanwhile holds bytes at a mode other than 0600, are `Unsupported`. commentlint: allow(JUDGE)
+pub(crate) fn owner_only(path: &Path, found: &Metadata) -> Result<(), OpenError> {
+    let Some(held) = regular(path)? else {
+        return Ok(());
+    };
     let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
     if same && held.len() == 0 {
-        handle
-            .set_permissions(Permissions::from_mode(OWNER_FILE))
+        fs::set_permissions(path, Permissions::from_mode(OWNER_FILE))
             .map_err(OpenError::io("set an engine file's mode"))?;
     } else if !same || held.permissions().mode() & 0o777 != OWNER_FILE {
         return Err(OpenError::unsupported(WRITES));

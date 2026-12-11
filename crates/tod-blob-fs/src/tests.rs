@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tod_core::port_error::PortErrorKind;
@@ -1258,5 +1258,169 @@ fn a_released_close_copies_no_frame_and_removes_only_an_idle_log() {
         !log.exists() && !index.exists(),
         "the last close with no frame waiting removes the log and index"
     );
+    dir.finish();
+}
+
+/// A child run of this test binary finds a compartment's file in `PEER` and tries the writer's lock on it.
+const PEER: &str = "TOD_BLOB_FS_PEER";
+
+/// The repair of an engine file's mode runs while a second handle of the same process holds the writer's
+/// lock through the compartment's index. The call takes the metadata of the index from when it stood empty,
+/// as a lazy open that read it in the engine's create window does, and finds it at 0600 with the index's
+/// bytes. A descriptor opened and closed on the index there would release every POSIX lock the process
+/// holds on it, so a peer process would take the writer's lock; the peer finds it busy, and the handle then
+/// commits.
+#[test]
+fn the_repair_of_a_mode_keeps_the_locks_a_handle_holds_on_the_index() {
+    use rusqlite::config::DbConfig;
+    use rusqlite::{Connection, OpenFlags, params};
+
+    use crate::file::{owner_only, sidecar};
+    const CASE: &str = "tests::the_repair_of_a_mode_keeps_the_locks_a_handle_holds_on_the_index";
+    if let Some(path) = std::env::var_os(PEER) {
+        let peer = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .expect("open the file as a peer");
+        peer.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("hold the peer's close checkpoint");
+        peer.busy_timeout(std::time::Duration::ZERO)
+            .expect("ask once for the lock");
+        let taken = peer.execute_batch("BEGIN IMMEDIATE").is_ok();
+        println!(
+            "peer: {}",
+            if taken {
+                "took the writer's lock"
+            } else {
+                "busy"
+            }
+        );
+        return;
+    }
+    let home = compartment(41);
+    let dir = fresh("repair-keeps-locks");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let (first, second) = (b"first".as_slice(), b"second".as_slice());
+    let made = created(&dir, &root, Durability::Full);
+    assert_eq!(made.put(home, first), Ok(ContentHash::of(first)));
+    drop(made);
+    let store = open(&root);
+    let path = store.path(home);
+    let index = sidecar(&path, "-shm");
+    assert!(!index.exists(), "the last close removed the index");
+    fs::File::create(&index).expect("make an empty index");
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).expect("set 0600");
+    let empty = fs::symlink_metadata(&index).expect("read the empty index");
+    assert_eq!(
+        store.get(home, &ContentHash::of(first)),
+        Ok(Some(first.to_vec()))
+    );
+    let held = |sql: &str| {
+        let state = store.lock();
+        let connection = &state.open[&home].connection;
+        connection
+            .execute(
+                sql,
+                params![&ContentHash::of(second).as_bytes()[..], second],
+            )
+            .map(|_| ())
+    };
+    store.lock().open[&home]
+        .connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the writer's lock");
+    let now = fs::symlink_metadata(&index).expect("read the index");
+    assert!(
+        now.len() > 0 && now.ino() == empty.ino(),
+        "the engine maps the same index"
+    );
+    assert_eq!(
+        owner_only(&index, &empty),
+        Ok(()),
+        "an index at 0600 with bytes passes"
+    );
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
+        .env(PEER, &path)
+        .output()
+        .expect("run the peer");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the peer runs: {said}");
+    assert!(
+        said.contains("peer: busy"),
+        "the handle keeps the writer's lock: {said}"
+    );
+    held("INSERT INTO blob (hash, data) VALUES (?1, ?2)").expect("write through the handle");
+    store.lock().open[&home]
+        .connection
+        .execute_batch("COMMIT")
+        .expect("commit through the handle");
+    drop(store);
+    let reader = open(&root);
+    for bytes in [first, second] {
+        assert_eq!(
+            reader.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.to_vec()))
+        );
+    }
+    drop(reader);
+    dir.finish();
+}
+
+/// `owner_only` gives 0600 by path to an empty file of one link that the first metadata read found, a file
+/// at 0000 included, which no open of its owner could read or write; it passes a name that vanished and
+/// refuses a file that meanwhile holds bytes at another mode, a replaced file and a second link.
+#[test]
+fn the_repair_of_a_mode_sets_0600_by_path_and_checks_the_file() {
+    use crate::file::owner_only;
+    let dir = fresh("repair-by-path");
+    let at = dir.made_file(dir.join("index"));
+    let mode = |at: &Path| fs::symlink_metadata(at).expect("stat").permissions().mode() & 0o777;
+    let planted = |bits: u32| {
+        fs::File::create(&at).expect("make the file");
+        fs::set_permissions(&at, fs::Permissions::from_mode(bits)).expect("set the mode");
+        fs::symlink_metadata(&at).expect("read the file")
+    };
+    let refused = Err(OpenError::unsupported("check that the files write"));
+    for bits in [0o000, 0o200, 0o400] {
+        let found = planted(bits);
+        assert_eq!(owner_only(&at, &found), Ok(()), "{bits:03o}");
+        assert_eq!(mode(&at), 0o600, "{bits:03o}: 0600");
+        fs::remove_file(&at).expect("remove the file");
+    }
+    let found = planted(0o400);
+    fs::remove_file(&at).expect("remove the file");
+    assert_eq!(owner_only(&at, &found), Ok(()), "a vanished name passes");
+    assert!(!at.exists(), "the vanished name stays absent");
+    for bits in [0o400, 0o600] {
+        let found = planted(0o400);
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        fs::write(&at, b"index").expect("write bytes");
+        fs::set_permissions(&at, fs::Permissions::from_mode(bits)).expect("set the mode");
+        let expected = if bits == 0o600 {
+            Ok(())
+        } else {
+            refused.clone()
+        };
+        assert_eq!(owner_only(&at, &found), expected, "bytes at {bits:03o}");
+        assert_eq!(mode(&at), bits, "bytes at {bits:03o}: the mode stays");
+        assert_eq!(fs::read(&at).expect("read"), b"index", "the bytes stay");
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        fs::remove_file(&at).expect("remove the file");
+    }
+    let found = planted(0o400);
+    let other = dir.made_file(dir.join("other"));
+    fs::File::create(&other).expect("make another file");
+    fs::rename(&other, &at).expect("replace the file");
+    assert_ne!(fs::symlink_metadata(&at).expect("stat").ino(), found.ino());
+    assert_eq!(owner_only(&at, &found), refused, "a replaced file");
+    fs::remove_file(&at).expect("remove the file");
+    let found = planted(0o400);
+    let link = dir.made_file(dir.join("link"));
+    fs::hard_link(&at, &link).expect("link the file");
+    assert_eq!(owner_only(&at, &found), refused, "a second link");
+    assert_eq!(mode(&at), 0o400, "a linked file keeps its mode");
+    for name in [&at, &link] {
+        fs::remove_file(name).expect("remove the file");
+    }
     dir.finish();
 }

@@ -86,13 +86,14 @@
 //! The root has mode 0700 and every file in it 0600, whatever the process's umask and whatever default commentlint: allow(JUDGE)
 //! access list the root inherits. `create` sets each mode it makes through a handle or by the root's path. commentlint: allow(JUDGE)
 //! The engine creates a log or index under the umask and the access list, and right after sets 0600 through commentlint: allow(JUDGE)
-//! its handle; before the engine opens a compartment's file, the lazy open gives 0600 through a handle to an commentlint: allow(JUDGE)
-//! empty log or index of one link at another mode without a group or other bit, which a process killed commentlint: allow(JUDGE)
-//! between those two steps leaves. Two effects remain. Between the engine's create and its mode change, commentlint: allow(JUDGE)
-//! another connection's open of the compartment can fail as `Unavailable`, and a retry succeeds. An empty commentlint: allow(JUDGE)
-//! log or index that its owner can neither read nor write, which such a kill under a umask that takes both commentlint: allow(JUDGE)
-//! owner bits leaves, is `Unsupported` until its mode is repaired. A default access list's named entries commentlint: allow(JUDGE)
-//! stay on a file, with no permission under the mode's empty group bits. commentlint: allow(JUDGE)
+//! its handle; before the engine opens a compartment's file, the lazy open gives 0600 by path to an empty commentlint: allow(JUDGE)
+//! log or index of one link at another mode without a group or other bit, which a process killed between commentlint: allow(JUDGE)
+//! those two steps leaves, 0000 included. The adapter opens the log alone beside the engine: the repair commentlint: allow(JUDGE)
+//! compares a second metadata read with the first and changes the mode by path, since closing any commentlint: allow(JUDGE)
+//! descriptor of the index would release the locks this process's connections hold on it. Two effects commentlint: allow(JUDGE)
+//! remain. Between the engine's create and its mode change, another connection's open of the compartment commentlint: allow(JUDGE)
+//! can fail as `Unavailable`, and a retry succeeds. A default access list's named entries stay on a file, commentlint: allow(JUDGE)
+//! with no permission under the mode's empty group bits. commentlint: allow(JUDGE)
 
 #![forbid(unsafe_code)]
 
