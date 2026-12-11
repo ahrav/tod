@@ -4806,7 +4806,75 @@ fn equal_read_holds_its_rules(store: &dyn RecordStore, other: &dyn RecordStore, 
         "{rule}"
     );
     pages_hold_each_record_once(store, other, &[&paged]);
+    refused_commit_changes_no_read(store, other, &paged, name);
     leaves_in_the_commit_that_changes_it(store, other, &paged, name);
+}
+
+/// A refusal leaves every entry of the stored body and of the refused body unchanged.
+fn refused_commit_changes_no_read(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    paged: &Paged,
+    name: &str,
+) {
+    let fixture = paged.rows[paged.rows.len() / 2].record();
+    let blocker = paged.rows[0].record();
+    let key = fixture.key();
+    let version = get(store, &key)
+        .expect("the fixture's middle row")
+        .version();
+    let index = match paged.read.entry() {
+        IndexEntry::ClaimableFrom(_) => Some(DueIndex::ClaimableFrom),
+        IndexEntry::OpenWaitDeadline(_) => Some(DueIndex::OpenWaitDeadline),
+        _ => None,
+    };
+    let mut changes = vec![paged.read.leave(fixture)];
+    if let Some(index) = index {
+        let at = index.time_of(fixture).expect("a match holds the index");
+        changes.push(moved_to(index, fixture, at));
+    }
+    let far = Timestamp::from_millis(u64::MAX);
+    for changed in changes {
+        let mut entries = index_entries(fixture);
+        entries.extend(index_entries(&changed));
+        let reads = || {
+            let with = |entry: &IndexEntry| {
+                read_in_pages(
+                    store,
+                    &PagedRead::With(entry.clone()),
+                    PageLimit::MAX,
+                    |_| {},
+                )
+            };
+            let with: Vec<Vec<Versioned>> = entries.iter().map(with).collect();
+            let due = index.map(|index| walk_due(store, index, far, None, PageLimit::MAX));
+            (with, due, get(store, &key))
+        };
+        let before = reads();
+        let leaving = put(&changed, Expect::Version(version));
+        let refusals = [
+            (
+                leaving.clone().put(blocker.clone(), Expect::Absent),
+                CommitError::Conflict(blocker.key()),
+            ),
+            (
+                leaving.clone().fence(nobody(), FencingToken::INITIAL),
+                CommitError::Fenced(nobody()),
+            ),
+            (
+                leaving.put(changed.clone(), Expect::Version(version)),
+                CommitError::Invalid,
+            ),
+        ];
+        for (transaction, failure) in refusals {
+            for handle in [store, other] {
+                let rule = format!("{name}: a commit that fails as {failure:?} is refused");
+                refused(handle, transaction.clone(), failure.clone(), &rule);
+                let rule = format!("{name}: a refused commit changes no indexed read");
+                assert_eq!(reads(), before, "{rule}");
+            }
+        }
+    }
 }
 
 /// The test moves the fixture's middle record out of the read through `other`, reads the record under its new
@@ -5972,6 +6040,7 @@ mod tests {
         WithDropsLandedEntries,
         WithKeepsAStaleEntry,
         WithCapsATimeEntryAtOnePage,
+        WithKeepsARefusedEntry,
         DueOrdersByKey,
         DueReadsTheClock,
         DueRepeatsTheCursorRow,
@@ -5999,6 +6068,8 @@ mod tests {
         stray: Option<Key>,
         /// The index entries of each key's first stored record, which `WithKeepsAStaleEntry` matches on.
         stale: Mutex<BTreeMap<Key, Vec<IndexEntry>>>,
+        /// The index entries of each put of a refused commit, which `WithKeepsARefusedEntry` matches on.
+        refused: Mutex<Vec<(Key, Vec<IndexEntry>)>>,
     }
 
     impl<'a> Faulty<'a> {
@@ -6016,6 +6087,7 @@ mod tests {
                 first_subject_count: Mutex::new(None),
                 stray: None,
                 stale: Mutex::new(BTreeMap::new()),
+                refused: Mutex::new(Vec::new()),
             }
         }
 
@@ -6560,10 +6632,12 @@ mod tests {
                 Fault::WithReadsResultOfAClaimedClaim
                     | Fault::WithReadsThroughATime
                     | Fault::WithKeepsAStaleEntry
+                    | Fault::WithKeepsARefusedEntry
             ) {
                 return self.inner.records_with(entry, after, limit);
             }
             let stale = self.stale.lock().unwrap_or_else(PoisonError::into_inner);
+            let refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
             let held = |row: &Versioned| {
                 let record = row.record();
                 let holds = index_entries(record).contains(entry);
@@ -6586,6 +6660,12 @@ mod tests {
                     (Fault::WithKeepsAStaleEntry, _, _) => stale
                         .get(&record.key())
                         .map_or(holds, |entries| entries.contains(entry)),
+                    (Fault::WithKeepsARefusedEntry, _, _) if !landed => {
+                        let kept = |(key, entries): &(Key, Vec<IndexEntry>)| {
+                            *key == record.key() && entries.contains(entry)
+                        };
+                        holds || refused.iter().any(kept)
+                    }
                     _ => holds,
                 }
             };
@@ -6765,6 +6845,13 @@ mod tests {
                 .map(|put| put.record().clone())
                 .collect();
             let outcome = self.inner.commit(transaction);
+            if self.fault == Fault::WithKeepsARefusedEntry
+                && outcome.is_err()
+                && outcome != Err(CommitError::Unavailable)
+            {
+                let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+                refused.extend(stored.iter().map(|put| (put.key(), index_entries(put))));
+            }
             if self.fault == Fault::StoppedWritesAnotherSubject
                 && outcome == Err(CommitError::Unavailable)
             {
@@ -7257,6 +7344,12 @@ mod tests {
     )]
     fn the_second_suite_catches_a_time_entry_that_ends_after_one_page() {
         run_faulty(Fault::WithCapsATimeEntryAtOnePage);
+    }
+
+    #[test]
+    #[should_panic(expected = "a refused commit changes no indexed read")]
+    fn the_second_suite_catches_a_refused_put_that_keeps_its_index_entry() {
+        run_faulty(Fault::WithKeepsARefusedEntry);
     }
 
     #[test]
