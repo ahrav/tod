@@ -1,13 +1,15 @@
 //! The two auxiliary records, `SourceCursor` and `Note`, and their constructors.
 //!
 //! They keep the layout of the nine day-one records: field lines alone in each struct body, the words on the
-//! fields in the doc above the derive line, and the four common fields last.
+//! fields in the doc above the derive line, and at stored-form level 1 the four common fields last; a field added
+//! at a later level stands after `schema_version`.
 
 use super::{
     CompartmentId, ContentHash, IntakeFailure, Key, NoteId, Position, SchemaVersion, ScopeId,
     SourceId, SubjectId, Timestamp,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A source cursor: one for each source, which registers the source and carries the evidence of its intake
 /// health.
 ///
@@ -28,6 +30,7 @@ pub struct SourceCursor {
     pub schema_version: SchemaVersion,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// A note: a derived, rebuildable record about `subjects`, citing the records in `sources` by key, with the
 /// hash of its text in `body`. A note authorizes nothing by itself; a read of it is checked against the
 /// records it cites.
