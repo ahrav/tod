@@ -56,7 +56,7 @@ mod bench {
         }
 
         /// The sum of `count` over one arm of every episode of `mode`.
-        fn total(mode: &ModeRun, arm: fn(&Episode) -> &Arm, count: fn(&Arm) -> u64) -> u64 {
+        fn total(mode: &ModeRun, arm: Pick, count: fn(&Arm) -> u64) -> u64 {
             mode.episodes
                 .iter()
                 .map(|episode| count(arm(episode)))
@@ -70,6 +70,12 @@ mod bench {
         fn baseline(episode: &Episode) -> &Arm {
             &episode.baseline
         }
+
+        /// One arm of an episode.
+        type Pick = fn(&Episode) -> &Arm;
+
+        /// Both arms, by the names the score line gives them.
+        const ARMS: [(&str, Pick); 2] = [("ledger", ledger), ("baseline", baseline)];
 
         fn writes(arm: &Arm) -> u64 {
             arm.writes.iter().map(|held| held.len() as u64).sum()
@@ -104,11 +110,24 @@ mod bench {
                     Some(rows * EPISODES),
                     "the required count of {name} at TOD_SEED={seed}"
                 );
+                for (arm, pick) in ARMS {
+                    let figures = [
+                        ("duplicates", total(mode, pick, Arm::duplicates)),
+                        ("completions", total(mode, pick, Arm::completions)),
+                        ("sends", total(mode, pick, |arm| arm.sends)),
+                    ];
+                    for (figure, value) in figures {
+                        assert_eq!(
+                            counts[arm][figure].as_u64(),
+                            Some(value),
+                            "the line's {arm} {figure} of {name} against the run at TOD_SEED={seed}"
+                        );
+                    }
+                }
                 for (n, episode) in mode.episodes.iter().enumerate() {
-                    for (arm, held) in
-                        [("ledger", &episode.ledger), ("baseline", &episode.baseline)]
-                    {
-                        let fired = held.faults;
+                    for (arm, pick) in ARMS {
+                        let held = pick(episode);
+                        let (fired, rows) = (held.faults, episode.required.len() as u64);
                         if mode.mode == Mode::None {
                             assert_eq!(
                                 fired, 0,
@@ -116,18 +135,15 @@ mod bench {
                             );
                         } else {
                             assert!(
-                                fired > 0,
-                                "{name} fires a fault in the {arm} arm of episode {n} at TOD_SEED={seed}"
+                                fired >= rows,
+                                "{name} fires a fault for each of {rows} rows in the {arm} arm of episode {n} at TOD_SEED={seed}"
                             );
                         }
                     }
                 }
             }
             let control = mode(run, "none");
-            for (arm, pick) in [
-                ("ledger", ledger as fn(&Episode) -> &Arm),
-                ("baseline", baseline),
-            ] {
+            for (arm, pick) in ARMS {
                 let counts = &limbo["modes"]["none"][arm];
                 assert_eq!(
                     total(control, pick, writes),
@@ -181,6 +197,24 @@ mod bench {
                 );
                 for (n, episode) in mode.episodes.iter().enumerate() {
                     let arm = &episode.ledger;
+                    for to in &episode.required {
+                        let rows = arm.operations.iter().filter(|op| op.destination == *to);
+                        assert_eq!(
+                            rows.count(),
+                            1,
+                            "{name} episode {n}: one operation row for {} at TOD_SEED={seed}",
+                            to.as_str()
+                        );
+                    }
+                    for write in arm.writes.iter().flatten() {
+                        let id = write.operation_id();
+                        let stored = arm.operations.iter().find(|op| op.id == id);
+                        assert_eq!(
+                            stored.map(|op| op.state),
+                            Some(OperationState::Confirmed),
+                            "{name} episode {n}: a held write's operation at TOD_SEED={seed}"
+                        );
+                    }
                     for operation in &arm.operations {
                         let mut held = arm.writes.iter().flatten();
                         let write = held.find(|write| write.operation_id() == operation.id);
@@ -221,11 +255,7 @@ mod bench {
         fn arms_agree_without_a_fault() {
             let run = run();
             let control = mode(run, "none");
-            let arms = [
-                ("ledger", ledger as fn(&Episode) -> &Arm),
-                ("baseline", baseline),
-            ];
-            for (arm, pick) in arms {
+            for (arm, pick) in ARMS {
                 let figures = [
                     ("writes", total(control, pick, writes)),
                     ("completions", total(control, pick, Arm::completions)),

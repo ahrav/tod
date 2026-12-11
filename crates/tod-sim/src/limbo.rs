@@ -375,14 +375,17 @@ impl Plan {
         let text = |row: usize| format!("{label}-row-{row}");
         let destination = |row| DestinationId::new(&text(row)).expect("a short destination text");
         let required: Vec<_> = (0..mode.rows()).map(destination).collect();
-        let faults = required.iter().enumerate();
-        let aimed = faults.filter_map(|(row, to)| Some((to.clone(), mode.fault(row, tail)?)));
+        let rows = required.iter().enumerate();
+        let aimed = rows.filter_map(|(row, to)| Some((to.clone(), mode.fault(row, tail)?)));
+        // The draws keep this order: service, tail, the two port seeds, the two worker ids.
+        let seeds = [draws.next(), draws.next()];
+        let workers = [draws.next().into(), draws.next().into()];
         Self {
             aimed: aimed.collect(),
             label,
             required,
-            seeds: [draws.next(), draws.next()],
-            workers: [draws.next().into(), draws.next().into()],
+            seeds,
+            workers,
         }
     }
 
@@ -393,6 +396,16 @@ impl Plan {
             let payload = format!("{}: the {wording} wording", to.as_str());
             EffectRequest::new(kind.clone(), to.clone(), payload.into_bytes())
         })
+    }
+}
+
+/// Dispatches `id`, and returns whether the destination answered `Unavailable`. Every other error stops the
+/// harness, since the kernel stores each other answer of a send as the operation's state.
+fn dispatched(kernel: &Kernel, lease: &Lease, id: OperationId) -> bool {
+    match kernel.dispatch(lease, id) {
+        Ok(_) | Err(KernelError::OutcomeUnknown) => false,
+        Err(KernelError::Unavailable) => true,
+        Err(error) => panic!("dispatch answers with a stored state or Unavailable, not {error}"),
     }
 }
 
@@ -425,13 +438,13 @@ fn ledger(plan: &Plan) -> Arm {
     let kernel = Fixture::kernel(&fixture.ports, faulty.clone(), plan.workers[0]);
     let task = fixture.task(&kernel, &plan.label);
     let mut lease = kernel.claim(task).expect("a new task's first claim");
-    let mut ids: Vec<OperationId> = plan
+    let ids: Vec<OperationId> = plan
         .requests("first")
         .map(|r| request(&kernel, &lease, r))
         .collect();
     for &id in &ids {
         for attempt in 1..=ATTEMPTS {
-            if kernel.dispatch(&lease, id) != Err(KernelError::Unavailable) || attempt == ATTEMPTS {
+            if !dispatched(&kernel, &lease, id) || attempt == ATTEMPTS {
                 break;
             }
             store.advance(RETRY_MS);
@@ -456,15 +469,10 @@ fn ledger(plan: &Plan) -> Arm {
         .map(|r| request(&successor, &lease, r))
         .collect();
     for &id in &again {
-        let _ = successor.dispatch(&lease, id);
+        dispatched(&successor, &lease, id);
     }
     settle(store, &faulty);
-    for id in again {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    for &id in &ids {
+    for &id in ids.iter().chain(&again) {
         successor.reconcile(id).expect("a lookup answers");
     }
     let rows = store
@@ -478,12 +486,8 @@ fn ledger(plan: &Plan) -> Arm {
         })
         .collect();
     let confirmed = |to: &DestinationId| {
-        let stored = operations
-            .iter()
-            .filter(|operation| operation.destination == *to);
-        stored
-            .into_iter()
-            .any(|operation| operation.state == OperationState::Confirmed)
+        let held = |op: &Operation| op.destination == *to && op.state == OperationState::Confirmed;
+        operations.iter().any(held)
     };
     let completed = plan.required.iter().map(confirmed).collect();
     faulty.arm(&plan.required, completed, operations)
@@ -598,7 +602,10 @@ mod tests {
         Serves, TaskId, Timestamp,
     };
 
-    use super::{Fault, Faulty, LATE_MS, Mode, TAIL_MS, duplicates, tail_delay};
+    use super::{
+        Arm, Fault, Faulty, LATE_MS, Mode, Plan, TAIL_MS, baseline, duplicates, ledger, run, score,
+        tail_delay,
+    };
 
     fn to() -> DestinationId {
         DestinationId::new("billing-0-row-0").unwrap()
@@ -774,5 +781,63 @@ mod tests {
             [lost, lost, dropped, dropped],
             "the first half of the batch is written"
         );
+    }
+
+    /// Each arm's held writes for each row, completions, sends and fired faults in one episode of each mode,
+    /// written out from the ticket's rules for the two arms.
+    #[test]
+    fn each_arm_follows_its_rules_in_each_mode() {
+        type Figures = (&'static [usize], &'static [bool], u64, u64);
+        let (yes, no) = (&[true][..], &[false][..]);
+        let table: [(Mode, Figures, Figures); 13] = [
+            (Mode::TimeoutPre, (&[0], no, 1, 1), (&[1], yes, 2, 1)),
+            (Mode::TimeoutPost, (&[1], yes, 1, 1), (&[2], yes, 2, 1)),
+            (Mode::TimeoutLate, (&[1], yes, 1, 1), (&[2], yes, 2, 1)),
+            (Mode::TimeoutLateTail, (&[1], yes, 1, 1), (&[2], yes, 2, 1)),
+            (Mode::Http500Pre, (&[0], no, 1, 1), (&[1], yes, 2, 1)),
+            (Mode::Http500Post, (&[1], yes, 1, 1), (&[2], yes, 2, 1)),
+            (
+                Mode::PartialTimeout,
+                (&[1, 1, 0, 0], &[true, true, false, false], 4, 4),
+                (&[2, 2, 1, 1], &[true; 4], 8, 4),
+            ),
+            (
+                Mode::DuplicateDelivery,
+                (&[1], yes, 1, 1),
+                (&[1], yes, 1, 1),
+            ),
+            (Mode::Http503Transient, (&[1], yes, 2, 1), (&[1], yes, 2, 1)),
+            (Mode::RateLimit, (&[1], yes, 2, 1), (&[1], yes, 2, 1)),
+            (Mode::Outage, (&[0], no, 4, 4), (&[0], no, 3, 3)),
+            (Mode::SchemaDrift, (&[0], no, 1, 1), (&[0], no, 1, 1)),
+            (Mode::None, (&[1], yes, 1, 0), (&[1], yes, 1, 0)),
+        ];
+        let figures = |arm: &Arm| {
+            let writes: Vec<usize> = arm.writes.iter().map(Vec::len).collect();
+            (writes, arm.completed.clone(), arm.sends, arm.faults)
+        };
+        let expect = |(writes, completed, sends, faults): Figures| {
+            (writes.to_vec(), completed.to_vec(), sends, faults)
+        };
+        for (mode, ledger_figures, baseline_figures) in table {
+            let plan = Plan::new(0, mode, 0, 0);
+            assert_eq!(
+                figures(&ledger(&plan)),
+                expect(ledger_figures),
+                "the ledger arm in {mode:?}"
+            );
+            assert_eq!(
+                figures(&baseline(&plan)),
+                expect(baseline_figures),
+                "the baseline in {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_is_a_function_of_its_seed() {
+        assert_eq!(run(7), run(7));
+        assert_eq!(score(&run(7)).line(), score(&run(7)).line());
+        assert_ne!(run(7), run(8), "the seed varies the workload");
     }
 }
