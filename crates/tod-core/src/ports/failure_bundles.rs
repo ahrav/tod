@@ -400,6 +400,10 @@ mod tests {
             let bytes = [&tag[..], &FIRST[1..]].concat();
             assert_eq!(decode(&bytes), Err(BundleError::Version { found }));
         }
+        let longer_than_u64 = [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
+        ];
+        assert_eq!(decode(&longer_than_u64), Err(BundleError::Malformed));
         let max = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
         assert_eq!(decode(&max), Err(BundleError::Version { found: u64::MAX }));
         // A tag 1 with a needless byte is still the tag 1: the bytes are not compared with their re-encoding.
