@@ -323,12 +323,15 @@ mod conformance {
             let (release, released) = mpsc::channel::<()>();
             let armed = Arc::new(AtomicBool::new(false));
             let hook = Arc::clone(&armed);
+            let released_commit = Arc::new(AtomicBool::new(false));
+            let hook_released = Arc::clone(&released_commit);
             let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store");
             connection
                 .commit_hook(Some(move || {
                     if hook.swap(false, Ordering::SeqCst) {
                         let _ = entered.send(());
-                        let _ = released.recv_timeout(DEADLINE);
+                        let release = released.recv_timeout(DEADLINE);
+                        hook_released.store(release.is_ok(), Ordering::SeqCst);
                     }
                     false
                 }))
@@ -381,6 +384,10 @@ mod conformance {
             }
             commits.join().expect("the writer ends");
             assert!(held, "one scan ran inside a held commit");
+            assert!(
+                released_commit.load(Ordering::SeqCst),
+                "the held commit waited for its release, not for its timeout"
+            );
             assert!(partial > 0, "some scan read a part of the batches");
             let count = ours(reader.scan(RecordKind::Subject).expect("a scan"));
             assert_eq!(count, keys.len(), "every batch landed");
@@ -394,6 +401,8 @@ mod conformance {
             let (entered, inside) = mpsc::channel();
             let (release, released) = mpsc::channel::<()>();
             let (at, counted) = (Arc::clone(&pause_at), Arc::clone(&steps));
+            let released_scan = Arc::new(AtomicBool::new(false));
+            let handler_released = Arc::clone(&released_scan);
             let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store");
             connection
                 .progress_handler(
@@ -402,7 +411,8 @@ mod conformance {
                         let pause = at.load(Ordering::SeqCst);
                         if pause != 0 && counted.fetch_add(1, Ordering::SeqCst) + 1 == pause {
                             let _ = entered.send(());
-                            let _ = released.recv_timeout(DEADLINE);
+                            let release = released.recv_timeout(DEADLINE);
+                            handler_released.store(release.is_ok(), Ordering::SeqCst);
                         }
                         false
                     }),
@@ -444,6 +454,10 @@ mod conformance {
             release.send(()).expect("release the scan");
             let paused = scan.join().expect("the paused scan ends");
             pause_at.store(0, Ordering::SeqCst);
+            assert!(
+                released_scan.load(Ordering::SeqCst),
+                "the paused scan waited for its release, not for its timeout"
+            );
             assert_eq!(
                 paused, before,
                 "the paused scan reads the state before the commit"
