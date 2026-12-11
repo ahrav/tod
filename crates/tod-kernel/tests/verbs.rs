@@ -3521,6 +3521,81 @@ fn a_failed_indexed_read_ends_each_verb_with_unavailable() {
     assert_eq!(open(), Ok(vec![]));
 }
 
+#[test]
+fn a_failed_read_at_each_place_ends_the_queue_the_context_and_the_tree_cancel() {
+    type Call = fn(&Rig, TaskId) -> Result<(), KernelError>;
+    let cases: [(&str, usize, bool, Call); 3] = [
+        ("next_work", 3, false, |rig, _| {
+            rig.kernel.next_work(PageLimit::MAX).map(drop)
+        }),
+        ("wake_context", 3, false, |rig, task| {
+            rig.kernel.wake_context(task).map(drop)
+        }),
+        ("cancel_task", 4, true, |rig, task| {
+            rig.kernel.cancel_task(task)
+        }),
+    ];
+    for (name, reads, commits, call) in cases {
+        let mut nth = 1;
+        loop {
+            let (rig, store) = Rig::over(Hooked::over);
+            let lease = rig.leased_task("goal");
+            let (correlation, deadline) = (rig.correlation(), START + 50);
+            let open = rig
+                .kernel
+                .register_wait(&lease, wait_on(correlation, deadline));
+            assert_eq!(open, Ok(WaitState::Open));
+            let child = TaskId::mint(rig.at(), rig.draw()).unwrap();
+            let compartment = CompartmentId::of(rig.scope);
+            let mut below = Task::new(child, Serves::Goal, rig.scope, compartment, rig.at());
+            below.parent_task = Some(lease.task);
+            rig.put(Record::Task(below));
+            rig.observer().set(Timestamp::from_millis(deadline));
+
+            if nth == 1 {
+                store.fail_next_read(PortErrorKind::Unavailable);
+            } else {
+                let faults = store.clone();
+                store.after_read(move || faults.fail_next_read(PortErrorKind::Unavailable));
+                (2..nth).for_each(|_| store.after_read(|| ()));
+            }
+            if commits {
+                let first = call(&rig, lease.task);
+                if store.ran().read_faults == 0 {
+                    assert_eq!(first, Ok(()), "{name}: every read answers");
+                    break;
+                }
+                assert_eq!(first, Err(KernelError::Unavailable), "{name}: read {nth}");
+            } else if nth > reads {
+                assert_eq!(call(&rig, lease.task), Ok(()), "{name}: every read answers");
+                assert_eq!(store.ran().read_faults, 0, "{name}: {reads} indexed reads");
+                break;
+            } else {
+                assert_refused(
+                    rig.observer(),
+                    store.records(),
+                    &rig.destination,
+                    KernelError::Unavailable,
+                    || call(&rig, lease.task),
+                );
+                assert_eq!(store.ran().read_faults, 1, "{name}: read {nth} failed");
+            }
+            assert_eq!(
+                call(&rig, lease.task),
+                Ok(()),
+                "{name}: the repeat after read {nth}"
+            );
+            if commits {
+                let states = [lease.task, child].map(|id| rig.task(id).0.state);
+                assert_eq!(states, [TaskState::Cancelled; 2], "{name}: read {nth}");
+                assert_eq!(rig.wait(correlation).state, WaitState::Cancelled);
+            }
+            nth += 1;
+        }
+        assert!(nth > reads, "{name}: {reads} reads or more can fail");
+    }
+}
+
 /// Stores a pending event of the rig's source that carries `shared` and is bound to `bound`.
 fn completion(rig: &Rig, key: &str, shared: CorrelationId, bound: Option<TaskId>) -> EventId {
     let id = EventId::mint(rig.at(), rig.draw()).unwrap();

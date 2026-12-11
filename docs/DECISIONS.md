@@ -3664,7 +3664,10 @@ case reaches the matching read's one page, which the ticket listed as not reache
 ahead of it the eligible completion is offered, and with 64 the timeout. The wake case narrows each scope of the
 chain in turn, and moves each scope's row once after both scope loads, which answers `Contended`. The kernel's
 verb test of a cancel at the last token adds a live child at that token under a live root: the call answers
-`OutOfRange` with the root's commit kept and the child and its own child unchanged.
+`OutOfRange` with the root's commit kept and the child and its own child unchanged. A further verb test fails
+each indexed read of `next_work`, `wake_context` and the tree cancel in turn: the call answers `Unavailable`, the
+two polls leave the store equal, and the repeat answers `Ok`. The cases place no failed point read and no failed
+read of the store's clock inside these verbs, since the shared support holds a fault for indexed reads alone.
 
 ### Indexed intake, wait registration and refused opens
 
