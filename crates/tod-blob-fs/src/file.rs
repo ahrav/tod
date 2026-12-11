@@ -48,8 +48,9 @@ impl FsBlobStore {
     /// the connection's checkpoint on close first and restores the caller's setting only on success, so a commentlint: allow(JUDGE)
     /// refused connection, which `adopt` drops, leaves the log it found as it was and copies no frame into the commentlint: allow(JUDGE)
     /// file; where `adopt` found no log, index or journal before its first read, the close removes an idle
-    /// log and index that read made, and under the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`), which
-    /// the caller can set on the connection, it leaves both. A failed put that leaves the
+    /// log and index that read made; under the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`), which
+    /// the caller can set on the connection, and on a connection the engine opened read-only, which the write
+    /// check refuses, the close leaves both. A failed put that leaves the
     /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and commentlint: allow(JUDGE)
     /// the next call on the compartment opens the file through the lazy open. commentlint: allow(JUDGE)
     ///
@@ -94,8 +95,8 @@ impl FsBlobStore {
     /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and commentlint: allow(JUDGE)
     /// chunk clear, and its owner keeps the duties the crate's durability section states for such a writer:
     /// the file's length and its log's committed size within both limbs of the bound, in whole pages. A
-    /// restore copies one snapshot into a new directory and must close every descriptor it opened on a
-    /// restored file before any
+    /// restore copies one snapshot into a new directory, places the marker last and must close every
+    /// descriptor it opened on a restored file before any
     /// connection opens that file; under `Full` it syncs the restored files, any
     /// log beside them and the root, then syncs the marker under a private name, renames it into place last commentlint: allow(JUDGE)
     /// and syncs the root again, with no marker where a sync failed before the rename, all before any commentlint: allow(JUDGE)
@@ -214,7 +215,8 @@ impl FsBlobStore {
     /// refused file keeps its bytes. `admit` refuses an attached database before its first statement, so
     /// every connection that reaches `release` holds the main file alone. `admit` clears the chunk size and
     /// the memory map and then reads whether a log, an index or a journal stands beside the file (`made`);
-    /// where none does, `release` lets the close remove the log and index that the first read made.
+    /// where none does, `release` lets the close remove the log and index that the first read made, on a
+    /// connection that writes and holds no persistent log.
     fn install(
         &self,
         state: &mut State,
@@ -389,14 +391,15 @@ impl Bound {
     }
 }
 
-/// If a database is attached, `admit` returns `Unsupported` before the connection executes a statement or
-/// `admit` reads `made`, so the connection checkpoints only the main file on close. Before `admit` reads
-/// `made`, the main file's chunk size is cleared and `mmap_size` is 0, so the close checkpoint's size hint
-/// leaves the file's length unchanged before the checkpoint reads the interrupt. The interrupt stays set
-/// until a statement starts, and none runs before the close, so the close's checkpoint stops before it
-/// copies a frame's first page: where frames wait in the log, the close fails its checkpoint and keeps the
-/// log and index. With zero pending frames, the engine identifies the last connection by acquiring an
-/// exclusive lock on the file, then removes the log and index unless `SQLITE_FCNTL_PERSIST_WAL` is enabled.
+/// An attachment refusal returns before `admit` reads `made`, so it reaches no `release`, and its close, with
+/// the checkpoint held, checkpoints no database; every connection `release` receives holds the main file
+/// alone. Before `admit` reads `made`, the main file's chunk size is cleared and `mmap_size` is 0, so the
+/// close checkpoint's size hint leaves the file's length unchanged before the checkpoint reads the
+/// interrupt. The interrupt stays set until a statement starts, and none runs before the close, so the
+/// close's checkpoint stops before it copies a frame's first page: where frames wait in the log, the close
+/// fails its checkpoint and keeps the log and index. With zero pending frames, the engine identifies the
+/// last connection by acquiring an exclusive lock on the file, then removes the log and index unless
+/// `SQLITE_FCNTL_PERSIST_WAL` is enabled or the engine opened the connection read-only.
 pub(crate) fn release(connection: &Connection) {
     connection.get_interrupt_handle().interrupt();
     drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, false));

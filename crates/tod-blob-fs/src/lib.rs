@@ -32,9 +32,9 @@
 //! marker under a private name and syncs it, renames it to `LAYOUT` last and syncs the root again, as commentlint: allow(JUDGE)
 //! `create` publishes its own marker from a private name, and it leaves no marker where a sync failed commentlint: allow(JUDGE)
 //! before the rename. A failed sync of the root after the rename is a failed restore: it leaves a marker
-//! that `open` accepts, and a power loss can erase the rename. Every sync must finish before `open`,
-//! `adopt` or any other program opens a restored file: the first put of a handle syncs the root and the log
-//! alone, and a
+//! that `open` accepts, and a power loss can erase the rename, so a destination whose last root sync failed
+//! is not used. Every sync must succeed before `open`, `adopt` or any other program opens a restored file:
+//! the first put of a handle syncs the root and the log alone, and a
 //! repeat acknowledges a row it finds in the file with no sync of that file. The syncs belong to commentlint: allow(JUDGE)
 //! [`Durability::Full`] alone. commentlint: allow(JUDGE)
 //!
@@ -83,7 +83,7 @@
 //! refuse a file whose length in whole pages of the file's page size, a partial last page counted, passes
 //! 2^31 pages or the byte limit in whole pages; the page limit binds at 512-byte pages, at 1 TiB. Puts
 //! through the store's own connections keep the file within both limits. The lazy open and `adopt` refuse
-//! an attached database first, and then clear the main file's
+//! an attached database directly after the transaction check, and then clear the main file's
 //! chunk size and set `mmap_size` to 0 on each connection they check, before the first check whose refusal
 //! turns the close checkpoint back on, so the file's length is its page count times its page size after a
 //! store checkpoint. They then set the engine's `max_page_count` to the page cap, the lower limit in whole
@@ -100,7 +100,8 @@
 //! compartment's file and any log, index or journal the open found as they were: the refused connection's commentlint: allow(JUDGE)
 //! close copies no frame into the file. Where the open found none of them before its first read, that commentlint: allow(JUDGE)
 //! close, where it is the file's last and no frame waits in the log, removes the log and index the read commentlint: allow(JUDGE)
-//! made; with `SQLITE_FCNTL_PERSIST_WAL` enabled on the connection, that close preserves both. A log that
+//! made; with `SQLITE_FCNTL_PERSIST_WAL` enabled on the connection, and on a connection the engine opened
+//! read-only, that close preserves both. A log that
 //! holds a peer's frames stays with its index. A handle
 //! is quarantined by an engine error of the commentlint: allow(JUDGE)
 //! probe, `BEGIN`, the upsert or `COMMIT` other than a busy probe or `BEGIN` or an oversized payload, by commentlint: allow(JUDGE)

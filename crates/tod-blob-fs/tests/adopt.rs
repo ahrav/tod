@@ -562,8 +562,8 @@ mod adopt {
     /// connection's lock keeps the peer's close from checkpointing, so the connection's close is the attached
     /// file's last and finds the peer's frames past the file's length. The compartment's file runs in
     /// rollback mode, so committed write-ahead frames reside only in the attached file's log. `adopt` refuses
-    /// the attachment before every other check and keeps the close checkpoint held; a close checkpoint would
-    /// round the attached file up to 65,536 bytes through its chunk size.
+    /// the attachment directly after the transaction check and keeps the close checkpoint held; a close
+    /// checkpoint would round the attached file up to 65,536 bytes through its chunk size.
     #[test]
     fn a_refused_attachment_keeps_the_attached_files_length_and_log() {
         let at = compartment(11);

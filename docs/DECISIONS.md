@@ -2243,8 +2243,8 @@ chunk size or memory map: the close's checkpoint sends its size hint (`SQLITE_FC
 reads the interrupt, and the hint rounds the file up to a whole chunk, or under a memory map extends it to the
 log's committed size, so a refused `adopt` changed the file's length. The two settings follow the four checks
 that refuse before `made`, which keep the close checkpoint held and every other setting as the caller gave it:
-the attachment check runs first, from the connection's database slots with no statement (the ninth delta
-round's C5), so that every connection a refusal releases holds the main file alone, and the file check runs
+the attachment check runs directly after the transaction check, from the connection's database slots with
+no statement (the ninth delta round's C5, its place stated by the tenth delta round's C14), so that every connection a refusal releases holds the main file alone, and the file check runs
 before any setting, as "A compartment's file is checked as the record store's file is"
 states, and the engine answers the chunk control on a memory database with `SQLITE_NOTFOUND`. `mmap_size` is
 set by its pragma, which loads no schema, so that the pager's own limit is 0 as well: the pager hands its
@@ -2406,8 +2406,9 @@ connection holds the main file alone.
   frames wait, the file's last close syncs the log, sends its size hint where the log's committed size passes
   the file's length, which with no chunk size and no memory map changes nothing, and stops before it copies a
   frame's first page, keeping the log and index; where none wait, it removes the idle log and index, or, where
-  the caller set the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`) on the connection, leaves both (the
-  ninth delta round's C4). The file's length and bytes stay as they were, and no other file is open on the
+  the caller set the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`) on the connection, or where the
+  engine opened the connection read-only, which the write check refuses, leaves both (the ninth delta round's
+  C4 and the tenth delta round's C8). The file's length and bytes stay as they were, and no other file is open on the
   connection.
 - `admit` returns `Ok`: `install` gives the caller's checkpoint on close back, or the engine's default for the
   lazy open, and installs the connection, with the chunk size and the memory map at 0; a failure of that step
@@ -2501,8 +2502,10 @@ checkpoint stops before it copies a frame's first page: where frames wait in the
 the close keeps the log and its index, and where none wait and the close is the file's last, which the engine
 learns from a lock on the file that no other connection holds, the engine removes both, except on an adopted
 connection whose caller set the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`), whose close leaves the
-log and index the open made (the ninth delta round's C4). A refused open beside
-no engine file thus leaves the root's listing as it found it, and one beside a log or index leaves them as they
+log and index the open made (the ninth delta round's C4), and on a connection the engine opened read-only,
+whose close leaves the log and index its first read made before the write check refused it (the tenth delta
+round's C8). A refused open beside no engine file, on a connection that writes and holds no persistent log,
+thus leaves the root's listing as it found it, and one beside a log or index leaves them as they
 were. The lead's ruling named a removal by name of an empty log or index; the engine sets the index at 3 bytes
 or more when it opens it, and an unlink by name of a log or index that a peer holds open splits that peer from
 later openers, so the removal is the engine's own, under its lock. The behaviour rests on the bundled engine's
@@ -2597,7 +2600,8 @@ first syncs each
 compartment's file and any log beside it, and the root; then it writes the marker under a private name and
 syncs it, renames it to `LAYOUT` last and syncs the root again; it leaves no marker where a sync failed before
 the rename; and every sync
-finishes before any connection opens a restored file, by `open`, by `adopt` or by any other program, as "A
+succeeds before any connection opens a restored file, by `open`, by `adopt` or by any other program, and a
+destination whose last root sync failed is not used (the tenth delta round's C2), as "A
 restore places the marker last, behind the syncs" states. The crate's documentation states both parts beside
 the path sentence, and `open` and `adopt` point to them; the syncs alone are a duty of `Full` (the fifth delta
 round's C5, split by the sixth delta round's C6, with its C2 and C3, and ordered by the seventh delta round's
@@ -2704,8 +2708,8 @@ publishes its own marker from a private name, so that a marker a power loss leav
 logs, entries and marker bytes. The restore leaves no marker where a sync failed before the rename (the eighth
 delta round's C1; the text before placed the marker and then synced it, and promised no marker for any failed
 sync). A failed sync of the root after the rename is a failed restore that leaves a marker `open` accepts, and
-a power loss can erase the rename; (the ninth delta round's C1). Every
-sync finishes, and the restore closes its descriptors of the restored files, before any connection of any
+a power loss can erase the rename (the ninth delta round's C1), so a destination whose last root sync failed
+is not used. Every sync succeeds, and the restore closes its descriptors of the restored files, before any connection of any
 program opens a restored file, by `open`, by `adopt` or otherwise, a connection the caller opens and
 configures before `adopt` included, since closing a descriptor of a file releases every POSIX lock the process
 holds on it. The first put of a handle syncs the root and the log alone, and a repeat acknowledges a row it
