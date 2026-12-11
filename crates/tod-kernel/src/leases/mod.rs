@@ -42,7 +42,7 @@ impl Kernel {
             let token = held
                 .fencing_token
                 .successor()
-                .filter(|token| token.successor().is_some())
+                .filter(|token| token.get() < u64::MAX)
                 .ok_or(KernelError::OutOfRange)?;
             let expires_at = expiry(now)?;
             held.state = state;

@@ -3519,9 +3519,9 @@ unequal token `LeaseLost`, through the store's fence as every fenced verb has it
 `OutOfRange`. A refused renewal changes nothing. A renewal at an unchanged `now` still commits. The store's clock
 only rises, so a renewal never lowers an expiry, and it succeeds past the expiry while the token is current: the
 fence compares the token alone, and expiry by itself revokes nothing. A claim that commits between a renewal's
-reads and its commit raises the token, so the renewal's next plan reads the new token and returns `LeaseLost`; a
-racing claim and renewal commit exactly one of the two. A renewal that raised the token, the alternative weighed,
-would make every call in flight under the lease fail.
+reads and its commit raises the token, so the renewal's commit fails the store's fence, which the store judges
+before the put, and returns `LeaseLost`; a racing claim and renewal commit exactly one of the two. A renewal that
+raised the token, the alternative weighed, would make every call in flight under the lease fail.
 
 **The work queue is a hint.** `next_work(limit)` reads the store's `now` once and passes it to `records_due` for
 both lists, each read with no cursor and bounded by `limit` (1 to 64). `claimable` holds the ids of the tasks of

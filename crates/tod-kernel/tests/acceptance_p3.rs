@@ -164,9 +164,9 @@ fn task_rows(
     }
 }
 
-fn goal_version(rig: &Rig, scope: ScopeId) -> tod_core::records::GoalVersion {
+fn scope_of(rig: &Rig, scope: ScopeId) -> Scope {
     match rig.row(&Key::Scope(scope)).into_record() {
-        Record::Scope(scope) => scope.goal_version,
+        Record::Scope(scope) => scope,
         other => panic!("{other:?} under a scope key"),
     }
 }
@@ -194,26 +194,30 @@ fn kept(tree: &Tree) -> (Vec<Versioned>, Vec<Versioned>) {
     (operations, bystanders)
 }
 
-/// `kind == 0` leaves `task` pending; `kind == 1` leaves it running with an open wait; larger values park it
-/// on the wait.
+#[derive(Clone, Copy)]
+enum Life {
+    Pending,
+    Running,
+    Parked,
+}
+
+const LIVES: [Life; 3] = [Life::Pending, Life::Running, Life::Parked];
+
 fn live(
     rig: &Rig,
     holder: &Worker,
     task: TaskId,
-    kind: usize,
+    life: Life,
     waits: &mut Vec<(CorrelationId, TaskId)>,
 ) {
-    if kind == 0 {
-        return;
-    }
+    let then = match life {
+        Life::Pending => return,
+        Life::Running => StepEnd::Continue,
+        Life::Parked => StepEnd::Park,
+    };
     let lease = holder.kernel.claim(task).unwrap();
     let correlation = rig.correlation();
     let far = store_now(rig) + 100 * LEASE_TERM_MS;
-    let then = if kind == 1 {
-        StepEnd::Continue
-    } else {
-        StepEnd::Park
-    };
     let step = Step::new(vec![], vec![wait_on(correlation, far)], vec![], then);
     assert_eq!(holder.kernel.commit_step(&lease, step), Ok(()));
     waits.push((correlation, task));
@@ -234,6 +238,16 @@ fn grow(rig: &Rig, nodes: &mut Vec<(TaskId, usize)>, (parent, depth): (TaskId, u
     id
 }
 
+fn branch(
+    rig: &Rig,
+    stream: &mut Stream,
+    nodes: &mut Vec<(TaskId, usize)>,
+    deepest: usize,
+) -> TaskId {
+    let parent = pick(stream, nodes, deepest);
+    grow(rig, nodes, parent)
+}
+
 fn tree_of(seed: u64) -> Tree {
     let mut stream = Stream::new(seed, CANCEL);
     let (rig, _) = Rig::over(NoScan::over);
@@ -242,33 +256,31 @@ fn tree_of(seed: u64) -> Tree {
     let mut nodes = vec![(root, 0)];
     let mut extras = Vec::new();
     for _ in 0..stream.index(3) {
-        let parent = pick(&mut stream, &nodes, 2);
-        extras.push(grow(&rig, &mut nodes, parent));
+        extras.push(branch(&rig, &mut stream, &mut nodes, 2));
     }
     let (done_parent, done_depth) = pick(&mut stream, &nodes, 1);
     let done = grow(&rig, &mut nodes, (done_parent, done_depth));
     let done_child = grow(&rig, &mut nodes, (done, done_depth + 1));
-    let mut roles = Vec::new();
-    for _ in 0..3 {
-        let parent = pick(&mut stream, &nodes, 2);
-        roles.push(grow(&rig, &mut nodes, parent));
-    }
-    let [cancelled, dispatched, settling] = roles[..] else {
-        panic!("three placed nodes")
-    };
+    let [cancelled, dispatched, settling] =
+        [(); 3].map(|()| branch(&rig, &mut stream, &mut nodes, 2));
     for _ in 0..stream.index(3) {
-        let parent = pick(&mut stream, &nodes, 2);
-        extras.push(grow(&rig, &mut nodes, parent));
+        extras.push(branch(&rig, &mut stream, &mut nodes, 2));
     }
 
     let mut waits = Vec::new();
-    live(&rig, &holder, root, 1, &mut waits);
+    live(&rig, &holder, root, Life::Running, &mut waits);
     let finishing = holder.kernel.claim(done).unwrap();
     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
     assert_eq!(holder.kernel.commit_step(&finishing, finish), Ok(()));
-    live(&rig, &holder, done_child, stream.index(3), &mut waits);
+    live(
+        &rig,
+        &holder,
+        done_child,
+        LIVES[stream.index(3)],
+        &mut waits,
+    );
     for &extra in &extras {
-        live(&rig, &holder, extra, stream.index(3), &mut waits);
+        live(&rig, &holder, extra, LIVES[stream.index(3)], &mut waits);
     }
 
     let far = store_now(&rig) + 100 * LEASE_TERM_MS;
@@ -910,7 +922,10 @@ mod acceptance {
             let expect = |waits: [CorrelationId; 4]| {
                 WakeContext::new(
                     rig.task(task).0,
-                    vec![goal_version(&rig, child), goal_version(&rig, rig.scope)],
+                    vec![
+                        scope_of(&rig, child).goal_version,
+                        scope_of(&rig, rig.scope).goal_version,
+                    ],
                     operations.iter().map(|&id| rig.operation(id)).collect(),
                     waits.iter().map(|&id| rig.wait(id)).collect(),
                     rows.pending.to_vec(),
@@ -959,10 +974,7 @@ mod acceptance {
 
             let chain = [(child, Some(rig.scope)), (rig.scope, None)];
             let (narrowed, parent) = chain[stream.index(2)];
-            let stored = match rig.row(&Key::Scope(narrowed)).into_record() {
-                Record::Scope(scope) => scope,
-                other => panic!("{other:?} under a scope key"),
-            };
+            let stored = scope_of(&rig, narrowed);
             let dropped = Scope {
                 authority: rig.scope_record(narrowed, parent, &[]).authority,
                 ..stored.clone()
@@ -1069,15 +1081,9 @@ mod acceptance {
                     killed.records().killed(),
                     "{run}: the kill after {kill} fired"
                 );
-                let mut repeats = 0;
-                loop {
-                    repeats += 1;
-                    assert!(repeats <= 3, "{run}: the repeat after {kill} ends");
-                    let again = Worker::new(&tree.rig, START);
-                    if again.kernel.cancel_task(tree.root) == Ok(()) {
-                        break;
-                    }
-                }
+                let again = Worker::new(&tree.rig, START);
+                let repeated = again.kernel.cancel_task(tree.root);
+                assert_eq!(repeated, Ok(()), "{run}: the repeat after {kill}");
                 ended(&tree, &before, &format!("{run}, killed after {kill}"));
             }
         }
