@@ -1,5 +1,6 @@
 //! The closed state enums and the one-variant trigger and cancel rule of a wait.
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The state of a wait. `Open` is the only state that settles, once, into one of the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaitState {
@@ -13,6 +14,7 @@ pub enum WaitState {
     Cancelled,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The state of an operation on a destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OperationState {
@@ -28,6 +30,7 @@ pub enum OperationState {
     Unknown,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The state of a claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClaimState {
@@ -39,6 +42,7 @@ pub enum ClaimState {
     Disputed,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The state of a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskState {
@@ -55,6 +59,7 @@ pub enum TaskState {
     Cancelled,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The state of an inbox event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventStatus {
@@ -64,6 +69,7 @@ pub enum EventStatus {
     Handled,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// Who stated a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Origin {
@@ -75,6 +81,7 @@ pub enum Origin {
     Owner,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// What settles a wait as completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Trigger {
@@ -82,6 +89,7 @@ pub enum Trigger {
     CompletionEvent,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// What cancels a wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CancelRule {

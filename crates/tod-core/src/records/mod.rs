@@ -7,6 +7,7 @@
 mod authority;
 mod auxiliary;
 mod day_one;
+mod form;
 mod hash;
 mod ids;
 mod key;
@@ -21,6 +22,7 @@ mod values;
 pub use authority::Authority;
 pub use auxiliary::{Note, SourceCursor};
 pub use day_one::{Claim, Event, Link, Operation, Scope, Subject, Task, TraceEntry, Wait};
+pub use form::{FormError, MAX_BODY_LEN, decode, encode};
 pub use hash::ContentHash;
 pub use ids::{
     ClaimId, CompartmentId, CorrelationId, EventId, LinkId, NoteId, RunId, ScopeId, SubjectId,
@@ -37,4 +39,6 @@ pub use text::{
     InstructionVersion, LinkKind, Locator, ModelVersion, Receipt, SourceId, Statement, SubjectKind,
     TextError, TraceKind,
 };
-pub use values::{Budget, Cost, FencingToken, GoalVersion, Position, SchemaVersion, Timestamp};
+pub use values::{
+    Budget, Cost, CounterError, FencingToken, GoalVersion, Position, SchemaVersion, Timestamp,
+};
