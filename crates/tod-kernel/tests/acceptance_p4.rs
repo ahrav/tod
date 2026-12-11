@@ -1081,20 +1081,15 @@ mod reconcile_task_pages {
         let request = |n: usize| world.fresh(&holder, &lease, &format!("row{n}")).0;
         let mut ids: Vec<OperationId> = (0..count).map(request).collect();
         ids.sort();
-        let open = [ids[0], ids[count - 1]];
-        let shared = world.rig.ports.destination();
-        for id in open {
-            shared.lose_next_response();
-            assert_eq!(holder.kernel.dispatch(&lease, id), UNKNOWN);
-        }
+        let last = ids[count - 1];
+        world.rig.ports.destination().lose_next_response();
+        assert_eq!(holder.kernel.dispatch(&lease, last), UNKNOWN);
         world.expire(&lease);
         claimed(&successor.kernel, task);
         assert_eq!(successor.kernel.reconcile_task(task), Ok(()));
-        let rule = "one lookup for the open row of each page, in id order";
-        assert_eq!(successor.destination.calls(), lookups(&open), "{rule}");
-        for id in open {
-            world.assert_confirmed(id);
-        }
+        let rule = "the walk passes a page of Intended rows and looks up the open row after it";
+        assert_eq!(successor.destination.calls(), lookups(&[last]), "{rule}");
+        world.assert_confirmed(last);
         world.checked();
     }
 }
