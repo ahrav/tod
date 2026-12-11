@@ -60,6 +60,8 @@ pub fn assert_refused_after_hook<T: Debug>(
     want: KernelError,
     call: impl FnOnce() -> Result<T, KernelError>,
 ) {
+    let rule = "the handoff holds no snapshot before the call";
+    assert!(locked(&handoff.0).is_none(), "{rule}");
     refused_with(caller, destination, want, call);
     let handed = locked(&handoff.0).take();
     let handed = handed.expect("the placed hook handed its snapshot");

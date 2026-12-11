@@ -3419,8 +3419,10 @@ four landed reads: `records_with(entry, after, limit)` returns, in key order, th
 `index_entries` hold `entry` and whose key is past `after`; `records_due(index, through, after, limit)` returns the
 records of `index.kind()` whose time under the index is at or before `through`, ordered by the pair of that time
 and the key, past the pair `after`. The caller passes `through`, the kernel's reading of `RecordStore::now`, and
-an adapter reads no clock inside the read, so the suite tests the boundary. A cursor of another kind follows
-`Key`'s order: an earlier kind starts at the first match and a later kind returns nothing. `records_with` answers
+an adapter reads no clock inside the read, so the suite tests the boundary. A `records_with` cursor of another kind
+follows `Key`'s order: an earlier kind starts at the first match and a later kind returns nothing. A `records_due`
+cursor is the pair of the last record's `time_of` and its key, and the key's kind breaks ties only at the cursor's
+time: a key of a later kind passes every row at that time and no row at a later one. `records_with` answers
 all twelve entries, and for a time entry it returns the records at exactly that time. A record whose time moves
 during a walk of `records_due` may be returned twice or not at all; a stopped handle answers both reads as a live
 one does.
@@ -3449,7 +3451,7 @@ tools.
 
 On the bundled engine the SQLite reads take three shapes the query plans showed. The two time columns take
 partial indexes on `(column, key)`, so `(column, key) > (?, ?)` seeks to the cursor with no sort of a time group;
-the six equality columns take single-column partial indexes like the landed four. `records_with` compares the
+the six equality columns take single-column partial indexes. `records_with` compares the
 cursor's kind as `?kind <= entry kind AND key > ?key`, binding a zero-length key for a cursor of an earlier kind,
 since the row-value form `(kind, key) > (?, ?)` walks the entry's rows from the start on every page. `records_due`
 maps a cursor of another kind in Rust: an earlier kind starts at the cursor's time with a zero-length key, a later
@@ -3459,8 +3461,18 @@ landed entry of a source's pending events is answered by `records_with` through 
 through `pending_event_summary` alone. A `records_due` cursor of a later kind at the largest time answers an empty page after the
 handle's checks, so a closed handle answers `Unavailable` as every other read does.
 
+The second layout step changes `record` and runs only on a store that holds no record, since a populated older
+store is refused, so its cost stays independent of history; the measurement against the busy timeout that
+"Layout steps under `user_version`" asks of the first step that changes `record` moves to the first step that runs
+over a populated store.
+
 This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
-index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". It replaces three
+index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". It also replaces, in
+"The reference kernel's verb bodies", the sentences on `intake`'s one scan for each chunk, on a chunk's time
+growing with the stored history and on the stored event count beside an intake measure, and the word "scan" in
+the `intake_health` bullet: a chunk makes one `event_by_delivery` read for each distinct arrival key, and health
+reads `pending_event_summary`. The health consistency checks and the finish refusal rules stay as recorded. It
+replaces three
 published sentences of the record store's specification: one method and one layout step for each read (two
 general methods arrive in one step); the bounded backfill for a later projection (a populated older store is
 refused, and a backfill waits for the first deployed store); and "an index holds the working set" (five entries,

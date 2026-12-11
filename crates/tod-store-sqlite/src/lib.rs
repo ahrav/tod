@@ -13,7 +13,8 @@
 //! `Unavailable`; a caller reads through another handle. A read of a row above this binary's form level commentlint: allow(JUDGE)
 //! returns `Refused` and quarantines nothing. `put` refuses a body above `MAX_BODY_LEN`, and a stored cell above commentlint: allow(JUDGE)
 //! it, which only a writer outside the adapter can make, is loaded by the engine up to the engine's own bound commentlint: allow(JUDGE)
-//! before the adapter refuses it. `docs/DECISIONS.md` records the rules under "SQLite record store". commentlint: allow(JUDGE)
+//! before the adapter refuses it. `docs/DECISIONS.md` records the rules under "SQLite record store", and the second commentlint: allow(JUDGE)
+//! layout step, its refusal and the two general reads under "Tasks, ledger and gate". commentlint: allow(JUDGE)
 #![forbid(unsafe_code)]
 
 mod error;
@@ -111,7 +112,8 @@ impl SqliteStore {
     /// In order, `create` makes `dir` with mode 0700, creates `store.db` empty with mode 0600, syncs and closes
     /// it, opens the existing file read-write, sets a 5-second busy timeout and `synchronous=FULL`, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
-    /// layout step, inserts the `meta` row `(1, 1, 1, 0)` and sets `user_version`, and syncs `dir`, then its
+    /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 1, 0)` at layout 2, and sets
+    /// `user_version`, and syncs `dir`, then its
     /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
@@ -282,7 +284,9 @@ impl SqliteStore {
     /// order, and it then refuses a store that the engine marks read-only. Where the store's layout is older than commentlint: allow(JUDGE)
     /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock, refuses a store commentlint: allow(JUDGE)
     /// below layout 2 that holds a record with one `SELECT EXISTS` over the record table, and then runs the steps commentlint: allow(JUDGE)
-    /// still pending. A refusal writes nothing. commentlint: allow(JUDGE)
+    /// still pending. The `PopulatedOlderLayout` refusal leaves the store file and its log with their bytes. commentlint: allow(JUDGE)
+    /// An error from the migration's `COMMIT` can come after the new layout became durable, and the caller reopens
+    /// the store to learn its layout.
     ///
     /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where commentlint: allow(JUDGE)
     /// `synchronous=FULL` read back before the refusal and the main file's log reads absent or empty as the refusal commentlint: allow(JUDGE)

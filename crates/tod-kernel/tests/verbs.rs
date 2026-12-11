@@ -2471,7 +2471,7 @@ fn a_park_with_no_open_wait_stores_no_payload() {
 }
 
 #[test]
-fn health_reads_its_staleness_verdict_at_the_instant_of_its_scan() {
+fn health_reads_its_staleness_verdict_at_the_instant_of_its_summary_read() {
     let rig = Rig::new();
     let source = rig.source.clone();
     let event = rig.take_in(arrival("a"));
@@ -2974,4 +2974,60 @@ fn the_refusal_helper_fails_a_refusal_that_delivers() {
         Err::<(), _>(REFUSED)
     };
     assert_refused(rig.observer(), &caller, &rig.destination, REFUSED, call);
+}
+
+#[test]
+#[should_panic(expected = "the handoff holds no snapshot before the call")]
+fn the_after_hook_helper_fails_a_handoff_filled_before_the_call() {
+    let (rig, caller, _, _) = refusal_control();
+    let handoff = Handoff::new();
+    handoff.hand(rig.observer());
+    let call = || Err::<(), _>(REFUSED);
+    assert_refused_after_hook(
+        rig.observer(),
+        &caller,
+        &rig.destination,
+        &handoff,
+        REFUSED,
+        call,
+    );
+}
+
+#[test]
+#[should_panic(expected = "the placed hook handed its snapshot")]
+fn the_after_hook_helper_fails_a_call_whose_hook_hands_nothing() {
+    let (rig, caller, _, _) = refusal_control();
+    let handoff = Handoff::new();
+    let call = || Err::<(), _>(REFUSED);
+    assert_refused_after_hook(
+        rig.observer(),
+        &caller,
+        &rig.destination,
+        &handoff,
+        REFUSED,
+        call,
+    );
+}
+
+#[test]
+#[should_panic(expected = "a refused call writes nothing after the hook's commits")]
+fn the_after_hook_helper_fails_a_write_after_the_handoff() {
+    let (rig, caller, _, note) = refusal_control();
+    let (handoff, other) = (Handoff::new(), rig.worker_store());
+    let call = || {
+        handoff.hand(rig.observer());
+        assert_eq!(
+            other.commit(Transaction::new().put(note, Expect::Absent)),
+            Ok(())
+        );
+        Err::<(), _>(REFUSED)
+    };
+    assert_refused_after_hook(
+        rig.observer(),
+        &caller,
+        &rig.destination,
+        &handoff,
+        REFUSED,
+        call,
+    );
 }

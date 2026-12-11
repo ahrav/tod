@@ -35,7 +35,9 @@ pub const PAGE_BOUND: usize = TRANSACTION_BOUND;
 /// entries hold the wanted entry. A read's answer comes from
 /// one committed state that holds every commit completed, on any handle, before the read was called. The store
 /// checks a later transaction's guards against the state at commit time. A paged read returns
-/// the matching records whose key is greater than `after`, in key order, at most `limit` of them. With `after` of
+/// [`RecordStore::pending_events_by_correlation`], [`RecordStore::open_waits_of_task`] and
+/// [`RecordStore::records_with`] return at most `limit` matching records in key order, starting strictly after
+/// the supplied key; [`RecordStore::records_due`] orders and continues by the pair of time and key. With `after` of
 /// `None` the read starts at the least matching key. A supplied `after` is an exclusive bound compared by key, so
 /// it may name a record that has left the read or a key that was never stored. A page shorter than its limit is
 /// the last one, and a caller asks for the next page by passing the last key it got as `after`.
@@ -91,6 +93,9 @@ pub trait RecordStore: Send + Sync {
     /// `through` and whose pair of that time and their key is greater than `after`, in that order, at most
     /// `limit` of them. The store reads no clock for the answer: `through` alone bounds the times. `after` is an
     /// exclusive bound that may name a pair that was never stored, and a page shorter than its limit is the last.
+    /// A caller asks for the next page with the pair of the last record's [`DueIndex::time_of`] and its key. The
+    /// key's kind breaks ties only at the cursor's time: a key of a later kind passes every row at that time and
+    /// none at a later time.
     /// A record whose time moves between two pages of a walk may be returned twice or not at all.
     fn records_due(
         &self,
@@ -458,7 +463,7 @@ pub enum IndexEntry {
     PendingSource(SourceId),
     /// Only a `Pending` event that carries a correlation id holds a correlation entry.
     PendingCorrelation(CorrelationId),
-    /// Only an `Open` wait holds a task entry.
+    /// Only an `Open` wait holds an open-wait task entry; every wait holds [`IndexEntry::WaitTask`].
     OpenWaitTask(TaskId),
     /// Every operation holds the entry of its task.
     OperationTask(TaskId),
@@ -472,8 +477,9 @@ pub enum IndexEntry {
     PendingEventTask(TaskId),
     /// Every wait holds the entry of its task.
     WaitTask(TaskId),
-    /// A `Pending` or `Running` task holds the time from which a claim may take it: its `created_at` with no
-    /// stored expiry, else one millisecond past the expiry. A task whose expiry is the largest time holds none.
+    /// A `Pending` or `Running` task holds the time from which the work queue lists it for another worker's
+    /// claim: its `created_at` with no stored expiry, else one millisecond past the expiry. A task whose expiry
+    /// is the largest time holds none. The entry guides discovery; `claim` decides admission.
     ClaimableFrom(Timestamp),
     /// An `Open` wait holds the entry of its deadline.
     OpenWaitDeadline(Timestamp),
@@ -603,7 +609,7 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
     }
 }
 
-/// The time from which a claim may take `task`, [`IndexEntry::ClaimableFrom`]'s value.
+/// The timestamp of `task`'s [`IndexEntry::ClaimableFrom`] entry, if it holds one.
 fn claimable_from(task: &Task) -> Option<Timestamp> {
     match task.state {
         TaskState::Pending | TaskState::Running => match task.lease_expires_at {
@@ -2565,8 +2571,9 @@ fn delivery_fixture(mint: &mut Mint) -> Deliveries {
     }
 }
 
-/// [`index_entries`] produces the same entries for `event` before and after `claimed` changes its `subjects`,
-/// `task`, `scope`, and `compartment`.
+/// [`index_entries`] produces the same delivery, source and correlation entries for `event` before and after
+/// `claimed` changes its `subjects`, `task`, `scope`, and `compartment`; a `Pending` event also gains the
+/// [`IndexEntry::PendingEventTask`] entry of the task it binds.
 fn claimed(mint: &mut Mint, mut event: Event) -> Event {
     let (own, other) = (mint.fresh_scope().id, mint.fresh_scope().id);
     (event.scope, event.compartment) = (own, CompartmentId::of(other));
@@ -2978,7 +2985,6 @@ fn crowded_source_fixture(mint: &mut Mint) -> (SourceId, Vec<Record>) {
     (source_id(&source), records)
 }
 
-#[derive(Clone)]
 enum PagedRead {
     Correlation(CorrelationId),
     Task(TaskId),
@@ -4721,11 +4727,17 @@ fn leaves_in_the_commit_that_changes_it(
     for held in &rows {
         let key = held.record().key();
         let fixture = paged.rows.iter().find(|row| row.record().key() == key);
-        assert_eq!(fixture.map(Versioned::record), Some(held.record()), "{rule}");
+        assert_eq!(
+            fixture.map(Versioned::record),
+            Some(held.record()),
+            "{rule}"
+        );
     }
     let fixture = paged.rows[paged.rows.len() / 2].record();
     let key = fixture.key();
-    let version = get(store, &key).expect("the fixture's middle row").version();
+    let version = get(store, &key)
+        .expect("the fixture's middle row")
+        .version();
     let row = Versioned::new(fixture.clone(), version);
     assert!(rows.contains(&row), "{rule}");
     let gone = read.leave(row.record());
