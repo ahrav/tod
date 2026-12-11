@@ -2205,6 +2205,12 @@ writes alone.
   and `tod-sim`, and it stays test-only. It is declared as the core declares it, so the case `score` parses the
   line as the grader does; it adds no package to the lock file, as C4 of #52 and C1 of #17 require. The library
   writes its JSON by hand.
+- An arm's value also lists the store time of each send, each request the arm made, the answer of each of the
+  ledger arm's dispatches and the states its second session read at its takeover reconcile. The 30-second wait,
+  the second wording, the takeover reconcile and a dispatch's answer change no end-of-episode figure, so the
+  unit tests of the arms' rules read these four lists; the score line holds none of them. The failing controls of the L-5 check and a replay of the case `score` in a
+  fresh process at `TOD_SEED=7` stand in the test file under `controls::`, outside the grader's filter
+  `bench::limbo::`.
 
 **Not reproduced without a model.** What an agent decides and reports after a fault: an arm that reads back or
 verifies before it retries, a wait for a known bound on in-flight time, and an agent's own account of success.

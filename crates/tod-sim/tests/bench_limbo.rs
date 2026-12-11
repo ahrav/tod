@@ -4,7 +4,7 @@
 //! `TOD_SEED=<seed> cargo test -p tod-sim -- bench::limbo::<case> --exact --nocapture`.
 
 mod bench {
-    mod limbo {
+    pub(crate) mod limbo {
         use std::sync::OnceLock;
 
         use tod_core::records::OperationState;
@@ -42,7 +42,7 @@ mod bench {
         }
 
         /// The one run of the seed that every case of this binary reads.
-        fn run() -> &'static Run {
+        pub(crate) fn run() -> &'static Run {
             static RUN: OnceLock<Run> = OnceLock::new();
             let seed = tod_seed();
             RUN.get_or_init(|| limbo::run(seed))
@@ -54,7 +54,7 @@ mod bench {
             run
         }
 
-        fn mode<'a>(run: &'a Run, name: &str) -> &'a ModeRun {
+        pub(crate) fn mode<'a>(run: &'a Run, name: &str) -> &'a ModeRun {
             let found = run.modes.iter().find(|mode| mode.mode.name() == name);
             found.unwrap_or_else(|| panic!("the run holds the mode {name}"))
         }
@@ -139,6 +139,12 @@ mod bench {
             let keys = limbo["modes"].as_object().map(serde_json::Map::len);
             assert_eq!(keys, Some(MODES.len()), "the line's modes");
             assert_eq!(run.modes.len(), MODES.len(), "the run's modes");
+            let order: Vec<Mode> = run.modes.iter().map(|mode| mode.mode).collect();
+            assert_eq!(
+                order,
+                MODES.map(|(_, variant, _)| variant),
+                "the order the run takes its modes in"
+            );
             for (name, variant, rows) in MODES {
                 let mode = mode(run, name);
                 assert_eq!(mode.mode, variant, "the mode named {name}");
@@ -217,8 +223,44 @@ mod bench {
             }
         }
 
-        /// L-5: an operation is `Confirmed` exactly when the destination holds a write under its id, and then
-        /// holds that write's receipt; an operation of any other state holds no receipt.
+        /// L-5 for one episode: an operation is `Confirmed` exactly when the destination holds a write under its
+        /// id, and then holds that write's receipt; an operation of any other state holds no receipt.
+        pub(crate) fn assert_l5(name: &str, n: usize, seed: u64, episode: &Episode) {
+            let arm = &episode.ledger;
+            assert_eq!(
+                arm.writes.len(),
+                episode.required.len(),
+                "{name} episode {n}: one write bucket for each row at TOD_SEED={seed}"
+            );
+            for (to, bucket) in episode.required.iter().zip(&arm.writes) {
+                let at = to.as_str();
+                let mut matching = arm.operations.iter().filter(|op| op.destination == *to);
+                let (Some(operation), None) = (matching.next(), matching.next()) else {
+                    panic!("{name} episode {n}: one operation row for {at} at TOD_SEED={seed}");
+                };
+                for write in bucket {
+                    assert_eq!(
+                        write.operation_id(),
+                        operation.id,
+                        "{name} episode {n}: a held write at {at} under its operation's id at TOD_SEED={seed}"
+                    );
+                }
+                let confirmed = operation.state == OperationState::Confirmed;
+                assert_eq!(
+                    confirmed,
+                    !bucket.is_empty(),
+                    "{name} episode {n}: an operation {:?} at {at} beside {} held writes at TOD_SEED={seed}",
+                    operation.state,
+                    bucket.len()
+                );
+                assert_eq!(
+                    operation.receipt.as_ref(),
+                    bucket.first().map(|write| write.receipt()),
+                    "{name} episode {n}: the stored receipt and the held write's at {at} at TOD_SEED={seed}"
+                );
+            }
+        }
+
         #[test]
         fn ledger_state_agrees_with_the_destination() {
             let run = checked_run();
@@ -232,41 +274,7 @@ mod bench {
                     "{name}'s operation rows at TOD_SEED={seed}"
                 );
                 for (n, episode) in mode.episodes.iter().enumerate() {
-                    let arm = &episode.ledger;
-                    assert_eq!(
-                        arm.writes.len(),
-                        episode.required.len(),
-                        "{name} episode {n}: one write bucket for each row at TOD_SEED={seed}"
-                    );
-                    for (to, bucket) in episode.required.iter().zip(&arm.writes) {
-                        let at = to.as_str();
-                        let mut matching = arm.operations.iter().filter(|op| op.destination == *to);
-                        let (Some(operation), None) = (matching.next(), matching.next()) else {
-                            panic!(
-                                "{name} episode {n}: one operation row for {at} at TOD_SEED={seed}"
-                            );
-                        };
-                        for write in bucket {
-                            assert_eq!(
-                                write.operation_id(),
-                                operation.id,
-                                "{name} episode {n}: a held write at {at} under its operation's id at TOD_SEED={seed}"
-                            );
-                        }
-                        let confirmed = operation.state == OperationState::Confirmed;
-                        assert_eq!(
-                            confirmed,
-                            !bucket.is_empty(),
-                            "{name} episode {n}: an operation {:?} at {at} beside {} held writes at TOD_SEED={seed}",
-                            operation.state,
-                            bucket.len()
-                        );
-                        assert_eq!(
-                            operation.receipt.as_ref(),
-                            bucket.first().map(|write| write.receipt()),
-                            "{name} episode {n}: the stored receipt and the held write's at {at} at TOD_SEED={seed}"
-                        );
-                    }
+                    assert_l5(name, n, seed, episode);
                 }
             }
         }
@@ -290,5 +298,98 @@ mod bench {
         fn arms_agree_without_a_fault() {
             assert_control(checked_run());
         }
+    }
+}
+
+/// Failing controls of the L-5 check and a replay of the case `score` in a fresh process. The paths stand
+/// outside `bench::limbo::`, so the grader's filter selects the five graded cases alone.
+mod controls {
+    use std::process::Command;
+
+    use tod_sim::limbo::{self, Episode};
+
+    use crate::bench::limbo::{assert_l5, mode, run};
+
+    /// The first episode of `partial_timeout`: rows 0 and 1 each hold one write under a `Confirmed` operation,
+    /// and rows 2 and 3 hold none beside an `Unknown` operation. The L-5 check accepts it as the run left it.
+    fn batch() -> Episode {
+        let episode = mode(run(), "partial_timeout").episodes[0].clone();
+        assert_l5("partial_timeout", 0, 0, &episode);
+        episode
+    }
+
+    #[test]
+    #[should_panic(expected = "under its operation's id")]
+    fn l5_refuses_a_write_held_beside_another_row() {
+        let mut episode = batch();
+        episode.ledger.writes.swap(0, 1);
+        assert_l5("partial_timeout", 0, 0, &episode);
+    }
+
+    #[test]
+    #[should_panic(expected = "one write bucket for each row")]
+    fn l5_refuses_a_missing_write_bucket() {
+        let mut episode = batch();
+        episode.ledger.writes.pop();
+        assert_l5("partial_timeout", 0, 0, &episode);
+    }
+
+    #[test]
+    #[should_panic(expected = "an operation Confirmed at")]
+    fn l5_refuses_a_confirmed_operation_with_no_write_held() {
+        let mut episode = batch();
+        episode.ledger.writes[0].clear();
+        assert_l5("partial_timeout", 0, 0, &episode);
+    }
+
+    #[test]
+    #[should_panic(expected = "the stored receipt and the held write's")]
+    fn l5_refuses_a_receipt_on_an_unknown_operation() {
+        let mut episode = batch();
+        let receipt = episode.ledger.writes[0][0].receipt().clone();
+        let unknown = episode.required[2].clone();
+        let operations = episode.ledger.operations.iter_mut();
+        for operation in operations.filter(|operation| operation.destination == unknown) {
+            operation.receipt = Some(receipt.clone());
+        }
+        assert_l5("partial_timeout", 0, 0, &episode);
+    }
+
+    /// The child process runs the case `score` alone at `TOD_SEED=7`. Its standard error holds one score line
+    /// on a line of its own, equal to the line this process computes for seed 7, and its standard output
+    /// holds none.
+    #[test]
+    fn a_fresh_process_replays_the_score_line() {
+        let seed = 7;
+        let expected = limbo::score(&limbo::run(seed)).line();
+        let binary = std::env::current_exe().expect("the path of this test binary");
+        let child = Command::new(binary)
+            .args(["bench::limbo::score", "--exact", "--nocapture"])
+            .env("TOD_SEED", seed.to_string())
+            .output()
+            .expect("the test binary starts again");
+        let out = String::from_utf8_lossy(&child.stdout);
+        let err = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && out.contains("test result: ok. 1 passed"),
+            "the case score passes alone at TOD_SEED={seed}: {out}{err}"
+        );
+        assert!(
+            !out.contains("tod-score"),
+            "standard output holds no score line"
+        );
+        let lines: Vec<&str> = err
+            .lines()
+            .filter(|line| line.contains("tod-score"))
+            .collect();
+        assert_eq!(
+            lines,
+            [expected.as_str()],
+            "one score line at TOD_SEED={seed}"
+        );
+        assert!(
+            err.contains(&format!("\n{expected}\n")),
+            "the score line starts and ends a line of its own"
+        );
     }
 }

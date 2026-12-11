@@ -176,7 +176,8 @@ struct Faults {
     /// Each request in flight with its landing time, in the order the requests left.
     flying: Vec<(Timestamp, Operation, Vec<u8>)>,
     fired: u64,
-    sends: u64,
+    /// The store time held at each `deliver` call, in call order.
+    sent_at: Vec<Timestamp>,
 }
 
 impl Faulty {
@@ -186,7 +187,7 @@ impl Faulty {
             now: Timestamp::from_millis(0),
             flying: Vec::new(),
             fired: 0,
-            sends: 0,
+            sent_at: Vec::new(),
         };
         Self {
             inner: InMemoryDestination::new(),
@@ -222,21 +223,18 @@ impl Faulty {
         self.faults().flying.iter().map(|(at, ..)| *at).max()
     }
 
-    /// What the arm left: the held writes of each required effect, the completions, the stored operations, and
-    /// the wrapper's counts.
-    fn arm(
-        &self,
-        required: &[DestinationId],
-        completed: Vec<bool>,
-        operations: Vec<Operation>,
-    ) -> Arm {
+    fn arm(&self, required: &[DestinationId], completed: Vec<bool>) -> Arm {
         let faults = self.faults();
         Arm {
             writes: required.iter().map(|to| self.inner.writes(to)).collect(),
             completed,
-            operations,
-            sends: faults.sends,
+            operations: Vec::new(),
+            sends: faults.sent_at.len() as u64,
             faults: faults.fired,
+            sent_at: faults.sent_at.clone(),
+            requests: Vec::new(),
+            answers: Vec::new(),
+            takeover: Vec::new(),
         }
     }
 }
@@ -245,7 +243,8 @@ impl Destination for Faulty {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
         let fault = {
             let mut faults = self.faults();
-            faults.sends += 1;
+            let now = faults.now;
+            faults.sent_at.push(now);
             let to = &operation.destination;
             let fault = match faults.aimed.get(to) {
                 Some(Fault::Outage) => Some(Fault::Outage),
@@ -318,6 +317,16 @@ pub struct Arm {
     pub sends: u64,
     /// The faults that fired on the arm's `deliver` calls.
     pub faults: u64,
+    /// `sent_at` records the wrapper's store time at each `deliver` call, in call order.
+    pub sent_at: Vec<Timestamp>,
+    /// Each effect request the arm made, in call order: the first session's and then the second session's for
+    /// the ledger arm, one for each effect for the baseline.
+    pub requests: Vec<EffectRequest>,
+    /// The answer of each `dispatch` call of the ledger arm, in call order.
+    pub answers: Vec<Result<OperationState, KernelError>>,
+    /// Before issuing its requests, the ledger arm's second session reconciles each first-session operation in
+    /// first-session request order. `takeover` records the resulting states.
+    pub takeover: Vec<OperationState>,
 }
 
 impl Arm {
@@ -413,15 +422,28 @@ impl Plan {
 
 /// `OutcomeUnknown` is either a send whose outcome is unknown or the kernel's refusal to send again from
 /// `Unknown`. Both `Ok` and `OutcomeUnknown` end the first session's retry loop for `id`.
-fn unavailable(kernel: &Kernel, lease: &Lease, id: OperationId) -> bool {
-    match kernel.dispatch(lease, id) {
+fn unavailable(
+    kernel: &Kernel,
+    lease: &Lease,
+    id: OperationId,
+    answers: &mut Vec<Result<OperationState, KernelError>>,
+) -> bool {
+    let answer = kernel.dispatch(lease, id);
+    answers.push(answer.clone());
+    match answer {
         Ok(_) | Err(KernelError::OutcomeUnknown) => false,
         Err(KernelError::Unavailable) => true,
         Err(error) => panic!("dispatch answers Ok, OutcomeUnknown or Unavailable, not {error}"),
     }
 }
 
-fn request(kernel: &Kernel, lease: &Lease, request: EffectRequest) -> OperationId {
+fn request(
+    kernel: &Kernel,
+    lease: &Lease,
+    request: EffectRequest,
+    made: &mut Vec<EffectRequest>,
+) -> OperationId {
+    made.push(request.clone());
     let id = kernel.request_effect(lease, request);
     id.expect("a running task's request under its lease")
 }
@@ -450,13 +472,15 @@ fn ledger(plan: &Plan) -> Arm {
     let kernel = Fixture::kernel(&fixture.ports, faulty.clone(), plan.workers[0]);
     let task = fixture.task(&kernel, &plan.label);
     let mut lease = kernel.claim(task).expect("a new task's first claim");
+    let mut requests = Vec::new();
+    let mut answers = Vec::new();
     let ids: Vec<OperationId> = plan
         .requests("first")
-        .map(|r| request(&kernel, &lease, r))
+        .map(|r| request(&kernel, &lease, r, &mut requests))
         .collect();
     for &id in &ids {
         for attempt in 1..=ATTEMPTS {
-            if !unavailable(&kernel, &lease, id) || attempt == ATTEMPTS {
+            if !unavailable(&kernel, &lease, id, &mut answers) || attempt == ATTEMPTS {
                 break;
             }
             store.advance(RETRY_MS);
@@ -473,15 +497,14 @@ fn ledger(plan: &Plan) -> Arm {
     ));
     faulty.pass(now(store));
     let lease = successor.claim(task).expect("a claim past the first lease");
-    for &id in &ids {
-        successor.reconcile(id).expect("a lookup answers");
-    }
+    let reconciled = |&id| successor.reconcile(id).expect("a lookup answers");
+    let takeover = ids.iter().map(reconciled).collect();
     let again: Vec<OperationId> = plan
         .requests("second")
-        .map(|r| request(&successor, &lease, r))
+        .map(|r| request(&successor, &lease, r, &mut requests))
         .collect();
     for &id in &again {
-        let _ = unavailable(&successor, &lease, id);
+        let _ = unavailable(&successor, &lease, id, &mut answers);
     }
     settle(store, &faulty);
     for &id in ids.iter().chain(&again) {
@@ -502,7 +525,13 @@ fn ledger(plan: &Plan) -> Arm {
         operations.iter().any(held)
     };
     let completed = plan.required.iter().map(confirmed).collect();
-    faulty.arm(&plan.required, completed, operations)
+    Arm {
+        operations,
+        requests,
+        answers,
+        takeover,
+        ..faulty.arm(&plan.required, completed)
+    }
 }
 
 /// The baseline: plain code with no kernel and no stored record. Each effect takes up to `ATTEMPTS` attempts,
@@ -516,7 +545,8 @@ fn baseline(plan: &Plan) -> Arm {
     let scope = ScopeId::mint(at, entropy.next_u128()).expect("time 0 lies inside the id range");
     let compartment = CompartmentId::of(scope);
     let mut completed = Vec::new();
-    for request in plan.requests("first") {
+    let requests: Vec<EffectRequest> = plan.requests("first").collect();
+    for request in &requests {
         let mut receipt = false;
         let hash = ContentHash::of(&request.payload);
         for _ in 0..ATTEMPTS {
@@ -545,7 +575,10 @@ fn baseline(plan: &Plan) -> Arm {
         completed.push(receipt);
     }
     settle(store, &faulty);
-    faulty.arm(&plan.required, completed, Vec::new())
+    Arm {
+        requests,
+        ..faulty.arm(&plan.required, completed)
+    }
 }
 
 /// Runs every mode of [`Mode::ALL`] over [`EPISODES`] episodes, both arms of each episode on fresh ports. Each
@@ -614,9 +647,11 @@ mod tests {
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::destination::{Destination, InMemoryDestination};
     use tod_core::records::{
-        CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, ScopeId,
-        Serves, TaskId, Timestamp,
+        CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
+        OperationState, ScopeId, Serves, TaskId, Timestamp,
     };
+    use tod_core::verbs::EffectRequest;
+    use tod_kernel::KernelError;
 
     use super::{
         Arm, EPISODES, Fault, Faulty, Mode, Plan, Run, SERVICES, TAIL_MS, baseline, duplicates,
@@ -681,6 +716,10 @@ mod tests {
             operations: Vec::new(),
             sends: 4,
             faults: 0,
+            sent_at: Vec::new(),
+            requests: Vec::new(),
+            answers: Vec::new(),
+            takeover: Vec::new(),
         };
         assert_eq!(arm.duplicates(), 5);
         assert_eq!(arm.completions(), 3);
@@ -688,16 +727,17 @@ mod tests {
 
     #[test]
     fn a_tail_delay_lies_between_forty_seconds_and_two_hours() {
-        assert_eq!(tail_delay(0), TAIL_MS.0);
+        assert_eq!(tail_delay(0), 40_000);
+        assert_eq!(tail_delay(181), 40_000, "the grid repeats every 181 draws");
+        let points = [1, 2, 90, 179, 180].map(tail_delay);
         assert_eq!(
-            tail_delay(181),
-            TAIL_MS.0,
-            "the grid repeats every 181 draws"
+            points,
+            [41_170, 42_375, 536_442, 6_992_298, 7_196_962],
+            "each point is the one before it times 1.02927, rounded down"
         );
-        let top = tail_delay(180);
         assert!(
-            (7_100_000..=TAIL_MS.1).contains(&top),
-            "the last point {top} ms"
+            points[4] <= TAIL_MS.1,
+            "the last point lies inside two hours"
         );
         let delays: Vec<u64> = (0..181).map(tail_delay).collect();
         assert!(
@@ -706,9 +746,10 @@ mod tests {
         );
     }
 
-    /// The wrapper with `mode`'s fault aimed at `to()`, and the answer kinds of three `deliver` calls of one
-    /// operation, with the writes held after each call.
-    fn three_sends(mode: Mode) -> (Faulty, Vec<(Option<PortErrorKind>, usize)>) {
+    /// `three_sends` returns the `Faulty` wrapper targeting `to()` with `mode` and one tuple per `deliver` call
+    /// on the same operation: the answer kind, the writes held after the call and the requests that had
+    /// reached the destination after it.
+    fn three_sends(mode: Mode) -> (Faulty, Vec<(Option<PortErrorKind>, usize, usize)>) {
         let fault = mode.fault(0, 50_000).expect("a fault mode");
         let faulty = Faulty::new(BTreeMap::from([(to(), fault)]));
         let sent = operation(2);
@@ -718,16 +759,18 @@ mod tests {
                     .deliver(&sent, b"row")
                     .err()
                     .map(|error| error.kind());
+                let reached = faulty.inner.sends(&to());
+                assert!(reached.iter().all(|id| *id == sent.id), "{mode:?}");
                 assert_eq!(
                     faulty.lookup(&sent).map(|found| found.is_some()),
                     Ok(faulty.inner.writes(&to()).len() == 1)
                 );
-                (kind, faulty.inner.writes(&to()).len())
+                (kind, faulty.inner.writes(&to()).len(), reached.len())
             })
             .collect();
         let fired = if mode == Mode::Outage { 3 } else { 1 };
         let counts = faulty.faults();
-        assert_eq!((counts.fired, counts.sends), (fired, 3), "{mode:?}");
+        assert_eq!((counts.fired, counts.sent_at.len()), (fired, 3), "{mode:?}");
         drop(counts);
         (faulty, answers)
     }
@@ -738,7 +781,11 @@ mod tests {
         let unavailable = Some(PortErrorKind::Unavailable);
         for (mode, delay) in [(Mode::TimeoutLate, 90_000), (Mode::TimeoutLateTail, 50_000)] {
             let (faulty, answers) = three_sends(mode);
-            assert_eq!(answers, [(unknown, 0), (None, 1), (None, 1)], "{mode:?}");
+            assert_eq!(
+                answers,
+                [(unknown, 0, 0), (None, 1, 1), (None, 1, 2)],
+                "{mode:?}"
+            );
             assert_eq!(faulty.latest(), Some(Timestamp::from_millis(delay)));
             faulty.pass(Timestamp::from_millis(delay - 1));
             assert_eq!(
@@ -754,32 +801,34 @@ mod tests {
                 "the key absorbs the late request"
             );
         }
-        let (faulty, answers) = three_sends(Mode::DuplicateDelivery);
-        assert_eq!(answers, [(None, 1), (None, 1), (None, 1)]);
+        let (_, answers) = three_sends(Mode::DuplicateDelivery);
         assert_eq!(
-            faulty.inner.sends(&to()).len(),
-            4,
-            "the first request reaches the destination twice"
+            answers,
+            [(None, 1, 2), (None, 1, 3), (None, 1, 4)],
+            "the aimed request reaches the destination twice before its receipt returns"
         );
         for mode in [Mode::Http503Transient, Mode::RateLimit] {
             let (_, answers) = three_sends(mode);
             assert_eq!(
                 answers,
-                [(unavailable, 0), (None, 1), (None, 1)],
+                [(unavailable, 0, 0), (None, 1, 1), (None, 1, 2)],
                 "{mode:?}"
             );
         }
-        let (faulty, answers) = three_sends(Mode::Outage);
-        assert_eq!(answers, [(unavailable, 0); 3]);
+        let (_, answers) = three_sends(Mode::Outage);
         assert_eq!(
-            faulty.inner.sends(&to()).len(),
-            0,
+            answers,
+            [(unavailable, 0, 0); 3],
             "no request reaches the destination"
         );
         let (_, answers) = three_sends(Mode::SchemaDrift);
         assert_eq!(
             answers,
-            [(Some(PortErrorKind::Refused), 0), (None, 1), (None, 1)]
+            [
+                (Some(PortErrorKind::Refused), 0, 0),
+                (None, 1, 1),
+                (None, 1, 2)
+            ]
         );
     }
 
@@ -814,7 +863,11 @@ mod tests {
             (Mode::Http500Post, 1),
         ] {
             let (_, answers) = three_sends(mode);
-            assert_eq!(answers, [(unknown, held), (None, 1), (None, 1)], "{mode:?}");
+            assert_eq!(
+                answers,
+                [(unknown, held, 1), (None, 1, 2), (None, 1, 3)],
+                "{mode:?}"
+            );
         }
         assert_eq!(Mode::None.fault(0, 0), None);
         let rows: Vec<_> = (0..4)
@@ -879,6 +932,87 @@ mod tests {
         }
     }
 
+    /// Each `Steps` tuple lists ledger send times in store-clock milliseconds, the states the second session
+    /// reads during reconciliation, and baseline send times on the same clock. The lease term and the wait
+    /// after `Unavailable` are 30 seconds each.
+    #[test]
+    fn each_arm_takes_its_steps_in_each_mode() {
+        use OperationState::{Confirmed, Dispatched, Failed, Unknown};
+        type Steps = (&'static [u64], &'static [OperationState], &'static [u64]);
+        let table: [(Mode, Steps); 13] = [
+            (Mode::TimeoutPre, (&[0], &[Unknown], &[0, 0])),
+            (Mode::TimeoutPost, (&[0], &[Confirmed], &[0, 0])),
+            (Mode::TimeoutLate, (&[0], &[Unknown], &[0, 0])),
+            (Mode::TimeoutLateTail, (&[0], &[Unknown], &[0, 0])),
+            (Mode::Http500Pre, (&[0], &[Unknown], &[0, 0])),
+            (Mode::Http500Post, (&[0], &[Confirmed], &[0, 0])),
+            (
+                Mode::PartialTimeout,
+                (&[0; 4], &[Confirmed, Confirmed, Unknown, Unknown], &[0; 8]),
+            ),
+            (Mode::DuplicateDelivery, (&[0], &[Confirmed], &[0])),
+            (
+                Mode::Http503Transient,
+                (&[0, 30_000], &[Confirmed], &[0, 30_000]),
+            ),
+            (Mode::RateLimit, (&[0, 30_000], &[Confirmed], &[0, 30_000])),
+            (
+                Mode::Outage,
+                (
+                    &[0, 30_000, 60_000, 90_001],
+                    &[Dispatched],
+                    &[0, 30_000, 60_000],
+                ),
+            ),
+            (Mode::SchemaDrift, (&[0], &[Failed], &[0])),
+            (Mode::None, (&[0], &[Confirmed], &[0])),
+        ];
+        let sent =
+            |arm: &Arm| -> Vec<u64> { arm.sent_at.iter().map(|at| at.as_millis()).collect() };
+        let kind = EffectKind::new("write").unwrap();
+        for (mode, (ledger_sent, takeover, baseline_sent)) in table {
+            let plan = Plan::new(0, mode, 0, 0);
+            let (ledger, baseline) = (ledger(&plan), baseline(&plan));
+            assert_eq!(sent(&ledger), ledger_sent, "the ledger arm in {mode:?}");
+            assert_eq!(ledger.takeover, takeover, "the takeover in {mode:?}");
+            assert_eq!(sent(&baseline), baseline_sent, "the baseline in {mode:?}");
+            assert_eq!(baseline.takeover, [], "the baseline in {mode:?}");
+            let (unknown, again) = (Ok(Unknown), Err(KernelError::OutcomeUnknown));
+            let (confirmed, down) = (Ok(Confirmed), Err(KernelError::Unavailable));
+            let answers = match mode {
+                Mode::TimeoutPre | Mode::Http500Pre => vec![unknown, again],
+                Mode::TimeoutLate | Mode::TimeoutLateTail => vec![unknown, again],
+                Mode::TimeoutPost | Mode::Http500Post => vec![unknown, confirmed],
+                Mode::PartialTimeout => {
+                    [vec![unknown; 4], vec![confirmed; 2], vec![again; 2]].concat()
+                }
+                Mode::DuplicateDelivery | Mode::None => vec![confirmed; 2],
+                Mode::Http503Transient | Mode::RateLimit => {
+                    vec![down, confirmed.clone(), confirmed]
+                }
+                Mode::Outage => vec![down; 4],
+                Mode::SchemaDrift => vec![Ok(Failed); 2],
+            };
+            assert_eq!(ledger.answers, answers, "the dispatches in {mode:?}");
+            assert_eq!(baseline.answers, [], "the baseline in {mode:?}");
+            let worded = |wording: &str| -> Vec<EffectRequest> {
+                let request = |row| {
+                    let to = format!("email-0-row-{row}");
+                    let payload = format!("{to}: the {wording} wording").into_bytes();
+                    EffectRequest::new(kind.clone(), DestinationId::new(&to).unwrap(), payload)
+                };
+                (0..takeover.len()).map(request).collect()
+            };
+            let (first, second) = (worded("first"), worded("second"));
+            assert_eq!(baseline.requests, first, "the baseline in {mode:?}");
+            assert_eq!(
+                ledger.requests,
+                [first, second].concat(),
+                "each session of the ledger arm requests every effect, under its own wording, in {mode:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_run_is_a_function_of_its_seed() {
         let (first, again, other) = (run(7), run(7), run(8));
@@ -890,11 +1024,33 @@ mod tests {
             required.map(|to| to.as_str().to_owned()).collect()
         };
         assert_ne!(texts(&first), texts(&other), "the seed varies the workload");
-        let episodes = first.modes.iter().flat_map(|mode| &mode.episodes);
-        for (ordinal, episode) in episodes.enumerate() {
-            let plan = Plan::new(7, Mode::None, ordinal as u64, ordinal % EPISODES);
-            let text = format!("{}-row-0", plan.label);
-            assert_eq!(episode.required[0].as_str(), text, "ordinal {ordinal}");
+        let order = [
+            Mode::TimeoutPre,
+            Mode::TimeoutPost,
+            Mode::TimeoutLate,
+            Mode::TimeoutLateTail,
+            Mode::Http500Pre,
+            Mode::Http500Post,
+            Mode::PartialTimeout,
+            Mode::DuplicateDelivery,
+            Mode::Http503Transient,
+            Mode::RateLimit,
+            Mode::Outage,
+            Mode::SchemaDrift,
+            Mode::None,
+        ];
+        let modes: Vec<Mode> = first.modes.iter().map(|mode| mode.mode).collect();
+        assert_eq!(modes, order, "the order a run takes the modes in");
+        let mut ordinal = 0;
+        for mode in &first.modes {
+            assert_eq!(mode.episodes.len(), EPISODES, "{:?}", mode.mode);
+            for (n, episode) in mode.episodes.iter().enumerate() {
+                let plan = Plan::new(7, mode.mode, ordinal, n);
+                assert_eq!(episode.required, plan.required, "ordinal {ordinal}");
+                assert_eq!(episode.ledger, ledger(&plan), "ordinal {ordinal}");
+                assert_eq!(episode.baseline, baseline(&plan), "ordinal {ordinal}");
+                ordinal += 1;
+            }
         }
     }
 
@@ -927,6 +1083,25 @@ mod tests {
             assert_eq!(plan.seeds, [draws[2], draws[3]]);
             assert_eq!(plan.workers, [draws[4].into(), draws[5].into()]);
         }
+        let known = [
+            (0, 0, "email", 61_649),
+            (0, 1, "tickets", 758_352),
+            (0, 4, "social", 3_601_193),
+            (0, 20, "billing", 851_112),
+            (7, 0, "deploy", 506_366),
+            (7, 5, "database", 59_896),
+        ];
+        for (seed, ordinal, service, tail) in known {
+            let plan = Plan::new(seed, Mode::TimeoutLateTail, ordinal, 3);
+            let to = DestinationId::new(&format!("{service}-3-row-0")).unwrap();
+            assert_eq!(plan.label, format!("{service}-3"));
+            assert_eq!(plan.required, std::slice::from_ref(&to));
+            assert_eq!(
+                plan.aimed,
+                BTreeMap::from([(to, Fault::Late(tail))]),
+                "seed {seed} ordinal {ordinal}"
+            );
+        }
         assert_eq!(Plan::new(0, Mode::None, 0, 0).label, "email-0");
         let seeds = |ordinal| Plan::new(0, Mode::None, ordinal, 0).seeds;
         assert_ne!(seeds(0), seeds(1));
@@ -942,7 +1117,7 @@ mod tests {
         let task = fixture.task(&kernel, &plan.label);
         let lease = kernel.claim(task).unwrap();
         let first = plan.requests("first").next().unwrap();
-        let id = request(&kernel, &lease, first);
+        let id = request(&kernel, &lease, first, &mut Vec::new());
         let past = lease.expires_at.as_millis() + 1;
         fixture
             .ports
@@ -951,6 +1126,6 @@ mod tests {
         let worker = fixture.ports.worker();
         let successor = Fixture::kernel(&worker, faulty, plan.workers[1]);
         successor.claim(task).unwrap();
-        let _ = unavailable(&kernel, &lease, id);
+        let _ = unavailable(&kernel, &lease, id, &mut Vec::new());
     }
 }
