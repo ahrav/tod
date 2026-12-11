@@ -19,5 +19,5 @@ pub use rig::{
     Hook, Rig, STALE_AFTER_MS, START, arrival, kernel_of, kernel_on, kernel_with, locked, peer_put,
     tracker, wait_on,
 };
-pub use seed::{Stream, tod_seed};
+pub use seed::{Stream, parse_seed, tod_seed};
 pub use store::{Hooked, NoScan, Ran};

@@ -6,18 +6,20 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::record_store::{
-    Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+    Expect, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
+    TRANSACTION_BOUND, Transaction,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Authority, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId,
     Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus,
-    FencingToken, Key, Link, LinkId, LinkKind, NoteId, Operation, OperationId, OperationState,
-    Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId,
-    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry,
-    TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
+    FencingToken, Key, Link, LinkId, LinkKind, Note, NoteId, Operation, OperationId,
+    OperationState, Origin, PayloadRef, Position, Receipt, RunId, Scope, ScopeId, Serves,
+    SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
+    Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
@@ -472,6 +474,7 @@ fn an_unreached_destination_keeps_the_mark_and_a_refusal_stores_failed() {
         ],
         "one call for each admitted send, and none for a settled operation"
     );
+    assert_eq!(failing.faults_ran(), 2, "both queued failures answered");
     let writes = rig.ports.destination().writes(&tracker());
     assert_eq!(writes.len(), 1, "one write, for the confirmed operation");
     assert_eq!(
@@ -608,6 +611,7 @@ fn a_send_again_is_judged_by_the_current_grant_before_any_lookup() {
         kernel.dispatch(&lease, operation),
         Err(KernelError::Unavailable)
     );
+    assert_eq!(destination.faults_ran(), 1, "the queued failure answered");
     let marked = rig.row(&Key::Operation(operation));
     let mut narrowed = rig.scope_record(rig.scope, None, &[rig.scope]);
     narrowed.authority = Authority::empty().with_read(CompartmentId::of(rig.scope));
@@ -643,7 +647,8 @@ fn a_refusal_stores_failed_only_where_no_other_admitted_send_can_land() {
         } else {
             vec![PortErrorKind::Refused]
         };
-        let successor = kernel_with(&rig, Scripted::over(&rig, successor_failures));
+        let answering = Scripted::over(&rig, successor_failures);
+        let successor = kernel_with(&rig, answering.clone());
         let clock = rig.ports.record_store().worker();
         let expiry = lease.expires_at;
         paused.on_deliver(move || {
@@ -659,6 +664,17 @@ fn a_refusal_stores_failed_only_where_no_other_admitted_send_can_land() {
         assert_eq!(
             holder.dispatch(&lease, operation),
             Ok(OperationState::Confirmed)
+        );
+        let ran = (
+            paused.hooks_ran(),
+            paused.faults_ran(),
+            answering.faults_ran(),
+        );
+        let faults = (usize::from(refused_first), usize::from(!refused_first));
+        assert_eq!(
+            ran,
+            (1, faults.0, faults.1),
+            "refused first: {refused_first}"
         );
         let writes = rig.ports.destination().writes(&tracker());
         assert_eq!(writes.len(), 1, "the write is held");
@@ -980,11 +996,12 @@ fn receipts_and_lookups_settle_an_unknown_outcome_once() {
     assert_eq!(refused, Err(KernelError::IllegalTransition));
     assert_eq!(rig.row(&Key::Operation(intended)), before);
     let failing = Scripted::over(&rig, vec![PortErrorKind::Refused]);
-    let kernel = kernel_with(&rig, failing);
+    let kernel = kernel_with(&rig, failing.clone());
     assert_eq!(
         kernel.dispatch(&lease, intended),
         Ok(OperationState::Failed)
     );
+    assert_eq!(failing.faults_ran(), 1, "the refusal answered");
     let failed = rig.row(&Key::Operation(intended));
     assert_eq!(
         rig.kernel.record_receipt(intended, receipt),
@@ -1002,11 +1019,12 @@ fn receipts_and_lookups_settle_an_unknown_outcome_once() {
             Ok(OperationState::Confirmed)
         );
     });
-    let kernel = kernel_with(&rig, scripted);
+    let kernel = kernel_with(&rig, scripted.clone());
     assert_eq!(
         kernel.dispatch(&lease, racing),
         Ok(OperationState::Confirmed)
     );
+    assert_eq!((scripted.hooks_ran(), scripted.faults_ran()), (1, 1));
     // A finished task refuses a cancel.
     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
     assert_eq!(rig.kernel.commit_step(&lease, finish), Ok(()));
@@ -1616,7 +1634,8 @@ fn a_first_refusal_after_another_admitted_send_stores_unknown() {
     );
     let operation = holder.request_effect(&lease, effect).unwrap();
     // The successor's send again is admitted and raises the version, and its call takes no effect.
-    let successor = kernel_with(&rig, Scripted::over(&rig, vec![PortErrorKind::Unavailable]));
+    let unreached = Scripted::over(&rig, vec![PortErrorKind::Unavailable]);
+    let successor = kernel_with(&rig, unreached.clone());
     let clock = rig.ports.record_store().worker();
     let expiry = lease.expires_at;
     paused.on_deliver(move || {
@@ -1631,6 +1650,12 @@ fn a_first_refusal_after_another_admitted_send_stores_unknown() {
         holder.dispatch(&lease, operation),
         Ok(OperationState::Unknown)
     );
+    let ran = (
+        paused.hooks_ran(),
+        paused.faults_ran(),
+        unreached.faults_ran(),
+    );
+    assert_eq!(ran, (1, 1, 1), "the pause and both queued failures ran");
     assert_eq!(rig.operation(operation).state, OperationState::Unknown);
     let receipt = Receipt::new("receipt-late").unwrap();
     assert_eq!(
@@ -1845,11 +1870,13 @@ fn a_dispatch_judges_one_state_of_the_chain_before_a_lookup_or_a_denial() {
         if held {
             dispatched_with_write(&rig, &lease, operation);
         } else {
-            let marking = kernel_with(&rig, Scripted::over(&rig, vec![PortErrorKind::Unavailable]));
+            let unreached = Scripted::over(&rig, vec![PortErrorKind::Unavailable]);
+            let marking = kernel_with(&rig, unreached.clone());
             assert_eq!(
                 marking.dispatch(&lease, operation),
                 Err(KernelError::Unavailable)
             );
+            assert_eq!(unreached.faults_ran(), 1, "the queued failure answered");
         }
         rig.put(Record::Scope(mute(&rig, rig.scope, None)));
         let marked = rig.row(&Key::Operation(operation));
@@ -1990,7 +2017,7 @@ fn a_held_write_confirms_by_lookup_and_a_missing_one_stays_unknown() {
         &rig,
         vec![PortErrorKind::Refused, PortErrorKind::Unavailable],
     );
-    let kernel = kernel_with(&rig, failing);
+    let kernel = kernel_with(&rig, failing.clone());
     assert_eq!(
         kernel.dispatch(&lease, retried),
         Err(KernelError::Unavailable)
@@ -1999,6 +2026,7 @@ fn a_held_write_confirms_by_lookup_and_a_missing_one_stays_unknown() {
         kernel.dispatch(&lease, retried),
         Ok(OperationState::Unknown)
     );
+    assert_eq!(failing.faults_ran(), 2, "both queued failures answered");
     assert_eq!(
         kernel.dispatch(&lease, retried),
         Err(KernelError::OutcomeUnknown)
@@ -2059,8 +2087,10 @@ fn settled_comment(rig: &Rig, state: OperationState) -> (Lease, OperationId) {
     );
     let operation = rig.kernel.request_effect(&lease, effect).unwrap();
     if state == OperationState::Failed {
-        let refusing = kernel_with(rig, Scripted::over(rig, vec![PortErrorKind::Refused]));
+        let refused = Scripted::over(rig, vec![PortErrorKind::Refused]);
+        let refusing = kernel_with(rig, refused.clone());
         assert_eq!(refusing.dispatch(&lease, operation), Ok(state));
+        assert_eq!(refused.faults_ran(), 1, "the refusal answered");
         return (lease, operation);
     }
     rig.ports.destination().lose_next_response();
@@ -2504,6 +2534,7 @@ fn reads_that_keep_changing_under_a_read_or_a_health_check_end_in_contended() {
         store.after_get(key.clone(), peer_put(&rig, Record::SourceCursor(cursor)));
     }
     let before = rig.ports.record_store().commits();
+    let own = store.records().commits();
     assert_eq!(
         kernel.intake_health(&rig.source),
         Err(KernelError::Contended)
@@ -2513,6 +2544,12 @@ fn reads_that_keep_changing_under_a_read_or_a_health_check_end_in_contended() {
         before,
         "health itself commits nothing"
     );
+    assert_eq!(
+        store.records().commits(),
+        own,
+        "health commits nothing through the kernel's handle"
+    );
+    assert_eq!(store.ran().after_get, 16, "each placed peer write ran");
 }
 
 #[test]
@@ -2857,4 +2894,84 @@ fn no_verb_scans_a_record_kind() {
         (1, 1),
         "{run}"
     );
+}
+
+#[test]
+fn the_seed_reader_takes_decimal_u64_text_and_refuses_the_rest() {
+    assert_eq!(parse_seed(None), Some(0), "unset");
+    assert_eq!(parse_seed(Some("0")), Some(0));
+    assert_eq!(parse_seed(Some("63")), Some(63));
+    assert_eq!(parse_seed(Some("18446744073709551615")), Some(u64::MAX));
+    for refused in ["", "+5", "-1", "18446744073709551616", " 5", "0x5"] {
+        assert_eq!(parse_seed(Some(refused)), None, "{refused:?}");
+    }
+}
+
+/// A rig whose kernel runs over a handle the control keeps, an operation of a leased task, and a note that no
+/// store holds yet.
+fn refusal_control() -> (Rig, Arc<InMemoryRecordStore>, Operation, Record) {
+    let (rig, caller) = Rig::over(Arc::new);
+    let lease = rig.leased_task("start");
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    let id = rig.kernel.request_effect(&lease, effect).unwrap();
+    let operation = rig.operation(id);
+    let note = NoteId::mint(rig.at(), rig.draw()).unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let body = ContentHash::of(b"a note");
+    let note = Note::new(note, body, rig.scope, compartment, rig.at());
+    (rig, caller, operation, Record::Note(note))
+}
+
+const REFUSED: KernelError = KernelError::IllegalTransition;
+
+#[test]
+#[should_panic(expected = "the call returns Err(IllegalTransition), got Err(NotBuilt)")]
+fn the_refusal_helper_fails_another_variant() {
+    let (rig, caller, _, _) = refusal_control();
+    let call = || Err::<(), _>(KernelError::NotBuilt);
+    assert_refused(rig.observer(), &caller, &rig.destination, REFUSED, call);
+}
+
+#[test]
+#[should_panic(expected = "a refused call commits nothing")]
+fn the_refusal_helper_fails_a_refusal_that_commits_through_the_caller() {
+    let (rig, caller, _, note) = refusal_control();
+    let call = || {
+        assert_eq!(
+            caller.commit(Transaction::new().put(note, Expect::Absent)),
+            Ok(())
+        );
+        Err::<(), _>(REFUSED)
+    };
+    assert_refused(rig.observer(), &caller, &rig.destination, REFUSED, call);
+}
+
+#[test]
+#[should_panic(expected = "a refused call writes nothing")]
+fn the_refusal_helper_fails_a_refusal_that_writes_through_another_handle() {
+    let (rig, caller, _, note) = refusal_control();
+    let other = rig.worker_store();
+    let call = || {
+        assert_eq!(
+            other.commit(Transaction::new().put(note, Expect::Absent)),
+            Ok(())
+        );
+        Err::<(), _>(REFUSED)
+    };
+    assert_refused(rig.observer(), &caller, &rig.destination, REFUSED, call);
+}
+
+#[test]
+#[should_panic(expected = "a refused call reaches no destination")]
+fn the_refusal_helper_fails_a_refusal_that_delivers() {
+    let (rig, caller, operation, _) = refusal_control();
+    let call = || {
+        assert!(rig.destination.deliver(&operation, b"x").is_ok());
+        Err::<(), _>(REFUSED)
+    };
+    assert_refused(rig.observer(), &caller, &rig.destination, REFUSED, call);
 }

@@ -31,11 +31,6 @@ impl Handoff {
     pub fn hand(&self, observer: &InMemoryRecordStore) {
         *locked(&self.0) = Some(snapshot(observer));
     }
-
-    /// `true` once a hook has handed its snapshot.
-    pub fn handed(&self) -> bool {
-        locked(&self.0).is_some()
-    }
 }
 
 /// Asserts that `call` returns `Err(want)` and that the store read through `observer`, the commit count of

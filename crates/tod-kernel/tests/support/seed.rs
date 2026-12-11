@@ -4,15 +4,20 @@
 /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset. A case reads it first, so a set value that does
 /// not parse fails every case that reads it.
 pub fn tod_seed() -> u64 {
-    let Some(text) = std::env::var_os("TOD_SEED") else {
-        return 0;
+    let text = std::env::var_os("TOD_SEED");
+    let text = text.as_ref().map(|text| text.to_string_lossy());
+    parse_seed(text.as_deref())
+        .unwrap_or_else(|| panic!("TOD_SEED={text:?} is not a decimal unsigned 64-bit value"))
+}
+
+/// The seed a value of `TOD_SEED` names: 0 for an unset value, the number for ASCII decimal digits that fit
+/// in a `u64`, and `None` for any other text.
+pub fn parse_seed(text: Option<&str>) -> Option<u64> {
+    let Some(text) = text else {
+        return Some(0);
     };
-    let text = text.to_string_lossy();
-    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-    match text.parse::<u64>() {
-        Ok(seed) if digits => seed,
-        _ => panic!("TOD_SEED={text:?} is not a decimal unsigned 64-bit value"),
-    }
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    text.parse::<u64>().ok().filter(|_| digits)
 }
 
 /// A case's own stream of choices: SplitMix64 over the seed and the case's label. Every step wraps.
