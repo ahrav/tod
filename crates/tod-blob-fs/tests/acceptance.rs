@@ -1894,11 +1894,11 @@ mod acceptance {
                         .execute_batch("PRAGMA user_version = 2")
                         .expect("commit a newer layout into the log");
                 }
-                let held = || [&path, log].map(|name| fs::read(name).ok());
+                let held = || snapshot(&[path.clone(), log.clone()]);
                 let before = held();
                 assert!(
-                    before[1].as_ref().is_some_and(|log| !log.is_empty()),
-                    "the log holds the newer layout's frames"
+                    before[0].is_some() && before[1].is_some_and(|(len, _)| len > 0),
+                    "the file stands and the log holds the newer layout's frames"
                 );
                 assert_eq!(
                     store.adopt(home, engine_open(&path)),
@@ -1941,8 +1941,8 @@ mod acceptance {
                         .expect("cut the compartment's file");
                     let before = held();
                     assert!(
-                        before[1].as_ref().is_some_and(|log| !log.is_empty()),
-                        "{cut} bytes: the log holds committed frames"
+                        before[0].is_some() && before[1].is_some_and(|(len, _)| len > 0),
+                        "{cut} bytes: the file stands and the log holds committed frames"
                     );
                     assert_eq!(
                         store.adopt(home, engine_open(&path)),
