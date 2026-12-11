@@ -37,7 +37,9 @@ pub trait Compute: Send + Sync {
     /// instance.
     ///
     /// After `OutcomeUnknown` an instance may stand whose handle the caller lacks, and the caller finds it
-    /// through `held` before it provisions for the same purpose again.
+    /// through `held` before it provisions for the same purpose again. `held` lists the owner's live instances
+    /// by owner alone, so the caller accounts for every instance it lists, and a read right after the failed call
+    /// lists what the backend has applied by then.
     fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError>;
 
     /// `held` returns the instances of `owner` that are neither released nor ended, each with its `until`, in
@@ -85,8 +87,9 @@ impl InMemoryCompute {
         self.state().live.retain(|_, &mut (_, until)| until > now);
     }
 
-    /// The next `provision` call starts its instance, so `held` lists it, and answers `OutcomeUnknown` in place
-    /// of its handle.
+    /// The next `provision` call consumes this arm. If a handle is available, `provision` starts the instance and
+    /// returns `OutcomeUnknown`, and `held` lists the instance. If every handle is used, `provision` returns
+    /// `Refused` and leaves the live set unchanged.
     pub fn answer_unknown_once(&self) {
         self.state().unknown_once = true;
     }
@@ -117,9 +120,11 @@ impl Compute for InMemoryCompute {
 
     fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
         Ok(self
-            .live()
-            .into_iter()
-            .filter_map(|(holder, live)| (holder == owner).then_some(live))
+            .state()
+            .live
+            .iter()
+            .filter(|&(_, &(holder, _))| holder == owner)
+            .map(|(&instance, &(_, until))| LiveInstance { instance, until })
             .collect())
     }
 
@@ -159,16 +164,12 @@ impl Held<'_> {
         instance
     }
 
-    /// Releases a held instance; on an error the instance stays held, so the drop attempts it again. Then checks
-    /// that `held` lists what the suite holds.
+    /// If `self.compute.release(instance)` returns `Err` or unwinds, the suite retains the instance in `self.live`.
     fn release(&mut self, instance: Instance) {
-        let at = self.live.iter().position(|&(_, held)| held == instance);
-        let entry = at.map(|at| self.live.remove(at));
-        let released = self.compute.release(instance);
-        if released.is_err() {
-            self.live.extend(entry);
+        assert_eq!(self.compute.release(instance), Ok(()), "release answers");
+        if let Some(at) = self.live.iter().position(|&(_, held)| held == instance) {
+            let _released = self.live.remove(at);
         }
-        assert_eq!(released, Ok(()), "release answers");
         self.check_held();
     }
 
@@ -218,6 +219,13 @@ pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp)
         owners[0], owners[1],
         "the caller passes two distinct owners"
     );
+    for owner in owners {
+        assert_eq!(
+            compute.held(owner).expect("held answers"),
+            Vec::new(),
+            "the caller's precondition: neither owner holds an instance when the call starts"
+        );
+    }
     let mut held = Held {
         compute,
         owners,
@@ -247,10 +255,10 @@ pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp)
 mod tests {
     use std::panic::{self, AssertUnwindSafe};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
 
-    use super::{Compute, Instance, LiveInstance, conformance};
-    use crate::port_error::PortError;
+    use super::{Compute, InMemoryCompute, Instance, LiveInstance, conformance};
+    use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{TaskId, Timestamp};
 
     /// A panic payload that counts its drops. A payload of this kind whose destructor panicked would abort the
@@ -272,6 +280,7 @@ mod tests {
         releases: Mutex<Vec<Instance>>,
         live: Mutex<Vec<(TaskId, LiveInstance)>>,
         payload_drops: Arc<AtomicUsize>,
+        faults: AtomicUsize,
     }
 
     impl Compute for Recycling {
@@ -306,6 +315,7 @@ mod tests {
                 .expect("no panic holds the lock")
                 .retain(|&(_, held)| held.instance != instance);
             if first_cleanup {
+                self.faults.fetch_add(1, Ordering::SeqCst);
                 panic::panic_any(CountsDrops(Arc::clone(&self.payload_drops)));
             }
             Ok(())
@@ -342,5 +352,99 @@ mod tests {
             [Instance::new(1), Instance::new(2)],
             "cleanup attempts every held handle after a release panics"
         );
+    }
+
+    #[test]
+    fn cleanup_meets_the_injected_release_panic() {
+        let compute = Recycling::default();
+        let owners = [1, 2].map(|draw| {
+            TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+        });
+        let until = Timestamp::from_millis(60_000);
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| conformance(&compute, owners, until)));
+        assert!(caught.is_err(), "the reused handle breaks the suite");
+        assert_eq!(
+            compute.faults.load(Ordering::SeqCst),
+            1,
+            "cleanup's first release meets the injected panic"
+        );
+    }
+
+    /// An in-memory backend whose first `release` call panics and leaves the instance live.
+    #[derive(Default)]
+    struct FirstReleaseUnwinds {
+        inner: InMemoryCompute,
+        releases: Mutex<Vec<Instance>>,
+    }
+
+    impl Compute for FirstReleaseUnwinds {
+        fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError> {
+            self.inner.provision(owner, until)
+        }
+
+        fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
+            self.inner.held(owner)
+        }
+
+        fn release(&self, instance: Instance) -> Result<(), PortError> {
+            let mut releases = self.releases.lock().unwrap_or_else(PoisonError::into_inner);
+            releases.push(instance);
+            let first = releases.len() == 1;
+            drop(releases);
+            assert!(!first, "the first release unwinds");
+            self.inner.release(instance)
+        }
+    }
+
+    #[test]
+    fn cleanup_releases_again_an_instance_whose_release_unwound() {
+        let compute = FirstReleaseUnwinds::default();
+        let owners = [1, 2].map(|draw| {
+            TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+        });
+        let until = Timestamp::from_millis(60_000);
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| conformance(&compute, owners, until)));
+        assert!(caught.is_err(), "the unwinding release breaks the suite");
+        assert_eq!(
+            *compute
+                .releases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            [Instance::new(1), Instance::new(1), Instance::new(2)],
+            "cleanup releases the instance whose release unwound and the other held instance"
+        );
+        assert_eq!(compute.inner.live(), [], "no instance stays live");
+    }
+
+    #[test]
+    fn an_armed_provision_with_every_handle_used_is_refused() {
+        let compute = InMemoryCompute::default();
+        compute.state().last_handle = u64::MAX;
+        compute.answer_unknown_once();
+        let owner = TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+        assert_eq!(
+            compute
+                .provision(owner, Timestamp::from_millis(60_000))
+                .map_err(|error| error.kind()),
+            Err(PortErrorKind::Refused),
+            "every handle is used"
+        );
+        assert!(!compute.state().unknown_once, "the call consumed the arm");
+        assert_eq!(compute.live(), [], "no instance started");
+        assert_eq!(compute.held(owner), Ok(vec![]), "held lists none");
+    }
+
+    #[test]
+    #[should_panic(expected = "the caller's precondition")]
+    fn an_owner_that_holds_an_instance_breaks_the_precondition() {
+        let compute = InMemoryCompute::default();
+        let owners = [1, 2].map(|draw| {
+            TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+        });
+        let until = Timestamp::from_millis(60_000);
+        let _held = compute
+            .provision(owners[1], until)
+            .expect("provision answers");
+        conformance(&compute, owners, until);
     }
 }

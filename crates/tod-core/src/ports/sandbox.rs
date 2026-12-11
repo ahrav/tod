@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use super::runner::Submitted;
@@ -88,7 +87,9 @@ pub trait Sandbox: Send + Sync {
     /// an ended instance included; an instance that has ended, was released or was never issued answers
     /// `Refused`; a command that is empty, or whose byte 0 is not `COMMAND_V1`, answers `Refused`; otherwise the
     /// call accepts one job and answers `New`. The key is the correlation id alone, across instances, and the
-    /// bytes after byte 0 are the adapter's. See `Submitted` for the repeat rule and how the result arrives.
+    /// bytes after byte 0 are the adapter's. The sandbox's compute backend issued the `sandbox` handle. After
+    /// `OutcomeUnknown`, the sandbox may already have accepted a job under `correlation`, and a retry under
+    /// `correlation` returns `New` or `Duplicate`. See `Submitted` for the repeat rule.
     fn submit(
         &self,
         sandbox: Instance,
@@ -99,21 +100,26 @@ pub trait Sandbox: Send + Sync {
     /// `log` returns at most `max` bytes of the job's output from offset `from`, and `next`, the offset after
     /// the last byte returned. The first answer that applies: `Unavailable` where the authority is not reached;
     /// `Refused` where the sandbox does not hold the job (no accepted submit, or its instance ended); `Refused`
-    /// where `from` is past the end; no bytes and `next == from` where `from` is at the end or `max` is 0. A
-    /// byte at an offset never changes.
+    /// where `from` is past the end; an empty byte sequence with `next == from` where `from` equals the end or
+    /// `max` is 0. Otherwise, `log` returns at least one and at most `max` contiguous bytes starting at `from`,
+    /// of the output in this read's view, and `next` is `from` plus their count. A byte at an offset never
+    /// changes.
     fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError>;
 
     /// `recovery` is total over `ResourceKind::ALL` and answers the same value on every call; a job is
     /// `Reattach`.
+    #[must_use]
     fn recovery(&self, kind: ResourceKind) -> Recovery;
 
     /// `probe` answers `Unknown` for every handle where the authority is not reached in this call, a handle
     /// that read `Gone` before and one never issued included. Reached, a job is `Live` where a submit under its
     /// id was accepted and its instance is live, and `Gone` otherwise; a workspace or a cache is `Live` where
-    /// its instance is live, with or without a job, and `Gone` otherwise. A handle of an ended instance never
-    /// reads `Live` again. The one step from `Gone` to `Live` is a job id with no accepted submit whose submit
-    /// is then accepted: a probe that answered `Gone` closes nothing. A probe changes nothing and stores no
-    /// answer.
+    /// its instance is live, with or without a job, and `Gone` otherwise. While the authority is reached, a
+    /// handle of an issued instance that ended stays `Gone`. A `Gone` answer can precede `Live` in two cases: a
+    /// job id with no accepted submit reads `Live` once a submit under it is accepted, and a workspace or a
+    /// cache of an instance not yet issued reads `Live` once the backend issues the instance. Each probe is a
+    /// fresh read-only check.
+    #[must_use]
     fn probe(&self, handle: ResourceHandle) -> Presence;
 }
 
@@ -144,7 +150,15 @@ struct SandboxState {
     submitted: Vec<Submission>,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl SandboxState {
+    fn held_job(&mut self, job: CorrelationId, compute: &InMemoryCompute) -> Option<&mut Job> {
+        self.jobs
+            .get_mut(&job)
+            .filter(|held| compute.holds(held.instance))
+    }
+}
+
+#[derive(Debug)]
 enum Fault {
     Fail(PortErrorKind),
     LoseResponse,
@@ -164,8 +178,16 @@ fn error_kind<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
 /// The event kind of the arrival that `InMemorySandbox::finish` returns.
 const TOOL_RESULT: &str = "tool-result";
 
-/// Rows 2 to 5 of `Sandbox::submit`'s order over a reached authority: the check of an accepted id and the insert
-/// of a new job happen under one hold of the caller's lock.
+#[track_caller]
+fn unheld(job: CorrelationId) -> ! {
+    panic!(
+        "the sandbox holds the job {job:?}: an accepted submit names it and its instance is live"
+    )
+}
+
+/// The caller holds the sandbox lock from its read of `live` through this call, so the read, the check of an
+/// accepted id and the insert of a new job form one step of the sandbox's state, and overlapping submits of one id
+/// accept one job.
 fn admit_job(
     jobs: &mut BTreeMap<CorrelationId, Job>,
     live: bool,
@@ -210,30 +232,39 @@ impl InMemorySandbox {
     }
 
     /// Extends the log of `job` by `bytes`.
+    ///
+    /// # Panics
+    ///
+    /// `append` panics unless an accepted `submit` names `job` and the compute adapter still lists the job's
+    /// instance as live.
+    #[track_caller]
     pub fn append(&self, job: CorrelationId, bytes: &[u8]) {
         let mut state = self.state();
-        let held = state
-            .jobs
-            .get_mut(&job)
-            .filter(|held| self.compute.holds(held.instance))
-            .expect("the sandbox holds the job");
-        held.log.extend_from_slice(bytes);
+        if let Some(held) = state.held_job(job, &self.compute) {
+            held.log.extend_from_slice(bytes);
+            return;
+        }
+        drop(state);
+        unheld(job);
     }
 
     /// Returns the arrival that carries the result of `job`, for a test to push into a source; the adapter
     /// publishes nothing. Its delivery key is the 32 lowercase hexadecimal characters of the id's 16 bytes, its
     /// kind `tool-result`, its payload `result` and its correlation id `job`. The job keeps its state: it still
     /// probes `Live` and its log still reads.
+    ///
+    /// # Panics
+    ///
+    /// `finish` panics unless an accepted `submit` names `job` and the compute adapter still lists the job's
+    /// instance as live.
+    #[track_caller]
+    #[must_use = "the arrival reaches a source only when the test pushes it"]
     pub fn finish(&self, job: CorrelationId, result: &[u8]) -> Arrival {
-        let held = self.state().jobs.get(&job).map(|held| held.instance);
-        assert!(
-            held.is_some_and(|instance| self.compute.holds(instance)),
-            "the sandbox holds the job"
-        );
-        let mut key = String::with_capacity(32);
-        for byte in job.to_bytes() {
-            write!(key, "{byte:02x}").expect("a write to a string succeeds");
+        let held = self.state().held_job(job, &self.compute).is_some();
+        if !held {
+            unheld(job);
         }
+        let key = format!("{:032x}", u128::from_be_bytes(job.to_bytes()));
         Arrival::new(
             DeliveryKey::new(&key).expect("32 hexadecimal characters make a valid key"),
             EventKind::new(TOOL_RESULT).expect("a valid label"),
@@ -243,12 +274,14 @@ impl InMemorySandbox {
         .with_correlation_id(job)
     }
 
-    /// The next `submit` call accepts nothing and answers `kind`.
+    /// Arms one fault, replacing an armed one. The next `submit` call takes the arm: reached, it accepts nothing
+    /// and answers `kind`; severed, it answers `Unavailable`.
     pub fn fail_next_submit(&self, kind: PortErrorKind) {
         self.state().fault = Some(Fault::Fail(kind));
     }
 
-    /// The next `submit` call does what it would do unarmed and answers `OutcomeUnknown` in place of its answer.
+    /// Arms one fault, replacing an armed one. The next `submit` call takes the arm: reached, it does what it would
+    /// do unarmed and answers `OutcomeUnknown` in place of its answer; severed, it answers `Unavailable`.
     pub fn lose_next_submit_response(&self) {
         self.state().fault = Some(Fault::LoseResponse);
     }
@@ -278,7 +311,6 @@ impl Sandbox for InMemorySandbox {
         correlation: CorrelationId,
         command: &[u8],
     ) -> Result<Submitted, PortError> {
-        let live = self.compute.holds(sandbox);
         let mut state = self.state();
         let fault = state.fault.take();
         let answer = if state.severed {
@@ -287,6 +319,7 @@ impl Sandbox for InMemorySandbox {
                 "the sandbox is out of reach",
             ))
         } else {
+            let live = self.compute.holds(sandbox);
             match fault {
                 Some(Fault::Fail(kind)) => Err(PortError::new(kind, "the submit failed as armed")),
                 Some(Fault::LoseResponse) => {
@@ -309,20 +342,16 @@ impl Sandbox for InMemorySandbox {
     }
 
     fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
-        let state = self.state();
+        let mut state = self.state();
         if state.severed {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "the sandbox is out of reach",
             ));
         }
-        let held = state
-            .jobs
-            .get(&job)
-            .filter(|held| self.compute.holds(held.instance))
-            .ok_or_else(|| {
-                PortError::new(PortErrorKind::Refused, "the sandbox holds no such job")
-            })?;
+        let held = state.held_job(job, &self.compute).ok_or_else(|| {
+            PortError::new(PortErrorKind::Refused, "the sandbox holds no such job")
+        })?;
         let start = usize::try_from(from)
             .ok()
             .filter(|&start| start <= held.log.len())
@@ -352,25 +381,24 @@ impl Sandbox for InMemorySandbox {
         clippy::match_wildcard_for_single_variants
     )]
     fn probe(&self, handle: ResourceHandle) -> Presence {
-        let state = self.state();
+        let mut state = self.state();
         if state.severed {
             return Presence::Unknown;
         }
-        let instance = match handle {
-            ResourceHandle::Job(id) => state.jobs.get(&id).map(|job| job.instance),
-            ResourceHandle::Workspace(instance) | ResourceHandle::Cache(instance) => Some(instance),
+        let live = match handle {
+            ResourceHandle::Job(id) => state.held_job(id, &self.compute).is_some(),
+            ResourceHandle::Workspace(instance) | ResourceHandle::Cache(instance) => {
+                self.compute.holds(instance)
+            }
         };
-        if instance.is_some_and(|instance| self.compute.holds(instance)) {
-            Presence::Live
-        } else {
-            Presence::Gone
-        }
+        if live { Presence::Live } else { Presence::Gone }
     }
 }
 
 /// The suite panics at the first broken rule. `instance` is a live instance and `commands` are two distinct
-/// commands whose byte 0 is `COMMAND_V1`. It submits only under correlation ids it mints from `run`, so a
-/// caller over a shared adapter passes a fresh `run` for each call. It leaves `instance` live.
+/// commands whose byte 0 is `COMMAND_V1`. The caller's precondition: the authority is reached and `instance` is
+/// live for the whole call, and no earlier submit to this adapter value accepted an id minted from `run`, on any
+/// instance. It submits only under correlation ids it mints from `run`. It leaves `instance` live.
 pub fn conformance(sandbox: &dyn Sandbox, instance: Instance, commands: [&[u8]; 2], run: u64) {
     submits_once(
         &|correlation, command| sandbox.submit(instance, correlation, command),
@@ -393,11 +421,13 @@ const fn handle_of(kind: ResourceKind, job: CorrelationId, instance: Instance) -
 }
 
 /// The recovery suite panics at the first broken rule. `instance` is a live instance, `end` ends it and `reach`
-/// takes the authority out of reach (`false`) and back (`true`). It mints its ids from `run` as `conformance`
-/// does, so a caller over a shared adapter passes a run that no other suite call used. It checks the declared
-/// recoveries, then probes one handle of each kind and a job with no accepted submit while the instance is
-/// live, while the authority is out of reach, after it is back and after the instance ended. It leaves the
-/// authority reached and the instance ended.
+/// takes the authority out of reach (`false`) and back (`true`). The caller's precondition: the authority is
+/// reached at the start, only `reach` and `end` change its reach or the instance's liveness during the call, and
+/// no earlier submit to this adapter value accepted an id minted from `run`, on any instance. It mints its ids
+/// from `run` as `conformance` does. It checks the declared recoveries, then probes one handle of each kind and a
+/// job with no accepted submit while the instance is live, while the authority is out of reach, after it is back
+/// and after the instance ended. On a normal return it leaves the authority reached and the instance ended; a
+/// broken rule panics at once and can leave the authority out of reach or the instance live.
 pub fn conformance_recovery(
     sandbox: &dyn Sandbox,
     instance: Instance,
@@ -418,12 +448,7 @@ pub fn conformance_recovery(
     let [job, workspace, cache] = ResourceKind::ALL.map(|kind| handle_of(kind, a, instance));
     let three = [job, workspace, cache];
     let four = [job, workspace, cache, ResourceHandle::Job(b)];
-    let probes = |handles: &[ResourceHandle]| -> Vec<Presence> {
-        handles
-            .iter()
-            .map(|&handle| sandbox.probe(handle))
-            .collect()
-    };
+    let probe = |handle| sandbox.probe(handle);
     let v1: &[u8] = &[COMMAND_V1];
 
     for kind in ResourceKind::ALL {
@@ -468,7 +493,7 @@ pub fn conformance_recovery(
         Presence::Gone,
     ];
     assert_eq!(
-        probes(&four),
+        four.map(probe),
         live,
         "the job, the workspace and the cache of a live instance are live, a job never submitted is gone"
     );
@@ -485,7 +510,7 @@ pub fn conformance_recovery(
 
     reach(false);
     assert_eq!(
-        probes(&four),
+        four.map(probe),
         [Presence::Unknown; 4],
         "every probe while the authority is out of reach is unknown, never gone"
     );
@@ -502,21 +527,14 @@ pub fn conformance_recovery(
 
     reach(true);
     assert_eq!(
-        probes(&[
-            job,
-            workspace,
-            cache,
-            ResourceHandle::Job(b),
-            ResourceHandle::Job(c)
-        ]),
-        [
-            Presence::Live,
-            Presence::Live,
-            Presence::Live,
-            Presence::Gone,
-            Presence::Gone
-        ],
-        "once the authority is back the probes answer as before, and an unavailable submit accepted nothing"
+        four.map(probe),
+        live,
+        "once the authority is back the probes answer as before"
+    );
+    assert_eq!(
+        probe(ResourceHandle::Job(c)),
+        Presence::Gone,
+        "an unavailable submit accepted nothing"
     );
     assert_eq!(
         error_kind(sandbox.log(a, 0, 0)),
@@ -526,7 +544,7 @@ pub fn conformance_recovery(
 
     end(instance);
     assert_eq!(
-        probes(&three),
+        three.map(probe),
         [Presence::Gone; 3],
         "the job, the workspace and the cache of an ended instance are gone"
     );
@@ -548,13 +566,13 @@ pub fn conformance_recovery(
 
     reach(false);
     assert_eq!(
-        probes(&three),
+        three.map(probe),
         [Presence::Unknown; 3],
         "a handle that read gone reads unknown while the authority is out of reach"
     );
     reach(true);
     assert_eq!(
-        probes(&three),
+        three.map(probe),
         [Presence::Gone; 3],
         "a handle of an ended instance never reads live again"
     );
