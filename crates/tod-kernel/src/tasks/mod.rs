@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::machines;
-use tod_core::ports::record_store::{Expect, Record, TRANSACTION_BOUND, Transaction};
+use tod_core::ports::record_store::{Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::records::{
     CorrelationId, Event, EventStatus, Key, Operation, OperationId, OperationState, Task, TaskId,
     TaskState, Wait, WaitState,
@@ -10,7 +10,22 @@ use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolReque
 
 use crate::leases::guarded;
 use crate::ledger::operation_id;
-use crate::{Kernel, KernelError, Plan};
+use crate::{Kernel, KernelError, Plan, unavailable, unpack};
+
+/// How far `completion_of` reads a correlation id's pending events: one page of `PageLimit::MAX`, or every
+/// page to the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the work queue's due list reads one page")
+    )]
+    OnePage,
+    ToEnd,
+}
+
+/// One row of a read that asks for the first match alone.
+const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 
 /// A wait request judged against the store: a registered correlation id keeps its wait, and a new wait comes
 /// with the pending event it completes, if one is stored.
@@ -154,7 +169,6 @@ impl Kernel {
         if let Some((stored, _)) = self.load::<Wait>(&Key::Wait(correlation))? {
             return Ok(WaitPlan::Registered(stored.state));
         }
-        let completion = self.early_completion(correlation, task.id)?;
         let now = self.now()?;
         let mut wait = Wait::new(
             correlation,
@@ -166,7 +180,7 @@ impl Kernel {
             task.compartment,
             now,
         );
-        let completion = match completion {
+        let completion = match self.completion_of(&wait, Reach::ToEnd)? {
             Some((mut event, event_version)) => {
                 wait.state = machines::wait(wait.state, WaitState::Completed)?;
                 event.status = EventStatus::Handled;
@@ -178,26 +192,42 @@ impl Kernel {
         Ok(WaitPlan::New(wait, completion))
     }
 
-    /// The first pending event, in key order, that carries `correlation` and is unbound or bound to `task`.
-    fn early_completion(
+    /// The first pending event, in key order, that carries the wait's correlation id and is unbound or bound
+    /// to the wait's task, found within `reach` of that id's pending events. `wait` is stored or planned.
+    pub(crate) fn completion_of(
         &self,
-        correlation: CorrelationId,
-        task: TaskId,
+        wait: &Wait,
+        reach: Reach,
     ) -> Result<Option<(Event, u64)>, KernelError> {
-        let events = self.scan::<Event>()?;
-        Ok(events.into_iter().find(|(event, _)| {
-            event.correlation_id == Some(correlation)
-                && event.status == EventStatus::Pending
-                && event.task.is_none_or(|bound| bound == task)
-        }))
+        let store = &self.ports.record_store;
+        let mut after = None;
+        loop {
+            let page = store
+                .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
+                .map_err(unavailable)?;
+            let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
+            for row in page {
+                let (event, version) = unpack::<Event>(row)?;
+                if event.task.is_none_or(|bound| bound == wait.task) {
+                    return Ok(Some((event, version)));
+                }
+                after = Some(event.id);
+            }
+            if last {
+                return Ok(None);
+            }
+        }
     }
 
+    /// The first `Open` wait of `task` in key order, with its store version.
     fn open_wait_of(&self, task: TaskId) -> Result<Option<(CorrelationId, u64)>, KernelError> {
-        let waits = self.scan::<Wait>()?;
-        let open = waits
-            .into_iter()
-            .find(|(wait, _)| wait.task == task && wait.state == WaitState::Open);
-        Ok(open.map(|(wait, version)| (wait.correlation_id, version)))
+        let open = self
+            .ports
+            .record_store
+            .open_waits_of_task(task, None, ONE)
+            .map_err(unavailable)?;
+        let first = open.into_iter().next().map(unpack::<Wait>).transpose()?;
+        Ok(first.map(|(wait, version)| (wait.correlation_id, version)))
     }
 
     /// `true` when `task` holds an `Intended` or `Dispatched` operation, or one of `requested` names an
@@ -207,22 +237,23 @@ impl Kernel {
         task: TaskId,
         mut requested: impl Iterator<Item = &'a OperationId>,
     ) -> Result<bool, KernelError> {
-        let operations = self.scan::<Operation>()?;
         let unsent = |operation: &Operation| {
             matches!(
                 operation.state,
                 OperationState::Intended | OperationState::Dispatched
             )
         };
-        let held = operations
-            .iter()
-            .any(|(operation, _)| operation.task == task && unsent(operation));
-        let settled = |id: &OperationId| {
-            operations
-                .iter()
-                .any(|(operation, _)| operation.id == *id && !unsent(operation))
-        };
-        Ok(held || requested.any(|id| !settled(id)))
+        let held = self.records_holding::<Operation>(&IndexEntry::OperationTask(task))?;
+        if held.iter().any(|(operation, _)| unsent(operation)) {
+            return Ok(true);
+        }
+        for &id in requested.by_ref() {
+            match self.load::<Operation>(&Key::Operation(id))? {
+                Some((operation, _)) if !unsent(&operation) => {}
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 
     /// One unfenced commit settles the wait under its version, marks a completion event handled and returns a
@@ -303,13 +334,14 @@ impl Kernel {
 
     /// Plans the cancel of up to `TRANSACTION_BOUND` open waits of `task`, with `true` while one is planned.
     fn cancel_open_waits(&self, task: TaskId) -> Result<Plan<bool>, KernelError> {
-        let waits = self.scan::<Wait>()?;
-        let open = waits
-            .into_iter()
-            .filter(|(wait, _)| wait.task == task && wait.state == WaitState::Open)
-            .take(TRANSACTION_BOUND);
+        let open = self
+            .ports
+            .record_store
+            .open_waits_of_task(task, None, PageLimit::MAX)
+            .map_err(unavailable)?;
         let mut transaction = Transaction::new();
-        for (mut wait, version) in open {
+        for row in open {
+            let (mut wait, version) = unpack::<Wait>(row)?;
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
             transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
         }
@@ -331,5 +363,76 @@ impl Kernel {
         request: ToolRequest,
     ) -> Result<CorrelationId, KernelError> {
         Err(KernelError::NotBuilt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tod_core::ports::record_store::{Expect, PageLimit, Record, RecordStore, Transaction};
+    use tod_core::ports::wiring::InMemoryPorts;
+    use tod_core::records::{
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
+        EventId, EventKind, ScopeId, SourceId, TaskId, Timestamp, Trigger, Wait, WorkerId,
+    };
+
+    use super::Reach;
+    use crate::Kernel;
+
+    /// A full page of pending events of one correlation id bound to another task, then one unbound: one page
+    /// of the matching read finds no completion, and the read to the end finds the unbound event.
+    #[test]
+    fn one_page_stops_at_the_bound_and_the_read_to_the_end_finds_the_match() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(1);
+        let mint = |draw| (ScopeId::mint(at, draw), TaskId::mint(at, draw));
+        let (Some(scope), Some(other)) = mint(1) else {
+            panic!("a time inside the 48-bit range")
+        };
+        let (_, Some(task)) = mint(2) else {
+            panic!("a time inside the 48-bit range")
+        };
+        let correlation = CorrelationId::mint(at, 3).expect("a time inside the 48-bit range");
+        let compartment = CompartmentId::of(scope);
+        let source = SourceId::new("ci").expect("a source id");
+        let event = |n: u128, bound: Option<TaskId>| {
+            let id = EventId::mint(at, n).expect("a time inside the 48-bit range");
+            let key = DeliveryKey::new(&format!("d{n}")).expect("a delivery key");
+            let delivery = DeliveryId::new(source.clone(), key);
+            let kind = EventKind::new("build").expect("an event kind");
+            let hash = ContentHash::of(b"payload");
+            let mut event = Event::new(id, delivery, kind, hash, scope, compartment, at);
+            event.correlation_id = Some(correlation);
+            event.task = bound;
+            Record::Event(event)
+        };
+        let bound = PageLimit::MAX.get() as u128;
+        let store = ports.record_store();
+        let mut first = Transaction::new();
+        for n in 0..bound {
+            first = first.put(event(10 + n, Some(other)), Expect::Absent);
+        }
+        assert_eq!(store.commit(first), Ok(()));
+        let last = Transaction::new().put(event(10 + bound, None), Expect::Absent);
+        assert_eq!(store.commit(last), Ok(()));
+        let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 4).expect("a worker id"));
+        let deadline = Timestamp::from_millis(100);
+        let wait = Wait::new(
+            correlation,
+            task,
+            Trigger::CompletionEvent,
+            deadline,
+            CancelRule::WithTask,
+            scope,
+            compartment,
+            at,
+        );
+        assert_eq!(kernel.completion_of(&wait, Reach::OnePage), Ok(None));
+        let found = kernel.completion_of(&wait, Reach::ToEnd);
+        let id = EventId::mint(at, 10 + bound).expect("a time inside the 48-bit range");
+        assert_eq!(found.map(|hit| hit.map(|(event, _)| event.id)), Ok(Some(id)));
+        let bound_here = Wait { task: other, ..wait };
+        let first_id = EventId::mint(at, 10).expect("a time inside the 48-bit range");
+        let own = kernel.completion_of(&bound_here, Reach::OnePage);
+        assert_eq!(own.map(|hit| hit.map(|(event, _)| event.id)), Ok(Some(first_id)));
     }
 }
