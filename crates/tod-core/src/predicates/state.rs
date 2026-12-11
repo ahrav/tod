@@ -89,7 +89,7 @@ mod tests {
     use super::super::check_state;
     use super::super::snapshot::fixture::{
         Fixture, STALE_AFTER_MS, assert_only, assert_violation, at, correlation, delivery,
-        event_id, source, task_id,
+        event_id, functions, source, task_id,
     };
     use super::{Concern, IntakeHealth, Tally, i1_a, i1_b, i3_a, i5_e};
     use crate::records::{EventStatus, Key, Position, WaitState};
@@ -411,12 +411,7 @@ mod tests {
         fixture.remove(&Key::Event(event_id(2)));
         fixture.push("gamma", &["g1"], 1, 2);
         let tally = check_state(&fixture.snapshot());
-        let functions: Vec<_> = tally
-            .violations
-            .iter()
-            .map(|found| found.function)
-            .collect();
-        assert_eq!(functions, ["i1_a", "i1_b", "i3_a"], "{tally:?}");
+        assert_eq!(functions(&tally), ["i1_a", "i1_b", "i3_a"], "{tally:?}");
     }
 
     #[test]

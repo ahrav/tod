@@ -232,7 +232,7 @@ fn work<'a>(
 mod tests {
     use super::super::snapshot::fixture::{
         Fixture, MAIL, TRACKER, assert_clauses, assert_only, assert_violation, at, correlation,
-        delivery, destination, event_id, operation_id, receipt, source, task_id,
+        delivery, destination, event_id, functions, operation_id, receipt, source, task_id,
     };
     use super::super::{Concern, HeldWrite, Tally, check_end, i1_a, i3_a};
     use super::{
@@ -666,18 +666,22 @@ mod tests {
         mail.expect("the mail destination").0.push(write);
         let elsewhere = Concern::Key(Key::Operation(operation_id(1, TRACKER)));
         assert_violation(&operations(&copied), "end_operations", "I2.i", &elsewhere);
-        for fixture in [receipt_differs, orphan, misplaced, second_receipt, copied] {
-            assert_only_end(&fixture, operations, "I2.i");
+        for fixture in [
+            &receipt_differs,
+            &orphan,
+            &misplaced,
+            &second_receipt,
+            &copied,
+        ] {
+            assert_only_end(fixture, operations, "I2.i");
         }
         let mut ownerless = final_state();
         ownerless.operation(9, MAIL, OperationState::Unknown, None);
         ownerless.send(9, MAIL);
         ownerless.write(9, MAIL, "kept");
         assert_only(&operations(&ownerless), "I2.i");
-        let mut lone = final_state();
-        lone.write(7, TRACKER, "orphan");
-        let orphan = Concern::Key(Key::Operation(operation_id(7, TRACKER)));
-        assert_violation(&operations(&lone), "end_operations", "I2.i", &orphan);
+        let unowned = Concern::Key(Key::Operation(operation_id(7, TRACKER)));
+        assert_violation(&operations(&orphan), "end_operations", "I2.i", &unowned);
         let mut unconfirmed = final_state();
         unconfirmed.edit_operation(1, TRACKER, |operation| {
             operation.state = OperationState::Unknown;
@@ -910,8 +914,8 @@ mod tests {
         written.write(4, TRACKER, TRACKER);
         let mut cancelled = final_state();
         cancelled.edit_task(4, |task| task.state = TaskState::Cancelled);
-        for fixture in [unstored, written, cancelled] {
-            assert_only(&work(&fixture), "I6.i");
+        for fixture in [&unstored, &written, &cancelled] {
+            assert_only(&work(fixture), "I6.i");
         }
         let mut off_row = final_state();
         off_row.edit_task(1, |task| task.state = TaskState::Running);
@@ -929,8 +933,6 @@ mod tests {
         let mut unplanned = expected();
         unplanned.tasks[2].cancelled = false;
         assert_only(&end_work(&final_state().snapshot(), &unplanned), "I6.i");
-        let mut cancelled = final_state();
-        cancelled.edit_task(4, |task| task.state = TaskState::Cancelled);
         let task = Concern::Key(Key::Task(task_id(4)));
         assert_violation(&work(&cancelled), "end_work", "I6.i", &task);
     }
@@ -980,9 +982,9 @@ mod tests {
         first_pending.edit_event(1, |event| event.status = EventStatus::Pending);
         let mut last_pending = final_state();
         last_pending.edit_event(3, |event| event.status = EventStatus::Pending);
-        let rows = [pending, unrecorded, foreign, rebound, completion];
-        for fixture in rows.into_iter().chain([first_pending, last_pending]) {
-            assert_only_end(&fixture, work, "I6.g");
+        let edits = [pending, unrecorded, foreign, rebound, completion];
+        for fixture in edits.iter().chain(&[first_pending, last_pending]) {
+            assert_only_end(fixture, work, "I6.g");
         }
         let mut two_rows = final_state();
         two_rows.edit_event(2, |event| event.status = EventStatus::Pending);
@@ -1007,10 +1009,8 @@ mod tests {
         for fixture in [unconfirmed, unmade, open] {
             assert_only(&work(&fixture), "I6.g");
         }
-        let mut pending = final_state();
-        pending.edit_event(2, |event| event.status = EventStatus::Pending);
         let r2 = Concern::Delivery(delivery("alpha", "r2"));
-        assert_violation(&work(&pending), "end_work", "I6.g", &r2);
+        assert_violation(&work(&edits[0]), "end_work", "I6.g", &r2);
     }
 
     #[test]
@@ -1088,16 +1088,8 @@ mod tests {
         fixture.remove(&Key::Event(event_id(4)));
         fixture.write(7, TRACKER, "orphan");
         let tally = check_end(&fixture.snapshot(), &expected());
-        let functions: Vec<_> = tally
-            .violations
-            .iter()
-            .map(|found| found.function)
-            .collect();
-        assert_eq!(
-            functions,
-            ["end_intake", "end_operations", "end_waits", "end_work"],
-            "{tally:?}"
-        );
+        let order = ["end_intake", "end_operations", "end_waits", "end_work"];
+        assert_eq!(functions(&tally), order, "{tally:?}");
     }
 
     #[test]

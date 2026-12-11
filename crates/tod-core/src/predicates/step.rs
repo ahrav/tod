@@ -144,7 +144,7 @@ mod tests {
     use super::super::check_step;
     use super::super::snapshot::fixture::{
         Fixture, MAIL, TRACKER, assert_clauses, assert_only, assert_violation, at, correlation,
-        destination, operation_id, receipt, task_id, token,
+        destination, functions, operation_id, receipt, task_id, token,
     };
     use super::super::{Concern, Snapshot, Tally};
     use super::{i2_a, i3_c, i3_d, i6_c, i6_h};
@@ -593,12 +593,11 @@ mod tests {
         states[2].remove(&Key::Operation(operation_id(1, MAIL)));
         let (before, after) = pair(&states, 1);
         let tally = check_step(&before, &after);
-        let functions: Vec<_> = tally
-            .violations
-            .iter()
-            .map(|found| found.function)
-            .collect();
-        assert_eq!(functions, ["i3_c", "i3_d", "i6_h", "i2_a"], "{tally:?}");
+        assert_eq!(
+            functions(&tally),
+            ["i3_c", "i3_d", "i6_h", "i2_a"],
+            "{tally:?}"
+        );
     }
 
     #[test]
@@ -983,6 +982,8 @@ mod tests {
             (4, failed, 1, 0),
             (0, states[0].clone(), 1, 0),
             (3, states[4].clone(), 2, 2),
+            (3, states[4].clone(), 2, 1),
+            (4, states[5].clone(), 1, 0),
         ] {
             let before = states[earlier].snapshot();
             let tally = i6_c(&before, &later.snapshot(), task_id(task), token(held));
@@ -1088,25 +1089,6 @@ mod tests {
         states[4].edit_wait(3, |_| {});
         let (before, after) = pair(&states, 3);
         assert_only(&i6_c(&before, &after, task_id(2), token(1)), "I6.c, I6.d");
-    }
-
-    #[test]
-    fn a_receipt_alone_is_exempt_under_a_stale_token_or_a_cancel() {
-        let states = snapshots();
-        for (earlier, task, held) in [(3, 2, 1), (4, 1, 0)] {
-            let tally = i6_c(
-                &states[earlier],
-                &states[earlier + 1],
-                task_id(task),
-                token(held),
-            );
-            assert!(tally.is_clean(), "step {earlier}: {tally:?}");
-            assert_eq!(
-                tally.premise_count("i6_c"),
-                0,
-                "an exempt difference counts no premise"
-            );
-        }
     }
 
     #[test]

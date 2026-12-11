@@ -515,6 +515,12 @@ pub(super) mod fixture {
         assert_eq!(tally.is_clean(), clauses.is_empty(), "{tally:?}");
     }
 
+    /// The function of each violation, in the tally's order.
+    pub fn functions(tally: &Tally) -> Vec<&'static str> {
+        let found = tally.violations.iter();
+        found.map(|found| found.function).collect()
+    }
+
     pub fn assert_violation(tally: &Tally, function: &str, clause: &str, concern: &Concern) {
         let [found] = tally.violations.as_slice() else {
             panic!("one violation expected: {tally:?}");
