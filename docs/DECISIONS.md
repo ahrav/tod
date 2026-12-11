@@ -1896,3 +1896,147 @@ new entry loosen a budget. A budget only tightens: a change may raise a higher-i
 lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
 each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
 measurement above a budget goes to the campaign's lead.
+
+## Simulation rig
+
+`tod-sim` is the deterministic simulation rig of milestone M1. A slot is one simulated worker: its own `Kernel`
+handle over its own `Ports` value. The entries under this heading are the rig's own decisions; the sub-headings
+below hold each later work unit's.
+
+### The rig interposes at the six called ports
+
+Each slot gets a `Ports` value whose six fields are wrappers around the in-memory adapters of one
+`InMemoryPorts` value. Every fallible port method first asks the engine, through one trait, what happens, and
+the engine answers with a grant: the call proceeds, fails before its effect, applies and reports failure, or the
+slot crashes. The legal grants follow the port contracts:
+
+| Method | Fail before the effect | Apply and report failure |
+|---|---|---|
+| store `now`, `get`, `scan`; intake `read`, `ack` | yes | no |
+| store `commit` | yes | yes: an applied commit returns `Unavailable` |
+| `deliver` | only as a dropped request | only as a lost answer |
+| `lookup`, blob `put` and `get` | no | no |
+
+A crash grant is legal on every row. `Clock::now` and `Entropy::next_u128` pass through, since they touch no
+shared state. A live slot's `deliver` always reaches the adapter, so every attempt stands in `sends`. A `Kernel`
+handle holds nothing between calls, so every effect on shared state passes a wrapper and the kernel runs
+unchanged. The engine keeps to this table; the wrapper applies whatever grant it gets, mechanically.
+
+The engine trait has four methods, all `&self` on a `Send + Sync` value: `before` returns the grant; `after`
+receives the adapter's true result; `start` marks a verb's start with the verb value and its lease where the
+verb takes one; `end` marks a verb's end with the verb, and for `intake_health` the answer and whether the probe
+is judged. A role step nests inside `before` only: `after` and the marks run no role step and call no wrapper.
+The verb value carries the arguments that name records (the source, the task, the event id, the correlation id
+or the operation id; for `commit_step` the handled event ids, the waits' correlation ids and the intents'
+destinations). The call descriptor carries the method, from which the port follows, and the call's keys: the
+operation's id and destination for `deliver` and `lookup`, the keys of the puts for `commit`, the source for an
+intake call. The keys enter no trace record.
+
+One wrapper call runs in this order. A dead slot's call counts toward the bound of 64 and returns the port's
+unavailable error with no call on the engine or the adapter; the call past the bound panics with the public
+constant `DEAD_SLOT_PANIC`. Otherwise the wrapper calls `before`. On a crash grant it sets the slot's dead flag
+and returns unavailable; on a fail-before grant of any method but `deliver` it returns unavailable; neither
+calls the adapter or `after`. Otherwise it calls the adapter, then `after` once with the adapter's true result,
+then returns that result, except that a commit that applied under an apply-and-fail grant returns
+`Unavailable`. A commit the store refused under that grant returns its true result.
+
+For `deliver`, a dropped request arms `drop_next_request` and a lost answer arms `lose_next_response` after
+`before` has returned and just before the adapter call, so a nested step inside `before` cannot use up the
+armed control. The controls are reached through the slot's `InMemoryPorts` value, which `slot_ports` takes.
+`slot_ports` builds the `Ports` value field by field, so a port that later joins `Ports` fails to compile until
+it has a wrapper.
+
+### A crash is fail-stop at the port layer
+
+A crash grant sets the slot's dead flag. From then on each fallible port call of that slot returns the port's
+unavailable error with no call on the adapter or the engine, the verb returns, its result is discarded, and the
+slot ends. Its `Clock::now` still answers. The bound of 64 such calls turns a verb that retries without end into
+a named failure, `dead-slot-bound`. A refill is a fresh `worker()` value, a fresh worker id and a fresh `Kernel`
+over a fresh set of wrappers. The rig never calls `kill_after`, which refuses commits only and would let a dead
+worker acknowledge and deliver.
+
+### The wrapper applies every fault, and the adapters gain nothing
+
+The in-memory adapters gain no control, and no existing control changes meaning. A failed source read is the
+wrapper's own grant; the rig never arms `fail_next_reads`. A commit that the store refused under an
+apply-and-fail grant returns its true result, and the fault counts as one that changed nothing. A late or
+repeated answer of the destination is a role action, `record_receipt` after a cancel or a takeover, or a second
+time.
+
+### A run is named by commit, case and seed, and its digest covers every decision
+
+A case's name is its full libtest path. The trace holds one fixed-width record for each decision of a run: 16
+bytes, four integer fields in little-endian order (`kind` as `u16`, `slot` as `u16`, `call` as `u32`, `value` as
+`u64`), with no `usize`, so a debug and a release build and any host give one encoding. The digest is the
+core's content hash of the records' bytes in order. Addresses, wall-clock time, minted ids and `Debug` text stay
+out of the trace.
+
+Every run prints one report line on a writer its caller passes in: the case, the seed, the digest, the words
+whose fault changed an event in the order `crash`, `duplicate`, `reorder`, `delay`, `skew`, the verdict with its
+failure id, the counts of witnesses, premises and accepted states by name, and each phase's count of port
+calls. The line holds no elapsed time. The failure ids form a closed list: a clause id, an end condition's name
+with its clauses, `liveness-bound`, `dead-slot-bound`, `unclassified-error` and `panic`. A clause is text in the
+rig, since the clause functions of the core arrive in a unit of their own.
+
+The failure text of a failed run prints the case, the seed, the failure id with its detail, the words, the
+digest, the last 16 decisions of the trace, oldest first, and two replay commands:
+`TOD_SEED=<seed> cargo test -p tod-sim -- <case> --exact` and
+`cargo run --release --locked --bin tod-sim -- --seed <seed> --case <case>`. Sixteen decisions cover the last
+few port calls and the fault draws around them and keep the text short enough to read on a failing test's
+output; the replay gives the rest.
+
+### The case type and the two functions the graded test files share
+
+A case is a name, which is its full libtest path, the invariant it gives evidence for, and a function from a
+seed and an oracle switch to a report. Two functions of `tod_sim::report` stand once for both graded test files.
+`run_case` runs the case that a list holds under a given name with the whole oracle on. It takes the seed as
+the value its caller read, or the caller's parse error as text, so no other unit imports a type to report a
+failed parse. It writes the report line to the caller's writer and returns the report, or the failure text where
+the case failed, the seed did not parse or the list holds no case of that name. `sweep` runs a list of cases for
+seeds 0 to 63 with the oracle off against a list of required witness counters, each with the case prefix it
+must occur in, or none for any case of the list. For one seed of each case, which its caller passes, it also
+runs the case with the oracle off and on, compares the digests and the witness counters of the two runs, and
+checks each required premise count on the oracle-on run, which must be one at least in every case under its
+prefix. It returns one line for each requirement that is missing or unequal, and one for each failed run.
+
+### The crate's rules
+
+- `tod-sim` depends on `tod-core` and, from the world and slot unit on, on `tod-kernel`, and on nothing else.
+  The library sets `doctest = false` and carries `#![forbid(unsafe_code)]`.
+- The library lays down its whole module list at once, every module `pub`, one file for each, so units that
+  stand side by side edit no common source file. A module that a later unit fills holds its inner doc comment
+  alone until then. The library has no module named `sim`, `acceptance` or `bench`, the prefixes the grader
+  filters graded cases by.
+- One lock helper, `ports::hold`, takes every lock of the rig with `try_lock`, recovers a poisoned lock and
+  panics with the lock's name where the lock is held: on the rig's one thread a held lock is a defect of the
+  rig. No `.lock()` call stands in `crates/tod-sim/src`. No lock is held across `before`; the slot's dead flag
+  and dead-call count are atomics.
+- The rig has no `Drop` impl and sets no panic hook; only the binary's `main` ends the process.
+- The rig's source holds none of `HashMap`, `HashSet`, `thread_local`, `static mut`, `Instant`, `SystemTime`,
+  `std::thread` and `set_hook`, so a run iterates ordered collections, starts no thread, keeps no mutable
+  process-wide state and reads no host clock.
+- Every item, field and type that another module or a later unit reads is `pub` in the unit that adds it. The
+  scripted engine of the wrappers' tests stands under `cfg(test)` as `pub(crate)`, so the tests of later units
+  use it and write no second one.
+- A draw below a bound, `seed::below`, is the remainder of a stream's next value, where a stream is one value of
+  the core's seeded generator type. It takes one value of the stream on every call.
+
+### Seeds and the fault plan
+
+The seed expansion into streams, `TOD_SEED`, and the fault plan as a pure value.
+
+### World, slots and roles
+
+The world, the slot context, the role core and the two call rules.
+
+### Engine
+
+The engine's loop, its nested steps, the oracle after each change, both phases and the verdict.
+
+### Burst scenario, binary and seed list
+
+The `burst` scenario, the command line, the binary and `sim/seeds.txt`.
+
+### Tasks scenario
+
+The `tasks` scenario and its cases.

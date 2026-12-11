@@ -101,3 +101,6 @@ dependencies = [
 [[package]]
 name = "tod-sim"
 version = "0.1.0"
+dependencies = [
+ "tod-core",
+]
