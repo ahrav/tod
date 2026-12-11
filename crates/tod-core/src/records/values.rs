@@ -133,6 +133,18 @@ rising_counter! {
     SchemaVersion starts at 1;
 }
 
+impl FencingToken {
+    /// Whether this presented token passes a fence: exactly where the task's row stands with `stored` as its
+    /// token and `stored` equals this token.
+    #[must_use]
+    pub const fn passes(self, stored: Option<Self>) -> bool {
+        match stored {
+            Some(s) => self.get() == s.get(),
+            None => false, // absent task
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 /// A place in a source's sequence of deliveries. The source's adapter gives it meaning and numbers its
 /// deliveries from 1; the kernel only orders and stores it.

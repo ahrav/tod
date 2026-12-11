@@ -38,10 +38,27 @@ impl OperationId {
         destination: &DestinationId,
     ) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&[ENCODING_VERSION]);
-        let mut field = |bytes: &[u8]| {
-            hasher.update(&(bytes.len() as u64).to_le_bytes());
+        let (kind, destination) = (kind.as_str().as_bytes(), destination.as_str().as_bytes());
+        Self::encode(compartment, task, serves, kind, destination, |bytes| {
             hasher.update(bytes);
+        });
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    /// Feeds `emit` the input that `derive` hashes: the version byte, then each of four encoded fields as its
+    /// length in 8 little-endian bytes and its bytes.
+    pub(crate) fn encode(
+        compartment: CompartmentId,
+        task: TaskId,
+        serves: Serves,
+        kind: &[u8],
+        destination: &[u8],
+        mut emit: impl FnMut(&[u8]),
+    ) {
+        emit(&[ENCODING_VERSION]);
+        let mut field = |bytes: &[u8]| {
+            emit(&(bytes.len() as u64).to_le_bytes());
+            emit(bytes);
         };
         field(&compartment.scope().to_bytes());
         let (tag, id) = match serves {
@@ -52,9 +69,8 @@ impl OperationId {
         tagged[0] = tag;
         tagged[1..].copy_from_slice(&id);
         field(&tagged);
-        field(kind.as_str().as_bytes());
-        field(destination.as_str().as_bytes());
-        Self(*hasher.finalize().as_bytes())
+        field(kind);
+        field(destination);
     }
 
     /// The digest's 32 bytes.
