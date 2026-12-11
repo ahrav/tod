@@ -2821,7 +2821,9 @@ round's C3). 0xFFFFFFFE pages of 512 bytes are 2^41 - 1,024 bytes, under the bou
 connection, extends it, sparse, to 2^41 - 512 bytes, and reads the row through a lazy open and an `adopt`; on
 its parent both refused it as `Unsupported`. The engine answers the larger of the cap and the file's page
 count, and it raises a connection's limit to the file's page count at each read; no store connection now
-leaves a file past the cap for that raise to follow.
+leaves a file past the cap for that raise to follow. The cap is set once at admission; where a peer grows and
+then shrinks the file, an adopted connection's own lower limit can stand raised to the store's cap, and the
+store's bound holds (the eighth delta round's C4, disputed).
 
 Measured under the unit tests' small bound with the chunk size cleared, over the crate's 66 cases: (a) with
 the cap at the bound in whole pages and no slack, every case that checks the length bound and the reads
@@ -2848,13 +2850,15 @@ put's answer; `the_page_cap_follows_the_files_page_size` builds a file of 4,096-
 connection and reads the cap at 63 pages of the small bound through a lazy open and an `adopt`, where a cap
 divided by 1,024 reads 255, and fills it to the cap (the seventh delta round's C9).
 
-A connection of another program that writes or checkpoints a compartment's file is outside the store's cap.
-Its owner keeps the file's length and its log's committed size, each rounded up to a whole page, at or under
-the bound; the crate's documentation and `adopt` state this duty (the seventh delta round's C4). A store
+A connection that the store did not open or adopt, another program's or a peer inside this process, that
+writes or checkpoints a compartment's file is outside the store's cap and chunk clear. Its owner keeps the
+file's length and its log's committed size, each rounded up to a whole page, at or under the bound; the
+crate's documentation and `adopt` state this duty (the seventh delta round's C4, widened to every such
+connection by the eighth delta round's C11). A store
 connection takes the file's size in whole pages from the log's last commit, or from the file's length rounded
 up to a page where the log is empty, commits that size at its next write and truncates the file to it at a
-checkpoint, so a file that another program leaves with a length or a committed size whose whole pages pass the
-bound would leave a store checkpoint past it. With the chunk size cleared a store checkpoint rounds only to a
+checkpoint, so a file that such a connection leaves with a length or a committed size whose whole pages pass
+the bound would leave a store checkpoint past it. With the chunk size cleared a store checkpoint rounds only to a
 whole page, so the duty in whole pages is enough, and a file within it holds no more pages than the cap.
 
 Each return of `admit` and of `release` in `src/file.rs`, with the state of the connection there and what its
@@ -3061,8 +3065,9 @@ a store and passes it to `open`, since `create` syncs the root's parent and the 
 (the fourth delta round's C12, which the second and third delta rounds raised as C32 and C22). In both modes,
 a restore copies one snapshot of the root into a new directory and places the marker last, so that a restore
 cut off before the marker leaves a root that `open` refuses. Under `Full` the restore first syncs each
-compartment's file and any log beside it, and the root; then it places the marker, syncs it and syncs the
-root again, as `create` does for its own marker; a restore whose sync fails places no marker; and every sync
+compartment's file and any log beside it, and the root; then it writes the marker under a private name and
+syncs it, renames it to `LAYOUT` last and syncs the root again; it leaves no marker where a sync failed before
+the rename; and every sync
 finishes before any connection opens a restored file, by `open`, by `adopt` or by any other program, as "A
 restore places the marker last, behind the syncs" states. The crate's documentation states both parts beside
 the path sentence, and `open` and `adopt` point to them; the syncs alone are a duty of `Full` (the fifth delta
@@ -3164,9 +3169,12 @@ a compartment's file moved with any log beside it, and a new directory.
 
 In both modes a restore copies one snapshot of the root into a new directory and places the marker last, so
 that a restore cut off before the marker leaves a root that `open` refuses. Under the full sync level the
-restore first syncs each compartment's file it placed, any log beside it, and the root; then it places the
-marker, syncs the marker and syncs the root again, as `create` does for its own marker, so that a marker a
-power loss leaves rests on synced files, logs and entries. A restore whose sync fails places no marker. Every
+restore first syncs each compartment's file it placed, any log beside it, and the root; then it writes the
+marker under a private name and syncs it, renames it to `LAYOUT` last and syncs the root again, as `create`
+publishes its own marker from a private name, so that a marker a power loss leaves rests on synced files,
+logs, entries and marker bytes. The restore leaves no marker where a sync failed before the rename (the eighth
+delta round's C1; the text before placed the marker and then synced it, and promised no marker for any failed
+sync). Every
 sync finishes, and the restore closes its descriptors of the restored files, before any connection of any
 program opens a restored file, by `open`, by `adopt` or otherwise, a connection the caller opens and
 configures before `adopt` included, since closing a descriptor of a file releases every POSIX lock the process
