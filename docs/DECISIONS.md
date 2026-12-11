@@ -3658,16 +3658,16 @@ core forbids unsafe code" promised with the kernel's first code.
 The tree case gives its `Done` node an `Open` wait through a registration under the finishing lease that a hook
 places inside the finish's commit, the overlap that the specification's decision 6 names as unseen by a finish, so
 no finish is planned over an `Open` wait and the case shows that the walk leaves that wait as it is. Every seed's
-tree gives the node that a killed cancel left `Cancelled` a live child, holds a `Pending` and a parked node below
-the root, and the hooked walk reaches a node three levels down through the child that finishes inside it. The due
-case reaches the matching read's one page, which the ticket listed as not reached: with 63 events of another task
-ahead of it the eligible completion is offered, and with 64 the timeout. The wake case narrows each scope of the
-chain in turn, and moves each scope's row once after both scope loads, which answers `Contended`. The kernel's
-verb test of a cancel at the last token adds a live child at that token under a live root: the call answers
-`OutOfRange` with the root's commit kept and the child and its own child unchanged. A further verb test fails
-each indexed read of `next_work`, `wake_context` and the tree cancel in turn: the call answers `Unavailable`, the
-two polls leave the store equal, and the repeat answers `Ok`. The cases place no failed point read and no failed
-read of the store's clock inside these verbs, since the shared support holds a fault for indexed reads alone.
+tree gives the node that a killed cancel left `Cancelled` two live children, one `Pending` and one parked in seeded
+order, and the hooked walk reaches a node three levels down through the child that finishes inside it. The due case
+reaches the matching read's one page, which the ticket listed as not reached: with 63 events of another task ahead
+of it the eligible completion is offered, and with 64 the timeout. The wake case narrows each scope of the chain in
+turn, and moves each scope's row once after both scope loads, which answers `Contended`. The kernel's verb test of
+a cancel at the last token adds a live child at that token under a live root: the call answers `OutOfRange` with
+the root's commit kept and the child and its own child unchanged. A further verb test fails each indexed read of
+`next_work`, `wake_context` and the tree cancel in turn: the call answers `Unavailable`, the two polls leave the
+store equal, and the repeat answers `Ok`. The cases place no failed point read and no failed read of the store's
+clock inside these verbs, since the shared support holds a fault for indexed reads alone.
 
 ### Indexed intake, wait registration and refused opens
 

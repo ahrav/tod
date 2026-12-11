@@ -276,7 +276,7 @@ fn tree_of(seed: u64) -> Tree {
     let done_child = grow(&rig, &mut nodes, (done, done_depth + 1));
     let (cancelled_parent, cancelled_depth) = pick(&mut stream, &nodes, 1);
     let cancelled = grow(&rig, &mut nodes, (cancelled_parent, cancelled_depth));
-    let orphaned = grow(&rig, &mut nodes, (cancelled, cancelled_depth + 1));
+    let orphaned = [(); 2].map(|()| grow(&rig, &mut nodes, (cancelled, cancelled_depth + 1)));
     let [dispatched, settling] = [(); 2].map(|()| branch(&rig, &mut stream, &mut nodes, 2));
     for _ in 0..stream.index(3) {
         extras.push(branch(&rig, &mut stream, &mut nodes, 2));
@@ -306,9 +306,16 @@ fn tree_of(seed: u64) -> Tree {
         "the registration ran inside the finish"
     );
     assert_eq!(rig.wait(unswept).state, WaitState::Open);
+    live(
+        &rig,
+        &holder,
+        done_child,
+        LIVES[stream.index(3)],
+        &mut waits,
+    );
     let mut lives = [Life::Pending, Life::Parked];
     stream.shuffle(&mut lives);
-    for (node, life) in [done_child, orphaned].into_iter().zip(lives) {
+    for (node, life) in orphaned.into_iter().zip(lives) {
         live(&rig, &holder, node, life, &mut waits);
     }
     for &extra in &extras {
