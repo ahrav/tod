@@ -3144,26 +3144,26 @@ the token's cap no claim read or cancel is enabled. The check claims no deadlock
 
 The check ran on the checking host under Quint 0.35.0, Apalache 0.63.0 and Java 21 (`openjdk version "21.0.13.1"
 2026-11-17 LTS`), with TLC's 32 search threads (`32 workers` in its own line) on 32 cores and an 8192 MB heap.
-On the model of commit `307015c35d9f` it exited with status 0 and found `<d>` = 5690695 distinct states. Its four
+On the model of commit `6593a980bc2f` it exited with status 0 and found `<d>` = 5690695 distinct states. Its four
 result lines, as the host printed them, all on standard output:
 
 ```text
 Model checking completed. No error has been found.
 28670429 states generated, 5690695 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 34.
-[ok] No violation found (17279ms).
+[ok] No violation found (17025ms).
 ```
 
-The check at commit `aff99a990834` printed the same first three lines: the commits after it change `module main`
-alone, which holds the directed runs and no part of the checked instance. Earlier completed checks of the
-model's previous revisions found the same 5690695 distinct states at printed depths of 34 and 35, and a search
-of the same translation with TLC's coverage on printed 36: TLC's breadth-first search with several threads can
-print another depth in another run, so the distinct-state count is the figure to pin. The states generated fell
-from 28811631 to 28670429 when `mark`'s guard changed from a disjunction to a choice by the row's state: TLC
-enumerates each disjunct of an action as its own branch, so the old guard generated a successor twice where both
-disjuncts held, and the distinct states are the same. The checker's estimates of a missed state from a
-fingerprint collision at `307015c35d9f`: `calculated (optimistic):  val = 7.1E-6` and `based on the actual
-fingerprints:  val = 1.6E-5`; the second figure differs between runs of one model.
+The checks at commits `aff99a990834` and `307015c35d9f` printed the same first three lines: the commits after it
+change `module main` alone, which holds the directed runs and no part of the checked instance. Earlier completed
+checks of the model's previous revisions found the same 5690695 distinct states at printed depths of 34 and 35,
+and a search of the same translation with TLC's coverage on printed 36: TLC's breadth-first search with several
+threads can print another depth in another run, so the distinct-state count is the figure to pin. The states
+generated fell from 28811631 to 28670429 when `mark`'s guard changed from a disjunction to a choice by the row's
+state: TLC enumerates each disjunct of an action as its own branch, so the old guard generated a successor twice
+where both disjuncts held, and the distinct states are the same. The checker's estimates of a missed state from a
+fingerprint collision at `6593a980bc2f`: `calculated (optimistic): val = 7.1E-6` and `based on the actual
+fingerprints: val = 1.0E-6`; the second figure differs between runs of one model.
 
 The result is `exhaustive-within-bounds` on this instance, under decision 8's assumption: a commit tests its
 guards and applies its puts as one step, and outside `claim` and `settle` a verb's read and its commit are one
@@ -3218,12 +3218,11 @@ conjunction of its conjuncts.
 | `claimVersionOK` (always `true`) | `distinctGrants` | both workers hold token 1 |
 
 Each of the sixteen runs printed `Error: Invariant q_inv is violated.` and a line that starts `[violation] Found
-an issue`, with status 1, inside its limit. The runs were made again at commit `307015c35d9f` with the same
-result. With several search threads the checker can report another short trace to the same clause in another
-run: for `settleWaitVersionOK` against `firstStands` one run printed two readers with different picks and
-another one reader whose commit lands after `cancelWaits`. Under the
-`markSource` variant a mark from `Unknown` raises the operation's version without end, so no variant runs with all
-three invariants or to completion.
+an issue`, with status 1, inside its limit. The runs were made again at commits `307015c35d9f` and `6593a980bc2f`
+with the same result. With several search threads the checker can report another short trace to the same clause in
+another run: for `settleWaitVersionOK` against `firstStands` one run printed two readers with different picks and
+another one reader whose commit lands after `cancelWaits`. Under the `markSource` variant a mark from `Unknown`
+raises the operation's version without end, so no variant runs with all three invariants or to completion.
 
 Each witness of the three sheets' witness plans is a named `val` of `module tod_kernel`, false at the start. The
 checker shows each on its negation, `--invariant "not(<name>)"` in place of the three invariants with a limit of
@@ -3231,7 +3230,7 @@ checker shows each on its negation, `--invariant "not(<name>)"` in place of the 
 `wMarkableUnknown` (row `model-i2`); `wFirstCompleted`, `wFirstTimedOut`, `wFirstCancelled`, `wResettled` and
 `wSettleRace` (row `model-i3`); `wTakeoverAfterKill`, `wStaleRefused`, `wFencedPut`, `wClaimRace` and `wRegrant`
 (row `model-i6`). Each printed a line that starts `[violation] Found an issue`, with status 1, at commit
-`aff99a990834` and again at commit `307015c35d9f`. The sheet's
+`aff99a990834` and again at commits `307015c35d9f` and `6593a980bc2f`. The sheet's
 `wOneRow` and its strict form `wOneRowStrict` are shown by directed run 1, not by a checker run.
 
 Three witnesses are narrower than the sheets' bare predicates, each for a stated reason. `wRetryMark` adds to the
