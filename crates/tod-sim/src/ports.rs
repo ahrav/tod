@@ -604,7 +604,9 @@ pub(crate) mod scripted {
         /// `release` takes both guards before it moves anything out, and unlocks both before it drops what the
         /// steps and the watch captured. It drops each step and the watch in its own `settle` call, and after the
         /// last drop it resumes the first panic those calls caught. The handle that `after` holds keeps a running
-        /// watcher alive across its own `release`.
+        /// watcher alive across its own `release`. The engine isolates each script it drops: one step, one
+        /// watcher handle, one refused closure. Two captures of one closure that both panic at their drop abort
+        /// the test process, so each test closure holds at most one such capture.
         pub(crate) fn release(&self) {
             let (steps, watch) = {
                 let mut steps = hold(&self.steps, "steps");
