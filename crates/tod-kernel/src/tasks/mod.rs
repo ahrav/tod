@@ -14,7 +14,6 @@ use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
 /// How far `completion_of` reads a correlation id's pending events: one page of `PageLimit::MAX`, or every
 /// page to the end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reach {
     #[cfg_attr(
         not(test),

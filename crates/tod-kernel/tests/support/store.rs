@@ -40,6 +40,7 @@ pub struct Hooked {
     after_read: Mutex<Vec<Hook>>,
     read_faults: Mutex<Vec<PortErrorKind>>,
     repeating: Mutex<bool>,
+    wait_limits: Mutex<Vec<usize>>,
     record: Mutex<Option<CommitRecord>>,
     ran: Mutex<Ran>,
 }
@@ -56,6 +57,7 @@ impl Hooked {
             after_read: Mutex::new(vec![]),
             read_faults: Mutex::new(vec![]),
             repeating: Mutex::new(false),
+            wait_limits: Mutex::new(vec![]),
             record: Mutex::new(None),
             ran: Mutex::new(Ran::default()),
         })
@@ -96,6 +98,10 @@ impl Hooked {
     /// From now on, each commit that applies hands its transaction to `record` after it applied.
     pub fn record_commits(&self, record: impl FnMut(&Transaction) + Send + 'static) {
         *locked(&self.record) = Some(Box::new(record));
+    }
+
+    pub fn wait_limits(&self) -> Vec<usize> {
+        locked(&self.wait_limits).clone()
     }
 
     pub fn ran(&self) -> Ran {
@@ -195,6 +201,7 @@ impl RecordStore for Hooked {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         self.read_hook()?;
+        locked(&self.wait_limits).push(limit.get());
         self.read_done(self.inner.open_waits_of_task(task, after, limit))
     }
 

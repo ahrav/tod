@@ -9,7 +9,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
-    Expect, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
+    Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
     TRANSACTION_BOUND, Transaction,
 };
 use tod_core::ports::wiring::Ports;
@@ -3314,4 +3314,121 @@ fn the_hooked_store_panics_on_a_walk_that_keeps_reading_a_repeated_page() {
     for _ in 0..8 {
         let _ = store.records_with(&entry, Some(&cursor), PageLimit::MAX);
     }
+}
+
+#[test]
+fn a_park_checks_the_first_open_wait_of_its_task_and_no_other() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let lease = rig.leased_task("goal");
+    let mut waits: Vec<CorrelationId> = (0..3).map(|_| rig.correlation()).collect();
+    for &correlation in waits.iter().rev() {
+        let request = wait_on(correlation, START + 50);
+        let registered = rig.kernel.register_wait(&lease, request);
+        assert_eq!(registered, Ok(WaitState::Open));
+    }
+    waits.sort_unstable();
+    let committed = Arc::new(Mutex::new(Vec::new()));
+    let record = committed.clone();
+    store.record_commits(move |transaction| locked(&record).push(transaction.clone()));
+    let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&lease, park), Ok(()));
+    let committed = locked(&committed);
+    let [park] = &committed[..] else {
+        panic!("the park is one commit, got {}", committed.len());
+    };
+    let checked: Vec<&Key> = park
+        .guards()
+        .iter()
+        .filter_map(|guard| match guard {
+            Guard::Check(key, _) => Some(key),
+            Guard::Fence(..) => None,
+        })
+        .collect();
+    assert_eq!(checked, vec![&Key::Wait(waits[0])]);
+    assert_eq!(
+        store.wait_limits(),
+        vec![1],
+        "the witness read asks for one row"
+    );
+    assert_eq!(store.ran().recorded, 1);
+}
+
+#[test]
+fn a_registration_dates_its_wait_before_its_pending_event_read() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let lease = rig.leased_task("goal");
+    let correlation = rig.correlation();
+    let clock = rig.ports.record_store().worker();
+    store.before_read(move || clock.advance(5));
+    let registered = rig
+        .kernel
+        .register_wait(&lease, wait_on(correlation, START + 50));
+    assert_eq!(registered, Ok(WaitState::Open));
+    assert_eq!(
+        store.ran().before_read,
+        1,
+        "the clock moved inside the read"
+    );
+    assert_eq!(rig.wait(correlation).created_at, rig.at());
+    assert_eq!(rig.observer().now(), Ok(Timestamp::from_millis(START + 5)));
+}
+
+const STREAM: &str = "the_stream_draws_inside_its_range_and_shuffles_a_permutation";
+
+#[test]
+fn the_stream_draws_inside_its_range_and_shuffles_a_permutation() {
+    let seed = tod_seed();
+    let mut stream = Stream::new(seed, STREAM);
+    let run = format!("{STREAM} at TOD_SEED={seed}");
+    let mut drawn = [false; 3];
+    for _ in 0..256 {
+        let value = stream.between(3, 5);
+        assert!((3..=5).contains(&value), "{run}: {value} in 3..=5");
+        drawn[(value - 3) as usize] = true;
+    }
+    assert_eq!(drawn, [true; 3], "{run}: every value of the range");
+    assert_eq!(stream.between(9, 9), 9, "{run}");
+    let mut twin = Stream::new(seed, STREAM);
+    let full = Stream::new(seed, STREAM).between(0, u64::MAX);
+    assert_eq!(full, twin.draw(), "{run}: the full range is the draw");
+    let chances: Vec<bool> = (0..256).map(|_| stream.chance()).collect();
+    assert!(chances.contains(&true) && chances.contains(&false), "{run}");
+    let mut items: Vec<u32> = (0..16).collect();
+    stream.shuffle(&mut items);
+    assert_ne!(items, (0..16).collect::<Vec<_>>(), "{run}: a new order");
+    items.sort_unstable();
+    assert_eq!(items, (0..16).collect::<Vec<_>>(), "{run}: a permutation");
+}
+
+#[test]
+#[should_panic(expected = "the range 5..=3 is inverted")]
+fn the_stream_refuses_an_inverted_range() {
+    let _ = Stream::new(tod_seed(), STREAM).between(5, 3);
+}
+
+#[test]
+fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let effect = EffectRequest::new(EffectKind::new("comment").unwrap(), tracker(), b"b".into());
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    let failing = rig.destination.sharing("failing", vec![]);
+    failing.fail_next(PortErrorKind::Refused);
+    let kernel = kernel_with(&rig, failing.clone());
+    assert_eq!(
+        kernel.dispatch(&lease, operation),
+        Ok(OperationState::Failed)
+    );
+    assert_eq!(failing.faults_ran(), 1, "the queued refusal answered");
+    assert_eq!(
+        failing.calls(),
+        vec![("deliver", operation, b"b".to_vec())],
+        "the handle's own call"
+    );
+    assert_eq!(
+        rig.destination.calls(),
+        vec![],
+        "the rig's handle made none"
+    );
+    assert_eq!(rig.destination.log().len(), 1, "one shared log");
 }
