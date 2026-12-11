@@ -1,0 +1,131 @@
+//! The minted identifiers and the compartment id derived from a scope's id.
+
+use super::Timestamp;
+
+const TIME_BITS: u32 = 48;
+/// Bits of an id that hold the random draw.
+const DRAW_BITS: u32 = 128 - TIME_BITS;
+const MAX_MILLIS: u64 = (1 << TIME_BITS) - 1;
+const DRAW_MASK: u128 = (1 << DRAW_BITS) - 1;
+
+fn mint_bits(at: Timestamp, draw: u128) -> Option<u128> {
+    let millis = at.as_millis();
+    (millis <= MAX_MILLIS).then(|| (u128::from(millis) << DRAW_BITS) | (draw & DRAW_MASK))
+}
+
+/// Defines the minted id types: one definition, one distinct type for each name.
+macro_rules! minted_id {
+    ($($(#[$doc:meta])* $name:ident;)+) => {$(
+        $(#[$doc])*
+        ///
+        /// 128 bits: 48 bits of milliseconds since the Unix epoch, then 80 random bits. Ids minted at different
+        /// milliseconds sort by time; inside one millisecond the order is arbitrary. The id encodes the
+        /// timestamp the caller passes to `mint`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(u128);
+
+        impl $name {
+            /// `mint` uses the low 80 bits of `draw` and returns `None` when `at.as_millis()` exceeds
+            /// 2^48 - 1.
+            #[must_use]
+            pub fn mint(at: Timestamp, draw: u128) -> Option<Self> {
+                mint_bits(at, draw).map(Self)
+            }
+
+            /// The id's 16 bytes, most significant first, so the order of the bytes is the order of the ids.
+            #[must_use]
+            pub const fn to_bytes(self) -> [u8; 16] {
+                self.0.to_be_bytes()
+            }
+        }
+    )+};
+}
+
+minted_id! {
+    /// The id of a scope.
+    ScopeId;
+    /// The id of an inbox event.
+    EventId;
+    /// The id of a task.
+    TaskId;
+    /// The id of one run of a model session.
+    RunId;
+    /// The id of a trace entry.
+    TraceId;
+    /// The id of a subject.
+    SubjectId;
+    /// The id of a link between two subjects.
+    LinkId;
+    /// The id of a claim.
+    ClaimId;
+    /// The id that ties a wait to the event that completes it.
+    CorrelationId;
+    /// The id of a worker.
+    WorkerId;
+    /// The id of a note.
+    NoteId;
+}
+
+/// The id of a compartment, derived from the id of the scope that bounds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CompartmentId(ScopeId);
+
+impl CompartmentId {
+    /// The compartment that the scope `scope` bounds.
+    #[must_use]
+    pub const fn of(scope: ScopeId) -> Self {
+        Self(scope)
+    }
+
+    /// The id of the scope that bounds this compartment.
+    #[must_use]
+    pub const fn scope(self) -> ScopeId {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompartmentId, ScopeId, TaskId};
+    use crate::records::Timestamp;
+
+    const MAX_DRAW: u128 = (1 << 80) - 1;
+    const LAST_MILLI: u64 = (1 << 48) - 1;
+
+    fn task(millis: u64, draw: u128) -> TaskId {
+        TaskId::mint(Timestamp::from_millis(millis), draw).unwrap()
+    }
+
+    #[test]
+    fn earlier_millisecond_sorts_first_for_any_draw() {
+        // At adjacent milliseconds, the earlier id's largest draw against the later id's smallest bounds every
+        // pair of draws.
+        for millis in [0, 1, (1 << 32) - 1, 1_700_000_000_000, LAST_MILLI - 1] {
+            assert!(task(millis, MAX_DRAW) < task(millis + 1, 0));
+            assert!(task(millis, u128::MAX) < task(millis + 1, u128::MAX));
+        }
+    }
+
+    #[test]
+    fn a_time_past_the_range_has_no_id() {
+        assert!(TaskId::mint(Timestamp::from_millis(LAST_MILLI), MAX_DRAW).is_some());
+        for millis in [1 << 48, u64::MAX] {
+            assert_eq!(TaskId::mint(Timestamp::from_millis(millis), 0), None);
+        }
+    }
+
+    #[test]
+    fn mint_keeps_time_and_draw_apart() {
+        // The time is even, so a draw bit 80 that escaped the mask would change the time's last byte.
+        let garbage = 0xffff_ffff_ffff << 80;
+        assert_eq!(task(4, garbage | 1), task(4, 1));
+        assert_ne!(task(5, 1), task(5, 2));
+        let id = task(0x0102_0304_0506, garbage | 0x0708_090a_0b0c_0d0e_0f10);
+        assert_eq!(
+            id.to_bytes(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        let scope = ScopeId::mint(Timestamp::from_millis(5), 3).unwrap();
+        assert_eq!(CompartmentId::of(scope).scope(), scope);
+    }
+}
