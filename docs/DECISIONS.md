@@ -2857,6 +2857,41 @@ checkpoint, so a file that another program leaves with a length or a committed s
 bound would leave a store checkpoint past it. With the chunk size cleared a store checkpoint rounds only to a
 whole page, so the duty in whole pages is enough, and a file within it holds no more pages than the cap.
 
+Each return of `admit` and of `release` in `src/file.rs`, with the state of the connection there and what its
+close can do to the compartment's file. A close with its checkpoint held runs no checkpoint, so it copies no
+frame, changes no length and removes no log or index.
+
+- `InTransaction`, for a transaction or an active statement: the checkpoint is held and every other setting is
+  the caller's. The close runs no checkpoint, and a transaction of the caller's that it ends is rolled back,
+  which leaves the file's committed pages as they were. A lazy open's connection stands in no transaction
+  there.
+- An engine or filesystem error of the file-name read, and `OtherFile`: held, with the caller's settings. The
+  close runs no checkpoint on the file the connection names, this root's or another.
+- The length check's metadata error, `ApplicationId { found: 0 }` and `Length`: held, with the caller's
+  settings. The close runs no checkpoint, and the log beside a file of 0 or 1 bytes stays.
+- A failed clear of the chunk size (`Failed`): held, the chunk size as the engine left it, the memory map the
+  caller's. The close runs no checkpoint.
+- A failed assignment of `mmap_size`, or a read-back other than 0 (`Failed` or `Unsupported`): held, the chunk
+  size 0, the memory map as the engine left it. The close runs no checkpoint.
+- A failed metadata read for `made`: `made` stays false and the checkpoint stays held, with the chunk size and
+  the memory map at 0. The close runs no checkpoint.
+- Every return after `made` is read, from the synchronous level to the cap's answer (the two settings and
+  their read-backs, the write check, the attached database, the locking mode, `temp`, the check transaction,
+  the file checks from `ApplicationId` to `Meta` and the engine's errors inside them, the end of the checks,
+  the page size, the connection's own limit, and the cap's assignment and answer): the chunk size and the
+  memory map are 0. Where `made` is false the checkpoint is held and the close runs no checkpoint. Where
+  `made` is true, `release` interrupts the connection and gives the checkpoint back; a close that is not the
+  file's last runs no checkpoint. Where frames wait, the file's last close syncs the log, sends its size hint
+  where the log's committed size passes the file's length, which with no chunk size and no memory map changes
+  nothing, and stops before it copies a frame's first page, keeping the log and index; where none wait, it
+  removes the idle log and index. The file's length and bytes stay as they were.
+- `admit` returns `Ok`: `install` gives the caller's checkpoint on close back, or the engine's default for the
+  lazy open, and installs the connection, with the chunk size and the memory map at 0; a failure of that step
+  returns `Failed` with the checkpoint held, and the close runs no checkpoint.
+- `release` has no early return. Where giving the checkpoint back fails, its result is dropped and the
+  checkpoint stays held, so the close runs no checkpoint and an idle log and index stay; otherwise the close
+  does what the return after `made` above states.
+
 ### Two named limits of the owner-only modes
 
 The published sentence is C7 of the package 1 specification: "A store directory has mode 0700 and each file in
