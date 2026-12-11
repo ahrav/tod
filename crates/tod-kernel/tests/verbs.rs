@@ -3031,3 +3031,17 @@ fn the_after_hook_helper_fails_a_write_after_the_handoff() {
         call,
     );
 }
+
+#[test]
+#[should_panic(expected = "a kernel verb scans the Task records")]
+fn the_scan_guard_panics_on_a_scan() {
+    let rig = Rig::new();
+    let _ = NoScan::over(rig.worker_store()).scan(RecordKind::Task);
+}
+
+#[test]
+#[should_panic(expected = "a kernel verb scans the Task records")]
+fn the_hooked_store_panics_on_a_scan() {
+    let rig = Rig::new();
+    let _ = Hooked::over(rig.worker_store()).scan(RecordKind::Task);
+}
