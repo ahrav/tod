@@ -382,4 +382,48 @@ mod adopt {
             dir.finish();
         }
     }
+
+    fn read_of_the_hash(action: &AuthAction<'_>) -> bool {
+        matches!(
+            action,
+            AuthAction::Read {
+                table_name: "blob",
+                column_name: "hash"
+            }
+        )
+    }
+
+    /// An authorizer that ignores reads of `blob.hash` turns the key into NULL, so `get` answers none for a
+    /// stored payload, as `adopt` documents; a second handle still reads the bytes.
+    #[test]
+    fn an_authorizer_that_ignores_reads_of_the_hash_hides_the_payload() {
+        let at = compartment(8);
+        let (dir, root) = stored("an_authorizer_that_ignores_reads_of_the_hash", at, b"kept");
+        let hash = ContentHash::of(b"kept");
+        let store = open(&root);
+        let (connection, armed) = armed_connection(&file_of(&root, at), read_of_the_hash);
+        store.adopt(at, connection).expect("adopt the connection");
+        assert_eq!(store.get(at, &hash), Ok(Some(b"kept".to_vec())));
+        armed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            store.get(at, &hash),
+            Ok(None),
+            "the ignored read hides the row"
+        );
+        assert_eq!(store.fault(), None);
+        assert_eq!(open(&root).get(at, &hash), Ok(Some(b"kept".to_vec())));
+        armed.store(false, Ordering::SeqCst);
+        assert_eq!(store.get(at, &hash), Ok(Some(b"kept".to_vec())));
+        assert_eq!(store.get(at, &ContentHash::of(b"absent")), Ok(None));
+        armed.store(true, Ordering::SeqCst);
+        store
+            .put(at, b"kept")
+            .expect_err("the put's check reads no row inside the transaction");
+        assert!(
+            store.fault().is_some(),
+            "the failed check quarantines the handle"
+        );
+        drop(store);
+        dir.finish();
+    }
 }

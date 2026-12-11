@@ -17,12 +17,17 @@
 //!
 //! A caller commits a record that names a payload hash only after `put` succeeds for that hash. A kill
 //! between the two commits can leave an unreferenced payload. Under [`Durability::Full`], on a local commentlint: allow(JUDGE)
-//! journaling filesystem whose file and directory syncs and device flushes are honoured, every committed commentlint: allow(JUDGE)
-//! record still names a stored payload after a power loss. The crate's tests kill processes, and a process commentlint: allow(JUDGE)
-//! kill leaves the operating system's page cache in place. commentlint: allow(JUDGE)
+//! journaling filesystem whose file and directory syncs and device flushes are honoured, and on storage commentlint: allow(JUDGE)
+//! whose writes are powersafe, every committed record still names a stored payload after a power loss. commentlint: allow(JUDGE)
+//! The engine opens its log with its powersafe-overwrite default: it assumes that a power loss during a commentlint: allow(JUDGE)
+//! write changes no byte outside the bytes written, and pads no log frame to a sector boundary; storage commentlint: allow(JUDGE)
+//! that can damage neighbouring bytes of a sector on power loss can damage committed frames of the log. commentlint: allow(JUDGE)
+//! The crate's tests kill processes, and a process kill leaves the operating system's page cache in commentlint: allow(JUDGE)
+//! place, so they observe neither condition. commentlint: allow(JUDGE)
 //! The promise holds for an adopted connection on a private cache and the engine's default file system, commentlint: allow(JUDGE)
-//! and with one exception: where an earlier sync of a compartment's log failed, the kernel can have commentlint: allow(JUDGE)
-//! marked the log's pages clean, and the sync before a handle's first put then covers nothing. commentlint: allow(JUDGE)
+//! and, beyond those conditions, with one exception: where an earlier sync of a compartment's log commentlint: allow(JUDGE)
+//! failed, the kernel can have marked the log's pages clean, and the sync before a handle's first put commentlint: allow(JUDGE)
+//! then covers nothing. commentlint: allow(JUDGE)
 //! Under [`Durability::NoSync`], an acknowledged put survives a process kill and can be lost to an
 //! operating system crash or a power loss.
 //!
@@ -48,8 +53,12 @@
 //! for the life of a handle, and lets processes of this binary alone create or replace entries in the commentlint: allow(JUDGE)
 //! root. The handle checks entries by name and the engine resolves the same names again when it opens commentlint: allow(JUDGE)
 //! them, so an entry an outside writer replaces between the check and the open reaches the engine commentlint: allow(JUDGE)
-//! unchecked. The process's umask keeps the owner's write bit, since the engine creates its log and commentlint: allow(JUDGE)
-//! index under the umask before it sets their modes. commentlint: allow(JUDGE)
+//! unchecked. A connection handed to [`FsBlobStore::adopt`] checks its file by the inode number alone, commentlint: allow(JUDGE)
+//! so the caller also keeps the root in place from that connection's open until `adopt` returns. The commentlint: allow(JUDGE)
+//! process's umask keeps the owner's read and write bits, since the engine creates its log and index commentlint: allow(JUDGE)
+//! under the umask before it sets their modes: while a log or index has the masked mode, an open of the commentlint: allow(JUDGE)
+//! compartment can fail, and a process killed in that moment leaves a log or index that fails every commentlint: allow(JUDGE)
+//! open of the compartment until its mode is repaired. commentlint: allow(JUDGE)
 
 #![forbid(unsafe_code)]
 

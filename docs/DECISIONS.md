@@ -905,10 +905,14 @@ so a refused connection, which `adopt` drops, leaves its log as it was whatever 
 replaces the rollback and level raise of the review panel's first round, which an authorizer could turn into no
 operation. It then refuses, in this order, a compartment the handle already holds open (`AlreadyOpen`), a
 connection inside a transaction or with an active statement (`InTransaction`), and a connection whose main
-database is a file other than the compartment's file under this root (`OtherFile`): the name the engine holds,
-read as bytes, is compared by the resolved directory and the file name, so another root's file and a second
-hard link are refused, and the engine's moved-file check refuses a connection whose file name now names
-another file. These run before any setting, so a refused connection on another root's file keeps its pager's
+database is a file other than the compartment's file under this root (`OtherFile`): the engine's moved-file
+check runs first and refuses, before any statement, a connection whose file name now names another file or
+whose check fails, as on a memory database; then the name the engine holds, read as bytes from
+`PRAGMA database_list`, which loads no schema and which no table of the same name shadows, is compared by the
+resolved directory and the file name, so another root's file and a second hard link are refused. The
+moved-file check compares the inode number at the name with the open file's and leaves the device out, so a
+replacement on another file system whose file has the same inode number passes it; the caller keeps the root in
+place from the connection's open until `adopt` returns. These run before any setting, so a refused connection on another root's file keeps its pager's
 settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a
 connection on a shared cache reads no other connection's uncommitted row; then it refuses, each as
 `Unsupported` with the check's name, a setting read back other than it was set, a read-only or `query_only`
@@ -916,15 +920,21 @@ connection, an attached database (any answer for the third schema slot but "no s
 other than normal, and a connection whose `temp` schema holds an object, since the fixed statement texts name
 `blob` without a schema and a `temp` table or trigger would take their writes; and a check transaction that does
 not start or does not end. The caller of `adopt` opens the connection on a private cache and the engine's
-default file system, finalizes its statements, and runs the lazy open's name checks itself; `adopt` states
-these duties, because a peer on a shared cache can lower the pager's level later, a file system that holds the
-file locked reads as locking mode normal, and an unfinalized statement keeps a closed connection's transaction
-alive. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
+default file system, finalizes its statements, runs the lazy open's name checks itself, hands over a
+connection that owns its native handle, and installs no authorizer that ignores a read of the `blob` or `meta`
+columns; `adopt` states these duties, because a peer on a shared cache can lower the pager's level later, a
+file system that holds the file locked reads as locking mode normal, an unfinalized statement keeps a closed
+connection's transaction alive, a wrapper from `Connection::from_handle` releases no transaction when the
+handle closes it, and an ignored read of `blob.hash` reads as NULL, so `get` answers none for a stored payload
+and each put fails its check inside the transaction. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
 settings of the connection it is given. Through `put` and `get` the same refusal is a `PortError` of kind
 `Refused`, whose detail holds the reason's name, for that compartment alone; a `Failed` step there is
 `Unavailable`. The engine creates a compartment's log and index under the process's umask and then sets their
-modes, so the umask keeps the owner's write bit, or the lazy open of a peer can meet a log without it in that
-moment and refuse the compartment. The record store reports these connection refusals as a `Failed` step; the blob store gives
+modes, so the umask keeps the owner's read and write bits: while a log or index has the masked mode, an open of
+the compartment can fail, and a process killed in that moment leaves a log or index that fails every open of the
+compartment until its mode is repaired. The same holds for the record store's engine files, so this narrows
+"each file in it 0600 whatever the process's umask" of "One host, and the compiled-in engine alone on a live
+store" to a umask that keeps the owner's read and write bits. The record store reports these connection refusals as a `Failed` step; the blob store gives
 them a variant of their own because through the port a refusal of one compartment's file is `Refused`, and a
 refusal that a retry cannot cure belongs there. Measured on the compiled-in SQLite 3.54.1 with
 1,024-byte pages: a file of 0 bytes reads as an absent application id; random bytes, and a compartment file cut
@@ -968,7 +978,9 @@ good on a transient lock before any write.
 `get(compartment, hash)` reads `SELECT data FROM blob WHERE hash = ?1;`. No file for the compartment, or no row,
 is none. Bytes are returned only when the cell is a BLOB whose BLAKE3 hash equals the key; a row whose bytes
 do not match, or whose cell holds another type, is `Refused`, the row stays, and the handle stays usable, so a put of the same bytes through the same handle
-repairs the row. The hash check runs after the handle's lock is released.
+repairs the row. The hash check runs after the handle's lock is released. An adopted connection whose authorizer
+ignores a read of `blob.hash` reads the key as NULL, so `get` answers none for a stored payload; `adopt` names
+this among the caller's duties.
 
 ### The quarantine and its results
 
@@ -981,7 +993,7 @@ handle stops no other handle and no other process. The adapter rolls back only w
 inside the transaction and never retries a commit or a sync. This replaces "never reopens a connection": where
 a failed put leaves the connection inside its transaction after the engine's guard and one more `ROLLBACK`,
 the handle closes that connection, which releases the compartment's write lock where the caller finalized its
-statements, records a fault for the close, so the handle is quarantined whatever the put's own error was (an
+statements and the connection owns its native handle, records a fault for the close, so the handle is quarantined whatever the put's own error was (an
 oversized row included), and a later `get` on the compartment opens the file again through the checks; that
 connection serves reads alone, since the handle puts nothing more. A refusal or a `Failed` step of the lazy
 open leaves the handle usable for `put` as for `get`: the open has begun no write. A sync inside the engine's
@@ -1000,12 +1012,15 @@ The marker fixes the mode at `create`, and `durability()` gives it back, which t
 `Full` sets `synchronous=FULL` on every connection of the handle: the engine syncs the log at each commit, one
 log sync for each new payload, beside the header syncs of a log restart and the syncs of each checkpoint. The
 promise of a durable put rests on a local journaling filesystem whose file and directory syncs and device
-flushes are honoured; the crate's tests kill processes, and a kill leaves the page cache in place, so they
-observe no power loss and no missing sync. Before a handle's first put into a compartment returns, the handle
+flushes are honoured, and on storage whose writes are powersafe: the engine opens its log with its
+powersafe-overwrite default, under which it assumes that a power loss during a write changes no byte outside the
+bytes written and pads no log frame to a sector boundary. The crate's tests kill processes, and a kill leaves the page cache in place, so they
+observe no power loss, no missing sync and no damage beside a write. Before a handle's first put into a compartment returns, the handle
 syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own, so a row that recovery of a
 killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat
 acknowledges it; a failed sync there quarantines. The log is the one engine file the adapter opens beside the
-engine, since the engine holds its locks on the database file and the shared-memory index. One limit stays:
+engine, since the engine holds its locks on the database file and the shared-memory index. Beyond those
+conditions one limit stays:
 where an earlier sync of that log failed, the kernel can have marked its pages clean, and a new sync then
 covers nothing; the crate's documentation states this exception beside the order for callers, and a
 checkpoint that rewrites the recovered frames would take a write lock on every first repeat. `NoSync` skips
@@ -1045,7 +1060,8 @@ The handle keeps the root's path and resolves it again at each call, and it chec
 its engine files by name before the engine opens the same names. The caller therefore keeps the root and its
 ancestors in place, writable by the owner alone, for each call and for the life of a handle, and lets
 processes of this binary alone create or replace entries in the root, as the record store asks of its
-directory; the crate's documentation states it. A compartment's file and its log are one unit: the engine ties
+directory; the crate's documentation states it. A connection handed to `adopt` is checked by the inode number
+alone, so the caller also keeps the root in place from that connection's open until `adopt` returns. A compartment's file and its log are one unit: the engine ties
 a log to its database by nothing but its name, so a log copied beside another compartment's file of the same
 page size can replay that compartment's rows under the wrong name. The layout is fixed verbatim by the ticket
 and carries no per-row compartment, so the adapter does not detect such a pairing; a copy or restore moves a
@@ -1077,15 +1093,24 @@ holds the case, the seed where the case draws from one, the process id, a count 
 makes it and fails where the name exists, so nothing is removed before use. A child process gets the
 directory's path from its parent. After success the case unlinks the files it recorded (the store's files and
 their engine files, markers, its own fixtures) and removes each directory it recorded with `rmdir`, deepest
-first and its own last. The teardown walks no tree, follows no link, changes no mode and calls no recursive
-removal: an unlink removes a name and never a link's target, and `rmdir` fails on a mount point and on a
-directory that holds an entry the case did not record. A teardown that cannot finish fails the case with the
+first and its own last. The teardown walks no tree, follows no link at a recorded name's last component, changes
+no mode and calls no recursive removal: an unlink removes a name and never a link's target, and `rmdir` fails
+on a mount point and on a directory that holds an entry the case did not record. An unlink through a replaced or
+mounted parent removes the name that the parent then holds, so the case keeps each directory it recorded in
+place until the teardown, and before its first unlink the teardown checks that the case's directory, each
+recorded directory and each parent of a recorded name is a directory and no link, and that the case's directory
+and each recorded directory that existed when the case recorded it keep their device and inode; a bind mount
+over such a directory changes its inode. The check fails the case with the path and removes nothing; a
+replacement made between the check and an unlink stays outside it. Setup makes each directory with mode 0700
+and changes no mode by path afterwards: it reads the new entry without following a link and fails the case
+where the umask took an owner bit. A teardown that cannot finish fails the case with the
 path it could not remove and leaves it; a failed case leaves its directory for the developer to read, and the
 build's own clean removes the scratch root. The rule takes the place of a cleanup that would detect mounts and
 links, since such a guard is judged by every form it misses, and it answers the review panel's C80 (round 1)
-and C83 and C84 (round 2). One helper, `tests/support/scratch.rs`, holds it for the unit tests and for every
-test binary, and its own tests show a link's target, a linked ancestor's other entries and a bind mount's
-contents left whole.
+and C83 and C84 (round 2); the check of the recorded directories answers C3 and C69 of the delta round and
+narrows that sentence to the case's own directories. One helper, `tests/support/scratch.rs`, holds it for the unit tests and for every
+test binary, and its own tests show a link's target, a linked ancestor's other entries, and the contents of a
+bind mount, a link or another directory put at a recorded directory's name left whole.
 
 ## SQLite record store
 

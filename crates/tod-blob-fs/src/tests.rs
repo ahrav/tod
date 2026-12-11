@@ -382,6 +382,26 @@ fn adopt_refuses_attached_databases_and_exclusive_locking() {
             check: "check for attached databases"
         })
     );
+    let undecodable = open_file(&store.path(at)).expect("open the file");
+    undecodable
+        .execute(
+            "ATTACH DATABASE ?1 AS ?2",
+            rusqlite::params![
+                dir.join("other.db").to_str().expect("a UTF-8 path"),
+                &b"other-\xff"[..]
+            ],
+        )
+        .expect("attach a second file under an alias that is no UTF-8");
+    assert!(
+        matches!(undecodable.db_name(2), Err(rusqlite::Error::Utf8Error(..))),
+        "the third slot holds an alias that does not decode"
+    );
+    assert_eq!(
+        store.adopt(at, undecodable),
+        Err(OpenError::Unsupported {
+            check: "check for attached databases"
+        })
+    );
     let exclusive = open_file(&store.path(at)).expect("open the file");
     exclusive
         .execute_batch("PRAGMA main.locking_mode = EXCLUSIVE")
@@ -809,6 +829,14 @@ fn adopt_refuses_a_connection_whose_file_moved() {
     );
     let store = open(&root);
     assert_eq!(store.adopt(at, stale), Err(OpenError::OtherFile));
+    for suffix in crate::file::ENGINE_FILES {
+        let name = crate::file::sidecar(&store.path(at), suffix);
+        assert!(
+            fs::symlink_metadata(&name)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "the refused connection left no {suffix} in the new root"
+        );
+    }
     drop(store);
     let fresh = open(&root);
     assert_eq!(
@@ -817,6 +845,52 @@ fn adopt_refuses_a_connection_whose_file_moved() {
     );
     assert_eq!(fresh.get(at, &ContentHash::of(b"old")), Ok(None));
     drop(fresh);
+    dir.finish();
+}
+
+#[test]
+fn adopt_reads_the_file_name_past_a_temp_table_of_the_pragmas_name() {
+    let at = compartment(25);
+    let (dir, root) = stored("adopt_reads_the_file_name_past_a_temp_table", at, b"t");
+    let second = dir.join("second");
+    made_store(&dir, &second, &[at]);
+    assert_eq!(
+        FsBlobStore::create(&second, Durability::Full)
+            .expect("create a second store")
+            .put(at, b"s"),
+        Ok(ContentHash::of(b"s"))
+    );
+    let store = open(&root);
+    let shadowed = open_file(&store.path(at)).expect("open the file");
+    shadowed
+        .execute_batch("CREATE TEMP TABLE pragma_database_list (x)")
+        .expect("make a temp table of the pragma's name");
+    assert_eq!(
+        store.adopt(at, shadowed),
+        Err(OpenError::Unsupported {
+            check: "check the temporary schema"
+        }),
+        "the file's own connection reaches the temp-schema check"
+    );
+    let expected = store.path(at);
+    let foreign = open_file(&open(&second).path(at)).expect("open the second root's file");
+    foreign
+        .execute("CREATE TEMP TABLE pragma_database_list (name, file)", [])
+        .expect("make a temp table of the pragma's name");
+    foreign
+        .execute(
+            "INSERT INTO temp.pragma_database_list VALUES ('main', ?1)",
+            [expected.to_str().expect("a UTF-8 path")],
+        )
+        .expect("plant the recipient's path");
+    assert_eq!(
+        store.adopt(at, foreign),
+        Err(OpenError::OtherFile),
+        "a temp table supplies no file name"
+    );
+    assert_eq!(store.put(at, b"u"), Ok(ContentHash::of(b"u")));
+    drop(store);
+    assert_eq!(open(&second).get(at, &ContentHash::of(b"u")), Ok(None));
     dir.finish();
 }
 

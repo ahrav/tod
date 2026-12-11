@@ -51,21 +51,29 @@ impl FsBlobStore {
     /// the engine files and their link counts before the engine opens the file: a peer on a shared cache can commentlint: allow(JUDGE)
     /// lower the pager's synchronous level after `adopt` reads it back, a file system that holds the file commentlint: allow(JUDGE)
     /// locked reads as locking mode normal, and an unfinalized statement keeps a closed connection's commentlint: allow(JUDGE)
-    /// transaction alive. The connection's hooks run while the handle's lock is held, during the checks and commentlint: allow(JUDGE)
-    /// during each later `put` and `get`; a hook that calls or waits on any method of the same handle, commentlint: allow(JUDGE)
-    /// `fault` included and in any compartment, deadlocks, and hooks on two handles that call each other commentlint: allow(JUDGE)
-    /// can form a lock cycle. commentlint: allow(JUDGE)
+    /// transaction alive. The connection owns its native handle, so closing a stuck connection releases its commentlint: allow(JUDGE)
+    /// transaction and its write lock; a wrapper from `Connection::from_handle` releases neither when the commentlint: allow(JUDGE)
+    /// handle closes it. The caller keeps the root in place from the connection's open until `adopt` commentlint: allow(JUDGE)
+    /// returns: the engine's moved-file check compares the inode number at the file's name with the open commentlint: allow(JUDGE)
+    /// file's and leaves the device out, so a replacement on another file system whose file has the same commentlint: allow(JUDGE)
+    /// inode number passes it. The connection's authorizer allows every read of the `blob` and `meta` commentlint: allow(JUDGE)
+    /// columns or denies it: a read of `blob.hash` that it ignores reads as NULL, so `get` answers none for commentlint: allow(JUDGE)
+    /// a stored payload and each `put` fails its check inside the transaction. The connection's hooks run commentlint: allow(JUDGE)
+    /// while the handle's lock is held, during the checks and during each later `put` and `get`; a hook that commentlint: allow(JUDGE)
+    /// calls or waits on any method of the same handle, `fault` included and in any compartment, deadlocks, commentlint: allow(JUDGE)
+    /// and hooks on two handles that call each other can form a lock cycle. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
     /// The refusals, in the order the code runs them: `AlreadyOpen`; `InTransaction` for a connection commentlint: allow(JUDGE)
     /// inside a transaction or with an active statement; `OtherFile` for a connection whose main database is commentlint: allow(JUDGE)
-    /// a file other than the compartment's file under this root, or has moved; `Unsupported` for a setting commentlint: allow(JUDGE)
-    /// whose read-back value differs from the value set, a read-only or `query_only` connection, an attached commentlint: allow(JUDGE)
-    /// database, a locking mode other than normal, an object in the `temp` schema, and a check transaction commentlint: allow(JUDGE)
-    /// that does not start or does not end; then the file checks, `ApplicationId` through `Meta`. An engine commentlint: allow(JUDGE)
-    /// error at any step from the first setting on is `Damaged` where the engine reads the file as damaged commentlint: allow(JUDGE)
-    /// and `Failed` otherwise. commentlint: allow(JUDGE)
+    /// a file other than the compartment's file under this root, or whose moved-file check fails or reports commentlint: allow(JUDGE)
+    /// a move, which refuses it before any statement runs; `Unsupported` for a setting whose read-back value commentlint: allow(JUDGE)
+    /// differs from the value set, a read-only or `query_only` connection, an attached database, a locking commentlint: allow(JUDGE)
+    /// mode other than normal, an object in the `temp` schema, and a check transaction that does not start commentlint: allow(JUDGE)
+    /// or does not end; then the file checks, `ApplicationId` through `Meta`. The file-name read loads no commentlint: allow(JUDGE)
+    /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on commentlint: allow(JUDGE)
+    /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise. commentlint: allow(JUDGE)
     pub fn adopt(
         &self,
         compartment: CompartmentId,
@@ -314,22 +322,24 @@ fn names_file(connection: &Connection, expected: &Path) -> Result<bool, OpenErro
     let mut moved = 0;
     let checked =
         connection.file_control(Some(rusqlite::MAIN_DB), FileControl::HasMoved(&mut moved));
-    let name: Vec<u8> = connection
-        .query_row(
-            "SELECT file FROM pragma_database_list WHERE name = 'main'",
-            [],
-            |row| {
-                Ok(row
-                    .get_ref(0)?
-                    .as_bytes()
-                    .map(<[u8]>::to_vec)
-                    .unwrap_or_default())
-            },
-        )
-        .map_err(OpenError::engine("read the connection's file name"))?;
+    if checked.is_err() || moved != 0 {
+        return Ok(false);
+    }
+    let step = "read the connection's file name";
+    let mut statement = connection
+        .prepare("PRAGMA database_list")
+        .map_err(OpenError::engine(step))?;
+    let mut rows = statement.query([]).map_err(OpenError::engine(step))?;
+    let mut name = Vec::new();
+    while let Some(row) = rows.next().map_err(OpenError::engine(step))? {
+        if row.get::<_, i64>(0).map_err(OpenError::engine(step))? == 0 {
+            let file = row.get_ref(2).map_err(OpenError::engine(step))?;
+            name = file.as_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+        }
+    }
     let expected = resolved(expected).map_err(OpenError::io("resolve the root"))?;
     let found = resolved(Path::new(OsStr::from_bytes(&name)));
-    Ok(checked.is_ok() && moved == 0 && found.is_ok_and(|found| found == expected))
+    Ok(found.is_ok_and(|found| found == expected))
 }
 
 pub(crate) fn orphaned(path: &Path) -> std::io::Result<bool> {
