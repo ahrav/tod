@@ -176,10 +176,19 @@ mod conformance {
             let mark = other.instance;
 
             compute.answer_unknown_once();
+            compute.answer_unknown_once();
+            assert_eq!(compute.held(a), Ok(vec![]), "the owner holds nothing");
+            assert_eq!(
+                compute.release(Instance::new(u64::MAX)),
+                Ok(()),
+                "release answers"
+            );
+            compute.reap(Timestamp::from_millis(0));
+            assert_eq!(compute.live(), vec![], "no instance is live");
             assert_eq!(
                 compute.provision(a, until).map_err(|error| error.kind()),
                 Err(PortErrorKind::OutcomeUnknown),
-                "the armed provision answers OutcomeUnknown"
+                "the arm waits for the next provision behind a held read, a release, a reap and a live read"
             );
             let lost = compute.held(a).expect("held answers");
             assert_eq!(
@@ -194,7 +203,7 @@ mod conformance {
             );
             let next = compute
                 .provision(a, until)
-                .expect("the next provision answers");
+                .expect("the next provision answers, after two calls of the control too");
             assert!(
                 next > lost[0].instance,
                 "the next provision takes another handle"
@@ -1731,6 +1740,19 @@ mod conformance {
                 [Presence::Gone; 2],
                 "never issued"
             );
+            let zero = Instance::new(0);
+            assert_eq!(
+                [ResourceHandle::Workspace(zero), ResourceHandle::Cache(zero)].map(probe),
+                [Presence::Gone; 2],
+                "the handle 0 is never issued"
+            );
+            assert_eq!(
+                sandbox
+                    .submit(zero, job(60), b"\x01zero")
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a submit on the handle 0 is refused"
+            );
 
             conformance(&sandbox, instance, COMMANDS, 1);
             conformance(&sandbox, instance, COMMANDS, 2);
@@ -1828,6 +1850,11 @@ mod conformance {
             );
             assert_eq!(read(&sandbox, logged_job, 2, 0), logged(b"", 2), "max 0");
             assert_eq!(
+                read(&sandbox, logged_job, 4, 0),
+                logged(b"", 4),
+                "max 0 at the end"
+            );
+            assert_eq!(
                 kind_of(sandbox.log(logged_job, 5, 1)),
                 Err(PortErrorKind::Refused),
                 "a read past the end is refused"
@@ -1878,6 +1905,12 @@ mod conformance {
                 read(&sandbox, free, 0, 64),
                 logged(b"0123456789abcdefgh", 18),
                 "a later append follows the earlier one whole"
+            );
+            sandbox.append(free, b"\xff\0");
+            assert_eq!(
+                read(&sandbox, free, 16, 64),
+                logged(b"gh\xff\0", 20),
+                "a log keeps the bytes of an append as they are, a NUL and a byte that is no text among them"
             );
             assert_eq!(
                 read(&sandbox, free, 9, 3),
@@ -1960,10 +1993,11 @@ mod conformance {
             ]) {
                 let id = job(draw);
                 sandbox.fail_next_submit(kind);
+                sandbox.append(logged_job, b"");
                 assert_eq!(
                     read(&sandbox, logged_job, 0, 16),
                     logged(b"abcd", 4),
-                    "a log read leaves the armed fault for the next submit"
+                    "an append and a log read leave the armed fault for the next submit"
                 );
                 assert_eq!(
                     probe(ResourceHandle::Job(logged_job)),
@@ -2208,8 +2242,8 @@ mod conformance {
                 "a second restore leaves the authority reached"
             );
             assert_eq!(
-                read(&sandbox, free, 17, 4),
-                logged(b"h!", 19),
+                read(&sandbox, free, 19, 4),
+                logged(b"\0!", 21),
                 "append extends the log while the authority is severed"
             );
             assert_eq!(
@@ -2239,7 +2273,7 @@ mod conformance {
                 (
                     job((0xabcd << 64) | 30),
                     b"\x01two",
-                    b"result two",
+                    b"result\0\xff two",
                     "000000000007abcd000000000000001e",
                 ),
             ];
@@ -2298,6 +2332,11 @@ mod conformance {
             );
             assert_eq!(probe(ResourceHandle::Job(logged_job)), Presence::Live);
             assert_eq!(read(&sandbox, logged_job, 0, 64), logged(b"abcd", 4));
+            assert_eq!(
+                ResourceKind::ALL.map(|kind| sandbox.recovery(kind)),
+                [Recovery::Reattach, Recovery::Rebuild, Recovery::Recompute],
+                "each kind declares its recovery behind every job of the case"
+            );
             assert_eq!(
                 format!("{sandbox:?}"),
                 "InMemorySandbox { .. }",
