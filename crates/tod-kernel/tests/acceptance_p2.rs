@@ -8,7 +8,7 @@
 //! `TOD_SEED` (decimal, 0 when unset) picks each case's workload from a stream of the seed and the case's name.
 //! Each case draws its whole workload before its first write, runs every variant on every seed, and on a failure
 //! names itself and the seed on standard error, so it replays:
-//! `TOD_SEED=<seed> cargo test -p tod-kernel --test acceptance_p2 -- <case name> --exact`.
+//! `TOD_SEED=<seed> cargo test -p tod-kernel --test acceptance_p2 -- acceptance::p2::<case name> --exact`.
 
 mod acceptance {
     mod p2 {
@@ -18,10 +18,9 @@ mod acceptance {
 
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::failure_bundles::{
-            BundleKey, FAILURE_BUNDLE_KIND, FailureBundle, MAX_ARTIFACTS, MAX_BUILD_LEN,
-            MAX_INVARIANT_LEN,
+            BundleKey, FailureBundle, MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN,
         };
-        use tod_core::ports::intake::{Arrival, Batch, InMemoryIntake, Intake};
+        use tod_core::ports::intake::{Arrival, Batch, Intake};
         use tod_core::ports::record_store::{
             Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
         };
@@ -41,7 +40,7 @@ mod acceptance {
                 return 0;
             };
             let text = text.to_string_lossy();
-            let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+            let digits = text.bytes().all(|byte| byte.is_ascii_digit());
             match text.parse::<u64>() {
                 Ok(seed) if digits => seed,
                 _ => panic!("TOD_SEED={text:?} is not a decimal unsigned 64-bit value"),
@@ -71,10 +70,14 @@ mod acceptance {
                 mixed ^ (mixed >> 31)
             }
 
-            /// A value in `low..=high`, from one draw.
+            /// A value in `low..=high`, from one draw. The full range of `u64` is the draw itself.
             fn between(&mut self, low: u64, high: u64) -> u64 {
                 assert!(low <= high, "the range {low}..={high} is inverted");
-                low + self.draw() % (high - low + 1)
+                let draw = self.draw();
+                match (high - low).checked_add(1) {
+                    Some(span) => low + draw % span,
+                    None => draw,
+                }
             }
 
             fn count(&mut self, low: usize, high: usize) -> usize {
@@ -104,7 +107,7 @@ mod acceptance {
             if let Err(failure) = panic::catch_unwind(AssertUnwindSafe(|| body(&mut stream))) {
                 eprintln!(
                     "acceptance::p2::{case} failed at TOD_SEED={seed}; replay with \
-                     TOD_SEED={seed} cargo test -p tod-kernel --test acceptance_p2 -- {case} --exact"
+                     TOD_SEED={seed} cargo test -p tod-kernel --test acceptance_p2 -- acceptance::p2::{case} --exact"
                 );
                 panic::resume_unwind(failure);
             }
@@ -124,11 +127,12 @@ mod acceptance {
             },
         }
 
-        /// The in-memory intake behind a script: the next read of a source named in `failures` returns the
-        /// error held for it, once, and every read and acknowledgement is logged.
-        #[derive(Default)]
+        /// The wiring's own intake behind a script: the next read of a source named in `failures` returns the
+        /// error held for it, once, whatever the read's `after`, and every read and acknowledgement is logged.
+        /// A `Refused` error that a read inside the source's log returns is a reply the `Intake` contract never
+        /// gives; the cases use it because the kernel stores every returned error alike (EX-FAIL).
         struct Scripted {
-            inner: InMemoryIntake,
+            inner: Arc<dyn Intake>,
             failures: Mutex<BTreeMap<SourceId, PortError>>,
             calls: Mutex<Vec<Call>>,
         }
@@ -138,6 +142,14 @@ mod acceptance {
         }
 
         impl Scripted {
+            fn new(inner: Arc<dyn Intake>) -> Self {
+                Self {
+                    inner,
+                    failures: Mutex::default(),
+                    calls: Mutex::default(),
+                }
+            }
+
             fn fail_next_read(&self, source: &SourceId, error: PortError) {
                 lock(&self.failures).insert(source.clone(), error);
             }
@@ -198,8 +210,8 @@ mod acceptance {
                 let at = Timestamp::from_millis(start);
                 ports.record_store().set(at);
                 ports.clock().set(Timestamp::from_millis(start + skew));
-                let intake = Arc::new(Scripted::default());
                 let mut wired = ports.ports();
+                let intake = Arc::new(Scripted::new(wired.intake.clone()));
                 wired.intake = intake.clone();
                 let kernel = Kernel::new(wired, WorkerId::mint(at, 1).unwrap());
                 let scope = ScopeId::mint(at, 2).unwrap();
@@ -262,12 +274,19 @@ mod acceptance {
                 self.ports.record_store().commits()
             }
 
-            fn push(&self, source: &SourceId, arrival: Arrival) {
-                self.intake.inner.push(source, arrival);
+            fn push(&self, source: &SourceId, arrival: Arrival) -> Position {
+                self.ports.intake().push(source, arrival)
+            }
+
+            /// One arrival of `source` for each of `keys`, in order, each with its key's text as the payload.
+            fn push_keys(&self, source: &SourceId, keys: &[String]) {
+                for key in keys {
+                    self.push(source, arrival(key, key.as_bytes()));
+                }
             }
 
             fn acked(&self, source: &SourceId) -> Position {
-                self.intake.inner.acked(source)
+                self.ports.intake().acked(source)
             }
 
             fn cursor(&self, source: &SourceId) -> SourceCursor {
@@ -301,8 +320,11 @@ mod acceptance {
             }
 
             fn event(&self, id: EventId) -> Event {
-                let found = self.events().into_iter().find(|event| event.id == id);
-                found.expect("a stored event")
+                let row = self.ports.record_store().get(&Key::Event(id)).unwrap();
+                match row.expect("a stored event").into_record() {
+                    Record::Event(event) => event,
+                    other => panic!("{other:?} under an event key"),
+                }
             }
 
             /// The events of the delivery id of `source` and `key`.
@@ -332,7 +354,7 @@ mod acceptance {
             }
 
             /// A failed read of `source` with `error`: `intake` answers `SourceUnreadable`. The call asks for two
-            /// chunks, and the kernel's first read asks for one chunk, `COMMIT_BOUND` deliveries.
+            /// chunks, and the kernel's first read asks for at most one chunk, `COMMIT_BOUND` deliveries.
             fn fail(&self, source: &SourceId, error: &PortError) {
                 self.intake.fail_next_read(source, error.clone());
                 let refused = self.kernel.intake(source, 2 * COMMIT);
@@ -421,11 +443,17 @@ mod acceptance {
                 let hash = ContentHash::of(&encoding);
                 let cursor = world.cursor(&ci);
                 let mut tasks = Vec::new();
-                for ((id, key), bundle) in outcome.stored.iter().zip(&keys).zip(&bundles) {
-                    let event = world.event(*id);
-                    let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
-                    assert_eq!(event.delivery_id, delivery);
-                    assert_eq!(event.kind, EventKind::new(FAILURE_BUNDLE_KIND).unwrap());
+                let mut ids = Vec::new();
+                for (key, bundle) in keys.iter().zip(&bundles) {
+                    // Each key's one event, matched by its delivery id: the outcome's order is unspecified.
+                    let events = world.deliveries(&ci, key);
+                    let [event] = &events[..] else {
+                        panic!("one event under {key}: {events:?}");
+                    };
+                    let id = &event.id;
+                    ids.push(*id);
+                    // The kind is the contract's text, written here, so a changed constant fails the case.
+                    assert_eq!(event.kind, EventKind::new("failure-bundle").unwrap());
                     assert_eq!(event.payload_hash, hash);
                     assert_eq!(
                         (event.subjects.len(), event.task, event.correlation_id),
@@ -452,6 +480,10 @@ mod acceptance {
                     );
                     assert_eq!(world.event(*id).task, Some(task));
                 }
+                let mut stored = outcome.stored.clone();
+                stored.sort_unstable();
+                ids.sort_unstable();
+                assert_eq!(stored, ids, "the outcome names each event once");
                 assert_eq!(world.events().len(), 2, "two events and no other");
             });
         }
@@ -469,17 +501,15 @@ mod acceptance {
                 let bytes: Vec<Vec<u8>> = (0..4)
                     .map(|nth| format!("{nth}-{}", stream.draw()).into_bytes())
                     .collect();
+                // The last repeat comes after the source's own staleness bound has passed since the original.
+                let aged = stream.between(BOUND + 1, 2 * BOUND);
                 let ci = source("ci");
 
                 let world = World::new(start, skew);
                 world.register(&ci, BOUND);
-                for key in &others[..before] {
-                    world.push(&ci, arrival(key, key.as_bytes()));
-                }
+                world.push_keys(&ci, &others[..before]);
                 world.push(&ci, arrival(&repeated, &bytes[0]));
-                for key in &others[before..before + between] {
-                    world.push(&ci, arrival(key, key.as_bytes()));
-                }
+                world.push_keys(&ci, &others[before..before + between]);
                 world.push(&ci, arrival(&repeated, &bytes[1]));
                 let first = world.kernel.intake(&ci, COMMIT).unwrap();
                 let distinct = before + between + 1;
@@ -521,10 +551,22 @@ mod acceptance {
                     );
                 }
 
+                // The repeated key's event is bound to a task as the kernel binds it, then every event is handled.
+                let task = world
+                    .kernel
+                    .bind(original[0].id)
+                    .unwrap()
+                    .expect("a new task");
                 for mut event in world.events() {
                     event.status = EventStatus::Handled;
                     world.put(Record::Event(event));
                 }
+                let bound = world.deliveries(&ci, &repeated);
+                assert_eq!(
+                    (bound[0].task, bound[0].status),
+                    (Some(task), EventStatus::Handled)
+                );
+                world.advance(aged);
                 world.push(&ci, arrival(&repeated, &bytes[3]));
                 let handled = world.kernel.intake(&ci, COMMIT).unwrap();
                 assert_eq!(
@@ -535,11 +577,10 @@ mod acceptance {
                 assert_eq!(world.events().len(), distinct + 1);
                 assert_eq!(
                     world.deliveries(&ci, &repeated),
-                    [Event {
-                        status: EventStatus::Handled,
-                        ..original[0].clone()
-                    }]
+                    bound,
+                    "the handled, bound event stays as it was"
                 );
+                assert_eq!(bound[0].payload_hash, ContentHash::of(&bytes[0]));
                 assert_eq!(
                     world.blob(world.compartment, &ContentHash::of(&bytes[3])),
                     None
@@ -573,13 +614,9 @@ mod acceptance {
                     let ci = source("ci");
                     let world = World::new(start, skew);
                     world.register(&ci, BOUND);
-                    for key in &taken {
-                        world.push(&ci, arrival(key, key.as_bytes()));
-                    }
+                    world.push_keys(&ci, &taken);
                     world.kernel.intake(&ci, COMMIT).unwrap();
-                    for key in &waiting {
-                        world.push(&ci, arrival(key, key.as_bytes()));
-                    }
+                    world.push_keys(&ci, &waiting);
                     world.advance(gap);
                     let before = world.cursor(&ci);
                     assert!(before.position > Position::START && before.checked_at.is_some());
@@ -587,16 +624,12 @@ mod acceptance {
                     world.intake.forget_calls();
 
                     world.fail(&ci, &error);
-                    let read = Call::Read {
-                        source: ci.clone(),
-                        after: before.position,
-                        max: COMMIT,
+                    let calls = world.intake.calls();
+                    let [Call::Read { source, after, max }] = &calls[..] else {
+                        panic!("one read and no acknowledgement: {calls:?}");
                     };
-                    assert_eq!(
-                        world.intake.calls(),
-                        [read],
-                        "one read and no acknowledgement"
-                    );
+                    assert_eq!((source, *after), (&ci, before.position));
+                    assert!((1..=COMMIT).contains(max), "a read of at most one chunk");
                     let after = world.cursor(&ci);
                     let stored = after.last_failure.clone().expect("a stored failure");
                     assert_eq!(
@@ -649,16 +682,10 @@ mod acceptance {
                 let world = World::new(start, skew);
                 world.register(&ci, BOUND);
                 world.register(&peer, BOUND);
-                for key in &unread {
-                    world.push(&ci, arrival(key, key.as_bytes()));
-                }
-                for key in &taken {
-                    world.push(&peer, arrival(key, key.as_bytes()));
-                }
+                world.push_keys(&ci, &unread);
+                world.push_keys(&peer, &taken);
                 world.kernel.intake(&peer, COMMIT).unwrap();
-                for key in &held {
-                    world.push(&peer, arrival(key, key.as_bytes()));
-                }
+                world.push_keys(&peer, &held);
                 world.advance(gap);
                 let (calls, commits) = (world.intake.calls(), world.commits());
                 let (state, acked) = (world.state(), [world.acked(&ci), world.acked(&peer)]);
@@ -722,7 +749,10 @@ mod acceptance {
                         world.fail(&sources[nth], &errors[nth]);
                         Some(IntakeFailure::new(world.now(), errors[nth].clone()))
                     });
-                    assert_ne!(failures[0], failures[1], "two kinds at two times");
+                    // The second kind is the first moved by 1 or 2 of the three, so the two kinds differ.
+                    assert_ne!(errors[0].kind(), errors[1].kind(), "two kinds");
+                    let times = failures.each_ref().map(|f| f.as_ref().unwrap().at());
+                    assert!(times[0] < times[1], "two times");
                     let answers = |world: &World| {
                         let answers = sources.each_ref().map(|source| world.health(source));
                         answers.map(|answer| (answer.state, answer.last_failure))
@@ -745,8 +775,21 @@ mod acceptance {
                         failing,
                         "a fresh failure is a sign of life"
                     );
+                    // At the first failure's bound both still read unreadable; one millisecond later the first
+                    // alone is stale, and each source keeps its own failure.
+                    let deadline = times[0].as_millis() + BOUND;
+                    world.set(deadline);
+                    assert_eq!(answers(&world), failing, "at the first failure's bound");
+                    world.set(deadline + 1);
+                    let mut split = failing.clone();
+                    split[0].0 = HealthState::Stale;
+                    assert_eq!(
+                        answers(&world),
+                        split,
+                        "past the first failure's bound alone"
+                    );
                     world.kernel.intake(&sources[recovers], COMMIT).unwrap();
-                    let mut expected = failing;
+                    let mut expected = split;
                     expected[recovers] = (HealthState::Quiet, None);
                     assert_eq!(
                         answers(&world),
@@ -766,32 +809,37 @@ mod acceptance {
                 let plans: Vec<_> = [false, true]
                     .map(|swapped| {
                         let (start, skew) = clocks(stream);
-                        let low = stream.between(2, 50_000);
+                        let low = stream.between(3, 50_000);
                         let high = low + stream.between(1, 50_000);
                         let bounds = if swapped { [high, low] } else { [low, high] };
-                        let gap = stream.between(1, low - 1);
-                        (start, skew, bounds, gap, stream.keys("taken", 1, 4))
+                        // The never-checked source is created `lag` after its scope and its sibling, and the
+                        // sibling's good check comes `gap` after the start, later still.
+                        let gap = stream.between(2, low - 1);
+                        let lag = stream.between(1, gap - 1);
+                        (start, skew, bounds, gap, lag, stream.keys("taken", 1, 4))
                     })
                     .into();
-                for (start, skew, bounds, gap, taken) in plans {
+                for (start, skew, bounds, gap, lag, taken) in plans {
                     let (unchecked, checked) = (source("ci"), source("ci-peer"));
                     let world = World::new(start, skew);
-                    world.register(&unchecked, bounds[0]);
                     world.register(&checked, bounds[1]);
-                    world.advance(gap);
-                    for key in &taken {
-                        world.push(&checked, arrival(key, key.as_bytes()));
-                    }
+                    world.advance(lag);
+                    world.register(&unchecked, bounds[0]);
+                    let created = world.cursor(&unchecked).created_at.as_millis();
+                    assert_eq!(created, start + lag, "created at the store's time");
+                    assert_ne!(created, world.cursor(&checked).created_at.as_millis());
+                    world.advance(gap - lag);
+                    world.push_keys(&checked, &taken);
                     world.kernel.intake(&checked, COMMIT).unwrap();
                     let alive = [
-                        start,
+                        created,
                         world.cursor(&checked).checked_at.unwrap().as_millis(),
                     ];
                     assert_eq!(alive[1], start + gap, "the good check is the store's time");
                     assert_eq!(world.cursor(&unchecked).checked_at, None);
                     // A never-checked source ages from its creation. Each source is probed one millisecond before
-                    // its own bound, at it and one past it; `gap < low` keeps every probe after the good check. The
-                    // store's clock moves forward alone, so the probes run in time order.
+                    // its own bound, at it and one past it; `lag < gap < low` keeps every probe after the good
+                    // check. The store's clock moves forward alone, so the probes run in time order.
                     let mut probes: Vec<u64> = (0..2)
                         .flat_map(|nth| {
                             let bound = alive[nth] + bounds[nth];
@@ -836,15 +884,54 @@ mod acceptance {
                 let world = World::new(start, skew);
                 world.register(&ci, BOUND);
                 world.register(&peer, BOUND);
-                world.push(&peer, arrival(&keys[shared], b"the peer's delivery"));
+                // The peer's delivery under the shared key carries the same bytes, so the source alone tells the
+                // two deliveries apart.
+                world.push(&peer, arrival(&keys[shared], &payloads[shared]));
                 let taken = world.kernel.intake(&peer, COMMIT).unwrap();
                 assert_eq!(taken.stored.len(), 1);
                 world.push(&peer, arrival(&peer_key, b"a further delivery"));
                 let peer_acked = world.acked(&peer);
-                for (key, payload) in keys.iter().zip(&payloads) {
-                    world.push(&ci, arrival(key, payload));
-                }
+                let ends: Vec<Position> = keys
+                    .iter()
+                    .zip(&payloads)
+                    .map(|(key, payload)| world.push(&ci, arrival(key, payload)))
+                    .collect();
+                world.intake.forget_calls();
                 let outcome = world.kernel.intake(&ci, max).unwrap();
+                // Reads and acknowledgements alternate: each read of at most one chunk starts where the last
+                // acknowledgement ended, and each acknowledgement ends at a pushed position no more than the
+                // read's `max` past its start.
+                let calls = world.intake.calls();
+                let mut through = Position::START;
+                let prefixes: Vec<Position> =
+                    [Position::START].into_iter().chain(ends.clone()).collect();
+                for pair in calls.chunks(2) {
+                    let [
+                        Call::Read { source, after, max },
+                        Call::Ack {
+                            source: acked,
+                            through: end,
+                        },
+                    ] = pair
+                    else {
+                        panic!("a read, then its acknowledgement: {calls:?}");
+                    };
+                    assert_eq!((source, acked, *after), (&ci, &ci, through), "{calls:?}");
+                    assert!(*max <= COMMIT, "a read of at most one chunk: {calls:?}");
+                    let from = prefixes.iter().position(|at| at == after).unwrap();
+                    let to = prefixes
+                        .iter()
+                        .position(|at| at == end)
+                        .expect("a pushed position");
+                    assert!(from <= to && to - from <= *max, "{calls:?}");
+                    through = *end;
+                }
+                assert!(calls.len() >= 4, "two chunks at least: {calls:?}");
+                assert_eq!(
+                    through,
+                    *ends.last().unwrap(),
+                    "acknowledged through the last delivery"
+                );
                 assert_eq!(
                     (outcome.stored.len(), outcome.duplicates),
                     (count, 0),
@@ -853,7 +940,15 @@ mod acceptance {
                 assert_eq!(outcome.position, world.cursor(&ci).position);
                 assert_eq!(world.acked(&ci), outcome.position);
                 let now = world.now();
-                for ((id, key), payload) in outcome.stored.iter().zip(&keys).zip(&payloads) {
+                let mut ids = Vec::new();
+                for (key, payload) in keys.iter().zip(&payloads) {
+                    // Each key's one event, matched by its delivery id: the outcome's order is unspecified.
+                    let events = world.deliveries(&ci, key);
+                    let [event] = &events[..] else {
+                        panic!("one event under {key}: {events:?}");
+                    };
+                    let id = &event.id;
+                    ids.push(*id);
                     let delivery = DeliveryId::new(ci.clone(), DeliveryKey::new(key).unwrap());
                     let kind = EventKind::new("build").unwrap();
                     let expected = Event::new(
@@ -867,6 +962,10 @@ mod acceptance {
                     );
                     assert_eq!(world.event(*id), expected, "the whole event");
                 }
+                let mut stored = outcome.stored.clone();
+                stored.sort_unstable();
+                ids.sort_unstable();
+                assert_eq!(stored, ids, "the outcome names each event once");
                 let both = [
                     world.deliveries(&ci, &keys[shared]),
                     world.deliveries(&peer, &keys[shared]),
@@ -903,9 +1002,7 @@ mod acceptance {
 
                     let world = World::new(start, skew);
                     world.register(&ci, BOUND);
-                    for key in &stray {
-                        world.push(&unknown, arrival(key, key.as_bytes()));
-                    }
+                    world.push_keys(&unknown, &stray);
                     let (state, commits) = (world.state(), world.commits());
                     let missing = KernelError::NotFound(Key::SourceCursor(unknown.clone()));
                     assert_eq!(world.kernel.intake(&unknown, max), Err(missing.clone()));
@@ -917,13 +1014,9 @@ mod acceptance {
                         "an unregistered source is never read"
                     );
 
-                    for key in &taken {
-                        world.push(&ci, arrival(key, key.as_bytes()));
-                    }
+                    world.push_keys(&ci, &taken);
                     let position = world.kernel.intake(&ci, COMMIT).unwrap().position;
-                    for key in &waiting {
-                        world.push(&ci, arrival(key, key.as_bytes()));
-                    }
+                    world.push_keys(&ci, &waiting);
                     world.fail(&ci, &error);
                     assert!(world.cursor(&ci).last_failure.is_some());
                     world.advance(gap);
