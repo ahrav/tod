@@ -709,12 +709,15 @@ fn an_unreached_destination_keeps_the_mark_and_a_refusal_stores_failed() {
 }
 
 /// A store handle over the rig's records that runs a queued hook before each commit and each scan, last first,
-/// and after the first `get` of a named key, so a peer's write lands between a verb's reads and its commit.
+/// and before or after the first `get` of a named key, so a peer's write lands between a verb's reads and its
+/// commit. It logs the key of each `get`.
 struct Hooked {
     inner: tod_core::ports::record_store::InMemoryRecordStore,
     before_commit: Mutex<Vec<Hook>>,
+    before_get: Mutex<Vec<(Key, Hook)>>,
     after_get: Mutex<Vec<(Key, Hook)>>,
     before_scan: Mutex<Vec<Hook>>,
+    gets: Mutex<Vec<Key>>,
 }
 
 impl Hooked {
@@ -722,8 +725,10 @@ impl Hooked {
         Arc::new(Self {
             inner: rig.ports.record_store().worker(),
             before_commit: Mutex::new(vec![]),
+            before_get: Mutex::new(vec![]),
             after_get: Mutex::new(vec![]),
             before_scan: Mutex::new(vec![]),
+            gets: Mutex::new(vec![]),
         })
     }
 
@@ -735,9 +740,28 @@ impl Hooked {
         locked(&self.before_scan).push(Box::new(hook));
     }
 
+    fn before_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
+        locked(&self.before_get).push((key, Box::new(hook)));
+    }
+
     fn after_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
         locked(&self.after_get).push((key, Box::new(hook)));
     }
+
+    /// The number of reads of `key` through this handle.
+    fn reads(&self, key: &Key) -> usize {
+        locked(&self.gets)
+            .iter()
+            .filter(|read| *read == key)
+            .count()
+    }
+}
+
+/// Takes the first hook queued for `key`.
+fn hook_for(hooks: &Mutex<Vec<(Key, Hook)>>, key: &Key) -> Option<Hook> {
+    let mut hooks = locked(hooks);
+    let at = hooks.iter().position(|(named, _)| named == key);
+    at.map(|at| hooks.remove(at).1)
 }
 
 impl RecordStore for Hooked {
@@ -746,13 +770,12 @@ impl RecordStore for Hooked {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        locked(&self.gets).push(key.clone());
+        if let Some(hook) = hook_for(&self.before_get, key) {
+            hook();
+        }
         let row = self.inner.get(key);
-        let hook = {
-            let mut hooks = locked(&self.after_get);
-            let at = hooks.iter().position(|(named, _)| named == key);
-            at.map(|at| hooks.remove(at).1)
-        };
-        if let Some(hook) = hook {
+        if let Some(hook) = hook_for(&self.after_get, key) {
             hook();
         }
         row
@@ -2356,8 +2379,15 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
     assert_eq!(rig.row(&Key::Operation(operation)), confirmed);
 }
 
-/// `settled_comment` expects `state` to be `Unknown`, `Confirmed`, or `Failed`.
+/// An operation of a leased task settled at `state`, which is `Unknown`, `Confirmed` or `Failed`.
 fn settled_comment(rig: &Rig, state: OperationState) -> (Lease, OperationId) {
+    assert!(
+        matches!(
+            state,
+            OperationState::Unknown | OperationState::Confirmed | OperationState::Failed
+        ),
+        "settled_comment builds no {state:?} operation"
+    );
     let lease = rig.leased_task("start");
     let effect = EffectRequest::new(
         EffectKind::new("comment").unwrap(),
@@ -2381,36 +2411,138 @@ fn settled_comment(rig: &Rig, state: OperationState) -> (Lease, OperationId) {
     (lease, operation)
 }
 
+/// The stored rows of `task` and `operation`, read through a handle of its own.
+fn rows_of(rig: &Rig, task: TaskId, operation: OperationId) -> (Versioned, Versioned) {
+    (
+        rig.row(&Key::Task(task)),
+        rig.row(&Key::Operation(operation)),
+    )
+}
+
+/// A read of the stored rows of a task and an operation through a handle of its own, for a peer's hook.
+fn observer(
+    rig: &Rig,
+) -> impl FnOnce(TaskId, OperationId) -> (Versioned, Versioned) + Send + 'static {
+    let store = rig.ports.record_store().worker();
+    move |task, operation| {
+        let row = |key: Key| store.get(&key).unwrap().expect("a stored record");
+        (row(Key::Task(task)), row(Key::Operation(operation)))
+    }
+}
+
+/// Queues `act` on `store` right after the first task read, or right ahead of the operation read, so that in
+/// the second place a recheck of the task put ahead of the operation read misses it. `act` returns the rows
+/// the peer left, which the returned cell holds once it ran.
+fn between_the_reads(
+    store: &Hooked,
+    (task, operation): (TaskId, OperationId),
+    ahead_of_operation: bool,
+    act: impl FnOnce() -> (Versioned, Versioned) + Send + 'static,
+) -> Arc<Mutex<Option<(Versioned, Versioned)>>> {
+    let left = Arc::new(Mutex::new(None));
+    let cell = left.clone();
+    let hook = move || *locked(&cell) = Some(act());
+    if ahead_of_operation {
+        store.before_get(Key::Operation(operation), hook);
+    } else {
+        store.after_get(Key::Task(task), hook);
+    }
+    left
+}
+
+/// The settled states of an operation before and after a peer's act between the two reads of `dispatch`.
+const RACES: [(OperationState, OperationState); 3] = [
+    (OperationState::Unknown, OperationState::Unknown),
+    (OperationState::Unknown, OperationState::Confirmed),
+    (OperationState::Failed, OperationState::Failed),
+];
+
 #[test]
 fn a_state_only_answer_reads_the_task_again_after_a_cancel_between_its_reads() {
-    // The peer acts between the second dispatch's task read and its operation read.
-    let cases = [
-        (OperationState::Unknown, OperationState::Unknown),
-        (OperationState::Unknown, OperationState::Confirmed),
-        (OperationState::Failed, OperationState::Failed),
-    ];
-    for (before, after) in cases {
+    for ((before, after), ahead_of_operation) in RACES
+        .into_iter()
+        .flat_map(|race| [(race, false), (race, true)])
+    {
+        let case =
+            format!("{before:?} then {after:?}, ahead of the operation read: {ahead_of_operation}");
         let rig = Rig::new();
         let (lease, operation) = settled_comment(&rig, before);
         let store = Hooked::over(&rig);
         let kernel = kernel_on(&rig, store.clone());
-        let peer = rig.other_worker();
-        let task = lease.task;
-        store.after_get(Key::Task(task), move || {
+        let (peer, observer, task) = (rig.other_worker(), observer(&rig), lease.task);
+        let left = between_the_reads(&store, (task, operation), ahead_of_operation, move || {
             assert_eq!(peer.cancel_task(task), Ok(()));
             if after == OperationState::Confirmed {
                 assert_eq!(peer.reconcile(operation), Ok(after));
             }
+            observer(task, operation)
         });
+        store.before_commit(|| panic!("a refused dispatch commits nothing"));
         let sends = rig.ports.destination().sends(&tracker());
         assert_eq!(
             kernel.dispatch(&lease, operation),
             Err(KernelError::TaskCancelled),
-            "{before:?} then {after:?}"
+            "{case}"
         );
-        assert_eq!(rig.task(task).0.state, TaskState::Cancelled);
-        assert_eq!(rig.operation(operation).state, after);
-        assert_eq!(rig.ports.destination().sends(&tracker()), sends);
+        let left = locked(&left)
+            .clone()
+            .expect("the peer acted between the reads");
+        assert_eq!(
+            rows_of(&rig, task, operation),
+            left,
+            "the refusal wrote nothing: {case}"
+        );
+        assert_eq!(rig.task(task).0.state, TaskState::Cancelled, "{case}");
+        assert_eq!(rig.operation(operation).state, after, "{case}");
+        assert_eq!(rig.ports.destination().sends(&tracker()), sends, "{case}");
+    }
+}
+
+#[test]
+fn a_state_only_answer_reads_the_task_again_after_a_takeover_between_its_reads() {
+    for ((before, after), ahead_of_operation) in RACES
+        .into_iter()
+        .flat_map(|race| [(race, false), (race, true)])
+    {
+        let case =
+            format!("{before:?} then {after:?}, ahead of the operation read: {ahead_of_operation}");
+        let rig = Rig::new();
+        let (lease, operation) = settled_comment(&rig, before);
+        let store = Hooked::over(&rig);
+        let kernel = kernel_on(&rig, store.clone());
+        let (successor, observer, task) = (rig.other_worker(), observer(&rig), lease.task);
+        let (clock, expiry) = (rig.ports.record_store().worker(), lease.expires_at);
+        let left = between_the_reads(&store, (task, operation), ahead_of_operation, move || {
+            clock.set(Timestamp::from_millis(expiry.as_millis() + 1));
+            assert!(successor.claim(task).is_ok(), "the successor's claim");
+            if after == OperationState::Confirmed {
+                assert_eq!(successor.reconcile(operation), Ok(after));
+            }
+            observer(task, operation)
+        });
+        let sends = rig.ports.destination().sends(&tracker());
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Err(KernelError::LeaseLost),
+            "{case}"
+        );
+        // The refusal's bare fence commits nothing, so the rows stand as the successor left them.
+        let left = locked(&left)
+            .clone()
+            .expect("the successor acted between the reads");
+        assert_eq!(
+            rows_of(&rig, task, operation),
+            left,
+            "the refusal wrote nothing: {case}"
+        );
+        let (held, _) = rig.task(task);
+        assert_eq!(held.state, TaskState::Running, "{case}");
+        assert!(
+            held.fencing_token.get() > lease.token.get(),
+            "the token is raised: {case}"
+        );
+        assert_eq!(rig.operation(operation).state, after, "{case}");
+        assert_eq!(rig.ports.destination().sends(&tracker()), sends, "{case}");
     }
 }
 
@@ -2452,9 +2584,23 @@ fn a_state_only_answer_with_its_task_unchanged_returns_the_state_and_writes_noth
         );
         let after = rows(&rig);
         assert_eq!(after.1, before.1, "the operation's row and version stand");
-        if !touched {
-            assert_eq!(after.0, before.0, "the task's row and version stand");
-        }
+        assert_eq!(
+            after.0.record(),
+            before.0.record(),
+            "the task's record stands"
+        );
+        let put = u64::from(touched);
+        assert_eq!(
+            after.0.version(),
+            before.0.version() + put,
+            "the peer's put landed once, touched: {touched}"
+        );
+        // Each plan reads the operation once, so a second read shows that the touched dispatch planned again.
+        assert_eq!(
+            store.reads(&Key::Operation(operation)),
+            1 + usize::from(touched),
+            "{state:?}, touched: {touched}"
+        );
         assert_eq!(rig.ports.destination().sends(&tracker()), sends);
     }
 }
