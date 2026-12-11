@@ -8,4 +8,5 @@ pub mod machines;
 pub mod port_error;
 pub mod ports;
 pub mod records;
+pub mod trace;
 pub mod verbs;
