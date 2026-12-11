@@ -1288,7 +1288,8 @@ fn assert_open_store_modes(dir: &Path) {
 fn the_modes_hold_under_a_umask_that_clears_owner_bits_and_under_none() {
     if let Some(parent) = std::env::var_os(UMASK_CHILD) {
         let parent = PathBuf::from(parent);
-        File::create(parent.join("control")).expect("create the control file with no mode request");
+        File::create_new(parent.join("control"))
+            .expect("create the control file with no mode request");
         let store = SqliteStore::create(&parent.join("store"), clock()).expect("create");
         store.now().expect("read the clock");
         assert_open_store_modes(&parent.join("store"));
