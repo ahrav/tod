@@ -439,14 +439,16 @@ mod acceptance {
     }
 
     mod children {
+        use std::ffi::OsString;
         use std::fs;
         use std::os::unix::fs::symlink;
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
 
-        use tod_store_sqlite::FILE_NAME;
+        use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
-        use crate::harness::{Child, owner_dir, owner_file, seed};
+        use crate::harness::{Child, fixed, owner_dir, seed};
         use crate::scratch::Scratch;
+        use crate::steps::files;
 
         /// Both kinds of child, the step child and the commit child, are started with three case directories that commentlint: allow(JUDGE)
         /// resolve outside the scratch root: a directory beside the root, a link beneath the root to that directory, commentlint: allow(JUDGE)
@@ -489,60 +491,65 @@ mod acceptance {
             outside.remove();
         }
 
+        /// A closed store that `SqliteStore::create` makes in `outside`, a directory beside the case directory, and
+        /// its files' names and bytes.
+        fn outside_store(outside: &mut Scratch) -> (PathBuf, Vec<(OsString, Vec<u8>)>) {
+            let store = outside.store("store");
+            drop(SqliteStore::create(&store, fixed(1)).expect("create the outside store"));
+            let before = files(&store);
+            (store, before)
+        }
+
         /// The step child is started with an ordinary case directory under the root whose pass entry `site-1` is a
-        /// link to a directory outside the case directory. The child reports the refusal, ends with the test
-        /// harness's failure status, and the directory the link names stays empty.
+        /// link to a closed store outside the case directory. The child reports the refusal, ends with the test
+        /// harness's failure status, and the outside store keeps its files and their bytes.
         #[test]
         fn refuse_a_link_at_the_pass_entry() {
             let seed = seed();
             let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-            let outside = Scratch::new(root, &format!("pass-entry-target-{seed}"));
+            let mut outside = Scratch::new(root, &format!("pass-entry-target-{seed}"));
+            let (store, before) = outside_store(&mut outside);
             let case = Scratch::new(root, &format!("pass-entry-link-{seed}"));
             let link = case.path().join("site-1");
-            symlink(outside.path(), &link).expect("link the pass entry to a directory outside");
+            symlink(&store, &link).expect("link the pass entry to a store outside");
             let site = "the step child under a link at site-1";
             Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site);
-            let entries = fs::read_dir(outside.path())
-                .expect("read the directory the link names")
-                .count();
-            assert_eq!(entries, 0, "{site} writes no file through the link");
+            assert_eq!(
+                files(&store),
+                before,
+                "{site} leaves the outside store's files and bytes"
+            );
             fs::remove_file(&link).expect("remove the link");
             case.remove();
             outside.remove();
         }
 
         /// The step child is started with an ordinary case directory under the root whose pass directory `site-1`
-        /// is a real directory holding `store.db` as a link to a file outside the case directory. The child reports
-        /// the refusal, ends with the test harness's failure status, the file the link names keeps its bytes, and
-        /// its directory gains no file.
+        /// is a real directory holding `store.db` as a link to the file of a closed store outside the case
+        /// directory. The child reports the refusal, ends with the test harness's failure status, the outside store
+        /// keeps its files and their bytes, and `site-1` holds the link alone.
         #[test]
         fn refuse_a_link_at_the_store_file() {
             let seed = seed();
             let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-            let outside = Scratch::new(root, &format!("store-file-target-{seed}"));
-            let target = outside.path().join("target.db");
-            let bytes = format!("the bytes of a file outside the case directory, seed {seed}");
-            owner_file(&target, bytes.as_bytes());
+            let mut outside = Scratch::new(root, &format!("store-file-target-{seed}"));
+            let (store, before) = outside_store(&mut outside);
             let mut case = Scratch::new(root, &format!("store-file-link-{seed}"));
             let pass = case.made_dir(Scratch::CASE, "site-1");
             let pass = case.dir_path(pass);
             owner_dir(&pass);
             let link = pass.join(FILE_NAME);
-            symlink(&target, &link).expect("link the store file to a file outside");
+            symlink(store.join(FILE_NAME), &link).expect("link the store file to a store outside");
             let site = "the step child under a link at site-1/store.db";
             Child::spawn(crate::steps::TEST, "step 1 1", seed, case.path()).refused(site);
-            let kept = fs::read(&target).expect("read the file the link names");
             assert_eq!(
-                kept,
-                bytes.as_bytes(),
-                "{site} leaves the outside file's bytes"
+                files(&store),
+                before,
+                "{site} leaves the outside store's files and bytes"
             );
-            let entries = fs::read_dir(outside.path())
-                .expect("read the outside file's directory")
-                .count();
-            assert_eq!(entries, 1, "{site} writes no file beside the outside file");
+            let entries = fs::read_dir(&pass).expect("read site-1").count();
+            assert_eq!(entries, 1, "{site} writes no file beside the link");
             fs::remove_file(&link).expect("remove the link");
-            fs::remove_file(&target).expect("remove the outside file");
             case.remove();
             outside.remove();
         }

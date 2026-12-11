@@ -836,7 +836,7 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
     }
 }
 
-fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+pub fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     let mut found: Vec<_> = std::fs::read_dir(dir)
         .expect("list the store")
         .map(|entry| {
