@@ -1,0 +1,331 @@
+//! When the armed allocator refuses a reservation for the prompt, `Manifest::rebuild` returns
+//! `TraceError::PromptTooLarge` if every part reads and the summed length and the whole hash match the stated
+//! ones; part, length and hash refusals take precedence, and the process goes on.
+//! The rebuild asks for exactly the stated length, so a prompt of a size the
+//! allocator grants rebuilds. Each manifest refused as `PromptTooLarge` has a twin, the same manifest
+//! unarmed or less one part and its breakpoint, that rebuilds, so the allocator's refusal is the refusal's one
+//! cause. The allocator is armed per thread, so each test arms only its own allocations.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::{Cell, RefCell};
+
+use tod_core::records::{ContentHash, EvidenceRef};
+use tod_core::trace::{Manifest, TraceError};
+
+/// The largest single allocation the armed allocator grants.
+const CEILING: usize = 1 << 20;
+/// One part's length: two parts stay within the ceiling, sixteen pass it.
+const PART: usize = 1 << 18;
+
+thread_local! {
+    /// Whether the allocator refuses this thread's requests above `CEILING`.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    /// When set, `ROOM` holds this thread's remaining allocation budget in bytes.
+    static ROOM: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct Ceiling;
+
+// SAFETY: each method forwards to `System` with its caller's arguments, or `alloc` returns null, which its
+// contract allows as a refusal.
+unsafe impl GlobalAlloc for Ceiling {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let room = ROOM.try_with(Cell::get).ok().flatten();
+        if ARMED.try_with(Cell::get).unwrap_or(false) && layout.size() > CEILING
+            || room.is_some_and(|room| layout.size() > room)
+        {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller upholds `alloc`'s contract for `layout`.
+        let ptr = unsafe { System.alloc(layout) };
+        if let Some(room) = room
+            && !ptr.is_null()
+        {
+            let _ = ROOM.try_with(|cell| cell.set(Some(room - layout.size())));
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System.alloc` through `alloc` with this `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+        if let Some(room) = ROOM.try_with(Cell::get).ok().flatten() {
+            let _ = ROOM.try_with(|cell| cell.set(Some(room.saturating_add(layout.size()))));
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Ceiling = Ceiling;
+
+/// Runs `rebuild` with the allocator armed.
+fn armed<T>(rebuild: impl FnOnce() -> T) -> T {
+    ARMED.set(true);
+    let out = rebuild();
+    ARMED.set(false);
+    out
+}
+
+/// Runs `rebuild` with an allocation budget of `room` bytes on this thread.
+fn within_room<T>(room: usize, rebuild: impl FnOnce() -> T) -> T {
+    ROOM.set(Some(room));
+    let out = rebuild();
+    ROOM.set(None);
+    out
+}
+
+#[test]
+fn a_prompt_the_allocator_refuses_is_a_refusal_after_every_check() {
+    let part = vec![0xa5_u8; PART];
+    let hash = ContentHash::of(&part);
+    let manifest = |count: usize, stated: usize, prompt_hash| {
+        let stated = u64::try_from(stated).expect("a test length fits u64");
+        let last = u64::try_from(count).expect("a test count fits u64");
+        Manifest::new(
+            vec![EvidenceRef::Blob(hash); count],
+            vec![1, last],
+            stated,
+            prompt_hash,
+        )
+        .expect("rising breakpoints")
+    };
+    let calls = Cell::new(0);
+    let reader = |fails: Option<usize>| {
+        let (part, calls) = (&part, &calls);
+        move |index: usize, _: &EvidenceRef| {
+            calls.set(calls.get() + 1);
+            if Some(index) == fails {
+                Err(TraceError::PartMismatch(index))
+            } else {
+                Ok(part.clone())
+            }
+        }
+    };
+
+    let whole = part.repeat(2);
+    let prompt = armed(|| manifest(2, 2 * PART, ContentHash::of(&whole)).rebuild(reader(None)))
+        .expect("a prompt within the ceiling rebuilds");
+    assert_eq!(prompt.bytes(), &whole[..]);
+    let offsets = [PART, 2 * PART].map(|at| u64::try_from(at).expect("a test offset fits u64"));
+    assert_eq!(prompt.breakpoint_offsets(), &offsets);
+
+    calls.set(0);
+    let sixteen = part.repeat(16);
+    let sixteen_hash = ContentHash::of(&sixteen);
+    let prompt = manifest(16, 16 * PART, sixteen_hash)
+        .rebuild(reader(None))
+        .expect("unarmed, the same sixteen parts rebuild");
+    assert_eq!(
+        prompt.bytes(),
+        &sixteen[..],
+        "no cutoff below the allocator refuses the prompt"
+    );
+    let offsets = [PART, 16 * PART].map(|at| u64::try_from(at).expect("a test offset fits u64"));
+    assert_eq!(prompt.breakpoint_offsets(), &offsets);
+    assert_eq!(calls.get(), 16);
+    drop(prompt);
+
+    calls.set(0);
+    assert_eq!(
+        armed(|| manifest(16, 16 * PART, sixteen_hash).rebuild(reader(None))),
+        Err(TraceError::PromptTooLarge),
+        "a matching length and hash whose bytes cannot be held is refused"
+    );
+    assert_eq!(
+        calls.get(),
+        16,
+        "the rebuild reads every part past the release"
+    );
+
+    let stated = 16 * PART + 1;
+    assert_eq!(
+        armed(|| manifest(16, stated, ContentHash::of(b"")).rebuild(reader(None))),
+        Err(TraceError::LengthMismatch {
+            stated: u64::try_from(stated).expect("a test length fits u64"),
+            actual: u128::try_from(16 * PART).expect("a test length fits u128"),
+        }),
+        "the length refusal outranks it and states the whole sum"
+    );
+
+    calls.set(0);
+    assert_eq!(
+        armed(|| manifest(16, 16 * PART, ContentHash::of(b"")).rebuild(reader(Some(15)))),
+        Err(TraceError::PartMismatch(15)),
+        "a later part's refusal outranks it"
+    );
+    assert_eq!(calls.get(), 16);
+}
+
+/// A stated hash that differs from the parts' is a hash mismatch whether or not the bytes could be held.
+#[test]
+fn a_wrong_hash_is_a_mismatch_when_the_bytes_cannot_be_held() {
+    let part = vec![0x5a_u8; PART];
+    let refs = vec![EvidenceRef::Blob(ContentHash::of(&part)); 16];
+    let stated = u64::try_from(16 * PART).expect("a test length fits u64");
+    let read = |_: usize, _: &EvidenceRef| Ok(part.clone());
+    for (count, held) in [(2, "held"), (16, "released")] {
+        let stated = stated / 16 * u64::try_from(count).expect("a test count fits u64");
+        let manifest = Manifest::new(refs[..count].to_vec(), vec![], stated, ContentHash::of(b""))
+            .expect("no breakpoints");
+        assert_eq!(
+            armed(|| manifest.rebuild(read)),
+            Err(TraceError::PromptHashMismatch),
+            "a wrong hash over bytes the rebuild {held} is a hash mismatch"
+        );
+    }
+}
+
+/// The rebuild reserves the stated length exactly: three parts that fill the ceiling but for one byte rebuild,
+/// where growth that doubles the room would ask past the ceiling at the third part.
+#[test]
+fn a_prompt_of_a_size_the_allocator_grants_rebuilds() {
+    let part = vec![0x3c_u8; CEILING / 3];
+    let whole = part.repeat(3);
+    let manifest = Manifest::new(
+        vec![EvidenceRef::Blob(ContentHash::of(&part)); 3],
+        vec![3],
+        u64::try_from(whole.len()).expect("a test length fits u64"),
+        ContentHash::of(&whole),
+    )
+    .expect("rising breakpoints");
+    let prompt = armed(|| manifest.rebuild(|_: usize, _: &EvidenceRef| Ok(part.clone())))
+        .expect("a prompt of a size the allocator grants rebuilds");
+    assert_eq!(prompt.bytes(), &whole[..]);
+    assert_eq!(
+        prompt.breakpoint_offsets(),
+        &[u64::try_from(whole.len()).expect("a test offset fits u64")]
+    );
+}
+
+/// The rebuild keeps the reader's buffer of the first part that holds bytes as the prompt's own and reserves
+/// only the rest, so a prompt that one part fills rebuilds with room for one copy of it and not two, behind
+/// empty parts as well.
+#[test]
+fn a_prompt_one_part_fills_rebuilds_in_room_for_one_copy() {
+    let part = vec![0xc3_u8; PART];
+    let hash = ContentHash::of(&part);
+    let stated = u64::try_from(PART).expect("a test length fits u64");
+    let empty = EvidenceRef::Blob(ContentHash::of(b""));
+    for (parts, breakpoints, offsets) in [
+        (vec![EvidenceRef::Blob(hash)], vec![1], vec![stated]),
+        (
+            vec![empty, EvidenceRef::Blob(hash)],
+            vec![1, 2],
+            vec![0, stated],
+        ),
+    ] {
+        let last = parts.len() - 1;
+        let manifest = Manifest::new(parts, breakpoints, stated, hash).expect("rising breakpoints");
+        let read = |index: usize, _: &EvidenceRef| {
+            Ok(if index == last {
+                part.clone()
+            } else {
+                Vec::new()
+            })
+        };
+        let prompt = within_room(PART + PART / 2, || manifest.rebuild(read))
+            .expect("a prompt one part fills rebuilds in room for one copy");
+        assert_eq!(prompt.bytes(), &part[..]);
+        assert_eq!(prompt.breakpoint_offsets(), &offsets[..]);
+    }
+}
+
+/// The offsets' reservation alone can refuse: empty parts with a breakpoint after each need more room for their
+/// offsets than the armed allocator grants, while the prompt's bytes need none. The same
+/// manifest less one part and its breakpoint rebuilds.
+#[test]
+fn a_prompt_whose_offsets_cannot_be_held_is_a_refusal_after_every_read() {
+    let empty = ContentHash::of(b"");
+    let fits = CEILING / std::mem::size_of::<u64>();
+    for (count, refused) in [(fits, false), (fits + 1, true)] {
+        let last = u64::try_from(count).expect("a test count fits u64");
+        // Built before arming: the manifest's own lists pass the ceiling.
+        let manifest = Manifest::new(
+            vec![EvidenceRef::Blob(empty); count],
+            (1..=last).collect(),
+            0,
+            empty,
+        )
+        .expect("rising breakpoints");
+        let reads = Cell::new(0_usize);
+        let rebuilt = armed(|| {
+            manifest.rebuild(|_: usize, _: &EvidenceRef| {
+                reads.set(reads.get() + 1);
+                Ok(Vec::new())
+            })
+        });
+        assert_eq!(reads.get(), count, "the rebuild reads every part");
+        if refused {
+            assert_eq!(
+                rebuilt,
+                Err(TraceError::PromptTooLarge),
+                "offsets past the ceiling are refused"
+            );
+        } else {
+            let prompt = rebuilt.expect("offsets within the ceiling rebuild");
+            assert!(prompt.bytes().is_empty());
+            assert_eq!(prompt.breakpoint_offsets(), &vec![0; count][..]);
+        }
+    }
+}
+
+/// After the release the rebuild reads each part by its own index and reference, in order, and a part's error
+/// after the release and before the last part ends the reads at that part.
+#[test]
+fn reads_after_the_release_follow_the_manifest_and_stop_at_a_part_error() {
+    let parts: Vec<Vec<u8>> = (0..16_u8).map(|byte| vec![byte; PART]).collect();
+    let refs: Vec<EvidenceRef> = parts
+        .iter()
+        .map(|part| EvidenceRef::Blob(ContentHash::of(part)))
+        .collect();
+    let whole = parts.concat();
+    let stated = u64::try_from(whole.len()).expect("a test length fits u64");
+    let manifest = Manifest::new(refs.clone(), vec![16], stated, ContentHash::of(&whole))
+        .expect("rising breakpoints");
+    let expected: Vec<(usize, EvidenceRef)> = refs.iter().copied().enumerate().collect();
+    let reads = RefCell::new(Vec::with_capacity(16));
+    // The reader finds a part's bytes by the reference it is given, so a wrong reference reads wrong bytes.
+    let reader = |fails: Option<usize>| {
+        let (parts, refs, reads) = (&parts, &refs, &reads);
+        move |index: usize, part: &EvidenceRef| {
+            reads.borrow_mut().push((index, *part));
+            if Some(index) == fails {
+                return Err(TraceError::PartMismatch(index));
+            }
+            let at = refs.iter().position(|named| named == part);
+            Ok(parts[at.expect("a reference of the manifest")].clone())
+        }
+    };
+
+    let prompt = manifest
+        .rebuild(reader(None))
+        .expect("unarmed, the sixteen parts rebuild");
+    assert_eq!(prompt.bytes(), &whole[..]);
+    assert_eq!(prompt.breakpoint_offsets(), &[stated]);
+    assert_eq!(*reads.borrow(), expected);
+    drop(prompt);
+
+    // Armed, the first part's reservation of the rest fails, so the release comes before the second read.
+    reads.borrow_mut().clear();
+    assert_eq!(
+        armed(|| manifest.rebuild(reader(None))),
+        Err(TraceError::PromptTooLarge)
+    );
+    assert_eq!(
+        *reads.borrow(),
+        expected,
+        "each read past the release has its own index and reference"
+    );
+
+    reads.borrow_mut().clear();
+    assert_eq!(
+        armed(|| manifest.rebuild(reader(Some(7)))),
+        Err(TraceError::PartMismatch(7)),
+        "a part's error after the release is the refusal"
+    );
+    assert_eq!(
+        *reads.borrow(),
+        expected[..8],
+        "the reads end at the part that refused"
+    );
+}

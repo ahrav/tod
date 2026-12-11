@@ -115,9 +115,28 @@ fn whole<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FormError> {
     }
 }
 
-/// A `postcard` output that holds at most `MAX_BODY_LEN` bytes and fails at the first byte past the bound.
-#[derive(Default)]
-struct Bounded(Vec<u8>);
+/// A `postcard` output that holds at most `limit` bytes and fails at the first byte past the bound: a record body
+/// is bounded by `MAX_BODY_LEN` and a trace manifest by its own bound.
+pub(crate) struct Bounded {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Bounded {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+
+/// The default output is a record body's, bounded by `MAX_BODY_LEN`.
+impl Default for Bounded {
+    fn default() -> Self {
+        Self::new(MAX_BODY_LEN)
+    }
+}
 
 fn extended_len(len: usize, additional: usize) -> postcard::Result<usize> {
     if additional > MAX_BODY_LEN - len {
@@ -128,27 +147,29 @@ fn extended_len(len: usize, additional: usize) -> postcard::Result<usize> {
 }
 
 impl Flavor for Bounded {
-    type Output = Self;
+    type Output = Vec<u8>;
 
     fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
         self.try_extend(&[byte])
     }
 
-    /// The output grows by doubling, as a `Vec` does, with each request capped at `MAX_BODY_LEN`, so the buffer
-    /// it asks for never passes the bound.
+    /// The output grows by doubling, as a `Vec` does, with each request capped at `limit`, so the buffer it asks
+    /// for never passes the bound.
     fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
-        let len = self.0.len();
-        let end = extended_len(len, bytes.len())?;
-        if bytes.len() > self.0.capacity() - len {
-            let wanted = end.max(2 * self.0.capacity()).max(64);
-            self.0.reserve_exact(wanted.min(MAX_BODY_LEN) - len);
+        let len = self.bytes.len();
+        if bytes.len() > self.limit - len {
+            return Err(postcard::Error::SerializeBufferFull);
         }
-        self.0.extend_from_slice(bytes);
+        if bytes.len() > self.bytes.capacity() - len {
+            let wanted = (len + bytes.len()).max(2 * self.bytes.capacity()).max(64);
+            self.bytes.reserve_exact(wanted.min(self.limit) - len);
+        }
+        self.bytes.extend_from_slice(bytes);
         Ok(())
     }
 
-    fn finalize(self) -> postcard::Result<Self> {
-        Ok(self)
+    fn finalize(self) -> postcard::Result<Vec<u8>> {
+        Ok(self.bytes)
     }
 }
 
@@ -173,11 +194,11 @@ impl Flavor for BoundedSize {
     }
 }
 
-fn body<T: Serialize, F: Flavor<Output = F> + Default>(
+fn body<T: Serialize, F: Flavor + Default>(
     kind: RecordKind,
     version: SchemaVersion,
     record: &T,
-) -> Result<F, FormError> {
+) -> Result<F::Output, FormError> {
     if version != SchemaVersion::INITIAL {
         return Err(FormError::NotCurrent {
             kind,
@@ -196,7 +217,7 @@ fn body<T: Serialize, F: Flavor<Output = F> + Default>(
 /// `schema_version` is not `SchemaVersion::INITIAL` has no body and gives `NotCurrent`, and a record whose body
 /// would be longer than `MAX_BODY_LEN` gives `TooLarge`.
 pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
-    serialize_body::<Bounded>(record).map(|body| body.0)
+    serialize_body::<Bounded>(record)
 }
 
 impl Record {
@@ -205,19 +226,19 @@ impl Record {
     }
 }
 
-fn serialize_body<F: Flavor<Output = F> + Default>(record: &Record) -> Result<F, FormError> {
+fn serialize_body<F: Flavor + Default>(record: &Record) -> Result<F::Output, FormError> {
     match record {
-        Record::Scope(r) => body(RecordKind::Scope, r.schema_version, r),
-        Record::Event(r) => body(RecordKind::Event, r.schema_version, r),
-        Record::Task(r) => body(RecordKind::Task, r.schema_version, r),
-        Record::Wait(r) => body(RecordKind::Wait, r.schema_version, r),
-        Record::Operation(r) => body(RecordKind::Operation, r.schema_version, r),
-        Record::TraceEntry(r) => body(RecordKind::TraceEntry, r.schema_version, r),
-        Record::Subject(r) => body(RecordKind::Subject, r.schema_version, r),
-        Record::Link(r) => body(RecordKind::Link, r.schema_version, r),
-        Record::Claim(r) => body(RecordKind::Claim, r.schema_version, r),
-        Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r),
-        Record::Note(r) => body(RecordKind::Note, r.schema_version, r),
+        Record::Scope(r) => body::<_, F>(RecordKind::Scope, r.schema_version, r),
+        Record::Event(r) => body::<_, F>(RecordKind::Event, r.schema_version, r),
+        Record::Task(r) => body::<_, F>(RecordKind::Task, r.schema_version, r),
+        Record::Wait(r) => body::<_, F>(RecordKind::Wait, r.schema_version, r),
+        Record::Operation(r) => body::<_, F>(RecordKind::Operation, r.schema_version, r),
+        Record::TraceEntry(r) => body::<_, F>(RecordKind::TraceEntry, r.schema_version, r),
+        Record::Subject(r) => body::<_, F>(RecordKind::Subject, r.schema_version, r),
+        Record::Link(r) => body::<_, F>(RecordKind::Link, r.schema_version, r),
+        Record::Claim(r) => body::<_, F>(RecordKind::Claim, r.schema_version, r),
+        Record::SourceCursor(r) => body::<_, F>(RecordKind::SourceCursor, r.schema_version, r),
+        Record::Note(r) => body::<_, F>(RecordKind::Note, r.schema_version, r),
     }
 }
 

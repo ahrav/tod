@@ -257,7 +257,9 @@ returns the detail as kept, unescaped. The escaping covers `Display` alone and c
 
 `crates/tod-core/src/lib.rs` carries `#![forbid(unsafe_code)]`. The core holds pure value types and functions,
 so no part of it needs `unsafe`, and the attribute keeps it that way. It covers the code compiled as part of
-`tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks. `tod-kernel`, the other
+`tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks, and the integration test
+`crates/tod-core/tests/rebuild_reservation.rs`, a crate of its own, holds a test allocator with `unsafe` code,
+recorded in the trace entry's "The reservation test binary holds unsafe code of its own". `tod-kernel`, the other
 crate of the core layer, takes the same attribute with its first code.
 
 ### The nine records keep one plain form, frozen at the seal
@@ -1124,7 +1126,334 @@ commits, changes under review and reviews; of build, seed, invariant and artifac
 A provisional port joins the wiring when a verb first calls it. This entry names all nineteen, so the ticket that
 adds the thirteen adds their files and cases and no entry.
 
+### The wiring is three types
+
+The wiring stands in `crates/tod-core/src/ports/wiring.rs`, named as `tod_core::ports::wiring`, and the kernel's
+handle in `tod-kernel`; `ports/mod.rs` gains the line `pub mod wiring;` in its alphabetical place and stays a list
+of modules, so the wiring is named by its path and no port file changes.
+
+- `Ports` is a plain struct with one public `Arc<dyn Trait>` field for each of the six called ports, named by the
+  port key (`record_store`, `blob_store`, `clock`, `entropy`, `intake`, `destination`). It derives `Clone` and is
+  not `#[non_exhaustive]`, so a crate outside the core, such as the simulation rig, builds a `Ports` value from
+  six trait objects of its own, each wrapping an adapter. A provisional port takes a field when a verb first
+  calls it.
+- `InMemoryPorts::new(seed)` builds the six in-memory adapters of a first worker over one fresh store: a
+  store, a blob store, an intake and a destination that its workers share, and the worker's own clock, reading
+  0, and the entropy stream of `seed`. `worker()` builds a further worker over the same rows, store clock, blob
+  store, intake and destination, with a further store handle (`InMemoryRecordStore::worker`, so its own commit
+  counter and kill control), a clock of its own reading 0 and an entropy stream of its own. `ports()` hands out
+  the worker's `Ports`, and `record_store()`, `clock()`, `intake()` and `destination()` give the concrete
+  adapters with their controls. The store clock moves by the store's `advance` and `set`, each worker's clock by
+  its own, so a test moves the store's clock apart from every worker's clock.
+- `Kernel { ports, worker }`, built by `Kernel::new(ports, worker)`, holds the ports of one worker and its
+  `WorkerId` and nothing else, so a handle has no place to keep a grant, a lease or a cursor between calls: each
+  verb reads authority from the store inside the call (I4, I6). Each worker has its own store handle, clock and
+  entropy stream; the record rows, the store clock, the blob store, the intake and the destination, with their
+  fault controls, are shared across the family.
+
+A worker's entropy stream is a function of the seed and the ordinal of its `worker()` call: the `n`-th call on
+any value built from one `new` (the first worker is ordinal 0) seeds SplitMix64 with `seed + n * S` modulo
+2^64, where `S` is SplitMix64's increment `g` times 2^32. The `j`-th state of stream `n` is then
+`seed + g * (n * 2^32 + j)`; `g` is odd, so multiplying by it is a bijection modulo 2^64, and two streams never
+share an output state while each takes at most 2^32 steps (2^31 draws) and the ordinal stays below 2^32, that
+is while fewer than 2^32 calls of `worker()` have been made on the family, dropped workers counted. Both bounds
+are checked, each with checked arithmetic on a count held beside the state it guards. A worker's stream counts
+its draws beside its SplitMix64 state, and the draw past the 2^31-th panics with a message that names the bound,
+since it would repeat the next worker's first draw. The family's shared ordinal counter refuses to pass
+2^32 - 1, and the 2^32-th call of `worker()` panics with a message that names the bound, since ordinal 2^32
+would reuse the family's seed. These are in-memory fixtures for tests and the simulation, and neither
+`Entropy::next_u128` nor `worker()` has an error to return, so each bound stops the caller at the call that
+passes it. SplitMix64's output is a bijection of its state, and a minted id keeps the low 80 bits of a draw,
+the draw's second output whole among them, so two workers that mint in one millisecond mint different ids, for
+certain. The wiring names the increment as `SPLIT_MIX_INCREMENT`, a copy of the one `InMemoryEntropy` adds, and a
+unit test ties the two: a seed two increments ahead gives the second draw of the first seed. A second test pins
+the seed formula with the stride written out, for seeds 7 and `u64::MAX`, a worker's worker among them. The
+ordinals are counted on the shared family, so one seed and one order of `worker()` calls give every worker the
+same stream of draws; the same ids also need the same clock reading at each mint and the same order of draws,
+so a driver that replays ids makes its `worker()` calls from one thread in one order.
+
 ## Kernel verbs
+
+### Fifteen verbs on one handle, split between the run and the host
+
+`Kernel`, in `crates/tod-kernel/src/lib.rs`, has the fifteen verbs of decision 8 of the specification as methods,
+each returning `Result<T, KernelError>`, in six directory modules, each a `mod.rs`, because the measures select
+changes by these directory names:
+
+| Module | Verb | Takes | Returns |
+|---|---|---|---|
+| `intake/` | `intake` | `&SourceId`, `max: usize` | `IntakeOutcome` |
+| `intake/` | `intake_health` | `&SourceId` | `IntakeHealth` |
+| `router/` | `bind` | `EventId` | `Option<TaskId>` |
+| `leases/` | `claim` | `TaskId` | `Lease` |
+| `tasks/` | `commit_step` | `&Lease`, `Step` | `()` |
+| `tasks/` | `register_wait` | `&Lease`, `WaitRequest` | `WaitState` |
+| `tasks/` | `settle_wait` | `CorrelationId`, `Settlement` | `SettleOutcome` |
+| `tasks/` | `cancel_task` | `TaskId` | `()` |
+| `tasks/` | `run_tool` | `&Lease`, `ToolRequest` | `CorrelationId` |
+| `ledger/` | `request_effect` | `&Lease`, `EffectRequest` | `OperationId` |
+| `ledger/` | `dispatch` | `&Lease`, `OperationId` | `OperationState` |
+| `ledger/` | `record_receipt` | `OperationId`, `Receipt` | `OperationState` |
+| `ledger/` | `reconcile` | `OperationId` | `OperationState` |
+| `ledger/` | `ask_person` | `&Lease`, `Question` | `CorrelationId` |
+| `gate/` | `read` | actor `TaskId`, `&Key` | `Record` |
+
+The run-side verbs, the ones a model session's run calls, are `read`, `commit_step`, `run_tool`,
+`request_effect`, `register_wait` and `ask_person`; the other nine are the host's, which the host calls on an
+event, a deadline or a receipt. The run-side verbs other than `read` take the lease, and every commit they make
+carries its token. Of the host's verbs only `dispatch` takes a lease: it refuses a cancelled task first, then
+fences its dispatch mark, so a stale token returns `LeaseLost` before any destination call. The other eight take
+none, so a receipt, a reconcile, a settlement, intake, `bind`, a claim and a cancel land whoever holds the task. A verb takes a lease by reference and a request by value, and a kernel
+handle keeps nothing between calls. `read` returns the record without its store version, because the gate
+admits a record and the version is the store's concern.
+
+At M0 every body returns `KernelError::NotBuilt` and writes nothing. One unit test of `tod-kernel` calls
+`run_tool` and `ask_person`, which stay `NotBuilt` through the reference kernel, on fresh in-memory ports and
+finds the store empty with no commit counted (A6); a second calls the other thirteen, with one arrival pushed
+first, and finds the store empty, no commit counted, no send, the source unacknowledged and the arrival still
+readable. The reference kernel edits or retires the second as its bodies land. The bodies read neither field of
+`Kernel` nor any parameter, so the struct carries `#[expect(dead_code)]` and each module's `impl` block
+`#[expect(unused_variables)]`, each with its reason; `run_tool` and `ask_person` stand in `impl` blocks of their
+own, so the expectation of each other block lapses once the reference kernel's bodies read its parameters. An
+`expect` warns once its lint no longer fires, so the reference kernel removes each one as it lapses.
+`tod-kernel` depends on `tod-core` alone, and no file under `crates/tod-core/src/` names `tod_kernel` (C2).
+
+### A model request is a trace entry whose payload is a manifest blob
+
+Decision 8 of the package 1 specification. A model request is a `TraceEntry` of kind `request` whose
+`payload_ref` is `PayloadRef::Stored` with the hash of a manifest blob in the entry's compartment. No record field
+changes: the nine sealed records already hold what a request needs (the task, the run, the kind label, the
+versions, the payload reference, the cost and the place), and a manifest is a payload like any other. The core
+names no provider. `crates/tod-core/src/trace.rs` holds the manifest, `TraceContext` (the values every entry
+takes from its caller, with a constructor that leaves both versions unset), `TracePayload` (bytes or a pointer),
+`Prompt`, `TraceError` and `TraceLabel` with the three labels this unit names, `request`, `output` and
+`checkpoint`. Breakpoints are counts of parts; the adapter that speaks to a provider maps a count to that
+provider's own marker.
+
+- **The manifest's fields**, in this order: `parts`, the `EvidenceRef` of each part of the whole prompt in order;
+  `breakpoints`, each a count of parts after which a cached prefix ends, strictly rising from at least 1 to at
+  most the count of parts; `total_len`, the prompt's length in bytes; `prompt_hash`, the BLAKE3 hash of the whole
+  prompt. Its bytes are the varint of its own format number, `MANIFEST_FORMAT` (1), then the `postcard` encoding of
+  the four fields. The format number is the manifest's own, apart from the records' form level: a later format
+  reads every earlier one, and a format above the binary's is refused as `ManifestError::NewerFormat`, carried by
+  the malformed-manifest refusal. The number covers the bytes and the accepted values of the four fields and of
+  the types they embed (`EvidenceRef`, the minted ids, `ContentHash`): a change to any of them raises it in the
+  same commit, and the reader keeps a decoder for each earlier format, which it selects by the format number. A
+  format of 0, bytes with no readable format number, a cut or trailing byte and a field that breaks the wire format
+  are `Malformed`; a well-formed body then goes through the constructor, whose `BreakpointsNotRising` and
+  `BreakpointPastParts` a decode returns unchanged.
+- **The manifest's size.** With at most four breakpoints, `Manifest::to_bytes` writes at most 160 bytes plus 34
+  for each part: an event or trace part is 17 bytes and a blob part 33. That is a property of the writer:
+  `from_bytes` also reads longer, non-canonical varints of the same fields, each list's count as `postcard` reads a
+  `usize`, so up to ten bytes on the 64-bit targets the workspace builds. Both stop at `MAX_MANIFEST_LEN`, 1 MiB
+  with the format number, room for about 30,000 parts and the figure of a record body's `MAX_BODY_LEN`: `to_bytes` and so
+  `record_model_request` refuse a longer manifest before any read or write, the writer stopping at the first byte
+  past the bound through the record codec's bounded output, and `from_bytes` refuses longer bytes after the format
+  checks and before it decodes a field, as `ManifestError::TooLong`. The bound limits the decoder's input bytes,
+  and so the members one decode builds, at most one per input byte: an estimate of the heap that takes is 8 MiB
+  for a list of one-byte breakpoints and 2 MiB for a list of event parts, and the code enforces no heap ceiling.
+  It bounds neither the blob read before the decode nor the rebuilt prompt. It never falls, so every manifest
+  written under it stays readable. A raise changes the manifests a format accepts, so it raises `MANIFEST_FORMAT`
+  in the same commit, and a reader of the earlier format refuses the new manifests as `NewerFormat` before it
+  weighs their length.
+- **A session's cost.** Recording reads, and the manifests list, the sum of each request's part count. Where each
+  request lists a retained prefix that grows by a bounded number of parts a turn, that sum grows with the square
+  of the session's requests, within the manifest's bound; a request over a window of fixed size costs the same
+  each turn, and equal manifests are one blob. A manifest that names an earlier one as its prefix is the later
+  remedy, and a measured session on the on-disk adapters is what would bring it in.
+- **What `record_model_request` takes.** A `TraceContext` and a `Manifest` built by `Manifest::new`, so
+  breakpoints that do not rise or pass the parts are refused as `ManifestError` before the method runs, and the
+  method checks the content: the length against the parts at recording, the whole hash at each rebuild. The
+  manifest's counts and `total_len` are `u64` under "The rules that keep stored bytes stable"; a part's index in
+  `TraceError` is `usize`, since an error value is never stored.
+- **The prompt is its parts' bytes in order.** A part's bytes are the payload of what its reference names: an
+  event's `payload_hash` blob, a trace entry's `payload_ref` blob (for a request entry, its manifest bytes), or
+  the blob itself. Bytes between parts, such as role markers or separators, are blob parts. Recording a model
+  request writes its manifest and no concatenated prompt, and a rebuild writes nothing. The same bytes can still
+  stand in a store as a part, or as an unrelated payload that `record_trace` was given; a prompt of one non-empty
+  part is that part's blob.
+- **A trace entry is written once.** `record_trace` commits the entry under `Expect::Absent` and no method
+  changes it later.
+- **Recording is a host-side write with no fence**, blob first and record second: `record_trace` puts the bytes in
+  the blob store of the entry's compartment, or keeps a pointer as `PayloadRef::Fetchable` with its locator and
+  hash as given, then mints the id from the `Clock` and `Entropy` ports, takes `created_at` from
+  `RecordStore::now` and commits the entry. A kill between the two leaves an unreferenced blob, never an entry
+  that names a missing blob. `record_trace` reads no task record: the caller is the host, which knows the task's
+  scope and compartment and supplies them together. An id that cannot be minted is `TraceError::IdUnavailable`. A
+  refused commit is `TraceError::Port`: `Conflict`, `Fenced` and `Invalid` leave every record unchanged and are a
+  `PortError` of kind `Refused` whose detail names the result; `Unavailable`, and any result the record store adds
+  later, is kind `OutcomeUnknown`, since the store documents it as possibly a lost answer to a commit that
+  applied, and `PortErrorKind::Unavailable` promises a call that took no effect. That mapping replaces the
+  ticket's `Unavailable` by the lead's ruling on the decision panel's `ask:trace-commit-kind`. Every other port
+  failure (a read, the blob put, the store clock) is `TraceError::Port` with the adapter's error unchanged, so an
+  `OutcomeUnknown` from a recording method can come from a failed read or put that submitted no entry; the kind
+  alone does not say that a commit was tried.
+- **What recording checks.** `record_model_request` encodes the manifest within its bound and reads every part
+  before it writes anything: the part's record exists in the entry's compartment, its blob is there and its bytes
+  equal their hash; a part that names a pointer entry is refused; the parts' summed length must equal
+  `total_len`, summed so that no overflow can make it equal. Then it records the manifest's bytes with the label
+  `request`. It trusts the stated `prompt_hash`, which every rebuild proves, so a wrong hash is recorded and its
+  rebuild is refused. A request refused by these checks puts no blob and commits no record. A request refused
+  after them (an id that cannot be minted, the store's clock, the commit) can leave its manifest blob, as
+  `record_trace` can leave its payload, and a commit refused as `OutcomeUnknown` may have applied its entry.
+- **A rebuild reads one compartment.** `rebuild_prompt` reads, in order: the trace entry (absent is
+  `UnknownTrace`; another kind or a pointer payload is `NotARequest`); the manifest blob in the entry's compartment
+  (absent is `MissingManifest`; bytes unequal to their hash, longer than the bound or that do not decode are
+  `MalformedManifest`); each part in order, its record (absent is `MissingPart`, a record of another compartment
+  `ForeignPart`, a pointer entry `PointerPart`) and then its blob (absent is `MissingPart`, unequal to its hash
+  `PartMismatch`), each with the part's index from 0 in the whole prompt; last the length and the whole hash
+  (`LengthMismatch`, `PromptHashMismatch`). Past `total_len` it reads and sums the remaining parts, so a later
+  part's refusal still comes first and the length refusal states the whole sum, and it holds no more of their
+  bytes. It hashes each part as it joins them within `total_len`, so the whole hash is judged whether or not the
+  bytes are held. Before the first read it reserves room for the offsets, fallibly. It keeps the reader's buffer of
+  the first nonempty part as the prompt's and then reserves room beside it for exactly the rest of `total_len`,
+  fallibly, so no request for the prompt's bytes comes before that part's read and a prompt that one part fills
+  needs one copy of it, not two; an append within that room grows nothing, so a prompt of a size the allocator
+  grants is never refused by a doubling of the room past it. The reader's own copy of each part stays
+  infallible. A reservation that fails releases the bytes in the same way, and a
+  rebuild whose parts, length and whole hash all pass then refuses as `TraceError::PromptTooLarge`, an appended
+  variant; a wrong hash is `PromptHashMismatch` whether or not the bytes could be held. Recording holds one part
+  at a time and applies no such limit, so a small manifest that repeats a large blob records and its rebuild can
+  be refused so; the refusal replaces an abort of the process and detects only a failed reservation. The
+  rebuild refuses a failed reservation where it asks for one, and it promises no such refusal for any other
+  allocation, the reader's copy of a part among them, which can still abort the process. The bound on a
+  prompt's bytes, and with it that promise, belongs to the runner's package. No bound on
+  a prompt's bytes stands in this increment: the bound is set from the runner's measurements of real requests,
+  in the runner's package, and decision 8 of the specification stays as published until then. The rebuild
+  returns the bytes and the byte offset of each breakpoint only when every check passed. Recording and
+  rebuilding share one read of a part, so both see only the entry's compartment. The checks prove the references
+  consistent inside that compartment and authorize no reader: the host decides who reads a prompt, and the
+  gate's read check in front of a rebuild is a later unit's.
+- **The reservation test binary holds unsafe code of its own.** `crates/tod-core/tests/rebuild_reservation.rs`
+  installs a global allocator, an `unsafe impl GlobalAlloc` that forwards to the system allocator and returns
+  null, the refusal its contract allows, for a request above a ceiling while a test arms it, or past a per-thread
+  byte budget. An integration test compiles as a crate of its own, so it stands outside the library's
+  `#![forbid(unsafe_code)]`, which still covers every line of `tod-core` itself; no other file of the workspace
+  holds `unsafe`. The allocator is how a test makes a reservation fail without exhausting the host's memory. The
+  binary pins the refusal after every part read and the hash's precedence over it; that the offsets' reservation
+  alone refuses; that reads after the release keep each part's index and reference and end at a part's error; the
+  exact reservation; and, under the byte budget, that a prompt one part fills rebuilds in room for one copy of it.
+  Each manifest refused as `PromptTooLarge` has a twin, the same manifest unarmed or less one part and its
+  breakpoint, that rebuilds, so the binary shows the refusal comes from the failed reservation and from no fixed size. It shows no
+  bound on a prompt's bytes, and none stands until the runner's package measures real requests and sets it.
+- **What the checks prove.** `PartMismatch` and `MalformedManifest(NotItsHash)` judge the bytes the blob port
+  returns. A blob adapter that checks a blob's hash itself and refuses the read gives `TraceError::Port` with no
+  part index; matching that refusal to the trace's own refusals belongs to the unit that wires the on-disk
+  adapters. The length and the whole hash prove the prompt's bytes and not the boundaries between its parts, so a
+  breakpoint's offset rests on an event's `payload_hash` and compartment, and a trace entry's `payload_ref` and
+  compartment, staying as they were committed, and a rebuild trusts its own request entry the same way. No kernel
+  verb rewrites them; the record store's contract still lets a versioned put replace a record of any kind, so a
+  rule that makes trace entries, and an event's payload and place, written once at the store is a later port
+  change. `rebuild_prompt`'s rustdoc states the precondition.
+- **`record_trace` writes any kind label.** The host records outputs, checkpoints of its own and other labels
+  through it; a `request` entry written that way skips the recording checks, and its rebuild still checks every
+  part, the length and the whole hash, so no unchecked prompt is returned. `record_model_request` is the one
+  method that checks a request before it is recorded.
+- **A retry after `OutcomeUnknown` reads first.** A host that records again mints a new id, so a retry after a
+  commit that applied leaves a second entry of the same payload and the same cost; each entry is still whole and
+  written once. A caller that retries after `OutcomeUnknown` reads the record store first, and the read settles
+  nothing: the refusal carries no id, so the only read is a scan matched by content; a match names no attempt,
+  since equal entries can legitimately repeat within a run, and a miss does not prove the commit never lands.
+  Whether a trace entry's id should be a function of its content, or held by the caller, so a retry lands on the
+  same key, is left open for a later ticket.
+- **Kernel shape.** The three methods stand in `crates/tod-kernel/src/trace/mod.rs`, beside the fifteen verbs and
+  outside the verb modules. `KernelError` gains one appended variant, `Trace(TraceError)`. The step's checkpoint is
+  no trace method: it is one more put of the fenced step commit.
+- **The acceptance case's dependencies.** The package `tod` gains `tod-core` and `tod-kernel` as
+  dev-dependencies, for `crates/tod/tests/acceptance.rs` alone: the case needs the core's records and manifest
+  and the kernel's three methods. Both are path crates of this workspace, so no external package enters the lock
+  file, and no build of the `tod` binary outside its tests compiles them.
+
+### Six asserted refusals and `NotBuilt`
+
+`KernelError` holds `NotBuilt` and the six variants the sealed invariant file asserts: `Denied(DenialKind)`, with
+`DenialKind::Read` or `Publish`, `LeaseLost`, `LeaseHeld`, `TaskCancelled`, `OutcomeUnknown` and
+`SourceUnreadable`. Each is a unit variant but `Denied`, so the sealed file compares a result with `assert_eq!`
+against the exact variant. Both enums derive `Debug`, `Clone`, `PartialEq` and `Eq` and carry
+`#[non_exhaustive]`, so the reference kernel adds the variants its bodies need for other failures, such as a
+store that is unavailable, as additions. `KernelError` implements `Display` and `std::error::Error`.
+`NotBuilt` satisfies no assertion of the sealed file, which asserts exact refusals, so every case fails by an
+assertion at M0.
+
+Once built, each asserted refusal comes from these verbs, by decision 8 of the specification; the reference
+kernel may add variants of its own:
+
+- `NotBuilt`: every verb at M0; `run_tool` and `ask_person` through the reference kernel.
+- `Denied(Read)`: `read`, for a record whose compartment, or a cited source's, the actor's effective authority
+  lacks, for a chain past `NOTE_CHAIN_DEPTH` and for an input the gate cannot resolve. `Denied(Publish)`:
+  `dispatch`, when the publish set of the task's effective authority lacks the destination.
+- `LeaseLost`: `commit_step`, `register_wait`, `request_effect` and `dispatch`, from the store's `Fenced` result
+  alone.
+- `LeaseHeld`: `claim`, from a read that shows another worker's live lease; a lost claim race is read again.
+- `TaskCancelled`: `dispatch` on a cancelled task, before the fence is consulted.
+- `OutcomeUnknown`: `dispatch` on an operation already `Unknown`, which writes nothing and sends nothing. What
+  the call that first meets an unknown outcome returns is the reference kernel's choice; it stores `Unknown`.
+- `SourceUnreadable`: `intake`, when a read of the source fails; chunks committed earlier in the call stay.
+
+### `bind` returns an optional task id
+
+The table of decision 8 gives `bind` a task id, and the text under it has an event that stays unbound. `bind`
+returns the task the event names; otherwise the task of the registered wait that carries the event's correlation
+id; otherwise, for an event with no correlation id, a new task. An event with a correlation id and no registered
+wait stays `Pending` and starts no task. `Option<TaskId>` states both: `Some` for the task the event is bound to,
+`None` for an event that stays unbound.
+
+### The verbs' types are plain values in `tod_core::verbs`
+
+The request and outcome types stand in `crates/tod-core/src/verbs.rs`, declared in the crate root, since the
+kernel and every later crate build them and the sealed file reads them. Each is a plain struct or enum with
+public fields, as the records are; each struct has `new`, `Lease` included, so the sealed file builds a value
+without a struct literal, and a field added later gets a default that `new` assigns. `new` takes every field in
+field order, except `IntakeHealth::new`, which takes `state`, `position` and `pending` and starts
+`checked_at`, `last_failure` and `oldest_pending_at` empty, as a record's constructor starts an `Option` field,
+so the producer sets those three by name and no two `Option<Timestamp>` arguments stand side by side. The
+constructors are plain functions, not `const fn`, as the records' are, so a later default may be a value that
+only a runtime call builds. All derive `Debug`, `Clone`, `PartialEq` and `Eq`. `HealthState` and `SettleOutcome`
+carry `#[non_exhaustive]`; the others stay exhaustive. The types carry no `schema_version`: `SchemaVersion`
+versions a stored record's form, and these values are call arguments and results that no store holds, as an
+`Arrival` is.
+
+| Type | Fields or variants |
+|---|---|
+| `Lease` | `task: TaskId`, `token: FencingToken`, `expires_at: Timestamp` |
+| `Step` | `handled: Vec<EventId>`, `waits: Vec<WaitRequest>`, `effects: Vec<EffectRequest>`, `then: StepEnd` |
+| `StepEnd` | `Continue`, `Park` (into `Waiting`), `Finish` (as `Done`) |
+| `WaitRequest` | `correlation_id`, `trigger`, `deadline: Timestamp`, `cancel_rule`: the `Wait` fields the run supplies, without `task`, `state` and the common fields |
+| `Settlement` | `Completion(EventId)`, `Timeout` |
+| `SettleOutcome` | `Settled`, `AlreadySettled(WaitState)` with the stored state, never `Open`, `NotRegistered` |
+| `ToolRequest` | `input: Vec<u8>` |
+| `EffectRequest` | `kind: EffectKind`, `destination: DestinationId`, `payload: Vec<u8>` |
+| `Question` | `text: Statement` |
+| `IntakeHealth` | `state: HealthState`, `position`, `checked_at`, `last_failure`, `pending: usize`, `oldest_pending_at` |
+| `HealthState` | `Stale`, `Unreadable`, `Busy`, `Quiet` |
+| `IntakeOutcome` | `stored: Vec<EventId>`, `duplicates: usize`, `position: Position` |
+
+`IntakeHealth` carries the five values of evidence of decision 8: the stored position, the store time of the last
+good check, the last failed read, the count of the source's pending events and the oldest stored `created_at`
+among them. Its state is judged in this order: `Stale` when the store's clock is more than the cursor's
+`stale_after_ms` past the last good check, or past the cursor's `created_at` before any check; else `Unreadable`
+when a failure is stored; else `Busy` with pending events; else `Quiet`. Whether a failed attempt also counts as a
+sign of life, so a long outage reads `Unreadable`, is package 8's to fix. A `WaitRequest`'s `deadline` is a time
+of the store's clock, which judges the timeout; no time of a worker's `Clock` is stored.
+`IntakeOutcome` lists the events one call stored, counts in `duplicates` every delivery the call skipped as a
+repeat of an earlier delivery, in the same chunk or already committed, and gives the position its last commit
+stored. The two counts are `usize`, as `max`, the length of `stored` and the two count bounds are,
+so a case compares them with no conversion. `commit_step` returns `()`, as decision 8's table gives it: the ids of
+the waits and operations a step creates are read through the store, scanned by task. `Settlement` is the second
+input of `settle_wait`, a completion event or the deadline; the timeout is judged by the store's clock, so it
+carries no time. A `ToolRequest` carries the tool call as opaque bytes, as an arrival carries its payload; the
+package that builds `run_tool` and the `Runner` port fixes their encoding. A `Question` carries its text as a
+`Statement`, the core's bounded text of 4,096 bytes; both verbs stay
+`NotBuilt` through the reference kernel, and a later package that builds them adds the fields it needs with
+defaults.
+
+The module also holds two of the four bounds of decision 6, each a public constant the sealed file reads:
+`LEASE_TERM_MS` (30,000, the lease term in milliseconds of the store's clock) and `NOTE_CHAIN_DEPTH` (8, the most
+citations a read follows along any one chain from the note it reads; the read checks every source it reaches and
+denies a read that meets a longer chain). A unit test pins both values. The other two stand with their ports,
+`TRANSACTION_BOUND` in
+the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a count of milliseconds, as
+`SourceCursor.stale_after_ms` is, because every stored time is a `Timestamp` in milliseconds.
 
 ## Invariant tests
 
