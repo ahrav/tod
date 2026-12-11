@@ -3321,7 +3321,8 @@ What the variants showed, and what this entry decides:
   `unknownIfUnestablished` reject a refused answer that leaves a write, a mark that raises no version, a send
   again that saves a version, an outcome that reads its own saved version, and a request that replaces a standing
   row: the new `Intended` row restarts at version 1, so a later first mark can land on the version an earlier
-  mark saved.
+  mark saved. `grantsRise` rejects a cancel that raises no task version, under which a claim read before the
+  cancel still commits its grant.
 - **A ghost write can go missing with every invariant still true.** With the grant's, the mark's admission, the
   stale refusal's or a fenced put's ghost write dropped, the conjunct that reads that history holds on every
   state because it has nothing to read. The witnesses reject the first three (`wRegrant` and `wClaimRace`,
@@ -3345,16 +3346,21 @@ What the variants showed, and what this entry decides:
   each of which leaves a witness unreachable; the loss of `renew`, `park`, `finish` or `reconcile` moves only
   the distinct-state count.
 
-Left as it is, with the reason. These variants pass every check, so the result does not rest on the guard each
-one drops, and each moves the distinct-state count unless noted: the start bound `oneVerb(w)` at `claimRead`; an
-`expire` with no holder or on an expired lease; a `kill` that keeps the worker's flight or its pending read;
-`leased(w)` beside the fence in `renew`, `registerWait` and `mark` (the first two reach the same states, a dead
-holder's put among them); a renewal of a lease that has not expired (the same states); `staleCommit` without its
-negated fence; a `park` with no open wait and a `finish` beside one; `cancelTask` without its edge and
-`cancelWaits` on a task that is not `Cancelled`; and `mark`'s test that the task is not `Cancelled`, which changes
-no state because the cancel's token raise already fences the mark. The text search of the ticket's acceptance
-pins `leased(w)` and `fencePasses(w)` in the seven guards. A run for each of the others would take the model past
-the ticket's bound of 500 lines, which stands at 495, and none of them carries a conjunct or a witness.
+Left as it is, with the reason. Of the 134 variants tried, 45 pass every check and two gave no verdict inside 70 s
+of search, so the result does not rest on the line each one drops. Each moves the distinct-state count unless
+noted: the start bound `oneVerb(w)` dropped at any one of its nine actions (at `mark` the search gave no verdict);
+the `Running` test dropped from `renew`, `registerWait`, `park`, `finish` or `requestEffect`; `leased(w)` dropped
+from a fenced action or from `staleCommit` (for `renew`, `registerWait`, `park`, `finish` and `requestEffect` the
+states are the same, a dead holder's put among them); an `expire` with no holder or on an expired lease; a renewal
+of a lease that has not expired (the same states); `staleCommit` without its negated fence; a `park` with no open
+wait and a `finish` beside one; `cancelTask` without its edge and `cancelWaits` on a task that is not `Cancelled`;
+a `claimRead` with no `canReadClaim` test (no verdict); a `kill` that keeps the worker's flight or its pending
+read; a `finish` that raises no task version; an outcome that keeps the saved version; a start state with its
+expiry flag set (the same states); `renew`, `park`, `finish` or `reconcile` removed from `step`; and eight lines
+that another line implies, which leave the graph as it is, `mark`'s test that the task is not `Cancelled` among
+them, since the cancel's token raise already fences the mark. The text search of the ticket's acceptance pins
+`leased(w)` and `fencePasses(w)` in the seven guards. A run for each of the others would take the model past the
+ticket's bound of 500 lines, which stands at 495, and none of them carries a conjunct or a witness.
 
 The core's three edge functions and the model's agree on every input: a scratch test printed `machines::wait`,
 `machines::operation` and `machines::task` over all 91 pairs of states (16, 25 and 50 with the open-wait flag),
