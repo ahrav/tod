@@ -799,6 +799,30 @@ fn a_renewal_refuses_an_absent_task_and_an_expiry_past_the_clock_range() {
 }
 
 #[test]
+fn a_cancel_refuses_an_absent_root_and_a_live_task_at_the_last_token() {
+    let (rig, store) = Rig::over(NoScan::over);
+    let refused = |want: KernelError, task: TaskId| {
+        let call = || rig.kernel.cancel_task(task);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            want,
+            call,
+        );
+    };
+    let absent = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    refused(KernelError::NotFound(Key::Task(absent)), absent);
+    let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let created = rig.observer().now().unwrap();
+    let compartment = CompartmentId::of(rig.scope);
+    let mut task = Task::new(id, Serves::Goal, rig.scope, compartment, created);
+    task.fencing_token = FencingToken::new(u64::MAX).unwrap();
+    rig.put(Record::Task(task));
+    refused(KernelError::OutOfRange, id);
+}
+
+#[test]
 fn a_token_that_no_claim_granted_is_refused() {
     let rig = Rig::new();
     let event = rig.take_in(arrival("start"));

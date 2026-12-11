@@ -1,15 +1,16 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::record_store::{
-    Expect, Guard, InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore, Versioned,
+    Expect, Guard, InMemoryRecordStore, PageLimit, Record, RecordStore, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CompartmentId, CorrelationId, EffectKind, EventId, EventStatus, FencingToken, GoalVersion, Key,
-    OperationId, OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState, Timestamp,
+    OperationId, OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState, Timestamp, Wait,
     WaitState, WorkerId,
 };
 use tod_core::verbs::{
@@ -184,18 +185,25 @@ struct Tree {
     done: TaskId,
     waits: Vec<(CorrelationId, TaskId)>,
     settled: CorrelationId,
-    bystanders: Vec<Key>,
+    opened: Vec<Wait>,
     rows: Vec<(Task, u64)>,
 }
 
-fn kept(tree: &Tree) -> (Vec<Versioned>, Vec<Versioned>) {
-    let operations = tree.rig.observer().scan(RecordKind::Operation).unwrap();
-    let bystanders = tree
-        .bystanders
+fn kept(tree: &Tree) -> Vec<Versioned> {
+    let live = tree
+        .rows
         .iter()
-        .map(|key| tree.rig.row(key))
-        .collect();
-    (operations, bystanders)
+        .filter(|(task, _)| !matches!(task.state, TaskState::Done | TaskState::Cancelled))
+        .map(|(task, _)| Key::Task(task.id));
+    let opened = tree
+        .opened
+        .iter()
+        .map(|wait| Key::Wait(wait.correlation_id));
+    let writable: BTreeSet<Key> = live.chain(opened).collect();
+    snapshot(tree.rig.observer())
+        .into_iter()
+        .filter(|row| !writable.contains(&row.record().key()))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -352,7 +360,7 @@ fn tree_of(seed: u64) -> Tree {
     assert_eq!(timeout, Ok(SettleOutcome::Settled));
 
     let other = fixture_task(&rig, rig.scope, None);
-    let other_child = fixture_task(&rig, rig.scope, Some(other));
+    fixture_task(&rig, rig.scope, Some(other));
     let lease = holder.kernel.claim(other).unwrap();
     let theirs = rig.correlation();
     assert_eq!(
@@ -368,13 +376,11 @@ fn tree_of(seed: u64) -> Tree {
         other,
         "the bystander's operation"
     );
-    let bystanders = vec![
-        Key::Task(other),
-        Key::Task(other_child),
-        Key::Wait(theirs),
-        Key::Operation(intent),
-        Key::Wait(settled),
-    ];
+    let opened = waits
+        .iter()
+        .filter(|&&(correlation, _)| correlation != settled)
+        .map(|&(correlation, _)| rig.wait(correlation))
+        .collect();
     let rows = nodes.iter().map(|&(id, _)| rig.task(id)).collect();
     Tree {
         rows,
@@ -383,30 +389,23 @@ fn tree_of(seed: u64) -> Tree {
         done,
         waits,
         settled,
-        bystanders,
+        opened,
     }
 }
 
 #[track_caller]
-fn ended(tree: &Tree, before: &(Vec<Versioned>, Vec<Versioned>), run: &str) {
-    for (stored, version) in &tree.rows {
-        let (task, now) = tree.rig.task(stored.id);
-        let id = stored.id;
+fn ended(tree: &Tree, before: &[Versioned], run: &str) {
+    for (stored, _) in &tree.rows {
         if matches!(stored.state, TaskState::Done | TaskState::Cancelled) {
-            assert_eq!(
-                (&task, now),
-                (stored, *version),
-                "{run}: {id:?} keeps its row"
-            );
             continue;
         }
-        let raised = stored.fencing_token.successor();
-        let ended = (task.state, Some(task.fencing_token));
-        assert_eq!(
-            ended,
-            (TaskState::Cancelled, raised),
-            "{run}: {id:?} cancelled once"
-        );
+        let id = stored.id;
+        let want = Task {
+            state: TaskState::Cancelled,
+            fencing_token: stored.fencing_token.successor().unwrap(),
+            ..stored.clone()
+        };
+        assert_eq!(tree.rig.task(id).0, want, "{run}: {id:?} cancelled once");
     }
     let done = tree.rows.iter().find(|(task, _)| task.id == tree.done);
     assert_eq!(
@@ -414,38 +413,50 @@ fn ended(tree: &Tree, before: &(Vec<Versioned>, Vec<Versioned>), run: &str) {
         Some(TaskState::Done),
         "{run}"
     );
-    for &(correlation, owner) in &tree.waits {
-        let want = if correlation == tree.settled {
-            WaitState::TimedOut
-        } else {
-            WaitState::Cancelled
+    for opened in &tree.opened {
+        let want = Wait {
+            state: WaitState::Cancelled,
+            ..opened.clone()
         };
+        let owner = opened.task;
         assert_eq!(
-            tree.rig.wait(correlation).state,
+            tree.rig.wait(opened.correlation_id),
             want,
             "{run}: the wait of {owner:?}"
         );
     }
     assert_eq!(
-        &kept(tree),
+        tree.rig.wait(tree.settled).state,
+        WaitState::TimedOut,
+        "{run}: the settled wait"
+    );
+    assert_eq!(
+        kept(tree),
         before,
-        "{run}: operations, the settled wait and the bystander tree stand"
+        "{run}: every row the cancel may not write stands"
     );
 }
 
 #[track_caller]
 fn prefix(tree: &Tree, run: &str) {
     let state = |id| tree.rig.task(id).0.state;
+    let parent = |id: TaskId| {
+        let row = tree.rows.iter().find(|(task, _)| task.id == id);
+        row.and_then(|(task, _)| task.parent_task)
+    };
     for (stored, _) in &tree.rows {
         let id = stored.id;
         if stored.state == TaskState::Cancelled || state(id) != TaskState::Cancelled {
             continue;
         }
-        if let Some(parent) = stored.parent_task {
+        let mut at = id;
+        while at != tree.root {
+            let Some(up) = parent(at) else { break };
             assert!(
-                matches!(state(parent), TaskState::Cancelled | TaskState::Done),
-                "{run}: {id:?} is cancelled after its parent"
+                matches!(state(up), TaskState::Cancelled | TaskState::Done),
+                "{run}: {id:?} is cancelled after its ancestor {up:?}"
             );
+            at = up;
         }
     }
     for &(correlation, owner) in &tree.waits {
@@ -553,6 +564,9 @@ mod acceptance {
             assert_eq!(rig.kernel.cancel_task(task), Ok(()), "{run}");
             refused(&rival, KernelError::TaskCancelled, &taken);
             refused(&holder, KernelError::TaskCancelled, &lease);
+            let stored = rig.task(task).0.fencing_token;
+            let after = Lease::new(task, stored, at(store_now(&rig)));
+            refused(&holder, KernelError::TaskCancelled, &after);
 
             let parked = fixture_task(&rig, rig.scope, None);
             let stale = holder.kernel.claim(parked).unwrap();
@@ -641,15 +655,15 @@ mod acceptance {
                 "{run}: the claim's row"
             );
 
-            let applied = Arc::new(Mutex::new(Vec::new()));
-            let sink = applied.clone();
+            let recorder = Arc::new(Mutex::new(Vec::new()));
+            let sink = recorder.clone();
             hooked.record_commits(move |transaction| locked(&sink).push(transaction.clone()));
             let watched = fixture_task(&rig, rig.scope, None);
             let watched_lease = renewer.claim(watched).unwrap();
             let (_, read) = rig.task(watched);
-            locked(&applied).clear();
+            locked(&recorder).clear();
             assert!(renewer.renew(&watched_lease).is_ok(), "{run}");
-            let applied = locked(&applied).clone();
+            let applied = locked(&recorder).clone();
             assert_eq!(applied.len(), 1, "{run}: one renewal commit");
             assert_eq!(
                 applied[0].guards(),
@@ -725,6 +739,134 @@ mod acceptance {
                 "{run}: the park ran inside the renewal"
             );
             assert_eq!(rig.task(parking).0.state, TaskState::Waiting, "{run}");
+
+            let stepping = fixture_task(&rig, rig.scope, None);
+            let stepping_lease = renewer.claim(stepping).unwrap();
+            let beside = rig.correlation();
+            let later = store_now(&rig) + 1 + stream.between(0, 1_000);
+            let stepped = Arc::new(Mutex::new(None));
+            let (seen, watch) = (stepped.clone(), rig.worker_store());
+            let peer = Worker::new(&rig, skewed(&mut stream));
+            let same = stepping_lease.clone();
+            hooked.before_commit(move || {
+                let wait = wait_on(beside, later + 100 * LEASE_TERM_MS);
+                let step = Step::new(vec![], vec![wait], vec![], StepEnd::Continue);
+                assert_eq!(peer.kernel.commit_step(&same, step), Ok(()));
+                *locked(&seen) = watch
+                    .get(&Key::Task(stepping))
+                    .unwrap()
+                    .map(|row| row.version());
+                watch.set(at(later));
+            });
+            locked(&recorder).clear();
+            let moved = Lease::new(stepping, stepping_lease.token, at(later + LEASE_TERM_MS));
+            assert_eq!(
+                renewer.renew(&stepping_lease),
+                Ok(moved.clone()),
+                "{run}: the renewal plans again after a step under its lease"
+            );
+            assert_eq!(
+                hooked.ran().before_commit,
+                4,
+                "{run}: the step ran inside the renewal"
+            );
+            let (row, _) = rig.task(stepping);
+            let kept = (row.state, row.lease_expires_at);
+            assert_eq!(kept, (TaskState::Running, Some(moved.expires_at)), "{run}");
+            assert_eq!(
+                rig.wait(beside).state,
+                WaitState::Open,
+                "{run}: the step's wait"
+            );
+            let version = locked(&stepped).expect("the step stored the task");
+            let applied = locked(&recorder).clone();
+            let puts: Vec<Vec<Expect>> = applied
+                .iter()
+                .map(|transaction| transaction.puts().iter().map(|put| put.expect()).collect())
+                .collect();
+            assert_eq!(
+                puts,
+                vec![vec![Expect::Version(version)]],
+                "{run}: one renewal under the step's version"
+            );
+
+            let inverse = fixture_task(&rig, rig.scope, None);
+            let inverse_lease = renewer.claim(inverse).unwrap();
+            let later = store_now(&rig) + 1 + stream.between(0, 1_000);
+            let renewal = Arc::new(Mutex::new(None));
+            let (answer, watch) = (renewal.clone(), rig.worker_store());
+            let peer = Worker::new(&rig, skewed(&mut stream));
+            let same = inverse_lease.clone();
+            hooked.before_commit(move || {
+                watch.set(at(later));
+                *locked(&answer) = Some(peer.kernel.renew(&same));
+            });
+            let parked_wait = rig.correlation();
+            let wait = wait_on(parked_wait, later + 100 * LEASE_TERM_MS);
+            let park = Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+            assert_eq!(renewer.commit_step(&inverse_lease, park), Ok(()), "{run}");
+            assert_eq!(
+                hooked.ran().before_commit,
+                5,
+                "{run}: the renewal ran inside the park"
+            );
+            let renewed = Lease::new(inverse, inverse_lease.token, at(later + LEASE_TERM_MS));
+            let answered = locked(&renewal).clone();
+            assert_eq!(answered, Some(Ok(renewed.clone())), "{run}");
+            let (row, _) = rig.task(inverse);
+            assert_eq!(
+                (row.state, row.fencing_token, row.lease_expires_at),
+                (
+                    TaskState::Waiting,
+                    inverse_lease.token,
+                    Some(renewed.expires_at)
+                ),
+                "{run}: the park keeps the renewed expiry"
+            );
+            let stored = rig.wait(parked_wait);
+            assert_eq!(
+                (stored.task, stored.state),
+                (inverse, WaitState::Open),
+                "{run}"
+            );
+
+            let ahead = FencingToken::INITIAL.successor().unwrap();
+            for (answer, cancels) in [
+                (KernelError::Contended, false),
+                (KernelError::TaskCancelled, true),
+            ] {
+                let probed = fixture_task(&rig, rig.scope, None);
+                let early = Lease::new(probed, ahead, at(store_now(&rig)));
+                let handoff = Handoff::new();
+                let (hand, watch) = (handoff.clone(), rig.worker_store());
+                let peer = Worker::new(&rig, skewed(&mut stream));
+                hooked.before_commit(move || {
+                    if cancels {
+                        assert_eq!(peer.kernel.cancel_task(probed), Ok(()));
+                    } else {
+                        assert_eq!(
+                            peer.kernel.claim(probed).map(|lease| lease.token),
+                            Ok(ahead)
+                        );
+                    }
+                    hand.hand(&watch);
+                });
+                let ran = hooked.ran().before_commit;
+                let call = || renewer.renew(&early);
+                assert_refused_after_hook(
+                    observer,
+                    hooked.records(),
+                    &scripted,
+                    &handoff,
+                    answer,
+                    call,
+                );
+                assert_eq!(
+                    hooked.ran().before_commit,
+                    ran + 1,
+                    "{run}: the peer installed the token inside the probe"
+                );
+            }
         }
 
         const EXPIRED: &str = "acceptance::p3::expired_lease_found_by_store_clock";
@@ -745,10 +887,18 @@ mod acceptance {
 
             let members = 2 + stream.index(10);
             let mut unclaimed: Vec<(Timestamp, TaskId)> = Vec::new();
-            for _ in 0..members {
-                store_at(&rig, store_now(&rig) + stream.between(0, 2));
+            let mut pair = [seeded(&mut stream), seeded(&mut stream)];
+            pair.sort_unstable();
+            for n in 0..members {
+                let step = if n == 1 { 1 } else { stream.between(0, 2) };
+                store_at(&rig, store_now(&rig) + step);
                 let created = rig.observer().now().unwrap();
-                let id = TaskId::mint(rig.at(), seeded(&mut stream)).unwrap();
+                let draw = match n {
+                    0 => pair[1],
+                    1 => pair[0],
+                    _ => seeded(&mut stream),
+                };
+                let id = TaskId::mint(rig.at(), draw).unwrap();
                 let task = Task::new(
                     id,
                     Serves::Goal,
@@ -760,6 +910,10 @@ mod acceptance {
                 unclaimed.push((created, id));
             }
             unclaimed.sort();
+            assert!(
+                unclaimed[0].1 > unclaimed[1].1,
+                "{run}: an older task holds the greater id"
+            );
             let unclaimed: Vec<TaskId> = unclaimed.into_iter().map(|(_, id)| id).collect();
 
             let claimed_at = store_now(&rig) + 1 + stream.between(0, 5);
@@ -993,14 +1147,14 @@ mod acceptance {
                 .settle_wait(second, Settlement::Completion(completion));
             assert_eq!(offered, Ok(SettleOutcome::Settled), "{run}");
             assert_eq!(rig.wait(second).state, WaitState::Completed, "{run}");
-            let ended = |id| (rig.event_status(id), rig.event(id).task);
+            let outcome = |id| (rig.event_status(id), rig.event(id).task);
             assert_eq!(
-                ended(completion),
+                outcome(completion),
                 (EventStatus::Handled, Some(task)),
                 "{run}"
             );
             assert_eq!(
-                ended(near),
+                outcome(near),
                 (EventStatus::Pending, Some(bystander)),
                 "{run}"
             );
@@ -1349,6 +1503,15 @@ mod acceptance {
                 .map(|_| fixture_task(&rig, rig.scope, Some(root)))
                 .collect();
             let racing_lease = holder.kernel.claim(racing).unwrap();
+            let root_lease = holder.kernel.claim(root).unwrap();
+            let (raced, spared) = (rig.correlation(), rig.correlation());
+            let due_at = store_now(&rig) + 1;
+            for (correlation, deadline) in [(raced, due_at), (spared, due_at + 100 * LEASE_TERM_MS)]
+            {
+                let wait = wait_on(correlation, deadline);
+                let registered = holder.kernel.register_wait(&root_lease, wait);
+                assert_eq!(registered, Ok(WaitState::Open), "{run}");
+            }
             let hooked = Hooked::over(rig.worker_store());
             let walker = kernel_of(
                 &rig,
@@ -1363,7 +1526,20 @@ mod acceptance {
                 assert_eq!(finisher.kernel.commit_step(&racing_lease, finish), Ok(()));
                 *locked(&witness) = watch.get(&Key::Task(racing)).unwrap();
             });
-            let late = TaskId::mint(rig.at(), rig.draw()).unwrap();
+            let settled_row = Arc::new(Mutex::new(None));
+            let (kept_row, watch) = (settled_row.clone(), rig.worker_store());
+            let settler = Worker::new(&rig, START);
+            hooked.before_commit(move || {
+                watch.set(at(due_at));
+                let timeout = settler.kernel.settle_wait(raced, Settlement::Timeout);
+                assert_eq!(timeout, Ok(SettleOutcome::Settled));
+                *locked(&kept_row) = watch.get(&Key::Wait(raced)).unwrap();
+            });
+            let late = TaskId::mint(at(START - 1), rig.draw()).unwrap();
+            assert!(
+                wide.iter().all(|&id| late < id),
+                "{run}: the late child sorts inside the first page"
+            );
             let created = rig.observer().now().unwrap();
             let compartment = CompartmentId::of(rig.scope);
             let mut late_task = Task::new(late, Serves::Goal, rig.scope, compartment, created);
@@ -1373,9 +1549,17 @@ mod acceptance {
             let ran = hooked.ran();
             assert_eq!(
                 (ran.after_get, ran.before_commit),
-                (1, 1),
-                "{run}: the finish and the late child landed inside the walk"
+                (1, 2),
+                "{run}: the finish, the late child and the settlement landed inside the walk"
             );
+            let settled = locked(&settled_row).clone();
+            let settled = settled.expect("the settlement stored the wait");
+            assert_eq!(
+                rig.row(&Key::Wait(raced)),
+                settled,
+                "{run}: the settled wait keeps the settlement's row"
+            );
+            assert_eq!(rig.wait(spared).state, WaitState::Cancelled, "{run}");
             let row = locked(&finished).clone();
             let row = row.expect("the finish stored the racing child");
             assert_eq!(

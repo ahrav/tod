@@ -77,7 +77,7 @@ impl Kernel {
             ))
         });
         match renewed {
-            Err(KernelError::LeaseLost) if self.cancelled(lease.task) => {
+            Err(KernelError::LeaseLost | KernelError::Contended) if self.cancelled(lease.task) => {
                 Err(KernelError::TaskCancelled)
             }
             other => other,
@@ -109,7 +109,9 @@ impl Kernel {
             }
             return Ok(held);
         }
-        let fence = Transaction::new().fence(lease.task, lease.token);
+        let fence = Transaction::new()
+            .fence(lease.task, lease.token)
+            .check(Key::Task(lease.task), Expect::Version(held.1));
         match self.ports.record_store.commit(fence) {
             Err(error) => Err(commit_error(error)),
             Ok(()) => Err(KernelError::Contended),

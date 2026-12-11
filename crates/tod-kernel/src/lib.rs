@@ -268,6 +268,7 @@ impl Kernel {
                 .records_with(entry, after.as_ref(), PageLimit::MAX)
                 .map_err(unavailable)?;
             let last = page.len() < PageLimit::MAX.get();
+            rows.reserve(page.len());
             for row in page {
                 let key = row.record().key();
                 advances(after.as_ref(), &key)?;

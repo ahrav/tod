@@ -12,23 +12,21 @@ impl Kernel {
     /// eligibility.
     pub fn next_work(&self, limit: PageLimit) -> Result<Work, KernelError> {
         let now = self.now()?;
-        let claimable = self
-            .due_rows(DueIndex::ClaimableFrom, now, limit)?
-            .into_iter()
-            .map(|row| Ok(unpack::<Task>(row)?.0.id))
-            .collect::<Result<_, KernelError>>()?;
-        let due = self
-            .due_rows(DueIndex::OpenWaitDeadline, now, limit)?
-            .into_iter()
-            .map(|row| {
-                let (wait, _) = unpack::<Wait>(row)?;
-                let offer = match self.completion_of(&wait, Reach::OnePage)? {
-                    Some((event, _)) => Settlement::Completion(event.id),
-                    None => Settlement::Timeout,
-                };
-                Ok(DueWait::new(wait.correlation_id, offer))
-            })
-            .collect::<Result<_, KernelError>>()?;
+        let rows = self.due_rows(DueIndex::ClaimableFrom, now, limit)?;
+        let mut claimable = Vec::with_capacity(rows.len());
+        for row in rows {
+            claimable.push(unpack::<Task>(row)?.0.id);
+        }
+        let rows = self.due_rows(DueIndex::OpenWaitDeadline, now, limit)?;
+        let mut due = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (wait, _) = unpack::<Wait>(row)?;
+            let offer = match self.completion_of(&wait, Reach::OnePage)? {
+                Some((event, _)) => Settlement::Completion(event.id),
+                None => Settlement::Timeout,
+            };
+            due.push(DueWait::new(wait.correlation_id, offer));
+        }
         Ok(Work::new(claimable, due))
     }
 
