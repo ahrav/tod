@@ -6,10 +6,11 @@
 // (the token and its successor, which a grant or a cancel stores; fencePasses is the record store's equality
 // test of a presented token with the stored one). Each action follows one step of a kernel verb of the task,
 // lease and ledger modules of the kernel crate, a read or a commit, or one event of its environment (expire,
-// kill, send); the record store's commit check decides the versions and the fence. The fixed lines come word
-// for word from rows model-i2, model-i3 and model-i6 of the enrollment's statement ledger and its statement
-// sheets; the actions, the start state, the step and the witnesses are written around them, and the decision
-// file records each choice.
+// kill, send); renew follows the tasks specification's renew, which the kernel does not hold yet. The record
+// store's commit check decides the versions and the fence. The fixed lines come word for word from rows
+// model-i2, model-i3 and model-i6 of the enrollment's statement ledger and its statement sheets; the actions,
+// the start state, the step and the witnesses are written around them, and the decision file records each
+// choice.
 //
 // Assumption: a commit tests its guards and applies its puts as one step. Outside claim and settle, which
 // read and then commit, a verb's read and its commit are one step too.
@@ -84,7 +85,9 @@ val firstStands = if (hist.first == "Open") Set("Absent", "Open").contains(wait)
 val i3 = firstStands and not(hist.appliedTwice)
 
 // Row model-i6: the task edge, the version tags, the claim read and commit, invariant 6 and its ghost
-// observations.
+// observations. A task's version is an equality tag, as the store's commit check reads it: a put takes the lowest
+// of four tags that neither the task nor a pending read holds, and four suffice since the task and the two
+// workers' pending reads hold at most three. Wait and operation versions are counters.
 pure def taskEdge(src: str, dst: str, opened: bool): bool = or {
   src == "Pending" and Set("Running", "Cancelled").contains(dst),
   src == "Running" and (Set("Running", "Done", "Cancelled").contains(dst) or (dst == "Waiting" and opened)),
@@ -250,16 +253,17 @@ action requestEffect(w: str): bool = all {
   wait' = wait, waitV' = waitV, writes' = writes, wk' = wk,
 }
 
-// dispatch, the private mark: a fenced commit that admits one send. A first send takes the edge into
-// Dispatched and saves the version it gives; a send again needs an empty lookup, keeps the state and saves
-// no version. Both raise the row's version.
-def firstMark(w: str): bool = opEdge(rowOf(w).state, "Dispatched")
-def markedRow(w: str): OpRow = { state: if (firstMark(w)) "Dispatched" else rowOf(w).state, version: rowOf(w).version + 1 }
+// dispatch, the private mark: a fenced commit that admits one send. The row's state picks the path: a first
+// send from Intended takes the edge into Dispatched and saves the version it gives; a send again needs an empty
+// lookup, keeps the state and saves no version. Both raise the row's version.
+pure def raisedRow(r: OpRow, s: str): OpRow = { state: s, version: r.version + 1 }
+def firstMark(w: str): bool = rowOf(w).state == "Intended"
+def markedRow(w: str): OpRow = raisedRow(rowOf(w), if (firstMark(w)) "Dispatched" else rowOf(w).state)
 def admittedAfterMark(w: str): int = if (firstMark(w)) markedRow(w).version else 0
 action mark(w: str): bool = all {
   oneVerb(w), leased(w), fencePasses(w), task.state != "Cancelled",
   ops.keys().contains(me(w).id), markSource(rowOf(w).state),
-  firstMark(w) or not(writes.contains(destinationKey(me(w).id, w))),
+  if (firstMark(w)) opEdge(rowOf(w).state, "Dispatched") else not(writes.contains(destinationKey(me(w).id, w))),
   ops' = ops.set(me(w).id, markedRow(w)),
   wk' = wk.set(w, { ...me(w), flight: "marked", admitted: admittedAfterMark(w) }),
   hist' = { ...hist, admits: markObserved(rowOf(w).state), fenced: fenceObserved(w) }, verdict' = "Ok",
@@ -268,8 +272,9 @@ action mark(w: str): bool = all {
 
 // dispatch, the deliver call: the marked send lands (delivered), lands with its answer lost (lost), never
 // arrives (dropped), or is refused by a destination that holds no write under its key (refused).
+pure val ANSWERS = Set("delivered", "lost", "dropped", "refused")
 action send(w: str, got: str): bool = all {
-  me(w).alive, me(w).flight == "marked",
+  me(w).alive, me(w).flight == "marked", ANSWERS.contains(got),
   got == "refused" implies not(writes.contains(destinationKey(me(w).id, w))),
   writes' = if (Set("delivered", "lost").contains(got)) writes.union(Set(destinationKey(me(w).id, w))) else writes,
   wk' = wk.set(w, { ...me(w), flight: got }), verdict' = "Ok",
@@ -287,8 +292,8 @@ def flightTarget(w: str): str =
 def outcomeApplies(w: str): bool = opEdge(rowOf(w).state, flightTarget(w))
 def storedOutcome(w: str): str = if (outcomeApplies(w)) flightTarget(w) else rowOf(w).state
 action outcome(w: str): bool = all {
-  me(w).alive, Set("delivered", "lost", "dropped", "refused").contains(me(w).flight),
-  ops' = if (outcomeApplies(w)) ops.set(me(w).id, { state: storedOutcome(w), version: rowOf(w).version + 1 }) else ops,
+  me(w).alive, ANSWERS.contains(me(w).flight),
+  ops' = if (outcomeApplies(w)) ops.set(me(w).id, raisedRow(rowOf(w), storedOutcome(w))) else ops,
   wk' = wk.set(w, { ...me(w), flight: "idle", admitted: 0 }),
   hist' = { ...hist, uncertain: outcomeObserved(w, rowOf(w), storedOutcome(w)) },
   verdict' = if (outcomeApplies(w)) "Ok" else "Refused",
@@ -297,27 +302,27 @@ action outcome(w: str): bool = all {
 
 // reconcile and record_receipt: a lookup that finds the held write, or its receipt, confirms a Dispatched or
 // Unknown row under its version with no fence; the pick is the row's id. The source states are the sheet's,
-// and the edge test is decision 8's rule that an edge guards every move.
+// and the edge test is the rule of decision 8 of the first formal enrollment's specification that an edge
+// guards every move.
 def confirmable(i: OpId): bool = and {
   ops.keys().contains(i), Set("Dispatched", "Unknown").contains(ops.get(i).state), writes.contains(i),
   opEdge(ops.get(i).state, "Confirmed"),
 }
 action reconcile(i: OpId): bool = all {
   confirmable(i),
-  ops' = ops.set(i, { state: "Confirmed", version: ops.get(i).version + 1 }), verdict' = "Ok",
+  ops' = ops.set(i, raisedRow(ops.get(i), "Confirmed")), verdict' = "Ok",
   task' = task, wait' = wait, waitV' = waitV, writes' = writes, wk' = wk, hist' = hist,
 }
 action recordReceipt(i: OpId): bool = all {
   confirmable(i),
-  ops' = ops.set(i, { state: "Confirmed", version: ops.get(i).version + 1 }),
+  ops' = ops.set(i, raisedRow(ops.get(i), "Confirmed")),
   hist' = { ...hist, late: receiptObserved(ops.get(i).state, "Confirmed") }, verdict' = "Ok",
   task' = task, wait' = wait, waitV' = waitV, writes' = writes, wk' = wk,
 }
 
 // The step: nineteen direct alternatives, each with its own picks. w is a worker, early the pending
-// completion at registration, pick a settlement's target, got a send's answer, i an operation row's id,
-// drawn from the ids the two workers derive.
-val actionIds = WORKERS.map(v => opId(LOGICAL_ACTION, v))
+// completion at registration, pick a settlement's target, got a send's answer, i an operation row's id, drawn
+// from the stored rows' ids (an empty set disables reconcile and recordReceipt, as confirmable does).
 action step = any {
   nondet w = WORKERS.oneOf() claimRead(w),
   nondet w = WORKERS.oneOf() claimCommit(w),
@@ -334,20 +339,21 @@ action step = any {
   cancelWaits,
   nondet w = WORKERS.oneOf() requestEffect(w),
   nondet w = WORKERS.oneOf() mark(w),
-  nondet w = WORKERS.oneOf() nondet got = Set("delivered", "lost", "dropped", "refused").oneOf() send(w, got),
+  nondet w = WORKERS.oneOf() nondet got = ANSWERS.oneOf() send(w, got),
   nondet w = WORKERS.oneOf() outcome(w),
-  nondet i = actionIds.oneOf() reconcile(i),
-  nondet i = actionIds.oneOf() recordReceipt(i),
+  nondet i = ops.keys().oneOf() reconcile(i),
+  nondet i = ops.keys().oneOf() recordReceipt(i),
 }
 
-// Witnesses of the three sheets. Each is false at the start; the checker shows each on its negation, and the
-// directed runs of module main show the takeover behind oneRow, the settle race and a superseded refusal's
-// outcome.
-// model-i2: an Unknown row; a send again after a lookup that misses; a receipt after a cancel; a first
+// Witnesses of the three sheets. Each is false at the start; the checker shows each but wOneRow and
+// wOneRowStrict on its negation, and the directed runs of module main show the takeover behind oneRow, the
+// settle race, the takeover after a kill and a superseded refusal's outcome.
+// model-i2: an Unknown row; a send again after a lookup that misses, beside the first send still in flight; a
+// receipt after a cancel; a first
 // refusal on its own version; a refusal of a superseded mark before the other delivery lands; a live idle
 // holder before an Unknown row with an empty lookup; the takeover behind oneRow.
 val wUnknownStored = ops.keys().exists(i => ops.get(i).state == "Unknown")
-val wRetryMark = hist.admits.contains("Dispatched")
+val wRetryMark = hist.admits.contains("Dispatched") and WORKERS.exists(a => WORKERS.exists(b => me(a).flight == "marked" and me(a).admitted > 0 and me(b).flight == "marked" and me(b).admitted == 0))
 val wLateReceipt = hist.late
 val wFirstRefusal = ops.keys().exists(i => ops.get(i).state == "Failed") and writes == Set()
 val wSupersededRefusal = writes == Set() and WORKERS.exists(w => me(w).flight == "refused" and me(w).admitted > 0 and me(w).admitted != rowOf(w).version)
@@ -377,11 +383,14 @@ module main {
 import tod_kernel.*
 
 // Directed run 1, the takeover behind oneRow: w1 claims and requests the effect, the lease expires, w2 claims.
+// w1's next fenced verb is then refused and changes no row.
 run takeoverKeepsOneRowTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1"))
   .then(expire)
   .then(claimRead("w2")).then(claimCommit("w2"))
   .expect(wOneRowStrict)
+  .then(staleCommit("w1"))
+  .expect(verdict == "Fenced" and me("w1").held == 0 and wait == "Absent" and ops == Map(opId(LOGICAL_ACTION, "w1") -> { state: "Intended", version: 1 }) and task == { state: "Running", holder: "w2", token: 2, expired: false, ver: 2 })
 
 // Directed run 2, the settle race: both workers read the Open wait at one version with different picks, w1
 // commits its pick and w2's commit ends in a version conflict that changes neither row. The checker's trace
@@ -389,16 +398,23 @@ run takeoverKeepsOneRowTest = init
 run settleRaceTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", false))
   .then(settleRead("w1", "Completed")).then(settleRead("w2", "TimedOut"))
-  .then(settleCommit("w1")).then(settleCommit("w2"))
-  .expect(wSettleRace)
+  .expect(me("w1").p.pick == "Completed" and me("w2").p.pick == "TimedOut" and me("w1").p.waitV == 1 and me("w2").p.waitV == 1 and me("w1").p.taskV == me("w2").p.taskV)
+  .then(settleCommit("w1"))
+  .expect(verdict == "Ok" and wFirstCompleted and waitV == 2 and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 2 })
+  .then(settleCommit("w2"))
+  .expect(wSettleRace and wFirstCompleted and not(hist.appliedTwice) and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 2 })
 
 // Directed run 4, the settle race with one pick: both readers read the Open wait at one version, w1 commits
-// and w2's commit conflicts, so the wait takes one settlement.
+// and w2's commit conflicts, so the wait takes one settlement; w2's read again is refused.
 run settleRaceEqualPicksTest = init
   .then(claimRead("w1")).then(claimCommit("w1")).then(registerWait("w1", false))
   .then(settleRead("w1", "Completed")).then(settleRead("w2", "Completed"))
-  .then(settleCommit("w1")).then(settleCommit("w2"))
-  .expect(not(hist.appliedTwice) and waitV == 2 and verdict == "SettleConflict" and wait == "Completed" and hist.first == "Completed")
+  .then(settleCommit("w1"))
+  .expect(verdict == "Ok" and wFirstCompleted and waitV == 2 and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 2 })
+  .then(settleCommit("w2"))
+  .expect(not(hist.appliedTwice) and waitV == 2 and verdict == "SettleConflict" and wFirstCompleted and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 2 })
+  .then(settleRead("w2", "TimedOut"))
+  .expect(verdict == "Refused" and wResettled and wFirstCompleted and waitV == 2 and me("w2").p == idleRead)
 
 // Directed run 3, the claim race, is not written: the checker's trace for wClaimRace is the two readers'
 // schedule.
@@ -411,4 +427,56 @@ run supersededRefusalTest = init
   .then(claimRead("w2")).then(mark("w1")).then(claimCommit("w2")).then(mark("w2")).then(send("w1", "refused"))
   .then(outcome("w1"))
   .expect(ops.get(opId(LOGICAL_ACTION, "w1")).state == "Unknown" and writes == Set() and me("w2").flight == "marked" and hist.uncertain == Set("Unknown"))
+
+// The same refusal with w2's delivery landing before w1's outcome: the row is Unknown beside the held write.
+run supersededRefusalAfterDeliveryTest = init
+  .then(claimRead("w1")).then(claimCommit("w1")).then(expire).then(requestEffect("w1"))
+  .then(claimRead("w2")).then(mark("w1")).then(claimCommit("w2")).then(mark("w2")).then(send("w1", "refused"))
+  .then(send("w2", "delivered")).then(outcome("w1"))
+  .expect(rowOf("w1").state == "Unknown" and writes == Set(opId(LOGICAL_ACTION, "w1")))
+
+// A lost answer keeps the write and a dropped request keeps none, on one takeover schedule: after the lost
+// answer w2's send again is disabled while the row is still Dispatched, and after the dropped request it is
+// admitted. w2's delivery is then confirmed by reconcile, its own outcome is refused by the edge, and w2 finishes.
+run lostKeepsWriteTest = init
+  .then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(mark("w1")).then(send("w1", "lost"))
+  .then(expire).then(claimRead("w2")).then(claimCommit("w2"))
+  .expect(writes == Set(opId(LOGICAL_ACTION, "w1")) and rowOf("w1") == { state: "Dispatched", version: 2 })
+  .then(mark("w2").fail())
+run droppedAdmitsRetryTest = init
+  .then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(mark("w1")).then(send("w1", "dropped"))
+  .then(expire).then(claimRead("w2")).then(claimCommit("w2")).then(mark("w2"))
+  .expect(writes == Set() and rowOf("w2") == { state: "Dispatched", version: 3 } and me("w2").flight == "marked" and me("w2").admitted == 0)
+  .then(send("w2", "delivered")).then(reconcile(opId(LOGICAL_ACTION, "w2")))
+  .expect(rowOf("w2") == { state: "Confirmed", version: 4 }).then(outcome("w2"))
+  .expect(verdict == "Refused" and rowOf("w2") == { state: "Confirmed", version: 4 }).then(finish("w2"))
+  .expect(task.state == "Done" and verdict == "Ok")
+
+// The takeover after a kill in the sheet's order: w1 is killed holding its lease, before the expiry and
+// before w2's claim read. w2's clean first send is then delivered and its outcome confirms the row.
+run takeoverAfterKillTest = init
+  .then(claimRead("w1")).then(claimCommit("w1")).then(kill("w1")).then(expire)
+  .then(claimRead("w2")).then(claimCommit("w2"))
+  .expect(wTakeoverAfterKill)
+  .then(requestEffect("w2")).then(mark("w2")).then(send("w2", "delivered")).then(outcome("w2"))
+  .expect(verdict == "Ok" and rowOf("w2") == { state: "Confirmed", version: 3 } and writes == Set(opId(LOGICAL_ACTION, "w2")))
+
+// Conflicts on the task's version alone: w1's renewal lands between w2's claim read and its commit, and w1's
+// park between w2's settle read and its commit; w2's settle read again then wakes the parked task.
+run taskVersionConflictsTest = init
+  .then(claimRead("w1")).then(claimCommit("w1")).then(expire).then(claimRead("w2")).then(renew("w1")).then(claimCommit("w2"))
+  .expect(verdict == "ClaimConflict" and me("w2").held == 0 and task == { state: "Running", holder: "w1", token: 1, expired: false, ver: 1 })
+  .then(registerWait("w1", false)).then(settleRead("w2", "Completed")).then(park("w1")).then(settleCommit("w2"))
+  .expect(verdict == "SettleConflict" and wait == "Open" and waitV == 1 and task.state == "Waiting")
+  .then(settleRead("w2", "Completed")).then(settleCommit("w2"))
+  .expect(verdict == "Ok" and wFirstCompleted and task.state == "Pending")
+
+// A cancel raises the token, so the holder's next fenced verb is refused; a receipt after the cancel confirms
+// the Unknown row and is observed as late.
+run cancelThenLateReceiptTest = init
+  .then(claimRead("w1")).then(claimCommit("w1")).then(requestEffect("w1")).then(mark("w1")).then(send("w1", "lost"))
+  .then(outcome("w1")).then(cancelTask).then(staleCommit("w1"))
+  .expect(verdict == "Fenced" and task.token == 2 and task.state == "Cancelled" and rowOf("w1") == { state: "Unknown", version: 3 })
+  .then(recordReceipt(opId(LOGICAL_ACTION, "w1")))
+  .expect(wLateReceipt and verdict == "Ok" and rowOf("w1") == { state: "Confirmed", version: 4 })
 }
