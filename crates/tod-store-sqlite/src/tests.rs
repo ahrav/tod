@@ -2337,6 +2337,7 @@ mod teardown {
     use std::os::unix::fs::symlink;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
 
     use super::scratch::Scratch;
 
@@ -2418,6 +2419,54 @@ mod teardown {
         assert!(refused.contains(&root.display().to_string()), "{refused}");
         sentinel_stands(&target);
         fs::remove_file(&root).expect("remove the link");
+        outside.remove();
+    }
+
+    fn born(path: &Path) -> SystemTime {
+        fs::symlink_metadata(path)
+            .and_then(|found| found.created())
+            .expect("read a birth time")
+    }
+
+    /// A case whose directory is born after `than`, so a directory moved in from `than` is older than the case. commentlint: allow(JUDGE)
+    fn newer_case(name: &str, than: &Path) -> Scratch {
+        for _ in 0..100_000 {
+            let case = Scratch::new(&parent(), name);
+            if born(case.path()) > born(than) {
+                return case;
+            }
+            case.remove();
+        }
+        panic!("no case directory is born after {}", than.display());
+    }
+
+    /// A directory that stood before the case, moved to a recorded name, stops teardown before it unlinks commentlint: allow(JUDGE)
+    /// anything inside: at a store directory and at a directory that holds one. commentlint: allow(JUDGE)
+    #[test]
+    fn an_older_directory_at_a_recorded_name_stops_teardown_before_any_unlink() {
+        let (outside, target) = outside("teardown-outside-older");
+        let mut case = newer_case("teardown-moved-store", &target);
+        let root = case.path().to_path_buf();
+        let store = case.store("store");
+        fs::rename(&target, &store).expect("move the outside store directory in");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&store.display().to_string()), "{refused}");
+        sentinel_stands(&store);
+        fs::rename(&store, &target).expect("move the outside store directory back");
+        fs::remove_dir(&root).expect("remove the case directory");
+
+        let mut case = newer_case("teardown-moved-fixture", &target);
+        let root = case.path().to_path_buf();
+        let fixture = case.made_dir(Scratch::CASE, "fixture");
+        case.store_in(fixture, "store");
+        let moved = case.dir_path(fixture);
+        let outside_case = target.parent().expect("the outside case").to_path_buf();
+        fs::rename(&outside_case, &moved).expect("move the outside case in");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&moved.display().to_string()), "{refused}");
+        sentinel_stands(&moved.join("store"));
+        fs::rename(&moved, &outside_case).expect("move the outside case back");
+        fs::remove_dir(&root).expect("remove the case directory");
         outside.remove();
     }
 
