@@ -516,11 +516,65 @@ mod tests {
         assert_eq!(kernel.leaves_unsent(task, [].iter()), Ok(true));
     }
 
+    #[test]
+    fn a_finish_judges_each_requested_operation_by_its_own_key() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(1);
+        let (Some(scope), Some(task), Some(other)) = (
+            ScopeId::mint(at, 1),
+            TaskId::mint(at, 2),
+            TaskId::mint(at, 3),
+        ) else {
+            panic!("a time inside the 48-bit range")
+        };
+        let compartment = CompartmentId::of(scope);
+        let tracker = DestinationId::new("tracker").expect("a destination id");
+        let operation = |owner: TaskId, n: usize, state: OperationState| {
+            let kind = EffectKind::new(&format!("effect-{n}")).expect("an effect kind");
+            let id = OperationId::derive(compartment, owner, Serves::Goal, &kind, &tracker);
+            let hash = ContentHash::of(b"payload");
+            let mut held = Operation::new(id, owner, hash, tracker.clone(), scope, compartment, at);
+            held.state = state;
+            if state == OperationState::Confirmed {
+                held.receipt = Some(Receipt::new("receipt").expect("a receipt"));
+            }
+            held
+        };
+        let store = ports.record_store();
+        let put = |held: &Operation| {
+            let put = Transaction::new().put(Record::Operation(held.clone()), Expect::Absent);
+            assert_eq!(store.commit(put), Ok(()));
+        };
+        let sent = operation(other, 1, OperationState::Confirmed);
+        let waiting = operation(other, 2, OperationState::Intended);
+        let leaving = operation(other, 3, OperationState::Dispatched);
+        let absent = operation(other, 4, OperationState::Intended).id;
+        for held in [&sent, &waiting, &leaving] {
+            put(held);
+        }
+        let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 4).expect("a worker id"));
+        let unsent = |requested: &[OperationId]| kernel.leaves_unsent(task, requested.iter());
+        assert_eq!(unsent(&[]), Ok(false), "the task holds no operation");
+        assert_eq!(unsent(&[sent.id]), Ok(false), "another task's sent one");
+        assert_eq!(unsent(&[waiting.id]), Ok(true), "another task's intent");
+        assert_eq!(unsent(&[leaving.id]), Ok(true), "another task's mark");
+        assert_eq!(unsent(&[absent]), Ok(true), "an absent operation");
+        assert_eq!(unsent(&[sent.id, absent]), Ok(true));
+        put(&operation(task, 5, OperationState::Confirmed));
+        assert_eq!(unsent(&[sent.id]), Ok(false), "its own sent one");
+        put(&operation(task, 6, OperationState::Dispatched));
+        assert_eq!(unsent(&[]), Ok(true), "its own mark");
+        assert_eq!(unsent(&[sent.id]), Ok(true), "its own mark");
+    }
+
     /// `Stuck` simulates a stalled cursor by requesting the first page on every call to
     /// `pending_events_by_correlation` or `records_with`, and panics past four such calls.
     struct Stuck {
         inner: std::sync::Arc<dyn RecordStore>,
         reads: std::sync::atomic::AtomicUsize,
+        /// When `inclusive` is true, `Stuck` prepends the cursor row if present, then truncates the page to
+        /// `limit`.
+        inclusive: bool,
     }
 
     impl Stuck {
@@ -530,6 +584,20 @@ mod tests {
         }
         fn reads(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn page(
+            &self,
+            cursor: Option<Key>,
+            limit: PageLimit,
+            rest: Result<Vec<Versioned>, PortError>,
+        ) -> Result<Vec<Versioned>, PortError> {
+            let mut page = Vec::new();
+            if let Some(key) = cursor {
+                page.extend(self.inner.get(&key)?);
+            }
+            page.extend(rest?);
+            page.truncate(limit.get());
+            Ok(page)
         }
     }
 
@@ -541,7 +609,7 @@ mod tests {
             self.inner.get(key)
         }
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-            self.inner.scan(kind)
+            panic!("a kernel verb scans the {kind:?} records")
         }
         fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
             self.inner.event_by_delivery(delivery)
@@ -552,10 +620,16 @@ mod tests {
         fn pending_events_by_correlation(
             &self,
             correlation: CorrelationId,
-            _: Option<EventId>,
+            after: Option<EventId>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
             self.read();
+            if self.inclusive {
+                let rest = self
+                    .inner
+                    .pending_events_by_correlation(correlation, after, limit);
+                return self.page(after.map(Key::Event), limit, rest);
+            }
             self.inner
                 .pending_events_by_correlation(correlation, None, limit)
         }
@@ -570,10 +644,14 @@ mod tests {
         fn records_with(
             &self,
             entry: &IndexEntry,
-            _: Option<&Key>,
+            after: Option<&Key>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
             self.read();
+            if self.inclusive {
+                let rest = self.inner.records_with(entry, after, limit);
+                return self.page(after.cloned(), limit, rest);
+            }
             self.inner.records_with(entry, None, limit)
         }
         fn records_due(
@@ -632,10 +710,11 @@ mod tests {
         }
         assert_eq!(ports.record_store().commit(batch), Ok(()));
         let worker = WorkerId::mint(at, 5).expect("a worker id");
-        let stuck = || {
+        let stuck = |inclusive| {
             std::sync::Arc::new(Stuck {
                 inner: ports.ports().record_store,
                 reads: std::sync::atomic::AtomicUsize::new(0),
+                inclusive,
             })
         };
         let kernel_over = |store: &std::sync::Arc<Stuck>| {
@@ -643,12 +722,6 @@ mod tests {
             wired.record_store = store.clone();
             Kernel::new(wired, worker)
         };
-        let finishing = stuck();
-        assert_eq!(
-            kernel_over(&finishing).leaves_unsent(task, [].iter()),
-            Err(KernelError::Unavailable)
-        );
-        assert_eq!(finishing.reads(), 2, "the repeated page ends the walk");
         let wait = Wait::new(
             correlation,
             task,
@@ -659,12 +732,27 @@ mod tests {
             compartment,
             at,
         );
-        let registering = stuck();
-        assert_eq!(
-            kernel_over(&registering).completion_of(&wait, Reach::ToEnd),
-            Err(KernelError::Unavailable)
-        );
-        assert_eq!(registering.reads(), 2, "the repeated page ends the walk");
+        for inclusive in [false, true] {
+            let finishing = stuck(inclusive);
+            assert_eq!(
+                kernel_over(&finishing).leaves_unsent(task, [].iter()),
+                Err(KernelError::Unavailable),
+                "inclusive: {inclusive}"
+            );
+            assert_eq!(finishing.reads(), 2, "the stalled page ends the walk");
+            let registering = stuck(inclusive);
+            assert_eq!(
+                kernel_over(&registering).completion_of(&wait, Reach::ToEnd),
+                Err(KernelError::Unavailable),
+                "inclusive: {inclusive}"
+            );
+            assert_eq!(registering.reads(), 2, "the stalled page ends the walk");
+        }
+        assert_eq!(crate::advances(None, &1_u8), Ok(()));
+        assert_eq!(crate::advances(Some(&1_u8), &2), Ok(()));
+        let stalled = Err(KernelError::Unavailable);
+        assert_eq!(crate::advances(Some(&1_u8), &1), stalled, "an equal key");
+        assert_eq!(crate::advances(Some(&2_u8), &1), stalled, "an earlier key");
         let control = Kernel::new(ports.ports(), worker);
         assert_eq!(control.leaves_unsent(task, [].iter()), Ok(false));
         assert_eq!(control.completion_of(&wait, Reach::ToEnd), Ok(None));
