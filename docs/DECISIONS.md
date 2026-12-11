@@ -1239,7 +1239,9 @@ provider's own marker.
 - **The acceptance case's dependencies.** The package `tod` gains `tod-core` and `tod-kernel` as
   dev-dependencies, for `crates/tod/tests/acceptance.rs` alone: the case needs the core's records and manifest
   and the kernel's three methods. Both are path crates of this workspace, so no external package enters the lock
-  file, and no build of the `tod` binary outside its tests compiles them.
+  file, and no build of the `tod` binary outside its tests compiles them. The case's schedule forces the
+  separator blob onto two turns before the last, so on every seed it stands twice with a part before it and a
+  part after it, and the case asserts both occurrences so.
 
 ### Six asserted refusals and `NotBuilt`
 
