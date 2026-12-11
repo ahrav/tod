@@ -1,5 +1,8 @@
 //! Each test case gets a new scratch directory, and `finish` removes what the case recorded, by name.
 //!
+//! The test binaries of `tod-blob-fs` and of `tod` include this file. A case's directory name starts with the
+//! name of the package whose binary includes it.
+//!
 //! If the scratch path already exists, `Scratch::new` panics and leaves the existing entry untouched.
 //! A failed case leaves its scratch directory for inspection.
 //!
@@ -68,7 +71,8 @@ impl Scratch {
             .as_nanos();
         let seed = seed.map_or_else(String::new, |seed| format!("-{seed}"));
         let pid = std::process::id();
-        let dir = base.join(format!("tod-blob-fs-{case}{seed}-{pid}-{count}-{nanos}"));
+        let package = env!("CARGO_PKG_NAME");
+        let dir = base.join(format!("{package}-{case}{seed}-{pid}-{count}-{nanos}"));
         let identity = made(&dir);
         Self {
             dir,

@@ -2923,11 +2923,10 @@ binds them to their targets through the manifest test and finds there the one ex
 the code checks that each of the two mains is the one call. The text test reads the files' text alone, so a main
 that reached the same end through another public item is for the read to find. Each of the two bench mains is one call of `footprint::bench` with its own target
 name and the target's scratch directory, `CARGO_TARGET_TMPDIR`, which the compiler fills in. `bench` refuses a
-name outside `MEASURED` before any filesystem call, so its removal reaches `tmp/<measure>` for the two measured
-names alone. It resolves `tmp/<measure>` to an absolute path once, removes that directory before and after,
-takes the mix in once and prints what the line function returns. Every failure, a removal that fails other than
-for an absent directory among them, writes its cause to standard error, prints nothing to standard output and
-exits with a failure. The cases drive the refusals before the take-in by exit status; no case observes standard
+name outside `MEASURED` before any filesystem call. It takes the mix in once under a new directory of its run,
+which "The package `tod`'s scratch directories are new and removed by name" gives, and prints what the line
+function returns. Every failure, a removal that leaves the run's directory among them, writes its cause to
+standard error, prints nothing to standard output and exits with a failure. The cases drive the refusals before the take-in by exit status; no case observes standard
 output in a child process, and the path where a whole take-in meets a refusal of the line function runs on a
 host that breaks the counting rule's filesystem precondition alone. A bench main holds no number and reads no
 environment variable.
@@ -3007,3 +3006,24 @@ aarch64 host, each run twice with equal values. After the footprint began to rea
 each event, both commands gave the same values again, twice each, with the scratch directory on a local xfs
 filesystem with 4,096-byte blocks; the first readings' filesystem was not recorded. Both are at or under their budgets, and `bytes_per_event` is
 above 3,072, the floor below which a reading would show compression that this increment does not have.
+
+### The package `tod`'s scratch directories are new and removed by name
+
+By the lead's ruling, this entry replaces the sentence of "The footprint takes the mix in as intake will, and its
+counting rule" by which `bench` "resolves `tmp/<measure>` to an absolute path once, removes that directory before
+and after", and it answers the review panel's C2 and C28 of the first round and C1 and C50 of the second. A
+scratch directory is new: a call that fails where the name exists makes it, so nothing is removed before use, and
+what the run or the case made is removed by name at its end, with no walk and no recursive removal.
+
+`bench` makes `tmp/<measure>-<process id>-<nanoseconds since the epoch>` with mode 0700, resolved to an absolute
+path once, and fails the run with a message where the name exists. `tmp` must exist; the bench mains pass
+`CARGO_TARGET_TMPDIR`, which Cargo makes. After the take-in it unlinks, with `remove_file`, the files it knows the
+two stores hold: in `records` the record store's file, and in `blobs` the blob store's marker `LAYOUT` and the file
+of each of the mix's four compartments, each database file with its `-wal`, `-shm` and `-journal` names, where an
+absent name passes. It then removes `records`, `blobs` and its own directory with `remove_dir`, which removes an
+empty directory alone. Before it unlinks a name, its own directory must keep the device and inode it had when the
+run made it, and each store directory must read through `symlink_metadata` as a directory. The first entry it
+cannot remove, a directory that holds an entry the run did not make among them, ends the run with a failure that
+names the path, and the directory stays. The check and each removal are separate calls, so the guarantee covers
+each directory as it stood at its check. The bench holds the blob store's file names as the blob store's layout 1
+writes them; a name a later layout adds stays, and the run fails with its directory's path.

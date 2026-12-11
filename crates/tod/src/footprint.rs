@@ -15,6 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::port_error::PortError;
@@ -25,7 +26,7 @@ use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind,
     ScopeId, SourceCursor, SourceId, SubjectId, TaskId, TextError, Timestamp,
 };
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
 use crate::mix::MixEvent;
 use crate::stores::{self, BLOBS, RECORDS};
@@ -74,7 +75,7 @@ pub enum Error {
     /// Reading an entry or its metadata under the two store directories failed, after both stores were dropped. commentlint: allow(JUDGE)
     Walk(ErrorKind),
     /// Before either store exists: resolving the directory or reading the metadata of it or of a store name commentlint: allow(JUDGE)
-    /// failed. `bench` also reports with it a failure to remove or make its directory. commentlint: allow(JUDGE)
+    /// failed. `bench` also reports with it a failure to resolve or make its run's directory. commentlint: allow(JUDGE)
     Directory(ErrorKind),
 }
 
@@ -108,10 +109,13 @@ impl From<TextError> for Error {
     }
 }
 
-/// The bench of `measure`, one of `MEASURED`: takes the whole mix in under `tmp/<measure>`, resolved to an commentlint: allow(JUDGE)
-/// absolute path once, which it removes before and after, and prints what `measure_line` returns. A name outside commentlint: allow(JUDGE)
-/// `MEASURED` fails before any filesystem call. Every failure, a removal that fails among them, writes its cause commentlint: allow(JUDGE)
-/// to standard error, prints nothing to standard output and returns `ExitCode::FAILURE`. commentlint: allow(JUDGE)
+/// The bench of `measure`, one of `MEASURED`: takes the whole mix in under a new directory of this run, commentlint: allow(JUDGE)
+/// `tmp/<measure>-<process id>-<nanoseconds since the epoch>`, resolved to an absolute path once, and prints what commentlint: allow(JUDGE)
+/// `measure_line` returns. A name outside `MEASURED` fails before any filesystem call. `tmp` must exist. `claim` commentlint: allow(JUDGE)
+/// makes the run's directory by a call that fails where the name exists, so the run adopts no earlier entry, and commentlint: allow(JUDGE)
+/// `remove_run` removes what the run made, by name, after the take-in. Every failure writes its cause to standard commentlint: allow(JUDGE)
+/// error, prints nothing to standard output and returns `ExitCode::FAILURE`; where the removal leaves the run's commentlint: allow(JUDGE)
+/// directory, the cause names its path. commentlint: allow(JUDGE)
 pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
     let fail = |cause: &dyn fmt::Display| {
         eprintln!("the bench failed: {cause}");
@@ -120,30 +124,29 @@ pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
     if !MEASURED.contains(&measure) {
         return fail(&"the bench names no measured measure");
     }
-    let dir = match std::path::absolute(tmp.join(measure)) {
+    let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return fail(&"the system clock stands before the epoch");
+    };
+    let name = format!("{measure}-{}-{}", std::process::id(), since.as_nanos());
+    let dir = match std::path::absolute(tmp.join(name)) {
         Ok(dir) => dir,
         Err(error) => return fail(&Error::Directory(error.kind())),
     };
-    match fs::remove_dir_all(&dir) {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            return fail(&Error::Directory(error.kind()));
+    let made = match claim(&dir) {
+        Ok(made) => made,
+        Err(cause) => return fail(&cause),
+    };
+    let taken = take_in(&dir, mix::EVENTS);
+    if let Err(left) = remove_run(&dir, made) {
+        if let Err(error) = &taken {
+            eprintln!("the bench failed: {error}");
         }
-        _ => {}
+        return fail(&left);
     }
-    let taken = DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|error| Error::Directory(error.kind()))
-        .and_then(|()| take_in(&dir, mix::EVENTS));
-    let removed = fs::remove_dir_all(&dir);
     let footprint = match taken {
         Ok(footprint) => footprint,
         Err(error) => return fail(&error),
     };
-    if let Err(error) = removed {
-        return fail(&Error::Directory(error.kind()));
-    }
     let Some(line) = measure_line(measure, &footprint) else {
         return fail(&format_args!(
             "measure_line refused the footprint {footprint:?}"
@@ -151,6 +154,104 @@ pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
     };
     println!("{line}");
     ExitCode::SUCCESS
+}
+
+/// Makes `dir` with mode 0700 by a call that fails where the name exists, and returns the new directory's commentlint: allow(JUDGE)
+/// device and inode, read without following a link. A clash leaves the existing entry as it stands. commentlint: allow(JUDGE)
+fn claim(dir: &Path) -> Result<(u64, u64), String> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "the run's directory {} already exists; the run leaves it and stops",
+                dir.display()
+            ));
+        }
+        Err(error) => return Err(Error::Directory(error.kind()).to_string()),
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(found) if found.is_dir() => Ok((found.dev(), found.ino())),
+        Ok(_) => Err(format!(
+            "the run's directory {} is no directory",
+            dir.display()
+        )),
+        Err(error) => Err(format!("the run's directory {}: {error}", dir.display())),
+    }
+}
+
+/// The blob store's marker file, by the blob store's layout 1. commentlint: allow(JUDGE)
+const MARKER: &str = "LAYOUT";
+/// The engine's log, its index and its rollback journal, each named by a suffix to its database file's name. commentlint: allow(JUDGE)
+const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// The name of the blob store's file for the compartment of `scope`: the scope's bytes in hexadecimal, then `.db`. commentlint: allow(JUDGE)
+fn compartment_file(scope: ScopeId) -> String {
+    let bytes = scope.to_bytes();
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        + ".db"
+}
+
+/// Removes what a run of `bench` made under `dir`, by name, with no walk and no recursive removal. In `records` commentlint: allow(JUDGE)
+/// it unlinks the record store's file, and in `blobs` the blob store's marker and the file of each of the mix's commentlint: allow(JUDGE)
+/// compartments, each database file with the engine's files beside it, through `remove_file`, where an absent commentlint: allow(JUDGE)
+/// name passes; it then removes `records`, `blobs` and `dir` through `remove_dir`, which removes an empty commentlint: allow(JUDGE)
+/// directory alone. Before it unlinks a name it requires `dir` to keep the device and inode `made` that `claim` commentlint: allow(JUDGE)
+/// found, and the store directory to read through `symlink_metadata` as a directory. The first entry it cannot commentlint: allow(JUDGE)
+/// remove, among them a directory that holds an entry the run did not make, ends the removal with an error that commentlint: allow(JUDGE)
+/// names that path and `dir`, which stay. commentlint: allow(JUDGE)
+fn remove_run(dir: &Path, made: (u64, u64)) -> Result<(), String> {
+    let stays = |path: &Path, cause: &dyn fmt::Display| {
+        format!(
+            "the run's directory {} stays: {}: {cause}",
+            dir.display(),
+            path.display()
+        )
+    };
+    match fs::symlink_metadata(dir) {
+        Ok(found) if found.is_dir() && (found.dev(), found.ino()) == made => {}
+        Ok(_) => return Err(stays(dir, &"no longer the directory the run made")),
+        Err(error) => return Err(stays(dir, &error)),
+    }
+    let compartments = minted(ScopeId::mint, 0..TASK_MINTS).unwrap_or_default();
+    let blob_files = compartments.into_iter().map(compartment_file).collect();
+    let stores = [
+        (RECORDS, Vec::new(), vec![FILE_NAME.to_owned()]),
+        (BLOBS, vec![MARKER.to_owned()], blob_files),
+    ];
+    for (store, files, databases) in stores {
+        let at = dir.join(store);
+        match fs::symlink_metadata(&at) {
+            Ok(found) if found.is_dir() => {}
+            Ok(_) => return Err(stays(&at, &"no directory")),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(stays(&at, &error)),
+        }
+        let engine = databases
+            .iter()
+            .flat_map(|database| ENGINE_FILES.map(|suffix| format!("{database}{suffix}")));
+        let names: Vec<String> = files
+            .iter()
+            .chain(&databases)
+            .cloned()
+            .chain(engine)
+            .collect();
+        for name in names {
+            let path = at.join(name);
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(stays(&path, &error));
+                }
+                _ => {}
+            }
+        }
+        if let Err(error) = fs::remove_dir(&at) {
+            return Err(stays(&at, &error));
+        }
+    }
+    fs::remove_dir(dir).map_err(|error| stays(dir, &error))
 }
 
 /// Takes the first `count` events of the mix at seed 0, at most all of them, in under `dir`, and returns the commentlint: allow(JUDGE)
@@ -355,6 +456,11 @@ fn allocated(dir: &Path) -> Result<u64, Error> {
 }
 
 #[cfg(test)]
+#[path = "../../tod-blob-fs/tests/support/scratch.rs"]
+#[allow(dead_code, reason = "the unit tests use a part of the helper")]
+mod scratch;
+
+#[cfg(test)]
 mod tests {
     use std::fs::{self, DirBuilder, File};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -367,7 +473,13 @@ mod tests {
     use tod_core::records::{CompartmentId, ScopeId, SourceCursor, SourceId, Timestamp};
     use tod_store_sqlite::{SqliteStore, system_clock};
 
-    use super::{BLOBS, Error, RECORDS, START, allocated, mint, settle, take};
+    use std::io::ErrorKind;
+
+    use tod_store_sqlite::FILE_NAME;
+
+    use super::{
+        BLOBS, Error, RECORDS, START, allocated, claim, mint, remove_run, settle, take, take_in,
+    };
     use crate::Footprint;
 
     const NONE: Footprint = Footprint {
@@ -505,5 +617,91 @@ mod tests {
         let past = Timestamp::from_millis(1 << 48);
         let minted = mint(tod_core::records::EventId::mint, past, 0);
         assert!(matches!(minted, Err(Error::Mint)), "{minted:?}");
+    }
+
+    use super::scratch::Scratch;
+
+    /// A new directory of this case under the workspace's `target/tmp`, which `Scratch::finish` removes by name. commentlint: allow(JUDGE)
+    fn fresh(name: &str) -> Scratch {
+        let base = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"));
+        fs::create_dir_all(&base).expect("the scratch base is made");
+        Scratch::new(&base, &format!("footprint-{name}"), None)
+    }
+
+    /// `claim` fails where its name exists and leaves the entry there as it was. commentlint: allow(JUDGE)
+    #[test]
+    fn claim_refuses_an_existing_name_and_leaves_it() {
+        let case = fresh("claim");
+        let run = case.join("run");
+        claim(&run).expect("the run's directory is new");
+        case.made_dir(&run);
+        let sentinel = case.made_file(run.join("sentinel"));
+        fs::write(&sentinel, b"kept").expect("a sentinel is written");
+        let clash = claim(&run).expect_err("a second claim of the name fails");
+        assert!(clash.contains("already exists"), "{clash}");
+        assert_eq!(fs::read(&sentinel).expect("the sentinel reads"), b"kept");
+        case.finish();
+    }
+
+    /// After a take-in, `remove_run` leaves nothing of the run: the case's own teardown then removes its commentlint: allow(JUDGE)
+    /// directory with `rmdir`, which fails on a directory that holds an entry. commentlint: allow(JUDGE)
+    #[test]
+    fn remove_run_removes_what_a_run_made() {
+        let case = fresh("remove-run");
+        let run = case.join("run");
+        let made = claim(&run).expect("the run's directory is new");
+        take_in(&run, 90).expect("the footprint takes the events in");
+        remove_run(&run, made).expect("the run's entries are removed by name");
+        assert!(
+            fs::symlink_metadata(&run).is_err_and(|error| error.kind() == ErrorKind::NotFound),
+            "the run's directory is removed"
+        );
+        case.finish();
+    }
+
+    /// An entry the run did not make keeps its directory, which `remove_run` names and leaves with the entry. commentlint: allow(JUDGE)
+    #[test]
+    fn remove_run_leaves_a_directory_that_holds_an_entry_the_run_did_not_make() {
+        let case = fresh("remove-run-stray");
+        let run = case.join("run");
+        let made = claim(&run).expect("the run's directory is new");
+        take_in(&run, 30).expect("the footprint takes the events in");
+        case.made_dir(&run);
+        let blobs = case.made_dir(run.join(BLOBS));
+        let stray = case.made_file(blobs.join("stray"));
+        fs::write(&stray, b"kept").expect("a stray file is written");
+        let left = remove_run(&run, made).expect_err("the removal stops at the stray file");
+        assert!(left.contains(&blobs.display().to_string()), "{left}");
+        assert_eq!(fs::read(&stray).expect("the stray file reads"), b"kept");
+        assert!(!run.join(RECORDS).exists(), "the record store is removed");
+        case.finish();
+    }
+
+    /// A directory put at the run's name after `claim`, and a link at a store's name, stop `remove_run` before it commentlint: allow(JUDGE)
+    /// unlinks a name inside them. commentlint: allow(JUDGE)
+    #[test]
+    fn remove_run_refuses_a_replaced_directory_and_a_linked_store() {
+        let case = fresh("remove-run-replaced");
+        let run = case.join("run");
+        let made = claim(&run).expect("the run's directory is new");
+        let moved = case.made_dir(case.join("moved"));
+        fs::rename(&run, &moved).expect("the run's directory moves aside");
+        case.owner_dir(&run);
+        let records = case.owner_dir(run.join(RECORDS));
+        let kept = case.made_file(records.join(FILE_NAME));
+        fs::write(&kept, b"kept").expect("a file is written");
+        let left = remove_run(&run, made).expect_err("the replaced directory is refused");
+        assert!(left.contains("no longer the directory"), "{left}");
+        assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
+
+        let linked = case.join("linked");
+        let made = claim(&linked).expect("the run's directory is new");
+        case.made_dir(&linked);
+        let link = case.made_file(linked.join(RECORDS));
+        std::os::unix::fs::symlink(&records, &link).expect("the link is made");
+        let left = remove_run(&linked, made).expect_err("the linked store is refused");
+        assert!(left.contains("no directory"), "{left}");
+        assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
+        case.finish();
     }
 }
