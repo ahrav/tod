@@ -24,9 +24,11 @@ impl OperationId {
     ///
     /// The digest covers the encoding version followed by the four encoded fields, each as its length in 8
     /// little-endian bytes and its bytes. The length prefixes fix the fields' bounds, so two different lists of
-    /// the four fields give two different encodings. The `serves` field is the goal tag byte followed by
-    /// the task id's 16 bytes where `serves` is `Goal`, and the finding tag byte followed by the subject id's 16
-    /// bytes where `serves` is `Finding(subject)`.
+    /// the four fields give two different encodings. The `serves` field is the goal tag byte followed by the
+    /// task id's 16 bytes where `serves` is `Goal`, and the finding tag byte followed by the subject id's 16
+    /// bytes where `serves` is `Finding(subject)`. Nothing else enters the digest: the payload, the worker, the
+    /// run, the attempt, and any clock reading or random draw taken for the call stay out. The task's id, with
+    /// the mint time and draw it carries, enters only as the `serves` field of a `Goal`.
     #[must_use]
     pub fn derive(
         compartment: CompartmentId,

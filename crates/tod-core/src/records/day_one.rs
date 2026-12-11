@@ -3,9 +3,8 @@
 //! Each struct body holds field lines alone, in the plain form that `docs/DECISIONS.md` records under "The nine
 //! records keep one plain form, frozen at the seal": the words on a struct's fields stand in the doc above its
 //! derive line, and the field names and type texts freeze at the seal. Every record ends with the four common
-//! fields: `scope` and `compartment` place it, `created_at` is the store's time of its first write, and
-//! `schema_version` is the version of its form. Each `new` follows the rule under "What a record's constructor
-//! takes" in `docs/DECISIONS.md`.
+//! fields, whose meanings the module doc of `records` gives. Each `new` follows the rule under "What a record's
+//! constructor takes" in `docs/DECISIONS.md`.
 
 use super::{
     Alias, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,

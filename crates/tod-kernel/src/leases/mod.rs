@@ -13,8 +13,9 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
 }
 
 impl Kernel {
-    /// A lease is live while the store's clock stands at or before its expiry; another worker's claim is
-    /// granted once the clock passes it. Each grant raises the fencing token.
+    /// A lease is live while the store's clock stands at or before its expiry. For a task whose state lets a
+    /// claim move it to `Running`, another worker's live lease refuses the claim with `LeaseHeld`, and once the
+    /// clock passes its expiry that lease no longer refuses it. Each grant raises the fencing token.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
         self.attempt(|| {
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;

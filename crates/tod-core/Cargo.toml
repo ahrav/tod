@@ -3,7 +3,7 @@ name = "tod-core"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's core: the record types and their supporting values, the edges of the wait, operation and task state machines, and the ports with their in-memory adapters and conformance suites: the six called ports (record store, blob store, clock, entropy, intake, destination) and thirteen provisional ones."
+description = "Tod's core: the record types and their supporting values, the edges of the wait, operation and task state machines, and the ports with their in-memory adapters and conformance suites: at M0, the six called ports (record store, blob store, clock, entropy, intake, destination) and thirteen provisional ones."
 
 [package.metadata.tod]
 layer = "core"

@@ -12,10 +12,11 @@ use super::{
 /// health.
 ///
 /// `position` is the position the stored deliveries reach, starting at `Position::START`. `checked_at` is the
-/// store's time of the last good check. `last_failure` is the failed read stored since the last good check, with
-/// its time: a failed read stores it, and the next good check, an empty one included, clears it. `stale_after_ms`
-/// is the staleness bound in milliseconds: the source is stale when the store's clock is more than that past the
-/// last good check, or past `created_at` before any check.
+/// store's time of the last good check. `last_failure` is the failed read stored since the last good check,
+/// with its time: a failed read stores it unless the cursor already holds newer evidence, or evidence as old
+/// written since the read, or the storing commit fails, and the next good check, an empty one included, clears
+/// it. `stale_after_ms` is the staleness bound in milliseconds: the source is stale when the store's clock is
+/// more than that past the last good check, or past `created_at` before any check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCursor {
     pub source: SourceId,

@@ -27,8 +27,9 @@ pub trait Intake: Send + Sync {
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError>;
 
     /// `ack` advances the acknowledged position of `source` to `through` when `through` exceeds it. Later reads
-    /// of `source` return only deliveries beyond its acknowledged position. The caller commits every delivery
-    /// through `through` before it acknowledges that position.
+    /// of `source` return only deliveries beyond its acknowledged position. The caller passes as `through`
+    /// either [`Position::START`] or a position that a read of the same `source` returned, and commits every
+    /// delivery through `through` before it acknowledges that position.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError>;
 }
 
@@ -258,7 +259,9 @@ impl Intake for InMemoryIntake {
 
 /// `conformance` pushes arrivals through `push` into two sources it names from `run`, so a caller over a shared
 /// adapter passes a fresh `run` for each call. It panics at the first read or acknowledgement that departs from
-/// the rules of [`Intake`].
+/// the rules of [`Intake`] that a read which answers can show. It makes no read that fails, so it leaves
+/// unchecked what a failed read leaves and what `Unavailable` and `Refused` mean; the core's case
+/// `conformance::intake::in_memory` checks those with the in-memory control.
 pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: u64) {
     let name = |suffix: &str| {
         SourceId::new(&format!("conformance-{run:x}{suffix}")).expect("a valid source")

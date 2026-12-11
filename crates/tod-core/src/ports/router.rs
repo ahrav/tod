@@ -33,11 +33,12 @@ impl Router for InMemoryRouter {
 }
 
 /// The suite panics at the first broken rule. `unbound` is an event that names no task and none of whose keys
-/// leads the router to a task, by the router's own rules; `task` and `correlation` are values the suite sets on a
-/// copy of it. Where the router reads correlation ids, the caller passes a `correlation` that leads to a task
+/// leads the router to a task, by the router's own rules; `task` and `correlation` are values the suite sets on
+/// a copy of it. Where the router reads correlation ids, the caller passes a `correlation` that leads to a task
 /// other than `task`, so that the last probe shows the named task winning; for a router that reads none, any id
-/// serves. The suite only reads. The one rule of `route` it leaves unchecked is an event that names no task and
-/// carries a key that leads to one.
+/// serves. The suite only reads, and it compares the replies of `route` alone. It leaves unchecked an event
+/// that names no task and carries a key that leads to one, that a `New` reply creates nothing, and the named
+/// task's precedence over keys other than the correlation id.
 pub fn conformance(router: &dyn Router, unbound: &Event, task: TaskId, correlation: CorrelationId) {
     assert_eq!(
         unbound.task, None,
