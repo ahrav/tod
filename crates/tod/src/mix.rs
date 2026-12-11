@@ -53,6 +53,7 @@ pub struct MixEvent {
     pub len: usize,
 }
 
+/// The SplitMix64 finalizer: two xor-shift and multiply rounds and a final xor-shift. commentlint: allow(JUDGE)
 #[must_use]
 pub const fn mix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -60,20 +61,25 @@ pub const fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// A SplitMix64 stream: each draw adds the golden gamma to the state and returns `mix64` of the new state. commentlint: allow(JUDGE)
 #[derive(Debug, Clone)]
 pub struct Stream(u64);
 
 impl Stream {
+    /// The plain stream of `seed` starts at the state `seed`; `events` draws its schedule from it. commentlint: allow(JUDGE)
     #[must_use]
     pub const fn plain(seed: u64) -> Self {
         Self(seed)
     }
 
+    /// The keyed stream `Stream(seed, tag, n)` starts at `mix64(mix64(seed ^ tag) + n)`, so each tag and index commentlint: allow(JUDGE)
+    /// has a stream of its own that moves no draw of another. commentlint: allow(JUDGE)
     #[must_use]
     pub const fn keyed(seed: u64, tag: u64, n: u64) -> Self {
         Self(mix64(mix64(seed ^ tag).wrapping_add(n)))
     }
 
+    /// Advances the state by the golden gamma and returns `mix64` of it. commentlint: allow(JUDGE)
     pub const fn draw(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(GOLDEN_GAMMA);
         mix64(self.0)
@@ -87,6 +93,8 @@ pub const fn zipf(x: u64, bits: u64) -> u64 {
     ((1 << b) | (x & ((1 << b) - 1))) - 1
 }
 
+/// The word of `rank` at `seed`: 2 to 8 letters of `ALPHABET`, all from the one draw of commentlint: allow(JUDGE)
+/// `Stream(seed, "word", rank)`. commentlint: allow(JUDGE)
 #[must_use]
 pub fn word(seed: u64, rank: u64) -> Vec<u8> {
     let mut out = Vec::new();
@@ -132,6 +140,14 @@ fn push_line(seed: u64, shape: u64, draws: &mut Stream, out: &mut Vec<u8>) {
     out.push(b'\n');
 }
 
+/// The 100,000 events of `seed`, in order. The plain stream of the seed gives, in this order: the shuffle of the commentlint: allow(JUDGE)
+/// 75,000 lengths; then for each event its task, its source, the repeat decision and, for a repeat, the pick. commentlint: allow(JUDGE)
+/// The repeat decision draw is taken only where the event's compartment holds an earlier event and distinct commentlint: allow(JUDGE)
+/// payloads remain; the event repeats where its compartment holds an earlier event and either all distinct commentlint: allow(JUDGE)
+/// payloads are made or that draw modulo the events left is below the repeats still owed. A repeat picks commentlint: allow(JUDGE)
+/// uniformly among the earlier events of its compartment, counted in event order, so a payload that already commentlint: allow(JUDGE)
+/// repeats is picked more often; any other event takes the next unused payload index. The subject, kind, commentlint: allow(JUDGE)
+/// correlation and delivery key come from the keyed stream of the event's index and move no plain draw. commentlint: allow(JUDGE)
 #[must_use]
 pub fn events(seed: u64) -> Vec<MixEvent> {
     let mut r = Stream::plain(seed);

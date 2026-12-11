@@ -2843,15 +2843,15 @@ load that `bytes_per_event` and `hot_bytes` take in. Its parameters and the evid
 | Parameter | Value | Evidence |
 |---|---|---|
 | Events | 100,000, one payload each | Large enough that the stores' fixed costs (headers, the first pages of each file) fall below 1 percent of the reading |
-| Repeats | exactly 25,000, each of an earlier payload of its own compartment | An estimate of the repeat share, recorded as OQ3 of the specification; the first deployment's measurement replaces it |
+| Repeats | exactly 25,000, each of an earlier payload of its own compartment | An estimate of the repeat share, recorded as OQ3 of the package 1 specification (issue #19); the first deployment's measurement replaces it |
 | Distinct payloads | 75,000, summing to 307,200,000 bytes for every seed | The build plan's budget of 4,096 bytes for each event; 250 sizes, each the length of 300 payloads, with a mean of 4,096 and a long tail to 88,383 |
 | Compartments, sources | 4 compartments, 8 sources (two for each) | The smallest set that exercises the compartment in the blob store's key and more than one source cursor per compartment |
 | Tasks, subjects, kinds | 500 tasks (task `t` in compartment `t % 4`), 2,000 subjects, 8 kind labels | Spread enough that no record field repeats in every row |
 | Correlation | one event in eight, by draw | Fills the correlation index column for a part of the pending events |
-| Payload text | an index line, then lines of one of 255 topics over 511 shapes and 4,095 words | Text with the skew of real reports; nothing is compressed in this increment, so no reading depends on the content |
+| Payload text | an index line, then lines of one of 255 topics over 511 shapes and 4,095 words | Text with the skew of real reports; nothing is compressed in this increment, so the stored payload bytes depend on the lengths alone; the allocated bytes also hold the blob store's hash index, whose page layout follows the payloads' hashes |
 
-The streams, the event list, the attributes and the payload text follow decision 10 of the specification
-word for word. A test of `tests/mix.rs` pins a BLAKE3 digest of `events(0)` and its first 256 payloads, which a
+The streams, the event list, the attributes and the payload text follow decision 10 of the package 1
+specification (issue #19) word for word. A test of `tests/mix.rs` pins a BLAKE3 digest of `events(0)` and its first 256 payloads, which a
 reference generator written apart from this code gave, beside the vectors of each layer. A change of the mix
 moves every later reading, so it is a new entry here that names this one, with the new digest.
 
@@ -2861,7 +2861,9 @@ The footprint turns each event of the mix into records with these values, fixed 
 existed:
 
 - The clock starts at 1,800,000,000,000 milliseconds and advances one millisecond for each event: event `i` is
-  built at the start plus `i`, which is also its `created_at`.
+  built at the start plus `i`, which is also its `created_at`. The footprint steps the record store's host clock
+  to that time and reads the store's clock, as intake will, and the reading is the event's time and the time of
+  its mints; so each commit raises the store's clock mark to its last event's time.
 - The `SourceId` of source `s` is `mix-source-<s>`; the kind label of kind `k` is `mix.kind.<k>`; the delivery
   key is the 36-character key of the attribute stream.
 - The `n`th mint draws twice from `Stream(0, 0x6964, n)`, the first draw the high 64 bits. Mints 0 to 3 are the
@@ -2882,13 +2884,14 @@ existed:
 The module `footprint` makes its two stores itself, in `records` and `blobs` under the directory it is given:
 the record store through `SqliteStore::create` with a stepped host clock, and the blob store through
 `FsBlobStore::create` with `Durability::NoSync`. It takes the events in at seed 0 in mix order, in chunks of 30,
-the intake commit bound of issue #1: for each event one `put` of its payload, then one commit for each chunk
+the intake commit bound of issue #1, which a compile-time check ties to `COMMIT_BOUND` of the core: for each event one `put` of its payload, then one commit for each chunk
 that holds its events, each under `Expect::Absent`, and the cursor of the chunk's first event's source. A
 payload's put returns before the commit that names its hash. It writes events and source cursors alone and
 runs only the adapters' own statements, so no statement of its own rewrites or compacts a store; `rusqlite`
 stands under the package's `[dev-dependencies]` alone. One stepped clock drives the minted ids and the record
-store's host clock, and the draws are seeded, so two runs write the same rows. A refused put or commit is an
-error.
+store's host clock, and the draws are seeded, so two runs write the same rows. A refused clock read, put or
+commit is an error. The routine refuses a directory that already holds `records` or `blobs`, before any write,
+with `Occupied`, so it never makes one store beside another's data.
 
 The counts it returns are its own tallies: the events it committed; the puts whose pair of compartment and
 returned hash the run had not seen before; the summed length of those payloads. They show that the whole mix
@@ -2905,9 +2908,11 @@ One pure function of the library, `measure_line`, returns a measure's line from 
 returns the line only for 100,000 events, 75,000 writing puts, a distinct sum of at least 307,200,000 and a byte
 sum at least the distinct sum, and `None` for any other result, so a reading of a store that did not take the
 whole mix in is never printed. Each of the two bench mains is one call of `footprint::bench` with its own target
-name and the target's scratch directory, `CARGO_TARGET_TMPDIR`, which the compiler fills in: it removes its
-directory before and after, takes the mix in once, prints what the line function returns, and where that is
-`None` prints nothing to standard output and exits with a failure. A bench main holds no number and reads no
+name and the target's scratch directory, `CARGO_TARGET_TMPDIR`, which the compiler fills in. `bench` refuses a
+name outside `MEASURED` before any filesystem call, so its removal reaches `tmp/<measure>` for the two measured
+names alone. It removes that directory before and after, takes the mix in once, prints what the line function
+returns, and where that is `None` prints nothing to standard output, writes the tallies or the error to
+standard error and exits with a failure. A bench main holds no number and reads no
 environment variable.
 
 ### The package `tod` wires the two stores behind two features
@@ -2918,9 +2923,12 @@ the event mix and the bench targets of the six measures. `tod-core` becomes a de
 optional dependencies behind the features `store-sqlite` and `blob-fs`, both on by default. The modules
 `stores` and `footprint`, the benches `bytes_per_event` and `hot_bytes` (by `required-features`) and the tests
 that use them compile only with both features on; the mix, the line function and the budget table need
-neither. The package's `src/` implements no port. No new crate enters the lock file: the three dependencies are
-workspace crates, and `rusqlite` under `[dev-dependencies]` takes the workspace's one declaration, so `cargo
-deny check` and `cargo machete` judge the same graph as before. The new direct dependencies, each with its
+neither. The package's `src/` implements no port. The set of packages in the lock file stays the same: the
+three dependencies are workspace crates, and `rusqlite` under `[dev-dependencies]` takes the workspace's one
+declaration, so the package `tod` gains edges to packages the lock file already holds. This entry also replaces
+in part the dependency bullet of "A model request is a trace entry whose payload is a manifest blob": `tod-core`
+moves from the dev-dependencies to the dependencies, unconditional, because the footprint builds the core's
+records and ids and calls its ports; `tod-kernel` stays a dev-dependency, for the acceptance case alone. The new direct dependencies, each with its
 reason and its transitive count from `cargo tree -e normal,build`, the crate itself left out:
 
 - `tod-store-sqlite` (optional, `store-sqlite`): the record store that `stores` wires and the footprint
@@ -2935,13 +2943,26 @@ reason and its transitive count from `cargo tree -e normal,build`, the crate its
 machete` finds no unused dependency.
 
 `stores::create(root)` and `stores::open(root)` each return the two handles or the module's own error, which
-holds an adapter's error or the wiring's refusal. The record store stands in `records` and the blob store in
-`blobs` under the root; `create` makes the root with mode 0700 where it is absent, passes the record store the
-system clock of its crate and makes the blob store with `Full`. A root that holds exactly one of the two is
-refused by both functions with `OneStore`, and `open` refuses a blob store whose marker is not `Full` with
-`NotFull`, so the wiring never starts one store empty beside the other's data. `open` creates nothing. A record
-store handle whose rollback left its transaction open answers `Unavailable` to every call; the wiring then
-opens new handles through `open`, which hands `from_connection` a connection of its own with no authorizer.
+holds an adapter's error or the wiring's refusal. Each resolves `root` to an absolute path once, at entry, and
+derives every later path from it, so a change of the working directory during the call cannot split the pair.
+The record store stands in `records` and the blob store in `blobs` under the root; `create` makes the root with
+mode 0700 where it is absent, syncs the root's parent on every call before either store is made, so the root's
+own entry is behind a completed sync, passes the record store the system clock of its crate and makes the blob
+store with `Full`. A root that holds exactly one of the two names is refused by both functions with
+`OneStore`, and `open` refuses a blob store whose marker is not `Full` with `NotFull`, so the wiring never
+starts one store empty beside the other's data. Both functions refuse with `NotPrivate` an existing root that
+is a symbolic link or another entry that is not a directory, or that its group or others can write; an existing
+root's mode is kept as it is. The caller keeps the root and its ancestors in place and writable by their owner
+alone for the call and the life of both handles, as each adapter asks of its own directory; the checks judge
+the root by name.
+
+`open` creates neither store, nor the root, nor a marker; the record store's engine opens its log and index
+beside an existing store file, and the record store's `open` runs any pending layout step. `open` opens and
+judges the blob store first, so a `NotFull` refusal comes before the record store's `open` could run a layout
+step on a pair the wiring refuses. A record store handle whose rollback left its transaction open answers
+`Unavailable` to every call, and its `fault()` keeps the first fault; the caller drops both handles and calls
+`stores::open` again, whose `SqliteStore::open` opens a connection of its own with no authorizer and runs the
+checks that `from_connection` runs.
 
 ### `bytes_per_event` and `hot_bytes` are measured
 
@@ -2959,5 +2980,7 @@ and a later reading is held against these.
 | `hot_bytes` | 409,600,000 | 374,075,392 |
 
 The first readings come from `cargo bench -p tod --bench bytes_per_event` and `--bench hot_bytes` on the
-aarch64 host, each run twice with equal values. Both are at or under their budgets, and `bytes_per_event` is
+aarch64 host, each run twice with equal values. After the footprint began to read the record store's clock for
+each event, both commands gave the same values again, twice each, with the scratch directory on a local xfs
+filesystem with 4,096-byte blocks; the first readings' filesystem was not recorded. Both are at or under their budgets, and `bytes_per_event` is
 above 3,072, the floor below which a reading would show compression that this increment does not have.

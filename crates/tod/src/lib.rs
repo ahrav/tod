@@ -90,7 +90,22 @@ fn line(measure: &str, value: impl Display) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUDGETS, MEASURED, budget_line};
+    use super::{BUDGETS, Footprint, MEASURED, budget_line, measure_line};
+
+    /// `measure_line` answers for every name of `MEASURED`, so the list and the line function name the same commentlint: allow(JUDGE)
+    /// measures. commentlint: allow(JUDGE)
+    #[test]
+    fn each_measured_name_has_a_line() {
+        let whole = Footprint {
+            events: 100_000,
+            writing_puts: 75_000,
+            distinct_bytes: 307_200_000,
+            bytes: 307_200_000,
+        };
+        for name in MEASURED {
+            assert!(measure_line(name, &whole).is_some(), "{name}");
+        }
+    }
 
     #[test]
     fn budget_lines_match_decision_12() {
@@ -152,14 +167,28 @@ mod tests {
             let name = name
                 .expect("each bench target has a name")
                 .trim_matches('"');
-            let gated = table.contains(&r#"required-features = ["store-sqlite", "blob-fs"]"#);
-            assert_eq!(
-                gated,
-                MEASURED.contains(&name),
-                "{name}: a measured bench target, and only one, requires both store features"
-            );
+            let required = table
+                .iter()
+                .filter(|line| line.starts_with("required-features"))
+                .count();
+            if MEASURED.contains(&name) {
+                assert!(
+                    table.contains(&r#"required-features = ["store-sqlite", "blob-fs"]"#),
+                    "{name}: a measured bench target requires both store features"
+                );
+                assert_eq!(required, 1, "{name}: one required-features line");
+            } else {
+                assert_eq!(
+                    required, 0,
+                    "{name}: a budget bench target requires no feature"
+                );
+            }
             benches.push(name);
         }
+        assert!(
+            lines.contains(&r#"default = ["store-sqlite", "blob-fs"]"#),
+            "both store features are on by default, so the default test run builds the on-disk cases"
+        );
         let [burst, recovery, oldest, cost] = BUDGETS.map(|(name, _)| name);
         let [per_event, hot] = MEASURED;
         assert_eq!(

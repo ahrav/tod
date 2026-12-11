@@ -179,9 +179,10 @@ mod mix {
 
     #[test]
     fn seeds_0_to_3_each_repeat_25_000_payloads_of_their_own_compartment() {
+        let mut schedules = Vec::new();
         for seed in 0..4 {
             let events = events(seed);
-            let mut first: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut first: BTreeMap<u64, (u64, usize)> = BTreeMap::new();
             let mut repeats = 0;
             for event in &events {
                 assert!(
@@ -190,10 +191,11 @@ mod mix {
                     "seed {seed}: a source and a task belong to the event's compartment"
                 );
                 match first.get(&event.payload) {
-                    Some(compartment) => {
+                    Some(&(compartment, len)) => {
                         assert_eq!(
-                            *compartment, event.compartment,
-                            "seed {seed}: a repeat names its own compartment's payload"
+                            (compartment, len),
+                            (event.compartment, event.len),
+                            "seed {seed}: a repeat names its own compartment's payload at its first length"
                         );
                         repeats += 1;
                     }
@@ -203,7 +205,7 @@ mod mix {
                             first.len() as u64,
                             "seed {seed}: a new payload takes the next index"
                         );
-                        first.insert(event.payload, event.compartment);
+                        first.insert(event.payload, (event.compartment, event.len));
                     }
                 }
             }
@@ -211,6 +213,16 @@ mod mix {
             assert_eq!(first.len() as u64, DISTINCT, "seed {seed}");
             let summed: u64 = distinct_lengths(&events).values().sum();
             assert_eq!(summed, mix::DISTINCT_BYTES, "seed {seed}");
+            // The plain stream's schedule alone, apart from the keyed attributes, differs from seed to seed. commentlint: allow(JUDGE)
+            let schedule: Vec<(u64, u64, u64, usize)> = events
+                .iter()
+                .map(|event| (event.task, event.source, event.payload, event.len))
+                .collect();
+            assert!(
+                !schedules.contains(&schedule),
+                "seed {seed}: the plain schedule repeats an earlier seed's"
+            );
+            schedules.push(schedule);
         }
     }
 
@@ -303,14 +315,15 @@ mod mix {
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     mod disk {
+        pub use std::collections::BTreeMap;
         pub use std::fs;
         pub use std::os::unix::fs::{MetadataExt, PermissionsExt};
         pub use std::path::{Path, PathBuf};
         pub use std::sync::Arc;
 
         pub use rusqlite::{Connection, OpenFlags};
-        pub use tod::footprint::{self, START, take_in};
-        pub use tod::stores::{self, BLOBS, RECORDS};
+        pub use tod::footprint::{self, take_in};
+        pub use tod::stores;
         pub use tod_blob_fs::{Durability, FsBlobStore};
         pub use tod_core::ports::blob_store::BlobStore;
         pub use tod_core::ports::record_store::{
@@ -322,11 +335,40 @@ mod mix {
         };
         pub use tod_store_sqlite::{SqliteStore, system_clock};
 
+        /// The ticket's values, written here apart from the code under test. commentlint: allow(JUDGE)
+        pub const START: u64 = 1_800_000_000_000;
+        pub const RECORDS: &str = "records";
+        pub const BLOBS: &str = "blobs";
+
         pub fn scratch(name: &str) -> PathBuf {
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("the scratch directory is made");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .expect("the scratch directory's mode is set");
             dir
+        }
+
+        /// Every entry under `dir` by its relative path, with a file's bytes and `None` for a directory. commentlint: allow(JUDGE)
+        pub fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+            let mut found = BTreeMap::new();
+            let mut pending = vec![dir.to_path_buf()];
+            while let Some(at) = pending.pop() {
+                for entry in fs::read_dir(&at).expect("the directory reads") {
+                    let path = entry.expect("the entry reads").path();
+                    let relative = path.strip_prefix(dir).expect("under dir").to_path_buf();
+                    if fs::symlink_metadata(&path)
+                        .expect("metadata reads")
+                        .is_dir()
+                    {
+                        pending.push(path);
+                        found.insert(relative, None);
+                    } else {
+                        found.insert(relative, Some(fs::read(&path).expect("the file reads")));
+                    }
+                }
+            }
+            found
         }
 
         /// `walk` gives the test an independent count of bytes allocated to regular files under `dir`.
@@ -384,8 +426,26 @@ mod mix {
     fn stores_creates_both_stores_under_one_root_and_opens_them_again() {
         let dir = scratch("mix-stores-create");
         fs::create_dir(dir.join("empty")).expect("an empty root is made");
+        fs::set_permissions(dir.join("empty"), fs::Permissions::from_mode(0o755))
+            .expect("the empty root's mode is set");
+        let wall = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is past the epoch")
+                .as_millis() as u64
+        };
+        // A fresh handle reads the host's system clock, which falls between two readings taken around it. commentlint: allow(JUDGE)
+        let host_clock = |records: &SqliteStore| {
+            let before = wall();
+            let now = records.now().expect("the store's clock reads").as_millis();
+            assert!(
+                before <= now && now <= wall(),
+                "the store reads the system clock"
+            );
+        };
         for root in [dir.join("absent"), dir.join("empty")] {
             let (records, blobs) = stores::create(&root).expect("both stores are made");
+            host_clock(&records);
             assert_eq!(blobs.durability(), Durability::Full);
             let scope = ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids");
             let compartment = CompartmentId::of(scope);
@@ -415,6 +475,7 @@ mod mix {
             assert_eq!(names(&root), [BLOBS, RECORDS]);
 
             let (records, blobs) = stores::open(&root).expect("both stores open again");
+            host_clock(&records);
             assert_eq!(blobs.durability(), Durability::Full);
             let read = blobs.get(compartment, &hash).expect("the blob store reads");
             assert_eq!(read.as_deref(), Some(&b"payload"[..]));
@@ -460,24 +521,46 @@ mod mix {
         let dir = scratch("mix-stores-one");
         let records_only = dir.join("records-only");
         fs::create_dir(&records_only).expect("the root is made");
-        drop(
-            SqliteStore::create(&records_only.join(RECORDS), host())
-                .expect("the record store is made"),
+        let records = SqliteStore::create(&records_only.join(RECORDS), host())
+            .expect("the record store is made");
+        let scope = ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids");
+        let compartment = CompartmentId::of(scope);
+        let cursor = SourceCursor::new(
+            SourceId::new("mix-source-0").expect("a source text"),
+            60_000,
+            scope,
+            compartment,
+            Timestamp::from_millis(START),
         );
+        records
+            .commit(Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent))
+            .expect("the cursor commits");
+        drop(records);
         let blobs_only = dir.join("blobs-only");
         fs::create_dir(&blobs_only).expect("the root is made");
-        drop(
-            FsBlobStore::create(&blobs_only.join(BLOBS), Durability::Full)
-                .expect("the blob store is made"),
-        );
+        let blobs = FsBlobStore::create(&blobs_only.join(BLOBS), Durability::Full)
+            .expect("the blob store is made");
+        blobs.put(compartment, b"payload").expect("the blob is put");
+        drop(blobs);
         for (root, held) in [(&records_only, RECORDS), (&blobs_only, BLOBS)] {
+            let before = snapshot(root);
             assert!(
                 matches!(stores::create(root), Err(stores::Error::OneStore)),
                 "create: {held}"
             );
+            assert_eq!(
+                snapshot(root),
+                before,
+                "create leaves the {held} root unchanged"
+            );
             assert!(
                 matches!(stores::open(root), Err(stores::Error::OneStore)),
                 "open: {held}"
+            );
+            assert_eq!(
+                snapshot(root),
+                before,
+                "open leaves the {held} root unchanged"
             );
             assert_eq!(names(root), [held], "the root keeps its one store alone");
         }
@@ -493,7 +576,90 @@ mod mix {
             FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
                 .expect("the blob store is made"),
         );
+        let before = snapshot(&dir);
         assert!(matches!(stores::open(&dir), Err(stores::Error::NotFull)));
+        assert_eq!(
+            snapshot(&dir),
+            before,
+            "the refused open leaves both stores unchanged"
+        );
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    /// An empty `records` beside a `NoSync` blob store: judging the blob store first answers `NotFull`, where the commentlint: allow(JUDGE)
+    /// record store's `open` would answer that `records` holds no store file. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_open_judges_the_blob_store_first() {
+        let dir = scratch("mix-stores-blob-first");
+        fs::create_dir(dir.join(RECORDS)).expect("an empty records directory is made");
+        drop(
+            FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
+                .expect("the blob store is made"),
+        );
+        let before = snapshot(&dir);
+        assert!(matches!(stores::open(&dir), Err(stores::Error::NotFull)));
+        assert_eq!(snapshot(&dir), before, "the refused open changes nothing");
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    /// A root that its group can write, and a link at the root's name, are refused by both functions, which make commentlint: allow(JUDGE)
+    /// neither store and leave the link's target as it was. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_refuses_a_shared_root_and_a_linked_root() {
+        let dir = scratch("mix-stores-private");
+        let shared = dir.join("shared");
+        fs::create_dir(&shared).expect("the root is made");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).expect("the mode is set");
+        let target = dir.join("target");
+        fs::create_dir(&target).expect("the link's target is made");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        let linked = dir.join("linked");
+        std::os::unix::fs::symlink(&target, &linked).expect("the link is made");
+        let trailing = PathBuf::from(format!("{}/", linked.display()));
+        for root in [&shared, &linked, &trailing] {
+            assert!(
+                matches!(stores::create(root), Err(stores::Error::NotPrivate)),
+                "create: {root:?}"
+            );
+            assert!(
+                matches!(stores::open(root), Err(stores::Error::NotPrivate)),
+                "open: {root:?}"
+            );
+        }
+        assert_eq!(names(&shared), Vec::<String>::new());
+        assert_eq!(names(&target), Vec::<String>::new());
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    /// `bench` refuses a name outside the measured two before any filesystem call, and fails where its commentlint: allow(JUDGE)
+    /// directory cannot be made, leaving the scratch parent's entries as they were. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn the_bench_fails_on_an_unknown_name_and_an_unusable_directory() {
+        let dir = scratch("mix-bench-refusals");
+        fs::write(dir.join("sentinel"), b"kept").expect("a sentinel is written");
+        fs::create_dir(dir.join("burst_intake")).expect("a directory of another name is made");
+        let before = snapshot(&dir);
+        for name in ["", ".", "..", "burst_intake", "hot-bytes", "/"] {
+            assert_eq!(
+                footprint::bench(name, &dir),
+                std::process::ExitCode::FAILURE,
+                "{name:?}"
+            );
+            assert_eq!(
+                snapshot(&dir),
+                before,
+                "{name:?} leaves the parent unchanged"
+            );
+        }
+        let file = dir.join("sentinel");
+        assert_eq!(
+            footprint::bench("hot_bytes", &file),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(snapshot(&dir), before, "a file as the parent stays a file");
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 
@@ -528,8 +694,29 @@ mod mix {
             .map(|n| SubjectId::mint(start, mint_draw(n)).expect("the start has ids"))
             .collect();
 
-        let records = SqliteStore::open(&records_dir, host()).expect("the record store opens");
+        let zero: tod_store_sqlite::HostClock = Arc::new(|| Timestamp::from_millis(0));
+        let records = SqliteStore::open(&records_dir, zero).expect("the record store opens");
         let blobs = FsBlobStore::open(&blobs_dir).expect("the blob store opens");
+        assert_eq!(blobs.durability(), Durability::NoSync);
+        assert_eq!(
+            records.now().expect("the store's clock reads"),
+            Timestamp::from_millis(START + TAKEN as u64 - 1),
+            "the last commit raised the clock mark to the last event's time"
+        );
+        for kind in [
+            RecordKind::Scope,
+            RecordKind::Task,
+            RecordKind::Wait,
+            RecordKind::Operation,
+            RecordKind::TraceEntry,
+            RecordKind::Subject,
+            RecordKind::Link,
+            RecordKind::Claim,
+            RecordKind::Note,
+        ] {
+            let rows = records.scan(kind).expect("the store scans");
+            assert!(rows.is_empty(), "the footprint writes no {kind:?}");
+        }
         let rows = records.scan(RecordKind::Event).expect("the store scans");
         assert_eq!(rows.len(), TAKEN, "every event scans back once");
         let mut stored = BTreeMap::new();
@@ -676,16 +863,16 @@ mod mix {
             }
         });
         let taken = take_in(&dir, 2_000);
+        assert!(
+            matches!(taken, Err(footprint::Error::EngineFile)),
+            "{taken:?}"
+        );
         opened
             .1
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the reader held the file open");
         release.0.send(()).expect("the reader waits");
         reader.join().expect("the reader ends");
-        assert!(
-            matches!(taken, Err(footprint::Error::EngineFile)),
-            "{taken:?}"
-        );
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 
@@ -714,11 +901,12 @@ mod mix {
             measure_line("bytes_per_event", &footprint),
             Some(line("bytes_per_event", per_event))
         );
+        let beyond = blobs
+            .checked_sub(footprint.distinct_bytes)
+            .expect("the blob store holds at least the distinct payloads' length");
         println!(
-            "records {records} blobs {blobs} distinct_bytes {} blobs_beyond_distinct {} distinct_payloads {}",
-            footprint.distinct_bytes,
-            blobs - footprint.distinct_bytes,
-            footprint.writing_puts
+            "records {records} blobs {blobs} distinct_bytes {} blobs_beyond_distinct {beyond} distinct_payloads {}",
+            footprint.distinct_bytes, footprint.writing_puts
         );
     }
 }
