@@ -1182,12 +1182,14 @@ provider's own marker.
   (`LengthMismatch`, `PromptHashMismatch`). Past `total_len` it reads and sums the remaining parts, so a later
   part's refusal still comes first and the length refusal states the whole sum, and it holds no more of their
   bytes. It hashes each part as it joins them within `total_len`, so the whole hash is judged whether or not the
-  bytes are held. Before the first read it reserves room for the offsets, fallibly. It keeps the reader's buffer of
-  the first nonempty part as the prompt's and then reserves room beside it for exactly the rest of `total_len`,
-  fallibly, so no request for the prompt's bytes comes before that part's read and a prompt that one part fills
-  needs one copy of it, not two; an append within that room grows nothing, so a prompt of a size the allocator
-  grants is never refused by a doubling of the room past it. The reader's own copy of each part stays
-  infallible. A reservation that fails releases the bytes in the same way, and a
+  bytes are held. It reserves nothing before the first read. It keeps the reader's buffer of the first nonempty
+  part as the prompt's and then reserves, fallibly, room beside it for exactly the rest of `total_len` and room
+  for every breakpoint's offset, writing offset zero for each breakpoint ahead of that part; where every part is
+  empty it reserves the offsets' room after the last read. So no request for the prompt's bytes or its offsets
+  comes before that part's read, the reader's copy of that part needs room for itself alone, and a prompt that
+  one part fills needs one copy of it, not two; an append within that room grows nothing, so a prompt of a size
+  the allocator grants is never refused by a doubling of the room past it. The reader's own copy of each part
+  stays infallible. A reservation that fails releases the bytes in the same way, and a
   rebuild whose parts, length and whole hash all pass then refuses as `TraceError::PromptTooLarge`, an appended
   variant; a wrong hash is `PromptHashMismatch` whether or not the bytes could be held. Recording holds one part
   at a time and applies no such limit, so a small manifest that repeats a large blob records and its rebuild can
@@ -1209,7 +1211,9 @@ provider's own marker.
   holds `unsafe`. The allocator is how a test makes a reservation fail without exhausting the host's memory. The
   binary pins the refusal after every part read and the hash's precedence over it; that the offsets' reservation
   alone refuses; that reads after the release keep each part's index and reference and end at a part's error; the
-  exact reservation; and, under the byte budget, that a prompt one part fills rebuilds in room for one copy of it.
+  exact reservation; under the byte budget, that a prompt one part fills rebuilds in room for one copy of it;
+  and that the offsets' room is reserved after the reader's copy of the first nonempty part, so a budget that
+  holds that copy and too little room beside it for the offsets refuses as `PromptTooLarge`.
   Each manifest refused as `PromptTooLarge` has a twin, the same manifest unarmed or less one part and its
   breakpoint, that rebuilds, so the binary shows the refusal comes from the failed reservation and from no fixed size. It shows no
   bound on a prompt's bytes, and none stands until the runner's package measures real requests and sets it.

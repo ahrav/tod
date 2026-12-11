@@ -329,3 +329,50 @@ fn reads_after_the_release_follow_the_manifest_and_stop_at_a_part_error() {
         "the reads end at the part that refused"
     );
 }
+
+/// The rebuild reserves the offsets' room only after the read of the first part that holds bytes, so the
+/// reader's copy of that part comes first. The thread's budget holds one copy of the part and too little room
+/// beside it for the offsets: the reader's copy succeeds and the offsets' reservation is refused as
+/// `PromptTooLarge`, ahead of the part or behind empty parts, whose breakpoints take offset zero. A budget that
+/// holds the copy and the offsets' room rebuilds the same manifest.
+#[test]
+fn the_offsets_are_reserved_after_the_first_read_that_holds_bytes() {
+    /// The budget's room beside one copy of the part, less than the offsets' room.
+    const SLACK: usize = 64;
+    /// Breakpoints enough that their offsets' room passes `SLACK`.
+    const COUNT: usize = 4 * SLACK / std::mem::size_of::<u64>();
+    let part = vec![0x96_u8; PART];
+    let hash = ContentHash::of(&part);
+    let stated = u64::try_from(PART).expect("a test length fits u64");
+    let room = COUNT * std::mem::size_of::<u64>();
+    assert!(
+        room > SLACK && room <= PART,
+        "the offsets' room fits the budget alone"
+    );
+    for first in [0, COUNT - 1] {
+        let mut parts = vec![EvidenceRef::Blob(ContentHash::of(b"")); COUNT];
+        parts[first] = EvidenceRef::Blob(hash);
+        let last = u64::try_from(COUNT).expect("a test count fits u64");
+        let manifest =
+            Manifest::new(parts, (1..=last).collect(), stated, hash).expect("rising breakpoints");
+        let read = |index: usize, _: &EvidenceRef| {
+            Ok(if index == first {
+                part.clone()
+            } else {
+                Vec::new()
+            })
+        };
+        assert_eq!(
+            within_room(PART + SLACK, || manifest.rebuild(read)),
+            Err(TraceError::PromptTooLarge),
+            "the reader's copy comes before the offsets' reservation, which is refused"
+        );
+        let prompt = within_room(PART + room, || manifest.rebuild(read))
+            .expect("room for the copy and the offsets rebuilds");
+        assert_eq!(prompt.bytes(), &part[..]);
+        let offsets: Vec<u64> = (0..COUNT)
+            .map(|at| if at < first { 0 } else { stated })
+            .collect();
+        assert_eq!(prompt.breakpoint_offsets(), &offsets[..]);
+    }
+}

@@ -269,20 +269,17 @@ impl Manifest {
     }
 
     /// Reads every part in order, sums the lengths and hashes the bytes while the sum stays within `total_len`.
-    /// It reserves room for the offsets before the first read. It reuses the first nonempty part's buffer for
-    /// the prompt and requests `total_len - bytes.len()` additional bytes. It holds both buffers while the
-    /// reservations succeed and the sum stays within `total_len`, and releases both at the first point where
-    /// either fails.
+    /// Until the first nonempty part, `Out::Empty` counts the breakpoints passed, each at offset zero. If the
+    /// first nonempty part fits within `total_len`, `Out::join` reuses its buffer as the prompt buffer and then
+    /// reserves the remaining bytes up to `total_len`, then space for `self.breakpoints.len()` offsets. If every
+    /// part is empty, `join` reserves space for all offsets after the last read. A failed reservation or a
+    /// running length above `total_len` releases both buffers, and `join` continues reading in manifest order
+    /// until a read fails or the parts end.
     fn join<F>(&self, mut read: F) -> Result<Joined, TraceError>
     where
         F: FnMut(usize, &EvidenceRef) -> Result<Vec<u8>, TraceError>,
     {
-        let mut offsets = Vec::new();
-        let mut out = if offsets.try_reserve_exact(self.breakpoints.len()).is_ok() {
-            Out::Empty(offsets)
-        } else {
-            Out::Released
-        };
+        let mut out = Out::Empty(0);
         let mut actual: u128 = 0;
         let mut hasher = blake3::Hasher::new();
         let mut breakpoints = self.breakpoints.iter().copied().peekable();
@@ -291,18 +288,19 @@ impl Manifest {
             actual += part.len() as u128;
             out = if actual <= u128::from(self.total_len) {
                 hasher.update(&part);
-                out.join(part, self.total_len)
+                out.join(part, self.total_len, self.breakpoints.len())
             } else {
                 Out::Released
             };
-            if breakpoints.next_if_eq(&(index as u64 + 1)).is_some()
-                && let Some(offsets) = out.offsets()
-            {
-                offsets.push(actual as u64);
+            if breakpoints.next_if_eq(&(index as u64 + 1)).is_some() {
+                out.breakpoint(actual as u64);
             }
         }
         let (bytes, offsets) = match out {
-            Out::Empty(offsets) => (Some(Vec::new()), Some(offsets)),
+            Out::Empty(zeros) => match zero_offsets(zeros, self.breakpoints.len()) {
+                Some(offsets) => (Some(Vec::new()), Some(offsets)),
+                None => (None, None),
+            },
             Out::Held(bytes, offsets) => (Some(bytes), Some(offsets)),
             Out::Released => (None, None),
         };
@@ -315,27 +313,40 @@ impl Manifest {
     }
 }
 
-/// `Manifest::join` retains only the offsets until the first nonempty part, then that part's bytes and the
-/// offsets. A reservation failure or a running sum above `total_len` moves `Out` to `Released`.
+/// `count` is the manifest's total breakpoint count, so one reservation covers all offsets; `zeros` counts the
+/// breakpoints already passed at offset zero. `None` is a failed reservation.
+fn zero_offsets(zeros: usize, count: usize) -> Option<Vec<u64>> {
+    let mut offsets = Vec::new();
+    offsets.try_reserve_exact(count).ok()?;
+    offsets.resize(zeros, 0);
+    Some(offsets)
+}
+
+/// The state of `Manifest::join`. `Empty` counts the breakpoints passed before the first nonempty part, each at
+/// offset zero. `Held` holds the prompt's bytes and the breakpoint offsets. A reservation failure or a running
+/// sum above `total_len` moves `Out` to `Released`.
 enum Out {
-    Empty(Vec<u64>),
+    Empty(usize),
     Held(Vec<u8>, Vec<u64>),
     Released,
 }
 
 impl Out {
     /// `Manifest::join` calls `Out::join` only when the running sum, including `part`, is at most `total_len`.
-    /// `Out::join` reuses the first nonempty `part` as `bytes` and requests `total_len - bytes.len()`
-    /// additional bytes; a failed request moves `Out` to `Released`.
-    fn join(self, part: Vec<u8>, total_len: u64) -> Self {
+    /// The first nonempty `part` becomes the prompt's buffer. After the reader returns `part`, `Out::join`
+    /// reserves the rest of `total_len`, then room for `count` offsets. A failed reservation moves `Out` to
+    /// `Released`.
+    fn join(self, part: Vec<u8>, total_len: u64, count: usize) -> Self {
         match self {
-            Self::Empty(offsets) if part.is_empty() => Self::Empty(offsets),
-            Self::Empty(offsets) => {
+            Self::Empty(zeros) if part.is_empty() => Self::Empty(zeros),
+            Self::Empty(zeros) => {
                 let mut bytes = part;
                 let rest = usize::try_from(total_len)
                     .ok()
                     .and_then(|total| total.checked_sub(bytes.len()));
-                if rest.is_some_and(|rest| bytes.try_reserve_exact(rest).is_ok()) {
+                if rest.is_some_and(|rest| bytes.try_reserve_exact(rest).is_ok())
+                    && let Some(offsets) = zero_offsets(zeros, count)
+                {
                     Self::Held(bytes, offsets)
                 } else {
                     Self::Released
@@ -349,10 +360,12 @@ impl Out {
         }
     }
 
-    fn offsets(&mut self) -> Option<&mut Vec<u64>> {
+    /// `at` is the byte length of the prefix that ends at the breakpoint.
+    fn breakpoint(&mut self, at: u64) {
         match self {
-            Self::Empty(offsets) | Self::Held(_, offsets) => Some(offsets),
-            Self::Released => None,
+            Self::Empty(zeros) => *zeros += 1,
+            Self::Held(_, offsets) => offsets.push(at),
+            Self::Released => {}
         }
     }
 }
