@@ -9,6 +9,10 @@
 //! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
 //! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
 //! takes its place.
+//!
+//! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
+
+#![forbid(unsafe_code)]
 
 use std::fmt;
 
@@ -26,6 +30,7 @@ mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod queue;
 mod router;
 mod tasks;
 

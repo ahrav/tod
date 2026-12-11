@@ -12,9 +12,20 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
         .fence(lease.task, lease.token)
 }
 
+/// `expiry` requires `now + LEASE_TERM_MS < u64::MAX`, so the store's clock can pass the expiry, and returns
+/// `OutOfRange` on equality or overflow.
+fn expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
+    now.as_millis()
+        .checked_add(LEASE_TERM_MS)
+        .filter(|&at| at < u64::MAX)
+        .map(Timestamp::from_millis)
+        .ok_or(KernelError::OutOfRange)
+}
+
 impl Kernel {
     /// A lease is live while the store's clock stands at or before its expiry; another worker's claim is
-    /// granted once the clock passes it. Each grant raises the fencing token.
+    /// granted once the clock passes it. Each grant raises the fencing token. If the raised token would reach
+    /// `u64::MAX`, `claim` returns `OutOfRange`.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
         self.attempt(|| {
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
@@ -31,19 +42,38 @@ impl Kernel {
             let token = held
                 .fencing_token
                 .successor()
+                .filter(|token| token.successor().is_some())
                 .ok_or(KernelError::OutOfRange)?;
-            let expires_at = now
-                .as_millis()
-                .checked_add(LEASE_TERM_MS)
-                .filter(|&at| at < u64::MAX)
-                .ok_or(KernelError::OutOfRange)?;
-            let expires_at = Timestamp::from_millis(expires_at);
+            let expires_at = expiry(now)?;
             held.state = state;
             held.lease_holder = Some(self.worker);
             held.lease_expires_at = Some(expires_at);
             held.fencing_token = token;
             let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
             Ok(Plan::Commit(put, Lease::new(task, token, expires_at)))
+        })
+    }
+
+    /// `renew` sets expiry to the store time at renewal plus `LEASE_TERM_MS`.
+    pub fn renew(&self, lease: &Lease) -> Result<Lease, KernelError> {
+        self.attempt(|| {
+            let held = self.fetch::<Task>(Key::Task(lease.task))?;
+            if held.0.state == TaskState::Cancelled {
+                return Err(KernelError::TaskCancelled);
+            }
+            let (mut task, version) = self.fenced(lease, held)?;
+            if task.state != TaskState::Running {
+                return Err(KernelError::IllegalTransition);
+            }
+            let expires_at = expiry(self.now()?)?;
+            task.lease_expires_at = Some(expires_at);
+            let put = Transaction::new()
+                .fence(lease.task, lease.token)
+                .put(Record::Task(task), Expect::Version(version));
+            Ok(Plan::Commit(
+                put,
+                Lease::new(lease.task, lease.token, expires_at),
+            ))
         })
     }
 
