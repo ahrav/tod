@@ -193,13 +193,14 @@ mod tests {
     use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
     use tod_core::ports::entropy::Entropy;
     use tod_core::ports::record_store::{
-        CommitError, Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+        CommitError, Expect, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
+        Transaction, Versioned,
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, Locator,
-        ModelVersion, PayloadRef, RunId, ScopeId, TaskId, Timestamp, TraceEntry, TraceId,
-        TraceKind, WorkerId,
+        CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, EventId, EvidenceRef,
+        InstructionVersion, Key, Locator, ModelVersion, PayloadRef, RunId, ScopeId, SourceId,
+        TaskId, Timestamp, TraceEntry, TraceId, TraceKind, WorkerId,
     };
     use tod_core::trace::{
         MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError,
@@ -372,6 +373,33 @@ mod tests {
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
             self.inner.scan(kind)
+        }
+
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
