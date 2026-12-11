@@ -312,11 +312,17 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         (arrivals.to_vec(), last),
         "reads return every delivery in push order and reach the last"
     );
-    assert_eq!(
-        read(&source, Position::START, n + 1),
-        read(&source, Position::START, n + 1),
-        "a read consumes nothing"
-    );
+    for _ in 0..2 {
+        let batch = read(&source, Position::START, n + 1);
+        let taken = batch.arrivals().len();
+        assert!(taken > 0, "a read returns a delivery while one is pending");
+        assert_eq!(
+            (batch.arrivals(), batch.position()),
+            (&arrivals[..taken], positions[taken - 1]),
+            "a read consumes nothing: each unacknowledged read returns its own prefix of the arrivals and \
+             reaches its own last position"
+        );
+    }
     for max in 1..=n {
         let batch = read(&source, Position::START, max);
         let taken = batch.arrivals().len();

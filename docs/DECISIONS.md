@@ -638,7 +638,8 @@ lets a burst arrive while the service is stopped (I5). How a pushed source hands
 left to a later package (OQ3), and this port adds nothing for it.
 
 `read` returns up to `max` deliveries after the greater of `after` and the acknowledged position, in push order,
-and consumes nothing, so a repeated read returns the same batch. A batch may hold fewer than `max` deliveries, as a
+and consumes nothing, so each repeated read returns a prefix of the same deliveries and reaches the position of
+its own last arrival. A batch may hold fewer than `max` deliveries, as a
 source that pages its answers does, but it holds at least one when `max` is above zero and a delivery stands past
 that start, so only an empty batch shows the source drained and the kernel reads until one comes back empty. A
 `Batch` holds the read's `Arrival` values in push order and the position the read reached: the last arrival's, or

@@ -46,20 +46,22 @@ impl TaskEngine for InMemoryTaskEngine {
 /// claimed, made for this call; the suite leaves each held by a worker it mints from `run`, so a caller over a
 /// shared engine passes fresh tasks and a fresh `run` for each call. The engine keeps each grant live while the
 /// suite runs. The suite sees one grant per task, so it checks the first grant's token against the initial one
-/// and leaves the rise across holders to a case whose engine can end a hold.
+/// and leaves the rise across holders to a case whose engine can end a hold. Each holder then claims its task
+/// again, after the other workers were refused, and gets its grant's token.
 pub fn conformance(engine: &dyn TaskEngine, tasks: [TaskId; 2], run: u64) {
     assert_ne!(tasks[0], tasks[1], "the caller passes two distinct tasks");
     let at = Timestamp::from_millis(0);
     let draw = u128::from(run) << 16;
     let [first, second, rival] =
         [1, 2, 3].map(|n| WorkerId::mint(at, draw | n).expect("time 0 lies inside the id range"));
-    for (task, worker) in [(tasks[0], first), (tasks[1], second)] {
+    let grants = [(tasks[0], first), (tasks[1], second)].map(|(task, worker)| {
         let granted = engine.claim(task, worker).expect("claim answers");
         assert!(
             granted.is_some_and(|token| token > FencingToken::INITIAL),
             "the first claim on a fresh task is granted, with a token above the initial one"
         );
-    }
+        (task, worker, granted)
+    });
     for (task, worker) in [
         (tasks[0], rival),
         (tasks[0], rival),
@@ -71,5 +73,53 @@ pub fn conformance(engine: &dyn TaskEngine, tasks: [TaskId; 2], run: u64) {
             Ok(None),
             "a second worker's claim on a held task gives none, and again after a refusal"
         );
+    }
+    for (task, worker, granted) in grants {
+        assert_eq!(
+            engine.claim(task, worker),
+            Ok(granted),
+            "a repeat claim by the holder of a live grant reports that grant's token and is no new grant"
+        );
+        assert_eq!(
+            engine.claim(task, rival),
+            Ok(None),
+            "a holder's repeat claim keeps its grant against another worker"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InMemoryTaskEngine, TaskEngine, conformance};
+    use crate::port_error::PortError;
+    use crate::records::{FencingToken, TaskId, Timestamp, WorkerId};
+
+    /// Grants a new, higher token on each claim by the holder.
+    #[derive(Default)]
+    struct Regrants {
+        inner: InMemoryTaskEngine,
+        claims: std::sync::atomic::AtomicU64,
+    }
+
+    impl TaskEngine for Regrants {
+        fn claim(&self, task: TaskId, worker: WorkerId) -> Result<Option<FencingToken>, PortError> {
+            let claims = self
+                .claims
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let granted = self.inner.claim(task, worker)?;
+            Ok(granted.map(|_| FencingToken::new(claims + 1).expect("every u64 is a token")))
+        }
+    }
+
+    fn tasks() -> [TaskId; 2] {
+        [1, 2].map(|draw| TaskId::mint(Timestamp::from_millis(1), draw).expect("a time in range"))
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a repeat claim by the holder of a live grant reports that grant's token"
+    )]
+    fn the_suite_refuses_a_new_grant_on_a_holders_repeat_claim() {
+        conformance(&Regrants::default(), tasks(), 1);
     }
 }

@@ -26,7 +26,11 @@ pub const TRANSACTION_BOUND: usize = 64;
 /// once the whole commit survives a restart of that store.
 pub trait RecordStore: Send + Sync {
     /// The store clock returns nondecreasing timestamps. The kernel uses that clock for every timestamp it
-    /// stores.
+    /// stores. Two promises hold for every store: readings on one handle never go back, and after a commit
+    /// applied on any handle, every later `now` on any handle returns at least every reading that handle took
+    /// before the commit. The check of [`conformance`] that `now` never goes back across handles is a
+    /// requirement on the handles a caller passes to that suite: handles that share one clock, as the in-memory
+    /// store's handles do.
     fn now(&self) -> Result<Timestamp, PortError>;
 
     /// `get` returns the versioned record at `key`, or `None` if `key` is absent. An `Err` from a read says
@@ -516,26 +520,31 @@ fn judge(
 /// store clock above 0. It asserts every rule twice, the second time with the two handles exchanged. Each of
 /// the two passes stores more than 1,000 subjects and reads them back through one scan. Each reading of `now` it
 /// takes, the one its keys are minted from included, is compared with the reading before it, so a clock that
-/// goes back at any point between two of them fails the suite. It runs on every store clock: past the last
+/// goes back at any point between two of them fails the suite. The comparisons between readings of the two
+/// handles are a requirement on the handles a caller passes, beside the two promises of [`RecordStore::now`]:
+/// `store` and `other` share one clock, as the in-memory store's handles do. Each row a scan returns is read
+/// again through `get`, which returns that same row. It runs on every store clock: past the last
 /// millisecond an id holds, its ids carry that millisecond and its records keep the store's reading.
 pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
     let mut mint = Mint::new(store.now().expect("now answers"), run);
     let mut last = mint.at;
-    for (store, other) in [(store, other), (other, store)] {
+    let since = [
+        "now never goes back between the mint's reading and the suite's first pass",
+        "now never goes back between the suite's passes",
+    ];
+    for (since, (store, other)) in since.into_iter().zip([(store, other), (other, store)]) {
         let opening = (
             store.now().expect("now answers"),
             other.now().expect("now answers"),
         );
-        assert!(
-            last <= opening.0,
-            "now never goes back between the suite's passes"
-        );
+        assert!(last <= opening.0, "{since}");
         let probed = empty_reads(store, &mut mint);
         put_under_absent(store, probed);
         put_under_version(store, &mut mint);
         check_guards_a_key_it_does_not_write(store, &mut mint);
         failed_guard_applies_nothing(store, &mut mint);
         mixed_kinds_land_together(store, &mut mint);
+        cursors_keep_each_failure_kind(store, &mut mint);
         fence_passes_the_current_token_only(store, other, &mut mint);
         unfenced_put_ignores_the_token(store, &mut mint);
         scan_returns_one_kind_in_key_order(store, &mut mint);
@@ -574,8 +583,13 @@ impl Mint {
         }
     }
 
+    /// # Panics
+    ///
+    /// On the 65,536th draw of one run: a draw holds its count in the 16 bits below `run`.
     fn draw(&mut self) -> u128 {
-        self.draws += 1;
+        self.draws = self.draws.checked_add(1).expect(
+            "a run of the suite mints at most 65,535 draws: the count fills the 16 bits below run",
+        );
         (u128::from(self.run) << 16) | u128::from(self.draws)
     }
 
@@ -660,7 +674,8 @@ impl Mint {
                     event.subjects = vec![second, first, second];
                     event.kind = Self::long("conformance-", EventKind::MAX_LEN, EventKind::new);
                     let source = Self::long(" Source\n ", SourceId::MAX_LEN, SourceId::new);
-                    let key = Self::long(&self.ascii(), DeliveryKey::MAX_LEN, DeliveryKey::new);
+                    let head = format!(" {}\n ", self.ascii());
+                    let key = Self::long(&head, DeliveryKey::MAX_LEN, DeliveryKey::new);
                     event.delivery_id = DeliveryId::new(source, key);
                     event.status = EventStatus::Handled;
                     event.task = Some(self.task().id);
@@ -805,7 +820,8 @@ impl Mint {
             }
             RecordKind::SourceCursor => {
                 let source = if full {
-                    Self::long(&self.ascii(), SourceId::MAX_LEN, SourceId::new)
+                    let head = format!(" {}\n ", self.ascii());
+                    Self::long(&head, SourceId::MAX_LEN, SourceId::new)
                 } else {
                     Self::label(&self.text(), SourceId::new)
                 };
@@ -813,9 +829,7 @@ impl Mint {
                 if full {
                     cursor.position = Position::new(u64::MAX).expect("a valid position");
                     cursor.checked_at = Some(Timestamp::from_millis(u64::MAX));
-                    let failure = PortError::new(PortErrorKind::Refused, "conformance");
-                    let failed_at = Timestamp::from_millis(u64::MAX - 1);
-                    cursor.last_failure = Some(IntakeFailure::new(failed_at, failure));
+                    cursor.last_failure = Some(Self::failure(PortErrorKind::Refused));
                     cursor.stale_after_ms = u64::MAX;
                 }
                 Record::SourceCursor(cursor)
@@ -835,6 +849,19 @@ impl Mint {
                 Record::Note(note)
             }
         }
+    }
+
+    /// A failure of `kind` whose detail stands at the bound, with a space at each end and a line break.
+    fn failure(kind: PortErrorKind) -> IntakeFailure {
+        let error = Self::long(" Failure \u{c9}\n ", PortError::MAX_DETAIL_LEN, |detail| {
+            Ok::<_, TextError>(PortError::new(kind, detail))
+        });
+        assert_eq!(
+            error.detail().len(),
+            PortError::MAX_DETAIL_LEN,
+            "the detail stands at its bound"
+        );
+        IntakeFailure::new(Timestamp::from_millis(u64::MAX - 1), error)
     }
 
     fn fresh_scope(&mut self) -> Scope {
@@ -881,7 +908,10 @@ impl Mint {
             .filter_map(|kind| {
                 let mut record = self.record(kind, false);
                 match &mut record {
-                    Record::Scope(record) => record.id = ScopeId::mint(ids, draw)?,
+                    Record::Scope(record) => {
+                        record.id = ScopeId::mint(ids, draw)?;
+                        record.scope = record.id;
+                    }
                     Record::Event(record) => record.id = EventId::mint(ids, draw)?,
                     Record::Task(record) => record.id = TaskId::mint(ids, draw)?,
                     Record::Wait(record) => {
@@ -991,6 +1021,16 @@ fn scan(store: &dyn RecordStore, kind: RecordKind) -> Vec<Versioned> {
             .all(|pair| pair[0].record().key() < pair[1].record().key()),
         "a scan of {kind:?} returns each key once, in key order"
     );
+    for row in &rows {
+        assert_eq!(
+            store
+                .get(&row.record().key())
+                .expect("get answers")
+                .as_ref(),
+            Some(row),
+            "get reads each row a scan of {kind:?} returns"
+        );
+    }
     rows
 }
 
@@ -1621,6 +1661,25 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
 }
 
+fn cursors_keep_each_failure_kind(store: &dyn RecordStore, mint: &mut Mint) {
+    let kinds = [
+        PortErrorKind::Unavailable,
+        PortErrorKind::Refused,
+        PortErrorKind::OutcomeUnknown,
+    ];
+    for failed in kinds {
+        let mut record = mint.record(RecordKind::SourceCursor, true);
+        let Record::SourceCursor(cursor) = &mut record else {
+            unreachable!("the mint builds a cursor for the cursor kind");
+        };
+        cursor.last_failure = Some(Mint::failure(failed));
+        put_new(store, &record);
+        let rule = format!("a cursor keeps a failure of {failed:?} with its whole detail");
+        holds(store, &record, 1, &rule);
+        scans(store, &record, 1, &rule);
+    }
+}
+
 fn fence_passes_the_current_token_only(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
@@ -1909,14 +1968,26 @@ fn now_never_goes_back(
     let second = store.now().expect("now answers");
     let third = other.now().expect("now answers");
     let fourth = store.now().expect("now answers");
-    assert!(opening.0 <= opening.1, "now never goes back across handles");
+    assert!(
+        opening.0 <= opening.1,
+        "now never goes back from a pass's opening reading to its peer's"
+    );
     assert!(
         opening.1 <= first,
         "now never goes back across the suite's commits"
     );
-    assert!(first <= second, "now never goes back");
-    assert!(second <= third, "now never goes back across handles");
-    assert!(third <= fourth, "now never goes back across handles");
+    assert!(
+        first <= second,
+        "now never goes back between two readings on one handle"
+    );
+    assert!(
+        second <= third,
+        "now never goes back from a handle to its peer after the commits"
+    );
+    assert!(
+        third <= fourth,
+        "now never goes back from the peer to the handle after the commits"
+    );
     fourth
 }
 
@@ -2075,19 +2146,79 @@ mod tests {
         conformance(&store, &other, 1);
     }
 
+    /// A scan of `Operation` also returns, in key order, one operation that no `get` reads.
+    struct Padded<'a> {
+        inner: &'a InMemoryRecordStore,
+    }
+
+    impl RecordStore for Padded<'_> {
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.inner.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.inner.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            let mut rows = self.inner.scan(kind)?;
+            if kind == RecordKind::Operation {
+                let mut mint = Mint::new(Timestamp::from_millis(0), 99);
+                let extra = mint.record(RecordKind::Operation, false);
+                rows.push(Versioned::new(extra, 1));
+                rows.sort_by_key(|row| row.record().key());
+            }
+            Ok(rows)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "get reads each row a scan of Operation returns")]
+    fn the_suite_reads_each_scanned_row_through_get() {
+        let inner = InMemoryRecordStore::new();
+        let worker = inner.worker();
+        conformance(&Padded { inner: &inner }, &Padded { inner: &worker }, 1);
+    }
+
+    #[test]
+    fn the_siblings_are_well_formed() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 1);
+        for record in mint.siblings() {
+            match record {
+                Record::Scope(scope) => assert!(scope.is_well_formed(), "the sibling scope"),
+                Record::Task(task) => assert!(task.is_well_formed(), "the sibling task"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a run of the suite mints at most 65,535 draws")]
+    fn a_draw_past_the_counters_bound_panics() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 1);
+        mint.draws = u16::MAX;
+        let _past = mint.draw();
+    }
+
     #[test]
     fn the_suite_passes_a_clock_that_holds_still() {
         run_scripted(usize::MAX);
     }
 
     #[test]
-    #[should_panic(expected = "now never goes back")]
+    #[should_panic(
+        expected = "now never goes back between the mint's reading and the suite's first pass"
+    )]
     fn the_suite_compares_the_mint_reading() {
         run_scripted(1);
     }
 
     #[test]
-    #[should_panic(expected = "now never goes back")]
+    #[should_panic(expected = "now never goes back between the suite's passes")]
     fn the_suite_compares_readings_across_its_passes() {
         run_scripted(7);
     }
