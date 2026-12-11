@@ -5456,6 +5456,32 @@ mod tests {
     }
 
     #[test]
+    fn the_second_suite_walks_each_time_entry_past_four_times_the_bound() {
+        let store = InMemoryRecordStore::new();
+        store.set(Timestamp::from_millis(1_000));
+        let observer = store.worker();
+        let mut mint = Mint::new(Timestamp::from_millis(1_000), 99);
+        let mut held = Vec::new();
+        for _ in 0..=4 * PAGE_BOUND {
+            let task = super::due_task(&mut mint, TaskState::Pending, super::DUE_AT, None);
+            held.extend([
+                task,
+                super::due_wait(&mut mint, WaitState::Open, super::DUE_AT),
+            ]);
+        }
+        for batch in held.chunks(TRANSACTION_BOUND) {
+            let rule = "the records at the fixtures' time land";
+            assert_eq!(store.commit(super::put_all(batch)), Ok(()), "{rule}");
+        }
+        run_indexed(&store, 1);
+        let rule = "the suite leaves each record it did not write at its body and version";
+        for record in held {
+            let row = observer.get(&record.key());
+            assert_eq!(row, Ok(Some(Versioned::new(record, 1))), "{rule}");
+        }
+    }
+
+    #[test]
     fn the_suite_runs_past_the_id_time_range() {
         for millis in [(1 << 48) - 1, 1 << 48, u64::MAX] {
             let store = InMemoryRecordStore::new();
