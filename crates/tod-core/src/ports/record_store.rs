@@ -3878,7 +3878,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::{
         CommitError, Expect, InMemoryRecordStore, IndexEntry, Key, Mint, PAGE_BOUND, PageLimit,
@@ -4314,6 +4314,8 @@ mod tests {
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
+    /// The caching faults keep indexed answers by query on their own handle and drop them on that handle's
+    /// successful commits.
     struct Faulty<'a> {
         inner: &'a InMemoryRecordStore,
         fault: Fault,
@@ -4325,6 +4327,7 @@ mod tests {
         times: Mutex<BTreeMap<Key, Timestamp>>,
         answers: Mutex<Vec<(String, Box<dyn Any + Send>)>>,
         ghosts: Mutex<Vec<Record>>,
+        own: Mutex<BTreeMap<Key, Versioned>>,
         stray: Option<Key>,
     }
 
@@ -4341,6 +4344,7 @@ mod tests {
                 times: Mutex::new(BTreeMap::new()),
                 answers: Mutex::new(Vec::new()),
                 ghosts: Mutex::new(Vec::new()),
+                own: Mutex::new(BTreeMap::new()),
                 stray: None,
             }
         }
@@ -4564,12 +4568,13 @@ mod tests {
             Ok(answer)
         }
 
-        fn wrote(&self, key: &Key) -> bool {
-            let puts = self.puts.lock().unwrap_or_else(PoisonError::into_inner);
-            puts.contains(key)
+        fn own_rows(&self) -> MutexGuard<'_, BTreeMap<Key, Versioned>> {
+            self.own.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        /// `None` indicates that `first_suite_commit` leaves the transaction unhandled.
+        /// `None` indicates that `first_suite_commit` leaves the transaction unhandled. A `Some` outcome returns from
+        /// `commit` ahead of its bookkeeping: the `puts`, `firsts`, `left`, `times`, `dead`, `frozen` and `answers`
+        /// logs.
         fn first_suite_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
             let held = |key: &Key| self.inner.get(key).ok().flatten();
             let (guards, puts) = (&transaction.guards, &transaction.puts);
@@ -4594,20 +4599,32 @@ mod tests {
                 }
                 Fault::FailedCheckAppliesThePuts => {
                     let outcome = commit(guards, puts);
-                    let check = |key: &Key, guard: &Guard| matches!(guard, Guard::Check(held, _) if held == key);
-                    let checked = |key: &Key| guards.iter().any(|guard| check(key, guard));
+                    let checked = |key: &Key| {
+                        let check = |guard: &Guard| matches!(guard, Guard::Check(checked_key, _) if checked_key == key);
+                        guards.iter().any(check)
+                    };
                     if matches!(&outcome, Err(CommitError::Conflict(key)) if checked(key)) {
                         let _ = commit(&[], puts);
                     }
                     Some(outcome)
                 }
                 Fault::RefusedPutsScan => {
-                    let empty = puts.iter().filter(|put| held(&put.key()).is_none());
-                    let empty: Vec<Record> = empty.map(|put| put.record.clone()).collect();
                     let outcome = commit(guards, puts);
                     if outcome.is_err() {
                         let mut ghosts = self.ghosts.lock().unwrap_or_else(PoisonError::into_inner);
-                        ghosts.extend(empty);
+                        ghosts.extend(puts.iter().map(|put| put.record.clone()));
+                    }
+                    Some(outcome)
+                }
+                Fault::ReadsOnlyItsOwnWrites => {
+                    let rows = puts.iter().filter_map(|put| {
+                        let row = Versioned::new(put.record.clone(), put.expect.next()?);
+                        Some((put.key(), row))
+                    });
+                    let rows: Vec<(Key, Versioned)> = rows.collect();
+                    let outcome = commit(guards, puts);
+                    if outcome.is_ok() {
+                        self.own_rows().extend(rows);
                     }
                     Some(outcome)
                 }
@@ -4669,7 +4686,7 @@ mod tests {
                     Ok(Some(Versioned::new(Record::Task(task), 1)))
                 }
                 (Fault::NotesReadAsAbsent, Key::Note(_)) => Ok(None),
-                (Fault::ReadsOnlyItsOwnWrites, _) if !self.wrote(key) => Ok(None),
+                (Fault::ReadsOnlyItsOwnWrites, _) => Ok(self.own_rows().get(key).cloned()),
                 _ => Ok(row),
             }
         }
@@ -4697,7 +4714,9 @@ mod tests {
                 });
             }
             if self.fault == Fault::ReadsOnlyItsOwnWrites {
-                rows.retain(|row| self.wrote(&row.record().key()));
+                let own = self.own_rows();
+                let own = own.values().filter(|row| row.record().kind() == kind);
+                rows = own.cloned().collect();
             }
             Ok(rows)
         }
@@ -5142,6 +5161,35 @@ mod tests {
     #[should_panic(expected = "the other handle scans the first handle's write")]
     fn the_first_suite_catches_a_handle_that_reads_its_own_writes_only() {
         run_first_faulty(Fault::ReadsOnlyItsOwnWrites);
+    }
+
+    #[test]
+    fn the_own_writes_fault_reads_its_own_version_after_a_peer_update() {
+        let inner = InMemoryRecordStore::new();
+        let faulty = Faulty::new(&inner, Fault::ReadsOnlyItsOwnWrites);
+        let mut mint = Mint::new(Timestamp::from_millis(0), 0);
+        let task = mint.task();
+        let own = Record::Task(task.clone());
+        let peer = Record::Subject(mint.subject());
+        let moved = super::with_token(&task, 5);
+        faulty
+            .commit(Transaction::new().put(own.clone(), Expect::Absent))
+            .unwrap();
+        inner
+            .commit(Transaction::new().put(moved.clone(), Expect::Version(1)))
+            .unwrap();
+        inner
+            .commit(Transaction::new().put(peer.clone(), Expect::Absent))
+            .unwrap();
+        let row = Versioned::new(own.clone(), 1);
+        assert_eq!(faulty.get(&own.key()).unwrap(), Some(row.clone()));
+        assert_eq!(faulty.scan(RecordKind::Task).unwrap(), vec![row]);
+        assert_eq!(faulty.get(&peer.key()).unwrap(), None);
+        assert_eq!(faulty.scan(RecordKind::Subject).unwrap(), Vec::new());
+        assert_eq!(
+            inner.get(&own.key()).unwrap(),
+            Some(Versioned::new(moved, 2))
+        );
     }
 
     #[test]
