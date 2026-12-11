@@ -25,7 +25,8 @@ pub fn budget_line(measure: &str) -> Option<String> {
 ///
 /// # Panics
 ///
-/// Panics when `measure` is absent from `BUDGETS`.
+/// Panics when `measure` is absent from `BUDGETS`, and when the write to standard output fails, as `println!`
+/// panics then.
 pub fn print_budget_line(measure: &str) {
     let line = budget_line(measure).unwrap_or_else(|| {
         panic!("the bench target {measure} names no measure of the budget table")

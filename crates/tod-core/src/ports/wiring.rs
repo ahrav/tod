@@ -37,8 +37,8 @@ impl fmt::Debug for Ports {
 /// The increment SplitMix64 adds to its state at each step, as `InMemoryEntropy` adds it.
 const SPLIT_MIX_INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// A worker's seed lies this many generator steps of 2^32 ahead of the previous worker's, so each worker's stream
-/// is a window of 2^32 steps of one sequence.
+/// The distance between the seeds of successive workers: what 2^32 generator steps add to the state, so each
+/// worker's stream is a window of 2^32 steps of one sequence.
 const WORKER_STREAM_STRIDE: u64 = SPLIT_MIX_INCREMENT.wrapping_mul(1 << 32);
 
 /// A draw takes two generator steps, so a window of 2^32 steps holds 2^31 draws; the next draw is the next
@@ -48,8 +48,8 @@ const MAX_WORKER_DRAWS: u64 = 1 << 31;
 /// Ordinal 2^32 brings the stride round to the family's seed, so the last worker has ordinal 2^32 - 1.
 const MAX_WORKER_ORDINAL: u64 = (1 << 32) - 1;
 
-/// A worker's SplitMix64 stream and the count of draws it has given, which `next_u128` holds to
-/// [`MAX_WORKER_DRAWS`].
+/// A worker's SplitMix64 stream and the count of draws it has reserved, which `next_u128` holds to
+/// [`MAX_WORKER_DRAWS`]: the count rises before the stream gives the draw.
 #[derive(Debug)]
 struct WorkerEntropy {
     stream: InMemoryEntropy,
@@ -100,6 +100,8 @@ pub struct InMemoryPorts {
 }
 
 impl InMemoryPorts {
+    /// The first worker, ordinal 0, over a fresh store, blob store, intake and destination, with its own clock
+    /// reading 0 and the entropy stream of `seed`.
     #[must_use]
     pub fn new(seed: u64) -> Self {
         Self {
@@ -158,6 +160,8 @@ impl InMemoryPorts {
         }
     }
 
+    /// The worker's `Ports`. Every `Ports` value of one worker draws from one entropy stream under one count, and
+    /// the entropy handle panics on the draw past the worker's 2^31-th.
     #[must_use]
     pub fn ports(&self) -> Ports {
         Ports {
@@ -175,6 +179,7 @@ impl InMemoryPorts {
         &self.record_store
     }
 
+    /// The worker's own clock, which feeds only the time prefix of the ids the worker mints.
     #[must_use]
     pub fn clock(&self) -> &InMemoryClock {
         &self.clock

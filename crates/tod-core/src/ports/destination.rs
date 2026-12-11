@@ -1,3 +1,5 @@
+//! `Destination` delivers an operation's write under its operation id and looks it up, with its in-memory
+//! adapter and its conformance suite.
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::port_error::{PortError, PortErrorKind};
@@ -10,14 +12,17 @@ use crate::records::{
 /// `deliver` calls for one id overlap. The caller must supply an `operation.id` derived with
 /// [`OperationId::derive`] for `operation.destination`.
 pub trait Destination: Send + Sync {
-    /// On success, `deliver` writes `payload` under the operation id and returns the write's receipt. When the id
-    /// already holds a write, a successful `deliver` keeps that write and returns its receipt. The caller passes as
-    /// `payload` the bytes that `operation.payload_hash` names.
+    /// On success, `deliver` writes `payload` under the operation id and returns the write's receipt. When the
+    /// id already holds a write, a successful `deliver` keeps that write and returns its receipt. The caller
+    /// passes as `payload` the bytes that `operation.payload_hash` names.
     ///
     /// # Errors
     ///
-    /// [`PortErrorKind::OutcomeUnknown`] means the write may or may not be held. After it, the caller uses
-    /// `lookup` to check whether the destination holds a write for `operation.id`.
+    /// [`PortErrorKind::OutcomeUnknown`] means the write may or may not be held. A later `lookup` that returns
+    /// a receipt settles it: the write is held. A `lookup` that returns `None`, or that fails, settles nothing:
+    /// the outcome stays unknown, and a `dispatch` that reads the operation stored `Unknown` sends nothing
+    /// (decision 8 of the specification). A `deliver` admitted before `Unknown` was stored can still reach the
+    /// destination, where the one-write rule holds it to the one write of the id.
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError>;
 
     /// `lookup` returns the receipt of the write held under the operation id, or `None` when the id holds none.
@@ -67,6 +72,7 @@ pub struct InMemoryDestination {
 }
 
 impl InMemoryDestination {
+    /// A destination that holds no write.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -159,10 +165,12 @@ impl Destination for InMemoryDestination {
     }
 }
 
-/// `conformance` delivers the caller's two distinct `payloads` to `to` under operation ids it derives from `run`,
-/// so a caller over a shared adapter passes a fresh `run` for each call. `observe` reads the payloads for an
-/// operation id directly from the destination under test. The suite runs sequentially and panics at the first
-/// `deliver` or `lookup` result or held payload that departs from the rules of [`Destination`].
+/// `conformance` delivers the caller's two distinct `payloads` to `to` under operation ids it derives from
+/// `run`, so a caller over a shared adapter passes a fresh `run` for each call. `observe` reads the payloads
+/// for an operation id directly from the destination under test. The suite runs sequentially and panics at the
+/// first `deliver` or `lookup` result or held payload that departs from the rules of [`Destination`]. It arms
+/// no fault, so it leaves unchecked what a `deliver` that answers `OutcomeUnknown` leaves; the core's case
+/// `conformance::destination::in_memory` checks that with the in-memory controls.
 pub fn conformance(
     destination: &dyn Destination,
     to: &DestinationId,

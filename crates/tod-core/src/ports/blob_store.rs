@@ -22,12 +22,14 @@ pub trait BlobStore: Send + Sync {
 
 type Blobs = BTreeMap<(CompartmentId, ContentHash), Vec<u8>>;
 
+/// Keeps each blob under its compartment and its hash.
 #[derive(Debug, Default)]
 pub struct InMemoryBlobStore {
     blobs: Mutex<Blobs>,
 }
 
 impl InMemoryBlobStore {
+    /// A blob store that holds no blob.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

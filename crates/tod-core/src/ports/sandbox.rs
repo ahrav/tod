@@ -32,7 +32,10 @@ impl Sandbox for InMemorySandbox {
 
 /// The suite panics at the first broken rule. `commands` are two distinct commands the sandbox accepts. It
 /// submits only under correlation ids it mints from `run`, so a caller over a shared adapter passes a fresh
-/// `run` for each call.
+/// `run` for each call. It checks `New` and `Duplicate` on calls that answer `Ok`, made in sequence, by their
+/// replies alone. It leaves unchecked what a failed call leaves, a retry after `OutcomeUnknown`, that a `New`
+/// starts the work and that a `Duplicate` starts nothing. It leaves accepted the first submission under each of
+/// the three ids the shared check mints.
 pub fn conformance(sandbox: &dyn Sandbox, commands: [&[u8]; 2], run: u64) {
     submits_once(
         &|correlation, command| sandbox.submit(correlation, command),

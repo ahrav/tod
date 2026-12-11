@@ -6,9 +6,10 @@
 //! one phase keeps the commits of the phases before it. On `Conflict`, or where the rows a verb read changed
 //! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
 //! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
-//! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
-//! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
-//! takes its place.
+//! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read, unless
+//! the cursor holds a later check or failure, or one as old while the cursor's version has moved since the
+//! read, and returns `SourceUnreadable`; an error of the store reads before that commit, or of the commit
+//! itself, takes its place.
 
 use std::fmt;
 
@@ -50,14 +51,31 @@ impl Kernel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KernelError {
+    /// `run_tool`, `ask_person` and `propose_change` return it on every call, writing nothing.
     NotBuilt,
+    /// `read` returns `Denied(Read)` where the actor's effective read set lacks a compartment the read reaches,
+    /// a chain runs past `NOTE_CHAIN_DEPTH`, a record the read needs is absent or the scope chain is
+    /// ill-formed; `dispatch` returns `Denied(Publish)`, before it marks or sends an `Intended` or `Dispatched`
+    /// operation, where the publish set of the task's effective authority lacks the destination, or where the
+    /// task's scope chain is absent or ill-formed.
     Denied(DenialKind),
     /// A finish whose task fails the named check stage.
     Unproven(CheckStage),
+    /// `commit_step`, `register_wait`, `request_effect` and `dispatch` return it where the task's stored token
+    /// is not the lease's and the store's fence then refuses the lease with `Fenced`, as for a lease that a
+    /// later claim replaced.
     LeaseLost,
+    /// `claim` returns it, for a task whose state lets a claim move it to `Running`, while another worker's
+    /// lease on the task is live.
     LeaseHeld,
+    /// `dispatch` returns it for a cancelled task, before the fence is consulted.
     TaskCancelled,
+    /// `dispatch` returns it on an operation already stored `Unknown`; the call wrote nothing and sent nothing.
     OutcomeUnknown,
+    /// `intake` returns it where a read of the source failed; the call stores the failure unless the cursor
+    /// holds a later check or failure, or one as old while the cursor's version has moved since the read, and
+    /// the chunks it committed before stay. An error of the store reads before that storing commit, or of the
+    /// commit itself, takes its place.
     SourceUnreadable,
     /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
     Unavailable,

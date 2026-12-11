@@ -372,7 +372,10 @@ impl ModelAccess for InMemoryModelAccess {
 
 /// The suite panics at the first broken rule. `requests` are two distinct requests a model accepts. It submits
 /// only under correlation ids it mints from `run`, so a caller over a shared adapter passes a fresh `run` for
-/// each call.
+/// each call. It checks `New` and `Duplicate` on calls that answer `Ok`, made in sequence, by their replies
+/// alone. It leaves unchecked what a failed call leaves, a retry after `OutcomeUnknown`, that a `New` starts
+/// the work and that a `Duplicate` starts nothing. It leaves accepted the first submission under each of the
+/// three ids the shared check mints.
 pub fn conformance(model: &dyn ModelAccess, requests: [&[u8]; 2], run: u64) {
     submits_once(
         &|correlation, request| model.submit(correlation, request),

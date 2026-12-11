@@ -1,8 +1,14 @@
 //! The records and the values their fields hold.
 //!
 //! The nine day-one records, the two auxiliary records and `Key` have public fields; each record's `new` checks
-//! nothing, and `Scope::is_well_formed` and `Task::is_well_formed` state the two cross-field rules. The
-//! supporting types keep their inner values private and are built through constructors that check them.
+//! nothing, and `Scope::is_well_formed` and `Task::is_well_formed` state the two cross-field rules. Every record
+//! ends with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its
+//! first write, and `schema_version` is the version of its form.
+//!
+//! The supporting types keep their inner values private. A constructor checks its value where the type has a
+//! rule: an id's time range, a label's length and bytes, a bounded text's length, a counter's first value, a
+//! position's zero. The other constructors take every value of their parameter types, and the enums have public
+//! variants.
 
 mod authority;
 mod auxiliary;

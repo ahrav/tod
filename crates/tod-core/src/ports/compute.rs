@@ -1,4 +1,4 @@
-//! `Compute` provisions instances that a task owns until a stated time, and releases them.
+//! `Compute` provisions instances that a task owns, each under a time the caller states, and releases them.
 //!
 //! Provisional at M0: no verb calls it and `Ports` holds no field for it.
 
@@ -20,13 +20,18 @@ impl Instance {
 }
 
 pub trait Compute: Send + Sync {
-    /// `provision` starts an instance that `owner` holds until `until` and returns its handle. The handle names
-    /// no other instance provisioned through the same backend, live or ended, across adapter values and restarts
-    /// that accept its handles, so a late release never ends another instance.
+    /// `provision` starts an instance that `owner` holds, under the time `until` that the caller states, and
+    /// returns its handle. The handle names no other instance provisioned through the same backend, live or
+    /// ended, across adapter values and restarts that accept its handles, so a late release never ends another
+    /// instance.
     ///
     /// Each call starts a new instance. After `OutcomeUnknown` an instance may or may not stand, and the caller
     /// lacks its handle; a repeat of the call may start a second one, so the caller reconciles outside the port
-    /// before it provisions for the same purpose again.
+    /// before it provisions for the same purpose again. The port has no method that finds or ends such an
+    /// instance; how the port bounds it is an acceptance line of the first real compute adapter's ticket.
+    ///
+    /// The port leaves open whether a backend ends an instance at `until`, until the first real compute adapter
+    /// states it.
     fn provision(&self, owner: TaskId, until: Timestamp) -> Result<Instance, PortError>;
 
     /// `release` ends `instance`. Releasing an instance that has ended answers `Ok(())` and changes nothing.
@@ -60,8 +65,9 @@ impl Compute for InMemoryCompute {
 
 /// The instances the suite holds and every handle it was given. Dropping it, on a broken rule too, attempts once
 /// to release each instance still held, and the broken rule stays the reported failure. When a release unwinds,
-/// the guard leaks the panic payload to skip its destructor and continues with the next held instance. If
-/// `release` aborts, cleanup stops at that instance.
+/// the guard leaks the panic payload to skip its destructor and continues with the next held instance: the guard
+/// runs while the suite unwinds from the broken rule, and a payload whose destructor panicked there would abort
+/// the process before the broken rule is reported. If `release` aborts, cleanup stops at that instance.
 struct Held<'a> {
     compute: &'a dyn Compute,
     live: Vec<Instance>,
@@ -106,12 +112,16 @@ impl Drop for Held<'_> {
     }
 }
 
-/// The suite panics at the first broken rule, and first attempts to release every instance it holds. `owners`
-/// are two distinct tasks and `until` a time the adapter accepts that stays ahead of the backend's clock while
-/// the suite runs. It holds at most two instances at once. The first owner gets two live instances; after one is
-/// released, twice, the first owner gets a third while the second lives, then the second owner gets a fourth;
-/// after every instance is released, a fifth. Each new handle must differ from every handle of the run. The
-/// suite checks handles and release answers; it observes no instance's liveness.
+/// The suite panics at the first broken rule. As that panic leaves the suite, a guard makes one attempt to
+/// release each instance the suite still lists as held; an attempt that answers an error or unwinds is not
+/// repeated, and one that aborts the process ends the cleanup, so the caller ends any instance the suite
+/// leaves, by means outside the port, since the suite returns no handle. `owners` are two distinct tasks and
+/// `until` a time the adapter accepts that stays ahead of the backend's clock while the suite runs. It holds at
+/// most two instances at once. The first owner gets two live instances; after one is released, twice, the first
+/// owner gets a third while the second lives, then the second owner gets a fourth; after the suite has released
+/// every instance it provisioned, a fifth. Each new handle must differ from every handle of the run. The suite
+/// checks handles and release answers; it observes no instance's liveness, so it does not show that the backend
+/// stands empty before the fifth.
 pub fn conformance(compute: &dyn Compute, owners: [TaskId; 2], until: Timestamp) {
     assert_ne!(
         owners[0], owners[1],

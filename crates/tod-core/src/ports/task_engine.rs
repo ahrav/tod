@@ -45,8 +45,9 @@ impl TaskEngine for InMemoryTaskEngine {
 /// The suite panics at the first broken rule. `tasks` are two distinct tasks the engine holds and no worker has
 /// claimed, made for this call; the suite leaves each held by a worker it mints from `run`, so a caller over a
 /// shared engine passes fresh tasks and a fresh `run` for each call. The engine keeps each grant live while the
-/// suite runs. The suite sees one grant per task, so it checks the first grant's token against the initial one
-/// and leaves the rise across holders to a case whose engine can end a hold.
+/// suite runs. The suite sees one grant per task, so it checks the first grant's token against the initial one.
+/// It leaves unchecked the rise of the token across later grants on a task, to the same worker or to another,
+/// and a holder's repeated claim.
 pub fn conformance(engine: &dyn TaskEngine, tasks: [TaskId; 2], run: u64) {
     assert_ne!(tasks[0], tasks[1], "the caller passes two distinct tasks");
     let at = Timestamp::from_millis(0);

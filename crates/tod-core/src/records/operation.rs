@@ -10,13 +10,12 @@ const SERVES_GOAL: u8 = 0;
 const SERVES_FINDING: u8 = 1;
 
 #[derive(serde::Serialize, serde::Deserialize)]
-/// The id of one logical action on a destination: a BLAKE3 digest of five inputs, the compartment, the task's
-/// id, the task's `serves` value, the effect kind and the destination. A goal-serving task's operation id takes
-/// the task's id: where `serves` is `Goal`, the encoded field is the goal tag byte followed by the task id's 16
-/// bytes. Where `serves` is `Finding(subject)`, the encoded field is the finding tag byte followed by the
-/// subject id's 16 bytes, and the task's id stays out of the digest, so two tasks that serve one finding keep
-/// one id for one kind and destination. A takeover keeps the task, so the same action keeps its id across
-/// attempts, replacement workers and new wordings.
+/// `OperationId` identifies one logical action on a destination. `derive` hashes four encoded fields with BLAKE3:
+/// the compartment, the `serves` field, the effect kind and the destination. The task's id enters the digest
+/// through the `serves` field alone: for `Serves::Goal`, that field holds the goal tag byte followed by the task
+/// id's 16 bytes. For `Finding(subject)`, it holds the finding tag byte followed by the subject id's 16 bytes, so
+/// tasks in one compartment that serve one finding share an id for one effect kind and destination. A takeover
+/// keeps the task, so the same action keeps its id across attempts, replacement workers and new wordings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OperationId([u8; 32]);
 
@@ -24,11 +23,13 @@ impl OperationId {
     /// The id of the action of kind `kind` on `destination`, for the task `task` in `compartment` that serves
     /// `serves`.
     ///
-    /// The digest covers the encoding version, then each input as its length in 8 little-endian bytes and its
-    /// bytes, so no two different inputs share an encoding. The `serves` field is the goal tag byte followed by
-    /// the task id's 16 bytes where `serves` is `Goal`, and the finding tag byte followed by the subject id's 16
-    /// bytes where `serves` is `Finding(subject)`; in the second case the task's id stays out of the digest. The
-    /// payload, the worker, the run, the attempt, the time and every random draw stay out.
+    /// The digest covers the encoding version followed by the four encoded fields, each as its length in 8
+    /// little-endian bytes and its bytes. The length prefixes fix the fields' bounds, so two different lists of
+    /// the four fields give two different encodings. The `serves` field is the goal tag byte followed by the
+    /// task id's 16 bytes where `serves` is `Goal`, and the finding tag byte followed by the subject id's 16
+    /// bytes where `serves` is `Finding(subject)`. Nothing else enters the digest: the payload, the worker, the
+    /// run, the attempt, and any clock reading or random draw taken for the call stay out. The task's id, with
+    /// the mint time and draw it carries, enters only as the `serves` field of a `Goal`.
     #[must_use]
     pub fn derive(
         compartment: CompartmentId,

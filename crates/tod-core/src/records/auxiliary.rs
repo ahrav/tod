@@ -14,9 +14,11 @@ use super::{
 /// health.
 ///
 /// `position` is the position the stored deliveries reach, starting at `Position::START`. `checked_at` is the
-/// store's time of the last good check and `last_failure` the last failed read. `stale_after_ms` is the staleness
-/// bound in milliseconds: the source is stale when the store's clock is more than that past the last good check,
-/// or past `created_at` before any check.
+/// store's time of the last good check. `last_failure` is the failed read stored since the last good check,
+/// with its time: a failed read stores it unless the cursor already holds newer evidence, or evidence as old
+/// written since the read, or the storing commit fails, and the next good check, an empty one included, clears
+/// it. `stale_after_ms` is the staleness bound in milliseconds: the source is stale when the store's clock is
+/// more than that past the last good check, or past `created_at` before any check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCursor {
     pub source: SourceId,
@@ -32,8 +34,10 @@ pub struct SourceCursor {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 /// A note: a derived, rebuildable record about `subjects`, citing the records in `sources` by key, with the
-/// hash of its text in `body`. A note authorizes nothing by itself; a read of it is checked against the
-/// records it cites.
+/// hash of its text in `body`. A note authorizes nothing by itself. A read of it is admitted only when the
+/// reader's read set holds the compartment of the note and of every record reached by following `sources`
+/// through cited notes to the end of each chain. A source that cannot be resolved, or a chain of more than
+/// `NOTE_CHAIN_DEPTH` citations, denies the read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub id: NoteId,

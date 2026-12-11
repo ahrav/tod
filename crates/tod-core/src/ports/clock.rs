@@ -1,7 +1,9 @@
+//! `Clock` reads a worker's time, with its in-memory adapter and its conformance suite.
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::records::Timestamp;
 
+/// A worker's clock: the time prefix of the ids the worker mints. Every stored time is the record store's.
 pub trait Clock: Send + Sync {
     /// Successive `now` calls return nondecreasing timestamps.
     #[must_use]
@@ -16,6 +18,7 @@ pub struct InMemoryClock {
 }
 
 impl InMemoryClock {
+    /// A clock that reads `start`.
     #[must_use]
     pub const fn new(start: Timestamp) -> Self {
         Self {
