@@ -75,15 +75,11 @@ pub(crate) fn code(error: &rusqlite::Error) -> i32 {
     }
 }
 
-/// A busy or locked file: the engine's primary codes 5 and 6.
+/// A lock that another connection holds past the busy timeout: the engine's primary code 5.
 pub(crate) fn busy(error: &rusqlite::Error) -> bool {
-    matches!(code(error) & 0xff, 5 | 6)
+    code(error) & 0xff == 5
 }
 
 pub(crate) fn port(kind: PortErrorKind, step: &str, code: i32) -> PortError {
     PortError::new(kind, &format!("{step} failed with code {code}"))
-}
-
-pub(crate) fn refused(detail: &str) -> PortError {
-    PortError::new(PortErrorKind::Refused, detail)
 }

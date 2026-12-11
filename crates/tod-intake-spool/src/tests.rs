@@ -11,7 +11,7 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::records::{DeliveryKey, EventKind, Position, SourceId, Timestamp};
 
-use super::{IntakeSpool, OpenError, connect};
+use super::{FILE_NAME, Fault, IntakeSpool, MAX_SUBJECTS, OpenError, connect};
 use scratch::Scratch;
 
 const NOW: u64 = 1_790_000_000_000;
@@ -64,11 +64,7 @@ fn source(name: &str) -> SourceId {
 fn arrival(key: &str) -> Arrival {
     let key = DeliveryKey::new(key).expect("a valid key");
     let kind = EventKind::new("failure-bundle").expect("a valid kind");
-    Arrival::new(key, kind, Vec::new(), key_bytes())
-}
-
-fn key_bytes() -> Vec<u8> {
-    b"payload \x00\xff".to_vec()
+    Arrival::new(key, kind, Vec::new(), b"payload \x00\xff".to_vec())
 }
 
 fn at(value: u64) -> Position {
@@ -78,7 +74,7 @@ fn at(value: u64) -> Position {
 /// A connection of the test's own on the spool's file, with a busy timeout of `wait`.
 fn other(dir: &Path, wait: Duration) -> Connection {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = Connection::open_with_flags(dir.join("spool.db"), flags).expect("open");
+    let connection = Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open");
     connection.busy_timeout(wait).expect("set the busy timeout");
     connection
 }
@@ -123,7 +119,7 @@ fn a_crate_connection_reads_back_full_and_a_five_second_timeout() {
             "synchronous=FULL and a 5,000 ms busy timeout"
         );
     }
-    let plain = connect(&dir.join("spool.db")).expect("connect");
+    let plain = connect(&dir.join(FILE_NAME)).expect("connect");
     let wait: i64 = plain
         .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
         .expect("read");
@@ -151,18 +147,11 @@ fn the_schema_rows_and_the_base_row_are_pinned() {
         .expect("query")
         .collect::<Result<_, _>>()
         .expect("read the schema rows");
-    let pinned: Vec<_> = SCHEMA
+    let rows: Vec<_> = rows
         .iter()
-        .map(|(a, b, c, d)| {
-            (
-                (*a).to_owned(),
-                (*b).to_owned(),
-                (*c).to_owned(),
-                (*d).to_owned(),
-            )
-        })
+        .map(|(a, b, c, d)| (a.as_str(), b.as_str(), c.as_str(), d.as_str()))
         .collect();
-    assert_eq!(rows, pinned, "the schema rows equal the pinned rows");
+    assert_eq!(rows, SCHEMA, "the schema rows equal the pinned rows");
     let number = |sql| {
         connection
             .query_row(sql, [], |row| row.get::<_, i64>(0))
@@ -404,5 +393,116 @@ fn debug_text_holds_no_part_of_the_path() {
     }
     assert!(!text.contains('/'), "{text} holds no separator");
     drop(handle);
+    case.remove();
+}
+
+#[test]
+fn create_refuses_a_path_that_exists_and_leaves_it() {
+    let mut case = case("path-exists");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    let empty = case.dir(case.path().join("empty"));
+    std::fs::create_dir(&empty).expect("make an empty directory");
+    let bytes = std::fs::read(dir.join(FILE_NAME)).expect("read the spool file");
+    for path in [&dir, &empty] {
+        let refused = IntakeSpool::create(path, Timestamp::from_millis(NOW + 1));
+        assert_eq!(refused.expect_err("refused"), OpenError::PathExists);
+    }
+    assert_eq!(
+        std::fs::read(dir.join(FILE_NAME)).expect("read"),
+        bytes,
+        "the spool is untouched"
+    );
+    let names = std::fs::read_dir(&empty).expect("list").count();
+    assert_eq!(names, 0, "the empty directory stays empty");
+    let orphan = case.path().join("absent").join("spool");
+    let refused = IntakeSpool::create(&orphan, Timestamp::from_millis(NOW));
+    assert!(
+        matches!(refused, Err(OpenError::Failed { .. })),
+        "an absent parent is a failure of its step"
+    );
+    case.remove();
+}
+
+/// A read cannot meet a busy lock in the log's mode on demand, so the test hands `settle`, the one place that
+/// keeps or closes a handle, the engine's busy error from a real lock, and an engine error of another code.
+#[test]
+fn a_busy_lock_keeps_the_handle_and_another_engine_error_closes_it() {
+    let mut case = case("busy-rule");
+    let (dir, handle) = spool(&mut case);
+    let lock = other(&dir, Duration::from_secs(5));
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let busy = other(&dir, Duration::from_millis(1))
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect_err("the lock is held");
+    let mut slot = handle.lock();
+    let answer = Fault::Engine(super::RANGE, busy).settle(&mut slot);
+    assert_eq!(
+        answer.kind(),
+        PortErrorKind::Unavailable,
+        "a busy read is unavailable"
+    );
+    assert!(slot.is_some(), "a busy lock keeps the handle");
+    let other_error = slot
+        .as_ref()
+        .expect("a live connection")
+        .execute_batch("SELECT * FROM absent")
+        .expect_err("no such table");
+    let answer = Fault::Engine(super::RANGE, other_error).settle(&mut slot);
+    assert_eq!(
+        answer.kind(),
+        PortErrorKind::Unavailable,
+        "another engine error is unavailable"
+    );
+    assert!(slot.is_none(), "another engine error closes the handle");
+    drop(slot);
+    lock.execute_batch("COMMIT").expect("release the lock");
+    drop((handle, lock));
+    case.remove();
+}
+
+#[test]
+fn append_answers_in_its_order() {
+    let mut case = case("append-order");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let name = source("producer");
+    let key = DeliveryKey::new("big").expect("a key");
+    let kind = EventKind::new("failure-bundle").expect("a kind");
+    let big = Arrival::new(
+        key,
+        kind,
+        Vec::new(),
+        vec![0; tod_core::records::MAX_BODY_LEN + 1],
+    );
+    let handle = short(&dir);
+    let lock = other(&dir, Duration::from_secs(5));
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let answer = handle.append(&name, &big).expect_err("refused");
+    assert_eq!(
+        answer.kind(),
+        PortErrorKind::Refused,
+        "the size refusal precedes the lock"
+    );
+    lock.execute_batch("COMMIT").expect("release the lock");
+    *handle.lock() = None;
+    assert!(
+        unavailable(handle.append(&name, &big)),
+        "a failed handle answers first"
+    );
+    assert!(
+        unavailable(handle.ack(&name, at(u64::MAX))),
+        "before the position's refusal"
+    );
+    assert!(
+        unavailable(handle.read(&name, at(u64::MAX), 1)),
+        "for a read as well"
+    );
+    assert_eq!(MAX_SUBJECTS, 65_280, "the subject bound");
+    drop((handle, lock));
     case.remove();
 }

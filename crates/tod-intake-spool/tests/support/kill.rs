@@ -158,7 +158,7 @@ impl Child {
             Some(9),
             "SIGKILL ended the child at {site}"
         );
-        self.join();
+        self.join(site);
     }
 
     /// `finish` closes the child's standard input and requires that the child then exits with status 0.
@@ -169,7 +169,7 @@ impl Child {
             status.success(),
             "the child ended cleanly after {site}: {status}"
         );
-        self.join();
+        self.join(site);
     }
 
     fn wait(&mut self, site: &str) -> ExitStatus {
@@ -183,8 +183,21 @@ impl Child {
         }
     }
 
-    /// The pipe's reader ends at the pipe's end, which the child's exit brings.
-    fn join(&mut self) {
+    /// Reads the pipe to its end within `DEADLINE`, then joins the reader, which has ended.
+    fn join(&mut self, site: &str) {
+        let end = Instant::now() + DEADLINE;
+        loop {
+            match self
+                .lines
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("the child's pipe ended in time at {site}")
+                }
+            }
+        }
         if let Some(reader) = self.reader.take() {
             reader.join().expect("the pipe's reader ends");
         }
@@ -196,7 +209,10 @@ impl Drop for Child {
     fn drop(&mut self) {
         if let Ok(None) = self.process.try_wait() {
             let _ = self.process.kill();
-            let _ = self.process.wait();
+            let end = Instant::now() + DEADLINE;
+            while matches!(self.process.try_wait(), Ok(None)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }

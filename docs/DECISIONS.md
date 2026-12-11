@@ -2694,8 +2694,8 @@ numbers its deliveries upward from a start of its own choosing above 0. The spoo
 time `now` in milliseconds times 2^20, and the k-th append of a source takes B + k; each source counts alone,
 and its count lives in its `source` row, which an acknowledgement never deletes. A source with no row reads in
 every call as `last = acked = B`. `create` refuses a `now` of 0 or of 2^43 milliseconds or more, so B stays
-below 2^63 and every position fits the engine's signed integer; a position above 2^63 - 1 in a call is
-`Refused`, and a read's `max` above it is clamped. A spool created d milliseconds later than an earlier one
+below 2^63 and fits the engine's signed integer; a position above 2^63 - 1 in a call is `Refused`, a read's
+`max` above it is clamped, and an append to a source whose `last` is 2^63 - 1 is `Refused`. A spool created d milliseconds later than an earlier one
 stands past every position the earlier one gave a source that took fewer than d times 2^20 appends, so a
 cursor the earlier spool left reads every delivery of the later one. A spool created with an earlier or equal
 `now` beside such a cursor is the caller's error: its reads are `Refused` while its `last` stands below the
@@ -2724,9 +2724,31 @@ connection, the held close checkpoint) wait for their evidence:
 `ApplicationId { found }`, `Layout { found, known }` (above or below this binary's) and `Failed { step, code }`
 for every other engine or filesystem failure, the engine's "not a database" and a file without a base row
 among them. `create` syncs the empty file, then, after the layout's synced commit, the directory and the
-directory's parent; the sync of the parent is a step of `create` and no rule of the file. One private
-constructor ends both `create` and `open`; it keeps the connection's busy timeout and hooks, so the unit tests
-reach a short timeout, a commit count and a refused commit through it.
+directory's parent; the sync of the parent is a step of `create` and no rule of the file. The directory's sync
+also covers the engine's unlink of the rollback journal that the switch to the write-ahead log used. One
+private constructor ends both `create` and `open`; it keeps the connection's busy timeout and hooks, so the unit
+tests reach a short timeout, a commit count and a refused commit through it.
+
+The constructor holds the engine's close checkpoint off through its checks, so a refused file keeps its bytes
+and the frames of a log that a killed writer left; where the log reads empty at the refusal, the close folds
+nothing and removes the empty log and index that the check's read opened, so the directory keeps its names.
+The shared-memory index is the engine's scratch, which any reader rebuilds, and the refusal case compares its
+name alone. `open` resolves a relative path against the working directory before the engine sees it, because
+the compiled-in engine reads a name that starts with `file:` as a URI, and every connection opens with the
+engine's no-follow flag. A busy lock is the engine's primary code 5; the locked code 6, which a private cache
+raises only for a conflict inside one connection, closes the handle as other engine errors do.
+
+Durability rests on the engine's write-ahead log at `synchronous=FULL`, which `create` sets and no call of the
+crate changes, on a local filesystem whose file and directory syncs reach stable storage. The kill cases
+observe a process crash alone, which the page cache survives, so they pass without a sync; power loss, a sync
+the storage does not honor and an I/O failure stay unobserved (the specification's OQ4). The journal-mode check
+waits with the record store's other rules, so a file that another program moved to a rollback journal loses
+the guarantee of a synced directory entry for the journal's unlink. The engine syncs the directory when it
+creates a new log and ignores that sync's result; a checked sync there is a further rule that waits. A kill
+inside `create` leaves a directory that `create` refuses as `PathExists` and `open` refuses, mostly as
+`ApplicationId { found: 0 }`; the operator removes that directory and creates the spool again. The spool sets
+no `auto_vacuum` and keeps the engine's default automatic checkpoint, which runs inside a producer's commit, so
+the file keeps its largest backlog's pages; the burst benches measure that path before a policy is set.
 
 ### `append`, `read` and `ack`
 

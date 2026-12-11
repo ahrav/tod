@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -26,9 +27,11 @@ use tod_core::ports::record_store::RecordKind;
 use tod_core::records::{DeliveryKey, EventKind, Key, MAX_BODY_LEN, Position, SourceId, Timestamp};
 
 pub use error::OpenError;
-use error::{busy, code, port, refused};
+use error::{busy, code, port};
 
+/// The name of the spool's file inside its directory.
 pub const FILE_NAME: &str = "spool.db";
+/// The most subjects `append` takes in one arrival: the most an event's stored body holds.
 pub const MAX_SUBJECTS: usize = 65_280;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -42,6 +45,7 @@ const CHECK: &str = "read the application id, the layout number and the base";
 const RANGE: &str = "read the source's positions";
 const WRITE: &str = "begin the write";
 const COMMIT: &str = "commit the write";
+const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// A handle on one spool file. After an engine error other than a busy lock, every call answers `Unavailable`. commentlint: allow(JUDGE)
 pub struct IntakeSpool {
@@ -72,7 +76,7 @@ impl Fault {
     /// `Fault::Refused` and busy `Fault::Engine` errors preserve the connection; every other fault closes it.
     fn settle(self, connection: &mut Option<Connection>) -> PortError {
         let answer = match self {
-            Self::Refused(detail) => return refused(detail),
+            Self::Refused(detail) => return PortError::new(PortErrorKind::Refused, detail),
             Self::Engine(step, error) if busy(&error) => {
                 return port(PortErrorKind::Unavailable, step, code(&error));
             }
@@ -150,6 +154,7 @@ impl IntakeSpool {
             .and_then(|()| layout.execute("INSERT INTO base (id, position) VALUES (1, ?1)", [base]))
             .map_err(OpenError::engine(LAYOUT))?;
         layout.commit().map_err(OpenError::engine(LAYOUT))?;
+        // The directory's sync also covers the engine's unlink of the journal that the switch to the log used.
         sync_dir(dir, "sync the spool directory")?;
         sync_dir(
             dir.parent().unwrap_or(dir),
@@ -168,6 +173,9 @@ impl IntakeSpool {
     /// `NoSpoolFile`, `ModeBits`, `ApplicationId`, `Layout`, or `Failed` with its step for any other failure,
     /// a file without a base row among them.
     pub fn open(dir: &Path) -> Result<Self, OpenError> {
+        // An absolute path keeps a relative `file:` name from reaching the engine as a URI.
+        let dir = &std::path::absolute(dir).map_err(OpenError::io("resolve the spool path"))?;
+        // `components` drops a trailing separator, which would make the metadata read follow a final link.
         let directory = entry(dir.components().as_path(), fs::Metadata::is_dir)?;
         let path = dir.join(FILE_NAME);
         let file = entry(&path, fs::Metadata::is_file)?;
@@ -179,27 +187,29 @@ impl IntakeSpool {
 
     /// `adopt` ends both `create` and `open`. It keeps the connection's busy timeout and hooks, sets and reads
     /// back `synchronous=FULL`, and reads the application id, the layout number and the base in one read
-    /// transaction.
+    /// transaction. The close checkpoint stays off through the checks, so a refused file keeps its bytes and its
+    /// log's frames; where the log reads empty at the refusal, the close folds nothing and removes the empty log
+    /// and index that the read opened.
     fn adopt(connection: Connection) -> Result<Self, OpenError> {
-        full(&connection)?;
-        let read = Transaction::new_unchecked(&connection, TransactionBehavior::Deferred)
+        let checked = connection
+            .set_db_config(HOLD, true)
+            .map_err(OpenError::engine(CHECK))
+            .and_then(|_| full(&connection))
+            .and_then(|()| check(&connection));
+        let empty = || {
+            let log = connection.path().map(|main| format!("{main}-wal"));
+            log.is_some_and(|log| fs::symlink_metadata(log).map_or(true, |found| found.len() == 0))
+        };
+        if checked.is_err() && empty() {
+            let _ = connection.set_db_config(HOLD, false);
+        }
+        let base = checked?;
+        connection
+            .set_db_config(HOLD, false)
             .map_err(OpenError::engine(CHECK))?;
-        let number = |sql| read.query_row(sql, [], |row| row.get::<_, i64>(0));
-        let found = number("PRAGMA main.application_id").map_err(OpenError::engine(CHECK))?;
-        if found != layout::APPLICATION_ID {
-            return Err(OpenError::ApplicationId { found });
-        }
-        let found = number("PRAGMA main.user_version").map_err(OpenError::engine(CHECK))?;
-        if found != layout::LAYOUT {
-            let known = layout::LAYOUT;
-            return Err(OpenError::Layout { found, known });
-        }
-        let base =
-            number("SELECT position FROM base WHERE id = 1").map_err(OpenError::engine(CHECK))?;
-        read.commit().map_err(OpenError::engine(CHECK))?;
         Ok(Self {
-            connection: Mutex::new(Some(connection)),
             base,
+            connection: Mutex::new(Some(connection)),
         })
     }
 
@@ -228,11 +238,14 @@ impl IntakeSpool {
             let last: i64 = write
                 .query_row(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2 + 1, ?2)
-                     ON CONFLICT (name) DO UPDATE SET last = last + 1 RETURNING last",
+                     ON CONFLICT (name) DO UPDATE SET last = last + 1
+                     WHERE last < 9223372036854775807 RETURNING last",
                     params![name, self.base],
                     |row| row.get(0),
                 )
-                .map_err(Fault::engine(RAISE))?;
+                .optional()
+                .map_err(Fault::engine(RAISE))?
+                .ok_or(Fault::Refused("the source's last position is 2^63 - 1"))?;
             let subjects: Vec<u8> = arrival.subjects().iter().flat_map(|id| id.to_bytes()).collect();
             write
                 .execute(
@@ -261,7 +274,10 @@ impl IntakeSpool {
     ///
     /// `Unavailable` for a failed read or a failed handle.
     pub fn acked(&self, source: &SourceId) -> Result<Position, PortError> {
-        self.run(|connection| position(self.range(connection, source)?.1))
+        self.run(|connection| {
+            let (_, acked) = self.range(connection, source)?;
+            position(acked)
+        })
     }
 
     /// `last` returns the source's last position, B for a source with no append.
@@ -270,7 +286,10 @@ impl IntakeSpool {
     ///
     /// `Unavailable` for a failed read or a failed handle.
     pub fn last(&self, source: &SourceId) -> Result<Position, PortError> {
-        self.run(|connection| position(self.range(connection, source)?.0))
+        self.run(|connection| {
+            let (last, _) = self.range(connection, source)?;
+            position(last)
+        })
     }
 
     /// `run` answers `Unavailable` on a failed handle before `body` runs, and settles `body`'s fault.
@@ -334,9 +353,9 @@ impl Intake for IntakeSpool {
                 .query_map(params![source.as_str().as_bytes(), start, count], stored)
                 .map_err(Fault::engine(ROWS))?;
             let mut entries = Vec::new();
-            for (expected, row) in (start + 1..).zip(rows) {
+            for (offset, row) in (1..).zip(rows) {
                 let (at, arrival) = row.map_err(Fault::engine(ROWS))?;
-                if at != expected {
+                if at.checked_sub(offset) != Some(start) {
                     return Err(Fault::Damage);
                 }
                 entries.push((position(at)?, arrival.ok_or(Fault::Damage)?));
@@ -345,7 +364,7 @@ impl Intake for IntakeSpool {
                 return Err(Fault::Damage);
             }
             drop(statement);
-            read.commit().map_err(Fault::engine(ROWS))?;
+            read.commit().map_err(Fault::engine("end the read"))?;
             Batch::new(position(start)?, entries).ok_or(Fault::Damage)
         })
     }
@@ -367,12 +386,11 @@ impl Intake for IntakeSpool {
             let (last, acked) = self.range(&write, source)?;
             if through > last || through <= acked {
                 write.rollback().map_err(Fault::engine(UNDO))?;
-                return match through > last {
-                    true => Err(Fault::Refused(
-                        "the acknowledgement passes the source's last position",
-                    )),
-                    false => Ok(()),
-                };
+                if through > last {
+                    let detail = "the acknowledgement passes the source's last position";
+                    return Err(Fault::Refused(detail));
+                }
+                return Ok(());
             }
             let name = source.as_str().as_bytes();
             write
@@ -395,18 +413,16 @@ impl Intake for IntakeSpool {
 /// `stored` reads one delivery row: its position and the arrival, `None` where a stored text or id fails the
 /// core's constructors.
 fn stored(row: &Row<'_>) -> rusqlite::Result<(i64, Option<Arrival>)> {
-    let text = |at| row.get::<_, Vec<u8>>(at).map(String::from_utf8);
-    let id = |at, kind| -> rusqlite::Result<Option<Option<Key>>> {
-        Ok(row
-            .get::<_, Option<Vec<u8>>>(at)?
-            .map(|bytes| Key::from_bytes(kind, &bytes).ok()))
+    let text = |at| {
+        row.get::<_, Vec<u8>>(at)
+            .map(|bytes| String::from_utf8(bytes).ok())
     };
-    let (key, kind) = (text(1)?, text(2)?);
-    let (subjects, payload) = (row.get::<_, Vec<u8>>(3)?, row.get::<_, Vec<u8>>(4)?);
-    let (correlation, task) = (id(5, RecordKind::Wait)?, id(6, RecordKind::Task)?);
+    let (key, kind, subjects) = (text(1)?, text(2)?, row.get::<_, Vec<u8>>(3)?);
+    let (payload, correlation) = (row.get(4)?, row.get::<_, Option<Vec<u8>>>(5)?);
+    let task = row.get::<_, Option<Vec<u8>>>(6)?;
     let arrival = (|| {
-        let key = DeliveryKey::new(&key.ok()?).ok()?;
-        let kind = EventKind::new(&kind.ok()?).ok()?;
+        let key = DeliveryKey::new(&key?).ok()?;
+        let kind = EventKind::new(&kind?).ok()?;
         let subjects = subjects
             .chunks(16)
             .map(|bytes| match Key::from_bytes(RecordKind::Subject, bytes) {
@@ -415,18 +431,42 @@ fn stored(row: &Row<'_>) -> rusqlite::Result<(i64, Option<Arrival>)> {
             })
             .collect::<Option<Vec<_>>>()?;
         let mut arrival = Arrival::new(key, kind, subjects, payload);
-        arrival = match correlation {
-            None => arrival,
-            Some(Some(Key::Wait(id))) => arrival.with_correlation_id(id),
-            Some(_) => return None,
-        };
-        match task {
-            None => Some(arrival),
-            Some(Some(Key::Task(id))) => Some(arrival.with_task(id)),
-            Some(_) => None,
+        if let Some(bytes) = correlation {
+            let Ok(Key::Wait(id)) = Key::from_bytes(RecordKind::Wait, &bytes) else {
+                return None;
+            };
+            arrival = arrival.with_correlation_id(id);
         }
+        if let Some(bytes) = task {
+            let Ok(Key::Task(id)) = Key::from_bytes(RecordKind::Task, &bytes) else {
+                return None;
+            };
+            arrival = arrival.with_task(id);
+        }
+        Some(arrival)
     })();
     Ok((row.get(0)?, arrival))
+}
+
+/// `check` reads the application id, then the layout number, then the base, in one read transaction, and
+/// returns the base.
+fn check(connection: &Connection) -> Result<i64, OpenError> {
+    let read = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
+        .map_err(OpenError::engine(CHECK))?;
+    let number = |sql| read.query_row(sql, [], |row| row.get::<_, i64>(0));
+    let found = number("PRAGMA main.application_id").map_err(OpenError::engine(CHECK))?;
+    if found != layout::APPLICATION_ID {
+        return Err(OpenError::ApplicationId { found });
+    }
+    let found = number("PRAGMA main.user_version").map_err(OpenError::engine(CHECK))?;
+    if found != layout::LAYOUT {
+        let known = layout::LAYOUT;
+        return Err(OpenError::Layout { found, known });
+    }
+    let base =
+        number("SELECT position FROM base WHERE id = 1").map_err(OpenError::engine(CHECK))?;
+    read.commit().map_err(OpenError::engine(CHECK))?;
+    Ok(base)
 }
 
 /// A position above 2^63 - 1 fits no column, so a call that names one is refused.
@@ -442,11 +482,13 @@ fn position(stored: i64) -> Result<Position, Fault> {
         .ok_or(Fault::Damage)
 }
 
-/// `connect` opens an existing file read-write, never creating it, and sets the busy timeout.
+/// `connect` opens an existing file read-write, never creating it and following no link, and sets the busy
+/// timeout.
 fn connect(path: &Path) -> Result<Connection, OpenError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let connection = Connection::open_with_flags(path, flags)
         .map_err(OpenError::engine("open the spool file"))?;
     connection

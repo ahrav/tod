@@ -143,12 +143,8 @@ mod shared {
                 at(book.last()),
                 "a full read's position at {site}"
             );
-            for (place, (position, arrival)) in book.deliveries.iter().enumerate() {
-                let after = if place == 0 {
-                    book.acked
-                } else {
-                    book.deliveries[place - 1].0
-                };
+            let mut after = book.acked;
+            for (position, arrival) in &book.deliveries {
                 let one = spool
                     .read(source, at(after), 1)
                     .expect("a read of one answers");
@@ -157,6 +153,7 @@ mod shared {
                     (std::slice::from_ref(arrival), at(*position)),
                     "each delivery stands at its position at {site}"
                 );
+                after = *position;
             }
             let count = i64::try_from(book.deliveries.len()).expect("a count fits i64");
             assert_eq!(rows(dir, source), count, "the delivery rows at {site}");
@@ -169,17 +166,20 @@ mod acceptance {
         use std::ffi::OsString;
         use std::fs;
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
 
+        use rusqlite::config::DbConfig;
         use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::intake::{Arrival, Intake};
         use tod_core::records::{Position, SubjectId, Timestamp};
-        use tod_intake_spool::{IntakeSpool, MAX_SUBJECTS, OpenError};
+        use tod_intake_spool::{FILE_NAME, IntakeSpool, MAX_SUBJECTS, OpenError};
 
         use crate::kill::{self, Child, Draws, Tally};
+        use crate::scratch::Scratch;
         use crate::shared::{self, Book, Model, at, base, compare, source};
 
-        /// The names, modes and bytes of a directory's entries, and the directory's own mode.
+        /// The names, modes and bytes of a directory's entries, and the directory's own mode. The shared-memory
+        /// index is the engine's scratch, rebuilt by any reader, so its bytes stand outside the comparison.
         fn snapshot(dir: &Path) -> (u32, Vec<(OsString, u32, Vec<u8>)>) {
             let mode = fs::metadata(dir)
                 .expect("read the directory")
@@ -194,11 +194,13 @@ mod acceptance {
                         .expect("read an entry's mode")
                         .permissions()
                         .mode();
-                    (
-                        entry.file_name(),
-                        mode,
-                        fs::read(entry.path()).expect("read an entry's bytes"),
-                    )
+                    let name = entry.file_name();
+                    let bytes = if name.to_string_lossy().ends_with("-shm") {
+                        Vec::new()
+                    } else {
+                        fs::read(entry.path()).expect("read an entry's bytes")
+                    };
+                    (name, mode, bytes)
                 })
                 .collect();
             entries.sort();
@@ -211,46 +213,95 @@ mod acceptance {
                 .expect("set the header field");
         }
 
+        /// A spool made by `create` and closed.
+        fn made(case: &mut Scratch, name: &str, now: u64) -> PathBuf {
+            let dir = case.spool(name);
+            drop(IntakeSpool::create(&dir, Timestamp::from_millis(now)).expect("create"));
+            dir
+        }
+
+        /// An owner-only directory with the spool's names recorded in it.
+        fn owner_dir(case: &mut Scratch, name: &str) -> PathBuf {
+            let dir = case.spool(name);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("make a directory");
+            dir
+        }
+
+        fn owner_file(case: &mut Scratch, dir: &Path, bytes: &[u8]) {
+            let path = case.file(dir.join(FILE_NAME));
+            fs::write(&path, bytes).expect("write the file");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        }
+
+        fn log_len(dir: &Path) -> u64 {
+            fs::metadata(dir.join(format!("{FILE_NAME}-wal"))).map_or(0, |found| found.len())
+        }
+
         #[test]
         fn spool_refuses_what_is_not_its_own() {
             let mut draws = Draws::new(kill::seed());
             let now = shared::now(&mut draws);
             let foreign = i64::from(u32::try_from(draws.within(1, 0x546F_6448)).expect("fits"));
+            let hot = i64::from(u32::try_from(draws.within(1, 0x546F_6448)).expect("fits"));
             let bits = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
             let dir_bit = bits[draws.count(0, 5)];
             let file_bit = bits[draws.count(0, 5)];
+            let noise = shared::bytes(&mut draws, 4096);
             let arrival = shared::arrival(&mut draws, "control");
             let mut case = shared::case("spool-refuses");
-            let made = |name: &str, case: &mut crate::scratch::Scratch| {
-                let dir = case.spool(name);
-                drop(IntakeSpool::create(&dir, Timestamp::from_millis(now)).expect("create"));
-                dir
-            };
-            let foreign_dir = made("foreign", &mut case);
+            let foreign_dir = made(&mut case, "foreign", now);
             set_number(&foreign_dir, "application_id", foreign);
-            let newer_dir = made("newer", &mut case);
+            let hot_dir = made(&mut case, "hot-log", now);
+            let writer = shared::connection(&hot_dir);
+            writer
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("keep the log at close");
+            writer
+                .execute_batch(&format!("PRAGMA application_id = {hot}"))
+                .expect("write a frame to the log");
+            drop(writer);
+            assert!(log_len(&hot_dir) > 0, "the fixture's log holds frames");
+            let newer_dir = made(&mut case, "newer", now);
             set_number(&newer_dir, "user_version", 2);
-            let dir_mode = made("dir-mode", &mut case);
+            let older_dir = made(&mut case, "older", now);
+            set_number(&older_dir, "user_version", 0);
+            let baseless = made(&mut case, "baseless", now);
+            shared::connection(&baseless)
+                .execute_batch("DELETE FROM base")
+                .expect("delete the base row");
+            let dir_mode = made(&mut case, "dir-mode", now);
             fs::set_permissions(&dir_mode, fs::Permissions::from_mode(0o700 | dir_bit))
                 .expect("loosen the directory");
-            let file_mode = made("file-mode", &mut case);
+            let file_mode = made(&mut case, "file-mode", now);
             fs::set_permissions(
-                file_mode.join("spool.db"),
+                file_mode.join(FILE_NAME),
                 fs::Permissions::from_mode(0o600 | file_bit),
             )
             .expect("loosen the file");
-            let empty = case.dir(case.path().join("empty"));
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&empty)
-                .expect("make an empty directory");
+            let empty = owner_dir(&mut case, "empty");
+            let zero = owner_dir(&mut case, "zero-bytes");
+            owner_file(&mut case, &zero, &[]);
+            let random = owner_dir(&mut case, "no-database");
+            owner_file(&mut case, &random, &noise);
             let absent = case.path().join("absent");
+            let control = made(&mut case, "control", now);
+            let link = case.file(case.path().join("link"));
+            std::os::unix::fs::symlink(&control, &link).expect("link to the control spool");
+            let general = OpenError::Failed { step: "", code: 0 };
             let cases = [
                 (&foreign_dir, OpenError::ApplicationId { found: foreign }),
+                (&hot_dir, OpenError::ApplicationId { found: hot }),
                 (&newer_dir, OpenError::Layout { found: 2, known: 1 }),
+                (&older_dir, OpenError::Layout { found: 0, known: 1 }),
+                (&baseless, general.clone()),
                 (&dir_mode, OpenError::ModeBits),
                 (&file_mode, OpenError::ModeBits),
                 (&empty, OpenError::NoSpoolFile),
+                (&zero, OpenError::ApplicationId { found: 0 }),
+                (&random, general),
             ];
             let hidden = case
                 .path()
@@ -261,7 +312,13 @@ mod acceptance {
             for (dir, expected) in cases {
                 let before = snapshot(dir);
                 let refused = IntakeSpool::open(dir).expect_err("open refuses the file");
-                assert_eq!(refused, expected, "open refuses by its reason");
+                match expected {
+                    OpenError::Failed { .. } => assert!(
+                        matches!(refused, OpenError::Failed { .. }),
+                        "open refuses by the general reason: {refused:?}"
+                    ),
+                    expected => assert_eq!(refused, expected, "open refuses by its reason"),
+                }
                 for text in [refused.to_string(), format!("{refused:?}")] {
                     assert!(
                         !text.contains(&hidden) && !text.contains('/'),
@@ -274,15 +331,24 @@ mod acceptance {
                     "the refusal leaves the directory as it was"
                 );
             }
-            assert_eq!(
-                IntakeSpool::open(&absent).expect_err("refused"),
-                OpenError::NoSpoolFile
-            );
+            let mut through_link = link.clone().into_os_string();
+            through_link.push("/");
+            for path in [
+                link.as_os_str(),
+                through_link.as_os_str(),
+                absent.as_os_str(),
+            ] {
+                let refused = IntakeSpool::open(Path::new(path)).expect_err("refused");
+                assert_eq!(
+                    refused,
+                    OpenError::NoSpoolFile,
+                    "no spool directory stands there"
+                );
+            }
             assert!(
                 fs::symlink_metadata(&absent).is_err(),
                 "open creates nothing"
             );
-            let control = made("control", &mut case);
             let spool = IntakeSpool::open(&control).expect("the spool opens");
             let name = source("control");
             let position = spool.append(&name, &arrival).expect("append");
@@ -319,21 +385,32 @@ mod acceptance {
             }
         }
 
-        /// A child's role names its call: `append <index>` or `ack <through>`. The child opens the spool, makes
+        /// A child's role names its call: `append <index>`, `produce <index>` or `ack <through>`. The child opens the spool, makes
         /// the call, reports the call's answer and blocks there, at the call's return.
         fn child(role: &str, plan: &Plan) -> ! {
             let spool = IntakeSpool::open(&kill::dir()).expect("the child opens the spool");
             let name = source("producer");
             match role.split_once(' ') {
-                Some(("append", index)) => {
-                    let index: usize = index.parse().expect("an index");
-                    let position = spool.append(&name, &plan.arrivals[index]).expect("append");
-                    kill::report(&format!("returned {}", position.get()));
-                }
-                Some(("produce", index)) => {
-                    kill::report("ready");
-                    let index: usize = index.parse().expect("an index");
-                    let position = spool.append(&name, &plan.arrivals[index]).expect("append");
+                Some((verb @ ("append" | "produce"), index)) => {
+                    let arrival = &plan.arrivals[index.parse::<usize>().expect("an index")];
+                    let mut answer = None;
+                    if verb == "produce" {
+                        // A producer reports before its append, and appends again while the parent's lock
+                        // outlasts the busy timeout: a busy start writes nothing.
+                        kill::report("ready");
+                        let end = std::time::Instant::now() + kill::DEADLINE;
+                        while std::time::Instant::now() < end {
+                            match spool.append(&name, arrival) {
+                                Err(error) if error.kind() == PortErrorKind::Unavailable => {}
+                                other => {
+                                    answer = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let answer = answer.unwrap_or_else(|| spool.append(&name, arrival));
+                    let position = answer.expect("append");
                     kill::report(&format!("returned {}", position.get()));
                 }
                 Some(("ack", through)) => {
@@ -360,11 +437,21 @@ mod acceptance {
             let name = source("producer");
             let mut model = Model::new();
             model.insert(name.clone(), Book::new(base(plan.now)));
-            let mut tally = Tally::default();
+            // The keeper's open connection keeps every later close from checkpointing, so each child
+            // appends to a log that dead processes left with several commits.
+            let keeper = shared::connection(&dir);
+            keeper
+                .query_row("SELECT count(*) FROM delivery", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .expect("the keeper reads");
             let mut appends: Vec<usize> = (0..plan.arrivals.len()).collect();
             appends.push(plan.drawn);
+            let mut tally = Tally {
+                planned: appends.len(),
+                ..Tally::default()
+            };
             for (k, index) in appends.into_iter().enumerate() {
-                tally.planned += 1;
                 let child = Child::spawn(TEST, &format!("append {index}"), kill::seed(), &dir);
                 let line = child.line("the append's return");
                 tally.reached += 1;
@@ -386,16 +473,21 @@ mod acceptance {
                 compare(&spool, &dir, &model, "the append's return");
                 tally.checked += 1;
             }
-            let book = &model[&name];
-            let (first, retry) = (
-                &book.deliveries[plan.drawn],
-                book.deliveries.last().expect("a retry"),
+            let spool = IntakeSpool::open(&dir).expect("open");
+            let first = base(plan.now) + 1 + plan.drawn as u64;
+            let retry = base(plan.now) + 1 + plan.arrivals.len() as u64;
+            let at_first = spool.read(&name, at(first - 1), 1).expect("read the first");
+            let at_retry = spool.read(&name, at(retry - 1), 1).expect("read the retry");
+            assert_eq!(
+                (
+                    at_first.arrivals(),
+                    at_first.position(),
+                    at_retry.position()
+                ),
+                (at_retry.arrivals(), at(first), at(retry)),
+                "the retry is a second delivery of the same arrival at a later position"
             );
-            assert_eq!(first.1, retry.1, "the retry carries the same key and bytes");
-            assert!(
-                retry.0 > first.0,
-                "the retry is a second delivery at a later position"
-            );
+            drop((spool, keeper));
             tally.close();
             case.remove();
         }
@@ -437,14 +529,16 @@ mod acceptance {
                 );
             }
             drop(spool);
-            let mut tally = Tally::default();
+            let mut tally = Tally {
+                planned: offsets.len(),
+                ..Tally::default()
+            };
             for (offset, arrival) in offsets.into_iter().zip(later) {
                 let through = base(plan.now) + offset;
                 assert!(
                     through > book.acked && through <= book.last(),
                     "each ack moves forward"
                 );
-                tally.planned += 1;
                 let child = Child::spawn(TEST, &format!("ack {through}"), kill::seed(), &dir);
                 assert_eq!(
                     child.line("the ack's return"),
@@ -501,6 +595,13 @@ mod acceptance {
                 .map(|_| SubjectId::mint(stamp, shared::id(&mut draws)).expect("a subject"))
                 .collect();
             subjects.sort_unstable_by(|a, b| b.cmp(a));
+            let repeats = vec![subjects[1], subjects[0], subjects[1]];
+            let repeated_subjects = Arrival::new(
+                first.key().clone(),
+                first.kind().clone(),
+                repeats,
+                Vec::new(),
+            );
             let descending = Arrival::new(
                 first.key().clone(),
                 first.kind().clone(),
@@ -541,11 +642,12 @@ mod acceptance {
             book.ack(p3.get());
             append(&first, &mut book);
             append(&descending, &mut book);
+            append(&repeated_subjects, &mut book);
             let after = spool.read(&name, Position::START, 8).expect("read");
             assert_eq!(
                 after.arrivals(),
-                [first, descending],
-                "a repeat after an acknowledgement"
+                [first, descending, repeated_subjects],
+                "a repeat after an acknowledgement; subjects in their order, repeats kept"
             );
             compare(
                 &spool,
@@ -744,10 +846,21 @@ mod acceptance {
             );
             spool.ack(&name, at(book.acked + 1)).expect("ack the first");
             book.ack(book.acked + 1);
-            let model = Model::from([(name.clone(), book.clone())]);
+            let idle = source("idle");
+            let model = Model::from([
+                (name.clone(), book.clone()),
+                (idle.clone(), Book::new(base(now))),
+            ]);
             compare(&spool, &dir, &model, "the accepted bounds");
             let past = at(book.last() + 1);
-            let refusals: [(&str, &Call<'_>); 8] = [
+            let idle_past = at(base(now) + 1);
+            let refusals: [(&str, &Call<'_>); 10] = [
+                ("a read after B of a source with no append", &|| {
+                    spool.read(&idle, idle_past, 1).map(drop)
+                }),
+                ("an ack past B of a source with no append", &|| {
+                    spool.ack(&idle, idle_past)
+                }),
                 ("a payload of 1,048,577 bytes", &|| {
                     spool.append(&name, &shaped(&[], &payload)).map(drop)
                 }),

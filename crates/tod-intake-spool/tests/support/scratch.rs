@@ -12,7 +12,7 @@
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -96,8 +96,13 @@ impl Scratch {
     }
 
     fn inside(&self, path: PathBuf) -> PathBuf {
+        let within = path.strip_prefix(&self.root).ok();
+        let below = within.is_some_and(|rest| {
+            let mut parts = rest.components().peekable();
+            parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
+        });
         assert!(
-            path.starts_with(&self.root) && path != self.root,
+            below,
             "{} stands inside the case directory {}",
             path.display(),
             self.root.display()
