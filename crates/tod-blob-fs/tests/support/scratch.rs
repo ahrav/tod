@@ -10,9 +10,9 @@
 //! its name keeps the device and inode it had when the case recorded it after it existed: a store root is
 //! recorded before `create` makes it and once more after. A recorded directory that stands at its name with no
 //! device and inode recorded after it existed is refused, and one absent at its name passes. A bind mount over
-//! a recorded directory, on the same device or another, changes its inode. A parent of a recorded name that
-//! the case never recorded is checked as a directory alone, and a replacement made between the check and an
-//! unlink stays outside the check.
+//! a recorded directory, on the same device or another, changes its inode. A parent of a recorded name below
+//! the case's directory that stands at its name and that the case never recorded is refused, one absent at its
+//! name passes, and a replacement made between the check and an unlink stays outside the check.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,8 +140,9 @@ impl Scratch {
     }
 
     /// `checked` panics, before any removal, on a recorded directory that a link, a mount or another
-    /// directory replaced, and on a recorded directory that stands at its name with no device and inode
-    /// recorded after it existed. A recorded directory absent at its name passes.
+    /// directory replaced, on a recorded directory that stands at its name with no device and inode recorded
+    /// after it existed, on an existing parent of a recorded name that the case never recorded, and on a
+    /// lookup error other than `NotFound`. A recorded directory or a parent absent at its name passes.
     fn checked(&self) {
         let dirs = self.dirs.borrow();
         let known = std::iter::once((&self.dir, Some(self.identity)))
@@ -164,11 +165,15 @@ impl Scratch {
                 .skip(1)
                 .take_while(|parent| *parent != self.dir)
             {
-                if let Ok(found) = fs::symlink_metadata(parent) {
-                    assert!(
-                        found.is_dir(),
-                        "the teardown found {parent:?} no directory, so the case stays"
-                    );
+                match fs::symlink_metadata(parent) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        panic!("the teardown could not read {parent:?}, which stays: {error}")
+                    }
+                    Ok(_) => assert!(
+                        dirs.contains_key(parent),
+                        "the teardown found {parent:?}, a parent of a recorded name that the case never recorded, so the case stays"
+                    ),
                 }
             }
         }

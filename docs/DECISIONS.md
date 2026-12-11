@@ -1186,8 +1186,10 @@ a bind mount over such a directory changes its inode. A store root is recorded b
 more after, through the test files' `create` helpers, so its device and inode are known from then on; a case
 that itself puts a new directory at a recorded name records it again (the second delta round's C1). A
 recorded directory that stands at its name with no device and inode recorded after it existed is refused, and
-one absent at its name passes, as a reserved root that a case never made; a parent of a recorded name that the
-case never recorded is checked as a directory alone (the third delta round's C2 and C3). The check fails the case with the path and removes nothing; a
+one absent at its name passes, as a reserved root that a case never made (the third delta round's C2 and C3);
+an existing parent of a recorded name below the case's directory that the case never recorded is refused in
+the same way, one absent at its name passes, and a lookup error other than an absent entry fails the case with
+the path (the fourth delta round's C27 and C26). The check fails the case with the path and removes nothing; a
 replacement made between the check and an unlink stays outside it. Setup makes each directory with mode 0700
 and changes no mode by path afterwards: it reads the new entry without following a link and fails the case
 where the umask took an owner bit. A teardown that cannot finish fails the case with the

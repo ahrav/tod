@@ -1,7 +1,7 @@
 //! `Scratch::finish` refuses, before its first unlink, a recorded directory that a mount, a link or another
 //! directory replaced and a recorded directory that stands at its name with no recorded device and inode, and
-//! reports its path and keeps what the directory holds. A parent of a recorded name that the case never
-//! recorded is checked as a directory alone.
+//! reports its path and keeps what the directory holds. It refuses an existing parent of a recorded name that
+//! the case never recorded in the same way.
 
 #[path = "support/scratch.rs"]
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
@@ -206,4 +206,31 @@ fn a_teardown_refuses_a_recorded_directory_present_with_no_recorded_identity() {
         fs::remove_dir(&sibling).expect("remove the sibling");
         fs::remove_dir(&case).expect("remove the case's directory");
     }
+}
+
+#[test]
+fn a_teardown_refuses_an_existing_parent_the_case_never_recorded() {
+    let dir = Scratch::new(base(), "teardown-unrecorded-parent", None);
+    let sibling = dir.owner_dir(dir.join("a-sibling"));
+    let kept = dir.made_file(sibling.join("kept"));
+    fs::write(&kept, b"sibling").expect("write the sibling's file");
+    let parent = dir.join("b-parent");
+    fs::create_dir(&parent).expect("make a parent the case does not record");
+    let inside = dir.made_file(parent.join("inside"));
+    fs::write(&inside, b"inside").expect("write the file under the unrecorded parent");
+    let case = dir.to_path_buf();
+    refused(dir, &parent);
+    assert_eq!(
+        fs::read(&kept).expect("read the sibling's file"),
+        b"sibling"
+    );
+    assert_eq!(
+        fs::read(&inside).expect("read the file under the parent"),
+        b"inside"
+    );
+    fs::remove_file(&inside).expect("remove the file under the parent");
+    fs::remove_dir(&parent).expect("remove the parent");
+    fs::remove_file(&kept).expect("remove the sibling's file");
+    fs::remove_dir(&sibling).expect("remove the sibling");
+    fs::remove_dir(&case).expect("remove the case's directory");
 }
