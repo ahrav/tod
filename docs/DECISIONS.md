@@ -206,7 +206,8 @@ a second encoding states the three points above.
 
 This replaces the shared goal rule of "The operation id hashes four inputs and nothing else" (commit `43ccd6e`),
 and with it every sentence there that the code now contradicts: the four-argument signature
-`OperationId::derive(compartment, serves, kind, destination)`; the sentences that the tasks of one compartment
+`OperationId::derive(compartment, serves, kind, destination)`; the encoding of a `Goal` field as the tag byte 0
+with nothing after it; the sentences that the tasks of one compartment
 that serve the goal share one id for each kind and destination, and that a child scope inside its parent's
 compartment shares one operation record and one destination key with its parent; the sentence that
 `digest_follows_the_recorded_encoding` pins the `Goal` field as the tag byte 0 alone; and the sentence that leaves
@@ -1628,7 +1629,9 @@ read an operation's state and receipt through `Fixture::stands` and every destin
 the call, and through its own comparisons: the actor's comment by its task, scope, state, receipt and payload
 hash at its request, and whole, with its store version, after the denied dispatch; the second task's request by
 its task, scope, state and payload hash; and the label by its one send and its one write of the label's bytes.
-No read of that case compares an operation's compartment, or the stored operations with an expected set.
+No read of that case compares an operation's compartment with the fixture's, or the stored operations with an
+expected set; the whole comparison after the denied dispatch holds the compartment only to its value at the
+request.
 
 - The fixture holds the expected operations of the run, one for each task and destination that the case
   declares before its first request or step. The observer's reads of operations (`rows` of the operation kind
@@ -2007,10 +2010,10 @@ the library.
 | `cost_per_accepted_report` | usd, lower | 15.54 |
 
 Every figure of the table stands in the table of decision 12 of the specification, and `BUDGETS` in
-`crates/tod/src/lib.rs` copies them, the cost figure 15.54 among them. Two of them match estimates that the build
-plan names as its own: 32 events a second for `burst_intake`, its billion events a year, and 4096 bytes for
-`bytes_per_event`, its 4 KB mean event. Decision 12 gives every figure with no derivation, and the build plan
-gives no estimate behind the other four. The unit test `budget_lines_match_decision_12` pins the six lines against these
+`crates/tod/src/lib.rs` copies them, the cost figure 15.54 among them. Decision 12 gives every figure with no
+derivation. Two figures match estimates of the build plan, which stands outside the repository: 32, the budget of
+`burst_intake` and of `recovery_throughput`, is its billion events a year, about 32 a second, and 4096 bytes for
+`bytes_per_event` is its 4 KB mean event. The build plan gives no estimate behind 60, 409,600,000 or 15.54. The unit test `budget_lines_match_decision_12` pins the six lines against these
 figures of decision 12's table, as its name says. No reading of these targets is a measurement, so every reading
 is a budget and is reported as one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
 than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would

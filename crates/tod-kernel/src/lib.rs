@@ -53,7 +53,8 @@ pub enum KernelError {
     /// `read` returns `Denied(Read)` where the actor's effective read set lacks a compartment the read reaches,
     /// a chain runs past `NOTE_CHAIN_DEPTH`, a record the read needs is absent or the scope chain is ill-formed;
     /// `dispatch` returns
-    /// `Denied(Publish)` where the publish set of the task's effective authority lacks the destination.
+    /// `Denied(Publish)` where the publish set of the task's effective authority lacks the destination, or where
+    /// the task's scope chain is absent or ill-formed.
     Denied(DenialKind),
     /// A finish whose task fails the named check stage.
     Unproven(CheckStage),
@@ -67,7 +68,7 @@ pub enum KernelError {
     /// `dispatch` returns it on an operation already stored `Unknown`; the call wrote nothing and sent nothing.
     OutcomeUnknown,
     /// `intake` returns it where a read of the source failed; the call stores the failure unless the cursor holds
-    /// newer evidence, and the chunks it committed before stay.
+    /// newer evidence, and the chunks it committed before stay. An error of that storing commit takes its place.
     SourceUnreadable,
     /// A port or the record store failed the call. After a commit, the outcome of that commit is unknown.
     Unavailable,
