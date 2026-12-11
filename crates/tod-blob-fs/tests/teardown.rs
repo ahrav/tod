@@ -1,11 +1,14 @@
-//! `Scratch::finish` refuses a recorded directory that a mount, a link or another directory replaced, before its
-//! first unlink, and reports its path and keeps what the replacement holds.
+//! `Scratch::finish` refuses, before its first unlink, a recorded directory that a mount, a link or another
+//! directory replaced and a recorded directory that stands at its name with no recorded device and inode, and
+//! reports its path and keeps what the directory holds. A parent of a recorded name that the case never
+//! recorded is checked as a directory alone.
 
 #[path = "support/scratch.rs"]
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]
 mod scratch;
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -119,6 +122,7 @@ fn a_teardown_refuses_a_store_root_recorded_before_create_made_it_and_then_repla
     let kept = dir.made_file(sibling.join("kept"));
     fs::write(&kept, b"sibling").expect("write the sibling's file");
     let moved = dir.join("moved");
+    let original = fs::symlink_metadata(&root).expect("read the store root");
     fs::rename(&root, &moved).expect("move the store root aside");
     fs::create_dir(&root).expect("put another directory at the root's name");
     fs::write(root.join("LAYOUT"), b"other").expect("write a file of the marker's name");
@@ -138,7 +142,13 @@ fn a_teardown_refuses_a_store_root_recorded_before_create_made_it_and_then_repla
     );
     fs::remove_file(root.join("LAYOUT")).expect("remove the replacement's file");
     fs::remove_dir(&root).expect("remove the replacement");
-    fs::remove_dir_all(&moved).expect("remove the moved root");
+    let found = fs::symlink_metadata(&moved).expect("read the moved root");
+    assert!(
+        found.is_dir() && (found.dev(), found.ino()) == (original.dev(), original.ino()),
+        "the moved name holds the store root"
+    );
+    fs::remove_file(moved.join("LAYOUT")).expect("remove the moved root's marker");
+    fs::remove_dir(&moved).expect("remove the moved root, which holds nothing else");
     fs::remove_file(&kept).expect("remove the sibling's file");
     fs::remove_dir(&sibling).expect("remove the sibling");
     fs::remove_dir(&case).expect("remove the case's directory");
@@ -165,4 +175,35 @@ fn a_teardown_leaves_a_mount_inside_the_case_and_what_it_holds() {
         .status()
         .expect("start the child in its namespace");
     assert!(status.success(), "the child inside the namespace succeeds");
+}
+
+#[test]
+fn a_teardown_refuses_a_recorded_directory_present_with_no_recorded_identity() {
+    for made_by_create in [true, false] {
+        let dir = Scratch::new(base(), "teardown-unpinned", None);
+        let sibling = dir.owner_dir(dir.join("a-sibling"));
+        let kept = dir.made_file(sibling.join("kept"));
+        fs::write(&kept, b"sibling").expect("write the sibling's file");
+        let root = dir.made_dir(dir.join("root"));
+        let marker = dir.made_file(root.join("LAYOUT"));
+        if made_by_create {
+            drop(FsBlobStore::create(&root, Durability::Full).expect("create a store"));
+        } else {
+            fs::create_dir(&root).expect("put a stand-in directory at the root's name");
+            fs::write(&marker, b"stand-in").expect("write a file of the marker's name");
+        }
+        let before = fs::read(&marker).expect("read the marker");
+        let case = dir.to_path_buf();
+        refused(dir, &root);
+        assert_eq!(fs::read(&marker).expect("read the marker"), before);
+        assert_eq!(
+            fs::read(&kept).expect("read the sibling's file"),
+            b"sibling"
+        );
+        fs::remove_file(&marker).expect("remove the marker");
+        fs::remove_dir(&root).expect("remove the root");
+        fs::remove_file(&kept).expect("remove the sibling's file");
+        fs::remove_dir(&sibling).expect("remove the sibling");
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
 }

@@ -6,11 +6,13 @@
 //! The case keeps each directory it recorded in place until `finish`: an unlink through a replaced or
 //! mounted parent removes the name that the parent then holds. Before its first unlink, `finish` checks
 //! that the case's directory, each recorded directory and each parent of a recorded name below the case's
-//! directory is a directory and no link, and that the case's directory and each recorded directory keeps the
-//! device and inode it had when the case recorded it after it existed: a store root is recorded before
-//! `create` makes it and once more after. A bind mount over such a directory, on the same device or another,
-//! changes its inode. A directory the case never recorded after it existed is checked as a directory alone,
-//! and a replacement made between the check and an unlink stays outside the check.
+//! directory is a directory and no link, and that the case's directory and each recorded directory present at
+//! its name keeps the device and inode it had when the case recorded it after it existed: a store root is
+//! recorded before `create` makes it and once more after. A recorded directory that stands at its name with no
+//! device and inode recorded after it existed is refused, and one absent at its name passes. A bind mount over
+//! a recorded directory, on the same device or another, changes its inode. A parent of a recorded name that
+//! the case never recorded is checked as a directory alone, and a replacement made between the check and an
+//! unlink stays outside the check.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,13 +89,21 @@ impl Scratch {
     }
 
     /// `made_dir` records a directory of the case, which may be made later. Its first call after the
-    /// directory exists records the directory's device and inode, and later calls keep them.
+    /// directory exists records the directory's device and inode, and later calls keep them. It panics where
+    /// the name exists and holds no directory or its metadata is unreadable.
     pub fn made_dir(&self, path: impl Into<PathBuf>) -> PathBuf {
         let path = self.inside(path.into());
         let mut dirs = self.dirs.borrow_mut();
         let known = dirs.entry(path.clone()).or_default();
         if known.is_none() {
-            *known = identity(&path);
+            *known = match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => panic!("read the recorded directory {path:?}: {error}"),
+                Ok(found) => {
+                    assert!(found.is_dir(), "{path:?} holds a directory");
+                    Some((found.dev(), found.ino()))
+                }
+            };
         }
         path
     }
@@ -129,8 +139,9 @@ impl Scratch {
         path
     }
 
-    /// `checked` panics, before any removal, on a directory of the case that a link, a mount or another
-    /// directory replaced.
+    /// `checked` panics, before any removal, on a recorded directory that a link, a mount or another
+    /// directory replaced, and on a recorded directory that stands at its name with no device and inode
+    /// recorded after it existed. A recorded directory absent at its name passes.
     fn checked(&self) {
         let dirs = self.dirs.borrow();
         let known = std::iter::once((&self.dir, Some(self.identity)))
@@ -140,8 +151,9 @@ impl Scratch {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => panic!("the teardown could not read {dir:?}, which stays: {error}"),
                 Ok(found) => assert!(
-                    found.is_dir() && known.is_none_or(|known| known == (found.dev(), found.ino())),
-                    "the teardown found {dir:?} replaced, so the case stays"
+                    found.is_dir()
+                        && known.is_some_and(|known| known == (found.dev(), found.ino())),
+                    "the teardown found {dir:?} replaced or never recorded after it existed, so the case stays"
                 ),
             }
         }
@@ -177,8 +189,8 @@ impl Scratch {
     ///
     /// # Panics
     ///
-    /// `finish` panics with the path, before any removal, on a directory of the case that a link, a mount or
-    /// another directory replaced. It treats `NotFound` as success. On the first other removal error, it
+    /// `finish` panics with the path, before any removal, where `checked` refuses a recorded directory or a
+    /// parent of a recorded name. It treats `NotFound` as success. On the first other removal error, it
     /// panics with the path and error.
     pub fn finish(mut self) {
         self.finished = true;

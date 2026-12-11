@@ -40,7 +40,7 @@ impl FsBlobStore {
     /// `adopt` runs the checks of a compartment's file on a connection the caller opened on commentlint: allow(JUDGE)
     /// `<root>/<compartment, 32 hex>.db`, and installs it as the compartment's connection. `adopt` turns off commentlint: allow(JUDGE)
     /// the connection's checkpoint on close first and restores the caller's setting only on success, so a commentlint: allow(JUDGE)
-    /// refused connection, which `adopt` drops, leaves its log as it was. A failed put that leaves the commentlint: allow(JUDGE)
+    /// refused connection, which `adopt` drops, leaves the log it found as it was. A failed put that leaves the commentlint: allow(JUDGE)
     /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and commentlint: allow(JUDGE)
     /// the next call on the compartment opens the file through the lazy open. commentlint: allow(JUDGE)
     ///
@@ -59,7 +59,9 @@ impl FsBlobStore {
     /// the device out, so a replacement on another file system whose file has the same inode number passes it. commentlint: allow(JUDGE)
     /// The caller hands the connection over configured and unused: a write or a checkpoint made through it commentlint: allow(JUDGE)
     /// before `adopt` at a lower `synchronous` level can leave rows in the compartment's file that no sync commentlint: allow(JUDGE)
-    /// covers, and the sync before a handle's first put covers the log alone. The caller hands over a commentlint: allow(JUDGE)
+    /// covers, and the sync before a handle's first put covers the log alone; every other connection that commentlint: allow(JUDGE)
+    /// writes or checkpoints the file runs at the store's `synchronous` level too, as the crate's commentlint: allow(JUDGE)
+    /// durability section states. The caller hands over a commentlint: allow(JUDGE)
     /// connection with no authorizer of its own: an authorizer that ignores a read of any column reads that commentlint: allow(JUDGE)
     /// column as NULL, and one that ignores a `SELECT` makes the statement return no row, so under an ignored commentlint: allow(JUDGE)
     /// `SELECT` or an ignored read of `blob.hash`, `get` answers none for a stored payload. Under an ignored commentlint: allow(JUDGE)
@@ -76,7 +78,9 @@ impl FsBlobStore {
     /// inside a transaction or with an active statement; `OtherFile` for a connection whose main database is commentlint: allow(JUDGE)
     /// a file other than the compartment's file under this root, or whose moved-file check fails or reports commentlint: allow(JUDGE)
     /// a move, which refuses it before any statement runs, or whose file name is no UTF-8 while the engine commentlint: allow(JUDGE)
-    /// reads it back as UTF-8, which a connection whose text is UTF-16 does; `Unsupported` for a setting commentlint: allow(JUDGE)
+    /// reads it back as UTF-8, which a connection whose text is UTF-16 does; `ApplicationId { found: 0 }` commentlint: allow(JUDGE)
+    /// for a compartment's file of 0 or 1 bytes by its metadata, before the first statement that loads the commentlint: allow(JUDGE)
+    /// schema, since that load deletes the log beside a file the engine reads as empty; `Unsupported` for a setting commentlint: allow(JUDGE)
     /// whose read-back value differs from the value set, a read-only or `query_only` connection, an commentlint: allow(JUDGE)
     /// attached database, a locking mode other than normal, an object in the `temp` schema, and a check commentlint: allow(JUDGE)
     /// transaction that does not start or does not end; then the file checks, `ApplicationId` through commentlint: allow(JUDGE)
@@ -154,9 +158,9 @@ impl FsBlobStore {
 
     /// `install` admits the connection, which holds its close checkpoint, and then restores `saved`, or the
     /// engine's default for the lazy open. A connection of the lazy open that the checks refuse takes the
-    /// default back only where the log reads absent or empty as the refusal returns, so its close folds
-    /// nothing and removes the empty log and index it opened; frames a peer commits between that read and the
-    /// close are folded into the file. Any other refused connection closes with its log as it was.
+    /// default back only where the log reads absent or empty as the refusal returns, so its close, where it
+    /// is the file's last, removes the empty log and index it opened; frames a peer commits between that read
+    /// and the close can be folded into the file. Any other refused connection closes with its log as it was.
     fn install(
         &self,
         state: &mut State,
@@ -199,6 +203,15 @@ impl FsBlobStore {
         }
         if adopted && !names_file(connection, &self.path(compartment))? {
             return Err(OpenError::OtherFile);
+        }
+        // Refusing a file of 0 or 1 bytes before the schema loads keeps the log beside it. commentlint: allow(JUDGE)
+        if adopted
+            && fs::symlink_metadata(self.path(compartment))
+                .map_err(OpenError::io(METADATA))?
+                .len()
+                <= 1
+        {
+            return Err(OpenError::ApplicationId { found: 0 });
         }
         set(
             connection,

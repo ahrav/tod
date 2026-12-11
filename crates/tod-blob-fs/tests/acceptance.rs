@@ -284,16 +284,7 @@ mod acceptance {
 
                 fn protocol(&mut self) -> Protocol {
                     let stdout = self.child.stdout.take().expect("the child's output pipe");
-                    let (send, lines) = mpsc::channel();
-                    let reader = thread::spawn(move || {
-                        for line in BufReader::new(stdout).lines() {
-                            let Ok(line) = line else { break };
-                            if send.send(line).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    Protocol { lines, reader }
+                    Protocol::new(stdout, DEADLINE)
                 }
 
                 fn wait(&mut self) -> std::process::ExitStatus {
@@ -333,48 +324,177 @@ mod acceptance {
                 }
             }
 
+            /// A child writes its protocol lines and the test harness's own lines, far below this bound.
+            const OUTPUT_BUDGET: u64 = 64 * 1024;
+
+            enum Output {
+                Line(String),
+                Overflow,
+                Failed(String),
+            }
+
+            /// `Protocol` reads a child's output on a thread of its own. The thread queues lines until their
+            /// bytes, delimiters included, pass `OUTPUT_BUDGET`, then queues `Overflow` and reads the rest
+            /// to its end without keeping it, so the queue stays bounded and the child never blocks on a
+            /// full pipe. Every wait checks one deadline before it takes the next message.
             struct Protocol {
-                lines: mpsc::Receiver<String>,
+                lines: mpsc::Receiver<Output>,
                 reader: JoinHandle<()>,
+                deadline: Duration,
             }
 
             impl Protocol {
+                fn new(output: impl Read + Send + 'static, deadline: Duration) -> Self {
+                    let (send, lines) = mpsc::channel();
+                    let reader = thread::spawn(move || {
+                        let mut output = BufReader::new(output);
+                        let mut left = OUTPUT_BUDGET;
+                        loop {
+                            let mut line = Vec::new();
+                            let message =
+                                match (&mut output).take(left + 1).read_until(b'\n', &mut line) {
+                                    Ok(0) => return,
+                                    Ok(read) if read as u64 > left => Output::Overflow,
+                                    Ok(read) => {
+                                        left -= read as u64;
+                                        Output::Line(String::from_utf8_lossy(&line).into_owned())
+                                    }
+                                    Err(error) => Output::Failed(error.to_string()),
+                                };
+                            let last = !matches!(message, Output::Line(_));
+                            if send.send(message).is_err() || last {
+                                drop(std::io::copy(&mut output, &mut std::io::sink()));
+                                return;
+                            }
+                        }
+                    });
+                    Self {
+                        lines,
+                        reader,
+                        deadline,
+                    }
+                }
+
+                /// `next` gives the next line, or none once the pipe reached its end, and panics with
+                /// `late` where the deadline passed, whether or not a message waits.
+                fn next(&self, end: Instant, what: &str, late: &str) -> Option<String> {
+                    let left = end.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "{what}: {late}");
+                    match self.lines.recv_timeout(left) {
+                        Ok(Output::Line(line)) => Some(line),
+                        Ok(Output::Overflow) => {
+                            panic!("{what}: the child's output passes {OUTPUT_BUDGET} bytes")
+                        }
+                        Ok(Output::Failed(error)) => {
+                            panic!("{what}: the child's output fails to read: {error}")
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => panic!("{what}: {late}"),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                    }
+                }
+
                 fn expect(&self, word: &str, what: &str) {
-                    let end = Instant::now() + DEADLINE;
+                    let end = Instant::now() + self.deadline;
                     let wanted = format!("{TOKEN} {word};");
+                    let late = format!("no line {word} before the deadline");
                     loop {
-                        let left = end.saturating_duration_since(Instant::now());
-                        match self.lines.recv_timeout(left) {
-                            Ok(line) if line.contains(&wanted) => return,
-                            Ok(_) => {}
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                panic!("{what}: no line {word} before the deadline")
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                panic!("{what}: the child ended before {word}")
-                            }
+                        match self.next(end, what, &late) {
+                            Some(line) if line.contains(&wanted) => return,
+                            Some(_) => {}
+                            None => panic!("{what}: the child ended before {word}"),
                         }
                     }
                 }
 
                 fn finish(self, what: &str) {
-                    let end = Instant::now() + DEADLINE;
-                    loop {
-                        let left = end.saturating_duration_since(Instant::now());
-                        match self.lines.recv_timeout(left) {
-                            Ok(_) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                panic!(
-                                    "{what}: the child's pipe reaches its end within the deadline"
-                                )
-                            }
-                        }
-                    }
+                    let end = Instant::now() + self.deadline;
+                    let late = "the child's pipe reaches its end within the deadline";
+                    while self.next(end, what, late).is_some() {}
                     self.reader
                         .join()
                         .expect("the reader reads the pipe to its end");
                 }
+            }
+
+            /// `Drained` gives its bytes and then reports, once, that its reader reached the end.
+            struct Drained {
+                bytes: std::io::Cursor<Vec<u8>>,
+                ended: mpsc::Sender<()>,
+            }
+
+            impl Read for Drained {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    let read = self.bytes.read(buf)?;
+                    if read == 0 {
+                        let _ = self.ended.send(());
+                    }
+                    Ok(read)
+                }
+            }
+
+            /// `drained` starts a protocol over `bytes` and returns once its reader has queued all of them.
+            fn drained(bytes: Vec<u8>, deadline: Duration) -> Protocol {
+                let (ended, end) = mpsc::channel();
+                let bytes = std::io::Cursor::new(bytes);
+                let protocol = Protocol::new(Drained { bytes, ended }, deadline);
+                end.recv_timeout(DEADLINE)
+                    .expect("the reader reaches the end of the bytes");
+                protocol
+            }
+
+            fn panic_text(run: impl FnOnce()) -> String {
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                    .expect_err("the wait fails");
+                failed
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .expect("a formatted panic message")
+            }
+
+            #[test]
+            fn a_protocol_wait_fails_at_its_deadline_with_lines_queued() {
+                let what = "a put of 9 bytes killed at site 2";
+                let mut queued = b"unrelated\n".repeat(200);
+                queued.extend_from_slice(format!("{TOKEN} site 2;\n").as_bytes());
+                let protocol = drained(queued.clone(), Duration::ZERO);
+                let text = panic_text(|| protocol.expect("site 2", what));
+                assert!(
+                    text.contains(what) && text.contains("no line site 2 before the deadline"),
+                    "{text}"
+                );
+                let protocol = drained(queued, Duration::ZERO);
+                let text = panic_text(|| protocol.finish(what));
+                assert!(
+                    text.contains(what) && text.contains("reaches its end within the deadline"),
+                    "{text}"
+                );
+            }
+
+            #[test]
+            fn a_protocol_fails_on_output_past_its_budget() {
+                let budget = usize::try_from(OUTPUT_BUDGET).expect("the budget fits usize");
+                let what = "a flooding child";
+                let long = vec![b'x'; budget + 1];
+                let mut short = b"x\n".repeat(budget);
+                short.extend_from_slice(format!("{TOKEN} ready;\n").as_bytes());
+                for (case, bytes) in [("one long line", long), ("many short lines", short)] {
+                    let protocol = drained(bytes.clone(), DEADLINE);
+                    let text = panic_text(|| protocol.expect("ready", what));
+                    assert!(
+                        text.contains(&format!("passes {OUTPUT_BUDGET} bytes")),
+                        "{case}: {text}"
+                    );
+                    let protocol = drained(bytes, DEADLINE);
+                    let text = panic_text(|| protocol.finish(what));
+                    assert!(
+                        text.contains(&format!("passes {OUTPUT_BUDGET} bytes")),
+                        "{case}: {text}"
+                    );
+                }
+                let mut fits = b"x\n".repeat(budget / 4);
+                fits.extend_from_slice(format!("{TOKEN} ready;\n").as_bytes());
+                drained(fits.clone(), DEADLINE).expect("ready", what);
+                drained(fits, DEADLINE).finish(what);
             }
 
             fn report(word: &str) {
@@ -384,7 +504,7 @@ mod acceptance {
             }
 
             fn block() -> ! {
-                let _ = std::io::stdin().read_to_end(&mut Vec::new());
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
                 std::process::exit(3)
             }
 
@@ -1761,6 +1881,42 @@ mod acceptance {
                         fs::remove_file(name).expect("remove the fixture");
                     }
                 }
+                for cut in [0, 1] {
+                    owner_file(&path, &base);
+                    {
+                        let writer = engine_open(&path);
+                        writer
+                            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                            .expect("keep the log at the writer's close");
+                        writer
+                            .execute_batch("PRAGMA user_version = 2")
+                            .expect("commit a newer layout into the log");
+                    }
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| file.set_len(cut))
+                        .expect("cut the compartment's file");
+                    let before = held();
+                    assert!(
+                        before[1].as_ref().is_some_and(|log| !log.is_empty()),
+                        "{cut} bytes: the log holds committed frames"
+                    );
+                    assert_eq!(
+                        store.adopt(home, engine_open(&path)),
+                        Err(OpenError::ApplicationId { found: 0 }),
+                        "{cut} bytes and a log: adopt gives the exact reason"
+                    );
+                    assert!(
+                        held() == before,
+                        "{cut} bytes: a refused adopt leaves the file and its log"
+                    );
+                    for name in &names {
+                        if name.exists() {
+                            fs::remove_file(name).expect("remove the fixture");
+                        }
+                    }
+                }
                 type Planted<'a> = (&'a str, &'a [(&'a PathBuf, u32, &'a [u8])], &'a str);
                 let planted: [Planted<'_>; 11] = [
                     (
@@ -2351,8 +2507,7 @@ mod acceptance {
                     let index: usize = index.parse().expect("a racer's number");
                     let store = open(&child_dir().join("root"));
                     report("ready");
-                    std::io::stdin()
-                        .read_to_end(&mut Vec::new())
+                    std::io::copy(&mut std::io::stdin(), &mut std::io::sink())
                         .expect("wait for the release");
                     if index == 1 {
                         thread::sleep(STAGGERS[pair]);
