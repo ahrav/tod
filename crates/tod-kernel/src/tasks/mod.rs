@@ -235,7 +235,7 @@ impl Kernel {
     fn leaves_unsent<'a>(
         &self,
         task: TaskId,
-        mut requested: impl Iterator<Item = &'a OperationId>,
+        requested: impl Iterator<Item = &'a OperationId>,
     ) -> Result<bool, KernelError> {
         let unsent = |operation: &Operation| {
             matches!(
@@ -247,7 +247,7 @@ impl Kernel {
         if held.iter().any(|(operation, _)| unsent(operation)) {
             return Ok(true);
         }
-        for &id in requested.by_ref() {
+        for &id in requested {
             match self.load::<Operation>(&Key::Operation(id))? {
                 Some((operation, _)) if !unsent(&operation) => {}
                 _ => return Ok(true),
@@ -368,11 +368,15 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::record_store::{Expect, PageLimit, Record, RecordStore, Transaction};
+    use tod_core::ports::record_store::{
+        Expect, IndexEntry, PAGE_BOUND, PageLimit, Record, RecordStore, Transaction,
+    };
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
-        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
-        EventId, EventKind, ScopeId, SourceId, TaskId, Timestamp, Trigger, Wait, WorkerId,
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
+        DestinationId, EffectKind, Event, EventId, EventKind, Operation, OperationId,
+        OperationState, Receipt, ScopeId, Serves, SourceId, TaskId, Timestamp, Trigger, Wait,
+        WorkerId,
     };
 
     use super::Reach;
@@ -443,5 +447,69 @@ mod tests {
             own.map(|hit| hit.map(|(event, _)| event.id)),
             Ok(Some(first_id))
         );
+    }
+
+    /// `PAGE_BOUND` `Confirmed` operations of one task beside an operation of another task: the pager reads a
+    /// full page and then an empty one, and the finish finds nothing unsent. One more `Intended` operation whose
+    /// key sorts last puts the 65th row on a second page, where the pager reads it and the finish refuses.
+    #[test]
+    fn the_pager_crosses_a_page_and_a_finish_sees_the_operation_past_it() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(1);
+        let (Some(scope), Some(task), Some(other)) = (
+            ScopeId::mint(at, 1),
+            TaskId::mint(at, 2),
+            TaskId::mint(at, 3),
+        ) else {
+            panic!("a time inside the 48-bit range")
+        };
+        let compartment = CompartmentId::of(scope);
+        let tracker = DestinationId::new("tracker").expect("a destination id");
+        let operation = |owner: TaskId, n: usize| {
+            let kind = EffectKind::new(&format!("effect-{n}")).expect("an effect kind");
+            let id = OperationId::derive(compartment, owner, Serves::Goal, &kind, &tracker);
+            let hash = ContentHash::of(b"payload");
+            Operation::new(id, owner, hash, tracker.clone(), scope, compartment, at)
+        };
+        let mut own: Vec<Operation> = (0..=PAGE_BOUND).map(|n| operation(task, n)).collect();
+        own.sort_by_key(|operation| operation.id);
+        let last = own.pop().expect("PAGE_BOUND + 1 operations");
+        let store = ports.record_store();
+        let mut confirmed = Transaction::new();
+        for mut held in own.clone() {
+            held.state = OperationState::Confirmed;
+            held.receipt = Some(Receipt::new("receipt").expect("a receipt"));
+            confirmed = confirmed.put(Record::Operation(held), Expect::Absent);
+        }
+        assert_eq!(store.commit(confirmed), Ok(()));
+        let bystander = Record::Operation(operation(other, 0));
+        assert_eq!(
+            store.commit(Transaction::new().put(bystander, Expect::Absent)),
+            Ok(())
+        );
+        let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 4).expect("a worker id"));
+        let entry = IndexEntry::OperationTask(task);
+        let ids = |kernel: &Kernel| {
+            let rows = kernel.records_holding::<Operation>(&entry);
+            rows.map(|rows| {
+                rows.into_iter()
+                    .map(|(held, _)| held.id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut want: Vec<OperationId> = own.iter().map(|held| held.id).collect();
+        assert_eq!(
+            ids(&kernel),
+            Ok(want.clone()),
+            "one full page and an empty one"
+        );
+        assert_eq!(kernel.leaves_unsent(task, [].iter()), Ok(false));
+        want.push(last.id);
+        assert_eq!(
+            store.commit(Transaction::new().put(Record::Operation(last), Expect::Absent)),
+            Ok(())
+        );
+        assert_eq!(ids(&kernel), Ok(want), "the 65th row on the second page");
+        assert_eq!(kernel.leaves_unsent(task, [].iter()), Ok(true));
     }
 }

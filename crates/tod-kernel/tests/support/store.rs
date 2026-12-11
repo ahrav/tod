@@ -167,9 +167,9 @@ impl RecordStore for Hooked {
             hook();
             locked(&self.ran).before_commit += 1;
         }
-        let kept = transaction.clone();
+        let kept = locked(&self.record).is_some().then(|| transaction.clone());
         self.inner.commit(transaction)?;
-        if let Some(record) = locked(&self.record).as_mut() {
+        if let (Some(kept), Some(record)) = (kept, locked(&self.record).as_mut()) {
             record(&kept);
             locked(&self.ran).recorded += 1;
         }
