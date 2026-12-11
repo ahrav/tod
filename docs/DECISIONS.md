@@ -3644,7 +3644,8 @@ read scan in silence.
 Decisions 6, 7 and 8 of the tasks, ledger and gate specification change three rules of the kernel. This entry
 extends the task bullet of decision 9 of the contract (#1), "a step parks into `Waiting` only with an open wait",
 with its mirror: the edge from `Running` to `Done` in `machines::task` is legal only with no open wait, and no
-other edge changes. It replaces the sentences on `commit_step`, `register_wait` and `settle_wait` in "The
+other edge changes; that changes the task bullet of "The state machines' edges are pure functions of the core".
+It replaces the sentences on `commit_step`, `register_wait` and `settle_wait` in "The
 reference kernel's verb bodies" where they differ from what follows, and it closes the two questions that
 "`commit_step` refuses two steps, by the decision panel's ruling" left open for the tasks, leases and waits
 package. It also changes three more entries. In "`propose_change`: a run's one path to a change of a scope or a
@@ -3659,13 +3660,15 @@ question it left open is answered by decision 7 below.
 `Running` (`IllegalTransition`). The step's waits are read: a stored correlation id keeps its stored wait, with
 the wait's task, and a new wait is planned `Open`, or `Completed` beside its pending completion. Each handled
 event in list order: `NotFound`, `WrongTask`, then the completion rule. Then the continuation rule, once. Then a
-park's witness as before, or a finish's wait check, `Unproven(Evidence)` and `Unproven(ProtectedCheck)`. Every
-refusal the kernel judges stands before the first blob put, so such a refused step stores nothing; `TooLarge`
-comes last, from the store's answer to the commit, and like a port failure after a put it can leave a payload
-blob that no record names. A refusal is answered while the task row still holds the version the fence read; where
-that row moved, the step plans again, so a step refused under a lease lost since that read gets `LeaseLost`, as
-"The reference kernel's verb bodies" records for an answer of `register_wait`. A finishing step plans no effect:
-each effect it names has passed `Evidence` as `Confirmed`.
+park's witness as before, or a finish's wait check, `Unproven(Evidence)` and `Unproven(ProtectedCheck)`. Within one
+plan, every refusal the kernel judges stands before the first blob put. A refused call can still leave a payload
+blob that no record names where an earlier plan stored it before its commit met a conflict, a fence or a port
+failure, or where `TooLarge` comes from the store's answer to the commit, which comes last. A refusal is answered
+while the task row still holds the version the fence read; where that row moved, the step plans again, so a step
+refused under a lease lost since that read gets `LeaseLost`, as "The reference kernel's verb bodies" records for
+an answer of `register_wait`. A `TooLarge` answer of `commit_step` or `register_wait` stands after the fence
+accepts the lease once more, so a call whose lease was lost meanwhile gets `LeaseLost`. A finishing step plans no
+effect: each effect it names has passed `Evidence` as `Confirmed`.
 
 **A staged finish (decision 6).** A finishing step names the first check it fails and commits nothing, so the task
 stays `Running` and a later finish is judged afresh.
@@ -3684,15 +3687,20 @@ stays `Running` and a later finish is judged afresh.
 - `ProtectedCheck`: a task that serves the goal passes. For a task that serves a finding the scope chain is read
   first, and a chain that cannot be resolved fails the stage. A link counts where it stands under `OwnerLinkTo` of
   the finding, its origin is `Owner`, its kind text is `judges` and every scope of the chain can read its
-  compartment. The claims are read under `ResultOf` of the finding, only where a link counts. A counted link fails where its evidence holds
-  other than one blob, where a `Disputed` claim holds that blob, or where no `Verified` claim holds it; the claim it
+  compartment. A counted link whose evidence holds other than one blob fails before the claims are read. The claims
+  are read under `ResultOf` of the finding, only where a link counts. A counted link fails where a `Disputed` claim
+  holds its blob, or where no `Verified` claim holds it; the claim it
   counts is the first `Verified` one in key order. No rule reads a claim's flag, run, scope or compartment. An owner
   link outside the read set does not block; it belongs to the stage `UnseenRun`, which waits.
 - The finish reads through indexed entries with the host's own reach, never through `read`. Its commit puts the
   task under the version read first, which guards the set of the task's operations, and checks each scope of the
   chain and each counted link with its counted claim. A moved guard starts a fresh judgment, so a result that turns
-  `Disputed` under the finish gives `Unproven(ProtectedCheck)`. A verdict over more links than the transaction bound
-  holds, about thirty under a chain of two, is refused `TooLarge`.
+  `Disputed` under the finish gives `Unproven(ProtectedCheck)`. Before a passing verdict stands, the finish walks
+  `OwnerLinkTo` again, and `ResultOf` again where the results filled a page or more; where either walk returns
+  other ids or versions, the step plans again. This catches a change to a link or a result that was read, and a
+  row that entered the entry between the two walks; a row that enters and leaves between them escapes it, and only
+  a revision of the finding that every link and result writer advances closes that case. A verdict over more links
+  than the transaction bound holds, about thirty under a chain of two, is refused `TooLarge`.
 
 This answers, for this package, the sentence of the integrity specification (#23) that left several results on
 one judge link to the checker's package: a `Disputed` result on a link's copy fails the link whatever stands beside
@@ -3727,8 +3735,12 @@ of that id stored in a state other than `Open`.
   the sentence of decision 8 of the contract, "Registering an existing correlation id changes nothing. It returns
   the stored state.", which the reference kernel followed for any caller, by the lead's ruling for this ticket
   that the decision panel confirmed; it replaces, for another task's wait, the sentence of "The reference kernel's
-  verb bodies" that `register_wait` answers a registered correlation id under any current lease. Both answers read
-  the task row again first, so an answer under a lease lost since the fence read plans again. A step that names
+  verb bodies" that `register_wait` answers a registered correlation id under any current lease. The reason: a
+  standalone registration answers about the caller's own wait, and another task's correlation id names no wait of
+  the caller, so the call refuses it where answering would hand the caller that task's state as its own. Both
+  answers read the task row again first, so an answer under a lease lost since the fence read plans again. A
+  registration of an absent correlation id on a task that is not `Running` is refused before the clock or the
+  pending completions are read. A step that names
   another task's stored wait is not refused at its wait read: it puts nothing for that id, and that wait counts
   for no continuation (decision 8).
 

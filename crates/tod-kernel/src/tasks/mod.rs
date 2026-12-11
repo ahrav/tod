@@ -30,13 +30,28 @@ const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 
 /// The refusals that `plan_step` treats as valid for the task version `leased` read.
 fn is_refusal(error: &KernelError) -> bool {
-    matches!(
-        error,
+    match error {
         KernelError::IllegalTransition
-            | KernelError::WrongTask
-            | KernelError::NotFound(_)
-            | KernelError::Unproven(_)
-    )
+        | KernelError::WrongTask
+        | KernelError::NotFound(_)
+        | KernelError::Unproven(_) => true,
+        KernelError::NotBuilt
+        | KernelError::Denied(_)
+        | KernelError::LeaseLost
+        | KernelError::LeaseHeld
+        | KernelError::TaskCancelled
+        | KernelError::OutcomeUnknown
+        | KernelError::SourceUnreadable
+        | KernelError::Unavailable
+        | KernelError::NotDue
+        | KernelError::NotCorrelated
+        | KernelError::PayloadMissing
+        | KernelError::TooLarge
+        | KernelError::Contended
+        | KernelError::OutOfRange
+        | KernelError::NotLeased
+        | KernelError::Trace(_) => false,
+    }
 }
 
 /// A wait request judged against the store: a registered correlation id keeps its stored wait, and a new wait
@@ -63,11 +78,25 @@ impl Kernel {
     /// the park's witness or the finish's wait check and stages, all before any payload is stored. A wait this
     /// commit stores `Open` takes one further look for its completion after the commit.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
-        let opened = self.attempt(|| self.plan_step(lease, &step))?;
+        let planned = self.attempt(|| self.plan_step(lease, &step));
+        let opened = self.size_under(lease, planned)?;
         for wait in &opened {
             self.look_again(wait);
         }
         Ok(())
+    }
+
+    /// A `TooLarge` answer stands only after `leased` accepts the lease again, so a lease lost during the call
+    /// returns the fence's error.
+    fn size_under<T>(
+        &self,
+        lease: &Lease,
+        answer: Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        if matches!(answer, Err(KernelError::TooLarge)) {
+            self.leased(lease)?;
+        }
+        answer
     }
 
     /// The plan lists the waits that `commit_step` stores as `Open`. A refusal stands while the task row holds
@@ -77,21 +106,21 @@ impl Kernel {
         let (task, version) = self.leased(lease)?;
         match self.plan_leased(lease, step, task, version) {
             Err(refusal) if is_refusal(&refusal) => {
-                self.refusal_under(lease.task, version, refusal)
+                self.answer_under(lease.task, version, Err(refusal))
             }
             planned => planned,
         }
     }
 
-    /// The version check binds `refusal` to the task state that justified it.
-    fn refusal_under<T>(
+    /// The version check binds `answer` to the task state that justified it.
+    fn answer_under<T>(
         &self,
         task: TaskId,
         version: u64,
-        refusal: KernelError,
+        answer: Result<T, KernelError>,
     ) -> Result<Plan<T>, KernelError> {
         if self.unchanged(&[(Key::Task(task), Some(version))])? {
-            Err(refusal)
+            answer.map(Plan::Done)
         } else {
             Ok(Plan::Retry)
         }
@@ -194,7 +223,10 @@ impl Kernel {
             requests.insert(operation_id(&task, request), request);
         }
         if to == TaskState::Done {
-            for (key, expect) in self.judge_finish(&task, requests.keys())? {
+            let Some(guards) = self.judge_finish(&task, requests.keys())? else {
+                return Ok(Plan::Retry);
+            };
+            for (key, expect) in guards {
                 transaction = transaction.check(key, Expect::Version(expect));
             }
         } else {
@@ -226,36 +258,16 @@ impl Kernel {
     ) -> Result<WaitState, KernelError> {
         let registration = self.attempt(|| {
             let (task, version) = self.leased(lease)?;
-            let (new, completion) = match self.plan_wait(&task, &wait)? {
-                // The task-version check binds both `WrongTask` and `Registration::Found` to the task version
-                // that `leased` validated.
-                WaitPlan::Registered(_)
-                    if !self.unchanged(&[(Key::Task(task.id), Some(version))])? =>
-                {
-                    return Ok(Plan::Retry);
-                }
-                WaitPlan::Registered(stored) if stored.task != task.id => {
-                    return Err(KernelError::WrongTask);
-                }
-                WaitPlan::Registered(stored) => {
-                    return Ok(Plan::Done(Registration::Found(stored.state)));
-                }
-                WaitPlan::New(new, completion) if task.state == TaskState::Running => {
-                    (new, completion)
-                }
-                WaitPlan::New(..) => {
-                    return self.refusal_under(task.id, version, KernelError::IllegalTransition);
-                }
+            let stored = self.load::<Wait>(&Key::Wait(wait.correlation_id))?;
+            let answer = match stored {
+                Some((stored, _)) if stored.task != task.id => Err(KernelError::WrongTask),
+                Some((stored, _)) => Ok(Registration::Found(stored.state)),
+                None if task.state != TaskState::Running => Err(KernelError::IllegalTransition),
+                None => return self.plan_registration(lease, &task, version, &wait),
             };
-            let stored = new.clone();
-            let mut transaction = guarded(lease, version).put(Record::Wait(new), Expect::Absent);
-            if let Some((event, event_version)) = completion {
-                let expect = Expect::Version(event_version);
-                transaction = transaction.put(Record::Event(event), expect);
-            }
-            Ok(Plan::Commit(transaction, Registration::Stored(stored)))
-        })?;
-        Ok(match registration {
+            self.answer_under(task.id, version, answer)
+        });
+        Ok(match self.size_under(lease, registration)? {
             Registration::Found(state) => state,
             Registration::Stored(stored) if stored.state == WaitState::Open => {
                 self.look_again(&stored)
@@ -264,11 +276,38 @@ impl Kernel {
         })
     }
 
+    /// `version` must identify the `task` row that `leased` read.
+    fn plan_registration(
+        &self,
+        lease: &Lease,
+        task: &Task,
+        version: u64,
+        request: &WaitRequest,
+    ) -> Result<Plan<Registration>, KernelError> {
+        let (new, completion) = self.new_wait(task, request)?;
+        let stored = new.clone();
+        let mut transaction = guarded(lease, version).put(Record::Wait(new), Expect::Absent);
+        if let Some((event, event_version)) = completion {
+            let expect = Expect::Version(event_version);
+            transaction = transaction.put(Record::Event(event), expect);
+        }
+        Ok(Plan::Commit(transaction, Registration::Stored(stored)))
+    }
+
     fn plan_wait(&self, task: &Task, request: &WaitRequest) -> Result<WaitPlan, KernelError> {
-        let correlation = request.correlation_id;
-        if let Some((stored, _)) = self.load::<Wait>(&Key::Wait(correlation))? {
+        if let Some((stored, _)) = self.load::<Wait>(&Key::Wait(request.correlation_id))? {
             return Ok(WaitPlan::Registered(stored));
         }
+        let (wait, completion) = self.new_wait(task, request)?;
+        Ok(WaitPlan::New(wait, completion))
+    }
+
+    fn new_wait(
+        &self,
+        task: &Task,
+        request: &WaitRequest,
+    ) -> Result<(Wait, Option<(Event, u64)>), KernelError> {
+        let correlation = request.correlation_id;
         let now = self.now()?;
         let mut wait = Wait::new(
             correlation,
@@ -289,7 +328,7 @@ impl Kernel {
             }
             None => None,
         };
-        Ok(WaitPlan::New(wait, completion))
+        Ok((wait, completion))
     }
 
     /// The further look for a wait that its creating call stored `Open`: the id's pending events are read to
