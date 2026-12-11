@@ -874,13 +874,20 @@ mod conformance {
                 CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap()
             };
             let spent = suite_id(3, 0x8000);
+            let duplicate = model.call(spent, &second).unwrap_err();
+            assert_eq!(duplicate.fault(), ModelFault::Invalid);
+            let quote = model.quote(first.model, first.prompt.len() as u64, first.max_output);
             // The fresh stand-in supplies the expected answer for `first` when `model` repeats the call after
             // scripted faults and spent calls.
             let unused = InMemoryModelAccess::default()
                 .call(fresh_id(), &first)
                 .expect("a fresh call answers");
             for fault in ModelFault::ALL {
-                let scripted = ModelError::new(fault, &format!("scripted {}", fault.as_str()));
+                let scripted = if fault == ModelFault::Invalid {
+                    duplicate.clone()
+                } else {
+                    ModelError::new(fault, &format!("scripted {}", fault.as_str()))
+                };
                 let superseded = if fault == ModelFault::Server {
                     ModelFault::Unknown
                 } else {
@@ -888,22 +895,27 @@ mod conformance {
                 };
                 model.fail_next(ModelError::new(superseded, "superseded"));
                 model.fail_next(scripted.clone());
+                assert_eq!(
+                    model.quote(first.model, first.prompt.len() as u64, first.max_output),
+                    quote
+                );
                 let logged = model.calls().len();
                 let refused = model.call(spent, &second).unwrap_err();
                 assert_eq!(refused.fault(), ModelFault::Invalid);
-                assert_ne!(
-                    refused, scripted,
-                    "a spent call leaves the scripted fault armed"
-                );
                 assert_eq!(model.calls().len(), logged);
                 let correlation = fresh_id();
-                assert_eq!(model.call(correlation, &first), Err(scripted.clone()));
+                assert_eq!(
+                    model.call(correlation, &first),
+                    Err(scripted),
+                    "quoting and rejecting a spent id leave the scripted fault armed"
+                );
                 let log = model.calls();
                 assert_eq!(log.len(), logged + 1);
                 assert_eq!(log.last(), Some(&sent(correlation, &first)));
-                let repeat = model.call(correlation, &first).unwrap_err();
-                assert_eq!(repeat.fault(), ModelFault::Invalid);
-                assert_ne!(repeat, scripted);
+                for request in [&first, &second] {
+                    let repeat = model.call(correlation, request).unwrap_err();
+                    assert_eq!(repeat.fault(), ModelFault::Invalid);
+                }
                 assert_eq!(model.calls().len(), logged + 1);
                 assert_eq!(
                     model.call(fresh_id(), &first),

@@ -180,8 +180,9 @@ pub trait ModelAccess: Send + Sync {
     #[must_use = "a quote is the bound of the cost a caller reserves"]
     fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost;
 
-    /// The first `call` under a correlation id makes one provider attempt and blocks until the provider
-    /// returns an answer or a fault; every later `call` under that id returns `Invalid` locally. An answer
+    /// The first `call` under a correlation id makes one synchronous attempt. It returns an answer or a
+    /// fault classified by the adapter, including `Unknown` if the request may have reached the provider
+    /// and no valid reply arrived. Every later `call` under that id returns `Invalid` locally. An answer
     /// costs at most its request's quote.
     ///
     /// `correlation` pairs one reservation with one attempt, and `call` delivers the outcome through its
