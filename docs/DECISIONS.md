@@ -1541,6 +1541,278 @@ gate's package builds them. At M0 both verbs return `NotBuilt`.
   false is served, with a note over it. The other pairs of flag and state, and readers inside the claim's own
   project or above or below its scope, are the package's that builds claims.
 
+### The state machines' edges are pure functions of the core
+
+Decision 9 of the specification gives the edges of the wait, operation and task state machines, and the
+reference kernel moves every record through them, so `crates/tod-core/src/machines.rs` holds one pure function
+for each machine, which the bounded proofs of the next milestone take as their subject. Each takes the stored
+state and the state a verb moves the record to, and returns the new state or `Refused { from, to }`:
+
+- `machines::wait(from, to)`: `Open` to `Completed`, `TimedOut` or `Cancelled`. A settled wait refuses every
+  settlement, so the first settlement stands.
+- `machines::operation(from, to)`: `Intended` to `Dispatched`; `Dispatched` to `Confirmed`, `Failed` or
+  `Unknown`; `Unknown` to `Confirmed` or `Failed`. `Confirmed` and `Failed` are final, and `Unknown` refuses
+  dispatch, so an unknown outcome is never sent again.
+- `machines::task(from, to, open_wait)`: a claim enters `Running` from `Pending`, `Running` and `Waiting`; a step
+  continues in `Running`, parks from `Running` into `Waiting` only when `open_wait` says the task holds an open
+  wait once the move lands, or finishes from `Running` as `Done`; a settlement returns `Waiting` to `Pending`; a
+  cancel enters `Cancelled` from `Pending`, `Running` and `Waiting`. `Done` and `Cancelled` are final.
+
+The claim edge from `Waiting` is this kernel's reading of "claim enters `Running`": a successor takes a parked
+task over by a claim, as the takeover of the sealed file does, and the parked task's wait stays open and
+settles as before. A write that keeps a state, such as a new payload of an `Intended` operation or a step that
+continues a running task, calls the function with equal states only where the edge list holds that pair
+(`Running` to `Running`). The unit tests judge every pair of states of each machine against the written list of
+legal edges, both values of `open_wait` for the task. Each function matches the source state exhaustively, so a
+new state fails the build at that match, and `Refused` implements `Display` and `Error`.
+
+### The reference kernel's verb bodies
+
+Thirteen verbs have bodies; `run_tool` and `ask_person` keep returning `NotBuilt`. For those thirteen this entry
+replaces the paragraph "At M0 every body returns `KernelError::NotBuilt`" of "Fifteen verbs on one handle": the
+lint expectations of the built bodies are gone, and the unit test that called them retires. The kernel's own
+tests in `crates/tod-kernel/tests/verbs.rs` call the bodies, and the sealed file calls them once the two test
+tickets' changes stand on this branch.
+
+Each verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
+`intake` commits once for each chunk and once for a failed read, `cancel_task` commits the task and then its
+waits in batches, and `dispatch` commits its mark before the destination call and its outcome after it; an error
+in one phase keeps the commits of the phases before it. A commit that returns `Conflict` means another handle
+wrote first, so the verb plans that transaction again from fresh reads; a plan whose reads disagree with each
+other, as `read`, `intake_health` and the dispatch mark check, starts over the same way. Each transaction gets up
+to eight plans, and then the verb returns `Contended`. A failure the verb cannot store as an outcome ends it with
+an error and no panic. `dispatch` stores a destination's refusal or unknown outcome and returns the stored state,
+which can be an outcome another handle stored first; `intake` stores a failed read unless the cursor holds newer
+evidence and returns `SourceUnreadable`; an error of that storing commit, `Contended` or `Unavailable` among them,
+takes the place of the answer. A row of another record variant under a key of a loaded type breaks the store's
+contract and ends the verb with `Unavailable`. `Unavailable` from a commit says nothing on whether the commit
+applied: the verb acknowledges nothing and sends nothing on it, and the next call reads the store before it
+acts. A `Park` or `Finish` step whose commit applied and reported `Unavailable` is refused when it runs again:
+with `IllegalTransition` where the task stands `Waiting`, `Pending` after a wake, or `Done`, and with
+`LeaseLost` after a cancel or another claim. The task's state alone then may not tell whether the step applied;
+its handled events and new waits show it. The kernel
+reads time through `RecordStore::now` and the worker's `Clock` (for the time prefix of a minted id only),
+randomness through `Entropy`, keeps no state between calls and iterates ordered collections only.
+
+`KernelError` gains the variants for failures outside the six asserted ones: `Unavailable` (a port or the store
+failed the call), `NotFound(Key)` (a record the call names is absent), `NotDue` (a timeout before the deadline by
+the store's clock), `IllegalTransition` (the state machine refuses the move, a step or a new wait or intent names
+a task that is not `Running`, a finish would leave an operation unsent, a step marks handled a pending completion
+whose correlation id has no wait stored or among the step's waits, or a `Continue` step marks events handled with
+no wait and no intent to continue them), `WrongTask` (an event a step marks handled that is not bound to the lease's task, an operation of
+another task, or a completion bound to another task than the wait's), `NotCorrelated` (a completion event that
+lacks the wait's correlation id), `PayloadMissing` (the blob store lacks an operation's payload), `TooLarge` (a
+commit past the transaction bound), `Contended`, `OutOfRange` (a clock past an id's time range, a fencing token at
+its largest value, a lease expiry with no later store time, or an operation's store version with too few versions
+left for `dispatch`'s commits, by "A send mark takes three store versions of its operation") and `NotLeased` (a lease whose token matches a
+task that no claim has granted). Minting returns `OutOfRange` on `None` and never unwraps.
+
+- **Leases.** A lease is live while the store's clock stands at or before `lease_expires_at`; another worker's
+  claim returns `LeaseHeld` then and is granted once the clock passes it. The holder's own claim is granted
+  again with a new token. Each grant raises the token and sets the expiry to the store's time plus
+  `LEASE_TERM_MS`; a grant whose expiry would leave no later store time is refused with `OutOfRange`, so every
+  lease can pass. A fenced verb reads the task first; where the stored token differs from the lease's, it
+  commits the bare fence, so `LeaseLost` comes from the store's `Fenced` result and a stale holder's call writes
+  nothing. A matching token on a task with no lease holder, or with one of its two lease fields set alone, is
+  refused with `NotLeased`. `commit_step` acts on a
+  `Running` task only, after the token check. `register_wait` and `request_effect` answer a registered
+  correlation id or an operation past `Intended` from the store under any current lease, as decision 8's repeat
+  rule says, and need a `Running` task for a new wait or a new or replaced intent. Such an answer reads the task
+  again after the record and returns only where the task's version stands, so the lease and the answer held
+  together; a moved task starts the plan over, where a stale token gives `LeaseLost`. `dispatch` refuses a
+  `Cancelled` task with `TaskCancelled` and acts on a task in any other state whose stored token is the lease's,
+  a `Pending` task that a settlement woke among them, so an intent of a park step is still sent. The commits of
+  `register_wait` and `dispatch`'s mark check the task's store version before the fence, and `request_effect`
+  puts the task unchanged under its version, so a cancel, a takeover, a finish or a change of the task's scope
+  between the read and the commit makes the verb read the task again; `commit_step` puts the task under its
+  version. A step, a park and a finish leave the lease fields as
+  they are, so after a wake another worker's claim waits for the stored expiry, up to `LEASE_TERM_MS` after the
+  last claim, while the holder's own claim is granted at once. Package 3 owns lease release and that wake
+  latency.
+- **`commit_step`** refuses a task that is not `Running` before any plan or blob put, so a parked or woken task
+  runs again by a claim, the holder's own included, and a step on it before that claim is `IllegalTransition`.
+  It then plans the step's waits, as `register_wait` does, then the handled events, then the effects, keeping
+  the last request of each operation id, as `request_effect` does, then the task's move through
+  `machines::task`. A handled event that is not bound to the lease's task refuses the step with `WrongTask`, and
+  every other listed event is marked, by the lead's ruling on request `11-review-spec-readings`: an event bound
+  to the task and carrying a correlation id is the run's to handle, and invariant 1 is an atomicity rule, so a
+  `Continue` step with no wait and no intent marks its events in the commit of the task's own record. Whether a
+  step may handle such a completion before its wait registers is the tasks, leases and waits package's. A
+  park that rests on an open wait stored before the step checks that wait's version in its commit, so a
+  settlement that lands first makes the park read again and find no open wait; a witness the step itself puts
+  under `Absent` takes no check, since that put conflicts and the plan runs again. The move is judged before any
+  payload is stored. A `Finish` step is refused with `IllegalTransition` while the task would keep an operation
+  that is `Intended` or `Dispatched`, its own new intents included, because no claim grants a `Done` task a lease
+  to send it; `request_effect`'s task put makes a finish that read the task before a new intent read it again. A
+  `Finish` step may carry new waits; they settle as any wait does, and a settlement wakes only a `Waiting` task.
+- **`register_wait`** takes as the early completion the first pending event, in key order, that carries the
+  correlation id and is unbound or bound to the task; the registering commit marks it handled and binds it to
+  the task.
+- **`settle_wait`** refuses a completion event that lacks the wait's correlation id with `NotCorrelated` and
+  one bound to another task than the wait's with `WrongTask`, binds an unbound completion event to the wait's
+  task, and returns a `Waiting` task to `Pending` in the same commit. A settlement that reads the task in another
+  state checks the task's version, so a park that lands first makes the settlement read again and wake it.
+- **`cancel_task`** raises the token in its first commit, then cancels the open waits, at most
+  `TRANSACTION_BOUND` in each further commit. A cancel of a cancelled task commits only the waits a crash left
+  open; a cancel of a `Done` task is `IllegalTransition`.
+- **`intake`** dedupes against the source's stored events, read by one scan for each chunk, and stores each new
+  payload in the blob store before the chunk's commit. It reads chunks until a chunk consumes no delivery or the
+  call has consumed `max`, so a source that returns short pages is read to its end. It acknowledges through the
+  stored position after every good check, an empty one included, so an acknowledgement lost to a crash between a
+  commit and its `ack` is made again by the next check. A chunk's check carries a store reading taken when the
+  read returned, and its events one taken after their payloads were stored, before the commit; a failed read
+  carries a store reading taken after the read returned, with the cursor version read after it. A failed read is
+  stored on the cursor by a commit of its own, retried on a conflict without a second read, unless the cursor
+  already holds a good check or a failure later than it, or as old while the cursor's version has moved past the
+  one read after the failure; an error of that commit, `Contended` or `Unavailable`, returns in place of
+  `SourceUnreadable`. A read that returns nothing scans no event. Each other scan reads every stored event, so the
+  time of a chunk grows with the stored history; a measure of intake states the stored event count beside its
+  figure.
+- **`intake_health`** reads the cursor, the store's clock, the source's pending events and the clock again, then
+  the cursor's version again; a staleness verdict that differs between the two clock readings, or a changed
+  version, starts the reads over, up to eight times, and then the call returns `Contended`, so one answer
+  describes one cursor at the instant of the scan.
+- **`request_effect`** derives the operation id from the compartment and the `serves` value of the task's
+  stored record, never from the request. The lead's ruling on the operation id of a goal action
+  (`ask:goal-operation-id`) adds the task's id as a fifth input of `OperationId::derive`, and `operation_id` in
+  `ledger/` passes the stored task's id.
+
+- **`dispatch`** refuses with `OutOfRange` an operation whose store version leaves too few versions for its
+  commits, by the budget of "A send mark takes three store versions of its operation". It checks the publish
+  set of the task's effective authority before any destination call: on `Dispatched` it looks the write up only after that check, so a revoked grant calls the destination neither
+  for a lookup nor for a send. Before a denial and before a lookup, it reads the task, the operation and each
+  scope of the chain again and starts the plan over where a version changed, so both rest on rows that held
+  together at one instant; a grant changed after that instant is not undone. It commits the dispatch mark with a check on the task's version, the fence, a
+  check on the version of each scope it read for the publish set, and the operation's put. On `Dispatched` with
+  no held write it commits the same guards with a put of the operation unchanged, which raises its version, then
+  delivers again under the same id. A destination error of kind `Unavailable` took no effect, so the operation
+  stays `Dispatched` and the call returns `Unavailable`; `OutcomeUnknown` and every other kind store `Unknown`.
+  `Refused` stores `Failed` only for a first send whose mark still holds the operation's version: a send again,
+  or a first send after which another send was admitted, stores `Unknown`, since that other send can still land
+  and `Failed` is final. The outcome commit carries no fence, as a receipt does, because a receipt is a fact of
+  the destination; where it meets `Conflict`, the verb reads the operation again and keeps the stored state
+  wherever `machines::operation` refuses the move from it. The fence is judged at the mark, and the send follows
+  that commit. So "at most one write" rests on the `Destination` contract of one held write for each operation
+  id. `deliver` is called again for an id after an `Unavailable` answer, after a mark whose send never ran, and,
+  where a holder pauses between its mark and its send, in overlap with a successor whose lookup found no write.
+  The kernel cannot tell an `Unavailable` send that took no effect from one still in flight, so a refusal of the
+  send again stores `Unknown`; with no write held and no receipt, `reconcile` leaves that `Unknown` as it stands,
+  and package 4 owns its settlement. The sealed cases reach no commit inside another running verb, and the
+  simulation rig of the next increment does.
+- **`record_receipt`** returns `Confirmed` unchanged for a repeated receipt and refuses a receipt for an
+  `Intended` or `Failed` operation with `IllegalTransition`. **`reconcile`** looks up `Dispatched` and `Unknown`
+  operations only.
+- **`read`** denies a key that holds no record, a scope chain that returns to a scope it holds or holds an
+  ill-formed scope (its `scope` other than its `id`), and a missing cited record, all as `Denied(Read)`. It follows citations through notes only; another cited record is a leaf
+  whose compartment it checks. A source admitted at some depth is skipped when it is reached again at that depth
+  or nearer and checked again when it is reached deeper, so a chain longer than `NOTE_CHAIN_DEPTH` denies in
+  every order of the sources, and the citation walk of one pass makes at most one store read for each cited key
+  and depth. After a pass that admits or denies, `read` reads the version of every row the pass used again, one
+  read each: the actor's task, each scope, the record and each cited source, an absent key as absent. Equal
+  versions show that the rows held their values together at one instant; a changed version starts a fresh pass,
+  up to eight, and then the read returns `Contended`. A pass that fails on a port error returns that error.
+
+### Three behaviors of the reference kernel's own choice
+
+These three are no contract; the sealed file observes none of them, and the later package named with each fixes
+it.
+
+- The `dispatch` call that first meets an outcome it cannot establish stores `Unknown` and returns `Ok` with the
+  state `Unknown`; a later call returns `OutcomeUnknown`. Package 4 fixes what the first call returns.
+- A failed intake attempt counts as a sign of life beside a good check: `intake_health` judges staleness from the
+  later of `checked_at` and the last failure's time, so a long outage of a source reads `Unreadable` while failed
+  reads keep arriving within `stale_after_ms` of each other, and `Stale` once the newest attempt, good or failed,
+  is older than that bound. Package 8 fixes it.
+- The order of `dispatch`'s refusals beyond the contract pair (a cancelled task is refused with `TaskCancelled`
+  before the fence is consulted) stands in "A send mark takes three store versions of its operation", which
+  places `OutOfRange` in it. Package 4 fixes it.
+
+### `commit_step` refuses two steps, by the decision panel's ruling
+
+This entry replaces the two readings of decision 8 that the bullet on `commit_step` in "The reference kernel's
+verb bodies" keeps on the lead's ruling on request `11-review-spec-readings`: that a step may mark handled an
+event bound to its task that carries a correlation id, and that a `Continue` step with no wait and no intent
+marks its events in the commit of the task's own record. The campaign's decision panel ruled against that
+reading, and `commit_step` refuses both steps with `KernelError::IllegalTransition`, before any blob put or
+commit, as commit `3683f89` had it.
+
+- **A completion before its wait (invariant 3, three seats of three).** A pending event that carries a
+  correlation id is a completion, and it is consumed only by settling a wait. `commit_step` refuses to mark such
+  an event handled while no wait for its correlation id is stored or stands among the step's own waits. A
+  completion that arrives before its wait registers stays observable as a pending event; a step that marked it
+  handled first would let a later `register_wait` open a wait that times out, and a successor with the
+  transcript discarded could not find the completion. A step that holds the wait plans it as `register_wait`
+  does, so the event completes that wait in the step's commit.
+- **A handled mark with nothing that continues it (invariant 1, two seats of three).** A handled mark needs, in
+  the same commit, what continues the event: a wait, an operation intent, or the task's end, a finish as `Done`
+  or a park into `Waiting`. `commit_step` refuses a `Continue` step that marks an event handled and holds no wait
+  and no intent, so what comes next never lives in a transcript alone. The dissenting seat would have kept the
+  lead's reading: a wait or an intent that its own verb stored before the step is a safe order, and this refusal
+  refuses it too.
+
+Open for the tasks, leases and waits package: whether such a completion stays pending for good when no wait for
+its correlation id ever registers, and whether a step may cite a wait or an intent stored before it as what
+continues its events.
+
+### `dispatch` answers from an operation's state only while its task stands unchanged
+
+This entry extends the bullet on `dispatch` in "The reference kernel's verb bodies". `dispatch` reads the task,
+refuses it when cancelled and checks the fence, then reads the operation. Where the operation is `Unknown`,
+`Confirmed` or `Failed`, the answer comes from the operation's state alone: `OutcomeUnknown` for `Unknown` and
+the state for the other two. Before it gives that answer, `dispatch` reads the task's version again. Where the
+version changed since the first read, the plan starts over from fresh reads, within the verb's bound of eight
+attempts, so a cancel committed between the two reads returns `TaskCancelled`, as decision 8 has `dispatch`
+refuse a cancelled task ahead of everything else. Where the version stands, the answer rests on a task and an
+operation that held together at one instant, and the call commits nothing. This is the pattern
+`request_effect` uses before it returns the id of an operation past `Intended`. Without the second read, a cancel
+and a `reconcile` between the two reads let `dispatch` answer `Confirmed` although the caller never held a
+current lease while the operation stood confirmed.
+
+### A send mark takes three store versions of its operation
+
+This entry extends the bullet on `dispatch` in "The reference kernel's verb bodies" and replaces its first
+sentence, which refused every operation with fewer than two store versions left, ahead of the state match. The
+decision panel held a review finding on that budget: an outcome of `Unknown` takes the second version, and the
+receipt or the lookup that settles it needs a third, so at the version ceiling an accepted write stayed `Unknown`
+for good, against invariant 2's sentence that a late receipt settles the operation. The same check refused a
+replay of `Confirmed` or `Failed`, an `OutcomeUnknown` answer and a held write's confirmation near the ceiling,
+though none of them sends.
+
+`dispatch` budgets the versions where its commits take them:
+
+- A send mark, a first send's and a send again's alike, needs three versions left on the operation's row: one
+  for the mark, one for the outcome, and one for the receipt or the lookup that settles an `Unknown` outcome.
+  With fewer, `dispatch` returns `OutOfRange` before the mark and the send, so nothing is sent or written. At
+  three below the largest version a send is admitted; at two below it is refused.
+- The confirmation of a held write that the lookup of a send again finds takes one version; at the largest
+  version it is refused with `OutOfRange`, and nothing is sent or written.
+- A state-only answer writes nothing and takes none: `Confirmed` and `Failed` return the state and `Unknown`
+  returns `OutcomeUnknown` at every version.
+
+A replacement of an `Intended` operation's payload, through `request_effect` or a continuing `commit_step`, takes
+one version ahead of the three its send needs. Where the row's version leaves no room for the four, the verb
+returns `OutOfRange` before it stores the new payload, and the row keeps its payload: at four below the largest
+version a replacement is accepted and sent; at three below it is refused, and a later `dispatch` sends the bytes
+the row held. `plan_effect` and the mark read the three from one constant. Each send attempt takes one version, so
+a send again after an `Unavailable` destination spends one of the row's remaining versions; a row near the
+ceiling can end `Dispatched` with fewer than three left and need a cancel of its task.
+
+The budget reserves the versions of the call's own commits. The three-version check keeps every other send of
+the kernel's verbs off a row whose pending send holds those versions, so only a commit made outside the kernel's
+verbs takes one of them between the mark and the settlement; a settlement put under the largest version then
+meets `Conflict` on each attempt and the call ends in `Contended`, as the store's contract has every put under
+`Version(u64::MAX)` conflict.
+
+The order of `dispatch`'s refusals as the reference kernel has it replaces the one in "Three behaviors of the
+reference kernel's own choice": `NotFound` for the task; `TaskCancelled`, before the fence is consulted;
+`LeaseLost` from the fence, or `NotLeased` for a matching token on a task no claim granted; `NotFound` for the
+operation; `WrongTask`; on `Unknown`, `Confirmed` or `Failed` the state-only answer (`OutcomeUnknown` on
+`Unknown`), once the task's version stands across its two reads; `Denied(Publish)`; on `Dispatched` the lookup,
+whose held write is confirmed or, at the largest version, refused with `OutOfRange`; `OutOfRange` for a send with
+fewer than three versions left; and `PayloadMissing`. A takeover between the plan and the mark fails the mark's
+check on the task's version, and the next plan's fence returns `LeaseLost`; the commits return `Contended` after
+eight plans.
+
 ## Invariant tests
 
 ### One sealed file tests against the contract alone
@@ -2150,6 +2422,16 @@ list the case expects at that point, one send and one write with its bytes for e
 a refused dispatch that delivers fails at that dispatch and not later, when a retry of the same id returns the
 kept receipt. The review panel's delta rounds raised both checks, and the lead ruled them in before the file is
 sealed.
+
+### The reference kernel takes the invariants binary out of observe mode
+
+This entry replaces the filter line that "The integrity binary starts in observe mode" gives, and with it the
+sentence of "A new gate starts in observe mode" that `cargo nextest run --workspace` skips the `invariants`
+binary. Both test tickets' changes stand on the reference kernel's branch, and the eighteen cases pass there, so
+the reference kernel removes the `invariants` term as issue 11 orders. `.config/nextest.toml` reads
+`default-filter = 'not binary_id(=tod-core::integrity_i7_i8)'`: the default run builds and enforces the
+`invariants` binary, and it still skips the first integrity binary, whose four cases fail while `propose_change`
+and the gate's refusals stay unbuilt. The cycle that makes invariants 7 and 8 pass removes that last term.
 
 ## SQLite record store
 
