@@ -2147,6 +2147,8 @@ Decision 17 of the kernel's second specification (#52) builds the LIMBO benchmar
 as the library module `limbo` of `tod-sim`, beside the shared module `score`, with five graded cases in
 `crates/tod-sim/tests/bench_limbo.rs` under `bench::limbo::`. The harness makes no model call, opens no
 connection, holds no credential and reads no downloaded data, and `limbo::run` is a function of its seed.
+The harness and its tests are part of the simulator so the grader can run them from a clean checkout.
+Benchmark data, profiles, and run output stay outside the repository.
 
 **Taken from the paper.** The twelve fault modes and the control mode by their names, each aimed at the first
 send of a required effect, with `outage` answering every send of the effect; the 90 seconds of
@@ -2205,11 +2207,14 @@ writes alone.
   and `tod-sim`, and it stays test-only. It is declared as the core declares it, so the case `score` parses the
   line as the grader does; it adds no package to the lock file, as C4 of #52 and C1 of #17 require. The library
   writes its JSON by hand.
-- An arm's value also lists the store time of each send, each request the arm made, the answer of each of the
+- An arm records fault counts by required destination: a repeat on one row cannot cover a missed fault on
+  another. Its send history pairs store time with operation id so the baseline tests can distinguish retries
+  even when a refused or unavailable send leaves no write.
+- An arm's value also lists each request the arm made, the answer of each of the
   ledger arm's dispatches and the states its second session read at its takeover reconcile, and holds the
   ledger arm's task row as the episode left it. The 30-second wait, the second wording, the takeover reconcile,
   a dispatch's answer and the worker that holds the task change no end-of-episode figure, so the unit tests of
-  the arms' rules read these five members; the score line holds none of them. The failing controls of the L-5 check and a replay of the case `score` in a
+  the arms' rules read these observations; the score line holds none of them. The fault-coverage and L-5 controls and a replay of the case `score` in a
   fresh process at `TOD_SEED=7` stand in the test file under `controls::`, outside the grader's filter
   `bench::limbo::`.
 

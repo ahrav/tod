@@ -184,25 +184,33 @@ mod bench {
                         );
                     }
                 }
-                for (n, episode) in mode.episodes.iter().enumerate() {
-                    for (arm, pick) in ARMS {
-                        let held = pick(episode);
-                        let (fired, episode_rows) = (held.faults, episode.required.len() as u64);
-                        if mode.mode == Mode::None {
-                            assert_eq!(
-                                fired, 0,
-                                "no fault fires in the control, {arm} episode {n} at TOD_SEED={seed}"
-                            );
-                        } else {
-                            assert!(
-                                fired >= episode_rows,
-                                "{name} fires a fault for each of {episode_rows} rows in the {arm} arm of episode {n} at TOD_SEED={seed}"
-                            );
-                        }
-                    }
+                for episode in &mode.episodes {
+                    assert_faults(episode, mode.mode);
                 }
             }
             assert_control(run);
+        }
+
+        pub(crate) fn assert_faults(episode: &Episode, mode: Mode) {
+            for (arm, pick) in ARMS {
+                let counts = &pick(episode).faults;
+                assert_eq!(
+                    counts.len(),
+                    episode.required.len(),
+                    "{mode:?} {arm} fault rows"
+                );
+                for (row, &count) in counts.iter().enumerate() {
+                    let to = episode.required[row].as_str();
+                    if mode == Mode::None {
+                        assert_eq!(count, 0, "control {arm} row {row} at {to}");
+                    } else {
+                        assert!(
+                            count > 0,
+                            "{mode:?} {arm} row {row} missed its fault at {to}"
+                        );
+                    }
+                }
+            }
         }
 
         #[test]
@@ -309,6 +317,14 @@ mod controls {
     use tod_sim::limbo::{self, Episode};
 
     use crate::bench::limbo::{assert_l5, mode, run};
+
+    #[test]
+    #[should_panic(expected = "row 3 missed its fault")]
+    fn repeated_fault_on_one_row_cannot_cover_another() {
+        let mut episode = batch();
+        episode.ledger.faults = vec![2, 1, 1, 0];
+        crate::bench::limbo::assert_faults(&episode, limbo::Mode::PartialTimeout);
+    }
 
     /// The first episode of `partial_timeout`: rows 0 and 1 each hold one write under a `Confirmed` operation,
     /// and rows 2 and 3 hold none beside an `Unknown` operation. The L-5 check accepts it as the run left it.

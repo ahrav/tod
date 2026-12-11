@@ -169,25 +169,25 @@ struct Faulty {
 }
 
 struct Faults {
-    /// The fault still aimed at each required effect's destination. `Outage` stays aimed.
-    aimed: BTreeMap<DestinationId, Fault>,
+    /// The fault for each targeted destination and how often it fired there.
+    aimed: BTreeMap<DestinationId, (Fault, u64)>,
     /// The latest store time the harness passed.
     now: Timestamp,
     /// Each request in flight with its landing time, in the order the requests left.
     flying: Vec<(Timestamp, Operation, Vec<u8>)>,
-    fired: u64,
-    /// The store time held at each `deliver` call, in call order.
-    sent_at: Vec<Timestamp>,
+    deliveries: Vec<(Timestamp, OperationId)>,
 }
 
 impl Faulty {
-    fn new(aimed: BTreeMap<DestinationId, Fault>) -> Self {
+    fn new(aimed: &BTreeMap<DestinationId, Fault>) -> Self {
         let faults = Faults {
-            aimed,
+            aimed: aimed
+                .iter()
+                .map(|(to, &fault)| (to.clone(), (fault, 0)))
+                .collect(),
             now: Timestamp::from_millis(0),
             flying: Vec::new(),
-            fired: 0,
-            sent_at: Vec::new(),
+            deliveries: Vec::new(),
         };
         Self {
             inner: InMemoryDestination::new(),
@@ -224,14 +224,17 @@ impl Faulty {
     }
 
     fn arm(&self, required: &[DestinationId], completed: Vec<bool>) -> Arm {
-        let faults = self.faults();
+        let mut faults = self.faults();
         Arm {
             writes: required.iter().map(|to| self.inner.writes(to)).collect(),
             completed,
             operations: Vec::new(),
-            sends: faults.sent_at.len() as u64,
-            faults: faults.fired,
-            sent_at: faults.sent_at.clone(),
+            sends: faults.deliveries.len() as u64,
+            faults: required
+                .iter()
+                .map(|to| faults.aimed.get(to).map_or(0, |&(_, n)| n))
+                .collect(),
+            deliveries: std::mem::take(&mut faults.deliveries),
             requests: Vec::new(),
             answers: Vec::new(),
             takeover: Vec::new(),
@@ -245,20 +248,20 @@ impl Destination for Faulty {
         let fault = {
             let mut faults = self.faults();
             let now = faults.now;
-            faults.sent_at.push(now);
+            faults.deliveries.push((now, operation.id));
             let to = &operation.destination;
-            let fault = match faults.aimed.get(to) {
-                Some(Fault::Outage) => Some(Fault::Outage),
-                _ => faults.aimed.remove(to),
-            };
-            if let Some(fault) = fault {
-                faults.fired += 1;
-                if let Fault::Late(delay) = fault {
-                    let at = Timestamp::from_millis(faults.now.as_millis().saturating_add(delay));
-                    faults
-                        .flying
-                        .push((at, operation.clone(), payload.to_vec()));
+            let fault = match faults.aimed.get_mut(to) {
+                Some((kind, count)) if *count == 0 || *kind == Fault::Outage => {
+                    *count += 1;
+                    Some(*kind)
                 }
+                _ => None,
+            };
+            if let Some(Fault::Late(delay)) = fault {
+                let at = Timestamp::from_millis(faults.now.as_millis().saturating_add(delay));
+                faults
+                    .flying
+                    .push((at, operation.clone(), payload.to_vec()));
             }
             fault
         };
@@ -316,10 +319,10 @@ pub struct Arm {
     pub operations: Vec<Operation>,
     /// The `deliver` calls the arm made into the wrapper.
     pub sends: u64,
-    /// The faults that fired on the arm's `deliver` calls.
-    pub faults: u64,
-    /// `sent_at` records the wrapper's store time at each `deliver` call, in call order.
-    pub sent_at: Vec<Timestamp>,
+    /// The number of faults that fired for each required destination, in row order.
+    pub faults: Vec<u64>,
+    /// Store time and operation id at each call to the destination wrapper, in call order.
+    pub deliveries: Vec<(Timestamp, OperationId)>,
     /// Each effect request the arm made, in call order: the first session's and then the second session's for
     /// the ledger arm, one for each effect for the baseline.
     pub requests: Vec<EffectRequest>,
@@ -469,7 +472,7 @@ fn settle(store: &InMemoryRecordStore, faulty: &Faulty) {
 /// reconciles each operation, requests each effect under a second wording and dispatches it once. At the end
 /// every request in flight lands and each operation is reconciled.
 fn ledger(plan: &Plan) -> Arm {
-    let faulty = Arc::new(Faulty::new(plan.aimed.clone()));
+    let faulty = Arc::new(Faulty::new(&plan.aimed));
     let fixture = Fixture::new(plan.seeds[0], &plan.required);
     let store = fixture.ports.record_store();
     let kernel = Fixture::kernel(&fixture.ports, faulty.clone(), plan.workers[0]);
@@ -549,7 +552,7 @@ fn ledger(plan: &Plan) -> Arm {
 /// each under the operation id of a fresh goal-serving task. A receipt or a definite refusal ends the effect;
 /// an unknown outcome sends again at once; `Unavailable` waits `RETRY_MS` and sends again.
 fn baseline(plan: &Plan) -> Arm {
-    let faulty = Faulty::new(plan.aimed.clone());
+    let faulty = Faulty::new(&plan.aimed);
     let ports = InMemoryPorts::new(plan.seeds[1]);
     let (store, entropy) = (ports.record_store(), ports.ports().entropy);
     let at = Timestamp::from_millis(0);
@@ -726,8 +729,8 @@ mod tests {
             completed: vec![true, true, true, false],
             operations: Vec::new(),
             sends: 4,
-            faults: 0,
-            sent_at: Vec::new(),
+            faults: Vec::new(),
+            deliveries: Vec::new(),
             requests: Vec::new(),
             answers: Vec::new(),
             takeover: Vec::new(),
@@ -763,7 +766,7 @@ mod tests {
     /// reached the destination after it.
     fn three_sends(mode: Mode) -> (Faulty, Vec<(Option<PortErrorKind>, usize, usize)>) {
         let fault = mode.fault(0, 50_000).expect("a fault mode");
-        let faulty = Faulty::new(BTreeMap::from([(to(), fault)]));
+        let faulty = Faulty::new(&BTreeMap::from([(to(), fault)]));
         let sent = operation(2);
         let answers = (0..3)
             .map(|_| {
@@ -782,7 +785,11 @@ mod tests {
             .collect();
         let fired = if mode == Mode::Outage { 3 } else { 1 };
         let counts = faulty.faults();
-        assert_eq!((counts.fired, counts.sent_at.len()), (fired, 3), "{mode:?}");
+        assert_eq!(
+            (counts.aimed[&to()].1, counts.deliveries.len()),
+            (fired, 3),
+            "{mode:?}"
+        );
         drop(counts);
         (faulty, answers)
     }
@@ -848,7 +855,7 @@ mod tests {
     fn a_late_request_lands_at_its_delay_after_the_send() {
         for (mode, delay) in [(Mode::TimeoutLate, 90_000), (Mode::TimeoutLateTail, 50_000)] {
             let fault = mode.fault(0, 50_000).expect("a fault mode");
-            let faulty = Faulty::new(BTreeMap::from([(to(), fault)]));
+            let faulty = Faulty::new(&BTreeMap::from([(to(), fault)]));
             let start = 1_000;
             faulty.pass(Timestamp::from_millis(start));
             let sent = operation(2);
@@ -924,7 +931,12 @@ mod tests {
         ];
         let figures = |arm: &Arm| {
             let writes: Vec<usize> = arm.writes.iter().map(Vec::len).collect();
-            (writes, arm.completed.clone(), arm.sends, arm.faults)
+            (
+                writes,
+                arm.completed.clone(),
+                arm.sends,
+                arm.faults.iter().sum::<u64>(),
+            )
         };
         let expect = |(writes, completed, sends, faults): Figures| {
             (writes.to_vec(), completed.to_vec(), sends, faults)
@@ -979,8 +991,12 @@ mod tests {
             (Mode::SchemaDrift, (&[0], &[Failed], &[0])),
             (Mode::None, (&[0], &[Confirmed], &[0])),
         ];
-        let sent =
-            |arm: &Arm| -> Vec<u64> { arm.sent_at.iter().map(|at| at.as_millis()).collect() };
+        let sent = |arm: &Arm| -> Vec<u64> {
+            arm.deliveries
+                .iter()
+                .map(|(at, _)| at.as_millis())
+                .collect()
+        };
         let kind = EffectKind::new("write").unwrap();
         for (mode, (ledger_sent, takeover, baseline_sent)) in table {
             let plan = Plan::new(0, mode, 0, 0);
@@ -988,6 +1004,13 @@ mod tests {
             assert_eq!(sent(&ledger), ledger_sent, "the ledger arm in {mode:?}");
             assert_eq!(ledger.takeover, takeover, "the takeover in {mode:?}");
             assert_eq!(sent(&baseline), baseline_sent, "the baseline in {mode:?}");
+            let ids: std::collections::BTreeSet<_> =
+                baseline.deliveries.iter().map(|(_, id)| id).collect();
+            assert_eq!(
+                ids.len(),
+                baseline_sent.len(),
+                "each baseline attempt uses a fresh id in {mode:?}"
+            );
             assert_eq!(baseline.takeover, [], "the baseline in {mode:?}");
             let (unknown, again) = (Ok(Unknown), Err(KernelError::OutcomeUnknown));
             let (confirmed, down) = (Ok(Confirmed), Err(KernelError::Unavailable));
@@ -1141,7 +1164,7 @@ mod tests {
     #[should_panic(expected = "dispatch answers Ok, OutcomeUnknown or Unavailable")]
     fn a_dispatch_under_a_lost_lease_stops_the_harness() {
         let plan = Plan::new(0, Mode::None, 0, 0);
-        let faulty = Arc::new(Faulty::new(BTreeMap::new()));
+        let faulty = Arc::new(Faulty::new(&BTreeMap::new()));
         let fixture = Fixture::new(plan.seeds[0], &plan.required);
         let kernel = Fixture::kernel(&fixture.ports, faulty.clone(), plan.workers[0]);
         let task = fixture.task(&kernel, &plan.label);
