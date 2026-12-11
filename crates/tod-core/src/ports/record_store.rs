@@ -3069,6 +3069,7 @@ struct Paged {
 /// stamps the rest with times that fall as keys rise, the first two swapped, so neither time order is key order.
 /// It writes them out of key order alongside nonmatching records and puts the middle match a second time with a
 /// changed body that keeps its indexed values, so the read returns one changed record at store version 2.
+/// Time-index candidates keep their fixture timestamps so they still match the requested entry.
 fn land_paged(
     store: &dyn RecordStore,
     read: PagedRead,
@@ -3085,7 +3086,11 @@ fn land_paged(
     let mut times: Vec<u64> = (1_001..).take(matching.len()).collect();
     times.reverse();
     times.swap(0, 1);
-    for (record, millis) in matching.iter_mut().zip(times) {
+    let timed = matches!(
+        read.entry(),
+        IndexEntry::ClaimableFrom(_) | IndexEntry::OpenWaitDeadline(_)
+    );
+    for (record, millis) in matching.iter_mut().zip(times).filter(|_| !timed) {
         let at = Timestamp::from_millis(millis);
         match record {
             Record::Event(event) => event.created_at = at,
@@ -3125,6 +3130,7 @@ fn land_paged(
             payload_hash: ContentHash::of(b"revised"),
             ..event
         }),
+        Record::Task(task) if timed => with_token(&task, 7),
         wait => touched(&wait),
     };
     lands(
@@ -4608,6 +4614,98 @@ fn entries_hold_their_records(
     for index in [DueIndex::ClaimableFrom, DueIndex::OpenWaitDeadline] {
         due_read_holds_its_rules(store, other, mint, index);
     }
+    for read in exact_time_reads(mint) {
+        equal_read_holds_its_rules(store, other, read);
+    }
+}
+
+/// Exact-time `records_with` reads share the equality-read contract.
+fn exact_time_reads(mint: &mut Mint) -> Vec<EqualRead> {
+    vec![
+        tasks_claimable_from_a_time(mint),
+        open_waits_due_at_a_time(mint),
+    ]
+}
+
+/// Distinct `exact_time` values differ by at least four milliseconds.
+fn exact_time(mint: &mut Mint) -> u64 {
+    let place = u64::try_from(mint.draw() % (1 << 38)).expect("a value below 2^38");
+    (1 << 41) + 4 * place
+}
+
+fn tasks_claimable_from_a_time(mint: &mut Mint) -> EqualRead {
+    let t = exact_time(mint);
+    let (pending, running) = (TaskState::Pending, TaskState::Running);
+    let cycle: [Miss<'_>; 7] = [
+        ("a pending task created one millisecond earlier", &|mint| {
+            due_task(mint, pending, t - 1, None)
+        }),
+        ("a pending task created one millisecond later", &|mint| {
+            due_task(mint, pending, t + 1, None)
+        }),
+        ("a running task whose lease expires at the time", &|mint| {
+            due_task(mint, running, t, Some(t))
+        }),
+        (
+            "a task created at the time whose lease expired earlier",
+            &|mint| due_task(mint, pending, t, Some(t - 2)),
+        ),
+        ("a waiting task created at the time", &|mint| {
+            due_task(mint, TaskState::Waiting, t, None)
+        }),
+        ("a finished task created at the time", &|mint| {
+            due_task(mint, TaskState::Done, t, None)
+        }),
+        ("an open wait whose deadline is the time", &|mint| {
+            due_wait(mint, WaitState::Open, t)
+        }),
+    ];
+    let candidate = |mint: &mut Mint, place: usize| match place % 3 {
+        0 => due_task(mint, pending, t, None),
+        1 => due_task(mint, running, 0, Some(t - 1)),
+        _ => due_task(mint, pending, t + 1, Some(t - 1)),
+    };
+    let (candidates, misses) = interleaved(mint, candidate, &cycle);
+    EqualRead {
+        name: "tasks claimable from a time",
+        entry: IndexEntry::ClaimableFrom(Timestamp::from_millis(t)),
+        candidates,
+        misses,
+    }
+}
+
+fn open_waits_due_at_a_time(mint: &mut Mint) -> EqualRead {
+    let t = exact_time(mint);
+    let cycle: [Miss<'_>; 6] = [
+        (
+            "an open wait whose deadline is one millisecond earlier",
+            &|mint| due_wait(mint, WaitState::Open, t - 1),
+        ),
+        (
+            "an open wait whose deadline is one millisecond later",
+            &|mint| due_wait(mint, WaitState::Open, t + 1),
+        ),
+        ("a completed wait whose deadline is the time", &|mint| {
+            due_wait(mint, WaitState::Completed, t)
+        }),
+        ("a timed-out wait whose deadline is the time", &|mint| {
+            due_wait(mint, WaitState::TimedOut, t)
+        }),
+        ("a cancelled wait whose deadline is the time", &|mint| {
+            due_wait(mint, WaitState::Cancelled, t)
+        }),
+        ("a pending task created at the time", &|mint| {
+            due_task(mint, TaskState::Pending, t, None)
+        }),
+    ];
+    let candidate = |mint: &mut Mint, _| due_wait(mint, WaitState::Open, t);
+    let (candidates, misses) = interleaved(mint, candidate, &cycle);
+    EqualRead {
+        name: "open waits due at a time",
+        entry: IndexEntry::OpenWaitDeadline(Timestamp::from_millis(t)),
+        candidates,
+        misses,
+    }
 }
 
 /// `records_with` over the entry of each landed paged read returns that read's pages, and over the delivery and
@@ -5873,6 +5971,7 @@ mod tests {
         WithReadsPastALaterKindCursor,
         WithDropsLandedEntries,
         WithKeepsAStaleEntry,
+        WithCapsATimeEntryAtOnePage,
         DueOrdersByKey,
         DueReadsTheClock,
         DueRepeatsTheCursorRow,
@@ -6432,6 +6531,17 @@ mod tests {
             match (self.fault, after) {
                 (Fault::StoppedLosesTheNewReads, _) => return Ok(Vec::new()),
                 (Fault::WithDropsLandedEntries, _) if landed => return Ok(Vec::new()),
+                (Fault::WithCapsATimeEntryAtOnePage, _)
+                    if matches!(
+                        entry,
+                        IndexEntry::ClaimableFrom(_) | IndexEntry::OpenWaitDeadline(_)
+                    ) =>
+                {
+                    let rows = self.inner.records_with(entry, None, PageLimit::MAX)?;
+                    let past = |row: &Versioned| after.is_none_or(|key| row.record().key() > *key);
+                    let rows = rows.into_iter().filter(past);
+                    return Ok(rows.take(limit.get()).collect());
+                }
                 (Fault::WithReadsPastALaterKindCursor, Some(after))
                     if after.kind() > entry.kind() =>
                 {
@@ -7139,6 +7249,14 @@ mod tests {
     )]
     fn the_second_suite_catches_a_put_that_leaves_an_index_entry_stale() {
         run_faulty(Fault::WithKeepsAStaleEntry);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "tasks claimable from a time come in key order and equal a filter of scan through index_entries"
+    )]
+    fn the_second_suite_catches_a_time_entry_that_ends_after_one_page() {
+        run_faulty(Fault::WithCapsATimeEntryAtOnePage);
     }
 
     #[test]
