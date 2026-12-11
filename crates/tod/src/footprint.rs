@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use tod_blob_fs::{Durability, FsBlobStore};
 use tod_core::port_error::PortError;
@@ -110,12 +110,12 @@ impl From<TextError> for Error {
 }
 
 /// The bench of `measure`, one of `MEASURED`: takes the whole mix in under a new directory of this run, commentlint: allow(JUDGE)
-/// `tmp/<measure>-<process id>-<nanoseconds since the epoch>`, resolved to an absolute path once, and prints what commentlint: allow(JUDGE)
-/// `measure_line` returns. A name outside `MEASURED` fails before any filesystem call. `tmp` must exist. `claim` commentlint: allow(JUDGE)
-/// makes the run's directory by a call that fails where the name exists, so the run adopts no earlier entry, and commentlint: allow(JUDGE)
-/// `remove_run` removes what the run made, by name, after the take-in. Every failure writes its cause to standard commentlint: allow(JUDGE)
-/// error, prints nothing to standard output and returns `ExitCode::FAILURE`; where the removal leaves the run's commentlint: allow(JUDGE)
-/// directory, the cause names its path. commentlint: allow(JUDGE)
+/// `tmp/<measure>-<process id>-<nanoseconds since the epoch>`, with a time of 0 where the clock stands before the commentlint: allow(JUDGE)
+/// epoch, resolved to an absolute path once, and prints what `measure_line` returns. A name outside `MEASURED` commentlint: allow(JUDGE)
+/// fails before any filesystem call. `tmp` must exist. `claim` makes the run's directory by a call that fails commentlint: allow(JUDGE)
+/// where the name exists, so the run adopts no earlier entry, and `remove_run` removes what the run made, by commentlint: allow(JUDGE)
+/// name, after the take-in. Every failure writes its cause to standard error, prints nothing to standard output commentlint: allow(JUDGE)
+/// and returns `ExitCode::FAILURE`; where the removal leaves the run's directory, the cause names its path. commentlint: allow(JUDGE)
 pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
     let fail = |cause: &dyn fmt::Display| {
         eprintln!("the bench failed: {cause}");
@@ -124,16 +124,13 @@ pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
     if !MEASURED.contains(&measure) {
         return fail(&"the bench names no measured measure");
     }
-    let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return fail(&"the system clock stands before the epoch");
-    };
+    let since = UNIX_EPOCH.elapsed().unwrap_or_default();
     let name = format!("{measure}-{}-{}", std::process::id(), since.as_nanos());
-    let dir = match std::path::absolute(tmp.join(name)) {
-        Ok(dir) => dir,
-        Err(error) => return fail(&Error::Directory(error.kind())),
-    };
-    let made = match claim(&dir) {
-        Ok(made) => made,
+    let claimed = std::path::absolute(tmp.join(name))
+        .map_err(|error| Error::Directory(error.kind()).to_string())
+        .and_then(|dir| claim(&dir).map(|made| (dir, made)));
+    let (dir, made) = match claimed {
+        Ok(claimed) => claimed,
         Err(cause) => return fail(&cause),
     };
     let taken = take_in(&dir, mix::EVENTS);
@@ -156,26 +153,17 @@ pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Makes `dir` with mode 0700 by a call that fails where the name exists, and returns the new directory's commentlint: allow(JUDGE)
-/// device and inode, read without following a link. A clash leaves the existing entry as it stands. commentlint: allow(JUDGE)
+/// Makes `dir` with mode 0700 by a call that fails where the name exists, and returns the new entry's device and commentlint: allow(JUDGE)
+/// inode, read without following a link. A clash leaves the existing entry as it stands. commentlint: allow(JUDGE)
 fn claim(dir: &Path) -> Result<(u64, u64), String> {
-    match DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            return Err(format!(
-                "the run's directory {} already exists; the run leaves it and stops",
-                dir.display()
-            ));
-        }
-        Err(error) => return Err(Error::Directory(error.kind()).to_string()),
-    }
-    match fs::symlink_metadata(dir) {
-        Ok(found) if found.is_dir() => Ok((found.dev(), found.ino())),
-        Ok(_) => Err(format!(
-            "the run's directory {} is no directory",
+    let made = DirBuilder::new().mode(0o700).create(dir);
+    match made.and_then(|()| fs::symlink_metadata(dir)) {
+        Ok(found) => Ok((found.dev(), found.ino())),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(format!(
+            "the run's directory {} already exists; the run leaves it and stops",
             dir.display()
         )),
-        Err(error) => Err(format!("the run's directory {}: {error}", dir.display())),
+        Err(error) => Err(Error::Directory(error.kind()).to_string()),
     }
 }
 
@@ -186,17 +174,17 @@ const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// The name of the blob store's file for the compartment of `scope`: the scope's bytes in hexadecimal, then `.db`. commentlint: allow(JUDGE)
 fn compartment_file(scope: ScopeId) -> String {
-    let bytes = scope.to_bytes();
-    bytes
+    let hex: String = scope
+        .to_bytes()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect::<String>()
-        + ".db"
+        .collect();
+    hex + ".db"
 }
 
 /// Removes what a run of `bench` made under `dir`, by name, with no walk and no recursive removal. In `records` commentlint: allow(JUDGE)
-/// it unlinks the record store's file, and in `blobs` the blob store's marker and the file of each of the mix's commentlint: allow(JUDGE)
-/// compartments, each database file with the engine's files beside it, through `remove_file`, where an absent commentlint: allow(JUDGE)
+/// it unlinks the record store's file, and in `blobs` the file of each of the mix's compartments and the blob commentlint: allow(JUDGE)
+/// store's marker, each database file with the engine's files beside it, through `remove_file`, where an absent commentlint: allow(JUDGE)
 /// name passes; it then removes `records`, `blobs` and `dir` through `remove_dir`, which removes an empty commentlint: allow(JUDGE)
 /// directory alone. Before it unlinks a name it requires `dir` to keep the device and inode `made` that `claim` commentlint: allow(JUDGE)
 /// found, and the store directory to read through `symlink_metadata` as a directory. The first entry it cannot commentlint: allow(JUDGE)
@@ -210,18 +198,24 @@ fn remove_run(dir: &Path, made: (u64, u64)) -> Result<(), String> {
             path.display()
         )
     };
+    let database = |name: String| {
+        let engine = ENGINE_FILES.map(|suffix| format!("{name}{suffix}"));
+        engine.into_iter().chain([name])
+    };
+    let scopes = minted(ScopeId::mint, 0..TASK_MINTS).unwrap_or_default();
+    let blobs = scopes
+        .into_iter()
+        .flat_map(|scope| database(compartment_file(scope)));
+    let stores: [(&str, Vec<String>); 2] = [
+        (RECORDS, database(FILE_NAME.to_owned()).collect()),
+        (BLOBS, blobs.chain([MARKER.to_owned()]).collect()),
+    ];
     match fs::symlink_metadata(dir) {
         Ok(found) if found.is_dir() && (found.dev(), found.ino()) == made => {}
         Ok(_) => return Err(stays(dir, &"no longer the directory the run made")),
         Err(error) => return Err(stays(dir, &error)),
     }
-    let compartments = minted(ScopeId::mint, 0..TASK_MINTS).unwrap_or_default();
-    let blob_files = compartments.into_iter().map(compartment_file).collect();
-    let stores = [
-        (RECORDS, Vec::new(), vec![FILE_NAME.to_owned()]),
-        (BLOBS, vec![MARKER.to_owned()], blob_files),
-    ];
-    for (store, files, databases) in stores {
+    for (store, names) in stores {
         let at = dir.join(store);
         match fs::symlink_metadata(&at) {
             Ok(found) if found.is_dir() => {}
@@ -229,17 +223,7 @@ fn remove_run(dir: &Path, made: (u64, u64)) -> Result<(), String> {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(stays(&at, &error)),
         }
-        let engine = databases
-            .iter()
-            .flat_map(|database| ENGINE_FILES.map(|suffix| format!("{database}{suffix}")));
-        let names: Vec<String> = files
-            .iter()
-            .chain(&databases)
-            .cloned()
-            .chain(engine)
-            .collect();
-        for name in names {
-            let path = at.join(name);
+        for path in names.iter().map(|name| at.join(name)) {
             match fs::remove_file(&path) {
                 Err(error) if error.kind() != ErrorKind::NotFound => {
                     return Err(stays(&path, &error));
@@ -247,9 +231,7 @@ fn remove_run(dir: &Path, made: (u64, u64)) -> Result<(), String> {
                 _ => {}
             }
         }
-        if let Err(error) = fs::remove_dir(&at) {
-            return Err(stays(&at, &error));
-        }
+        fs::remove_dir(&at).map_err(|error| stays(&at, &error))?;
     }
     fs::remove_dir(dir).map_err(|error| stays(dir, &error))
 }

@@ -3016,7 +3016,8 @@ scratch directory is new: a call that fails where the name exists makes it, so n
 what the run or the case made is removed by name at its end, with no walk and no recursive removal.
 
 `bench` makes `tmp/<measure>-<process id>-<nanoseconds since the epoch>` with mode 0700, resolved to an absolute
-path once, and fails the run with a message where the name exists. `tmp` must exist; the bench mains pass
+path once, with a time of 0 where the clock stands before the epoch, and fails the run with a message where the
+name exists. `tmp` must exist; the bench mains pass
 `CARGO_TARGET_TMPDIR`, which Cargo makes. After the take-in it unlinks, with `remove_file`, the files it knows the
 two stores hold: in `records` the record store's file, and in `blobs` the blob store's marker `LAYOUT` and the file
 of each of the mix's four compartments, each database file with its `-wal`, `-shm` and `-journal` names, where an
