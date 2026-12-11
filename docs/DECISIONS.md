@@ -2324,8 +2324,10 @@ source, fixed text, bounds, assumptions, label, witness, mutant and oracle, ever
 `verification/statements.md` (each row's sheet: its further fixed rules, witnesses, mutants and limits),
 `verification/project.yaml` (scope, fault model, tool pins, trusted base and frozen paths),
 `verification/findings-policy.md` and `verification/judges/formal.sh` (the rows' judge, a launcher that calls
-the workspace's runner for one row; the runner lands with a later ticket of the enrollment, and until then the
-three bare Kani commands are the Kani rows' judge commands). The enrollment panel wrote the statements, and the specification's two
+the workspace's runner for one row). The launcher runs once the runner lands with a later ticket of the
+enrollment. Until then each Kani row is run by the M1 gate's bare command `cargo kani --harness <name>` and read
+against its sheet's lines, and every row stays open; the M1 gate keeps those bare commands after the runner
+lands. The enrollment panel wrote the statements, and the enrollment specification's (#75) two
 companion issues carry each file between marker lines with its sha256. The first commit of the enrollment's
 first ticket adds the five files with exactly those bytes and nothing else, so the tree and the agreed text are
 compared byte for byte. An implementer writes only what a sheet leaves open: the harness code around a fixed
@@ -2348,10 +2350,10 @@ with the token of the task's row as it stood before the commit, and with `None` 
 includes a task the same commit inserts. The kernel's own read-side test of the token stays, since it chooses the
 error a verb returns; the store's fence is the rule.
 
-Both factorings keep behavior: every test that the gate's default run builds passes unchanged, the record
+Both factorings keep behavior: every test that the gate's default run executes passes unchanged, the record
 store's conformance suite among them, and no test file changed. The default filter skips the whole
-`integrity_i7_i8` binary, whose four cases fail on the base for the reason the reference kernel's entry above
-gives. The findings policy accepts these two factorings ahead of the proofs; any other change of production
+`integrity_i7_i8` binary, so its four cases, which fail on the base for the reason the reference kernel's entry
+above gives, did not run. The findings policy accepts these two factorings ahead of the proofs; any other change of production
 code for a proof's sake is a request to the campaign's lead.
 
 ### One table scopes the prover's bare command to the core
@@ -2386,9 +2388,9 @@ is declared and no production crate gains a dependency.
 - `kani_i3_wait_settles_once` holds the block of row `i3-wait-settles-once` and its 7 covers. It calls
   `machines::wait` once with both states symbolic, so the rule holds for every pair of states, self-pairs
   included. A refused move returns no new state, so the rule extends to every sequence of calls in which each
-  call starts from the state the previous call left in the store; that step is an inference from the one-call
-  check, which the run itself does not cover. Two callers that start from the same read rely on the store's
-  version guard, as the row's limits below state.
+  `Ok` result becomes the next call's source state and an `Err` leaves the source state unchanged; that step is
+  an inference from the one-call check, which the run itself does not cover. Two settlers that read the same
+  stored `Open` wait rely on the version guard of the wait's put, as the row's limits below state.
 - `kani_i2_operation_identity`, under `#[kani::unwind(75)]`, holds the blocks of rows `i2-operation-identity` and
   `i2-operation-state`, 6 covers after the first and 2 after the second. The identity part compares two calls of
   `OperationId::encode` against the harness's own statement of one action and never calls the hash.
@@ -2416,28 +2418,35 @@ a kind.
 repository's root: the state machines', the operation id's, the value types', and the files of the state enums,
 the ids and the references whose items the harnesses build. The list and the harness file's comments cite by
 path only those subjects and name every other file in words, so `reach.py` selects the subjects and no call
-site. A change to any listed subject takes the formal stage: that ticket runs all three bare commands at a head
-that holds both changes. Once the runner lands, the stage runs every lane through it and brings the digest
-record up to date there; an updated digest alone is no rerun.
+site. The formal stage is taken by a change to the harness file or to any listed subject, and by a change to the
+model once its lane is enrolled. Before the runner lands, that ticket runs all three bare commands at a head that
+holds both changes. Once PR1b's lanes ticket lands the runner, it runs every lane through the runner at such a
+head. Once PR1b's records ticket lands the digest record, it also brings that record up to date there; an
+updated digest alone is no rerun.
 
 ### Tool pins and what a worker needs
 
 The Kani rows are pinned to Kani 0.68.0 with CBMC 6.11.0, the Kani toolchain `nightly-2026-08-21` and the
-workspace's Rust 1.100.1; the model's lane and the later link's lane pin Quint 0.35.0, Apalache 0.63.0 and the
-Quint Rust evaluator v0.8.0. The `tools` lines of `verification/project.yaml` hold the five tool pins (Kani,
-CBMC, Quint, Apalache and the evaluator), and the sheets and the project file's trusted base name them too, so a
-changed pin of the five tools is a change of contract files. The sheet of the Kani rows alone names the Kani
-toolchain and the workspace's Rust, which `rust-toolchain.toml` also holds; no `tools` line holds either.
+workspace's Rust 1.100.1. The model's lane pins Quint 0.35.0 and Apalache 0.63.0, and the later link's lane pins
+the Quint Rust evaluator v0.8.0 beside them. The `tools` lines of `verification/project.yaml` hold the five tool
+pins (Kani, CBMC, Quint, Apalache and the evaluator); the sheets, the bounds of the ledger row `model-code-link`
+and the project file's trusted base name them too, so a changed pin of the five tools is a change of contract
+files. The sheet of the Kani rows names the Kani toolchain and the workspace's Rust, and no `tools` line holds
+either, so a change of either Rust pin is a change of that sheet and enters as a contract change.
+`rust-toolchain.toml` holds the workspace's Rust alone, stands outside the contract files and moves only with
+the sheet.
 
-Each judge command compiles the whole core and its dependencies under the Kani toolchain, an older nightly than
-the workspace's Rust, so a change anywhere in the core, its manifest or the lock file must also build there. The
+Each bare Kani command compiles the whole core and its dependencies under the Kani toolchain, an older nightly
+than the workspace's Rust, so a change anywhere in the core, in either manifest or in the lock file must also
+build there. The
 subject list decides which changes owe the formal stage; whether a change to another file of the core owes a
 build under the prover is the campaign's lead's to rule.
 
-By decision 12 of the specification, a host that runs every lane holds these tools, the workspace's Rust, a C
-compiler, node, Java 21 and a Quint home directory that already holds that Apalache and that evaluator, so no
-lane downloads a tool. The three bare Kani commands of this ticket need only Kani, CBMC, the workspace's Rust and
-a C compiler. Which host holds the tools is the campaign's driver's matter. The lanes run on a worker, outside the
+By decision 12 of the enrollment specification (#75), a host that runs every lane holds these tools with a
+completed Kani 0.68.0 setup and its toolchain `nightly-2026-08-21`, the workspace's Rust, a C compiler, node,
+Java 21 and a Quint home directory that already holds that Apalache and, for the link's lane, that evaluator, so
+no lane downloads a tool. The three bare Kani commands of this ticket need only the completed Kani setup, CBMC,
+the workspace's Rust and a C compiler. Which host holds the tools is the campaign's driver's matter. The lanes run on a worker, outside the
 repository's hosted checks, and their lines stand in each pull request.
 
 ### Results of the four Kani rows
@@ -2483,7 +2492,7 @@ the cover line, with no unwinding failure and no assertion of the harness file r
   is seen, and the earlier-token check is derived, composing the equality rule with the successor. That the
   store's commit check judges the fence against the stored token before any put rests on the port's suite;
   inside a kernel commit that puts or checks the task, the task's version expectation guards the write too.
-  Dropping the fence of `register_wait` and `mark` alone failed no test; the sealed invariant 6 case caught a bad
+  In the enrollment's fault study, dropping the fence of `register_wait` and `mark` alone failed no test; the sealed invariant 6 case caught a bad
   store comparison through a fence-only commit's error, not through an applied stale write. `bind` puts the
   initial token under an absent expectation and later kernel puts keep the token read or store its successor
   under the version read, while an unfenced store put can lower a token.

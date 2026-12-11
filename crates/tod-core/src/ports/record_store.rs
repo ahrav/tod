@@ -735,11 +735,11 @@ fn judge(
                 }
             }
             Guard::Fence(task, token) => {
-                let stored = match rows.get(&Key::Task(*task)).map(Versioned::record) {
+                let stored_token = match rows.get(&Key::Task(*task)).map(Versioned::record) {
                     Some(Record::Task(row)) => Some(row.fencing_token),
                     _ => None,
                 };
-                if !token.passes(stored) {
+                if !token.passes(stored_token) {
                     return Err(CommitError::Fenced(*task));
                 }
             }
