@@ -6,7 +6,12 @@
 //!
 //! `remove` starts at the case's directory and goes one level in at a time. Before it touches an entry inside a commentlint: allow(JUDGE)
 //! directory, it reads that directory's metadata with `symlink_metadata`, which follows no link, and requires a commentlint: allow(JUDGE)
-//! directory; the case's directory must also keep the device and inode that `new` found. Inside a directory commentlint: allow(JUDGE)
+//! directory; the case's directory must also keep the device and inode that `new` found, and each recorded commentlint: allow(JUDGE)
+//! directory beneath it must stand on that device and, where the filesystem reports birth times, be born no commentlint: allow(JUDGE)
+//! earlier than the case's directory. A mount of another filesystem and a directory that stood before the case, commentlint: allow(JUDGE)
+//! moved or bind-mounted to a recorded name, fail the case with the path before any unlink inside them; a commentlint: allow(JUDGE)
+//! directory made elsewhere on the same filesystem after the case began and moved to a recorded name is entered, commentlint: allow(JUDGE)
+//! and a clock stepped back while the case runs can make teardown refuse a directory the case made. Inside a directory commentlint: allow(JUDGE)
 //! that passes, it unlinks each recorded file by its name, removes each recorded directory inside it the same commentlint: allow(JUDGE)
 //! way, the last recorded first, and then removes the directory itself with `remove_dir`, which removes an empty commentlint: allow(JUDGE)
 //! directory alone. It reads no directory's entries, changes no mode and calls no recursive removal. A recorded commentlint: allow(JUDGE)
@@ -50,6 +55,8 @@ pub struct Scratch {
     root: PathBuf,
     /// `remove` requires the case's directory to keep this device and inode.
     identity: (u64, u64),
+    /// The case directory's birth time, where the filesystem reports one. commentlint: allow(JUDGE)
+    born: Option<SystemTime>,
     /// The case's directory first, then each directory in the order the case recorded it.
     dirs: Vec<Recorded>,
 }
@@ -68,14 +75,15 @@ impl Scratch {
         let count = MADE.fetch_add(1, Ordering::Relaxed);
         let root = parent.join(format!("{name}-{}-{nanos}-{count}", std::process::id()));
         make(&root);
-        let identity = match fs::symlink_metadata(&root) {
-            Ok(found) if found.is_dir() => (found.dev(), found.ino()),
+        let (identity, born) = match fs::symlink_metadata(&root) {
+            Ok(found) if found.is_dir() => ((found.dev(), found.ino()), found.created().ok()),
             Ok(_) => panic!("the new case directory {} is no directory", root.display()),
             Err(error) => panic!("read the new case directory {}: {error}", root.display()),
         };
         Self {
             root,
             identity,
+            born,
             dirs: vec![Recorded {
                 name: String::new(),
                 parent: 0,
@@ -141,6 +149,13 @@ impl Scratch {
         }
     }
 
+    /// A directory that the case or a call of the case made stands on the case directory's device and, where the commentlint: allow(JUDGE)
+    /// filesystem reports birth times, was born no earlier than the case directory. commentlint: allow(JUDGE)
+    fn made_in_case(&self, found: &fs::Metadata) -> bool {
+        let born_in_case = |born| found.created().is_ok_and(|at| at >= born);
+        found.dev() == self.identity.0 && self.born.is_none_or(born_in_case)
+    }
+
     /// Empties `path`, the recorded directory `index`, which its caller found standing as a directory. commentlint: allow(JUDGE)
     fn clear(&self, index: usize, path: &Path) {
         for file in &self.dirs[index].files {
@@ -153,9 +168,9 @@ impl Scratch {
         for child in inside {
             let dir = path.join(&self.dirs[child].name);
             match fs::symlink_metadata(&dir) {
-                Ok(found) if found.is_dir() => {}
+                Ok(found) if found.is_dir() && self.made_in_case(&found) => {}
                 Ok(_) => panic!(
-                    "the recorded directory {} stands as no directory",
+                    "the recorded directory {} stands as no directory that the case made",
                     dir.display()
                 ),
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
