@@ -101,8 +101,13 @@ mod acceptance {
                 Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case, Some(seed()))
             }
 
-            /// `child_dir` gives the case's directory the parent named, resolved, and panics, before the child
-            /// writes anything, where it does not resolve strictly beneath the resolved scratch root.
+            /// The exit status of a child whose case directory resolves to no strict descendant of the
+            /// scratch root.
+            const OUTSIDE: i32 = 3;
+
+            /// `child_dir` gives the case's directory the parent named, resolved, and ends the child with
+            /// `OUTSIDE`, before it writes anything, where it does not resolve strictly beneath the resolved
+            /// scratch root.
             fn child_dir() -> PathBuf {
                 let named =
                     std::env::var_os(CASE_DIR).expect("the parent names the case's directory");
@@ -111,10 +116,12 @@ mod acceptance {
                 let dir = fs::canonicalize(&named).unwrap_or_else(|error| {
                     panic!("resolve the case's directory {named:?}: {error}")
                 });
-                assert!(
-                    dir != base && dir.starts_with(&base),
-                    "the case's directory {named:?} resolves strictly beneath the scratch root {base:?}"
-                );
+                if dir == base || !dir.starts_with(&base) {
+                    eprintln!(
+                        "the case's directory {named:?} resolves to no strict descendant of the scratch root {base:?}"
+                    );
+                    std::process::exit(OUTSIDE);
+                }
                 dir
             }
 
@@ -3132,12 +3139,18 @@ mod acceptance {
                 let outside = base.join("control");
                 assert!(!outside.exists(), "the scratch root holds no probe name");
                 owner_file(&control, b"kept");
-                for at in [base, &*dir] {
+                // The scratch root itself is refused by `child_dir`'s guard, and the case's directory by the
+                // probe name that exists there, which fails the child's test with the harness's status 101.
+                for (at, code) in [(base, OUTSIDE), (&*dir, 101)] {
                     let mut refused = Running::start(CASE, at, "limited", Stdio::null());
                     let protocol = refused.protocol();
                     let status = refused.wait();
                     protocol.finish(&refused.what);
-                    assert!(!status.success(), "{at:?}: the child refuses the handoff");
+                    assert_eq!(
+                        status.code(),
+                        Some(code),
+                        "{at:?}: the child refuses the handoff"
+                    );
                 }
                 assert!(!outside.exists(), "a refused handoff writes nothing");
                 assert_eq!(
