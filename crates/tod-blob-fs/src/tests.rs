@@ -1424,3 +1424,84 @@ fn the_repair_of_a_mode_sets_0600_by_path_and_checks_the_file() {
     }
     dir.finish();
 }
+
+/// Each connection of a handle carries the engine's page limit at the length bound in pages, and an adopted
+/// connection keeps a lower limit of its own. Under a lowered limit a put that would grow the file past it
+/// fails as a full file ahead of its commit, and a new handle opens the compartment and reads the earlier
+/// payloads.
+#[test]
+fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
+    use crate::ErrorClass;
+    use crate::file::LONGEST;
+    let bound = i64::try_from(LONGEST / 1024).expect("the bound in pages fits i64");
+    assert_eq!(bound, (1 << 31) - 1, "the bound at 1,024-byte pages");
+    let limit = |connection: &rusqlite::Connection| -> i64 {
+        connection
+            .query_row("PRAGMA max_page_count", [], |row| row.get(0))
+            .expect("read the page limit")
+    };
+    let home = compartment(42);
+    let dir = fresh("page-limit");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let (first, second) = (b"first".as_slice(), b"second".as_slice());
+    let large = vec![7_u8; 64 * 1024];
+    let made = created(&dir, &root, Durability::Full);
+    assert_eq!(made.put(home, first), Ok(ContentHash::of(first)));
+    assert_eq!(pragma(&made, home, "max_page_count"), bound, "a lazy open");
+    let path = made.path(home);
+    drop(made);
+    let store = open(&root);
+    let raised = open_file(&path).expect("open the file");
+    assert!(
+        limit(&raised) > bound,
+        "the engine's default limit passes the bound"
+    );
+    store.adopt(home, raised).expect("adopt a connection");
+    assert_eq!(
+        pragma(&store, home, "max_page_count"),
+        bound,
+        "adopt lowers it"
+    );
+    drop(store);
+    let store = open(&root);
+    let lowered = open_file(&path).expect("open the file");
+    let pages: i64 = lowered
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("count the file's pages");
+    lowered
+        .execute_batch(&format!("PRAGMA max_page_count = {}", pages + 2))
+        .expect("lower the page limit");
+    store.adopt(home, lowered).expect("adopt a connection");
+    assert_eq!(
+        pragma(&store, home, "max_page_count"),
+        pages + 2,
+        "adopt keeps it"
+    );
+    assert_eq!(store.put(home, second), Ok(ContentHash::of(second)));
+    let refused = store
+        .put(home, &large)
+        .expect_err("a put past the limit fails");
+    assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+    assert!(
+        refused
+            .detail()
+            .contains("write the payload failed: full error"),
+        "{refused}"
+    );
+    let fault = store.fault().expect("a full file quarantines the handle");
+    assert_eq!(fault.class, ErrorClass::Full, "{fault}");
+    drop(store);
+    let reader = open(&root);
+    for bytes in [first, second] {
+        assert_eq!(
+            reader.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.to_vec())),
+            "an earlier payload"
+        );
+    }
+    assert_eq!(reader.get(home, &ContentHash::of(&large)), Ok(None));
+    assert_eq!(reader.put(home, &large), Ok(ContentHash::of(&large)));
+    drop(reader);
+    dir.finish();
+}

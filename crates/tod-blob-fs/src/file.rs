@@ -36,6 +36,7 @@ const GUARD: &str = "turn off the checkpoint on close";
 const METADATA: &str = "read a compartment file's metadata";
 const ORPHANS: &str = "refuse engine files beside no file";
 const WRITES: &str = "check that the files write";
+const BOUND: &str = "bound the file's pages";
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -49,7 +50,9 @@ impl FsBlobStore {
     /// the next call on the compartment opens the file through the lazy open. commentlint: allow(JUDGE)
     ///
     /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint commentlint: allow(JUDGE)
-    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back. commentlint: allow(JUDGE)
+    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, commentlint: allow(JUDGE)
+    /// and after the checks lowers `max_page_count` to the length bound in pages where it is higher and reads commentlint: allow(JUDGE)
+    /// it back, so a put past the bound fails as a full file, as the crate's error section states. commentlint: allow(JUDGE)
     /// The caller opens the connection on a private cache and the engine's default file system, finalizes commentlint: allow(JUDGE)
     /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes, commentlint: allow(JUDGE)
     /// the file's length, the engine files and their link counts before the engine opens the file. A commentlint: allow(JUDGE)
@@ -94,7 +97,7 @@ impl FsBlobStore {
     /// whose read-back value differs from the value set, a read-only or `query_only` connection, an commentlint: allow(JUDGE)
     /// attached database, a locking mode other than normal, an object in the `temp` schema, and a check commentlint: allow(JUDGE)
     /// transaction that does not start or does not end; then the file checks, `ApplicationId` through commentlint: allow(JUDGE)
-    /// `Meta`. The file-name read loads no commentlint: allow(JUDGE)
+    /// `Meta`; then `Unsupported` for a page limit that reads back other than set. The file-name read loads no commentlint: allow(JUDGE)
     /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on commentlint: allow(JUDGE)
     /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise. commentlint: allow(JUDGE)
     pub fn adopt(
@@ -270,6 +273,11 @@ impl FsBlobStore {
         drop(guard);
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));
+        }
+        let page: i64 = scalar(connection, "PRAGMA main.page_size", BOUND)?;
+        let pages = i64::try_from(LONGEST).unwrap_or(i64::MAX) / page.max(512);
+        if scalar::<i64>(connection, "PRAGMA main.max_page_count", BOUND)? > pages {
+            set(connection, "main.max_page_count", pages, BOUND)?;
         }
         Ok(())
     }

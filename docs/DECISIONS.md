@@ -930,8 +930,16 @@ sparse file within a page of 2^32 pages counts 0 pages and reads as empty, and t
 its log. 2^32 - 1 pages of 512 bytes, the smallest page size the engine takes, is the longest length that
 counts no 0 at any page size; the lead's ruling named 2^41 bytes, and the bound sits 511 bytes lower because
 the count rounds up, so a length from 2^41 - 511 bytes on wraps at 512-byte pages. A compartment's file of
-1,024-byte pages reaches that length at about 2^31 pages, far past any store this unit serves. The
-guarantee covers the log as `adopt` receives it; a schema read the caller made before `adopt` has already run
+1,024-byte pages reaches that length at about 2^31 pages, far past any store this unit serves. Puts stop at
+that bound, so no acknowledged put carries a file past what a later open accepts (the fifth delta round's C8):
+after the checks, the lazy open and `adopt` read the file's page size and set the engine's `max_page_count`
+to the bound in those pages, 2^31 - 1 at 1,024-byte pages, where the connection's limit is higher, and read it
+back (`Unsupported` where it reads back other than set); an adopted connection keeps a lower limit of its own.
+A put that would grow the file past the limit fails at the upsert, ahead of its commit, with the engine's full
+error, which is `Unavailable` of class full and quarantines the handle, as every engine error of the upsert
+does; a new handle opens the compartment and reads the earlier payloads. The limit is set after the checks
+because the bound in pages depends on the file's page size, which a statement that loads the schema reads,
+and the checks keep every such statement behind the length check. The guarantee covers the log as `adopt` receives it; a schema read the caller made before `adopt` has already run
 that deletion, and the caller hands the connection over unused. A statement that loads the schema, such as
 `PRAGMA cache_size` or `PRAGMA synchronous`, is such a read, so a caller that configures its connection with
 one before `adopt`, as the kill rule's cache size is, checks the file's length first: the length check stands
