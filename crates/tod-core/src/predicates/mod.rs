@@ -102,17 +102,19 @@ impl Tally {
     #[must_use]
     pub fn join(mut self, other: Self) -> Self {
         self.violations.extend(other.violations);
-        for (into, from) in [
-            (&mut self.premises, other.premises),
-            (&mut self.accepted, other.accepted),
-        ] {
-            for (name, count) in from {
-                let total = into.entry(name).or_insert(0);
-                *total = total.saturating_add(count);
-            }
+        for (name, count) in other.premises {
+            add(&mut self.premises, name, count);
+        }
+        for (name, count) in other.accepted {
+            add(&mut self.accepted, name, count);
         }
         self
     }
+}
+
+fn add(counts: &mut BTreeMap<&'static str, u64>, name: &'static str, by: u64) {
+    let count = counts.entry(name).or_insert(0);
+    *count = count.saturating_add(by);
 }
 
 /// `Check` records premises and violations under `function` and acceptances under their state's name.
@@ -129,8 +131,7 @@ impl Check {
     }
 
     fn premise(&mut self) {
-        let count = self.tally.premises.entry(self.function).or_insert(0);
-        *count = count.saturating_add(1);
+        add(&mut self.tally.premises, self.function, 1);
     }
 
     fn fail(&mut self, clause: &'static str, concern: Concern) {
@@ -139,12 +140,7 @@ impl Check {
     }
 
     fn accept(&mut self, state: &'static str) {
-        let count = self.tally.accepted.entry(state).or_insert(0);
-        *count = count.saturating_add(1);
-    }
-
-    fn done(self) -> Tally {
-        self.tally
+        add(&mut self.tally.accepted, state, 1);
     }
 }
 

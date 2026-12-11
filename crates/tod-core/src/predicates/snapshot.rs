@@ -67,13 +67,6 @@ impl DestinationLog {
             sends,
         }
     }
-
-    #[must_use]
-    pub fn write(&self, operation: &OperationId) -> Option<&HeldWrite> {
-        self.writes
-            .iter()
-            .find(|write| write.operation == *operation)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,14 +88,14 @@ impl Snapshot {
     ) -> Self {
         let records = records.into_iter().map(|held| (held.record().key(), held));
         let sources = sources.into_iter().map(|log| (log.source.clone(), log));
-        let destinations = destinations.into_iter();
+        let destinations = destinations
+            .into_iter()
+            .map(|log| (log.destination.clone(), log));
         Self {
             at,
             records: records.collect(),
             sources: sources.collect(),
-            destinations: destinations
-                .map(|log| (log.destination.clone(), log))
-                .collect(),
+            destinations: destinations.collect(),
         }
     }
 
@@ -142,7 +135,9 @@ impl Snapshot {
 
     pub(super) fn held_write(&self, operation: &Operation) -> Option<&HeldWrite> {
         let log = self.destinations.get(&operation.destination)?;
-        log.write(&operation.id)
+        log.writes
+            .iter()
+            .find(|write| write.operation == operation.id)
     }
 }
 
@@ -227,6 +222,7 @@ pub(super) mod fixture {
     use super::{DestinationLog, HeldWrite, Snapshot, SourceLog};
     use crate::port_error::{PortError, PortErrorKind};
     use crate::ports::record_store::{Record, Versioned};
+    use crate::predicates::Tally;
     use crate::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
         DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken,
@@ -502,6 +498,12 @@ pub(super) mod fixture {
     }
 
     pub const STALE_AFTER_MS: u64 = 100;
+    pub const TRACKER: &str = "tracker";
+    pub const MAIL: &str = "mail";
+
+    pub fn assert_only(tally: &Tally, clause: &str) {
+        assert_eq!(tally.clauses(), [clause], "{tally:?}");
+    }
 
     fn compartment() -> CompartmentId {
         CompartmentId::of(scope())

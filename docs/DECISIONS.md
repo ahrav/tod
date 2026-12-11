@@ -1910,7 +1910,10 @@ judges the one it is given.
 - `i6_c` exempts a difference that changes exactly one record, an operation that the snapshot before holds as
   `Dispatched` or `Unknown` and that the later one stores in another state. That commit records what the
   destination answered and carries no fence, as decided for the reference kernel, so the exemption lifts both
-  the token and the cancel half.
+  the token and the cancel half. What the destination answered is an outcome, so the exempt commit moves the
+  operation to `Confirmed`, `Failed` or `Unknown` and changes no field but the state and the receipt: the
+  reference kernel's outcome commit does exactly that, and a single-record commit that marks a send, rewrites
+  the payload's hash or puts the record again unchanged is judged like any other.
 - `i6_h` judges the commit in which a task enters `Cancelled`, and no change of the holder or the expiry, so a
   finish that clears the holder and keeps the token passes.
 - No rule reads what the first `dispatch` that meets an unknown outcome returns, the order of `dispatch`'s
@@ -1928,19 +1931,22 @@ first row's event is bound to, for every task, since a task that serves the goal
 planned task with no such task counts as not `Done`. A row's operations are the stored operations of that task
 at the row's destination, and its operation is the first of them in key order. A row's wait is the stored wait
 under the row's correlation id. A completion bound to the task is no row's event. A wait row is closed when its
-event is `Handled` and its wait is stored and not `Open`; an effect row is closed when its event is `Handled`
-and its operation is `Confirmed`.
+event is `Handled` and its wait is stored, belongs to the task and is not `Open`; an effect row is closed when
+its event is `Handled` and its operation is `Confirmed`.
 
 | End condition | Checks, each under one clause id | Premise counted |
 |---|---|---|
 | `end_intake` | I1.e: each distinct pushed delivery id has a stored event; the stored and the acknowledged length each cover every push | each distinct pushed delivery id |
-| `end_operations` | I2.i: an operation whose write its own destination holds is `Confirmed` with that receipt. I2.e: a `Confirmed` operation has its write held. I2.m: no operation of a task whose stored state is not `Cancelled` is `Intended` or `Dispatched`, and an `Unknown` operation with no write held has its id in its destination's `sends` | each stored operation |
+| `end_operations` | I2.i: an operation whose write its own destination holds is `Confirmed` with that receipt, and each held write names a stored operation at the destination that holds it. I2.e: a `Confirmed` operation has its write held. I2.m: no operation of a task whose stored state is not `Cancelled` is `Intended` or `Dispatched`, and an `Unknown` operation with no write held has its id in its destination's `sends` | each stored operation |
 | `end_waits` | No wait is `Open`; it has no clause and reports its own name | each stored wait |
 | `end_work` | I6.i: each planned task is `Done`, or `Cancelled` where the plan cancels it, or blocked. I6.g: each row of a `Done` task is closed. I2.c: no row of any planned task has two operations | each planned task |
 
 A write is matched to an operation by the operation's stored id, at the operation's own destination. Blocked
-means that the task is not `Done` and one row's operation is `Unknown` with no write held; nothing is asserted
-on that task's other rows. Where the specification names two ids for one check, one is reported: I1.e for a
+means that the task is neither `Done` nor `Cancelled` and one row's operation is `Unknown` with no write held;
+nothing is asserted on that task's other rows in `end_work`. The ticket says "not `Done`"; the specification
+says "left unfinished", and a `Cancelled` task is finished, so a task that the plan does not cancel and that
+ends `Cancelled` fails I6.i whatever its operations hold. Only a planned cancel stores `Cancelled`, so a correct
+kernel meets the stricter reading. Where the specification names two ids for one check, one is reported: I1.e for a
 pushed id with no event, I2.c for two operations of one task at one destination.
 
 Three states are accepted and counted by name, because the contract has no rule for them yet:
@@ -1967,6 +1973,12 @@ The module's public structs take names other than the nine record names (`Snapsh
 the grader reads every `pub struct` of the core. `HeldWrite` stands beside the destination port's `Write`, whose
 fields a caller outside the port cannot set, so a test builds a held write by hand. The unit tests stand in the
 module's files and build every fixture by hand from the records' constructors; none runs the kernel.
+
+The plain values (`SourceLog`, `HeldWrite`, `DestinationLog`, `Row`, `PlannedTask`, `ExpectedWork`,
+`Violation`, `Tally`) keep public fields beside a constructor, in the records' own style, so the snapshot
+builder and an integration test that edits a snapshot reach every part. `Snapshot` keeps its maps private, so
+each record stands under its own key, and reads them through accessors and one method a record kind for the
+records of the kind (`events`, `tasks`, `waits`, `operations`, `cursors`) and one for a lookup by key.
 
 ## Measures
 

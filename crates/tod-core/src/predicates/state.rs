@@ -16,7 +16,7 @@ pub fn i1_a(snapshot: &Snapshot) -> Tally {
             }
         }
     }
-    check.done()
+    check.tally
 }
 
 #[must_use]
@@ -28,7 +28,7 @@ pub fn i1_b(snapshot: &Snapshot) -> Tally {
             check.fail("I1.b", Concern::Source(log.source.clone()));
         }
     }
-    check.done()
+    check.tally
 }
 
 #[must_use]
@@ -48,7 +48,7 @@ pub fn i3_a(snapshot: &Snapshot) -> Tally {
             }
         }
     }
-    check.done()
+    check.tally
 }
 
 /// I5.e and I5.f evaluate `answer.state` for `source` at `snapshot.at()`. The cursor's age counts from its
@@ -64,33 +64,36 @@ pub fn i5_e(snapshot: &Snapshot, source: &SourceId, answer: &IntakeHealth) -> Ta
     let concern = Concern::Source(source.clone());
     let Some(cursor) = snapshot.cursor(source.clone()) else {
         check.fail("I5.e", concern);
-        return check.done();
+        return check.tally;
     };
     let since = cursor.checked_at.unwrap_or(cursor.created_at);
     let elapsed = snapshot.at().as_millis().saturating_sub(since.as_millis());
     let past = elapsed > cursor.stale_after_ms;
     let failed = cursor.last_failure.is_some();
-    let pending = snapshot
-        .events()
-        .any(|event| event.delivery_id.source() == source && event.status == EventStatus::Pending);
-    let allowed: &[HealthState] = match (past, failed, pending) {
-        (true, true, _) => &[HealthState::Stale, HealthState::Unreadable],
-        (true, false, _) => &[HealthState::Stale],
-        (false, true, _) => &[HealthState::Unreadable],
-        (false, false, true) => &[HealthState::Busy],
-        (false, false, false) => &[HealthState::Quiet],
+    let pending = || {
+        let mut events = snapshot.events();
+        events.any(|event| {
+            event.delivery_id.source() == source && event.status == EventStatus::Pending
+        })
+    };
+    let (allowed, clause): (&[HealthState], _) = match (past, failed) {
+        (true, true) => (&[HealthState::Stale, HealthState::Unreadable], "I5.e"),
+        (true, false) => (&[HealthState::Stale], "I5.e"),
+        (false, true) => (&[HealthState::Unreadable], "I5.f"),
+        (false, false) if pending() => (&[HealthState::Busy], "I5.e"),
+        (false, false) => (&[HealthState::Quiet], "I5.e"),
     };
     if !allowed.contains(&answer.state) {
-        check.fail(if failed && !past { "I5.f" } else { "I5.e" }, concern);
+        check.fail(clause, concern);
     }
-    check.done()
+    check.tally
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::check_state;
     use super::super::snapshot::fixture::{
-        Fixture, STALE_AFTER_MS, at, correlation, event_id, source,
+        Fixture, STALE_AFTER_MS, assert_only, at, correlation, event_id, source,
     };
     use super::{IntakeHealth, Tally, i1_a, i1_b, i3_a, i5_e};
     use crate::records::{EventStatus, Key, Position, WaitState};
@@ -111,6 +114,8 @@ mod tests {
         fixture.cursor("beta", 900, Some(NOW), Some(NOW + 50));
         fixture.cursor("gamma", 900, Some(NOW), None);
         fixture.cursor("delta", NOW, None, Some(NOW + 50));
+        fixture.event(4, ("beta", "b1"), EventStatus::Pending, Some(2), Some(2));
+        fixture.wait(2, 2, 5_000, WaitState::Open);
         fixture
     }
 
@@ -121,10 +126,6 @@ mod tests {
             &source(name),
             &IntakeHealth::new(state, Position::START, 0),
         )
-    }
-
-    fn assert_only(tally: &Tally, clause: &str) {
-        assert_eq!(tally.clauses(), [clause], "{tally:?}");
     }
 
     const PASSING_PROBES: [(&str, u64, HealthState); 5] = [
@@ -152,7 +153,7 @@ mod tests {
         assert_eq!(
             tally.premise_count("i3_a"),
             1,
-            "a1 alone; a2 carries no correlation"
+            "a1 alone; a2 carries no correlation and b1 is Pending"
         );
         for (name, millis, state) in PASSING_PROBES {
             let tally = probe(&history(), name, millis, state);
@@ -197,6 +198,7 @@ mod tests {
             ("beta", BOUND, HealthState::Quiet, "I5.f"),
             ("beta", BOUND + 1, HealthState::Quiet, "I5.e"),
             ("gamma", BOUND, HealthState::Quiet, "I5.e"),
+            ("delta", NOW + 50, HealthState::Stale, "I5.f"),
         ] {
             let tally = probe(&history(), name, millis, state);
             assert_eq!(tally.clauses(), [clause], "{name} at {millis}: {tally:?}");

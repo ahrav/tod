@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use super::{Check, Concern, Snapshot, Tally};
 use crate::records::{
-    CorrelationId, DeliveryId, DestinationId, EventStatus, Key, Operation, OperationState,
-    TaskState, WaitState,
+    CorrelationId, DeliveryId, DestinationId, EventStatus, Key, OperationState, TaskState,
+    WaitState,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,38 +57,35 @@ impl ExpectedWork {
 pub fn end_intake(last: &Snapshot) -> Tally {
     let mut check = Check::new("end_intake");
     let events = last.events_by_delivery();
-    let mut seen = BTreeSet::new();
     for log in last.sources().values() {
-        for key in &log.pushed {
-            if seen.insert((&log.source, key)) {
-                check.premise();
-                if !events.contains_key(&(&log.source, key)) {
-                    let delivery = DeliveryId::new(log.source.clone(), key.clone());
-                    check.fail("I1.e", Concern::Delivery(delivery));
-                }
+        let mut seen = BTreeSet::new();
+        for key in log.pushed.iter().filter(|key| seen.insert(*key)) {
+            check.premise();
+            if !events.contains_key(&(&log.source, key)) {
+                let delivery = DeliveryId::new(log.source.clone(), key.clone());
+                check.fail("I1.e", Concern::Delivery(delivery));
             }
         }
-        let pushes = log.pushed.len();
-        for covered in [log.stored, log.acked] {
-            if covered < pushes {
-                check.fail("I1.e", Concern::Source(log.source.clone()));
-            }
+        if log.stored.min(log.acked) < log.pushed.len() {
+            check.fail("I1.e", Concern::Source(log.source.clone()));
         }
     }
-    check.done()
+    check.tally
 }
 
-/// I2.i: an operation whose write its own destination holds is `Confirmed` with that write's receipt. I2.e: a
-/// `Confirmed` operation has its write held. I2.m: each `Intended` or `Dispatched` operation has its task stored
-/// as `Cancelled`, and each `Unknown` operation has its write held or its id in its destination's `sends`.
+/// I2.i: an operation whose write its own destination holds is `Confirmed` with that write's receipt, and each
+/// held write names a stored operation at its destination. I2.e: a `Confirmed` operation has its write held.
+/// I2.m: each `Intended` or `Dispatched` operation has its task stored as `Cancelled`, and each `Unknown`
+/// operation has its write held or its id in its destination's `sends`.
 #[must_use]
 pub fn end_operations(last: &Snapshot) -> Tally {
+    use OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};
     let mut check = Check::new("end_operations");
     for operation in last.operations() {
         check.premise();
         let concern = || Concern::Key(Key::Operation(operation.id));
         let write = last.held_write(operation);
-        let confirmed = operation.state == OperationState::Confirmed;
+        let confirmed = operation.state == Confirmed;
         match write {
             Some(write) if !confirmed || operation.receipt.as_ref() != Some(&write.receipt) => {
                 check.fail("I2.i", concern());
@@ -96,23 +93,28 @@ pub fn end_operations(last: &Snapshot) -> Tally {
             None if confirmed => check.fail("I2.e", concern()),
             _ => {}
         }
-        let cancelled = last
-            .task(operation.task)
-            .is_some_and(|task| task.state == TaskState::Cancelled);
-        let open = matches!(
-            operation.state,
-            OperationState::Intended | OperationState::Dispatched
-        );
-        if open && !cancelled {
-            check.fail("I2.m", concern());
-        }
+        let task = last.task(operation.task);
+        let cancelled = task.is_some_and(|task| task.state == TaskState::Cancelled);
         let log = last.destinations().get(&operation.destination);
         let sent = log.is_some_and(|log| log.sends.contains(&operation.id));
-        if operation.state == OperationState::Unknown && write.is_none() && !sent {
+        let stuck = match operation.state {
+            Intended | Dispatched => !cancelled,
+            Unknown => write.is_none() && !sent,
+            Confirmed | Failed => false,
+        };
+        if stuck {
             check.fail("I2.m", concern());
         }
     }
-    check.done()
+    for log in last.destinations().values() {
+        for write in &log.writes {
+            let stored = last.operation(write.operation);
+            if stored.is_none_or(|operation| operation.destination != log.destination) {
+                check.fail("I2.i", Concern::Key(Key::Operation(write.operation)));
+            }
+        }
+    }
+    check.tally
 }
 
 /// A violation of `end_waits` carries the function's own name as its clause. A `Pending` event whose correlated
@@ -135,18 +137,20 @@ pub fn end_waits(last: &Snapshot) -> Tally {
             check.accept("lost_completion_pending");
         }
     }
-    check.done()
+    check.tally
 }
 
 /// The first row's event identifies the stored task for the entire plan entry. Each row's delivery id
-/// identifies its event. An effect row selects the stored task's operations at the effect destination. I2.c:
-/// each effect row has one operation at most. I6.i: each planned task ends `Done`, or `Cancelled` where the plan
-/// cancels it, or blocked: the task is unfinished and some effect row's first operation is `Unknown` with no
-/// held write. I6.g: each row of a `Done` task is closed. A planned cancellation takes precedence when the
-/// stored task is `Cancelled`; otherwise, a blocked task counts as the accepted state `blocked_task`. Each
-/// `Pending` event bound to a `Cancelled` or blocked task counts as `pending_event_of_stopped_task`.
+/// identifies its event. An effect row selects the stored task's operations at the effect destination. A wait
+/// row matches a wait by correlation id and task id. I2.c: each effect row has one operation at most. I6.i: each
+/// planned task ends `Done`, or `Cancelled` where the plan cancels it, or blocked: the task is neither `Done`
+/// nor `Cancelled` and some effect row's first operation is `Unknown` with no held write. I6.g requires every
+/// row of a `Done` task to be closed. A planned cancellation takes precedence over `blocked_task`; each
+/// remaining blocked task counts once as `blocked_task`. Each `Pending` event bound to a `Cancelled` or blocked
+/// task counts as `pending_event_of_stopped_task`.
 #[must_use]
 pub fn end_work(last: &Snapshot, expected: &ExpectedWork) -> Tally {
+    use OperationState::{Confirmed, Unknown};
     let mut check = Check::new("end_work");
     let events = last.events_by_delivery();
     let event_of = |row: &Row| {
@@ -163,45 +167,38 @@ pub fn end_work(last: &Snapshot, expected: &ExpectedWork) -> Tally {
             check.fail("I6.i", Concern::Planned(ordinal));
             continue;
         };
-        let operations = |row: &Row| -> Vec<&Operation> {
-            let RowKind::Effect(destination) = &row.kind else {
-                return Vec::new();
-            };
-            let ours = last
-                .operations()
-                .filter(|operation| operation.task == task.id);
-            ours.filter(|operation| operation.destination == *destination)
-                .collect()
-        };
+        let (mut held_back, mut open_rows) = (false, Vec::new());
         for row in &planned.rows {
-            if operations(row).len() > 1 {
-                check.fail("I2.c", Concern::Delivery(row.delivery.clone()));
+            let concern = || Concern::Delivery(row.delivery.clone());
+            let closed = match &row.kind {
+                RowKind::Wait(id) => last
+                    .wait(*id)
+                    .is_some_and(|wait| wait.task == task.id && wait.state != WaitState::Open),
+                RowKind::Effect(to) => {
+                    let mut ours = last.operations().filter(|operation| {
+                        operation.task == task.id && operation.destination == *to
+                    });
+                    let operation = ours.next();
+                    if ours.next().is_some() {
+                        check.fail("I2.c", concern());
+                    }
+                    held_back |= operation.is_some_and(|operation| {
+                        operation.state == Unknown && last.held_write(operation).is_none()
+                    });
+                    operation.is_some_and(|operation| operation.state == Confirmed)
+                }
+            };
+            let handled = event_of(row).is_some_and(|event| event.status == EventStatus::Handled);
+            if !(handled && closed) {
+                open_rows.push(concern());
             }
         }
-        let unknown = |operation: &&Operation| {
-            operation.state == OperationState::Unknown && last.held_write(operation).is_none()
-        };
-        let held_back = planned
-            .rows
-            .iter()
-            .any(|row| operations(row).first().is_some_and(unknown));
-        let blocked = task.state != TaskState::Done && held_back;
-        let closed = |row: &Row| {
-            let handled = event_of(row).is_some_and(|event| event.status == EventStatus::Handled);
-            handled
-                && match &row.kind {
-                    RowKind::Wait(id) => last
-                        .wait(*id)
-                        .is_some_and(|wait| wait.state != WaitState::Open),
-                    RowKind::Effect(_) => operations(row)
-                        .first()
-                        .is_some_and(|operation| operation.state == OperationState::Confirmed),
-                }
-        };
+        let stopped = matches!(task.state, TaskState::Done | TaskState::Cancelled);
+        let blocked = !stopped && held_back;
         match task.state {
             TaskState::Done => {
-                for row in planned.rows.iter().filter(|row| !closed(row)) {
-                    check.fail("I6.g", Concern::Delivery(row.delivery.clone()));
+                for concern in open_rows {
+                    check.fail("I6.g", concern);
                 }
             }
             TaskState::Cancelled if planned.cancelled => {}
@@ -215,13 +212,14 @@ pub fn end_work(last: &Snapshot, expected: &ExpectedWork) -> Tally {
             }
         }
     }
-    check.done()
+    check.tally
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::snapshot::fixture::{
-        Fixture, correlation, delivery, destination, operation_id, receipt, task_id,
+        Fixture, MAIL, TRACKER, assert_only, correlation, delivery, destination, event_id,
+        operation_id, receipt, task_id,
     };
     use super::super::{Tally, check_end, i3_a};
     use super::{
@@ -229,14 +227,12 @@ mod tests {
     };
     use crate::records::{EventStatus, Key, OperationState, TaskState, WaitState};
 
-    const TRACKER: &str = "tracker";
-    const MAIL: &str = "mail";
     const ARRIVALS: [&str; 7] = ["r1", "r2", "r3", "r4", "r5", "r6", "r1"];
 
     fn final_state() -> Fixture {
         let mut fixture = Fixture::new(10_000);
         fixture.push("alpha", &ARRIVALS, 7, 7);
-        fixture.push("replies", &["c1", "c2"], 2, 2);
+        fixture.push("replies", &["c1", "c2", "c3"], 3, 3);
         let handled = EventStatus::Handled;
         fixture.event(1, ("alpha", "r1"), handled, Some(1), None);
         fixture.event(2, ("alpha", "r2"), handled, Some(1), None);
@@ -246,6 +242,7 @@ mod tests {
         fixture.event(6, ("alpha", "r6"), handled, Some(4), None);
         fixture.event(7, ("replies", "c1"), handled, Some(1), Some(1));
         fixture.event(8, ("replies", "c2"), EventStatus::Pending, Some(1), Some(2));
+        fixture.event(9, ("replies", "c3"), EventStatus::Pending, Some(4), None);
         fixture.task(1, TaskState::Done, 1);
         fixture.task(2, TaskState::Done, 1);
         fixture.task(3, TaskState::Cancelled, 2);
@@ -255,6 +252,7 @@ mod tests {
         fixture.wait(3, 3, 5_000, WaitState::Cancelled);
         fixture.operation(1, TRACKER, OperationState::Confirmed, Some(TRACKER));
         fixture.operation(2, MAIL, OperationState::Confirmed, Some(MAIL));
+        fixture.operation(3, MAIL, OperationState::Dispatched, None);
         fixture.operation(4, TRACKER, OperationState::Unknown, None);
         fixture.write(1, TRACKER, TRACKER);
         fixture.write(2, MAIL, MAIL);
@@ -271,15 +269,13 @@ mod tests {
     fn expected() -> ExpectedWork {
         let wait = |n| RowKind::Wait(correlation(n));
         let effect = |to| RowKind::Effect(destination(to));
+        let first = vec![
+            row("r1", wait(1)),
+            row("r2", effect(TRACKER)),
+            row("r3", wait(2)),
+        ];
         ExpectedWork::new(vec![
-            PlannedTask::new(
-                vec![
-                    row("r1", wait(1)),
-                    row("r2", effect(TRACKER)),
-                    row("r3", wait(2)),
-                ],
-                false,
-            ),
+            PlannedTask::new(first, false),
             PlannedTask::new(vec![row("r4", effect(MAIL))], true),
             PlannedTask::new(vec![row("r5", wait(3))], true),
             PlannedTask::new(vec![row("r6", effect(TRACKER))], false),
@@ -290,24 +286,38 @@ mod tests {
         end_work(&fixture.snapshot(), &expected())
     }
 
-    fn assert_only(tally: &Tally, clause: &str) {
-        assert_eq!(tally.clauses(), [clause], "{tally:?}");
+    fn intake(fixture: &Fixture) -> Tally {
+        end_intake(&fixture.snapshot())
+    }
+
+    fn operations(fixture: &Fixture) -> Tally {
+        end_operations(&fixture.snapshot())
+    }
+
+    fn waits(fixture: &Fixture) -> Tally {
+        end_waits(&fixture.snapshot())
+    }
+
+    fn assert_only_end(fixture: &Fixture, function: fn(&Fixture) -> Tally, clause: &str) {
+        assert_only(&function(fixture), clause);
+        assert_only(&check_end(&fixture.snapshot(), &expected()), clause);
     }
 
     #[test]
     fn the_final_state_passes_every_end_condition() {
         let tally = check_end(&final_state().snapshot(), &expected());
         assert!(tally.is_clean(), "{tally:?}");
-        assert_eq!(
-            tally.premise_count("end_intake"),
-            8,
-            "six arrival keys and two replies"
-        );
-        assert_eq!(tally.premise_count("end_operations"), 3);
+        let premises = tally.premise_count("end_intake");
+        assert_eq!(premises, 9, "six distinct arrival keys and three replies");
+        assert_eq!(tally.premise_count("end_operations"), 4);
         assert_eq!(tally.premise_count("end_waits"), 3);
         assert_eq!(tally.premise_count("end_work"), 4);
         assert_eq!(tally.accepted_count("lost_completion_pending"), 1);
-        assert_eq!(tally.accepted_count("pending_event_of_stopped_task"), 1);
+        let stopped = tally.accepted_count("pending_event_of_stopped_task");
+        assert_eq!(
+            stopped, 2,
+            "r5 of the cancelled task and c3 of the blocked one"
+        );
         assert_eq!(tally.accepted_count("blocked_task"), 1);
     }
 
@@ -322,17 +332,26 @@ mod tests {
         let mut acked_short = final_state();
         acked_short.push("alpha", &ARRIVALS, 7, 6);
         for fixture in [unstored, stored_short, acked_short] {
-            assert_only(&end_intake(&fixture.snapshot()), "I1.e");
+            assert_only_end(&fixture, intake, "I1.e");
         }
     }
 
     #[test]
-    fn a_held_write_beside_another_receipt_fails_i2_i() {
-        let mut fixture = final_state();
-        fixture.edit_operation(1, TRACKER, |operation| {
+    fn a_held_write_beside_another_receipt_or_no_operation_fails_i2_i() {
+        let mut receipt_differs = final_state();
+        receipt_differs.edit_operation(1, TRACKER, |operation| {
             operation.receipt = Some(receipt("another"));
         });
-        assert_only(&end_operations(&fixture.snapshot()), "I2.i");
+        let mut orphan = final_state();
+        orphan.write(7, TRACKER, "orphan");
+        for fixture in [receipt_differs, orphan] {
+            assert_only_end(&fixture, operations, "I2.i");
+        }
+        let mut unconfirmed = final_state();
+        unconfirmed.edit_operation(1, TRACKER, |operation| {
+            operation.state = OperationState::Unknown;
+        });
+        assert_only(&operations(&unconfirmed), "I2.i");
     }
 
     #[test]
@@ -340,7 +359,7 @@ mod tests {
         let mut fixture = final_state();
         let mail = fixture.held.get_mut(&destination(MAIL));
         mail.expect("the mail destination").0.clear();
-        assert_only(&end_operations(&fixture.snapshot()), "I2.e");
+        assert_only_end(&fixture, operations, "I2.e");
     }
 
     #[test]
@@ -349,7 +368,7 @@ mod tests {
         fixture.edit_operation(4, TRACKER, |operation| {
             operation.state = OperationState::Intended;
         });
-        assert_only(&end_operations(&fixture.snapshot()), "I2.m");
+        assert_only(&operations(&fixture), "I2.m");
     }
 
     #[test]
@@ -358,25 +377,33 @@ mod tests {
         let tracker = fixture.held.get_mut(&destination(TRACKER));
         let sends = &mut tracker.expect("the tracker destination").1;
         sends.retain(|id| *id != operation_id(4, TRACKER));
-        assert_only(&end_operations(&fixture.snapshot()), "I2.m");
+        assert_only_end(&fixture, operations, "I2.m");
     }
 
     #[test]
     fn an_open_wait_fails_end_waits() {
         let mut fixture = final_state();
-        fixture.edit_wait(1, |wait| wait.state = WaitState::Open);
-        assert_only(&end_waits(&fixture.snapshot()), "end_waits");
+        fixture.edit_wait(3, |wait| wait.state = WaitState::Open);
+        assert_only_end(&fixture, waits, "end_waits");
     }
 
     #[test]
-    fn a_planned_task_left_running_or_unstored_fails_i6_i() {
+    fn a_planned_task_left_unfinished_fails_i6_i() {
         let mut running = final_state();
         running.edit_task(1, |task| task.state = TaskState::Running);
+        assert_only_end(&running, work, "I6.i");
         let mut unstored = final_state();
-        unstored.remove(&Key::Event(super::super::snapshot::fixture::event_id(1)));
-        for fixture in [running, unstored] {
+        unstored.remove(&Key::Event(event_id(1)));
+        let mut written = final_state();
+        written.write(4, TRACKER, TRACKER);
+        let mut cancelled = final_state();
+        cancelled.edit_task(4, |task| task.state = TaskState::Cancelled);
+        for fixture in [unstored, written, cancelled] {
             assert_only(&work(&fixture), "I6.i");
         }
+        let mut unplanned = expected();
+        unplanned.tasks[2].cancelled = false;
+        assert_only(&end_work(&final_state().snapshot(), &unplanned), "I6.i");
     }
 
     #[test]
@@ -385,9 +412,16 @@ mod tests {
         pending.edit_event(2, |event| event.status = EventStatus::Pending);
         let mut unrecorded = final_state();
         unrecorded.remove(&Key::Wait(correlation(1)));
-        for fixture in [pending, unrecorded] {
-            assert_only(&work(&fixture), "I6.g");
+        let mut foreign = final_state();
+        foreign.edit_wait(1, |wait| wait.task = task_id(2));
+        for fixture in [pending, unrecorded, foreign] {
+            assert_only_end(&fixture, work, "I6.g");
         }
+        let mut unconfirmed = final_state();
+        unconfirmed.edit_operation(1, TRACKER, |operation| {
+            (operation.state, operation.receipt) = (OperationState::Unknown, None);
+        });
+        assert_only(&work(&unconfirmed), "I6.g");
     }
 
     #[test]
@@ -395,20 +429,38 @@ mod tests {
         let mut fixture = final_state();
         fixture.operation(5, TRACKER, OperationState::Confirmed, Some(TRACKER));
         fixture.edit_operation(5, TRACKER, |operation| operation.task = task_id(1));
-        assert_only(&work(&fixture), "I2.c");
+        fixture.write(5, TRACKER, TRACKER);
+        assert_only_end(&fixture, work, "I2.c");
     }
 
     #[test]
     fn a_lost_completion_stays_pending_beside_its_settled_wait() {
         let last = final_state().snapshot();
-        let waits = end_waits(&last);
-        assert!(waits.is_clean() && i3_a(&last).is_clean(), "{waits:?}");
-        assert_eq!(waits.accepted_count("lost_completion_pending"), 1);
+        let tally = end_waits(&last);
+        assert!(tally.is_clean() && i3_a(&last).is_clean(), "{tally:?}");
+        assert_eq!(tally.accepted_count("lost_completion_pending"), 1);
+        let mut beside_open = final_state();
+        beside_open.event(
+            10,
+            ("replies", "c4"),
+            EventStatus::Pending,
+            Some(1),
+            Some(6),
+        );
+        beside_open.wait(6, 1, 5_000, WaitState::Open);
+        let tally = waits(&beside_open);
+        assert_eq!(
+            tally.accepted_count("lost_completion_pending"),
+            1,
+            "{tally:?}"
+        );
     }
 
     #[test]
     fn a_pending_event_of_a_cancelled_task_is_accepted() {
-        let tally = work(&final_state());
+        let mut fixture = final_state();
+        fixture.edit_event(9, |event| event.status = EventStatus::Handled);
+        let tally = work(&fixture);
         assert!(tally.is_clean(), "{tally:?}");
         assert_eq!(tally.accepted_count("pending_event_of_stopped_task"), 1);
     }
@@ -420,7 +472,7 @@ mod tests {
         fixture.edit_event(5, |event| event.status = EventStatus::Handled);
         let tally = work(&fixture);
         assert!(tally.is_clean(), "{tally:?}");
-        assert_eq!(tally.accepted_count("pending_event_of_stopped_task"), 0);
+        assert_eq!(tally.accepted_count("pending_event_of_stopped_task"), 1);
     }
 
     #[test]
