@@ -2281,22 +2281,31 @@ path at the same edge, a file of 512-byte pages at the engine's 32-bit page limi
 edge away. With the cap at most 2^31 - 1 pages, the clamp to 0xFFFFFFFE is dead code, and it is gone: the
 constant and its `min` in the cap, one code line.
 
-Why no path of a store connection can allocate a page past the page limb, read on the bundled engine 3.54.1.
-The pager refuses with `SQLITE_FULL` a page past its limit when it fetches a page beyond the file's image
-(`getPageNormal`). Three places raise that limit: an assignment of `max_page_count`, whose answer is the larger
-of the value asked and the image's last page (`OP_MaxPgcnt`); the playback of a hot rollback journal, to the
-page count the journal recorded, which a compartment's file never reaches, since the lazy open refuses a
-journal and a file in write-ahead mode keeps none; and `pagerPagecount` at the start of each read, to the page
-count of the log's last commit, or, where the log holds none, to the file's length rounded up to whole pages,
-its physical page count. The store assigns at most the cap. The file's physical page count was admitted under
-the page limb, and a store connection changes the file's length only at a checkpoint, which, with the chunk
-size cleared and the memory map off, truncates or extends the file to the log's committed page count. A store
-commit's page count is at most its connection's limit. So over the reads, commits and checkpoints of the
-store's connections, every limit, every committed page count and every physical page count stays at or under
-2^31 pages, and no store connection allocates a page past it; a connection that the store did not open or
-adopt keeps the file's length and the log's committed size within both limbs, the duty below. The reading
-shows no path the page limb leaves open and no test needs more, so the assignment of the cap inside each
-writing transaction, with its answer read, which the round's request named for such a path, is not added.
+Why the bound holds, read on the bundled engine 3.54.1. A connection is admitted only where the engine's
+committed page count for the file is at or under the bound in whole pages, the lower of the page limb and the
+byte limb in whole pages of the file's page size, and no statement of a store connection raises that count
+past it. Admission reads `max_page_count` back in a fresh statement after it assigns the cap; that
+statement's read transaction runs `pagerPagecount`, which raises the connection's limit to the committed page
+count, the page count of the log's last commit or, where the log holds none, the file's length with a partial
+last page counted, so the answer is the larger of the cap and that count, and an answer past the bound is
+`Length`. The pager refuses with `SQLITE_FULL` a page past its limit (`getPageNormal`), so a store commit holds
+at most its connection's limit, and three places raise that limit: an assignment of `max_page_count`, which
+the store makes once, at the cap, and whose answer is the larger of the cap and the image's last page
+(`OP_MaxPgcnt`); the playback of a hot rollback journal, which a compartment's file never runs, since the
+lazy open refuses a journal and a file in write-ahead mode keeps none; and `pagerPagecount` at each read, to
+a count already committed. A store checkpoint, with the chunk size cleared and the memory map off, sets the
+file's length to the log's committed page count in whole pages. So from admission on, every limit, every
+commit and every length a store connection leaves stays at or under the bound, for a file whose other
+writers keep the duties below. This paragraph replaces the pages step's reading, which bounded the file's
+physical page count by admission's metadata read alone: the tenth delta round's C15 found an image in the log
+past the page limb behind a main file inside both limbs, which a store checkpoint copied into the file, and
+its C5 a file with a partial last page at the byte limb, which the engine counts as a page past the byte limb
+in whole pages and a put then grew past the byte limb. Each of the last four rounds found one more way in
+which the engine's count differs from a count computed from the file's length, and the read-back takes the
+engine's own count. `Bound::holds` compares whole pages on both limbs, the length rounded up to a page
+against the lower of the page limb and the byte limb in whole pages, and serves both the metadata check
+after the file checks and the read-back; the byte limb's check by raw length still runs ahead of the first
+schema load. The bound at 512-byte pages still admits 2^31 pages, one tebibyte.
 
 The case `both_limbs_of_the_bound_at_four_page_sizes` gives the cap and the longest admitted file of both
 bounds at 512, 1,024, 4,096 and 65,536-byte pages as literal values; on its parent the cap at 512-byte pages
@@ -2352,16 +2361,16 @@ put's answer; `the_page_cap_follows_the_files_page_size` builds a file of 4,096-
 connection and reads the cap at 63 pages of the small bound through a lazy open and an `adopt`, where a cap
 divided by 1,024 reads 255, and fills it to the cap (the seventh delta round's C9).
 
-A connection that the store did not open or adopt, another program's or a peer inside this process, that
-writes or checkpoints a compartment's file is outside the store's cap and chunk clear. Its owner keeps the
-file's length and its log's committed size, each rounded up to a whole page, within both limbs of the bound;
-the crate's documentation and `adopt` state this duty (the seventh delta round's C4, widened to every such
-connection by the eighth delta round's C11). A store
-connection takes the file's size in whole pages from the log's last commit, or from the file's length rounded
-up to a page where the log is empty, commits that size at its next write and truncates the file to it at a
-checkpoint, so a file that such a connection leaves with a length or a committed size whose whole pages pass
-the bound would leave a store checkpoint past it. With the chunk size cleared a store checkpoint rounds only to a
-whole page, so the duty in whole pages is enough, and a file within it holds no more pages than the page limb.
+The duties of a writer that is no store connection, another program's connection or a peer inside this
+process, stated once here and in the crate's durability section: it keeps the file's length and the log's
+committed size within both limbs of the bound, in whole pages, at admission and after it. The bound's promise
+holds for a file whose other writers keep them. A store connection takes the file's size in whole pages from
+the log's last commit, or from the file's length rounded up to a page where the log is empty, commits that
+size at its next write and truncates the file to it at a checkpoint, so a size such a writer leaves past the
+bound after admission would reach the file through a store checkpoint, and the next admission refuses the
+file. With the chunk size cleared a store checkpoint rounds only to a whole page, so the duty in whole pages
+is enough (the seventh delta round's C4, widened to every such connection by the eighth delta round's C11,
+and to both limbs in whole pages, at admission and after it, by the tenth delta round's C3).
 
 Each return of `admit` and of `release` in `src/file.rs`, with the state of the connection there and what its
 close can do to any file: the compartment's file, its log and index, and every database attached to the

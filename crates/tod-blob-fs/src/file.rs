@@ -92,9 +92,10 @@ impl FsBlobStore {
     /// writes or checkpoints the file runs at the store's `synchronous` level too, as the crate's commentlint: allow(JUDGE)
     /// durability section states. A connection that the store did not open or adopt, another program's or a commentlint: allow(JUDGE)
     /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and commentlint: allow(JUDGE)
-    /// chunk clear, and its owner keeps the file's length and its log's committed size, each rounded up to a commentlint: allow(JUDGE)
-    /// whole page, at or under the length bound, as the crate's durability section states. A restore copies one commentlint: allow(JUDGE)
-    /// snapshot into a new directory and must close every descriptor it opened on a restored file before any
+    /// chunk clear, and its owner keeps the duties the crate's durability section states for such a writer:
+    /// the file's length and its log's committed size within both limbs of the bound, in whole pages. A
+    /// restore copies one snapshot into a new directory and must close every descriptor it opened on a
+    /// restored file before any
     /// connection opens that file; under `Full` it syncs the restored files, any
     /// log beside them and the root, then syncs the marker under a private name, renames it into place last commentlint: allow(JUDGE)
     /// and syncs the root again, with no marker where a sync failed before the rename, all before any commentlint: allow(JUDGE)

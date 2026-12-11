@@ -58,12 +58,17 @@
 //! lazy or adopted handles of other processes, and the checkpoint at the last close of a connection that commentlint: allow(JUDGE)
 //! only read, since the engine checkpoints and removes the log at that close. A write or a checkpoint at a commentlint: allow(JUDGE)
 //! lower level can leave acknowledged rows, those of earlier puts included, in pages that no sync covers. commentlint: allow(JUDGE)
-//! A connection that the store did not open or adopt, another program's or a peer inside this process, that commentlint: allow(JUDGE)
-//! writes or checkpoints a compartment's file is outside the store's page cap and chunk clear, and its commentlint: allow(JUDGE)
-//! owner keeps the file's length and its log's committed size, each rounded up to a whole page, at or under commentlint: allow(JUDGE)
-//! the length bound of the error section below: a store connection takes the file's size in whole pages commentlint: allow(JUDGE)
-//! from the log's last commit, or from the file's length where the log is empty, commits that size at its commentlint: allow(JUDGE)
-//! next write and truncates the file to it at a checkpoint. commentlint: allow(JUDGE)
+//! The length bound of the error section below rests on one rule and one duty. A connection is admitted
+//! only where the engine's committed page count for the file, the log's last commit or the file's length
+//! with a partial last page counted, is at or under the bound in whole pages, and no statement of a store
+//! connection raises that count past it: admission reads `max_page_count` back after it sets the page cap,
+//! and that read raises the limit to the committed count; a store commit holds at most its connection's
+//! limit, which stands at the cap or at a committed count the engine read from the file; and a store
+//! checkpoint, with the chunk size cleared and the memory map off, sets the file's length to the committed
+//! count in whole pages. A writer that is no store connection, another program's connection or a peer
+//! inside this process, keeps the file's length and the log's committed size within both limbs of the
+//! bound, in whole pages, at admission and after it; the bound's promise holds for a file whose other
+//! writers keep them.
 //! Under [`Durability::NoSync`], an acknowledged put survives a process kill and can be lost to an
 //! operating system crash or a power loss.
 //!
