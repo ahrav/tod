@@ -144,8 +144,7 @@ impl Kernel {
     /// and its state; it takes the gate's admission, which blocks a destination outside the publish set of the
     /// task's effective authority and defers a send of a task that is exposed and has read private data, and
     /// commits the fenced mark with a guard on the task's version and on each scope version it read, before the
-    /// destination call. The call that meets an
-    /// outcome it cannot establish stores `Unknown` and returns it.
+    /// destination call. The call that meets an outcome it cannot establish stores `Unknown` and returns it.
     pub fn dispatch(
         &self,
         lease: &Lease,

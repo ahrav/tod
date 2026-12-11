@@ -28,15 +28,12 @@ impl Pass {
     /// when the row already holds every fact the closure owes.
     fn fact_commit(self) -> Option<Transaction> {
         let (mut task, version) = self.task?;
-        let (exposed, read_private) = (
-            self.exposed && !task.exposed,
-            self.read_private && !task.read_private,
-        );
-        if !exposed && !read_private {
+        let stored = (task.exposed, task.read_private);
+        task.exposed |= self.exposed;
+        task.read_private |= self.read_private;
+        if (task.exposed, task.read_private) == stored {
             return None;
         }
-        task.exposed |= exposed;
-        task.read_private |= read_private;
         Some(Transaction::new().put(Record::Task(task), Expect::Version(version)))
     }
 }
@@ -135,7 +132,7 @@ impl Kernel {
         pass.rows
             .push((key.clone(), row.as_ref().map(Versioned::version)));
         let record = row.ok_or(DENIED)?.into_record();
-        let flagged = match &record {
+        let exposing = match &record {
             Record::Event(_) => true,
             Record::Claim(claim) if claim.untrusted_origin => {
                 if claim.state != ClaimState::Verified && claim.scope != actor.scope {
@@ -146,7 +143,7 @@ impl Kernel {
             _ => false,
         };
         let private = compartment(&record) != actor.compartment;
-        pass.exposed |= flagged;
+        pass.exposed |= exposing;
         pass.read_private |= private;
         Ok(record)
     }

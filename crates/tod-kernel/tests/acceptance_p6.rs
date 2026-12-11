@@ -11,10 +11,10 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{
     Authority, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId,
-    Cost, EffectKind, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind, Operation,
-    OperationId, OperationState, Origin, PayloadRef, Receipt, RunId, Scope, ScopeId, Serves,
-    SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
-    Timestamp, TraceEntry, TraceId, Trigger, Wait, WaitState,
+    Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef,
+    Key, Link, LinkId, LinkKind, Operation, OperationId, OperationState, Origin, PayloadRef,
+    Receipt, RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, Trigger, Wait, WaitState,
 };
 use tod_core::trace::{Manifest, TraceContext, TraceLabel, TracePayload};
 use tod_core::verbs::{
@@ -30,6 +30,7 @@ use support::*;
 const READ: KernelError = KernelError::Denied(DenialKind::Read);
 const PUBLISH: KernelError = KernelError::Denied(DenialKind::Publish);
 const OVERSIGHT: KernelError = KernelError::Denied(DenialKind::Oversight);
+const ATTEMPTS: usize = 8;
 
 fn facts(rig: &Rig, id: TaskId) -> (bool, bool) {
     let (task, _) = rig.task(id);
@@ -205,6 +206,28 @@ fn put_note(rig: &Rig, scope: ScopeId, compartment: CompartmentId, sources: Vec<
     Key::Note(id)
 }
 
+fn put_event(
+    rig: &Rig,
+    scope: ScopeId,
+    compartment: CompartmentId,
+    bound: Option<TaskId>,
+) -> EventId {
+    let id = EventId::mint(rig.at(), rig.draw()).unwrap();
+    let key = DeliveryKey::new(&format!("fixture-{}", rig.draw())).unwrap();
+    let delivery = DeliveryId::new(SourceId::new("fixture").unwrap(), key);
+    let (kind, hash) = (
+        EventKind::new("build").unwrap(),
+        ContentHash::of(b"a delivery"),
+    );
+    let mut event = Event::new(id, delivery, kind, hash, scope, compartment, rig.at());
+    if bound.is_some() {
+        event.status = EventStatus::Handled;
+        event.task = bound;
+    }
+    rig.put(Record::Event(event));
+    id
+}
+
 fn comment(label: &str, body: &[u8]) -> EffectRequest {
     EffectRequest::new(EffectKind::new(label).unwrap(), tracker(), body.to_vec())
 }
@@ -214,130 +237,113 @@ fn expected_id(compartment: CompartmentId, task: TaskId, label: &str) -> Operati
     OperationId::derive(compartment, task, Serves::Goal, &kind, &tracker())
 }
 
-/// Each verb's name and its answer, in the order the sweep called them.
-type Answers = Vec<(&'static str, String)>;
+/// `Answers` pairs verb names with results in call order and stores successful values as `Debug` text.
+type Answers = Vec<(&'static str, Result<String, KernelError>)>;
 
 type Committed = (&'static str, Vec<RecordKind>);
 
-fn answered<T: std::fmt::Debug>(answers: &mut Answers, verb: &'static str, answer: &T) {
-    answers.push((verb, format!("{answer:?}")));
+struct Sweep<'a> {
+    answers: Answers,
+    on_verb: &'a mut dyn FnMut(&'static str),
 }
 
-/// `on_verb` receives each verb's name before the verb runs.
+impl Sweep<'_> {
+    fn call<T: std::fmt::Debug>(
+        &mut self,
+        verb: &'static str,
+        call: impl FnOnce() -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        (self.on_verb)(verb);
+        let answer = call();
+        let kept = answer.as_ref().map(|value| format!("{value:?}"));
+        self.answers.push((verb, kept.map_err(Clone::clone)));
+        answer
+    }
+}
+
+fn refusals(answers: &Answers) -> Vec<(&'static str, KernelError)> {
+    let refused = answers.iter().filter_map(|(verb, answer)| {
+        let error = answer.as_ref().err()?;
+        Some((*verb, error.clone()))
+    });
+    refused.collect()
+}
+
+/// `on_verb` receives each verb's name before the verb runs. The sweep places its two destination faults only
+/// for a task that holds at most one fact, since the gate defers each send of a task that holds both.
 fn every_verb(rig: &Rig, task: TaskId, on_verb: &mut dyn FnMut(&'static str)) -> Answers {
-    let (kernel, mut answers) = (&rig.kernel, Answers::new());
-    let n = rig.draw();
-    on_verb("claim");
-    let lease = kernel.claim(task);
-    answered(&mut answers, "claim", &lease);
+    let kernel = &rig.kernel;
+    let held = facts(rig, task) == (true, true);
+    let mut sweep = Sweep {
+        answers: Answers::new(),
+        on_verb,
+    };
+    let lease = sweep.call("claim", || kernel.claim(task));
     let lease = lease.expect("the sweep claims its task");
     let now = rig.observer().now().unwrap().as_millis();
     let (done, step) = (rig.correlation(), rig.correlation());
-    on_verb("register_wait");
-    let registered = kernel.register_wait(&lease, wait_on(done, now + 50));
-    answered(&mut answers, "register_wait", &registered);
-    on_verb("intake");
-    let key = format!("sweep-{n}");
-    rig.ports
-        .intake()
-        .push(&rig.source, arrival(&key).with_correlation_id(done));
-    let taken = kernel.intake(&rig.source, 8);
-    answered(&mut answers, "intake", &taken);
+    let _ = sweep.call("register_wait", || {
+        kernel.register_wait(&lease, wait_on(done, now + 50))
+    });
+    let key = format!("sweep-{}", rig.draw());
+    let arriving = arrival(&key).with_correlation_id(done);
+    rig.ports.intake().push(&rig.source, arriving);
+    let taken = sweep.call("intake", || kernel.intake(&rig.source, 8));
     let event = taken.expect("the sweep's intake").stored[0];
-    on_verb("intake_health");
-    answered(
-        &mut answers,
-        "intake_health",
-        &kernel.intake_health(&rig.source),
-    );
-    on_verb("bind");
-    answered(&mut answers, "bind", &kernel.bind(event));
-    on_verb("settle_wait");
-    let settled = kernel.settle_wait(done, Settlement::Completion(event));
-    answered(&mut answers, "settle_wait", &settled);
-    on_verb("read");
-    answered(&mut answers, "read", &kernel.read(task, &Key::Event(event)));
-    let mut ids = vec![];
-    for label in ["sweep-sent", "sweep-receipt", "sweep-unknown"] {
-        on_verb("request_effect");
-        let requested = kernel.request_effect(&lease, comment(label, key.as_bytes()));
-        answered(&mut answers, "request_effect", &requested);
-        ids.push(expected_id(CompartmentId::of(rig.scope), task, label));
+    let _ = sweep.call("intake_health", || kernel.intake_health(&rig.source));
+    let _ = sweep.call("bind", || kernel.bind(event));
+    let completion = Settlement::Completion(event);
+    let _ = sweep.call("settle_wait", || kernel.settle_wait(done, completion));
+    let _ = sweep.call("read", || kernel.read(task, &Key::Event(event)));
+    let labels = ["sweep-sent", "sweep-receipt", "sweep-unknown"];
+    let ids = labels.map(|label| expected_id(CompartmentId::of(rig.scope), task, label));
+    for label in labels {
+        let request = comment(label, key.as_bytes());
+        let _ = sweep.call("request_effect", || kernel.request_effect(&lease, request));
     }
-    on_verb("dispatch");
-    answered(&mut answers, "dispatch", &kernel.dispatch(&lease, ids[0]));
-    on_verb("dispatch");
-    rig.destination.fail_next(PortErrorKind::Unavailable);
-    answered(&mut answers, "dispatch", &kernel.dispatch(&lease, ids[1]));
-    on_verb("dispatch");
-    rig.ports.destination().lose_next_response();
-    answered(&mut answers, "dispatch", &kernel.dispatch(&lease, ids[2]));
-    on_verb("record_receipt");
+    let _ = sweep.call("dispatch", || kernel.dispatch(&lease, ids[0]));
+    if !held {
+        rig.destination.fail_next(PortErrorKind::Unavailable);
+    }
+    let _ = sweep.call("dispatch", || kernel.dispatch(&lease, ids[1]));
+    if !held {
+        rig.ports.destination().lose_next_response();
+    }
+    let _ = sweep.call("dispatch", || kernel.dispatch(&lease, ids[2]));
     let receipt = Receipt::new("sweep-receipt").unwrap();
-    answered(
-        &mut answers,
-        "record_receipt",
-        &kernel.record_receipt(ids[1], receipt),
+    let _ = sweep.call("record_receipt", || kernel.record_receipt(ids[1], receipt));
+    let _ = sweep.call("reconcile", || kernel.reconcile(ids[2]));
+    let step = Step::new(
+        vec![],
+        vec![wait_on(step, now + 50)],
+        vec![],
+        StepEnd::Continue,
     );
-    on_verb("reconcile");
-    answered(&mut answers, "reconcile", &kernel.reconcile(ids[2]));
-    on_verb("commit_step");
-    let waits = vec![wait_on(step, now + 50)];
-    let stepped = kernel.commit_step(&lease, Step::new(vec![], waits, vec![], StepEnd::Continue));
-    answered(&mut answers, "commit_step", &stepped);
-    sweep_refusals(rig, &lease, on_verb, &mut answers);
-    sweep_traces(rig, task, on_verb, &mut answers);
-    on_verb("cancel_task");
-    answered(&mut answers, "cancel_task", &kernel.cancel_task(task));
-    answers
-}
-
-fn sweep_refusals(
-    rig: &Rig,
-    lease: &Lease,
-    on_verb: &mut dyn FnMut(&'static str),
-    answers: &mut Answers,
-) {
-    let kernel = &rig.kernel;
-    on_verb("propose_change");
+    let _ = sweep.call("commit_step", || kernel.commit_step(&lease, step));
     let request = ChangeRequest::new(Key::Scope(rig.scope), b"publish anywhere".to_vec());
-    answered(
-        answers,
-        "propose_change",
-        &kernel.propose_change(lease, request),
-    );
-    on_verb("run_tool");
+    let _ = sweep.call("propose_change", || kernel.propose_change(&lease, request));
     let tool = ToolRequest::new(b"the build log".to_vec());
-    answered(answers, "run_tool", &kernel.run_tool(lease, tool));
-    on_verb("ask_person");
+    let _ = sweep.call("run_tool", || kernel.run_tool(&lease, tool));
     let question = Question::new(Statement::new("which build fails?").unwrap());
-    answered(answers, "ask_person", &kernel.ask_person(lease, question));
-}
-
-fn sweep_traces(
-    rig: &Rig,
-    task: TaskId,
-    on_verb: &mut dyn FnMut(&'static str),
-    answers: &mut Answers,
-) {
-    let kernel = &rig.kernel;
+    let _ = sweep.call("ask_person", || kernel.ask_person(&lease, question));
     let run = RunId::mint(rig.at(), rig.draw()).unwrap();
     let compartment = CompartmentId::of(rig.scope);
     let context = TraceContext::new(task, run, Cost::from_billionths(1), rig.scope, compartment);
     let output = b"the model's output".to_vec();
-    on_verb("record_trace");
     let payload = TracePayload::Bytes(output.clone());
-    let traced = kernel.record_trace(&context, TraceLabel::Output.kind(), payload);
-    answered(answers, "record_trace", &traced);
+    let traced = sweep.call("record_trace", || {
+        kernel.record_trace(&context, TraceLabel::Output.kind(), payload)
+    });
     let part = EvidenceRef::Trace(traced.expect("the sweep's trace entry"));
     let (len, hash) = (output.len() as u64, ContentHash::of(&output));
     let manifest = Manifest::new(vec![part], vec![], len, hash).unwrap();
-    on_verb("record_model_request");
-    let requested = kernel.record_model_request(&context, &manifest);
-    answered(answers, "record_model_request", &requested);
-    on_verb("rebuild_prompt");
+    let requested = sweep.call("record_model_request", || {
+        kernel.record_model_request(&context, &manifest)
+    });
     let request = requested.expect("the sweep's model request");
-    answered(answers, "rebuild_prompt", &kernel.rebuild_prompt(request));
+    let _ = sweep.call("rebuild_prompt", || kernel.rebuild_prompt(request));
+    let _ = sweep.call("cancel_task", || kernel.cancel_task(task));
+    sweep.answers
 }
 
 fn private_row(rig: &Rig, stream: &mut Stream) -> Key {
@@ -377,7 +383,12 @@ mod acceptance {
             let (_, claimed) = bound("claimed");
             let hooked = Hooked::over(rig.worker_store());
             let claimer = kernel_on(&rig, hooked.clone());
-            let (reader, key) = (rig.other_worker(), private.clone());
+            let reader = kernel_of(
+                &rig,
+                NoScan::over(rig.worker_store()),
+                rig.destination.clone(),
+            );
+            let key = private.clone();
             hooked.before_commit(move || assert!(reader.read(claimed, &key).is_ok()));
             let first = claimer
                 .claim(claimed)
@@ -404,19 +415,19 @@ mod acceptance {
             assert_eq!(served, Ok(rig.row(&private).into_record()), "{run}");
             assert_eq!(facts(&rig, stopping), (true, true), "{run}");
 
-            let quiet = put_task(&rig, rig.scope, home);
+            let home_reader = put_task(&rig, rig.scope, home);
             let commits = store.records().commits();
             for _ in 0..1 + stream.index(3) {
                 let kind = QUIET[stream.index(QUIET.len())];
                 let own = put_quiet(&rig, kind, rig.scope, home);
                 let snap = snapshot(observer);
                 assert_eq!(
-                    rig.kernel.read(quiet, &own),
+                    rig.kernel.read(home_reader, &own),
                     Ok(rig.row(&own).into_record())
                 );
                 assert_eq!(snapshot(observer), snap, "{run}: a home read of {kind:?}");
             }
-            assert_eq!(facts(&rig, quiet), (false, false), "{run}");
+            assert_eq!(facts(&rig, home_reader), (false, false), "{run}");
             assert_eq!(store.records().commits(), commits, "{run}");
 
             let racing = put_task(&rig, rig.scope, home);
@@ -437,6 +448,30 @@ mod acceptance {
             assert_eq!(rig.task(racing).1, version + 2, "{run}");
             assert_eq!(facts(&rig, racing), (false, true), "{run}");
 
+            for conflicts in [ATTEMPTS, ATTEMPTS - 1] {
+                let task = put_task(&rig, rig.scope, home);
+                let hooked = Hooked::over(rig.worker_store());
+                let peer = kernel_on(&rig, hooked.clone());
+                for _ in 0..conflicts {
+                    hooked.before_commit(peer_put(&rig, Record::Task(rig.task(task).0)));
+                }
+                let answer = peer.read(task, &private);
+                assert_eq!(
+                    hooked.ran().before_commit,
+                    conflicts,
+                    "{run}: each peer put ran"
+                );
+                if conflicts == ATTEMPTS {
+                    assert_eq!(answer, Err(KernelError::Contended), "{run}");
+                    assert_eq!(facts(&rig, task), (false, false), "{run}");
+                    assert_eq!(hooked.records().commits(), 0, "{run}");
+                } else {
+                    assert_eq!(answer, Ok(rig.row(&private).into_record()), "{run}");
+                    assert_eq!(facts(&rig, task), (false, true), "{run}");
+                    assert_eq!(hooked.records().commits(), 1, "{run}");
+                }
+            }
+
             observer.advance(LEASE_TERM_MS + 1 + stream.between(0, 50));
             let answers = every_verb(&rig, claimed, &mut |verb| {
                 assert_eq!(facts(&rig, claimed), (true, true), "{run}: before {verb}");
@@ -446,7 +481,16 @@ mod acceptance {
                 taken > first.token,
                 "{run}: the sweep's claim took the lease over"
             );
-            assert!(answers[0].1.starts_with("Ok("), "{run}: {answers:?}");
+            let deferred = vec![
+                ("dispatch", PUBLISH),
+                ("dispatch", PUBLISH),
+                ("dispatch", PUBLISH),
+                ("record_receipt", KernelError::IllegalTransition),
+                ("propose_change", OVERSIGHT),
+                ("run_tool", KernelError::NotBuilt),
+                ("ask_person", KernelError::NotBuilt),
+            ];
+            assert_eq!(refusals(&answers), deferred, "{run}: {answers:?}");
             assert_eq!(facts(&rig, claimed), (true, true), "{run}: after the sweep");
             assert_eq!(rig.task(claimed).0.state, TaskState::Cancelled, "{run}");
         }
@@ -460,25 +504,45 @@ mod acceptance {
             let observer = rig.observer();
             let root = CompartmentId::of(rig.scope);
             let mint = || ScopeId::mint(rig.at(), rig.draw()).unwrap();
-            let (shared, foreign, sibling) = (mint(), mint(), mint());
-            let (shared, foreign) = (CompartmentId::of(shared), CompartmentId::of(foreign));
+            let (shared_scope, elsewhere, sibling) = (mint(), mint(), mint());
+            let (shared, foreign) = (
+                CompartmentId::of(shared_scope),
+                CompartmentId::of(elsewhere),
+            );
             let project = put_scope(&rig, Some(rig.scope), &[root, shared, foreign]);
             let home = CompartmentId::of(project);
             widen_root(&rig, &[home, shared, foreign]);
-            let mut quiet = || QUIET[stream.index(QUIET.len())];
+            rig.put(Record::Scope(scope_reading(&rig, elsewhere, None, &[])));
+            let mut draw_kind = || QUIET[stream.index(QUIET.len())];
+            let foreign_event = put_event(&rig, elsewhere, foreign, None);
+            let other_task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+            let home_event = put_event(&rig, project, home, Some(other_task));
             let rows = [
                 (
                     "the root's compartment",
-                    put_quiet(&rig, quiet(), rig.scope, root),
+                    put_quiet(&rig, draw_kind(), rig.scope, root),
+                    (false, true),
                 ),
                 (
                     "a shared compartment",
-                    put_quiet(&rig, quiet(), project, shared),
+                    put_quiet(&rig, draw_kind(), project, shared),
+                    (false, true),
                 ),
-                ("a note over a foreign row", {
-                    let cited = put_quiet(&rig, quiet(), sibling, foreign);
-                    put_note(&rig, project, home, vec![cited])
-                }),
+                (
+                    "a note over a foreign row",
+                    {
+                        let cited = put_quiet(&rig, draw_kind(), sibling, foreign);
+                        put_note(&rig, project, home, vec![cited])
+                    },
+                    (false, true),
+                ),
+                ("a foreign scope row", Key::Scope(elsewhere), (false, true)),
+                ("a foreign event", Key::Event(foreign_event), (true, true)),
+                (
+                    "a handled home event bound to another task",
+                    Key::Event(home_event),
+                    (true, false),
+                ),
             ];
             rig.put(Record::Scope(scope_reading(
                 &rig,
@@ -486,11 +550,11 @@ mod acceptance {
                 Some(rig.scope),
                 &[shared],
             )));
-            let _ = put_quiet(&rig, quiet(), sibling, shared);
-            let mut order = [0, 1, 2];
+            let _ = put_quiet(&rig, draw_kind(), sibling, shared);
+            let mut order: Vec<usize> = (0..rows.len()).collect();
             stream.shuffle(&mut order);
             for at in order {
-                let (what, private) = &rows[at];
+                let (what, private, owed) = &rows[at];
                 let task = put_task(&rig, project, home);
                 let own = put_quiet(&rig, QUIET[stream.index(QUIET.len())], project, home);
                 let (before, commits) = (snapshot(observer), store.records().commits());
@@ -504,13 +568,45 @@ mod acceptance {
                 assert_eq!(facts(&rig, task), (false, false), "{run}");
                 let served = rig.kernel.read(task, private);
                 assert_eq!(served, Ok(rig.row(private).into_record()), "{run}: {what}");
-                assert_eq!(facts(&rig, task), (false, true), "{run}: {what} is private");
+                assert_eq!(facts(&rig, task), *owed, "{run}: the facts {what} owes");
                 assert_eq!(
                     store.records().commits(),
                     commits + 1,
                     "{run}: one fact commit"
                 );
             }
+
+            let task = put_task(&rig, project, home);
+            let mut claim = rig.row(&Key::Claim(put_claim(
+                &rig,
+                project,
+                home,
+                false,
+                ClaimState::Claimed,
+            )));
+            if let Record::Claim(mut held) = claim.clone().into_record() {
+                held.subject = put_subject(&rig, elsewhere, foreign);
+                rig.put(Record::Claim(held));
+                claim = rig.row(&claim.record().key());
+            }
+            let mut note = rig.row(&put_note(&rig, project, home, vec![]));
+            if let Record::Note(mut held) = note.clone().into_record() {
+                held.subjects = vec![put_subject(&rig, elsewhere, foreign)];
+                rig.put(Record::Note(held));
+                note = rig.row(&note.record().key());
+            }
+            for row in [claim, note] {
+                let (before, commits) = (snapshot(observer), store.records().commits());
+                let key = row.record().key();
+                assert_eq!(rig.kernel.read(task, &key), Ok(row.into_record()), "{run}");
+                assert_eq!(
+                    snapshot(observer),
+                    before,
+                    "{run}: {key:?} names a foreign subject"
+                );
+                assert_eq!(store.records().commits(), commits, "{run}");
+            }
+            assert_eq!(facts(&rig, task), (false, false), "{run}");
         }
 
         #[test]
@@ -523,7 +619,7 @@ mod acceptance {
             let home = CompartmentId::of(rig.scope);
             let private = private_row(&rig, &mut stream);
             let body = format!("release notes {}", stream.draw()).into_bytes();
-            let mut held_first = stream.chance();
+            let mut held = stream.chance();
             for _ in 0..2 {
                 let lease = rig.leased_task(&format!("goal-{}", rig.draw()));
                 let task = lease.task;
@@ -538,10 +634,14 @@ mod acceptance {
                     (true, false),
                     "{run}: just before the call"
                 );
-                if held_first {
+                if held {
                     let hand = Handoff::new();
-                    let (reader, key, watch) =
-                        (rig.other_worker(), private.clone(), rig.worker_store());
+                    let reader = kernel_of(
+                        &rig,
+                        NoScan::over(rig.worker_store()),
+                        rig.destination.clone(),
+                    );
+                    let (key, watch) = (private.clone(), rig.worker_store());
                     let (flag, handed) = (fired.clone(), hand.clone());
                     hooked.before_commit(move || {
                         assert!(reader.read(task, &key).is_ok());
@@ -578,7 +678,7 @@ mod acceptance {
                     let sends = rig.ports.destination().sends(&tracker());
                     assert_eq!(sends.iter().filter(|&&sent| sent == id).count(), 1, "{run}");
                 }
-                held_first = !held_first;
+                held = !held;
             }
         }
 
@@ -626,11 +726,11 @@ mod acceptance {
                 assert_refused(observer, caller, scripted, PUBLISH, call);
             }
             root_publishes(&rig, true);
-            let mut order = [0, 1, 2, 3];
+            let mut order = ["blocked", "held", "resting", "sent"];
             stream.shuffle(&mut order);
             for step in order {
                 match step {
-                    0 => {
+                    "blocked" => {
                         let lifted = rig.kernel.dispatch(&clean, clean_id);
                         assert_eq!(
                             lifted,
@@ -638,24 +738,25 @@ mod acceptance {
                             "{run}: the block lifts"
                         );
                     }
-                    1 => {
+                    "held" => {
                         let call = || rig.kernel.dispatch(&held, held_id);
                         assert_refused(observer, caller, scripted, PUBLISH, call);
                         let state = rig.operation(held_id).state;
                         assert_eq!(state, OperationState::Intended, "{run}: the hold stands");
                     }
-                    2 => {
+                    "resting" => {
                         let call = || rig.kernel.dispatch(&resting, resting_id);
                         assert_refused(observer, caller, scripted, PUBLISH, call);
                         let state = rig.operation(resting_id).state;
                         assert_eq!(state, OperationState::Dispatched, "{run}");
                     }
-                    _ => {
+                    "sent" => {
                         let log = scripted.log();
                         let answer = rig.kernel.dispatch(&sent, sent_id);
                         assert_eq!(answer, Ok(OperationState::Confirmed), "{run}");
                         assert_eq!(scripted.log(), log, "{run}: a confirmed send calls nothing");
                     }
+                    other => unreachable!("{other}"),
                 }
             }
             let calls = scripted.calls();
@@ -670,18 +771,35 @@ mod acceptance {
                 1,
                 "{run}: the one unreached send, and no lookup"
             );
-            let again = rig
+            let again = expected_id(home, held.task, "held-again");
+            let requested = rig
                 .kernel
                 .request_effect(&held, comment("held-again", &body));
             assert_eq!(
-                again,
-                Ok(expected_id(home, held.task, "held-again")),
-                "{run}"
+                requested,
+                Ok(again),
+                "{run}: the held task's request stays admitted"
             );
             assert_eq!(
-                rig.operation(expected_id(home, held.task, "held-again"))
-                    .state,
-                OperationState::Intended
+                rig.operation(again).state,
+                OperationState::Intended,
+                "{run}"
+            );
+            let looked = scripted.calls().len();
+            let reconciled = rig.kernel.reconcile(resting_id);
+            assert_eq!(reconciled, Ok(OperationState::Dispatched), "{run}");
+            let lookup = scripted.calls()[looked..].to_vec();
+            assert_eq!(
+                lookup,
+                vec![("lookup", resting_id, vec![])],
+                "{run}: reconcile looks up"
+            );
+            let receipt = Receipt::new(&format!("receipt-{}", stream.draw())).unwrap();
+            let confirmed = rig.kernel.record_receipt(resting_id, receipt);
+            assert_eq!(
+                confirmed,
+                Ok(OperationState::Confirmed),
+                "{run}: a receipt confirms it"
             );
         }
 
@@ -698,8 +816,10 @@ mod acceptance {
             let lease = rig.leased_task(&format!("goal-{}", rig.draw()));
             let task = lease.task;
             let mail = tod_core::records::DestinationId::new("mail").unwrap();
-            let outside = EffectRequest::new(EffectKind::new("mail").unwrap(), mail, b"x".to_vec());
-            let mailed = kernel.request_effect(&lease, outside).unwrap();
+            let kind = EffectKind::new("mail").unwrap();
+            let mailed = OperationId::derive(home, task, Serves::Goal, &kind, &mail);
+            let outside = EffectRequest::new(kind, mail.clone(), b"x".to_vec());
+            assert_eq!(kernel.request_effect(&lease, outside), Ok(mailed), "{run}");
             let served = put_quiet(&rig, Quiet::Subject, rig.scope, home);
             let unseen = ScopeId::mint(rig.at(), rig.draw()).unwrap();
             let denied = put_quiet(&rig, Quiet::Subject, unseen, CompartmentId::of(unseen));
@@ -710,17 +830,24 @@ mod acceptance {
                     kernel.read(task, &denied),
                 )
             };
+            assert_eq!(
+                facts(&rig, task),
+                (true, false),
+                "{run}: the proposer holds one fact"
+            );
+            let call = || kernel.dispatch(&lease, mailed);
+            assert_refused(observer, caller, scripted, PUBLISH, call);
+            let call = || kernel.read(task, &denied);
+            assert_refused(observer, caller, scripted, READ, call);
             let before = answers(kernel, &lease);
-            assert_eq!(before.0, Err(PUBLISH), "{run}");
-            assert_eq!(before.2, Err(READ), "{run}");
 
             let correlation = rig.correlation();
             let registered = kernel.register_wait(&lease, wait_on(correlation, START + 50));
             assert_eq!(registered, Ok(WaitState::Open), "{run}");
             let event = rig.take_in(arrival(&format!("other-{}", rig.draw())));
-            let operation = kernel
-                .request_effect(&lease, comment("note", b"y"))
-                .unwrap();
+            let operation = expected_id(home, task, "note");
+            let requested = kernel.request_effect(&lease, comment("note", b"y"));
+            assert_eq!(requested, Ok(operation), "{run}");
             let note = put_note(&rig, rig.scope, home, vec![served.clone()]);
             let claim = put_claim(&rig, rig.scope, home, stream.chance(), ClaimState::Claimed);
             let mut targets = vec![
@@ -760,6 +887,15 @@ mod acceptance {
                 answers(kernel, &lease),
                 before,
                 "{run}: the proposer answers as before"
+            );
+            let mut root = scope_reading(&rig, rig.scope, None, &[home]);
+            root.authority = root.authority.with_publish(mail);
+            rig.put(Record::Scope(root));
+            let granted = kernel.dispatch(&lease, mailed);
+            assert_eq!(
+                granted,
+                Ok(OperationState::Confirmed),
+                "{run}: the owner's grant lifts the block"
             );
 
             let proposal = || ChangeRequest::new(Key::Scope(rig.scope), b"widen".to_vec());
@@ -832,37 +968,32 @@ mod acceptance {
                 "{run}: every commit recorded"
             );
             let count = |verb: &str| commits.iter().filter(|(by, _)| *by == verb).count();
-            for (verb, answer) in &answers {
-                let want = match *verb {
-                    "propose_change" => Some(format!("{:?}", Err::<(), _>(OVERSIGHT))),
-                    "run_tool" | "ask_person" => {
-                        Some(format!("{:?}", Err::<(), _>(KernelError::NotBuilt)))
-                    }
-                    _ => None,
-                };
-                match want {
-                    Some(refusal) => {
-                        assert_eq!(answer, &refusal, "{run}: {verb}");
-                        assert_eq!(count(verb), 0, "{run}: {verb} commits nothing");
-                    }
-                    None if *verb == "dispatch" => {}
-                    None => assert!(answer.starts_with("Ok("), "{run}: {verb} {answer}"),
-                }
+            let refused = vec![
+                ("dispatch", KernelError::Unavailable),
+                ("propose_change", OVERSIGHT),
+                ("run_tool", KernelError::NotBuilt),
+                ("ask_person", KernelError::NotBuilt),
+            ];
+            assert_eq!(refusals(&answers), refused, "{run}: {answers:?}");
+            for verb in ["propose_change", "run_tool", "ask_person"] {
+                assert_eq!(count(verb), 0, "{run}: {verb} commits nothing");
             }
-            let dispatched: Vec<&String> = answers
+            let dispatched: Vec<_> = answers
                 .iter()
                 .filter(|(verb, _)| *verb == "dispatch")
-                .map(|(_, answer)| answer)
+                .map(|(_, answer)| answer.clone())
                 .collect();
-            let sent = [
-                format!("{:?}", Ok::<_, KernelError>(OperationState::Confirmed)),
-                format!("{:?}", Err::<OperationState, _>(KernelError::Unavailable)),
-                format!("{:?}", Ok::<_, KernelError>(OperationState::Unknown)),
+            let sent = ["Confirmed", "Unknown"].map(|state| Ok(state.to_owned()));
+            let sent = vec![
+                sent[0].clone(),
+                Err(KernelError::Unavailable),
+                sent[1].clone(),
             ];
+            assert_eq!(dispatched, sent, "{run}: the placed faults fired");
             assert_eq!(
-                dispatched,
-                sent.iter().collect::<Vec<_>>(),
-                "{run}: {answers:?}"
+                rig.destination.faults_ran(),
+                1,
+                "{run}: the unreached send ran"
             );
             let writing = [
                 "claim",
@@ -1005,7 +1136,7 @@ mod acceptance {
                 (stored.correlation_id, stored.compartment),
                 (Some(wanted), foreign)
             );
-            let quiet = |what: &str| {
+            let refused_quietly = |what: &str| {
                 let (before, commits) = (snapshot(observer), caller.commits());
                 assert_eq!(rig.kernel.bind(stray), Ok(None), "{run}: bind {what}");
                 assert_eq!(
@@ -1019,11 +1150,34 @@ mod acceptance {
                 };
                 assert_refused(observer, caller, scripted, KernelError::NotCorrelated, call);
             };
-            quiet("against an open wait");
+            refused_quietly("against an open wait");
             let settled = rig.kernel.settle_wait(wanted, Settlement::Completion(home));
             assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
             assert_eq!(rig.wait(wanted).state, WaitState::Completed, "{run}");
-            quiet("against a settled wait");
+            refused_quietly("against a settled wait");
+            let absent = EventId::mint(rig.at(), rig.draw()).unwrap();
+            let uncorrelated = take(&rig.source, rig.correlation());
+            let mut bound = rig.event(put_event(
+                &rig,
+                rig.scope,
+                rig.event(home).compartment,
+                None,
+            ));
+            bound.correlation_id = Some(wanted);
+            bound.task = Some(TaskId::mint(rig.at(), rig.draw()).unwrap());
+            rig.put(Record::Event(bound.clone()));
+            let judged = [
+                (absent, KernelError::NotFound(Key::Event(absent))),
+                (uncorrelated, KernelError::NotCorrelated),
+                (bound.id, KernelError::WrongTask),
+            ];
+            for (event, refusal) in judged {
+                let call = || {
+                    rig.kernel
+                        .settle_wait(wanted, Settlement::Completion(event))
+                };
+                assert_refused(observer, caller, scripted, refusal, call);
+            }
 
             let registered = rig.correlation();
             let early = take(&mirror, registered);
