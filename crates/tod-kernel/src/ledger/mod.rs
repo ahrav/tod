@@ -182,8 +182,14 @@ impl Kernel {
         let first = match operation.state {
             OperationState::Intended => true,
             OperationState::Dispatched => false,
-            OperationState::Unknown => return Err(KernelError::OutcomeUnknown),
-            OperationState::Confirmed | OperationState::Failed => {
+            OperationState::Unknown | OperationState::Confirmed | OperationState::Failed => {
+                // A state-only answer stands only where the task held its version across both reads.
+                if !self.unchanged(&[(Key::Task(lease.task), Some(task_version))])? {
+                    return Ok(Plan::Retry);
+                }
+                if operation.state == OperationState::Unknown {
+                    return Err(KernelError::OutcomeUnknown);
+                }
                 return Ok(Plan::Done(Mark::Settled(operation.state)));
             }
         };
