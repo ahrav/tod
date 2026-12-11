@@ -1439,8 +1439,9 @@ mod acceptance {
                     "a refused create leaves the directory as it was"
                 );
                 // The seed runs use the usual umask, 022, under which the new directory holds group and commentlint: allow(JUDGE)
-                // other bits that `create` narrows to 0700. Under a umask that takes those bits the commentlint: allow(JUDGE)
-                // directory starts at 0700, and the case then shows no narrowing (the second delta round's C7). commentlint: allow(JUDGE)
+                // other bits that `create` narrows to 0700. The assertion below checks that the directory commentlint: allow(JUDGE)
+                // holds at least one group or other bit before `create`, so a umask that takes them all fails commentlint: allow(JUDGE)
+                // the case where it would show no narrowing (the second delta round's C7). commentlint: allow(JUDGE)
                 let given = made_store(&dir, dir.join("given"), &[]);
                 DirBuilder::new()
                     .mode(0o755)
@@ -1450,6 +1451,11 @@ mod acceptance {
                 assert!(
                     given_dir.is_dir() && given_dir.mode() & 0o700 == 0o700,
                     "the process's umask keeps the owner's bits of the new directory"
+                );
+                assert_ne!(
+                    given_dir.mode() & 0o077,
+                    0,
+                    "the new directory holds a group or other bit for create to narrow"
                 );
                 drop(FsBlobStore::create(&given, Durability::NoSync).expect("create in it"));
                 dir.made_dir(&given);
