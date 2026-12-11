@@ -714,14 +714,22 @@ mod acceptance {
                     panic!("two reads first: {calls:?}");
                 };
                 assert_eq!(first, second, "{calls:?}");
+                let mut committed = Vec::with_capacity(raced.len());
                 for key in &raced {
                     let events = world.deliveries(&ci, key);
                     assert_eq!(events.len(), 1, "one event under {key}: {events:?}");
+                    committed.push(events[0].id);
                 }
-                let named = ours.stored.len() + theirs.stored.len();
-                assert_eq!(named, raced.len(), "{ours:?} and {theirs:?}");
                 assert_eq!(world.events().len(), distinct + 3 + raced.len());
                 settled(&ours, *ends.last().unwrap());
+                let mut named = ours.stored;
+                named.extend(theirs.stored);
+                named.sort_unstable();
+                committed.sort_unstable();
+                assert_eq!(
+                    named, committed,
+                    "the outcomes name each committed event once"
+                );
             });
         }
 
@@ -945,9 +953,13 @@ mod acceptance {
                     world.kernel.intake(&sources[1], COMMIT).unwrap();
                     world.intake.fail_next_read(&sources[1], errors[1].clone());
                     world.kernel.intake(&sources[0], COMMIT).unwrap();
+                    world.intake.fail_next_read(&sources[0], errors[0].clone());
                     let failures = [0, 1].map(|nth| {
                         world.advance(gaps[nth]);
-                        world.fail(&sources[nth], &errors[nth]);
+                        assert_eq!(
+                            world.kernel.intake(&sources[nth], 2 * COMMIT),
+                            Err(KernelError::SourceUnreadable)
+                        );
                         Some(IntakeFailure::new(world.now(), errors[nth].clone()))
                     });
                     // The second kind is the first moved by 1 or 2 of the three, so the two kinds differ.
