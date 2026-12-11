@@ -1540,10 +1540,10 @@ fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
     dir.finish();
 }
 
-/// A small length bound, so that a case fills a compartment to the page cap: 256 KiB less 512 bytes, the shape
-/// of the production bound.
+/// `SMALL` scales down the production bound so the test can fill a compartment to its page cap.
 const SMALL: crate::file::Bound = crate::file::Bound {
     longest: (256 << 10) - 512,
+    most: 256,
 };
 
 /// `bounded` opens the store at `root` with the small bound.
@@ -1922,25 +1922,55 @@ fn a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits() {
     dir.finish();
 }
 
-/// A compartment's file of 512-byte pages at the length bound, 2^41 - 512 bytes, opens through a lazy open
-/// and through `adopt`, and each reads the stored payload. A plain connection builds the file with one row
-/// and the file is then extended, sparse, to the bound, so the engine counts 0xFFFFFFFF pages and raises the
-/// connection's own limit to that count. The engine clamps an assignment of `max_page_count` to 0xFFFFFFFE,
-/// so a cap of the bound's 0xFFFFFFFF pages read back under the cap asked and refused the file as
-/// `Unsupported`; the cap asked is clamped to 0xFFFFFFFE, and the engine answers it. A later read raises the
-/// connection's limit to the file's count again.
+/// For each bound, the test checks the page cap and the longest file both limbs admit at page sizes of 512,
+/// 1,024, 4,096 and 65,536 bytes. The byte limb binds from 1,024-byte pages on, and the page limb binds at
+/// 512-byte pages: at 2^31 pages, one tebibyte, for the production bound. The cap is `most - 1` pages where
+/// the page limb binds, the same cap the byte limb gives at 1,024-byte pages. Every cap falls below the
+/// engine's last page number, 0xFFFFFFFF.
 #[test]
-fn a_file_of_512_byte_pages_at_the_bound_opens() {
-    use crate::file::{APPLICATION_ID, BOUND, LAYOUT};
-    assert_eq!(BOUND.pages(512), 0xFFFF_FFFE, "the cap the engine takes");
-    assert_eq!(BOUND.pages(1024), 0x7FFF_FFFF);
+fn both_limbs_of_the_bound_at_four_page_sizes() {
+    use crate::file::BOUND;
+    let cases = [
+        (BOUND, 512, 2_147_483_647, 1_099_511_627_776),
+        (BOUND, 1024, 2_147_483_647, 2_199_023_255_040),
+        (BOUND, 4096, 536_870_911, 2_199_023_255_040),
+        (BOUND, 65_536, 33_554_431, 2_199_023_255_040),
+        (SMALL, 512, 255, 131_072),
+        (SMALL, 1024, 255, 261_632),
+        (SMALL, 4096, 63, 261_632),
+        (SMALL, 65_536, 3, 261_632),
+    ];
+    assert_eq!((BOUND.longest, BOUND.most), ((1 << 41) - 512, 1 << 31));
+    assert_eq!((SMALL.longest, SMALL.most), ((1 << 18) - 512, 1 << 8));
+    for (bound, page, cap, longest) in cases {
+        assert_eq!(bound.pages(page), cap, "{bound:?} at {page}");
+        let admitted = |len| bound.length(len).and(bound.holds(len, page));
+        assert_eq!(admitted(longest), Ok(()), "{bound:?} at {page}");
+        assert_eq!(
+            admitted(longest + 1),
+            Err(OpenError::Length { found: longest + 1 }),
+            "{bound:?} at {page}"
+        );
+    }
+}
+
+/// The compartment opens with 256 pages of 512 bytes each, the page limb of `SMALL`. Puts succeed until one
+/// needs page 257. A plain connection builds the file with one row, and the case then extends the file to
+/// 131,072 bytes, so the engine counts 256 pages, which both limbs pass, and at a read raises the
+/// connection's own limit to that count, past the cap of 255 pages. The put that needs page 257 fails before
+/// commit with a file-full error. A new handle reads every earlier payload.
+#[test]
+fn a_file_at_the_page_limb_refuses_the_next_allocating_put() {
+    use crate::ErrorClass;
+    use crate::file::{APPLICATION_ID, LAYOUT};
+    const LIMB: i64 = 256;
     let home = compartment(46);
-    let dir = fresh("page-512-bound");
+    let dir = fresh("page-limb");
     let root = dir.join("root");
     made_store(&dir, &root, &[home]);
     drop(created(&dir, &root, Durability::Full));
     let path = root.join(crate::hex(home) + ".db");
-    let bytes = b"at the bound".to_vec();
+    let first = b"before the limb".to_vec();
     let plain = rusqlite::Connection::open(&path).expect("create the file");
     plain
         .execute_batch("PRAGMA page_size = 512")
@@ -1959,32 +1989,57 @@ fn a_file_of_512_byte_pages_at_the_bound_opens() {
     plain
         .execute(
             "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
-            rusqlite::params![&ContentHash::of(&bytes).as_bytes()[..], &bytes[..]],
+            rusqlite::params![&ContentHash::of(&first).as_bytes()[..], &first[..]],
         )
         .expect("store a payload");
     plain.close().expect("close the plain connection");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set the file's mode");
+    let limb = u64::try_from(LIMB * 512).expect("a length is positive");
     fs::OpenOptions::new()
         .write(true)
         .open(&path)
-        .and_then(|file| file.set_len(BOUND.longest))
-        .expect("extend the file to the bound");
-    for adopt in [false, true] {
-        let store = open(&root);
-        if adopt {
-            store
-                .adopt(home, open_file(&path).expect("open the file"))
-                .expect("adopt the file at the bound");
+        .and_then(|file| file.set_len(limb))
+        .expect("extend the file to the page limb");
+    let store = bounded(&root);
+    let mut acknowledged = vec![first];
+    let refused = loop {
+        assert!(acknowledged.len() < 1024, "a put meets the limb");
+        let payload = numbered(acknowledged.len(), 400);
+        match store.put(home, &payload) {
+            Ok(hash) => {
+                assert_eq!(hash, ContentHash::of(&payload));
+                acknowledged.push(payload);
+            }
+            Err(error) => break (payload, error),
         }
+    };
+    let (payload, refused) = refused;
+    assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+    assert!(
+        refused
+            .detail()
+            .contains("write the payload failed: full error"),
+        "{refused}"
+    );
+    let fault = store.fault().expect("a full file quarantines the handle");
+    assert_eq!(fault.class, ErrorClass::Full, "{fault}");
+    assert_eq!(
+        pragma(&store, home, "page_count"),
+        LIMB,
+        "the puts fill the file to the page limb and no further"
+    );
+    drop(store);
+    let reader = bounded(&root);
+    for bytes in &acknowledged {
         assert_eq!(
-            store.get(home, &ContentHash::of(&bytes)),
+            reader.get(home, &ContentHash::of(bytes)),
             Ok(Some(bytes.clone())),
-            "adopt: {adopt}"
+            "an acknowledged payload"
         );
-        assert_eq!(pragma(&store, home, "page_size"), 512);
-        drop(store);
-        let len = fs::metadata(&path).expect("read the file's length").len();
-        assert_eq!(len, BOUND.longest, "a read leaves the file at the bound");
     }
+    assert_eq!(reader.get(home, &ContentHash::of(&payload)), Ok(None));
+    drop(reader);
+    let len = fs::metadata(&path).expect("read the file's length").len();
+    assert_eq!(len, limb, "the file stands at the page limb");
     dir.finish();
 }

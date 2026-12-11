@@ -116,10 +116,10 @@ impl FsBlobStore {
     /// for a compartment's file of 0 or 1 bytes and `Length` for one longer than 2^41 - 512 bytes, by its commentlint: allow(JUDGE)
     /// metadata, before the first statement that loads the schema, since that load deletes the log beside a commentlint: allow(JUDGE)
     /// file the engine reads as empty; `Unsupported` for a setting commentlint: allow(JUDGE)
-    /// whose read-back value differs from the value set, a read-only or `query_only` connection, an commentlint: allow(JUDGE)
-    /// attached database, a locking mode other than normal, an object in the `temp` schema, and a check commentlint: allow(JUDGE)
-    /// transaction that does not start or does not end; then the file checks, `ApplicationId` through commentlint: allow(JUDGE)
-    /// `Meta`; then a page cap the engine answers below the cap set or with no row, as an authorizer that commentlint: allow(JUDGE)
+    /// whose read-back value differs from the value set, a read-only or `query_only` connection, an
+    /// exclusive locking mode, an object in the `temp` schema, and a check transaction that does not start or
+    /// does not end; then the file checks, `ApplicationId` through `Meta`; then `Length` for a file past 2^31
+    /// pages; then a page cap the engine answers below the cap set or with no row, as an authorizer that
     /// ignores the assignment of `max_page_count` makes it answer. The file-name read loads no commentlint: allow(JUDGE)
     /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on commentlint: allow(JUDGE)
     /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise. commentlint: allow(JUDGE)
@@ -304,6 +304,12 @@ impl FsBlobStore {
             return Err(OpenError::unsupported("end the checks"));
         }
         let page: i64 = scalar(connection, "PRAGMA main.page_size", CAP)?;
+        self.bound.holds(
+            fs::symlink_metadata(self.path(compartment))
+                .map_err(OpenError::io(METADATA))?
+                .len(),
+            page,
+        )?;
         let own: i64 = scalar(connection, "PRAGMA main.max_page_count", CAP)?;
         let cap = self.bound.pages(page).min(own);
         let set: Option<i64> = connection
@@ -319,20 +325,21 @@ impl FsBlobStore {
     }
 }
 
-/// `Bound` holds the longest compartment's file the checks pass. A handle carries `BOUND`; a unit test gives
-/// a handle a smaller bound.
+/// `Bound` holds the largest compartment's file the checks pass, in two limbs: its length in bytes and its
+/// count of pages of its own page size. A handle carries `BOUND`; a unit test gives a handle a smaller pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bound {
-    /// The longest file the checks pass.
+    /// The longest file the checks pass, in bytes.
     pub(crate) longest: u64,
+    /// The most pages of the file's own page size that the checks pass, the length rounded up to a page.
+    pub(crate) most: u64,
 }
 
-/// The most pages an assignment of `max_page_count` sets: the engine clamps a larger value to this one.
-const ENGINE_PAGES: i64 = 0xFFFF_FFFE;
-
-/// 2^32 - 1 pages of 512 bytes, the smallest page the engine takes.
+/// 2^32 - 1 pages of 512 bytes, the smallest page the engine takes, and 2^31 pages of any page size, half
+/// the engine's 32-bit page numbers.
 pub(crate) const BOUND: Bound = Bound {
     longest: 512 * 0xFFFF_FFFF,
+    most: 1 << 31,
 };
 
 impl Bound {
@@ -350,10 +357,21 @@ impl Bound {
         Ok(())
     }
 
-    /// The page cap is the bound in whole pages of `page` bytes, at most `ENGINE_PAGES`. A store connection
-    /// rounds the file to no chunk, so a file of at most that many pages is at most `longest` bytes long.
+    /// `holds` rejects the file when `len` divided by `page`, rounded up so that a partial last page counts,
+    /// exceeds `most`.
+    pub(crate) fn holds(self, len: u64, page: i64) -> Result<(), OpenError> {
+        if len.div_ceil(page.max(512).unsigned_abs()) > self.most {
+            return Err(OpenError::Length { found: len });
+        }
+        Ok(())
+    }
+
+    /// The page cap is the smaller of `longest / page`, rounded down, and `most - 1`. At 1,024 bytes per page,
+    /// both terms give a cap of `BOUND.most - 1` pages. With the chunk size cleared, a store connection's file
+    /// is its pages alone, so a file at the cap passes both limbs.
     pub(crate) fn pages(self, page: i64) -> i64 {
-        (i64::try_from(self.longest).unwrap_or(i64::MAX) / page.max(512)).min(ENGINE_PAGES)
+        let pages = (self.longest / page.max(512).unsigned_abs()).min(self.most.saturating_sub(1));
+        i64::try_from(pages).unwrap_or(i64::MAX)
     }
 }
 

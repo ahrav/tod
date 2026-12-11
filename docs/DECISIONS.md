@@ -2164,12 +2164,14 @@ the count rounds up, so a length from 2^41 - 511 bytes on wraps at 512-byte page
 the store's own connections stop under that bound, so no acknowledged put through a connection the store
 opened or adopted carries a file past what a later open accepts (the fifth delta round's C8, corrected by the
 sixth and seventh delta rounds' C1 and C3 in "The cleared chunk size and the page cap hold the length
-bound"): ahead of the first check whose refusal gives the close checkpoint back, the lazy open and `adopt`
-clear the main file's chunk size and set `mmap_size` to 0 (the eighth delta round's C5); after the checks they
-read the file's page size and the connection's own `max_page_count`, and set the engine's `max_page_count` to
-the page cap, the bound in whole pages of the file's page size and at most 0xFFFFFFFE (the eighth delta
-round's C3), 2^31 - 1 at 1,024-byte pages, or to the connection's own limit where that is lower, and read the
-engine's answer. A put that would grow the file past the cap fails at the upsert, ahead of its commit, with the
+bound"): the lazy open and `adopt` refuse an attached database before every other statement, and ahead of the
+first check whose refusal gives the close checkpoint back they clear the main file's chunk size and set
+`mmap_size` to 0 (the eighth delta round's C5); after the checks they read the file's page size, refuse as
+`Length` a file whose length, rounded up to whole pages of that size, counts more than 2^31 pages (the ninth
+delta round's C19), read the connection's own `max_page_count`, and set the engine's `max_page_count` to
+the page cap, the byte limb in whole pages of the file's page size or the page limb less one page, whichever
+is lower, 2^31 - 1 at 512-byte and at 1,024-byte pages, or to the connection's own limit where that is lower,
+and read the engine's answer. A put that would grow the file past the cap fails at the upsert, ahead of its commit, with the
 engine's full error, which is `Unavailable` of class full and quarantines the handle, as every engine error
 of the upsert does; a new handle opens the compartment and reads the earlier payloads. The cap is computed
 after the checks because the bound in pages depends on the file's page size, which a statement that loads
@@ -2252,21 +2254,62 @@ the file control alone. The case `a_refused_adopt_beside_a_peers_frames_keeps_th
 `query_only` refuses after a peer's put left frames in the log; on its parent the file of 4,096 bytes stood at
 65,536 and at 23,552 bytes after the refusal, and it now keeps its length and bytes.
 
-Admission then sets `max_page_count` once to the page cap, the bound in whole pages of the file's page size
-and at most 0xFFFFFFFE, 2^31 - 1 at 1,024-byte pages, or to an adopted connection's own limit where that is
-lower, and reads the engine's answer: an answer under the cap, or no row, which an authorizer that ignores the
-assignment gives, refuses the connection as `Unsupported` at the step "bound the file's pages" (the seventh
-delta round's C5). The engine clamps an assignment to 0xFFFFFFFE pages, and at 512-byte pages the bound is
-0xFFFFFFFF pages, the count the engine reads from a file at the bound and raises the connection's limit to; an
-unclamped cap read back one page under the cap asked and refused a valid file at the bound (the eighth delta
-round's C3). 0xFFFFFFFE pages of 512 bytes are 2^41 - 1,024 bytes, under the bound. The case
-`a_file_of_512_byte_pages_at_the_bound_opens` builds a file of 512-byte pages with one row through a plain
-connection, extends it, sparse, to 2^41 - 512 bytes, and reads the row through a lazy open and an `adopt`; on
-its parent both refused it as `Unsupported`. The engine answers the larger of the cap and the file's page
-count, and it raises a connection's limit to the file's page count at each read; no store connection now
-leaves a file past the cap for that raise to follow. The cap is set once at admission; where a peer grows and
-then shrinks the file, an adopted connection's own lower limit can stand raised to the store's cap, and the
-store's bound holds (the eighth delta round's C4, disputed).
+Admission then refuses as `Length`, after the checks, a file whose length, rounded up to whole pages of its
+page size, counts more than 2^31 pages: the bound's page limb, beside its byte limb of 2^41 - 512 bytes (the
+ninth delta round's C19, critical). It then sets `max_page_count` once to the page cap, the byte limb in whole
+pages of the file's page size or the page limb less one page, whichever is lower, or to an adopted
+connection's own limit where that is lower, and reads the engine's answer: an answer under the cap, or no row,
+which an authorizer that ignores the assignment gives, refuses the connection as `Unsupported` at the step
+"bound the file's pages" (the seventh delta round's C5). The cap is 2^31 - 1 pages at 512-byte and at
+1,024-byte pages, 2^29 - 1 at 4,096-byte pages and 2^25 - 1 at 65,536-byte pages. At the layout's 1,024-byte
+pages the byte limb binds as before; at 512-byte pages the page limb binds, at one tebibyte. The one page the
+page limb's cap keeps free is the one the byte limb's 512 bytes keep free at 1,024-byte pages. The page limb is
+checked after the checks because it needs the file's page size, which a statement that loads the schema reads,
+and it reads the file's length by its metadata a second time; the byte limb, checked by metadata before that
+load, already keeps the engine's count of the file's pages away from 0 at every page size.
+
+The page limb replaces the clamp of the cap to 0xFFFFFFFE of the eighth delta round's C3. The ninth delta
+round's C19 found that the byte limb alone left a loss open at that edge: a file of 512-byte pages at
+0xFFFFFFFF physical pages, which the byte limb admits, raised a connection's limit back to 0xFFFFFFFF at each
+read that found the log empty, a put could then allocate page 0xFFFFFFFF, and the engine's log iterator reads
+that page number as its end marker, so the checkpoint skipped the page and marked the log backfilled, and the
+last close deleted the log with an acknowledged payload in it. The three fixes before this one each closed one
+path at the same edge, a file of 512-byte pages at the engine's 32-bit page limits; the page limb takes the
+edge away. With the cap at most 2^31 - 1 pages, the clamp to 0xFFFFFFFE is dead code, and it is gone: the
+constant and its `min` in the cap, one code line.
+
+Why no path of a store connection can allocate a page past the page limb, read on the bundled engine 3.54.1.
+The pager refuses with `SQLITE_FULL` a page past its limit when it fetches a page beyond the file's image
+(`getPageNormal`). Three places raise that limit: an assignment of `max_page_count`, whose answer is the larger
+of the value asked and the image's last page (`OP_MaxPgcnt`); the playback of a hot rollback journal, to the
+page count the journal recorded, which a compartment's file never reaches, since the lazy open refuses a
+journal and a file in write-ahead mode keeps none; and `pagerPagecount` at the start of each read, to the page
+count of the log's last commit, or, where the log holds none, to the file's length rounded up to whole pages,
+its physical page count. The store assigns at most the cap. The file's physical page count was admitted under
+the page limb, and a store connection changes the file's length only at a checkpoint, which, with the chunk
+size cleared and the memory map off, truncates or extends the file to the log's committed page count. A store
+commit's page count is at most its connection's limit. So over the reads, commits and checkpoints of the
+store's connections, every limit, every committed page count and every physical page count stays at or under
+2^31 pages, and no store connection allocates a page past it; a connection that the store did not open or
+adopt keeps the file's length and the log's committed size within both limbs, the duty below. The reading
+shows no path the page limb leaves open and no test needs more, so the assignment of the cap inside each
+writing transaction, with its answer read, which the round's request named for such a path, is not added.
+
+The case `both_limbs_of_the_bound_at_four_page_sizes` gives the cap and the longest admitted file of both
+bounds at 512, 1,024, 4,096 and 65,536-byte pages as literal values; on its parent the cap at 512-byte pages
+read 0xFFFFFFFE. The case `a_file_at_the_page_limb_refuses_the_next_allocating_put` builds, under the unit
+tests' small pair of 256 KiB less 512 bytes and 256 pages, a file of 512-byte pages extended to 256 pages,
+whose reads raise the connection's limit to 256 past the cap of 255; the put that needs page 257 fails as a
+full file ahead of its commit, and a new handle reads every earlier payload. On its parent, with the byte limb
+alone, the puts filled the file to 510 pages. It replaces `a_file_of_512_byte_pages_at_the_bound_opens`, which
+needed a sparse file near 2 TiB and failed on a file system that holds no such file (the ninth delta round's
+C17).
+
+The cap is set once at admission, and the engine raises a connection's limit at a read to the file's page
+count, so an adopted connection's own lower limit can stand raised after `adopt` returns by two routes: a read
+after a peer grew the file's image and shrank it again, and a read that counts a padded tail past the image's
+last page. The store's bound holds, since both counts stand under the page limb (the eighth delta round's C4
+and the ninth delta round's C6, disputed).
 
 Measured under the unit tests' small bound with the chunk size cleared, over the crate's 66 cases: (a) with
 the cap at the bound in whole pages and no slack, every case that checks the length bound and the reads
@@ -2282,8 +2325,8 @@ needs the cleared chunk size is `a_second_chunked_connection_that_takes_no_page_
 `a_page_cap_the_engine_skips_is_refused` in `tests/adopt.rs`, red on its parent, where `adopt` installed the
 connection.
 
-The bound is `Bound` in `src/file.rs`, private to the crate: production uses 2^41 - 512 bytes, and the unit
-tests give a handle 256 KiB - 512 bytes. The tests set a real chunk size through `Connection::file_control`,
+The bound is `Bound` in `src/file.rs`, private to the crate: production uses 2^41 - 512 bytes and 2^31 pages,
+and the unit tests give a handle 256 KiB - 512 bytes and 256 pages. The tests set a real chunk size through `Connection::file_control`,
 so no test stands in for the engine's rounding. `a_file_filled_to_the_cap_through_a_chunked_connection_reopens`
 fills a compartment through an adopted connection with a chunk of 64 KiB until a put is refused, checkpoints,
 finds the file's length equal to its pages, and then a lazy open and an `adopt` each read every acknowledged
@@ -2295,14 +2338,14 @@ divided by 1,024 reads 255, and fills it to the cap (the seventh delta round's C
 
 A connection that the store did not open or adopt, another program's or a peer inside this process, that
 writes or checkpoints a compartment's file is outside the store's cap and chunk clear. Its owner keeps the
-file's length and its log's committed size, each rounded up to a whole page, at or under the bound; the
-crate's documentation and `adopt` state this duty (the seventh delta round's C4, widened to every such
+file's length and its log's committed size, each rounded up to a whole page, within both limbs of the bound;
+the crate's documentation and `adopt` state this duty (the seventh delta round's C4, widened to every such
 connection by the eighth delta round's C11). A store
 connection takes the file's size in whole pages from the log's last commit, or from the file's length rounded
 up to a page where the log is empty, commits that size at its next write and truncates the file to it at a
 checkpoint, so a file that such a connection leaves with a length or a committed size whose whole pages pass
 the bound would leave a store checkpoint past it. With the chunk size cleared a store checkpoint rounds only to a
-whole page, so the duty in whole pages is enough, and a file within it holds no more pages than the cap.
+whole page, so the duty in whole pages is enough, and a file within it holds no more pages than the page limb.
 
 Each return of `admit` and of `release` in `src/file.rs`, with the state of the connection there and what its
 close can do to the compartment's file. A close with its checkpoint held runs no checkpoint, so it copies no
