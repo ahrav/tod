@@ -3516,17 +3516,30 @@ under the lease stays valid, and the call returns the lease with the same task a
 refuses in this order: an absent task `NotFound`; a `Cancelled` task `TaskCancelled`, whatever the token; an
 unequal token `LeaseLost`, through the store's fence as every fenced verb has it; an equal token with no holder
 `NotLeased`; a state other than `Running` `IllegalTransition`; an expiry at or past the largest time
-`OutOfRange`. A refused renewal changes nothing. A renewal at an unchanged `now` still commits. The store's clock
-only rises, so a renewal never lowers an expiry, and it succeeds past the expiry while the token is current: the
-fence compares the token alone, and expiry by itself revokes nothing. A claim that commits between a renewal's
-reads and its commit raises the token, so the renewal's commit fails the store's fence, which the store judges
-before the put, and returns `LeaseLost`; a racing claim and renewal commit exactly one of the two. A renewal that
-raised the token, the alternative weighed, would make every call in flight under the lease fail.
+`OutOfRange`. A refused renewal changes nothing. A renewal at an unchanged `now` still commits. A renewal sets the
+expiry from a reading of the store's `now` taken after it read the task, and commits under that read's version;
+the store's port has every reading of `now` that starts after a commit applied return at least every reading the
+committing handle took before that commit, so a renewal never lowers an expiry that `claim` or `renew` wrote. The verb takes no maximum with the stored expiry, so a row that another
+writer stored with a later expiry gets the computed one. A renewal succeeds past the expiry while the token is
+current: the fence compares the token alone, and expiry by itself revokes nothing. A claim that commits between a
+renewal's reads and its commit raises the token, so the renewal's commit fails the store's fence, which the store
+judges before the put, and returns `LeaseLost`. Only one put against one task version commits: where the renewal
+commits first, another worker's claim retries, answers `LeaseHeld` while the renewed term is live and may be
+granted once it passes, and the holder's own claim is granted on its retry with a raised token. A cancel that
+commits between a renewal's reads and its commit also fails the renewal's fence; the renewal then reads the task
+once more and answers `TaskCancelled` where it reads `Cancelled`, so a cancel wins the answer as it wins the
+refusal order, and a failed reread keeps `LeaseLost`. A renewal moves the task's store version, so another verb
+under the same lease whose plan read the earlier version plans again from fresh reads; the token it holds stays
+valid. A run issues its verbs under one lease one at a time, and `renew` alone may overlap another call under that
+lease, as the specification's decision 4 has it; the host keeps that order, and the kernel does not enforce it. A
+renewal that raised the token, the alternative weighed, would make every call in flight under the lease fail.
 
 **The work queue is a hint.** `next_work(limit)` reads the store's `now` once and passes it to `records_due` for
 both lists, each read with no cursor and bounded by `limit` (1 to 64). `claimable` holds the ids of the tasks of
-`DueIndex::ClaimableFrom`, ascending by that time and then by id: a `Pending` task from its `created_at`, a
-`Running` task whose lease expired whatever its waits, and a `Waiting` task never. `due` holds the `Open` waits of
+`DueIndex::ClaimableFrom`, ascending by that time and then by id: a `Pending` or `Running` task with no stored
+expiry from its `created_at`, one with a stored expiry from one millisecond past it, so a task woken inside its
+last holder's term is listed once that term ends, a `Running` task whose lease expired whatever its waits, and a
+`Waiting` task never. `due` holds the `Open` waits of
 `DueIndex::OpenWaitDeadline`, ascending by deadline and then by correlation id, each with the settlement to offer
 first: `Settlement::Completion` of the pending event that the matching helper finds in one page of `PageLimit::MAX`
 of the correlation id's events, whatever `limit` the caller passed, else `Settlement::Timeout`. An eligible
@@ -3552,18 +3565,32 @@ second task write and its waits are swept again; a node read `Done` below the ro
 and the walk descends through it. A node's children are read after that node's cancel commit applied or after it
 was read `Cancelled` or `Done`, so a child that finishes between the walk's read and its cancel commit stays
 `Done` and the walk descends. A wait that a timeout or a completion settled before the sweep keeps its settlement,
-and no operation changes. Every commit is idempotent: an error keeps the commits made, and the caller repeats the
-call until it returns `Ok`, when every task of the subtree is `Cancelled` or `Done` and no wait of a cancelled task
-is `Open`. A `Done` root is refused with `IllegalTransition` as before. No verb can make a parent cycle, so the
-walk keeps no visited set; the verb that creates a child task brings one. The order among siblings is free. This
+and no operation changes. Every commit is idempotent: an error keeps the commits made, and a caller that met an
+interrupted walk (`Unavailable` or `Contended`) repeats the call until it returns `Ok`, when every task of the
+subtree is `Cancelled` or `Done` and no wait of a cancelled task is `Open`. An absent root (`NotFound`) and a
+`Done` root (`IllegalTransition`, as before) are refused before any commit, and a repeat answers them the same
+way. No verb can make a parent cycle, so the walk keeps no visited set; the verb that creates a child task brings
+one, and it creates the child under a check of a `Running` parent's version in the same commit, since the walk
+commits nothing at a node it reads `Cancelled` or `Done` and reads each node's children once. The order among
+siblings is free. This
 replaces, in "The reference kernel's verb bodies", the sentence that `cancel_task` commits the task and then its
 waits: it does so for each node of the tree.
 
 **A claim leaves the last fencing token to a cancel.** `claim` refuses with `OutOfRange` a grant whose raised token
 would be the largest value, so a cancel can always raise the token of a task it cancels. No kernel-created task
 reaches that ceiling; the refusal closes the case where a stored token stands one below it. This extends the
-leases bullet of "The reference kernel's verb bodies", which names a fencing token at its largest value among the
-causes of `OutOfRange`.
+paragraph on the variants `KernelError` gains in "The reference kernel's verb bodies", which lists a fencing token
+at its largest value among the causes of `OutOfRange`: a claim whose raised token would be the largest value is
+one more cause, and a cancel that finds the token already at the largest value keeps it. `IllegalTransition` also
+answers a renewal of a task that is not `Running`. The sentence of that entry's cancel bullet on a `Done` task
+now holds for the root alone: a `Done` descendant is passed through unchanged.
+
+**What earlier entries now read.** Counting `propose_change`, the verbs stand in seven directory modules, `queue/`
+among them, and `wake_context` stands in `tasks/wake.rs`, a file of `tasks/`. `next_work` and `wake_context` are
+host verbs; `renew` is a worker verb that takes the lease, so `dispatch` is no longer the only verb of the host's
+side of the table that names a lease. "Six asserted refusals and `NotBuilt`" gains `renew`'s `TaskCancelled`,
+checked before the fence, and `LeaseLost`, through the fence, and `wake_context`'s `Denied(Read)`. `LEASE_TERM_MS`
+bounds a renewal's term as it bounds a claim's.
 
 **The kernel forbids unsafe code.** `crates/tod-kernel/src/lib.rs` carries `#![forbid(unsafe_code)]`, as "The
 core forbids unsafe code" promised with the kernel's first code.

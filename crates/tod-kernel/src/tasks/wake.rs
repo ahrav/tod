@@ -32,24 +32,20 @@ impl Kernel {
         {
             return Err(DENIED);
         }
-        let goal_versions = chain.iter().map(|(scope, _)| scope.goal_version).collect();
-        let mut operations: Vec<Operation> = self
-            .records_holding::<Operation>(&IndexEntry::OperationTask(task.id))?
+        let goal_versions = chain
             .into_iter()
-            .map(|(operation, _)| operation)
+            .map(|(scope, _)| scope.goal_version)
             .collect();
-        operations.sort_by_key(|operation| (rank(operation.state), operation.id));
-        let mut waits: Vec<Wait> = self
-            .records_holding::<Wait>(&IndexEntry::WaitTask(task.id))?
-            .into_iter()
-            .map(|(wait, _)| wait)
-            .collect();
-        waits.sort_by_key(|wait| (wait.state != WaitState::Open, wait.correlation_id));
-        let pending_events = self
-            .records_holding::<Event>(&IndexEntry::PendingEventTask(task.id))?
-            .into_iter()
-            .map(|(event, _)| event.id)
-            .collect();
+        let mut operations: Vec<Operation> =
+            self.holding_as(&IndexEntry::OperationTask(task.id), |(row, _)| row)?;
+        operations.sort_unstable_by_key(|operation| (rank(operation.state), operation.id));
+        let mut waits: Vec<Wait> =
+            self.holding_as(&IndexEntry::WaitTask(task.id), |(row, _)| row)?;
+        waits.sort_unstable_by_key(|wait| (wait.state != WaitState::Open, wait.correlation_id));
+        let pending_events = self.holding_as(
+            &IndexEntry::PendingEventTask(task.id),
+            |(event, _): (Event, u64)| event.id,
+        )?;
         Ok(WakeContext::new(
             task,
             goal_versions,

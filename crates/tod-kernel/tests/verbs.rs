@@ -742,7 +742,9 @@ fn a_claim_leaves_the_last_fencing_token_to_a_cancel() {
         task.fencing_token = FencingToken::new(u64::MAX - 1 - claims).unwrap();
         rig.put(Record::Task(task));
         for _ in 0..claims {
-            assert!(rig.kernel.claim(id).is_ok(), "{run}");
+            let expiry = Timestamp::from_millis(created.as_millis() + LEASE_TERM_MS);
+            let granted = rig.kernel.claim(id).map(|lease| lease.expires_at);
+            assert_eq!(granted, Ok(expiry), "{run}");
         }
         let last = FencingToken::new(u64::MAX - 1).unwrap();
         assert_eq!(rig.task(id).0.fencing_token, last, "{run}");
@@ -760,6 +762,39 @@ fn a_claim_leaves_the_last_fencing_token_to_a_cancel() {
             (TaskState::Cancelled, u64::MAX),
             "{run}"
         );
+    }
+}
+
+#[test]
+fn a_renewal_refuses_an_absent_task_and_an_expiry_past_the_clock_range() {
+    let (rig, store) = Rig::over(NoScan::over);
+    let refused = |want: KernelError, lease: &Lease| {
+        let call = || rig.kernel.renew(lease);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            want,
+            call,
+        );
+    };
+    let absent = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let missing = Lease::new(absent, FencingToken::INITIAL, rig.at());
+    refused(KernelError::NotFound(Key::Task(absent)), &missing);
+    let running = rig.leased_task("running");
+    let parked = rig.leased_task("parked");
+    let wait = wait_on(rig.correlation(), START + 50);
+    let park = Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&parked, park), Ok(()));
+    let edge = u64::MAX - LEASE_TERM_MS - 1;
+    rig.observer().set(Timestamp::from_millis(edge));
+    let last = Timestamp::from_millis(u64::MAX - 1);
+    let renewed = rig.kernel.renew(&running).map(|lease| lease.expires_at);
+    assert_eq!(renewed, Ok(last), "the last expiry the clock can pass");
+    for at in [u64::MAX - LEASE_TERM_MS, u64::MAX - 1] {
+        rig.observer().set(Timestamp::from_millis(at));
+        refused(KernelError::OutOfRange, &running);
+        refused(KernelError::IllegalTransition, &parked);
     }
 }
 

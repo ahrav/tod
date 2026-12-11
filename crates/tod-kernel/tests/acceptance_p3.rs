@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::record_store::{
-    InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore, Versioned,
+    Expect, Guard, InMemoryRecordStore, PageLimit, Record, RecordKind, RecordStore, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -82,6 +82,10 @@ fn skewed(stream: &mut Stream) -> u64 {
     }
 }
 
+fn seeded(stream: &mut Stream) -> u128 {
+    u128::from(stream.draw()) | 1 << 64
+}
+
 fn fixture_task(rig: &Rig, scope: ScopeId, parent: Option<TaskId>) -> TaskId {
     let id = TaskId::mint(rig.at(), rig.draw()).unwrap();
     let compartment = CompartmentId::of(rig.scope);
@@ -123,11 +127,10 @@ fn task_rows(
     stream: &mut Stream,
 ) -> Rows {
     let label = format!("{:?}", lease.task);
-    let draw =
-        |stream: &mut Stream| CorrelationId::mint(rig.at(), u128::from(stream.draw())).unwrap();
+    let draw = |stream: &mut Stream| CorrelationId::mint(rig.at(), seeded(stream)).unwrap();
     let mut ids = [(); 4].map(|()| draw(stream));
     ids.sort();
-    let [completed, timed, low, high] = ids;
+    let [timed, low, completed, high] = ids;
     let far = store_now(rig) + 100 * LEASE_TERM_MS;
     let early = rig.take_in(arrival(&format!("{label}-early")).with_correlation_id(completed));
     let registered = worker.kernel.register_wait(lease, wait_on(completed, far));
@@ -356,13 +359,21 @@ fn tree_of(seed: u64) -> Tree {
         holder.kernel.register_wait(&lease, wait_on(theirs, far)),
         Ok(WaitState::Open)
     );
-    let effect = EffectRequest::new(EffectKind::new("theirs").unwrap(), tracker(), vec![]);
-    let intent = holder.kernel.request_effect(&lease, effect).unwrap();
+    let kind = EffectKind::new("theirs").unwrap();
+    let intent = OperationId::derive(compartment, other, Serves::Goal, &kind, &tracker());
+    let effect = EffectRequest::new(kind, tracker(), vec![]);
+    assert_eq!(holder.kernel.request_effect(&lease, effect), Ok(intent));
+    assert_eq!(
+        rig.operation(intent).task,
+        other,
+        "the bystander's operation"
+    );
     let bystanders = vec![
         Key::Task(other),
         Key::Task(other_child),
         Key::Wait(theirs),
         Key::Operation(intent),
+        Key::Wait(settled),
     ];
     let rows = nodes.iter().map(|&(id, _)| rig.task(id)).collect();
     Tree {
@@ -418,8 +429,34 @@ fn ended(tree: &Tree, before: &(Vec<Versioned>, Vec<Versioned>), run: &str) {
     assert_eq!(
         &kept(tree),
         before,
-        "{run}: operations and the bystander tree stand"
+        "{run}: operations, the settled wait and the bystander tree stand"
     );
+}
+
+#[track_caller]
+fn prefix(tree: &Tree, run: &str) {
+    let state = |id| tree.rig.task(id).0.state;
+    for (stored, _) in &tree.rows {
+        let id = stored.id;
+        if stored.state == TaskState::Cancelled || state(id) != TaskState::Cancelled {
+            continue;
+        }
+        if let Some(parent) = stored.parent_task {
+            assert!(
+                matches!(state(parent), TaskState::Cancelled | TaskState::Done),
+                "{run}: {id:?} is cancelled after its parent"
+            );
+        }
+    }
+    for &(correlation, owner) in &tree.waits {
+        if tree.rig.wait(correlation).state == WaitState::Cancelled {
+            assert_eq!(
+                state(owner),
+                TaskState::Cancelled,
+                "{run}: the wait of {owner:?} is cancelled after its task"
+            );
+        }
+    }
 }
 
 mod acceptance {
@@ -603,6 +640,91 @@ mod acceptance {
                 (token, Some(at(past + LEASE_TERM_MS))),
                 "{run}: the claim's row"
             );
+
+            let applied = Arc::new(Mutex::new(Vec::new()));
+            let sink = applied.clone();
+            hooked.record_commits(move |transaction| locked(&sink).push(transaction.clone()));
+            let watched = fixture_task(&rig, rig.scope, None);
+            let watched_lease = renewer.claim(watched).unwrap();
+            let (_, read) = rig.task(watched);
+            locked(&applied).clear();
+            assert!(renewer.renew(&watched_lease).is_ok(), "{run}");
+            let applied = locked(&applied).clone();
+            assert_eq!(applied.len(), 1, "{run}: one renewal commit");
+            assert_eq!(
+                applied[0].guards(),
+                [Guard::Fence(watched, watched_lease.token)],
+                "{run}: the renewal's one guard is its fence"
+            );
+            let puts: Vec<(Key, Expect)> = applied[0]
+                .puts()
+                .iter()
+                .map(|put| (put.key(), put.expect()))
+                .collect();
+            assert_eq!(
+                puts,
+                vec![(Key::Task(watched), Expect::Version(read))],
+                "{run}: the task's put under the version read"
+            );
+
+            let cancelling = fixture_task(&rig, rig.scope, None);
+            let cancelling_lease = renewer.claim(cancelling).unwrap();
+            let handoff = Handoff::new();
+            let (hand, watch) = (handoff.clone(), rig.worker_store());
+            let canceller = Worker::new(&rig, skewed(&mut stream));
+            hooked.before_commit(move || {
+                assert_eq!(canceller.kernel.cancel_task(cancelling), Ok(()));
+                hand.hand(&watch);
+            });
+            let cancelled = KernelError::TaskCancelled;
+            let call = || renewer.renew(&cancelling_lease);
+            assert_refused_after_hook(
+                observer,
+                hooked.records(),
+                &scripted,
+                &handoff,
+                cancelled,
+                call,
+            );
+            assert_eq!(
+                hooked.ran().before_commit,
+                2,
+                "{run}: the cancel ran inside the renewal"
+            );
+
+            let parking = fixture_task(&rig, rig.scope, None);
+            let parking_lease = renewer.claim(parking).unwrap();
+            let handoff = Handoff::new();
+            let (hand, watch) = (handoff.clone(), rig.worker_store());
+            let peer = Worker::new(&rig, skewed(&mut stream));
+            let (alarm, deadline) = (rig.correlation(), store_now(&rig) + 1_000);
+            let same = parking_lease.clone();
+            hooked.before_commit(move || {
+                let park = Step::new(
+                    vec![],
+                    vec![wait_on(alarm, deadline)],
+                    vec![],
+                    StepEnd::Park,
+                );
+                assert_eq!(peer.kernel.commit_step(&same, park), Ok(()));
+                hand.hand(&watch);
+            });
+            let illegal = KernelError::IllegalTransition;
+            let call = || renewer.renew(&parking_lease);
+            assert_refused_after_hook(
+                observer,
+                hooked.records(),
+                &scripted,
+                &handoff,
+                illegal,
+                call,
+            );
+            assert_eq!(
+                hooked.ran().before_commit,
+                3,
+                "{run}: the park ran inside the renewal"
+            );
+            assert_eq!(rig.task(parking).0.state, TaskState::Waiting, "{run}");
         }
 
         const EXPIRED: &str = "acceptance::p3::expired_lease_found_by_store_clock";
@@ -626,7 +748,7 @@ mod acceptance {
             for _ in 0..members {
                 store_at(&rig, store_now(&rig) + stream.between(0, 2));
                 let created = rig.observer().now().unwrap();
-                let id = TaskId::mint(created, u128::from(stream.draw())).unwrap();
+                let id = TaskId::mint(rig.at(), seeded(&mut stream)).unwrap();
                 let task = Task::new(
                     id,
                     Serves::Goal,
@@ -809,6 +931,35 @@ mod acceptance {
             );
             assert_eq!(offers, settled, "{run}: the timeout settles once");
 
+            let next = rig.correlation();
+            let deadline = store_now(&rig) + 1;
+            let registered = holder.kernel.register_wait(&lease, wait_on(next, deadline));
+            assert_eq!(registered, Ok(WaitState::Open), "{run}");
+            let hooked = Hooked::over(rig.worker_store());
+            let sharing = rig.destination.sharing("hooked poller", vec![]);
+            let sampled = kernel_of(&rig, hooked.clone(), sharing);
+            let watch = rig.worker_store();
+            hooked.before_read(move || watch.set(at(deadline)));
+            let work = quiet(&rig, hooked.records(), || sampled.next_work(limit(64)));
+            assert_eq!(
+                hooked.ran().before_read,
+                1,
+                "{run}: the clock moved inside the poll"
+            );
+            assert_eq!(
+                work,
+                Ok(Work::new(vec![bystander], vec![])),
+                "{run}: one reading of now serves both lists"
+            );
+            let work = quiet(&rig, hooked.records(), || sampled.next_work(limit(1)));
+            let both = Work::new(
+                vec![bystander],
+                vec![DueWait::new(next, Settlement::Timeout)],
+            );
+            assert_eq!(work, Ok(both), "{run}: each list takes the limit");
+            let timeout = ahead.kernel.settle_wait(next, Settlement::Timeout);
+            assert_eq!(timeout, Ok(SettleOutcome::Settled), "{run}");
+
             let second = rig.correlation();
             let deadline = store_now(&rig) + stream.between(1, 100);
             let registered = holder
@@ -857,21 +1008,17 @@ mod acceptance {
             let parked = fixture_task(&rig, rig.scope, None);
             let parked_lease = holder.kernel.claim(parked).unwrap();
             let base = store_now(&rig) + 1;
-            let mut due: Vec<(Timestamp, CorrelationId, TaskId)> = Vec::new();
+            let mut due: Vec<(Timestamp, CorrelationId)> = Vec::new();
             let on_parked = 1 + stream.index(8);
             for n in 0..65 {
-                let correlation = CorrelationId::mint(rig.at(), u128::from(stream.draw())).unwrap();
+                let correlation = CorrelationId::mint(rig.at(), seeded(&mut stream)).unwrap();
                 let deadline = base + stream.between(0, 40);
-                let (owner, owner_lease) = if n < on_parked {
-                    (parked, &parked_lease)
-                } else {
-                    (task, &lease)
-                };
+                let owner_lease = if n < on_parked { &parked_lease } else { &lease };
                 let registered = holder
                     .kernel
                     .register_wait(owner_lease, wait_on(correlation, deadline));
                 assert_eq!(registered, Ok(WaitState::Open), "{run}");
-                due.push((at(deadline), correlation, owner));
+                due.push((at(deadline), correlation));
             }
             let park = Step::new(vec![], vec![], vec![], StepEnd::Park);
             assert_eq!(
@@ -884,7 +1031,7 @@ mod acceptance {
             let listed = poll(&behind);
             let want: Vec<DueWait> = due[..64]
                 .iter()
-                .map(|&(_, correlation, _)| DueWait::new(correlation, Settlement::Timeout))
+                .map(|&(_, correlation)| DueWait::new(correlation, Settlement::Timeout))
                 .collect();
             assert_eq!(listed, want, "{run}: 64 of 65 in deadline and id order");
             let rows = 1 + stream.index(63);
@@ -893,11 +1040,10 @@ mod acceptance {
                 want[..rows],
                 "{run}: the first {rows}"
             );
-            let running = due[..64]
+            let running = listed
                 .iter()
-                .filter(|&&(_, _, owner)| owner == task)
-                .count();
-            assert!(running > 0, "{run}: a wait of a running task is listed");
+                .any(|offer| rig.wait(offer.correlation_id).task == task);
+            assert!(running, "{run}: a wait of a running task is listed");
             assert_eq!(rig.task(task).0.state, TaskState::Running, "{run}");
         }
 
@@ -967,7 +1113,19 @@ mod acceptance {
                 if let Some(kind) = failure {
                     holder.destination.fail_next(kind);
                 }
-                let _ = holder.kernel.dispatch(&lease, *id);
+                let faults = holder.destination.faults_ran();
+                let sent = holder.kernel.dispatch(&lease, *id);
+                let want = if role == OperationState::Dispatched {
+                    Err(KernelError::Unavailable)
+                } else {
+                    Ok(role)
+                };
+                assert_eq!(sent, want, "{run}: {id:?}");
+                assert_eq!(
+                    holder.destination.faults_ran() - faults,
+                    usize::from(failure.is_some()),
+                    "{run}: the queued fault of {id:?} fired"
+                );
                 assert_eq!(rig.operation(*id).state, role, "{run}: {id:?}");
             }
             let of = |state| {
@@ -991,11 +1149,16 @@ mod acceptance {
             ];
             let rows = task_rows(&rig, &holder, &earlier, &lease, &mut stream);
             task_rows(&rig, &holder, &earlier, &theirs, &mut stream);
-            let effect = EffectRequest::new(EffectKind::new("other").unwrap(), tracker(), vec![]);
-            assert!(
-                holder.kernel.request_effect(&theirs, effect).is_ok(),
+            let kind = EffectKind::new("other").unwrap();
+            let other =
+                OperationId::derive(compartment, bystander, Serves::Goal, &kind, &tracker());
+            let effect = EffectRequest::new(kind, tracker(), vec![]);
+            assert_eq!(
+                holder.kernel.request_effect(&theirs, effect),
+                Ok(other),
                 "{run}"
             );
+            assert_eq!(rig.operation(other).task, bystander, "{run}");
 
             let expect = |waits: [CorrelationId; 4]| {
                 WakeContext::new(
@@ -1010,7 +1173,7 @@ mod acceptance {
                 )
             };
             let [open_low, open_high] = rows.open;
-            let parked_order = [open_low, open_high, rows.completed, rows.timed];
+            let parked_order = [open_low, open_high, rows.timed, rows.completed];
             let wake = |worker: &Worker| {
                 quiet(&rig, worker.records(), || worker.kernel.wake_context(task)).unwrap()
             };
@@ -1053,8 +1216,10 @@ mod acceptance {
             let chain = [(child, Some(rig.scope)), (rig.scope, None)];
             let (narrowed, parent) = chain[stream.index(2)];
             let stored = scope_of(&rig, narrowed);
+            let raised = stored.goal_version.successor().unwrap();
             let dropped = Scope {
                 authority: rig.scope_record(narrowed, parent, &[]).authority,
+                goal_version: raised,
                 ..stored.clone()
             };
             rig.put(Record::Scope(dropped));
@@ -1067,11 +1232,20 @@ mod acceptance {
                 denied.clone(),
                 call,
             );
-            rig.put(Record::Scope(stored));
+            let restored = Scope {
+                goal_version: raised.successor().unwrap(),
+                ..stored
+            };
+            rig.put(Record::Scope(restored));
+            let served = wake(&later);
             assert_eq!(
-                wake(&later),
-                third,
+                served,
+                expect(parked_order),
                 "{run}: served after the restoring commit"
+            );
+            assert_ne!(
+                served.goal_versions, third.goal_versions,
+                "{run}: the restored goal version shows"
             );
 
             let absent = TaskId::mint(rig.at(), rig.draw()).unwrap();
@@ -1096,7 +1270,7 @@ mod acceptance {
 
             assert_eq!(rig.kernel.cancel_task(task), Ok(()), "{run}");
             let cancelled = wake(&earlier);
-            let settled_order = [rows.completed, rows.timed, open_low, open_high];
+            let settled_order = [rows.timed, open_low, rows.completed, open_high];
             assert_eq!(
                 cancelled,
                 expect(settled_order),
@@ -1104,9 +1278,9 @@ mod acceptance {
             );
             let states: Vec<WaitState> = cancelled.waits.iter().map(|wait| wait.state).collect();
             let want = [
-                WaitState::Completed,
                 WaitState::TimedOut,
                 WaitState::Cancelled,
+                WaitState::Completed,
                 WaitState::Cancelled,
             ];
             assert_eq!(states, want, "{run}");
@@ -1114,8 +1288,8 @@ mod acceptance {
             let want = [
                 WaitState::Open,
                 WaitState::Open,
-                WaitState::Completed,
                 WaitState::TimedOut,
+                WaitState::Completed,
             ];
             assert_eq!(parked_states, want, "{run}");
         }
@@ -1159,10 +1333,63 @@ mod acceptance {
                     killed.records().killed(),
                     "{run}: the kill after {kill} fired"
                 );
+                prefix(&tree, &format!("{run}, killed after {kill}"));
                 let again = Worker::new(&tree.rig, START);
                 let repeated = again.kernel.cancel_task(tree.root);
                 assert_eq!(repeated, Ok(()), "{run}: the repeat after {kill}");
                 ended(&tree, &before, &format!("{run}, killed after {kill}"));
+            }
+
+            let (rig, _) = Rig::over(NoScan::over);
+            let holder = Worker::new(&rig, START);
+            let root = fixture_task(&rig, rig.scope, None);
+            let racing = fixture_task(&rig, rig.scope, Some(root));
+            let grandchild = fixture_task(&rig, rig.scope, Some(racing));
+            let wide: Vec<TaskId> = (0..PageLimit::MAX.get())
+                .map(|_| fixture_task(&rig, rig.scope, Some(root)))
+                .collect();
+            let racing_lease = holder.kernel.claim(racing).unwrap();
+            let hooked = Hooked::over(rig.worker_store());
+            let walker = kernel_of(
+                &rig,
+                hooked.clone(),
+                rig.destination.sharing("walker", vec![]),
+            );
+            let finished = Arc::new(Mutex::new(None));
+            let (witness, watch) = (finished.clone(), rig.worker_store());
+            let finisher = Worker::new(&rig, START);
+            hooked.after_get(Key::Task(racing), move || {
+                let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+                assert_eq!(finisher.kernel.commit_step(&racing_lease, finish), Ok(()));
+                *locked(&witness) = watch.get(&Key::Task(racing)).unwrap();
+            });
+            let late = TaskId::mint(rig.at(), rig.draw()).unwrap();
+            let created = rig.observer().now().unwrap();
+            let compartment = CompartmentId::of(rig.scope);
+            let mut late_task = Task::new(late, Serves::Goal, rig.scope, compartment, created);
+            late_task.parent_task = Some(root);
+            hooked.before_commit(peer_put(&rig, Record::Task(late_task)));
+            assert_eq!(walker.cancel_task(root), Ok(()), "{run}: the hooked walk");
+            let ran = hooked.ran();
+            assert_eq!(
+                (ran.after_get, ran.before_commit),
+                (1, 1),
+                "{run}: the finish and the late child landed inside the walk"
+            );
+            let row = locked(&finished).clone();
+            let row = row.expect("the finish stored the racing child");
+            assert_eq!(
+                rig.row(&Key::Task(racing)),
+                row,
+                "{run}: the finished child keeps the finish's row"
+            );
+            assert_eq!(rig.task(racing).0.state, TaskState::Done, "{run}");
+            for id in wide.iter().chain([&grandchild, &late, &root]) {
+                assert_eq!(
+                    rig.task(*id).0.state,
+                    TaskState::Cancelled,
+                    "{run}: {id:?} past the first page of children"
+                );
             }
         }
     }

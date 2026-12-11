@@ -318,9 +318,11 @@ impl Kernel {
             if self.attempt(|| self.cancel_node(node, root))? {
                 while self.attempt(|| self.cancel_open_waits(node))? {}
             }
-            for (child, _) in self.records_holding::<Task>(&IndexEntry::ChildOf(node))? {
-                nodes.push((child.id, false));
-            }
+            let children = self
+                .holding_as(&IndexEntry::ChildOf(node), |(child, _): (Task, u64)| {
+                    child.id
+                })?;
+            nodes.extend(children.into_iter().map(|child| (child, false)));
         }
         Ok(())
     }

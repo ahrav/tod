@@ -12,9 +12,9 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
         .fence(lease.task, lease.token)
 }
 
-/// `expiry` requires `now + LEASE_TERM_MS < u64::MAX`, so the store's clock can pass the expiry, and returns
-/// `OutOfRange` on equality or overflow.
-fn expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
+/// `lease_expiry` requires `now + LEASE_TERM_MS < u64::MAX`, so the store's clock can pass the expiry, and
+/// returns `OutOfRange` on equality or overflow.
+fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
     now.as_millis()
         .checked_add(LEASE_TERM_MS)
         .filter(|&at| at < u64::MAX)
@@ -44,7 +44,7 @@ impl Kernel {
                 .successor()
                 .filter(|token| token.get() < u64::MAX)
                 .ok_or(KernelError::OutOfRange)?;
-            let expires_at = expiry(now)?;
+            let expires_at = lease_expiry(now)?;
             held.state = state;
             held.lease_holder = Some(self.worker);
             held.lease_expires_at = Some(expires_at);
@@ -54,9 +54,10 @@ impl Kernel {
         })
     }
 
-    /// `renew` sets expiry to the store time at renewal plus `LEASE_TERM_MS`.
+    /// A renewal keeps the token and the holder field. A current token can renew an expired lease. After
+    /// `LeaseLost`, `renew` returns `TaskCancelled` if a fresh read finds the task in `TaskState::Cancelled`.
     pub fn renew(&self, lease: &Lease) -> Result<Lease, KernelError> {
-        self.attempt(|| {
+        let renewed = self.attempt(|| {
             let held = self.fetch::<Task>(Key::Task(lease.task))?;
             if held.0.state == TaskState::Cancelled {
                 return Err(KernelError::TaskCancelled);
@@ -65,7 +66,7 @@ impl Kernel {
             if task.state != TaskState::Running {
                 return Err(KernelError::IllegalTransition);
             }
-            let expires_at = expiry(self.now()?)?;
+            let expires_at = lease_expiry(self.now()?)?;
             task.lease_expires_at = Some(expires_at);
             let put = Transaction::new()
                 .fence(lease.task, lease.token)
@@ -74,7 +75,18 @@ impl Kernel {
                 put,
                 Lease::new(lease.task, lease.token, expires_at),
             ))
-        })
+        });
+        match renewed {
+            Err(KernelError::LeaseLost) if self.cancelled(lease.task) => {
+                Err(KernelError::TaskCancelled)
+            }
+            other => other,
+        }
+    }
+
+    fn cancelled(&self, task: TaskId) -> bool {
+        self.fetch::<Task>(Key::Task(task))
+            .is_ok_and(|(task, _)| task.state == TaskState::Cancelled)
     }
 
     /// `leased` returns the task with the store version from the same fetch, once the lease's token holds.

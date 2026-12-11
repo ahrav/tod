@@ -17,15 +17,18 @@ impl Kernel {
             .into_iter()
             .map(|row| Ok(unpack::<Task>(row)?.0.id))
             .collect::<Result<_, KernelError>>()?;
-        let mut due = Vec::new();
-        for row in self.due_rows(DueIndex::OpenWaitDeadline, now, limit)? {
-            let (wait, _) = unpack::<Wait>(row)?;
-            let offer = match self.completion_of(&wait, Reach::OnePage)? {
-                Some((event, _)) => Settlement::Completion(event.id),
-                None => Settlement::Timeout,
-            };
-            due.push(DueWait::new(wait.correlation_id, offer));
-        }
+        let due = self
+            .due_rows(DueIndex::OpenWaitDeadline, now, limit)?
+            .into_iter()
+            .map(|row| {
+                let (wait, _) = unpack::<Wait>(row)?;
+                let offer = match self.completion_of(&wait, Reach::OnePage)? {
+                    Some((event, _)) => Settlement::Completion(event.id),
+                    None => Settlement::Timeout,
+                };
+                Ok(DueWait::new(wait.correlation_id, offer))
+            })
+            .collect::<Result<_, KernelError>>()?;
         Ok(Work::new(claimable, due))
     }
 

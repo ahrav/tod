@@ -251,6 +251,14 @@ impl Kernel {
         &self,
         entry: &IndexEntry,
     ) -> Result<Vec<(T, u64)>, KernelError> {
+        self.holding_as(entry, |row| row)
+    }
+
+    pub(crate) fn holding_as<T: Stored, U>(
+        &self,
+        entry: &IndexEntry,
+        mut project: impl FnMut((T, u64)) -> U,
+    ) -> Result<Vec<U>, KernelError> {
         debug_assert_eq!(entry.kind(), T::KIND, "an entry names records of its type");
         let (mut rows, mut after) = (Vec::new(), None::<Key>);
         loop {
@@ -264,7 +272,7 @@ impl Kernel {
                 let key = row.record().key();
                 advances(after.as_ref(), &key)?;
                 after = Some(key);
-                rows.push(unpack(row)?);
+                rows.push(project(unpack(row)?));
             }
             if last {
                 return Ok(rows);
