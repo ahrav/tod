@@ -135,12 +135,14 @@ mod bench {
                     .filter(|call| call.to == *to)
                     .any(|call| call.answer.is_none())
             };
-            let sources: [(&str, &Arm, &dyn Fn(&DestinationId) -> bool); 2] = [
-                ("ledger", ledger, &confirmed),
-                ("baseline", baseline, &receipt),
+            let flags = |source: &dyn Fn(&DestinationId) -> bool| -> Vec<bool> {
+                episode.required.iter().map(source).collect()
+            };
+            let sources = [
+                ("ledger", ledger, flags(&confirmed)),
+                ("baseline", baseline, flags(&receipt)),
             ];
-            for (arm, record, source) in sources {
-                let observed: Vec<bool> = episode.required.iter().map(source).collect();
+            for (arm, record, observed) in sources {
                 assert_eq!(
                     record.completed, observed,
                     "{name} episode {n}: the {arm} arm's completed flags against their source at TOD_SEED={seed}"
