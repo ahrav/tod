@@ -265,7 +265,7 @@ impl IntakeSpool {
         let started = std::time::Instant::now();
         let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
         loop {
-            // Exclusive: no live handle. Shared: other live handles, each holding an engine connection.
+            // Exclusive: no live handle. Shared: other holders, which the check below tells apart.
             let exclusive = match live.try_lock() {
                 Ok(()) => Some(true),
                 Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
@@ -465,27 +465,28 @@ impl IntakeSpool {
     /// The source's `(last, acked)`, `(B, B)` for a source with no row. A stored row keeps
     /// `B <= acked <= last` and `B < last <= min(B + 2^20, 2^63 - 1)`.
     fn range(&self, connection: &Connection, source: &SourceId) -> Result<(i64, i64), Fault> {
+        // One statement reads the row and, for a source with no row, a stored delivery, in one snapshot.
         let stored = connection
             .query_row(
-                "SELECT last, acked FROM source WHERE name = ?1",
+                "SELECT last, acked FROM source WHERE name = ?1
+                 UNION ALL SELECT NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM source WHERE name = ?1)
+                   AND EXISTS (SELECT 1 FROM delivery WHERE source = ?1)",
                 [source.as_str().as_bytes()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
             )
             .optional()
             .map_err(Fault::engine(RANGE))?;
-        if stored.is_none() && self.orphaned(connection, source)? {
-            return Err(Fault::Damage);
-        }
         match stored {
-            Some((last, acked))
-                if acked < self.base
-                    || acked > last
-                    || last <= self.base
-                    || last > self.base.saturating_add(1 << BASE_SHIFT) =>
+            None => Ok((self.base, self.base)),
+            Some((Some(last), Some(acked)))
+                if acked >= self.base
+                    && acked <= last
+                    && last > self.base
+                    && last <= self.base.saturating_add(1 << BASE_SHIFT) =>
             {
-                Err(Fault::Damage)
+                Ok((last, acked))
             }
-            row => Ok(row.unwrap_or((self.base, self.base))),
+            Some(_) => Err(Fault::Damage),
         }
     }
 

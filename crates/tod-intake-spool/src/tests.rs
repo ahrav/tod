@@ -1071,8 +1071,9 @@ fn a_peer_ack_between_a_reads_two_queries_stays_outside_its_snapshot() {
     let (armed, acked) = (Arc::default(), Arc::new(AtomicBool::new(false)));
     let (once, through) = (Arc::clone(&acked), name.clone());
     let handle = hooked(&dir, &armed, move |action| {
-        let rows =
-            matches!(action, AuthAction::Read { table_name, .. } if *table_name == "delivery");
+        // Only the rows query reads a delivery's payload; the positions' query reads the table's keys.
+        let rows = matches!(action, AuthAction::Read { table_name, column_name }
+            if *table_name == "delivery" && *column_name == "payload");
         if rows && !once.swap(true, Ordering::Relaxed) {
             peer.ack(&through, at(BASE + 2))
                 .expect("the peer acknowledges between the read's two queries");
@@ -2551,5 +2552,38 @@ fn a_first_open_beside_a_reading_connection_of_the_process_answers_busy_and_chan
         OpenError::ApplicationId { found: 7 },
         "once the reader has left, the check reads the log"
     );
+    case.remove();
+}
+
+#[test]
+fn a_peers_first_append_during_a_lookup_of_a_new_source_is_no_damage() {
+    let mut case = case("range-snapshot");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    let (armed, appended) = (Arc::default(), Arc::new(AtomicBool::new(false)));
+    let (once, first) = (Arc::clone(&appended), name.clone());
+    let handle = hooked(&dir, &armed, move |action| {
+        let rows =
+            matches!(action, AuthAction::Read { table_name, .. } if *table_name == "delivery");
+        if rows && !once.swap(true, Ordering::Relaxed) {
+            created
+                .append(&first, &arrival("a"))
+                .expect("the peer's first append commits during the lookup");
+        }
+    });
+    armed.store(true, Ordering::Relaxed);
+    let last = handle.last(&name);
+    armed.store(false, Ordering::Relaxed);
+    assert!(
+        appended.load(Ordering::Relaxed),
+        "the peer appended during the lookup"
+    );
+    assert!(
+        matches!(last, Ok(position) if position == at(BASE) || position == at(BASE + 1)),
+        "the lookup answers one snapshot: {last:?}"
+    );
+    assert!(handle.lock().is_some(), "the handle stays live");
+    assert_eq!(handle.last(&name), Ok(at(BASE + 1)));
+    drop(handle);
     case.remove();
 }

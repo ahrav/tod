@@ -3343,7 +3343,11 @@ either lock it checks the file without changing it, as below. Where that check m
 the file under the shared lock, the connection is a live handle's, and `open` checks on its own operational
 connection, which shares the live handles' index; under the exclusive lock the connection is another
 client's, and `open` retries. A lock that every live handle holds with an engine connection open is the
-evidence that a live handle checked the file, so a joining opener never trusts the lock alone. A lock turned from exclusive to shared
+evidence that a live handle checked the file, so a joining opener never trusts the lock alone. One race stays:
+where three or more openers meet a refused file with no live handle, one opener's check under the shared lock
+can meet another opener's check and take it for a live handle, and its operational connection can then create
+or rebuild the file's index before its own check refuses the file. The engine's lock states that would tell
+the two apart stand outside the crate's reach, and no delivery of a refused file is touched. A lock turned from exclusive to shared
 while no connection of the opener is open needs no atomic conversion. The first handle's check of a log with
 frames runs on the default VFS with `locking_mode=EXCLUSIVE` set before its first read and a busy timeout of
 zero: the pager takes the file's exclusive lock through the process's own lock records and rebuilds the log's
