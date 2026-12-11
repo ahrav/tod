@@ -776,7 +776,10 @@ close checkpoint at `OFF`, and frames that a peer commits and leaves between the
 the close were folded into the main file with no sync, which "A refused connection must not checkpoint at an
 unverified sync level" forbids. `open`'s own connection opens at the engine's default sync level, `FULL`, so
 its refusals take back the setting beside an absent or empty log as before, and the acceptance case
-`refuses_malformed` keeps every fixture's directory as it was. A test hands over a warm connection at `OFF`
+`refuses_malformed` keeps every fixture's directory as it was. The unit test
+`open_file_reads_the_engine_default_synchronous_full_on_a_wal_store` pins that default: it reopens a store in
+write-ahead-log mode through `open_file` and reads `synchronous` as 2 before any statement of the adapter sets it.
+A test hands over a warm connection at `OFF`
 with the close checkpoint on, refuses it at the attachment check and at the repair setting, and finds the
 empty log and index after it closed as the sole connection; the test of a refusal at the `synchronous`
 statement finds them beside its adopted connection again, and the cold and warm refusals of a schema cached

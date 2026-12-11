@@ -185,6 +185,32 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     remove(dir.parent().expect("the test's directory"));
 }
 
+/// A refused `open` relies on the `open_file` default of `synchronous=FULL` for its close checkpoint on a WAL
+/// store.
+#[test]
+fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
+    let dir = fresh("default-synchronous");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let connection = open_file(&dir.join(FILE_NAME)).expect("reopen the store file");
+    let synchronous = || -> i64 {
+        connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("read synchronous")
+    };
+    assert_eq!(synchronous(), 2, "the first read of the setting");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(mode, "wal");
+    assert_eq!(
+        synchronous(),
+        2,
+        "the setting after the journal mode reads wal"
+    );
+    drop(connection);
+    remove(dir.parent().expect("the test's directory"));
+}
+
 #[test]
 fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
     let dir = fresh("busy");
