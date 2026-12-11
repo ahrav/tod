@@ -428,8 +428,9 @@ fn judge(
 
 /// Under `Absent` an insert that changes no row on a held key conflicts. Under `Version(n)` an update of the commentlint: allow(JUDGE)
 /// row at version `n` stores `n + 1`; an expected version of 0 or one above `i64::MAX` matches no stored row, commentlint: allow(JUDGE)
-/// and `Version(i64::MAX)` has no successor that fits the engine's integer; each conflicts. A held row whose commentlint: allow(JUDGE)
-/// version is damaged is damage at the put. commentlint: allow(JUDGE)
+/// and conflicts. The layout's exception to the port's successor rule: a matching put on a row whose stored commentlint: allow(JUDGE)
+/// version is `i64::MAX`, the largest the layout's signed column holds, answers `Conflict`, though the port's commentlint: allow(JUDGE)
+/// unsigned range has a successor. A held row whose version is damaged is damage at the put. commentlint: allow(JUDGE)
 fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
     let conflict = || Stop::Refused(CommitError::Conflict(put.key.clone()));
     let (kind, columns) = (put.key.kind().code(), &put.columns);

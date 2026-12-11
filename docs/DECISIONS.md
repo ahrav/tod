@@ -1527,9 +1527,10 @@ refuses as damage, also a task body above
 the binary's level, unlike a read: step 3 found the `meta` row's level equal to the binary's in the
 same transaction, so such a body disagrees with its own store. A version above `i64::MAX` matches no stored
 row, so an expected version that does not fit is a conflict at its turn, as the in-memory adapter answers. The
-adapter's versions stop at `i64::MAX`: a put under `Version(i64::MAX)` on a row at that version conflicts,
-as the port's top version does, where the in-memory adapter would store the next; the adapter's own commits
-start at 1 and add 1, so only a row written from outside reaches it, and a wider range needs a layout step. The guards are read after `BEGIN IMMEDIATE`, under the write lock, so
+adapter's versions stop at `i64::MAX`, the largest version the layout's signed column holds: a matching put on a
+row at that version answers `Conflict`, though the port's unsigned range has a successor and the in-memory adapter
+would store it. That is the layout's exception to the port's successor rule. The adapter's own puts advance a row
+to that version, as a matching put on a row at `i64::MAX - 1` does, and a wider range needs a layout step. The guards are read after `BEGIN IMMEDIATE`, under the write lock, so
 two handles that each check the key the other puts cannot both apply; the conformance case
 `two_handles_at_once` races them for 64 rounds.
 
@@ -1757,10 +1758,11 @@ retirement.
 By the lead's ruling of 2026-12-10 three findings of the second review stay declined, each as a limit of the
 adapter that this entry states.
 
-- A put under `Version(i64::MAX)` on a row at that version conflicts, as the port's top version does. The stored
-  version is the engine's signed 64-bit integer, and the next version does not fit it. The adapter's own commits
-  start at 1 and add 1, so only a row written from outside reaches that version; a wider range is a layout step.
-  "One contract transaction is one SQL transaction" states the same rule.
+- A matching put on a row whose stored version is `i64::MAX`, the largest the layout's signed column holds,
+  answers `Conflict`, though the port's unsigned range has a successor: the layout's exception to the port's
+  successor rule. The stored version is the engine's signed 64-bit integer, and the next version does not fit it.
+  The adapter's own puts advance a row to that version, as a matching put on a row at `i64::MAX - 1` does; a wider
+  range is a layout step. "One contract transaction is one SQL transaction" states the same rule.
 - A VFS that locks the store file for the connection's life is the caller's duty on `from_connection`. The caller
   passes a connection on a VFS that lets other processes share the store's write-ahead log, as the default unix
   VFS does, and `open` opens the file on the default VFS. `from_connection` reads `main.locking_mode`, the pager's

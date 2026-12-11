@@ -83,7 +83,8 @@ pub trait RecordStore: Send + Sync {
     /// stored body longer than [`MAX_BODY_LEN`], both of which [`encode`] refuses, then judges
     /// the guards in list order, then each put's expectation in list order, against the state before the commit,
     /// and returns the first failure. Each put stores the version [`Expect::next`] gives, so a put under `Version(u64::MAX)`
-    /// conflicts even when its key holds that version. [`CommitError::Unavailable`] takes precedence over
+    /// conflicts even when its key holds that version. An adapter whose layout cannot store a successor answers
+    /// [`CommitError::Conflict`] for that put. [`CommitError::Unavailable`] takes precedence over
     /// every judged result.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError>;
 }
