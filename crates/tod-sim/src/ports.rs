@@ -12,12 +12,12 @@ use tod_core::ports::destination::Destination;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::record_store::{
-    CommitError, Put, RecordKind, RecordStore, Transaction, Versioned,
+    CommitError, PageLimit, PendingSummary, Put, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DestinationId, EventId, Key, Operation, OperationId,
-    Position, Receipt, SourceId, TaskId, Timestamp,
+    CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId, Key, Operation,
+    OperationId, Position, Receipt, SourceId, TaskId, Timestamp,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement};
 
@@ -69,6 +69,10 @@ pub enum Method {
     Now,
     Get,
     Scan,
+    EventByDelivery,
+    PendingSummary,
+    PendingByCorrelation,
+    OpenWaitsOfTask,
     Commit,
     BlobPut,
     BlobGet,
@@ -82,7 +86,14 @@ impl Method {
     #[must_use]
     pub const fn port(self) -> Port {
         match self {
-            Self::Now | Self::Get | Self::Scan | Self::Commit => Port::RecordStore,
+            Self::Now
+            | Self::Get
+            | Self::Scan
+            | Self::EventByDelivery
+            | Self::PendingSummary
+            | Self::PendingByCorrelation
+            | Self::OpenWaitsOfTask
+            | Self::Commit => Port::RecordStore,
             Self::BlobPut | Self::BlobGet => Port::BlobStore,
             Self::Read | Self::Ack => Port::Intake,
             Self::Deliver | Self::Lookup => Port::Destination,
@@ -92,7 +103,15 @@ impl Method {
     #[must_use]
     pub const fn allows(self, grant: Grant) -> bool {
         let (fail_before, apply_and_fail) = match self {
-            Self::Now | Self::Get | Self::Scan | Self::Read | Self::Ack => (true, false),
+            Self::Now
+            | Self::Get
+            | Self::Scan
+            | Self::EventByDelivery
+            | Self::PendingSummary
+            | Self::PendingByCorrelation
+            | Self::OpenWaitsOfTask
+            | Self::Read
+            | Self::Ack => (true, false),
             Self::Commit | Self::Deliver => (true, true),
             Self::BlobPut | Self::BlobGet | Self::Lookup => (false, false),
         };
@@ -299,6 +318,43 @@ impl RecordStore for Wrapper<dyn RecordStore> {
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
         self.gate
             .pass(&Call::plain(Method::Scan), |_| self.inner.scan(kind))
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        let call = Call::plain(Method::EventByDelivery);
+        self.gate
+            .pass(&call, |_| self.inner.event_by_delivery(delivery))
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        let call = Call::plain(Method::PendingSummary);
+        self.gate
+            .pass(&call, |_| self.inner.pending_event_summary(source))
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let call = Call::plain(Method::PendingByCorrelation);
+        let read = |_| {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        };
+        self.gate.pass(&call, read)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let call = Call::plain(Method::OpenWaitsOfTask);
+        self.gate
+            .pass(&call, |_| self.inner.open_waits_of_task(task, after, limit))
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -707,6 +763,69 @@ mod tests {
             Seen::Before(slot, call.clone()),
             Seen::After(slot, call.clone(), outcome),
         ]
+    }
+
+    #[test]
+    fn the_indexed_store_reads_pass_through_or_fail_before() {
+        use tod_core::ports::record_store::PageLimit;
+        use tod_core::records::{CorrelationId, DeliveryId};
+
+        let rig = rig();
+        let raw = rig.adapters.ports();
+        let key = DeliveryKey::new("d1").expect("a valid delivery key");
+        let delivery = DeliveryId::new(source(), key);
+        let correlation = CorrelationId::mint(at(), 9).expect("a time inside the id range");
+        let owner = task(2).id;
+        let limit = PageLimit::MAX;
+        let store = &rig.a.record_store;
+        assert_eq!(
+            store.event_by_delivery(&delivery),
+            raw.record_store.event_by_delivery(&delivery)
+        );
+        assert_eq!(
+            store.pending_event_summary(&source()),
+            raw.record_store.pending_event_summary(&source())
+        );
+        let pending = store.pending_events_by_correlation(correlation, None, limit);
+        let expected = raw
+            .record_store
+            .pending_events_by_correlation(correlation, None, limit);
+        assert_eq!(pending, expected);
+        let waits = store.open_waits_of_task(owner, None, limit);
+        assert_eq!(
+            waits,
+            raw.record_store.open_waits_of_task(owner, None, limit)
+        );
+        let methods = [
+            Method::EventByDelivery,
+            Method::PendingSummary,
+            Method::PendingByCorrelation,
+            Method::OpenWaitsOfTask,
+        ];
+        let proceeded: Vec<Seen> = methods
+            .iter()
+            .flat_map(|method| before_after(A, &plain(*method), Outcome::Done))
+            .collect();
+        assert_eq!(rig.engine.seen(), proceeded);
+        for nth in 4..8 {
+            rig.engine.grant(A, nth, Grant::FailBefore);
+        }
+        let unavailable = Some(PortErrorKind::Unavailable);
+        assert_eq!(failed(store.event_by_delivery(&delivery)), unavailable);
+        assert_eq!(failed(store.pending_event_summary(&source())), unavailable);
+        let pending = store.pending_events_by_correlation(correlation, None, limit);
+        assert_eq!(failed(pending), unavailable);
+        assert_eq!(
+            failed(store.open_waits_of_task(owner, None, limit)),
+            unavailable
+        );
+        let mut expected = proceeded;
+        expected.extend(methods.iter().map(|method| Seen::Before(A, plain(*method))));
+        assert_eq!(
+            rig.engine.seen(),
+            expected,
+            "a failed read calls no `after`"
+        );
     }
 
     #[test]
@@ -1324,6 +1443,10 @@ mod tests {
             Method::Now => (Port::RecordStore, true, false),
             Method::Get => (Port::RecordStore, true, false),
             Method::Scan => (Port::RecordStore, true, false),
+            Method::EventByDelivery => (Port::RecordStore, true, false),
+            Method::PendingSummary => (Port::RecordStore, true, false),
+            Method::PendingByCorrelation => (Port::RecordStore, true, false),
+            Method::OpenWaitsOfTask => (Port::RecordStore, true, false),
             Method::Commit => (Port::RecordStore, true, true),
             Method::BlobPut => (Port::BlobStore, false, false),
             Method::BlobGet => (Port::BlobStore, false, false),
@@ -1340,6 +1463,10 @@ mod tests {
             Method::Now,
             Method::Get,
             Method::Scan,
+            Method::EventByDelivery,
+            Method::PendingSummary,
+            Method::PendingByCorrelation,
+            Method::OpenWaitsOfTask,
             Method::Commit,
             Method::BlobPut,
             Method::BlobGet,
