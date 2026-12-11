@@ -1466,6 +1466,18 @@ mod conformance {
             let until = Timestamp::from_millis(60_000);
             let provision = |until| compute.provision(owner, until).expect("provision answers");
             let instance = provision(until);
+            assert_eq!(
+                sandbox.probe(ResourceHandle::Workspace(instance)),
+                Presence::Live,
+                "the workspace of a live instance is live with no job"
+            );
+            let never = Instance::new(u64::MAX);
+            for handle in [
+                ResourceHandle::Workspace(never),
+                ResourceHandle::Cache(never),
+            ] {
+                assert_eq!(sandbox.probe(handle), Presence::Gone, "never issued");
+            }
 
             conformance(&sandbox, instance, COMMANDS, 1);
             conformance(&sandbox, instance, COMMANDS, 2);
@@ -1488,11 +1500,12 @@ mod conformance {
             assert_eq!(sandbox.recovery(ResourceKind::Cache), Recovery::Recompute);
 
             let logged_job = job(1);
-            let submit = |id, command: &[u8]| {
+            let submit_on = |on, id, command: &[u8]| {
                 sandbox
-                    .submit(instance, id, command)
+                    .submit(on, id, command)
                     .map_err(|error| error.kind())
             };
+            let submit = |id, command: &[u8]| submit_on(instance, id, command);
             assert_eq!(submit(logged_job, b"\x01log"), Ok(Submitted::New));
             sandbox.append(logged_job, b"ab");
             assert_eq!(read(&sandbox, logged_job, 0, 1), logged(b"a", 1));
@@ -1510,6 +1523,18 @@ mod conformance {
                 Err(PortErrorKind::Refused),
                 "a read past the end is refused"
             );
+            assert_eq!(
+                sandbox.log(logged_job, 5, 0).map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a read past the end is refused before a max of 0 returns nothing"
+            );
+            let other = provision(until);
+            assert_eq!(
+                submit_on(other, logged_job, b"\x01log elsewhere"),
+                Ok(Submitted::Duplicate),
+                "the key is the correlation id alone, across instances"
+            );
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
 
             let calls_before = sandbox.submitted().len();
             let mut calls = Vec::new();
@@ -1561,6 +1586,28 @@ mod conformance {
             assert_eq!(submit(lost, b"\x01lost"), Ok(Submitted::Duplicate));
             call(lost, Err(PortErrorKind::OutcomeUnknown));
             call(lost, Ok(Submitted::Duplicate));
+            let consumed = job(21);
+            sandbox.fail_next_submit(PortErrorKind::Refused);
+            sandbox.sever();
+            assert_eq!(
+                submit(consumed, b"\x01severed"),
+                Err(PortErrorKind::Unavailable),
+                "a severed call answers Unavailable and consumes the armed fault"
+            );
+            assert_eq!(
+                submit(logged_job, b"\x01log"),
+                Err(PortErrorKind::Unavailable),
+                "a severed call answers Unavailable before Duplicate"
+            );
+            sandbox.restore();
+            assert_eq!(
+                submit(consumed, b"\x01severed"),
+                Ok(Submitted::New),
+                "the fault was consumed and the severed call accepted nothing"
+            );
+            call(consumed, Err(PortErrorKind::Unavailable));
+            call(logged_job, Err(PortErrorKind::Unavailable));
+            call(consumed, Ok(Submitted::New));
             assert_eq!(
                 sandbox.submitted()[calls_before..],
                 calls[..],
@@ -1609,6 +1656,9 @@ mod conformance {
                     .map(|byte| format!("{byte:02x}"))
                     .collect();
                 assert_eq!(key.len(), 32, "the key is the id's 16 bytes in hexadecimal");
+                if id == job(30) {
+                    assert_eq!(key, "0000000000070000000000000000001e", "a known key");
+                }
                 let expected = Arrival::new(
                     DeliveryKey::new(&key).expect("a valid key"),
                     EventKind::new("tool-result").expect("a valid label"),
@@ -1620,6 +1670,19 @@ mod conformance {
                 assert_eq!(sandbox.probe(ResourceHandle::Job(id)), Presence::Live);
                 assert_eq!(read(&sandbox, id, 0, 64), before, "finish leaves the log");
             }
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox holds the job")]
+        fn append_to_a_job_never_submitted_panics() {
+            InMemorySandbox::new(Arc::new(InMemoryCompute::default())).append(job(1), b"a");
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox holds the job")]
+        fn finish_of_a_job_never_submitted_panics() {
+            let _arrival =
+                InMemorySandbox::new(Arc::new(InMemoryCompute::default())).finish(job(1), b"r");
         }
     }
 

@@ -129,7 +129,7 @@ pub struct Submission {
 /// stands in that adapter's live set, so an instance past its `until` that no `reap` has ended reads live. It
 /// declares `Rebuild` for a workspace and `Recompute` for a cache. Its controls set what a peer would do: a
 /// job's output, its result, a failed or lost submit and an authority out of reach. A control that names a job
-/// the adapter does not hold panics.
+/// with no accepted submit panics; a job of an ended instance still takes `append` and `finish`.
 #[derive(Debug)]
 pub struct InMemorySandbox {
     compute: Arc<InMemoryCompute>,
@@ -156,12 +156,17 @@ struct Job {
     log: Vec<u8>,
 }
 
+/// The kind of a failed answer, so a suite compares answers by kind and leaves the detail aside.
+fn error_kind<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
+    answer.map_err(|error| error.kind())
+}
+
 /// The event kind of the arrival that `InMemorySandbox::finish` returns.
 const TOOL_RESULT: &str = "tool-result";
 
 /// Rows 2 to 5 of `Sandbox::submit`'s order over a reached authority: the check of an accepted id and the insert
 /// of a new job happen under one hold of the caller's lock.
-fn accept(
+fn admit_job(
     jobs: &mut BTreeMap<CorrelationId, Job>,
     live: bool,
     instance: Instance,
@@ -271,23 +276,22 @@ impl Sandbox for InMemorySandbox {
         let live = self.compute.holds(sandbox);
         let mut state = self.state();
         let fault = state.fault.take();
-        let answer = match (state.severed, fault) {
-            (true, _) => Err(PortError::new(
+        let answer = if state.severed {
+            Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "the sandbox is out of reach",
-            )),
-            (false, Some(Fault::Fail(kind))) => {
-                Err(PortError::new(kind, "the submit failed as armed"))
-            }
-            (false, lose) => {
-                let answer = accept(&mut state.jobs, live, sandbox, correlation, command);
-                match lose {
-                    Some(Fault::LoseResponse) => Err(PortError::new(
+            ))
+        } else {
+            match fault {
+                Some(Fault::Fail(kind)) => Err(PortError::new(kind, "the submit failed as armed")),
+                Some(Fault::LoseResponse) => {
+                    let _applied = admit_job(&mut state.jobs, live, sandbox, correlation, command);
+                    Err(PortError::new(
                         PortErrorKind::OutcomeUnknown,
                         "the submit's response was lost",
-                    )),
-                    Some(Fault::Fail(_)) | None => answer,
+                    ))
                 }
+                None => admit_job(&mut state.jobs, live, sandbox, correlation, command),
             }
         };
         state.submitted.push(Submission {
@@ -399,34 +403,27 @@ pub fn conformance_recovery(
         CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
             .expect("time 0 lies inside the id range")
     });
-    let kind = |answer: Result<Submitted, PortError>| answer.map_err(|error| error.kind());
-    let log_kind = |answer: Result<JobLog, PortError>| answer.map_err(|error| error.kind());
     let empty = |next| {
         Ok(JobLog {
             bytes: Vec::new(),
             next,
         })
     };
-    let four = || {
-        let mut handles = ResourceKind::ALL
-            .map(|kind| handle_of(kind, a, instance))
-            .to_vec();
-        handles.push(ResourceHandle::Job(b));
-        handles
-    };
+    let [job, workspace, cache] = ResourceKind::ALL.map(|kind| handle_of(kind, a, instance));
+    let three = [job, workspace, cache];
+    let four = [job, workspace, cache, ResourceHandle::Job(b)];
     let probes = |handles: &[ResourceHandle]| -> Vec<Presence> {
         handles
             .iter()
             .map(|&handle| sandbox.probe(handle))
             .collect()
     };
-    let three = &four()[..3];
     let v1: &[u8] = &[COMMAND_V1];
 
-    for each in ResourceKind::ALL {
+    for kind in ResourceKind::ALL {
         assert_eq!(
-            sandbox.recovery(each),
-            sandbox.recovery(each),
+            sandbox.recovery(kind),
+            sandbox.recovery(kind),
             "recovery answers the same value on every call"
         );
     }
@@ -443,7 +440,7 @@ pub fn conformance_recovery(
     );
     for command in [&[][..], &[0], &[COMMAND_V1 + 1]] {
         assert_eq!(
-            kind(sandbox.submit(instance, a, command)),
+            error_kind(sandbox.submit(instance, a, command)),
             Err(PortErrorKind::Refused),
             "a command that is empty or of another version is refused"
         );
@@ -454,7 +451,7 @@ pub fn conformance_recovery(
         "a refused submit accepts no job"
     );
     assert_eq!(
-        kind(sandbox.submit(instance, a, v1)),
+        error_kind(sandbox.submit(instance, a, v1)),
         Ok(Submitted::New),
         "a version 1 command on a live instance is accepted"
     );
@@ -465,85 +462,93 @@ pub fn conformance_recovery(
         Presence::Gone,
     ];
     assert_eq!(
-        probes(&four()),
+        probes(&four),
         live,
         "the job, the workspace and the cache of a live instance are live, a job never submitted is gone"
     );
     assert_eq!(
-        log_kind(sandbox.log(a, 0, 0)),
+        error_kind(sandbox.log(a, 0, 0)),
         empty(0),
         "a read of 0 bytes returns none"
     );
     assert_eq!(
-        log_kind(sandbox.log(b, 0, 1)),
+        error_kind(sandbox.log(b, 0, 1)),
         Err(PortErrorKind::Refused),
         "the log of a job never submitted is refused"
     );
 
     reach(false);
     assert_eq!(
-        probes(&four()),
+        probes(&four),
         [Presence::Unknown; 4],
         "every probe while the authority is out of reach is unknown, never gone"
     );
     assert_eq!(
-        log_kind(sandbox.log(a, 0, 1)),
+        error_kind(sandbox.log(a, 0, 1)),
         Err(PortErrorKind::Unavailable),
         "a log read while the authority is out of reach is unavailable"
     );
     assert_eq!(
-        kind(sandbox.submit(instance, c, v1)),
+        error_kind(sandbox.submit(instance, c, v1)),
         Err(PortErrorKind::Unavailable),
         "a submit while the authority is out of reach is unavailable"
     );
 
     reach(true);
-    let mut restored = live.to_vec();
-    restored.push(Presence::Gone);
-    let mut five = four();
-    five.push(ResourceHandle::Job(c));
     assert_eq!(
-        probes(&five),
-        restored,
+        probes(&[
+            job,
+            workspace,
+            cache,
+            ResourceHandle::Job(b),
+            ResourceHandle::Job(c)
+        ]),
+        [
+            Presence::Live,
+            Presence::Live,
+            Presence::Live,
+            Presence::Gone,
+            Presence::Gone
+        ],
         "once the authority is back the probes answer as before, and an unavailable submit accepted nothing"
     );
     assert_eq!(
-        log_kind(sandbox.log(a, 0, 0)),
+        error_kind(sandbox.log(a, 0, 0)),
         empty(0),
         "the log reads again"
     );
 
     end(instance);
     assert_eq!(
-        probes(three),
+        probes(&three),
         [Presence::Gone; 3],
         "the job, the workspace and the cache of an ended instance are gone"
     );
     assert_eq!(
-        log_kind(sandbox.log(a, 0, 1)),
+        error_kind(sandbox.log(a, 0, 1)),
         Err(PortErrorKind::Refused),
         "the log of a job of an ended instance is refused"
     );
     assert_eq!(
-        kind(sandbox.submit(instance, c, v1)),
+        error_kind(sandbox.submit(instance, c, v1)),
         Err(PortErrorKind::Refused),
         "a submit on an ended instance is refused"
     );
     assert_eq!(
-        kind(sandbox.submit(instance, a, v1)),
+        error_kind(sandbox.submit(instance, a, v1)),
         Ok(Submitted::Duplicate),
         "a repeat under an accepted id answers Duplicate, an ended instance included"
     );
 
     reach(false);
     assert_eq!(
-        probes(three),
+        probes(&three),
         [Presence::Unknown; 3],
         "a handle that read gone reads unknown while the authority is out of reach"
     );
     reach(true);
     assert_eq!(
-        probes(three),
+        probes(&three),
         [Presence::Gone; 3],
         "a handle of an ended instance never reads live again"
     );
