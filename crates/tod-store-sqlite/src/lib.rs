@@ -311,8 +311,9 @@ impl SqliteStore {
     /// opened the file in: a rollback-mode file beside a non-empty log opens in write-ahead-log mode until a
     /// close removes the log.
     ///
-    /// The caller's connection owns its SQLite handle and holds no unfinalized statement: the handle closes that commentlint: allow(JUDGE)
-    /// connection, to free the write lock, when a `ROLLBACK` leaves its transaction open. The handle checks that commentlint: allow(JUDGE)
+    /// The caller's connection owns its SQLite handle, holds no unfinalized statement and is the source of no commentlint: allow(JUDGE)
+    /// unfinished backup: the handle closes that connection, to free the write lock, when a `ROLLBACK` leaves its commentlint: allow(JUDGE)
+    /// transaction open. The handle checks that commentlint: allow(JUDGE)
     /// `BEGIN`, `COMMIT` and `ROLLBACK` change the transaction state. An authorizer the caller installed that commentlint: allow(JUDGE)
     /// answers `Ignore` or `Deny` for the store's data statements or columns is outside this adapter's contract: commentlint: allow(JUDGE)
     /// such a hook can drop a write that the engine then reports as done. commentlint: allow(JUDGE)

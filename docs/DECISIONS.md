@@ -1748,8 +1748,11 @@ transaction holds the write lock against every other handle and process, and its
 committed, so a handle that kept it would stop the store's writers and answer reads off uncommitted rows. This
 also replaces the sentence of "One contract transaction is one SQL transaction" that a close that fails keeps the
 connection: the handle drops its connection whatever the close returns. The close fails only for a connection that
-holds an unfinalized statement, and the handle holds none when it closes; a connection that does not own its
-SQLite handle closes nothing, which `from_connection` asks its caller never to pass. The case
+holds an unfinalized statement or is the source of an unfinished backup, and the handle holds neither when it
+closes; a connection that does not own its SQLite handle closes nothing. `from_connection` asks its caller for a
+connection that owns its handle, holds no unfinalized statement and is the source of no unfinished backup. Where a
+caller broke one of those duties and the native close fails, the engine's writer lock can stay held until the
+process ends. The case
 `a_rollback_that_leaves_the_transaction_open_retires_the_connection` reads through each of the calls after the
 retirement.
 

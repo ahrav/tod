@@ -169,7 +169,9 @@ impl Inner {
 
     /// Ends an open transaction. Where `ROLLBACK` leaves it open, the handle closes its connection, which ends the commentlint: allow(JUDGE)
     /// transaction and frees the write lock in this call, and holds none from then on, whatever the close commentlint: allow(JUDGE)
-    /// returns; every later call then refuses. commentlint: allow(JUDGE)
+    /// returns; every later call then refuses. Where a caller broke one of `from_connection`'s duties for the commentlint: allow(JUDGE)
+    /// connection (no unfinalized statement, no unfinished backup with it as the source) and the native close commentlint: allow(JUDGE)
+    /// fails, the engine's writer lock can stay held until the process ends. commentlint: allow(JUDGE)
     fn roll_back(&mut self) -> Result<(), Fault> {
         let Some(connection) = &self.connection else {
             return Ok(());
