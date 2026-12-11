@@ -282,11 +282,15 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "tod-kernel",
 ]
 
 [[package]]
 name = "tod-kernel"
 version = "0.1.0"
+dependencies = [
+ "tod-core",
+]
 
 [[package]]
 name = "tod-sim"
