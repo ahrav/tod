@@ -1,0 +1,85 @@
+# Decisions
+
+Each design decision of Tod's workspace stands here with its reason, under the area it belongs to, and enters in
+the commit that makes it. A later change to a recorded decision adds a new entry that names the one it replaces
+and says why.
+
+## Workspace
+
+### The toolchain is pinned to stable 1.100.1
+
+`rust-toolchain.toml` pins the channel `1.100.1` with `clippy` and `rustfmt`. It is the stable release that the
+aarch64 build host's toolchain image carries, as `rustc -vV` reports it (release 1.100.1, host
+`aarch64-unknown-linux-gnu`), and it builds edition 2024 with resolver 3. A pinned release gives every gate run,
+grader run and bench run the same compiler and the same lints; a move to a newer release is a new entry here.
+
+### Four crates, each with its layer
+
+The root is a virtual workspace with `members = ["crates/*"]`, resolver 3 and edition 2024, which each crate
+takes from `[workspace.package]`, and `Cargo.lock` is committed. It holds four crates and no more, each with
+`publish = false` and its layer as `layer` under `[package.metadata.tod]`:
+
+| Crate | Layer | Role, filled by later tickets |
+|---|---|---|
+| `crates/tod-core` | `core` | record types, supporting types, port traits with their in-memory adapters and conformance suites, the invariants as pure functions |
+| `crates/tod-kernel` | `core` | the kernel verbs over the core's ports |
+| `crates/tod-sim` | `tool` | the deterministic simulation rig |
+| `crates/tod` | `bin` | the `tod` binary and the bench targets of the six measures |
+
+The grader and the measures find each role by its directory name, so exactly one directory name contains `core`,
+one `kernel` and one `sim`. The kernel sits in the `core` layer because it does no I/O of its own: it reaches
+time, randomness and storage through the core's ports, and the `core` layer is a peer layer, so the kernel may
+depend on the core. A real adapter gets a crate of its own in the `adapter` layer when it is built. The three
+libraries start empty and with no dependency, since `cargo machete` fails a declared dependency that no source
+file uses.
+
+### No license yet (OQ1)
+
+The repository carries no license file and no `license` field, and every crate sets `publish = false`. This is
+the working assumption held for the repository's owner, who chooses the license before a crate is published or
+an outside contribution is accepted. `publish = false` also keeps the workspace's own crates out of the
+dependency policy's license check, because that policy sets its private-crate setting to ignore unpublished
+crates.
+
+## Records
+
+## Ports
+
+## Kernel verbs
+
+## Invariant tests
+
+## Measures
+
+### Bench targets print budgets, and a budget only tightens
+
+The package `tod` holds one bench target for each of the six measures, named by the measure and declared with
+`harness = false`, and sets `autobenches = false`, so the six `[[bench]]` tables are its whole set of bench
+targets. Each target's `main` passes its own target name to `print_budget_line` of the package's library target,
+which looks it up in the budget table `BUDGETS` and prints one line,
+`tod-measure {"measure": "<name>", "value": <number>}`, with that budget as the value. Keying the lookup on the
+target's own name makes each target print its own measure's budget, and a unit test ties every row of the table
+to a `[[bench]]` table of its name. A bench target cannot reach a module of the binary, so the table stands in
+the library.
+
+| Measure | Unit, better | Budget |
+|---|---|---|
+| `burst_intake` | events/s, higher | 32 |
+| `recovery_throughput` | items/s, higher | 32 |
+| `oldest_pending_age` | s, lower | 60 |
+| `bytes_per_event` | bytes, lower | 4096 |
+| `hot_bytes` | bytes, lower | 409,600,000 |
+| `cost_per_accepted_report` | usd, lower | decision 12 of the specification; `BUDGETS` in `crates/tod/src/lib.rs` holds it |
+
+A budget is an estimate from the build plan, so every reading of these targets is a budget and is reported as
+one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
+than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would
+loosen one is a new entry here that names this one.
+
+### No entry loosens a budget
+
+This entry replaces the last sentence of "Bench targets print budgets, and a budget only tightens", which let a
+new entry loosen a budget. A budget only tightens: a change may raise a higher-is-better budget or lower a
+lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
+each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
+measurement above a budget goes to the campaign's lead.
