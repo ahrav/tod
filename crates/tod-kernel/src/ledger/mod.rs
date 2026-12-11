@@ -39,8 +39,6 @@ pub(crate) fn operation_id(task: &Task, request: &EffectRequest) -> OperationId 
     )
 }
 
-/// A destination error of kind `Unavailable` took no effect, so the operation stays `Dispatched`; `Refused` is
-/// the destination's definite refusal; every other kind leaves the outcome unknown.
 fn delivery_outcome(
     delivered: Result<Receipt, PortError>,
 ) -> Result<(OperationState, Option<Receipt>), KernelError> {
@@ -317,14 +315,19 @@ impl Kernel {
     /// conflicts through every attempt. The first error ends the call with earlier confirmations stored and the
     /// later rows as they stand.
     pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
-        let held = self.records_holding::<Operation>(&IndexEntry::OperationTask(task))?;
-        for (operation, _) in held {
-            match operation.state {
-                OperationState::Dispatched | OperationState::Unknown => {
-                    self.reconcile(operation.id)?;
+        let open = self.select_indexed(&IndexEntry::OperationTask(task), |row| {
+            let Record::Operation(operation) = row.record() else {
+                return Err(KernelError::Unavailable);
+            };
+            Ok(match operation.state {
+                OperationState::Dispatched | OperationState::Unknown => Some(operation.id),
+                OperationState::Intended | OperationState::Confirmed | OperationState::Failed => {
+                    None
                 }
-                OperationState::Intended | OperationState::Confirmed | OperationState::Failed => {}
-            }
+            })
+        })?;
+        for id in open {
+            self.reconcile(id)?;
         }
         Ok(())
     }

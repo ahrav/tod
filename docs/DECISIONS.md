@@ -3557,14 +3557,14 @@ signature, and once the key holds, the token rejects nothing more.
   as a receipt carries none, so a lost lease does not stop it; where it finds a stored `Confirmed` or `Failed`,
   the state machine refuses the move and the stored row and its version stand.
 - `conformance_shared(destination, other, to, payloads, observe, run)` beside `conformance`: in sequence, a
-  write delivered through one handle is absent before, found and kept through the other; then, for each of 32
-  ids, eight threads, four on each handle, start behind one barrier and deliver under the id, each handle's
-  four with one payload and the two handles with different payloads, which swap from one id to the next; all
+  write delivered through one handle is absent before, found and kept through the other. Eight workers then
+  retry that id with different bytes from the original. Its known payload and receipt must survive every retry.
+  For each of 32 fresh ids, eight threads, four on each handle, start behind one barrier and deliver under
+  the id. Each handle's four threads use one payload. The two handles swap payloads from one id to the next. All
   eight get one receipt while the destination holds one write of one payload. A worker waits for its permit
   until all eight are spawned, so a failed spawn ends the call without a round half started. Past the barrier
-  each worker counts itself and yields until all eight have left it, and then delivers: a barrier releases its
-  waiters over a span longer than a short check-then-store window, and the count starts the two handles'
-  deliveries inside that window. The ids differ
+  each worker counts itself and yields until all eight have left it. All eight are then ready to deliver;
+  the scheduler decides whether calls overlap inside the adapter. The ids differ
   by subject, since a finding's id leaves the task out, and the two handles deliver records of two tasks that
   serve one finding. The threads run inside the function through `std::thread::scope`, so every adapter's suite
   runs them; they are the first threads in the core's `src/`. The core's case passes the one in-memory value
@@ -3576,9 +3576,9 @@ signature, and once the key holds, the token rejects nothing more.
 - Both suite functions have cases of their own under `conformance::destination` in the core. `conformance`
   passes a control destination that keeps the key rule, and stops at each of its two faults: a `lookup` that
   finds no write, and a second write stored under a held id. A recording pair of handles over one in-memory
-  store lists the `deliver` calls of `conformance_shared`: one on each handle in sequence, then eight for each of
-  32 further ids, four on each handle with one payload, the two handles' payloads different and swapped from one
-  id to the next, each record with its handle's task and the hash of its payload. The in-memory case runs both
+  store lists the `deliver` calls of `conformance_shared`: one on each handle in sequence, eight retries,
+  then eight for each of 32 further ids. Each handle uses one payload per id and swaps payloads with its peer
+  at the next id. Each record names its handle's task and the hash of its payload. The in-memory case runs both
   suites a second time over one destination id, each under a run of its own, which holds the ids of two runs
   apart. The start barrier and the count behind it change how often two deliveries overlap and leave the calls
   as they are, so their effect is a rate, measured in a scratch run and stated in the pull request.
@@ -3602,10 +3602,12 @@ where `Unknown` gives `OutcomeUnknown` and `Confirmed` and `Failed` return the s
 denial and the lookup of a send again rest on rows whose versions held when read again, and a granted first send
 rests its grant on the mark's version checks of the task, each scope of the chain and the operation; for a send
 again, the lookup; `PayloadMissing`; the mark; the
-send; the outcome commit. `Unavailable` from `deliver` leaves the row `Dispatched`.
+send; the outcome commit. When `deliver` returns `Unavailable`, `dispatch` returns that error without an
+outcome commit. The mark stays `Dispatched` unless another writer changed it. A peer's confirmation stands.
 
-`reconcile_task(task)` pages `records_with` over `OperationTask` of the task to the end and, for each operation
-it reads as `Dispatched` or `Unknown`, in ascending id order, calls `reconcile`: one lookup, and a held write
+`reconcile_task(task)` pages `records_with` over `OperationTask` of the task to the end, retaining only the ids
+it reads as `Dispatched` or `Unknown`. This bounds temporary storage to one page plus the open ids even when a
+task has a long history of settled operations. In ascending id order it calls `reconcile`: one lookup, and a held write
 confirms the operation with its receipt; `reconcile` reads the row again, so a row settled since the index read
 takes no lookup. It never sends, takes no lease, reads no task row and returns
 `Ok` for a task that holds no operation or is absent. A failed index read or lookup ends the call with

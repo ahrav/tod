@@ -277,6 +277,10 @@ const THREADS_PER_HANDLE: usize = 4;
 /// and the destination holds one write with one of the two payloads. The ids differ by subject, and the two
 /// handles deliver records of two tasks that serve one finding.
 ///
+/// Either payload can win a fresh race, so the final payload alone cannot distinguish a first write from a
+/// replacement. Both handles retry the sequentially established write with different bytes from the original
+/// so that a replacement by either handle is detectable.
+///
 /// # Panics
 ///
 /// The suite panics on two equal payloads, on any error a port call returns, and at the first result that
@@ -335,16 +339,20 @@ pub fn conformance_shared(
     reworded.payload_hash = ContentHash::of(new_wording);
     assert_eq!(
         other.deliver(&reworded, new_wording),
-        Ok(receipt),
+        Ok(receipt.clone()),
         "the other handle's delivery under the id keeps the write and its receipt"
     );
     assert_eq!(observe(first.id), [wording], "one write under the id");
 
     let handles = [destination, other];
     let count = handles.len() * THREADS_PER_HANDLE;
-    for n in 1..=OVERLAPPED_IDS {
+    for n in 0..=OVERLAPPED_IDS {
         let sent = [0, 1].map(|side| {
-            let payload = payloads[(side + usize::from(n)) % 2];
+            let payload = if n == 0 {
+                new_wording
+            } else {
+                payloads[(side + usize::from(n)) % 2]
+            };
             (records(n, payload)[side].clone(), payload)
         });
         let id = sent[0].0.id;
@@ -392,10 +400,22 @@ pub fn conformance_shared(
             "{count} overlapping deliveries under id {id:?} of round {n} get one receipt: {receipts:?}"
         );
         let held = observe(id);
-        assert!(
-            held.len() == 1 && payloads.contains(&held[0].as_slice()),
-            "{count} overlapping deliveries under id {id:?} of round {n} hold one write of one payload: {held:?}"
-        );
+        if n == 0 {
+            assert_eq!(
+                held,
+                [wording],
+                "concurrent retries keep the original payload"
+            );
+            assert_eq!(
+                receipts[0], receipt,
+                "concurrent retries return the original receipt"
+            );
+        } else {
+            assert!(
+                held.len() == 1 && payloads.contains(&held[0].as_slice()),
+                "{count} overlapping deliveries under id {id:?} of round {n} hold one write of one payload: {held:?}"
+            );
+        }
         for (handle, (record, _)) in handles.into_iter().zip(&sent) {
             assert_eq!(
                 lookup(handle, record),

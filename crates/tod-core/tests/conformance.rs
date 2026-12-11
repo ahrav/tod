@@ -360,16 +360,22 @@ mod conformance {
             LookupFindsNone,
             /// A `deliver` under a held id stores a second write and returns the first write's receipt.
             SecondWrite,
+            OverwriteOnRetry,
         }
 
-        /// A destination over its own list of writes, which holds the key rule except for its `fault`.
+        struct ControlWrite {
+            id: OperationId,
+            payload: Vec<u8>,
+            receipt: Receipt,
+            writer: std::thread::ThreadId,
+        }
+
         struct Faulty {
             fault: Fault,
-            writes: Mutex<Vec<(OperationId, Vec<u8>, Receipt)>>,
+            writes: Mutex<Vec<ControlWrite>>,
         }
 
         impl Faulty {
-            /// Runs `conformance` over a new `Faulty` destination with `fault`.
             fn judged(fault: Fault) {
                 let destination = Self {
                     fault,
@@ -378,18 +384,29 @@ mod conformance {
                 let tracker = DestinationId::new("tracker").expect("a valid destination");
                 let observe = |id: OperationId| -> Vec<Vec<u8>> {
                     let writes = destination.writes.lock().expect("no holder panicked");
-                    let held = writes.iter().filter(|(held, _, _)| *held == id);
-                    held.map(|(_, payload, _)| payload.clone()).collect()
+                    let held = writes.iter().filter(|write| write.id == id);
+                    held.map(|write| write.payload.clone()).collect()
                 };
-                conformance(&destination, &tracker, [b"one", b"two"], &observe, 7);
+                let payloads: [&[u8]; 2] = [b"one", b"two"];
+                if fault == Fault::OverwriteOnRetry {
+                    conformance_shared(&destination, &destination, &tracker, payloads, &observe, 7);
+                } else {
+                    conformance(&destination, &tracker, payloads, &observe, 7);
+                }
             }
         }
 
         impl Destination for Faulty {
             fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
                 let mut writes = self.writes.lock().expect("no holder panicked");
-                let held = writes.iter().find(|(held, _, _)| *held == operation.id);
-                let held = held.map(|(_, _, receipt)| receipt.clone());
+                let caller = std::thread::current().id();
+                let held = writes.iter_mut().find(|write| write.id == operation.id);
+                let held = held.map(|write| {
+                    if self.fault == Fault::OverwriteOnRetry && caller != write.writer {
+                        write.payload = payload.to_vec();
+                    }
+                    write.receipt.clone()
+                });
                 if self.fault != Fault::SecondWrite
                     && let Some(receipt) = held
                 {
@@ -397,7 +414,12 @@ mod conformance {
                 }
                 let text = format!("receipt-{}", writes.len() + 1);
                 let receipt = held.unwrap_or(Receipt::new(&text).expect("a valid receipt"));
-                writes.push((operation.id, payload.to_vec(), receipt.clone()));
+                writes.push(ControlWrite {
+                    id: operation.id,
+                    payload: payload.to_vec(),
+                    receipt: receipt.clone(),
+                    writer: caller,
+                });
                 Ok(receipt)
             }
 
@@ -406,8 +428,8 @@ mod conformance {
                     return Ok(None);
                 }
                 let writes = self.writes.lock().expect("no holder panicked");
-                let held = writes.iter().find(|(held, _, _)| *held == operation.id);
-                Ok(held.map(|(_, _, receipt)| receipt.clone()))
+                let held = writes.iter().find(|write| write.id == operation.id);
+                Ok(held.map(|write| write.receipt.clone()))
             }
         }
 
@@ -426,6 +448,12 @@ mod conformance {
         #[should_panic(expected = "a second delivery keeps the first write")]
         fn suite_refuses_a_second_write_under_one_id() {
             Faulty::judged(Fault::SecondWrite);
+        }
+
+        #[test]
+        #[should_panic(expected = "concurrent retries keep the original payload")]
+        fn shared_suite_refuses_overwrite_on_concurrent_retry() {
+            Faulty::judged(Fault::OverwriteOnRetry);
         }
 
         /// One `deliver` call as a `Recording` handle received it.
@@ -480,7 +508,8 @@ mod conformance {
             conformance_shared(&handle(0), &handle(1), &tracker, payloads, &observe, 8);
 
             let calls = calls.into_inner().expect("no holder panicked");
-            let (sequential, raced) = calls.split_at(2);
+            let (sequential, concurrent) = calls.split_at(2);
+            let (retries, raced) = concurrent.split_at(8);
             let sent = |call: &Call| (call.side, call.id, call.payload.clone());
             let first = sequential[0].id;
             assert_eq!(
@@ -490,6 +519,19 @@ mod conformance {
             );
             let tasks = [sequential[0].task, sequential[1].task];
             assert_ne!(tasks[0], tasks[1], "the two handles deliver for two tasks");
+            for side in [0, 1] {
+                assert_eq!(
+                    retries.iter().filter(|call| call.side == side).count(),
+                    4,
+                    "each handle retries the held write four times"
+                );
+            }
+            assert!(
+                retries
+                    .iter()
+                    .all(|call| call.id == first && call.payload == b"two"),
+                "both handles retry the known write with different bytes from the original"
+            );
             for call in &calls {
                 assert_eq!(
                     call.task, tasks[call.side],
