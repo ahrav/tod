@@ -54,9 +54,15 @@ impl FsBlobStore {
     ///
     /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint commentlint: allow(JUDGE)
     /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, commentlint: allow(JUDGE)
-    /// clears the main file's chunk size, and sets `max_page_count` to the page cap, or keeps the connection's commentlint: allow(JUDGE)
-    /// own limit where that is lower, and reads the engine's answer, so a put past the cap fails as a full commentlint: allow(JUDGE)
-    /// file, as the crate's error section states. commentlint: allow(JUDGE)
+    /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to commentlint: allow(JUDGE)
+    /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so commentlint: allow(JUDGE)
+    /// a put past the cap fails as a full file, as the crate's error section states. An accepted `adopt` leaves commentlint: allow(JUDGE)
+    /// these settings changed and gives the caller's checkpoint on close back. A refused `adopt` drops the commentlint: allow(JUDGE)
+    /// connection with its checkpoint on close held, or interrupted and given back as `release` states, and commentlint: allow(JUDGE)
+    /// with the settings its checks reached: a refusal at the transaction, file or length check leaves every commentlint: allow(JUDGE)
+    /// other setting as the caller gave it; from the next step on the chunk size is cleared and `mmap_size` is commentlint: allow(JUDGE)
+    /// 0, so the close's checkpoint writes whole pages alone, and from the synchronous level on `synchronous` commentlint: allow(JUDGE)
+    /// and `read_uncommitted` are set too. commentlint: allow(JUDGE)
     /// The caller opens the connection on a private cache and the engine's default file system, finalizes commentlint: allow(JUDGE)
     /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes, commentlint: allow(JUDGE)
     /// the file's length, the engine files and their link counts before the engine opens the file. A commentlint: allow(JUDGE)
@@ -191,7 +197,8 @@ impl FsBlobStore {
     /// `install` admits the connection, which holds its close checkpoint, and then restores `saved`, or the
     /// engine's default for the lazy open. A refused connection closes with its close checkpoint held, so the
     /// close copies no frame into the refused file. Where `admit` found no log, index or journal beside the file
-    /// before its first read (`made`), `release` lets the close remove the log and index that read made.
+    /// before its first read (`made`), which it reads after it cleared the chunk size and the memory map,
+    /// `release` lets the close remove the log and index that read made.
     fn install(
         &self,
         state: &mut State,
@@ -238,6 +245,10 @@ impl FsBlobStore {
                     .len(),
             )?;
         }
+        connection
+            .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
+            .map_err(OpenError::engine(CHUNK))?;
+        set(connection, "mmap_size", 0, "turn off the memory map")?;
         *made = !orphaned(&self.path(compartment)).map_err(OpenError::io(METADATA))?;
         set(
             connection,
@@ -284,9 +295,6 @@ impl FsBlobStore {
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));
         }
-        connection
-            .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
-            .map_err(OpenError::engine(CHUNK))?;
         let page: i64 = scalar(connection, "PRAGMA main.page_size", CAP)?;
         let own: i64 = scalar(connection, "PRAGMA main.max_page_count", CAP)?;
         let cap = self.bound.pages(page).min(own);
@@ -338,11 +346,14 @@ impl Bound {
     }
 }
 
-/// `release` interrupts a refused connection and gives its close checkpoint back. The interrupt stays set
-/// until a statement starts, and none runs before the close, so the close's checkpoint stops before it copies
-/// a frame's first page: where frames wait in the log, the close fails its checkpoint and keeps the log and
-/// index, and where none wait and the close is the file's last, which the engine learns from a lock on the
-/// file that no other connection holds, the engine removes both. The file's bytes stay as they were.
+/// `release` interrupts a refused connection and gives its close checkpoint back. `admit` cleared the main
+/// file's chunk size and set `mmap_size` to 0 before `made` was read, so the size hint that the close's
+/// checkpoint sends before it reads the interrupt neither rounds the file to a chunk nor extends it to the
+/// log's committed size. The interrupt stays set until a statement starts, and none runs before the close,
+/// so the close's checkpoint stops before it copies a frame's first page: where frames wait in the log, the
+/// close fails its checkpoint and keeps the log and index, and where none wait and the close is the file's
+/// last, which the engine learns from a lock on the file that no other connection holds, the engine removes
+/// both. The file's length and bytes stay as they were.
 pub(crate) fn release(connection: &Connection) {
     connection.get_interrupt_handle().interrupt();
     drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, false));

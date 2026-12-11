@@ -466,4 +466,93 @@ mod adopt {
         drop(store);
         dir.finish();
     }
+
+    /// A refused `adopt` of a connection with a chunk size of 64 KiB, and of one with a memory map of 1 MiB,
+    /// leaves the compartment's file at the length it had while a peer's frames wait in the log. No log or
+    /// index stands beside the file when `adopt` takes the connection, so the refusal at `query_only` gives
+    /// the close checkpoint back. A progress handler on the connection lets a peer handle commit a put of
+    /// 20,000 bytes once the connection's first read made the log, and the peer drops while the connection
+    /// holds its lock, so the refused close is the file's last and finds the peer's frames. That close's
+    /// checkpoint sends its size hint before its first interrupt check: a chunk rounds the file up to
+    /// 65,536 bytes and a memory map extends it to the peer's committed size.
+    #[test]
+    fn a_refused_adopt_beside_a_peers_frames_keeps_the_files_length() {
+        for setting in ["the chunk size", "the memory map"] {
+            let at = compartment(10);
+            let (dir, root) = stored("a_refused_adopt_keeps_the_files_length", at, b"warm");
+            let path = file_of(&root, at);
+            let mut log = path.clone().into_os_string();
+            log.push("-wal");
+            let log = PathBuf::from(log);
+            let mut connection = engine_open(&path);
+            if setting == "the chunk size" {
+                connection
+                    .file_control(
+                        Some(rusqlite::MAIN_DB),
+                        rusqlite::FileControl::ChunkSize(&mut (64 << 10)),
+                    )
+                    .expect("set the chunk size");
+            } else {
+                let mapped: i64 = connection
+                    .query_row("PRAGMA mmap_size = 1048576", [], |row| row.get(0))
+                    .expect("set the memory map");
+                assert_eq!(mapped, 1 << 20, "the engine maps the file");
+            }
+            connection
+                .execute_batch("PRAGMA query_only = 1")
+                .expect("make the connection read only");
+            let before = fs::read(&path).expect("read the file");
+            assert!(
+                !log.exists(),
+                "{setting}: no log stands before adopt's first read"
+            );
+            let peer = Arc::new(AtomicBool::new(false));
+            let (fired, at_root, at_log) = (Arc::clone(&peer), root.clone(), log.clone());
+            let payload = vec![0x5A_u8; 20_000];
+            let put = payload.clone();
+            connection
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        if !fired.load(Ordering::SeqCst) && at_log.exists() {
+                            fired.store(true, Ordering::SeqCst);
+                            let peer = open(&at_root);
+                            assert_eq!(peer.put(at, &put), Ok(ContentHash::of(&put)));
+                        }
+                        false
+                    }),
+                )
+                .expect("install the progress handler");
+            let store = open(&root);
+            assert_eq!(
+                store.adopt(at, connection),
+                Err(OpenError::Unsupported {
+                    check: "check that the connection writes"
+                }),
+                "{setting}"
+            );
+            assert!(peer.load(Ordering::SeqCst), "{setting}: the peer committed");
+            let after = fs::read(&path).expect("read the file");
+            assert_eq!(
+                after.len(),
+                before.len(),
+                "{setting}: the refused close keeps the file's length"
+            );
+            assert!(after == before, "{setting}: the file's bytes stay");
+            let frames = fs::metadata(&log).map_or(0, |found| found.len());
+            assert!(frames > 0, "{setting}: the log keeps the peer's frames");
+            assert_eq!(
+                store.get(at, &ContentHash::of(&payload)),
+                Ok(Some(payload.clone())),
+                "{setting}"
+            );
+            assert_eq!(
+                store.get(at, &ContentHash::of(b"warm")),
+                Ok(Some(b"warm".to_vec())),
+                "{setting}"
+            );
+            drop(store);
+            dir.finish();
+        }
+    }
 }

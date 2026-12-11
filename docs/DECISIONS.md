@@ -2723,10 +2723,11 @@ the count rounds up, so a length from 2^41 - 511 bytes on wraps at 512-byte page
 the store's own connections stop under that bound, so no acknowledged put through a connection the store
 opened or adopted carries a file past what a later open accepts (the fifth delta round's C8, corrected by the
 sixth and seventh delta rounds' C1 and C3 in "The cleared chunk size and the page cap hold the length
-bound"): after the checks, the lazy open and `adopt` clear the main file's chunk size, read the file's page
-size and the connection's own `max_page_count`, and set the engine's `max_page_count` to the page cap, the
-bound in whole pages of the file's page size, 2^31 - 1 at 1,024-byte pages, or to the connection's own limit
-where that is lower, and read the engine's answer. A put that would grow the file past the cap fails at the upsert, ahead of its commit, with the
+bound"): ahead of the first check whose refusal gives the close checkpoint back, the lazy open and `adopt`
+clear the main file's chunk size and set `mmap_size` to 0 (the eighth delta round's C5); after the checks they
+read the file's page size and the connection's own `max_page_count`, and set the engine's `max_page_count` to
+the page cap, the bound in whole pages of the file's page size, 2^31 - 1 at 1,024-byte pages, or to the
+connection's own limit where that is lower, and read the engine's answer. A put that would grow the file past the cap fails at the upsert, ahead of its commit, with the
 engine's full error, which is `Unavailable` of class full and quarantines the handle, as every engine error
 of the upsert does; a new handle opens the compartment and reads the earlier payloads. The cap is computed
 after the checks because the bound in pages depends on the file's page size, which a statement that loads
@@ -2773,7 +2774,8 @@ adapters share code through the core alone, and the core holds no engine code.
 ### The cleared chunk size and the page cap hold the length bound
 
 This entry stood as "The page cap leaves a chunk's slack under the length bound" until the seventh delta
-round. It replaces the page limit of the fifth delta round's C8 in "A compartment's file is checked as the
+round, and the eighth delta round, which read the merges of the base and the commits after them, corrected it
+in place again. It replaces the page limit of the fifth delta round's C8 in "A compartment's file is checked as the
 record store's file is", which set `max_page_count` once at admission to the length bound in pages and read
 it back (the sixth delta round's C1, which the decision panel held). The rule: no sequence of acknowledged
 puts through a connection the store opened or adopted leaves a compartment's file that a later lazy open or
@@ -2786,15 +2788,31 @@ bound and set the cap inside each put's write transaction; the seventh delta rou
 holds for one rounding alone: two store connections in turn, with chunks of 40 KiB and 64 KiB, left 262,144
 bytes past the small bound of 261,632 through a second put that takes no page.
 
-The lazy open and `adopt` now clear the main file's chunk size on each connection they install, after the
-checks and before the close checkpoint is given back, through rusqlite's safe `Connection::file_control`; the
-chunk size is a setting `adopt` changes on the caller's connection. A store connection then rounds the file
-to no chunk, and the file's length is its page count times its page size. Admission then sets
-`max_page_count` once to the page cap, the bound in whole pages of the file's page size, 2^31 - 1 at
-1,024-byte pages, or to an adopted connection's own limit where that is lower, and reads the engine's
-answer: an answer under the cap, or no row, which an authorizer that ignores the assignment gives, refuses
-the connection as `Unsupported` at the step "bound the file's pages" (the seventh delta round's C5). The
-engine answers the larger of the cap and the file's page count, and it raises a connection's limit to the
+The lazy open and `adopt` now clear the main file's chunk size, through rusqlite's safe
+`Connection::file_control`, and set `mmap_size` to 0 and read it back, on each connection they check, directly
+after the transaction, file and length checks and before they read whether a log, an index or a journal stands
+beside the file (`made`); both are settings `adopt` changes on the caller's connection. A store connection
+then rounds the file to no chunk, and the file's length is its page count times its page size. The eighth
+delta round's C5 found that the clear, which then ran after the checks, left every refusal between `made` and
+the clear, and the refusal at the cap, to give the close checkpoint back on a connection with the caller's
+chunk size or memory map: the close's checkpoint sends its size hint (`SQLITE_FCNTL_SIZE_HINT`) before it
+reads the interrupt, and the hint rounds the file up to a whole chunk, or under a memory map extends it to the
+log's committed size, so a refused `adopt` changed the file's length. The two settings follow the three checks
+that refuse before `made`, which keep the close checkpoint held and every other setting as the caller gave it:
+the file check runs before any setting, as "A compartment's file is checked as the record store's file is"
+states, and the engine answers the chunk control on a memory database with `SQLITE_NOTFOUND`. `mmap_size` is
+set by its pragma, which loads no schema, so that the pager's own limit is 0 as well: the pager hands its
+limit to the file again when it opens the log or changes the page size, which would undo a limit set through
+the file control alone. The case `a_refused_adopt_beside_a_peers_frames_keeps_the_files_length` in
+`tests/adopt.rs` adopts a connection with a chunk of 64 KiB, and one with a memory map of 1 MiB, that
+`query_only` refuses after a peer's put left frames in the log; on its parent the file of 4,096 bytes stood at
+65,536 and at 23,552 bytes after the refusal, and it now keeps its length and bytes.
+
+Admission then sets `max_page_count` once to the page cap, the bound in whole pages of the file's page size,
+2^31 - 1 at 1,024-byte pages, or to an adopted connection's own limit where that is lower, and reads the
+engine's answer: an answer under the cap, or no row, which an authorizer that ignores the assignment gives,
+refuses the connection as `Unsupported` at the step "bound the file's pages" (the seventh delta round's C5).
+The engine answers the larger of the cap and the file's page count, and it raises a connection's limit to the
 file's page count at each read; no store connection now leaves a file past the cap for that raise to follow.
 
 Measured under the unit tests' small bound with the chunk size cleared, over the crate's 66 cases: (a) with
