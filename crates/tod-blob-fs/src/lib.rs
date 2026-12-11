@@ -25,11 +25,13 @@
 //! since `create` syncs the root's parent and the root, and `open` runs no sync. commentlint: allow(JUDGE)
 //!
 //! In both modes, a restore copies one snapshot of the root into a new directory and places the marker commentlint: allow(JUDGE)
-//! last, so that an interrupted restore leaves a root that `open` refuses. Under [`Durability::Full`] the commentlint: allow(JUDGE)
-//! restore also syncs the marker, each compartment's file and any log beside it, and then the root, before commentlint: allow(JUDGE)
-//! any connection opens a restored file, by `open`, by `adopt` or by any other program: the first put of a commentlint: allow(JUDGE)
-//! handle syncs the root and the log alone, and a repeat acknowledges a row it finds in the file with no commentlint: allow(JUDGE)
-//! sync of that file. The syncs belong to [`Durability::Full`] alone. commentlint: allow(JUDGE)
+//! last, so that a restore cut off before the marker leaves a root that `open` refuses. Under commentlint: allow(JUDGE)
+//! [`Durability::Full`] the restore first syncs each compartment's file and any log beside it, and the commentlint: allow(JUDGE)
+//! root; then it places the marker, syncs it and syncs the root again, as `create` does for its own commentlint: allow(JUDGE)
+//! marker, and a restore whose sync fails places no marker. Every sync finishes before any connection opens commentlint: allow(JUDGE)
+//! a restored file, by `open`, by `adopt` or by any other program: the first put of a handle syncs the root commentlint: allow(JUDGE)
+//! and the log alone, and a repeat acknowledges a row it finds in the file with no sync of that file. The commentlint: allow(JUDGE)
+//! syncs belong to [`Durability::Full`] alone. commentlint: allow(JUDGE)
 //!
 //! The engine opens its log with its powersafe-overwrite default: it assumes that a power loss during a commentlint: allow(JUDGE)
 //! write changes no byte outside the bytes written, and pads no log frame to a sector boundary; storage commentlint: allow(JUDGE)

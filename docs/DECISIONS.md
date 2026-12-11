@@ -2996,13 +2996,15 @@ before the store is used: the caller makes durable the entries that name the roo
 above it, the ancestors it made, renamed or linked among them, and the root's own entry too where it installed
 a store and passes it to `open`, since `create` syncs the root's parent and the root, and `open` runs no sync
 (the fourth delta round's C12, which the second and third delta rounds raised as C32 and C22). In both modes,
-a restore copies one snapshot of the root into a new directory and places the marker last, so that an
-interrupted restore leaves a root that `open` refuses. Under `Full` the restore also syncs the marker, each
-compartment's file and any log beside it, and then the root, before any connection opens a restored file, by
-`open`, by `adopt` or by any other program, as the restore rule of "The root's namespace and the engine files
-that travel together" states. The crate's documentation states both parts beside the path sentence, and
-`open` and `adopt` point to them; the syncs alone are a duty of `Full` (the fifth delta round's C5, split by
-the sixth delta round's C6, with its C2 and C3). The crate's tests kill processes, and a kill leaves the page cache in place, so they
+a restore copies one snapshot of the root into a new directory and places the marker last, so that a restore
+cut off before the marker leaves a root that `open` refuses. Under `Full` the restore first syncs each
+compartment's file and any log beside it, and the root; then it places the marker, syncs it and syncs the
+root again, as `create` does for its own marker; a restore whose sync fails places no marker; and every sync
+finishes before any connection opens a restored file, by `open`, by `adopt` or by any other program, as "A
+restore places the marker last, behind the syncs" states. The crate's documentation states both parts beside
+the path sentence, and `open` and `adopt` point to them; the syncs alone are a duty of `Full` (the fifth delta
+round's C5, split by the sixth delta round's C6, with its C2 and C3, and ordered by the seventh delta round's
+C1). The crate's tests kill processes, and a kill leaves the page cache in place, so they
 observe no power loss, no missing sync and no damage beside a write. Before a handle's first put into a compartment returns, the handle
 syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own, so a row that recovery of a
 killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat
@@ -3086,6 +3088,30 @@ for the path down to the root. A close leaves the log in
 place where it is not the file's last, where its connection keeps the checkpoint on close off, which `adopt`
 keeps from the caller, and where a refused connection closes with frames in its log (the third delta round's
 C27).
+
+### A restore places the marker last, behind the syncs
+
+This entry replaces the restore rule of "The root's namespace and the engine files that travel together", the
+sentence that begins "Before a store at the full sync level uses the restored files", which listed the marker
+first among the syncs and bounded them by the store's use of the files alone (the seventh delta round's C1 and
+C2). A marker placed before the syncs of the files it covers can stand after a power loss over a compartment's
+file, a log or a root entry that no sync covered, and `open` reads the marker alone, so `get` could answer
+none for a payload that a committed record names. Every other line of the replaced entry stands: one snapshot,
+a compartment's file moved with any log beside it, and a new directory.
+
+In both modes a restore copies one snapshot of the root into a new directory and places the marker last, so
+that a restore cut off before the marker leaves a root that `open` refuses. Under the full sync level the
+restore first syncs each compartment's file it placed, any log beside it, and the root; then it places the
+marker, syncs the marker and syncs the root again, as `create` does for its own marker, so that a marker a
+power loss leaves rests on synced files, logs and entries. A restore whose sync fails places no marker. Every
+sync finishes, and the restore closes its descriptors of the restored files, before any connection of any
+program opens a restored file, by `open`, by `adopt` or otherwise, a connection the caller opens and
+configures before `adopt` included, since closing a descriptor of a file releases every POSIX lock the process
+holds on it. The first put of a handle syncs the root and the log alone, and a repeat acknowledges a row it
+finds in the file with no sync of that file (C25 of the fourth delta round), so the restore's syncs are what
+cover the restored rows. Under `NoSync` the restore runs no sync. The entry that names the new root is the
+caller's, as "Two durability modes" states for the path down to the root. The crate's documentation states the
+order, and `open` and `adopt` point to it.
 
 ### The order for callers
 
