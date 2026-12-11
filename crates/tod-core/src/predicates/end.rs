@@ -484,6 +484,7 @@ mod tests {
         let tally = check_end(&unplanned.snapshot(), &expected());
         let open = Concern::Key(Key::Operation(operation_id(5, MAIL)));
         assert_violation(&tally, "end_operations", "I2.m", &open);
+        assert_eq!(tally.accepted_count("operation_of_blocked_task"), 0);
     }
 
     #[test]

@@ -418,6 +418,8 @@ mod tests {
             let tally = i2_a(&before.snapshot(), &after.snapshot());
             assert_eq!(tally.violations.len(), 1, "case {index}: {tally:?}");
             assert_violation(&tally, "i2_a", "I2.a", &concern);
+            let tally = check_step(&before.snapshot(), &after.snapshot());
+            assert_violation(&tally, "i2_a", "I2.a", &concern);
         }
     }
 
