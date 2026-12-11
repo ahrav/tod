@@ -142,7 +142,14 @@ mod tests {
 
     #[test]
     fn the_state_history_passes_every_check() {
-        let tally = check_state(&history().snapshot());
+        let snapshot = history().snapshot();
+        for (source, log) in snapshot.sources() {
+            let cursor = snapshot
+                .cursor(source.clone())
+                .expect("the registered source");
+            assert_eq!(usize::try_from(cursor.position.get()), Ok(log.stored));
+        }
+        let tally = check_state(&snapshot);
         assert!(tally.is_clean(), "{tally:?}");
         assert_eq!(
             tally.premise_count("i1_a"),

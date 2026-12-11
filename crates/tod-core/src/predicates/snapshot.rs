@@ -230,9 +230,9 @@ pub(super) mod fixture {
     use crate::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
         DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken,
-        IntakeFailure, Key, Operation, OperationId, OperationState, Receipt, ScopeId, Serves,
-        SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
-        WorkerId,
+        IntakeFailure, Key, Operation, OperationId, OperationState, Position, Receipt, ScopeId,
+        Serves, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait,
+        WaitState, WorkerId,
     };
 
     const IDS_AT: Timestamp = Timestamp::from_millis(1);
@@ -472,6 +472,10 @@ pub(super) mod fixture {
                 compartment(),
                 at(created),
             );
+            if let Some((_, stored, _)) = self.pushed.get(&cursor.source) {
+                let position = u64::try_from(*stored).expect("the fixture position fits in u64");
+                cursor.position = Position::new(position).unwrap_or(Position::START);
+            }
             cursor.checked_at = checked.map(at);
             cursor.last_failure = failed.map(|millis| {
                 IntakeFailure::new(
