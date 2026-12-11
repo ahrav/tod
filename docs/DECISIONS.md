@@ -2661,6 +2661,120 @@ and the next `open` refuses it. `open` reads each mode by name before the engine
 of mode keeps the directory entry, so it passes the check; for a privileged process the engine then opens a
 main file made 0400 writable in that one call, and its log and index take the 0400 mode.
 
+## Intake spool
+
+### `tod-intake-spool` joins the workspace; six crates
+
+This entry replaces "`rusqlite` with the engine compiled in; five crates" on the crate count alone: the workspace
+holds six crates. `crates/tod-intake-spool` joins the table of "Four crates, each with its layer" with layer
+`adapter`, `publish = false`, and the role "the intake spool: one SQLite file that producers append deliveries
+to, read and acknowledged through the `Intake` port". Its directory name carries `intake`, so the measures'
+path globs for `burst_intake` and `oldest_pending_age` take it. It depends on `tod-core` and the workspace's
+`rusqlite` line alone, and its tests take `rusqlite`'s `hooks` feature as a dev-dependency to count and refuse
+commits. The lock file gains the crate's own entry and no external crate. Its `src/` holds one port
+implementation, `impl Intake for IntakeSpool`, reads no environment variable and installs no engine hook
+outside its test module. Every other line of the replaced entry stands.
+
+### The hand-over is a durable spool behind the pull port
+
+A producer hands a delivery over by `append(source, arrival)` on a spool handle, and the kernel's `intake` pulls
+from the spool through the `Intake` port as it stands. This closes OQ3 of the M0 contract (issue 1). Accepted
+means `append` returned a position: from then on the delivery stands in the spool until an acknowledgement at
+or past it commits. An append opens neither the record store nor the blob store and needs no kernel process,
+so a stopped kernel stops no producer. The spool keeps every append as a delivery with a position of its own,
+also when its key repeats, and the kernel alone drops a repeat, by delivery id. A producer that cannot
+establish an append's outcome appends again under the same key. The events of one source are stored in
+position order; nothing orders two sources.
+
+### Positions start from a base
+
+This entry replaces the sentence "Adapters number deliveries from 1" of "Position zero is reserved for the
+start cursor"; the rest of that entry stands, and the core's comment on `Position` now says that an adapter
+numbers its deliveries upward from a start of its own choosing above 0. The spool's base B is the creation
+time `now` in milliseconds times 2^20, and the k-th append of a source takes B + k; each source counts alone,
+and its count lives in its `source` row, which an acknowledgement never deletes. A source with no row reads in
+every call as `last = acked = B`. `create` refuses a `now` of 0 or of 2^43 milliseconds or more, so B stays
+below 2^63 and every position fits the engine's signed integer; a position above 2^63 - 1 in a call is
+`Refused`, and a read's `max` above it is clamped. A spool created d milliseconds later than an earlier one
+stands past every position the earlier one gave a source that took fewer than d times 2^20 appends, so a
+cursor the earlier spool left reads every delivery of the later one. A spool created with an earlier or equal
+`now` beside such a cursor is the caller's error: its reads are `Refused` while its `last` stands below the
+cursor.
+
+### The spool takes six file rules
+
+The spool's file `spool.db` takes the six rules that a criterion or the brief observes, and the record store's
+further rules (the journal-mode, schema, engine-file and file-length checks, the adoption of a caller's
+connection, the held close checkpoint) wait for their evidence:
+
+1. `create` stands apart from `open`: `create` refuses a path that exists, and `open` creates nothing.
+2. The directory has mode 0700 and the file 0600 whatever the umask, and `open` refuses a group or other bit
+   on either.
+3. `open` takes its own file alone, by the application id `0x546F6449` and the layout number 1 in
+   `user_version`, each a named refusal, read in one read transaction with the base before any statement
+   that writes.
+4. Every connection the crate opens sets a busy timeout of 5,000 ms and `synchronous=FULL` and reads the
+   setting back, and `create` sets the write-ahead log.
+5. An error value holds fixed text, a step's name and the engine's integer code alone: no path, delivery key,
+   payload byte or engine message text.
+6. A handle that meets an engine error other than a busy lock closes its connection and answers `Unavailable`
+   from then on. It never retries a commit, and no other handle or process is stopped.
+
+`OpenError` has seven reasons: `NowOutOfRange`, `PathExists`, `NoSpoolFile`, `ModeBits`,
+`ApplicationId { found }`, `Layout { found, known }` (above or below this binary's) and `Failed { step, code }`
+for every other engine or filesystem failure, the engine's "not a database" and a file without a base row
+among them. `create` syncs the empty file, then, after the layout's synced commit, the directory and the
+directory's parent; the sync of the parent is a step of `create` and no rule of the file. One private
+constructor ends both `create` and `open`; it keeps the connection's busy timeout and hooks, so the unit tests
+reach a short timeout, a commit count and a refused commit through it.
+
+### `append`, `read` and `ack`
+
+`append` answers a failed handle first, then refuses a payload over 1,048,576 bytes and more than 65,280
+subjects, then runs one `BEGIN IMMEDIATE` transaction that raises the source's `last` by one (a new source
+gets the row `(name, B + 1, B)`) and inserts the delivery at the new `last`, and returns the position after
+`COMMIT`. A busy lock at a write's start or in a read is `Unavailable` and leaves the handle usable; another
+engine error before `COMMIT` is `Unavailable` and an error of `COMMIT` is `OutcomeUnknown`, and both close the
+handle.
+
+`read` runs in one read transaction. It takes the source's `(last, acked)`, refuses an `after` above `last`,
+starts after the greater of `after` and `acked` and builds its answer through `Batch::new`. `Batch::new`
+accepts gaps, so the damage rule is the spool's own: the rows must be exactly the positions `start + 1` to
+`start + n`, with `n` the lesser of `max` and `last - start`, and a stored text or id that the core's
+constructors refuse is damage as well. Damage answers `Unavailable` and closes the handle. The one read
+transaction is a correctness rule: with two, another handle's `ack` between them would read as damage and
+close a healthy handle. `read` and `ack` have no public inherent form; a caller reaches them through the port.
+
+`ack` reads `acked` without a transaction and returns at once for a `through` at or below it, so a repeat, an
+earlier position and an idle poll take no write lock. Otherwise one `BEGIN IMMEDIATE` transaction reads the
+positions again, refuses a `through` above `last` with a rollback, and sets `acked` and deletes the source's
+deliveries at or below `through` before `COMMIT`.
+
+### `append`'s bounds are the kernel's
+
+An arrival's payload is at most 1,048,576 bytes, the core's body bound, and it names at most 65,280 subjects,
+the most an event's stored body holds beside its other fields. `append` refuses anything past either bound, so
+it accepts nothing the kernel cannot commit, and no accepted delivery blocks every later `intake` of its
+source.
+
+### One host, one user; the three stores restore as one unit
+
+Producers and the kernel run on one host under one user, and the spool's owner-only modes hold that
+boundary. The spool, the record store and the blob store are one unit for restore: none is restored or
+recreated alone, except a spool created later under a clock that reads later, which positions from a base
+allow.
+
+### The spool's tests
+
+The kill harness is one file, `tests/support/kill.rs`, written new after the record store's harness, whose file
+imports that store's clock type and scratch module. It and `tests/support/scratch.rs`, which takes its parent
+directory as an argument, depend on `std` alone and allow dead code, because the package `tod` includes both
+by path for the hand-over's kill case. In the spool crate the one kill site is the return of `append` or of
+`ack`, after the child's report. The unit tests' scratch parent is `target/tmp` under the workspace, since
+Cargo sets `CARGO_TARGET_TMPDIR` for integration tests alone. The umask case stands in `tests/umask.rs`, apart
+from the graded filters, because it needs a child process told its role and the crate's `src/` reads no
+environment variable.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
