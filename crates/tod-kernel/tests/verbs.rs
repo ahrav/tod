@@ -1733,6 +1733,73 @@ fn a_finish_is_refused_while_an_operation_waits_for_its_send() {
     );
 }
 
+/// Two tasks that serve one finding share the operation id of one kind and destination. While one of them
+/// holds that operation `Intended` or `Dispatched`, the finish of the other that names it is refused and
+/// writes nothing. Once the operation is `Confirmed`, the same finish commits and leaves the operation's row
+/// as stored.
+#[test]
+fn a_finish_is_refused_while_another_task_of_its_finding_holds_the_named_operation_unsent() {
+    let (rig, store) = Rig::over(NoScan::over);
+    let compartment = CompartmentId::of(rig.scope);
+    let subject = SubjectId::mint(rig.at(), rig.draw()).unwrap();
+    let finding = SubjectKind::new("finding").unwrap();
+    rig.put(Record::Subject(Subject::new(
+        subject,
+        finding,
+        rig.scope,
+        compartment,
+        rig.at(),
+    )));
+    let [holder, finisher] = ["first log", "second log"].map(|key| {
+        let delivery = DeliveryKey::new(key).unwrap();
+        let build = EventKind::new("build").unwrap();
+        let arrival =
+            tod_core::ports::intake::Arrival::new(delivery, build, vec![subject], key.into());
+        let task = rig.kernel.bind(rig.take_in(arrival)).unwrap();
+        rig.kernel.claim(task.expect("a new task")).unwrap()
+    });
+    assert_ne!(holder.task, finisher.task);
+    let comment = EffectKind::new("comment").unwrap();
+    let effect = |body: &[u8]| EffectRequest::new(comment.clone(), tracker(), body.to_vec());
+    let finish = || {
+        let effects = vec![effect(b"the finisher's wording")];
+        Step::new(vec![], vec![], effects, StepEnd::Finish)
+    };
+    let operation = rig
+        .kernel
+        .request_effect(&holder, effect(b"the holder's wording"))
+        .unwrap();
+    let shared = OperationId::derive(
+        compartment,
+        finisher.task,
+        Serves::Finding(subject),
+        &comment,
+        &tracker(),
+    );
+    assert_eq!(operation, shared, "one id for both tasks of the finding");
+    for unsent in [OperationState::Intended, OperationState::Dispatched] {
+        let mut row = rig.operation(operation);
+        row.state = unsent;
+        rig.put(Record::Operation(row.clone()));
+        assert_eq!(row.task, holder.task, "{unsent:?}");
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::IllegalTransition,
+            || rig.kernel.commit_step(&finisher, finish()),
+        );
+    }
+    assert_eq!(
+        rig.kernel.dispatch(&holder, operation),
+        Ok(OperationState::Confirmed)
+    );
+    let confirmed = rig.row(&Key::Operation(operation));
+    assert_eq!(rig.kernel.commit_step(&finisher, finish()), Ok(()));
+    assert_eq!(rig.task(finisher.task).0.state, TaskState::Done);
+    assert_eq!(rig.row(&Key::Operation(operation)), confirmed);
+}
+
 #[test]
 fn a_repeated_registration_answers_from_the_store_on_a_parked_or_woken_task() {
     let rig = Rig::new();

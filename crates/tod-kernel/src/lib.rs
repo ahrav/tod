@@ -303,7 +303,7 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use tod_core::ports::record_store::{CommitError, RecordKind, RecordStore};
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{FencingToken, Key, ScopeId, Statement, TaskId, Timestamp, WorkerId};
     use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
@@ -373,5 +373,23 @@ mod tests {
             Err(KernelError::NotFound(Key::Task(task)))
         );
         assert_store_empty(&ports);
+    }
+
+    /// Each commit result that ends a verb maps to its refusal.
+    #[test]
+    fn each_commit_result_has_its_kernel_error() {
+        let at = Timestamp::from_millis(1);
+        let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
+        for (error, refusal) in [
+            (CommitError::Fenced(task), KernelError::LeaseLost),
+            (
+                CommitError::Conflict(Key::Task(task)),
+                KernelError::Contended,
+            ),
+            (CommitError::Invalid, KernelError::TooLarge),
+            (CommitError::Unavailable, KernelError::Unavailable),
+        ] {
+            assert_eq!(super::commit_error(error), refusal);
+        }
     }
 }

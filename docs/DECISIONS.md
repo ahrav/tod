@@ -3767,6 +3767,21 @@ filled by such rows; this qualifies the sentence of "One table for all kinds, wi
 indexes hold the working set alone. An approval that releases a held intent, an alert for a refused change request
 and a mark for a public compartment are later work.
 
+**What the mutation runs added.** cargo-mutants over `tod-kernel` whole, with each mutant judged by the crate's
+own tests, left no mutant alive on a line of this change and nine in code that it leaves as it stood. Four of the
+nine change the compartment guards of `read_part` in the trace module: the graded case
+`acceptance::p1::prompt_rebuilt_exactly` of the `tod` crate fails under each, and a run that takes the tests of
+the mutant's own crate alone does not reach that case. Five get tests in `tod-kernel`. The four verb tests that
+the mutation run of unit U2 (lease renewal, the work queue and the wake context) added stand in
+`crates/tod-kernel/tests/verbs.rs` as that unit's branch holds them, byte for byte, and hold the arm `CommitError::Invalid` of `commit_error`, the state test of `plan_effect` and the
+version guard of a repeated `register_wait`. A unit test pins the refusal of each commit result, since no verb on
+this base passes a `Conflict` to `commit_error`: `attempt` reads a conflict itself and the fence probe holds no
+put and no check. A verb test holds the rule of `commit_step` that a finish names no unsent operation, for two
+tasks that serve one finding and so share the operation id of one kind and destination: while one of them holds
+the operation `Intended` or `Dispatched`, the other's finish that names it answers `IllegalTransition` and writes
+nothing, and it commits once the operation is `Confirmed`. The runs take `--test-tool=nextest` on the command
+line, as `.config/nextest.toml` alone leaves the sealed binary out.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
