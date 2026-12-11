@@ -226,6 +226,23 @@ fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
         2,
         "the setting after the journal mode reads wal"
     );
+    // The read of a store table loads the schema and opens the log, where the engine applies its default for a commentlint: allow(JUDGE)
+    // write-ahead-log pager (`SQLITE_DEFAULT_WAL_SYNCHRONOUS`). commentlint: allow(JUDGE)
+    let mark: i64 = connection
+        .query_row("SELECT clock_mark FROM main.meta", [], |row| row.get(0))
+        .expect("read the meta row");
+    assert_eq!(mark, 0);
+    assert!(
+        dir.join(format!("{FILE_NAME}-wal"))
+            .try_exists()
+            .expect("check for the log"),
+        "the read opened the log"
+    );
+    assert_eq!(
+        synchronous(),
+        2,
+        "the setting after the schema loads on the write-ahead-log store"
+    );
     drop(connection);
     remove(&dir);
 }

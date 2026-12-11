@@ -1986,9 +1986,18 @@ refusal past the mark, as the store file unit's entry "A refusal before `FULL` r
 checkpoint off, and a link at the name is refused" rules it; with the merge of that unit's branch its rule
 replaces this entry's first form for that case, which kept the checkpoint off whatever the `ROLLBACK` did. The
 attachment check comes before the mark, so the attachment test of the settle step is gone and an attached log
-still keeps every frame it holds. `open` and `create` run their own connection,
-which opens at the engine's compiled default of `FULL` (`SQLITE_DEFAULT_SYNCHRONOUS` 2 in the bundled build),
-so their refusals keep the cleanup of a cleanly closed store that `refuses_malformed` asserts.
+still keeps every frame it holds. `open` and `create` run their own connection, which opens at the engine's compiled
+default of `FULL`: in the bundled build `SQLITE_DEFAULT_SYNCHRONOUS` is 2 and `SQLITE_DEFAULT_WAL_SYNCHRONOUS`,
+which the engine applies to a pager when it opens the log of a write-ahead-log store, is defined as
+`SQLITE_DEFAULT_SYNCHRONOUS`. So their refusals keep the cleanup of a cleanly closed store that
+`refuses_malformed` asserts. The unit test `open_file_reads_the_engine_default_synchronous_full_on_a_wal_store`
+pins both defaults: on a connection that `open_file` opened on a created write-ahead-log store, with no
+statement that sets the level, it reads `synchronous` as 2 first, again after the journal mode reads `wal`, and
+again after a read of the `meta` row has loaded the schema and opened the log (finding C18 of the record store's
+second delta round). The first read already loads the schema and opens the log: a build with
+`LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1` fails the test there, and so does a build that lowers
+`SQLITE_DEFAULT_SYNCHRONOUS`, from which the WAL default takes its value, unless it sets the WAL default to 2
+apart, which leaves a pager with an open log at `FULL`.
 
 The case `a_warm_refusal_before_full_is_verified_keeps_the_empty_log_and_index` of `tests/store_file.rs` refuses
 a warm connection at `synchronous=OFF` beside an empty log for the schema repair setting and finds the empty
