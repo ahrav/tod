@@ -25,7 +25,7 @@ use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
     Step, StepEnd,
 };
-use tod_kernel::{DenialKind, Kernel, KernelError};
+use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
 mod support;
 
@@ -1896,6 +1896,50 @@ fn a_repeated_registration_answers_from_the_store_on_a_parked_or_woken_task() {
     assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
 }
 
+/// A registration that finds its wait stored answers under the task version its lease check read. A peer's
+/// cancel or claim lands after that read and raises the token: the call checks the lease again and answers
+/// `LeaseLost`.
+#[test]
+fn a_repeated_registration_checks_its_lease_again_after_a_peer_raises_the_token() {
+    for (cancel, left) in [(true, WaitState::Cancelled), (false, WaitState::Open)] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let correlation = rig.correlation();
+        let request = || wait_on(correlation, START + LEASE_TERM_MS + 50);
+        assert_eq!(
+            rig.kernel.register_wait(&lease, request()),
+            Ok(WaitState::Open)
+        );
+        // A current token still registers past its expiry, and a peer's claim is granted there.
+        let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
+        rig.ports.record_store().set(past);
+        assert_eq!(
+            rig.kernel.register_wait(&lease, request()),
+            Ok(WaitState::Open)
+        );
+        let store = Hooked::over(rig.worker_store());
+        let kernel = kernel_on(&rig, store.clone());
+        let (peer, task, token) = (rig.other_worker(), lease.task, lease.token);
+        store.after_get(Key::Task(task), move || {
+            if cancel {
+                assert_eq!(peer.cancel_task(task), Ok(()));
+            } else {
+                assert!(peer.claim(task).is_ok_and(|taken| taken.token > token));
+            }
+        });
+        let commits = store.records().commits();
+        assert_eq!(
+            kernel.register_wait(&lease, request()),
+            Err(KernelError::LeaseLost),
+            "cancel: {cancel}"
+        );
+        assert_eq!(store.ran().after_get, 1, "the peer acted inside the call");
+        assert_eq!(store.records().commits(), commits, "cancel: {cancel}");
+        assert_eq!(rig.wait(correlation).state, left, "cancel: {cancel}");
+        assert!(rig.task(task).0.fencing_token > token, "cancel: {cancel}");
+    }
+}
+
 #[test]
 fn a_finish_between_the_read_and_the_commit_refuses_a_new_wait_and_a_new_intent() {
     for intent in [false, true] {
@@ -2571,6 +2615,86 @@ fn a_step_keeps_the_last_wording_of_each_action_and_no_superseded_payload() {
     assert_eq!(writes[0].payload(), &last[..]);
 }
 
+/// `request_effect` and a step each reword an operation while it is `Intended`, and each leaves an operation
+/// past its dispatch mark as stored, with no payload put for the wording it drops.
+#[test]
+fn a_later_wording_replaces_an_intended_operation_and_leaves_a_sent_one_as_stored() {
+    for by_step in [false, true] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let comment = |body: &[u8]| {
+            EffectRequest::new(
+                EffectKind::new("comment").unwrap(),
+                tracker(),
+                body.to_vec(),
+            )
+        };
+        let reword = |body: &[u8]| {
+            if by_step {
+                let step = Step::new(vec![], vec![], vec![comment(body)], StepEnd::Continue);
+                rig.kernel.commit_step(&lease, step)
+            } else {
+                rig.kernel.request_effect(&lease, comment(body)).map(|_| ())
+            }
+        };
+        let (first, second, third) = (b"a first wording", b"a second wording", b"a third wording");
+        let operation = rig.kernel.request_effect(&lease, comment(first)).unwrap();
+        assert_eq!(reword(second), Ok(()), "by step: {by_step}");
+        let intended = rig.operation(operation);
+        assert_eq!(intended.state, OperationState::Intended);
+        assert_eq!(
+            intended.payload_hash,
+            ContentHash::of(second),
+            "by step: {by_step}"
+        );
+        assert_eq!(
+            rig.kernel.dispatch(&lease, operation),
+            Ok(OperationState::Confirmed)
+        );
+        let sent = rig.row(&Key::Operation(operation));
+        assert_eq!(reword(third), Ok(()), "by step: {by_step}");
+        assert_eq!(
+            rig.row(&Key::Operation(operation)),
+            sent,
+            "by step: {by_step}"
+        );
+        let blobs = rig.ports.ports().blob_store;
+        let dropped = blobs.get(CompartmentId::of(rig.scope), &ContentHash::of(third));
+        assert_eq!(dropped, Ok(None), "by step: {by_step}");
+        let writes = rig.ports.destination().writes(&tracker());
+        assert_eq!(writes.len(), 1, "by step: {by_step}");
+        assert_eq!(writes[0].payload(), &second[..]);
+    }
+}
+
+/// A step's commit holds its fence, the task's put and one put for each new wait.
+#[test]
+fn a_step_whose_commit_exceeds_the_transaction_bound_answers_too_large_and_writes_nothing() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let park = |waits: usize| {
+        let waits = (0..waits).map(|_| wait_on(rig.correlation(), START + 50));
+        Step::new(vec![], waits.collect(), vec![], StepEnd::Park)
+    };
+    let before = snapshot(rig.observer());
+    assert_eq!(
+        rig.kernel.commit_step(&lease, park(TRANSACTION_BOUND)),
+        Err(KernelError::TooLarge)
+    );
+    assert_eq!(
+        snapshot(rig.observer()),
+        before,
+        "a refused step writes nothing"
+    );
+    assert_eq!(
+        rig.kernel.commit_step(&lease, park(TRANSACTION_BOUND / 2)),
+        Ok(())
+    );
+    let waits = rig.ports.record_store().scan(RecordKind::Wait).unwrap();
+    assert_eq!(waits.len(), TRANSACTION_BOUND / 2);
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Waiting);
+}
+
 #[test]
 fn a_park_with_no_open_wait_stores_no_payload() {
     let rig = Rig::new();
@@ -2745,6 +2869,96 @@ fn an_ill_formed_scope_or_lease_grants_nothing() {
         rig.kernel.commit_step(&lease, step),
         Err(KernelError::NotLeased)
     );
+}
+
+#[test]
+fn each_kernel_error_states_its_refusal_in_its_text() {
+    let absent = Key::Task(TaskId::mint(Timestamp::from_millis(START), 7).unwrap());
+    let texts = [
+        (KernelError::NotBuilt, "the verb is not built".to_owned()),
+        (DENIED, "read denied".to_owned()),
+        (
+            KernelError::Denied(DenialKind::Publish),
+            "publish denied".to_owned(),
+        ),
+        (
+            KernelError::Denied(DenialKind::Oversight),
+            "the change needs the owner".to_owned(),
+        ),
+        (
+            KernelError::Unproven(CheckStage::Evidence),
+            "the finish fails the Evidence stage".to_owned(),
+        ),
+        (
+            KernelError::Unproven(CheckStage::ProtectedCheck),
+            "the finish fails the ProtectedCheck stage".to_owned(),
+        ),
+        (
+            KernelError::Unproven(CheckStage::UnseenRun),
+            "the finish fails the UnseenRun stage".to_owned(),
+        ),
+        (KernelError::LeaseLost, "the lease is lost".to_owned()),
+        (
+            KernelError::LeaseHeld,
+            "another worker holds the lease".to_owned(),
+        ),
+        (
+            KernelError::TaskCancelled,
+            "the task is cancelled".to_owned(),
+        ),
+        (
+            KernelError::OutcomeUnknown,
+            "the outcome of the send is unknown".to_owned(),
+        ),
+        (
+            KernelError::SourceUnreadable,
+            "the source's read failed".to_owned(),
+        ),
+        (KernelError::Unavailable, "a port is unavailable".to_owned()),
+        (
+            KernelError::NotFound(absent.clone()),
+            format!("no record at {absent:?}"),
+        ),
+        (
+            KernelError::NotDue,
+            "the wait's deadline is still ahead".to_owned(),
+        ),
+        (
+            KernelError::IllegalTransition,
+            "the record's state refuses the move".to_owned(),
+        ),
+        (
+            KernelError::WrongTask,
+            "the record is not bound to the call's task".to_owned(),
+        ),
+        (
+            KernelError::NotCorrelated,
+            "the event lacks the wait's correlation id".to_owned(),
+        ),
+        (
+            KernelError::PayloadMissing,
+            "the payload's bytes are missing".to_owned(),
+        ),
+        (
+            KernelError::TooLarge,
+            "the commit exceeds the transaction bound".to_owned(),
+        ),
+        (
+            KernelError::Contended,
+            "the records kept changing under the call".to_owned(),
+        ),
+        (
+            KernelError::OutOfRange,
+            "a clock or a token is out of range".to_owned(),
+        ),
+        (
+            KernelError::NotLeased,
+            "no claim granted the lease".to_owned(),
+        ),
+    ];
+    for (error, text) in texts {
+        assert_eq!(error.to_string(), text, "{error:?}");
+    }
 }
 
 /// Rows of every record kind that no verb of `no_verb_scans_a_record_kind` names, each of them a near miss:

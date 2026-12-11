@@ -3669,6 +3669,19 @@ the root's commit kept and the child and its own child unchanged. A further verb
 store equal, and the repeat answers `Ok`. The cases place no failed point read and no failed read of the store's
 clock inside these verbs, since the shared support holds a fault for indexed reads alone.
 
+**What the mutation runs added.** cargo-mutants over `tod-kernel` whole left four mutants alive, none on a line
+of this change: an emptied `Display for KernelError`, the arm `CommitError::Invalid` deleted in `commit_error`,
+`!=` read as `==` in `plan_effect`, and the version guard of a repeated `register_wait` read as `true`. Four verb
+tests in `crates/tod-kernel/tests/verbs.rs` hold them. One pins the text of each `KernelError`. One parks with
+more new waits than the transaction bound holds: the step answers `TooLarge` and writes nothing. One rewords an
+operation through `request_effect` and through a step: the later wording replaces the payload while the
+operation is `Intended`, and an operation past its dispatch mark keeps its row and its version, with no payload
+put for the dropped wording. One repeats a registration inside which a peer's cancel or claim raises the token:
+the call checks its lease again and answers `LeaseLost`, as every fenced verb other than `renew` and `dispatch`
+answers a cancel that overtook it. The runs take `--test-tool=nextest` on the command line, because this branch
+holds no cargo-mutants configuration file and the baseline under `cargo test` is red in `tod-core`'s sealed
+binary.
+
 ### Indexed intake, wait registration and refused opens
 
 This entry revises "Two general indexed reads and eight index entries". Intake completes every delivery lookup
