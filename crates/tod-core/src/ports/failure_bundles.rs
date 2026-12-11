@@ -170,8 +170,8 @@ impl FailureBundle {
 
     /// The bundle under `key` whose form 1 bytes are `bytes`. Reads the tag as a varint into a `u64`, then each
     /// field in order with its bound, and checks for a trailing byte last; of two defects the earlier in that
-    /// order is reported. A text's length and the artifact count are bounded before the bytes they count are
-    /// read. Accepts a varint that carries a needless byte: the bytes are not compared with their re-encoding.
+    /// order is reported. The build's and the invariant's length and the artifact count are bounded before
+    /// the bytes they count are read. Accepts a varint that carries a needless byte: the bytes are not compared with their re-encoding.
     /// `key` is taken as given; `arrival` checks it as a `DeliveryKey`.
     pub fn decode(key: BundleKey, bytes: &[u8]) -> Result<Self, BundleError> {
         let (found, rest) = take::<u64>(bytes)?;
@@ -420,7 +420,9 @@ mod tests {
         assert_eq!(decode(&[0x80]), Err(BundleError::Truncated));
     }
 
-    /// `decode` answers every byte string, from a fixed stream of 4,096 strings of up to 64 bytes.
+    /// `decode` answers every byte string of a fixed stream of 4,096: the two vectors with one byte changed, cut
+    /// or added, and random bytes after the tag 1. Each string that decodes encodes back to a bundle that
+    /// decodes equal.
     #[test]
     fn decode_answers_arbitrary_bytes() {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -430,16 +432,27 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for _ in 0..4096 {
-            let len = (next() % 65) as usize;
-            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-            if let Some(tag) = bytes.first_mut() {
-                *tag = 0x01;
+        let mut decoded = 0;
+        for nth in 0..4096 {
+            let mut bytes = [&FIRST[..], &SECOND[..]][nth % 2].to_vec();
+            let at = (next() % bytes.len() as u64) as usize;
+            match nth % 4 {
+                0 | 1 => bytes[at] = next() as u8,
+                2 => bytes.truncate(at),
+                _ => {
+                    let len = (next() % 65) as usize;
+                    bytes = [0x01]
+                        .into_iter()
+                        .chain((0..len).map(|_| next() as u8))
+                        .collect();
+                }
             }
             if let Ok(bundle) = decode(&bytes) {
+                decoded += 1;
                 assert_eq!(decode(&bundle.encode().unwrap()), Ok(bundle));
             }
         }
+        assert!(decoded > 0, "some changed vectors still decode");
     }
 
     #[test]

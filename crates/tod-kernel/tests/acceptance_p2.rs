@@ -188,6 +188,8 @@ mod acceptance {
             kernel: Kernel,
             scope: ScopeId,
             compartment: CompartmentId,
+            /// The worker's clock reading, which no store time reaches.
+            worker_at: u64,
         }
 
         impl World {
@@ -210,6 +212,7 @@ mod acceptance {
                     kernel,
                     scope,
                     compartment,
+                    worker_at: start + skew,
                 };
                 world.put(Record::Scope(scope_record));
                 world
@@ -239,6 +242,20 @@ mod acceptance {
 
             fn advance(&self, millis: u64) {
                 self.ports.record_store().advance(millis);
+                self.clocks_apart();
+            }
+
+            fn set(&self, at: u64) {
+                self.ports.record_store().set(Timestamp::from_millis(at));
+                self.clocks_apart();
+            }
+
+            fn clocks_apart(&self) {
+                let store = self.now().as_millis();
+                assert!(
+                    store < self.worker_at,
+                    "the store's clock stays below the worker's"
+                );
             }
 
             fn commits(&self) -> u64 {
@@ -714,10 +731,7 @@ mod acceptance {
                         .clone()
                         .map(|failure| (HealthState::Unreadable, failure));
                     assert_eq!(answers(&world), failing);
-                    world
-                        .ports
-                        .record_store()
-                        .set(Timestamp::from_millis(start + BOUND + past));
+                    world.set(start + BOUND + past);
                     let now = world.now().as_millis();
                     assert!(now - start > BOUND, "past both good checks' bound");
                     for failure in failures.iter().flatten() {
@@ -787,7 +801,7 @@ mod acceptance {
                     probes.sort_unstable();
                     let calm = [HealthState::Quiet, HealthState::Busy];
                     for at in probes {
-                        world.ports.record_store().set(Timestamp::from_millis(at));
+                        world.set(at);
                         for (nth, source) in [&unchecked, &checked].into_iter().enumerate() {
                             let stale = at - alive[nth] > bounds[nth];
                             let state = if stale { HealthState::Stale } else { calm[nth] };
