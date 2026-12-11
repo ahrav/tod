@@ -4311,6 +4311,13 @@ mod tests {
         CursorScanIgnoresCase,
         ReadsOnlyItsOwnWrites,
         OversizedCommitsInTwoParts,
+        PutComparesLow32Bits,
+        CheckComparesLow32Bits,
+        CursorScanInCommitOrder,
+        CheckPassesTheVersionBefore,
+        KeepsADeadlineOfMax,
+        KeepsADeadlineOfZero,
+        ScanStopsAtAThousand,
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
@@ -4328,6 +4335,7 @@ mod tests {
         answers: Mutex<Vec<(String, Box<dyn Any + Send>)>>,
         ghosts: Mutex<Vec<Record>>,
         own: Mutex<BTreeMap<Key, Versioned>>,
+        inserted: Mutex<BTreeMap<Key, usize>>,
         stray: Option<Key>,
     }
 
@@ -4345,6 +4353,7 @@ mod tests {
                 answers: Mutex::new(Vec::new()),
                 ghosts: Mutex::new(Vec::new()),
                 own: Mutex::new(BTreeMap::new()),
+                inserted: Mutex::new(BTreeMap::new()),
                 stray: None,
             }
         }
@@ -4663,6 +4672,74 @@ mod tests {
                     let first = commit(&guards[..guard], &puts[..put]);
                     Some(first.and_then(|()| commit(&guards[guard..], &puts[put..])))
                 }
+                Fault::PutComparesLow32Bits
+                | Fault::CheckComparesLow32Bits
+                | Fault::CheckPassesTheVersionBefore => {
+                    let passing = |key: &Key, expect: Expect| {
+                        let (Expect::Version(asked), Some(row)) = (expect, held(key)) else {
+                            return expect;
+                        };
+                        let version = row.version();
+                        let passes = if self.fault == Fault::CheckPassesTheVersionBefore {
+                            version > 2 && version - 1 == asked
+                        } else {
+                            (asked ^ version) << 32 == 0
+                        };
+                        if passes {
+                            Expect::Version(version)
+                        } else {
+                            expect
+                        }
+                    };
+                    if self.fault == Fault::PutComparesLow32Bits {
+                        let put = |put: &Put| Put {
+                            record: put.record.clone(),
+                            expect: passing(&put.key(), put.expect),
+                        };
+                        return Some(commit(guards, &puts.iter().map(put).collect::<Vec<_>>()));
+                    }
+                    let guard = |guard: &Guard| match guard {
+                        Guard::Check(key, expect) => {
+                            Guard::Check(key.clone(), passing(key, *expect))
+                        }
+                        Guard::Fence(..) => guard.clone(),
+                    };
+                    Some(commit(&guards.iter().map(guard).collect::<Vec<_>>(), puts))
+                }
+                Fault::KeepsADeadlineOfMax | Fault::KeepsADeadlineOfZero => {
+                    let max = self.fault == Fault::KeepsADeadlineOfMax;
+                    let kept = Some(Timestamp::from_millis(if max { u64::MAX } else { 0 }));
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        if let (Record::Task(task), Some(Record::Task(old))) =
+                            (&mut put.record, old)
+                            && old.lease_expires_at == kept
+                        {
+                            task.lease_expires_at = kept;
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::CursorScanInCommitOrder => {
+                    let outcome = commit(guards, puts);
+                    if outcome.is_ok() {
+                        let mut inserted =
+                            self.inserted.lock().unwrap_or_else(PoisonError::into_inner);
+                        let order = inserted.len();
+                        let cursors = puts
+                            .iter()
+                            .filter(|put| put.record.kind() == RecordKind::SourceCursor);
+                        for put in cursors {
+                            inserted.entry(put.key()).or_insert(order);
+                        }
+                    }
+                    Some(outcome)
+                }
                 _ => None,
             }
         }
@@ -4717,6 +4794,14 @@ mod tests {
                 let own = self.own_rows();
                 let own = own.values().filter(|row| row.record().kind() == kind);
                 rows = own.cloned().collect();
+            }
+            if self.fault == Fault::CursorScanInCommitOrder {
+                let inserted = self.inserted.lock().unwrap_or_else(PoisonError::into_inner);
+                let order = |row: &Versioned| inserted.get(&row.record().key()).copied();
+                rows.sort_by_key(|row| order(row).unwrap_or(usize::MAX));
+            }
+            if self.fault == Fault::ScanStopsAtAThousand {
+                rows.truncate(1_000);
             }
             Ok(rows)
         }
@@ -5202,6 +5287,52 @@ mod tests {
     #[should_panic(expected = "now never goes back across handles")]
     fn the_first_suite_catches_a_lagging_peer_clock() {
         run_first_faulty(Fault::LaggingClock);
+    }
+
+    #[test]
+    #[should_panic(expected = "Version(4294967298) conflicts on version 2")]
+    fn the_first_suite_catches_a_put_that_compares_low_32_bits() {
+        run_first_faulty(Fault::PutComparesLow32Bits);
+    }
+
+    #[test]
+    #[should_panic(expected = "a check under Version(4294967297) fails on version 1")]
+    fn the_first_suite_catches_a_check_that_compares_low_32_bits() {
+        run_first_faulty(Fault::CheckComparesLow32Bits);
+    }
+
+    #[test]
+    #[should_panic(expected = "a scan of SourceCursor returns each key once, in key order")]
+    // Rules that call `scan` share this panic text. Only the mixed-kinds rule commits a cursor whose key lies
+    // below a cursor that an earlier commit of the same handle inserted.
+    fn the_first_suite_catches_a_cursor_scan_in_commit_order() {
+        run_first_faulty(Fault::CursorScanInCommitOrder);
+    }
+
+    #[test]
+    #[should_panic(expected = "Version(2) conflicts on a Claim in any state")]
+    fn the_first_suite_catches_a_check_that_passes_the_version_before() {
+        run_first_faulty(Fault::CheckPassesTheVersionBefore);
+    }
+
+    #[test]
+    #[should_panic(expected = "the put landed")]
+    // Two rules share this panic text. Only the unfenced-put rule replaces a held lease deadline of u64::MAX.
+    fn the_first_suite_catches_a_kept_deadline_of_max() {
+        run_first_faulty(Fault::KeepsADeadlineOfMax);
+    }
+
+    #[test]
+    #[should_panic(expected = "the put landed")]
+    // Two rules share this panic text. Only the unfenced-put rule replaces a held lease deadline of 0.
+    fn the_first_suite_catches_a_kept_deadline_of_zero() {
+        run_first_faulty(Fault::KeepsADeadlineOfZero);
+    }
+
+    #[test]
+    #[should_panic(expected = "a scan returns every row of its kind, past a page of 1,000 rows")]
+    fn the_first_suite_catches_a_scan_that_stops_at_a_thousand_rows() {
+        run_first_faulty(Fault::ScanStopsAtAThousand);
     }
 
     #[test]
