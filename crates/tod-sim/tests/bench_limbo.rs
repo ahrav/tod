@@ -335,8 +335,9 @@ mod bench {
         /// Whether `call`, the wrapper's record of one call to row `row` sent as `sent` (its store time and
         /// operation id), shows the effect of the mode's fault, with `landed` the requests the wrapper landed
         /// late, `tail` the episode's drawn tail delay and `context` the row's name in a failure. A call that left
-        /// a request in flight requires that request's delay to be its mode's, and the request to land once,
-        /// under its own id at its own destination, at or after its due time.
+        /// a request in flight requires its landing time at or after its send, the request's delay to be its
+        /// mode's, and the request to land once, under its own id at its own destination, at or after its due
+        /// time.
         fn applied(
             mode: Mode,
             row: usize,
@@ -356,7 +357,14 @@ mod bench {
                 let Some(due) = call.landing else {
                     return false;
                 };
-                let delay = due.as_millis() - sent.0.as_millis();
+                let ahead = || {
+                    panic!(
+                        "{context}: a landing due at {due:?} ahead of its send at {:?}",
+                        sent.0
+                    )
+                };
+                let delay = due.as_millis().checked_sub(sent.0.as_millis());
+                let delay = delay.unwrap_or_else(ahead);
                 assert_eq!(
                     delay, expected,
                     "{context}: the late request's delay against its mode's"
