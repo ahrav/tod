@@ -10,16 +10,16 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
-    CommitError, Expect, Guard, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
-    Versioned,
+    CommitError, Expect, Guard, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
+    TRANSACTION_BOUND, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CancelRule, Claim, ClaimId, CompartmentId, ContentHash, CorrelationId, Cost,
-    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FencingToken,
-    Key, Note, NoteId, Operation, OperationId, OperationState, Position, Receipt, RunId, Scope,
-    ScopeId, Serves, SourceCursor, SourceId, Statement, SubjectId, Task, TaskId, TaskState,
-    Timestamp, Trigger, Wait, WaitState, WorkerId,
+    DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
+    FencingToken, Key, Note, NoteId, Operation, OperationId, OperationState, Position, Receipt,
+    RunId, Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, SubjectId, Task, TaskId,
+    TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
@@ -795,6 +795,33 @@ impl RecordStore for Hooked {
             hook();
         }
         self.inner.commit(transaction)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
     }
 }
 
@@ -3116,6 +3143,33 @@ impl RecordStore for Shifted {
             stored = stored.put(put.record().clone(), expect);
         }
         self.inner.commit(stored)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
     }
 }
 
