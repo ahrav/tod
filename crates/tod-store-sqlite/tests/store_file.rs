@@ -2142,13 +2142,10 @@ fn a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing() {
         let mut name = OsString::from("store-file-name-bytes-");
         name.push(OsStr::from_bytes(tail));
         let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), &name);
+        let own = case.path().file_name().expect("the case's directory name");
         assert!(
-            case.path()
-                .as_os_str()
-                .as_bytes()
-                .windows(tail.len())
-                .any(|window| window == tail),
-            "{tail:?} stands in the case's directory name"
+            own.as_bytes().starts_with(name.as_bytes()),
+            "{tail:?} stands in the case's own directory name {own:?}"
         );
         let dir = case.store("store");
         drop(SqliteStore::create(&dir, clock()).expect("create"));

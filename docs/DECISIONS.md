@@ -2052,7 +2052,8 @@ removal; bringing them to this rule is an open item of the campaign's follow-ups
 
 This entry replaces, in "A refused connection closes with the checkpoint only after FULL reads back", the
 sentence that the unit test `open_file_reads_the_engine_default_synchronous_full_on_a_wal_store` pins both
-defaults. That test reads the level of a pager that has opened its log, so it pins the write-ahead-log default
+defaults, and in "A refusal before `FULL` reads back keeps the close checkpoint off, and a link at the name is
+refused", the sentence that it pins the default `open`'s own connection opens at. That test reads the level of a pager that has opened its log, so it pins the write-ahead-log default
 alone: a build with `-DSQLITE_DEFAULT_SYNCHRONOUS=0 -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=2` passes it (finding C2 of
 the record store's third delta round). The unit test
 `the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default` pins the two apart: it requires
