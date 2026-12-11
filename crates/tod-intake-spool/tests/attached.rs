@@ -131,6 +131,13 @@ fn an_idle_connection_leaves_the_first_handle_on_the_shared_index() {
     assert_eq!(count, 3, "the idle connection reads every append");
     peer.finish("the peer's end");
     drop((first, idle));
+    let cold = IntakeSpool::open(&dir).expect("a cold reopen");
+    assert_eq!(
+        keys(&cold),
+        "a,b,c",
+        "every append stands after a cold reopen"
+    );
+    drop(cold);
     case.remove();
 }
 

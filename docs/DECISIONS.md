@@ -3319,8 +3319,10 @@ so a row the guard skips reaches the range check, which answers damage before ex
 inserts a new row, `append` looks for a stored delivery of that source in the same write transaction: one
 standing shows a lost row, and the append answers damage and writes nothing. A lost row whose deliveries were
 all pruned leaves no evidence, and an append then starts the source at B + 1 again. With every position at or
-below its spool's ceiling, a later spool's base stands above every position an earlier spool issued and
-every cursor a kernel kept from it, so `create`'s later `now` is the whole replacement rule.
+below its spool's ceiling, a later spool's base stands at or above every position an earlier spool issued and
+every cursor a kernel kept from it, and its first delivery past each, so `create`'s later `now` is the whole
+replacement rule. `last`, `acked`, `read` and `ack` also answer damage for a source with no row and a stored
+delivery.
 
 ### An exhausted source answers a pinned detail
 
@@ -3335,9 +3337,13 @@ This replaces the admission paragraph of "Validate the first handle without chan
 and its sentence on the `unix-excl` VFS. `create` and `open` take no lock on the parent. `create` holds the new
 spool directory's advisory lock exclusively from before `spool.db` exists to the last directory sync, then
 turns it shared; an opener cannot reach the lock before the file holds a header, which `create` writes under
-that lock. `open` tries the exclusive lock: holding it, it checks the file as the first handle and then turns
-the lock shared; meeting a shared holder, it takes the shared lock and checks on its own connection; meeting
-an exclusive holder, it retries every 10 ms until the busy timeout. A lock turned from exclusive to shared
+that lock. `open` takes the exclusive lock where no handle is live and the shared lock beside live handles, and
+retries every 10 ms until the busy timeout while another opener or a creator holds it exclusively. Under
+either lock it checks the file without changing it, as below. Where that check meets an engine connection on
+the file under the shared lock, the connection is a live handle's, and `open` checks on its own operational
+connection, which shares the live handles' index; under the exclusive lock the connection is another
+client's, and `open` retries. A lock that every live handle holds with an engine connection open is the
+evidence that a live handle checked the file, so a joining opener never trusts the lock alone. A lock turned from exclusive to shared
 while no connection of the opener is open needs no atomic conversion. The first handle's check of a log with
 frames runs on the default VFS with `locking_mode=EXCLUSIVE` set before its first read and a busy timeout of
 zero: the pager takes the file's exclusive lock through the process's own lock records and rebuilds the log's

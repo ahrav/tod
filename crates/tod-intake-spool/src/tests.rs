@@ -2225,17 +2225,11 @@ fn a_lost_source_row_beside_a_surviving_delivery_is_damage() {
     let before = stored_rows(&dir);
     let survivor = i64::try_from(BASE + 2).expect("fits");
     assert_eq!(before, (vec![], vec![survivor]));
-    let handle = IntakeSpool::open(&dir).expect("open");
-    assert!(
-        unavailable(handle.append(&name, &arrival("c"))),
-        "an append that would restart the source at B + 1 answers damage"
-    );
-    assert!(handle.lock().is_none(), "the append closes the handle");
-    drop(handle);
+    damage_in_every_call(&dir, &name);
     assert_eq!(
         stored_rows(&dir),
         before,
-        "the append wrote no row and no delivery"
+        "no call wrote a row or a delivery"
     );
     let fresh = IntakeSpool::open(&dir).expect("open");
     assert_eq!(
@@ -2457,4 +2451,105 @@ fn privileged() -> bool {
             .find(|line| line.starts_with("Uid:"))
             .is_some_and(|line| line.split_whitespace().nth(2) == Some("0"))
     })
+}
+
+/// A hot log whose frame holds a foreign application id beside a closed spool, and the bytes of the main file,
+/// the log and the index.
+fn hot_foreign(case: &mut Scratch) -> (PathBuf, impl Fn() -> [Option<Vec<u8>>; 3] + use<>) {
+    let (dir, created) = spool(case);
+    drop(created);
+    let writer = other(&dir, Duration::from_secs(5));
+    writer
+        .set_db_config(super::HOLD, true)
+        .expect("keep the log at close");
+    writer
+        .execute_batch("PRAGMA application_id = 7")
+        .expect("write a frame to the log");
+    drop(writer);
+    let path = dir.join(FILE_NAME);
+    let bytes = move || {
+        ["", "-wal", "-shm"].map(|suffix| std::fs::read(super::sidecar(&path, suffix)).ok())
+    };
+    (dir, bytes)
+}
+
+#[test]
+fn a_shared_lock_without_an_engine_connection_is_no_evidence_of_a_checked_file() {
+    let mut case = case("lock-no-peer");
+    let (dir, bytes) = hot_foreign(&mut case);
+    let before = bytes();
+    let held = std::fs::File::open(&dir).expect("open the spool directory");
+    held.lock_shared()
+        .expect("hold a shared lock with no engine connection");
+    let refused = IntakeSpool::open(&dir).expect_err("refused");
+    assert_eq!(
+        refused,
+        OpenError::ApplicationId { found: 7 },
+        "the frame's id is refused"
+    );
+    assert_eq!(
+        bytes(),
+        before,
+        "the refusal keeps the file's, the log's and the index's bytes"
+    );
+    drop(held);
+    case.remove();
+}
+
+#[test]
+fn an_exclusive_holder_of_the_spool_directory_keeps_open_out_until_the_busy_timeout() {
+    let mut case = case("lock-exclusive");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let held = std::fs::File::open(&dir).expect("open the spool directory");
+    held.lock()
+        .expect("hold the lock a creator holds through its layout");
+    let started = std::time::Instant::now();
+    let refused = IntakeSpool::open(&dir).map(drop);
+    let took = started.elapsed();
+    assert!(
+        matches!(
+            refused,
+            Err(OpenError::Failed {
+                step: super::LIVE,
+                ..
+            })
+        ),
+        "open answers at the live lock: {refused:?}"
+    );
+    assert!(
+        took >= super::BUSY_TIMEOUT && took < Duration::from_secs(10),
+        "open waits the busy timeout: {took:?}"
+    );
+    drop(held);
+    let handle = IntakeSpool::open(&dir).expect("open once the holder has left");
+    assert_eq!(handle.last(&source("idle")), Ok(at(BASE)));
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_first_open_beside_a_reading_connection_of_the_process_answers_busy_and_changes_nothing() {
+    let mut case = case("reader-same-process");
+    let (dir, bytes) = hot_foreign(&mut case);
+    let reader = other(&dir, Duration::from_secs(5));
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .expect("read once");
+    let before = bytes();
+    let refused = IntakeSpool::open(&dir).expect_err("refused");
+    let step = super::CHECK;
+    assert_eq!(
+        refused,
+        OpenError::Failed { step, code: 5 },
+        "the check meets the reader's lock"
+    );
+    assert_eq!(bytes(), before, "the busy check changes no byte");
+    drop(reader);
+    assert_eq!(
+        IntakeSpool::open(&dir).expect_err("refused"),
+        OpenError::ApplicationId { found: 7 },
+        "once the reader has left, the check reads the log"
+    );
+    case.remove();
 }

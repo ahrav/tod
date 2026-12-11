@@ -1,7 +1,7 @@
 //! The intake spool keeps every source's deliveries in one SQLite file, `spool.db`, inside the spool's commentlint: allow(JUDGE)
 //! directory. `append` returns a delivery's position after the engine has synced the delivery's commit. The commentlint: allow(JUDGE)
 //! kernel reads and acknowledges the deliveries through the `Intake` port. Positions start above a base B, the commentlint: allow(JUDGE)
-//! creation time in milliseconds times 2^20, and the k-th append of a source takes B + k. commentlint: allow(JUDGE)
+//! creation time in milliseconds times 2^20, and the k-th append of a source takes B + k, up to B + 2^20. commentlint: allow(JUDGE)
 
 #![forbid(unsafe_code)]
 
@@ -139,8 +139,9 @@ impl IntakeSpool {
     /// follows it. `create` holds `dir`'s advisory lock exclusively from its first entry to that last sync.
     ///
     /// A later spool replaces this one for producers once no producer appends here and every source is
-    /// acknowledged through its last position; its `now` must be later than this one's, so its base stands
-    /// above every position this spool issued and every cursor a kernel kept from it.
+    /// acknowledged through its last position; its `now` must be later than this one's, so its base stands at
+    /// or above every position this spool issued and every cursor a kernel kept from it, and its first
+    /// delivery stands past each.
     ///
     /// Use a separate, non-nested spool directory with one physical parent. The spool reserves the advisory
     /// lock on `dir`. Close other SQLite clients before opening the first handle or upgrading the adapter.
@@ -262,29 +263,37 @@ impl IntakeSpool {
         }
         let live = File::open(dir).map_err(OpenError::io("open the spool directory"))?;
         let started = std::time::Instant::now();
+        let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
         loop {
-            match live.try_lock() {
-                Ok(()) => match check_quiescent(&path) {
+            // Exclusive: no live handle. Shared: other live handles, each holding an engine connection.
+            let exclusive = match live.try_lock() {
+                Ok(()) => Some(true),
+                Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
+                    Ok(()) => Some(false),
+                    Err(TryLockError::WouldBlock) => None,
+                    Err(TryLockError::Error(error)) => return Err(OpenError::io(LIVE)(error)),
+                },
+                Err(TryLockError::Error(error)) => return Err(OpenError::io(LIVE)(error)),
+            };
+            if let Some(exclusive) = exclusive {
+                match check_quiescent(&path) {
                     Ok(base) => {
                         share(&live, started)?;
                         return Self::admitted(connect(&path)?, base, Some(live));
                     }
-                    Err(OpenError::Failed { step: CHECK, code })
-                        if code & 0xff == 5 && started.elapsed() < BUSY_TIMEOUT =>
-                    {
+                    // An engine connection holds the file: beside live handles it is theirs.
+                    Err(OpenError::Failed { step: CHECK, code }) if code & 0xff == 5 => {
+                        if !exclusive {
+                            return Self::adopt(connect(&path)?, Some(live));
+                        }
+                        answer = OpenError::Failed { step: CHECK, code };
                         live.unlock().map_err(OpenError::io(LIVE))?;
                     }
                     Err(error) => return Err(error),
-                },
-                Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
-                    Ok(()) => return Self::adopt(connect(&path)?, Some(live)),
-                    Err(TryLockError::WouldBlock) => {}
-                    Err(TryLockError::Error(error)) => return Err(OpenError::io(LIVE)(error)),
-                },
-                Err(TryLockError::Error(error)) => return Err(OpenError::io(LIVE)(error)),
+                }
             }
             if started.elapsed() >= BUSY_TIMEOUT {
-                return Err(OpenError::io(LIVE)(TryLockError::WouldBlock.into()));
+                return Err(answer);
             }
             std::thread::sleep(RETRY);
         }
@@ -380,16 +389,8 @@ impl IntakeSpool {
                 self.range(&write, source)?;
                 return Err(Fault::Refused(EXHAUSTED));
             };
-            // A new row starts the source at B + 1; a surviving delivery of the source shows a lost row.
-            if last == self.base + 1
-                && write
-                    .query_row(
-                        "SELECT EXISTS (SELECT 1 FROM delivery WHERE source = ?1)",
-                        [name],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(Fault::engine(RAISE))?
-            {
+            // A new row starts the source at B + 1, so a stored delivery of the source shows a lost row.
+            if last == self.base + 1 && self.orphaned(&write, source)? {
                 return Err(Fault::Damage);
             }
             write
@@ -472,6 +473,9 @@ impl IntakeSpool {
             )
             .optional()
             .map_err(Fault::engine(RANGE))?;
+        if stored.is_none() && self.orphaned(connection, source)? {
+            return Err(Fault::Damage);
+        }
         match stored {
             Some((last, acked))
                 if acked < self.base
@@ -483,6 +487,17 @@ impl IntakeSpool {
             }
             row => Ok(row.unwrap_or((self.base, self.base))),
         }
+    }
+
+    /// A stored delivery of a source with no row shows a lost row.
+    fn orphaned(&self, connection: &Connection, source: &SourceId) -> Result<bool, Fault> {
+        connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM delivery WHERE source = ?1)",
+                [source.as_str().as_bytes()],
+                |row| row.get(0),
+            )
+            .map_err(Fault::engine(RANGE))
     }
 }
 
