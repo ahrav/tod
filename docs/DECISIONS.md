@@ -916,8 +916,9 @@ whose encoding is UTF-16 and gives a byte that does not decode back as a charact
 roots whose names differ by that byte would compare equal. A connection set to UTF-16 before its schema loads
 therefore adopts under a root whose name is UTF-8 and is refused under any other. The
 moved-file check compares the inode number at the name with the open file's and leaves the device out, so a
-replacement on another file system whose file has the same inode number passes it; the caller keeps the root in
-place from the connection's open until `adopt` returns. These run before any setting, so a refused connection on another root's file keeps its pager's
+replacement on another file system whose file has the same inode number passes it; the caller keeps the root,
+its ancestors, the compartment's file and its engine files in place, and mounts nothing over any of them, from
+the connection's open until `adopt` returns (the second delta round's C17). These run before any setting, so a refused connection on another root's file keeps its pager's
 settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a
 connection on a shared cache reads no other connection's uncommitted row; then it refuses, each as
 `Unsupported` with the check's name, a setting read back other than it was set, a read-only or `query_only`
@@ -926,12 +927,19 @@ other than normal, and a connection whose `temp` schema holds an object, since t
 `blob` without a schema and a `temp` table or trigger would take their writes; and a check transaction that does
 not start or does not end. The caller of `adopt` opens the connection on a private cache and the engine's
 default file system, finalizes its statements, runs the lazy open's name checks itself, hands over a
-connection that owns its native handle, and installs no authorizer that ignores a read of the `blob` or `meta`
-columns; `adopt` states these duties, because a peer on a shared cache can lower the pager's level later, a
-file system that holds the file locked reads as locking mode normal, an unfinalized statement keeps a closed
-connection's transaction alive, a wrapper from `Connection::from_handle` releases no transaction when the
-handle closes it, and an ignored read of `blob.hash` reads as NULL, so `get` answers none for a stored payload
-and each put fails its check inside the transaction. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
+connection that owns its native handle, hands it over configured and unused, and hands over a connection with
+no authorizer of its own; `adopt` states these duties, because a peer on a shared cache can lower the pager's
+level later, a file system that holds the file locked reads as locking mode normal, an unfinalized statement
+keeps a closed connection's transaction alive, a wrapper from `Connection::from_handle` releases no transaction
+when the handle closes it, a write or a checkpoint made through the connection before `adopt` at a lower
+`synchronous` level can leave rows in the file that no sync covers (the sync before a handle's first put covers
+the log alone), and an authorizer that ignores a read of any column reads that column as NULL and one that
+ignores a `SELECT` makes the statement return no row. Under an ignored `SELECT` or an ignored read of
+`blob.hash`, `get` answers none for a stored payload; under an ignored read of `blob.hash` the engine refuses
+the upsert, whose conflict target names that column, so a put fails at the step "write the payload" inside its
+transaction and quarantines the handle, which the authorizer case of `tests/adopt.rs` asserts (the second
+delta round's C34, C15 and C14). Configuration such as the cache size, a busy timeout, hooks and limits stays
+the caller's, as the kill rule's cache size before `adopt` is. `adopt` keeps the busy timeout, hooks, limits, cache size and checkpoint
 settings of the connection it is given. Through `put` and `get` the same refusal is a `PortError` of kind
 `Refused`, whose detail holds the reason's name, for that compartment alone; a `Failed` step there is
 `Unavailable`. The engine creates a compartment's log and index under the process's umask and then sets their
@@ -939,7 +947,8 @@ modes, so the umask keeps the owner's read and write bits: while a log or index 
 the compartment can fail, and a process killed in that moment leaves a log or index that fails every open of the
 compartment until its mode is repaired. The same holds for the record store's engine files, so this narrows
 "each file in it 0600 whatever the process's umask" of "One host, and the compiled-in engine alone on a live
-store" to a umask that keeps the owner's read and write bits. The record store reports these connection refusals as a `Failed` step; the blob store gives
+store" to a umask that keeps the owner's read and write bits; "Two named limits of the owner-only modes"
+records the ruling. The record store reports these connection refusals as a `Failed` step; the blob store gives
 them a variant of their own because through the port a refusal of one compartment's file is `Refused`, and a
 refusal that a retry cannot cure belongs there. Measured on the compiled-in SQLite 3.54.1 with
 1,024-byte pages: a file of 0 bytes reads as an absent application id; random bytes, and a compartment file cut
@@ -947,6 +956,22 @@ to 2 to 23 bytes, give "not a database" (code 26); a cut of 24 bytes up to the f
 (code 11). These equal the boundaries the specification measured on SQLite 3.40.0. The open checks, the layout
 transaction, the engine's error classes and the quarantine are written in each of the two adapter crates:
 adapters share code through the core alone, and the core holds no engine code.
+
+### Two named limits of the owner-only modes
+
+The published sentence is C7 of the package 1 specification: "A store directory has mode 0700 and each file in
+it 0600, whatever the process's umask." The lead rules two named limits on it, for the blob store and the
+record store alike (the second delta round's C28 and C29). First, the umask: the bundled engine creates a log
+and its index under the process's umask and sets their modes afterwards, so the sentence holds under a umask
+that keeps the owner's read and write bits. This is a limit of the bundled engine, enforced before the engine
+is given the file: the open's checks read the modes of the file and its engine files first, so a log or index
+that a process killed in the masked moment left without its owner's write bit is `Unsupported` until its mode
+is repaired, and the engine never opens it; one that kept the write bit and lost the read bit passes those
+checks, and the engine's open of it fails. Second, a default access list: on Linux a
+default access list on a directory sets a new file's initial mode in place of the umask, a root that `create`
+makes inherits its parent's, and setting the root's mode leaves it in place. The crate reads mode bits alone,
+so a default access list on the root is outside what the crate checks, and the caller gives a root without
+one.
 
 ### A refused lazy open keeps the compartment's file and its log
 
@@ -998,8 +1023,9 @@ good on a transient lock before any write.
 is none. Bytes are returned only when the cell is a BLOB whose BLAKE3 hash equals the key; a row whose bytes
 do not match, or whose cell holds another type, is `Refused`, the row stays, and the handle stays usable, so a put of the same bytes through the same handle
 repairs the row. The hash check runs after the handle's lock is released. An adopted connection whose authorizer
-ignores a read of `blob.hash` reads the key as NULL, so `get` answers none for a stored payload; `adopt` names
-this among the caller's duties.
+ignores a read of `blob.hash` reads the key as NULL, and one whose authorizer ignores a `SELECT` returns no row,
+so under either `get` answers none for a stored payload; `adopt` takes a connection with no authorizer of the
+caller's and names this among the caller's duties.
 
 ### The quarantine and its results
 
@@ -1017,7 +1043,8 @@ oversized row included), and a later `get` on the compartment opens the file aga
 connection serves reads alone, since the handle puts nothing more. A refusal or a `Failed` step of the lazy
 open leaves the handle usable for `put` as for `get`: the open has begun no write. A sync inside the engine's
 automatic checkpoint reports no result to the adapter, so its failure quarantines nothing; the log keeps the
-committed frames until a checkpoint completes its database sync. `fault()` is none until a quarantine; afterwards it gives the failed step, the error's class (busy,
+committed frames until a checkpoint completes its database sync, except the frames of a pass that stopped at a
+reader's mark, the second limit of "Two durability modes". `fault()` is none until a quarantine; afterwards it gives the failed step, the error's class (busy,
 full, I/O, corrupt, other) and the engine's extended code or the operating system's error number, with no path
 and no message text. Two results are the blob store's own: an engine error from `COMMIT` is `OutcomeUnknown`,
 and a failed sync while building, or of the root before a first put returns, is `Unavailable`; both
@@ -1037,12 +1064,20 @@ bytes written and pads no log frame to a sector boundary. The crate's tests kill
 observe no power loss, no missing sync and no damage beside a write. Before a handle's first put into a compartment returns, the handle
 syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own, so a row that recovery of a
 killed writer's log made visible, and that no sync covered, rests on a completed sync before a repeat
-acknowledges it; a failed sync there quarantines. The log is the one engine file the adapter opens beside the
+acknowledges it while it stands in the log; a failed sync there quarantines. The log is the one engine file the adapter opens beside the
 engine, since the engine holds its locks on the database file and the shared-memory index. Beyond those
-conditions one limit stays:
+conditions three limits stay, and the crate's documentation states each beside the order for callers. First,
 where an earlier sync of that log failed, the kernel can have marked its pages clean, and a new sync then
-covers nothing; the crate's documentation states this exception beside the order for callers, and a
-checkpoint that rewrites the recovered frames would take a write lock on every first repeat. `NoSync` skips
+covers nothing; a checkpoint that rewrites the recovered frames would take a write lock on every first repeat.
+Second, where a checkpoint stopped at a reader's mark and a later sync of the compartment's file failed, the
+kernel can have marked pages of that pass clean: a later checkpoint copies only the frames past the mark that
+pass left, and the engine then reuses the log, so those pages never reach the disk (the second delta round's
+C35). The adapter observes no result of the engine's automatic checkpoint and runs none of its own, since
+issue 38 has `adopt` set no checkpoint pragma and an adopted connection keeps its checkpoint settings. Third, a
+write or a checkpoint made through a connection before its adoption at a lower `synchronous` level can leave
+rows in the compartment's file that no sync covers; that is the caller's duty, since `adopt` takes a connection
+configured and unused (the second delta round's C34). The crate's tests kill processes and observe none of the
+three. `NoSync` skips
 the log sync, since it promises nothing after a power loss, and sets `synchronous=NORMAL`, under which the engine syncs at checkpoints and when the
 log starts or restarts, and skips the sync at each commit; it exists for a bench of single puts, and the wiring of the package 1 specification's decision 11 refuses a store that is not `Full`.
 Each connection's setting is set and read back when its compartment's file opens. Under `NoSync` an
@@ -1080,7 +1115,8 @@ its engine files by name before the engine opens the same names. The caller ther
 ancestors in place, writable by the owner alone, for each call and for the life of a handle, and lets
 processes of this binary alone create or replace entries in the root, as the record store asks of its
 directory; the crate's documentation states it. A connection handed to `adopt` is checked by the inode number
-alone, so the caller also keeps the root in place from that connection's open until `adopt` returns. A compartment's file and its log are one unit: the engine ties
+alone, so the caller also keeps the root, its ancestors, the compartment's file and its engine files in place,
+with no mount over any of them, from that connection's open until `adopt` returns. A compartment's file and its log are one unit: the engine ties
 a log to its database by nothing but its name, so a log copied beside another compartment's file of the same
 page size can replay that compartment's rows under the wrong name. The layout is fixed verbatim by the ticket
 and carries no per-row compartment, so the adapter does not detect such a pairing; a copy or restore moves a

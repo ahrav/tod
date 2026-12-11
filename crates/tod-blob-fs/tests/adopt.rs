@@ -395,7 +395,9 @@ mod adopt {
     }
 
     /// An authorizer that ignores reads of `blob.hash` turns the key into NULL, so `get` answers none for a
-    /// stored payload, as `adopt` documents; a second handle still reads the bytes.
+    /// stored payload, as `adopt` documents; a second handle still reads the bytes. The engine refuses the
+    /// upsert, whose conflict target names `blob.hash`, so the put fails at "write the payload" inside its
+    /// transaction and quarantines the handle.
     #[test]
     fn an_authorizer_that_ignores_reads_of_the_hash_hides_the_payload() {
         let at = compartment(8);
@@ -417,14 +419,16 @@ mod adopt {
         assert_eq!(store.get(at, &hash), Ok(Some(b"kept".to_vec())));
         assert_eq!(store.get(at, &ContentHash::of(b"absent")), Ok(None));
         armed.store(true, Ordering::SeqCst);
-        store
+        let error = store
             .put(at, b"kept")
-            .expect_err("the put's check reads no row inside the transaction");
-        assert!(
-            store.fault().is_some(),
-            "the failed check quarantines the handle"
-        );
+            .expect_err("the ignored read fails the put inside its transaction");
+        let fault = store
+            .fault()
+            .expect("the failed put quarantines the handle");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+        assert_eq!(fault.step, "write the payload", "{fault}");
         drop(store);
+        assert_eq!(open(&root).get(at, &hash), Ok(Some(b"kept".to_vec())));
         dir.finish();
     }
 }

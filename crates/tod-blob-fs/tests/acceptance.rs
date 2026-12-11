@@ -1307,6 +1307,9 @@ mod acceptance {
                     before,
                     "a refused create leaves the directory as it was"
                 );
+                // The seed runs use the usual umask, 022, under which the new directory holds group and commentlint: allow(JUDGE)
+                // other bits that `create` narrows to 0700. Under a umask that takes those bits the commentlint: allow(JUDGE)
+                // directory starts at 0700, and the case then shows no narrowing (the second delta round's C7). commentlint: allow(JUDGE)
                 let given = made_store(&dir, dir.join("given"), &[]);
                 DirBuilder::new()
                     .mode(0o755)
