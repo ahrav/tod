@@ -3899,13 +3899,14 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::{
         CommitError, Expect, InMemoryRecordStore, IndexEntry, Key, Mint, PAGE_BOUND, PageLimit,
         PendingSummary, Put, Record, RecordKind, RecordStore, Transaction, Versioned, conformance,
         conformance_indexed, index_entries, judge, wait_of, with_schema,
     };
+    use super::{Guard, TRANSACTION_BOUND};
     use crate::port_error::PortError;
     use crate::records::{
         CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, SchemaVersion, SourceId,
@@ -4326,10 +4327,29 @@ mod tests {
             after_a_live_commit: bool,
         },
         PagesReturnAStrayRow,
+        MintedTaskHoldsARow,
+        AbsentLandsOnAHeldKey,
+        VersionLandsAtAnyVersion,
+        FailedCheckAppliesThePuts,
+        RefusedPutsScan,
+        NotesReadAsAbsent,
+        FenceComparesLow32Bits,
+        UnfencedLoweringIsFenced,
+        CursorScanIgnoresCase,
+        ReadsOnlyItsOwnWrites,
+        OversizedCommitsInTwoParts,
+        PutComparesLow32Bits,
+        CheckComparesLow32Bits,
+        CursorScanInCommitOrder,
+        CheckPassesTheVersionBefore,
+        KeepsADeadlineOfMax,
+        KeepsADeadlineOfZero,
+        ScanStopsAtAThousand,
     }
 
-    /// Each `Fault` injects a `RecordStore` contract violation for `conformance_indexed` to detect. The caching
-    /// faults keep indexed answers by query on their own handle and drop them on that handle's commits.
+    /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
+    /// The caching faults keep indexed answers by query on their own handle and drop them on that handle's
+    /// successful commits.
     struct Faulty<'a> {
         inner: &'a InMemoryRecordStore,
         fault: Fault,
@@ -4340,6 +4360,9 @@ mod tests {
         firsts: Mutex<Vec<Record>>,
         times: Mutex<BTreeMap<Key, Timestamp>>,
         answers: Mutex<Vec<(String, Box<dyn Any + Send>)>>,
+        ghosts: Mutex<Vec<Record>>,
+        own: Mutex<BTreeMap<Key, Versioned>>,
+        inserted: Mutex<BTreeMap<Key, usize>>,
         first_subject_count: Mutex<Option<usize>>,
         stray: Option<Key>,
     }
@@ -4356,6 +4379,9 @@ mod tests {
                 firsts: Mutex::new(Vec::new()),
                 times: Mutex::new(BTreeMap::new()),
                 answers: Mutex::new(Vec::new()),
+                ghosts: Mutex::new(Vec::new()),
+                own: Mutex::new(BTreeMap::new()),
+                inserted: Mutex::new(BTreeMap::new()),
                 first_subject_count: Mutex::new(None),
                 stray: None,
             }
@@ -4579,6 +4605,173 @@ mod tests {
             }
             Ok(answer)
         }
+
+        fn own_rows(&self) -> MutexGuard<'_, BTreeMap<Key, Versioned>> {
+            self.own.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// `None` indicates that `first_suite_commit` leaves the transaction unhandled. A `Some` outcome returns from
+        /// `commit` ahead of its bookkeeping: the `puts`, `firsts`, `left`, `times`, `dead`, `frozen` and `answers`
+        /// logs.
+        fn first_suite_commit(&self, transaction: &Transaction) -> Option<Result<(), CommitError>> {
+            let held = |key: &Key| self.inner.get(key).ok().flatten();
+            let (guards, puts) = (&transaction.guards, &transaction.puts);
+            let commit = |guards: &[Guard], puts: &[Put]| {
+                self.inner.commit(Transaction {
+                    guards: guards.to_vec(),
+                    puts: puts.to_vec(),
+                })
+            };
+            match self.fault {
+                Fault::AbsentLandsOnAHeldKey | Fault::VersionLandsAtAnyVersion => {
+                    let absent = self.fault == Fault::AbsentLandsOnAHeldKey;
+                    let landing = |put: &Put| {
+                        let row =
+                            held(&put.key()).filter(|_| absent == (put.expect == Expect::Absent));
+                        let mut put = put.clone();
+                        put.expect = row.map_or(put.expect, |row| Expect::Version(row.version()));
+                        put
+                    };
+                    let puts: Vec<Put> = puts.iter().map(landing).collect();
+                    Some(commit(guards, &puts))
+                }
+                Fault::FailedCheckAppliesThePuts => {
+                    let outcome = commit(guards, puts);
+                    let checked = |key: &Key| {
+                        let check = |guard: &Guard| matches!(guard, Guard::Check(checked_key, _) if checked_key == key);
+                        guards.iter().any(check)
+                    };
+                    if matches!(&outcome, Err(CommitError::Conflict(key)) if checked(key)) {
+                        let _ = commit(&[], puts);
+                    }
+                    Some(outcome)
+                }
+                Fault::RefusedPutsScan => {
+                    let outcome = commit(guards, puts);
+                    if outcome.is_err() {
+                        let mut ghosts = self.ghosts.lock().unwrap_or_else(PoisonError::into_inner);
+                        ghosts.extend(puts.iter().map(|put| put.record.clone()));
+                    }
+                    Some(outcome)
+                }
+                Fault::ReadsOnlyItsOwnWrites => {
+                    let rows = puts.iter().filter_map(|put| {
+                        let row = Versioned::new(put.record.clone(), put.expect.next()?);
+                        Some((put.key(), row))
+                    });
+                    let rows: Vec<(Key, Versioned)> = rows.collect();
+                    let outcome = commit(guards, puts);
+                    if outcome.is_ok() {
+                        self.own_rows().extend(rows);
+                    }
+                    Some(outcome)
+                }
+                Fault::FenceComparesLow32Bits => {
+                    let low = |guard: &Guard| {
+                        let Guard::Fence(id, token) = guard else {
+                            return guard.clone();
+                        };
+                        match held(&Key::Task(*id)).map(Versioned::into_record) {
+                            Some(Record::Task(task))
+                                if (task.fencing_token.get() ^ token.get()) << 32 == 0 =>
+                            {
+                                Guard::Fence(*id, task.fencing_token)
+                            }
+                            _ => guard.clone(),
+                        }
+                    };
+                    Some(commit(&guards.iter().map(low).collect::<Vec<_>>(), puts))
+                }
+                Fault::UnfencedLoweringIsFenced => {
+                    let fenced = guards.iter().any(|guard| matches!(guard, Guard::Fence(..)));
+                    let lowered = |put: &Put| {
+                        let row = held(&put.key())
+                            .filter(|row| put.expect == Expect::Version(row.version()))?;
+                        let (Record::Task(task), Record::Task(old)) = (&put.record, row.record())
+                        else {
+                            return None;
+                        };
+                        (task.fencing_token < old.fencing_token).then_some(task.id)
+                    };
+                    let task = puts.iter().find_map(lowered).filter(|_| !fenced)?;
+                    Some(Err(CommitError::Fenced(task)))
+                }
+                Fault::OversizedCommitsInTwoParts if transaction.len() > TRANSACTION_BOUND => {
+                    let (guard, put) = (guards.len() / 2, puts.len() / 2);
+                    let first = commit(&guards[..guard], &puts[..put]);
+                    Some(first.and_then(|()| commit(&guards[guard..], &puts[put..])))
+                }
+                Fault::PutComparesLow32Bits
+                | Fault::CheckComparesLow32Bits
+                | Fault::CheckPassesTheVersionBefore => {
+                    let passing = |key: &Key, expect: Expect| {
+                        let (Expect::Version(asked), Some(row)) = (expect, held(key)) else {
+                            return expect;
+                        };
+                        let version = row.version();
+                        let passes = if self.fault == Fault::CheckPassesTheVersionBefore {
+                            version > 2 && version - 1 == asked
+                        } else {
+                            (asked ^ version) << 32 == 0
+                        };
+                        if passes {
+                            Expect::Version(version)
+                        } else {
+                            expect
+                        }
+                    };
+                    if self.fault == Fault::PutComparesLow32Bits {
+                        let put = |put: &Put| Put {
+                            record: put.record.clone(),
+                            expect: passing(&put.key(), put.expect),
+                        };
+                        return Some(commit(guards, &puts.iter().map(put).collect::<Vec<_>>()));
+                    }
+                    let guard = |guard: &Guard| match guard {
+                        Guard::Check(key, expect) => {
+                            Guard::Check(key.clone(), passing(key, *expect))
+                        }
+                        Guard::Fence(..) => guard.clone(),
+                    };
+                    Some(commit(&guards.iter().map(guard).collect::<Vec<_>>(), puts))
+                }
+                Fault::KeepsADeadlineOfMax | Fault::KeepsADeadlineOfZero => {
+                    let max = self.fault == Fault::KeepsADeadlineOfMax;
+                    let kept = Some(Timestamp::from_millis(if max { u64::MAX } else { 0 }));
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        if let (Record::Task(task), Some(Record::Task(old))) =
+                            (&mut put.record, old)
+                            && old.lease_expires_at == kept
+                        {
+                            task.lease_expires_at = kept;
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::CursorScanInCommitOrder => {
+                    let outcome = commit(guards, puts);
+                    if outcome.is_ok() {
+                        let mut inserted =
+                            self.inserted.lock().unwrap_or_else(PoisonError::into_inner);
+                        let order = inserted.len();
+                        let cursors = puts
+                            .iter()
+                            .filter(|put| put.record.kind() == RecordKind::SourceCursor);
+                        for put in cursors {
+                            inserted.entry(put.key()).or_insert(order);
+                        }
+                    }
+                    Some(outcome)
+                }
+                _ => None,
+            }
+        }
     }
 
     impl RecordStore for Faulty<'_> {
@@ -4591,7 +4784,17 @@ mod tests {
         }
 
         fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            self.inner.get(key)
+            let row = self.inner.get(key)?;
+            match (self.fault, key) {
+                (Fault::MintedTaskHoldsARow, Key::Task(id)) if row.is_none() => {
+                    let mut task = Mint::new(Timestamp::from_millis(0), 0).task();
+                    task.id = *id;
+                    Ok(Some(Versioned::new(Record::Task(task), 1)))
+                }
+                (Fault::NotesReadAsAbsent, Key::Note(_)) => Ok(None),
+                (Fault::ReadsOnlyItsOwnWrites, _) => Ok(self.own_rows().get(key).cloned()),
+                _ => Ok(row),
+            }
         }
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -4616,6 +4819,33 @@ mod tests {
                     Key::Subject(id) => u128::from_be_bytes(id.to_bytes()) << 48,
                     _ => 0,
                 });
+            }
+            if self.fault == Fault::RefusedPutsScan {
+                let ghosts = self.ghosts.lock().unwrap_or_else(PoisonError::into_inner);
+                let ghosts = ghosts.iter().filter(|record| record.kind() == kind);
+                let ghosts = ghosts.map(|record| (record.key(), Versioned::new(record.clone(), 1)));
+                let mut merged: BTreeMap<Key, Versioned> = ghosts.collect();
+                merged.extend(rows.into_iter().map(|row| (row.record().key(), row)));
+                rows = merged.into_values().collect();
+            }
+            if self.fault == Fault::CursorScanIgnoresCase {
+                rows.sort_by_key(|row| match row.record().key() {
+                    Key::SourceCursor(source) => source.as_str().to_lowercase(),
+                    _ => String::new(),
+                });
+            }
+            if self.fault == Fault::ReadsOnlyItsOwnWrites {
+                let own = self.own_rows();
+                let own = own.values().filter(|row| row.record().kind() == kind);
+                rows = own.cloned().collect();
+            }
+            if self.fault == Fault::CursorScanInCommitOrder {
+                let inserted = self.inserted.lock().unwrap_or_else(PoisonError::into_inner);
+                let order = |row: &Versioned| inserted.get(&row.record().key()).copied();
+                rows.sort_by_key(|row| order(row).unwrap_or(usize::MAX));
+            }
+            if self.fault == Fault::ScanStopsAtAThousand {
+                rows.truncate(1_000);
             }
             Ok(rows)
         }
@@ -4858,6 +5088,9 @@ mod tests {
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            if let Some(outcome) = self.first_suite_commit(&transaction) {
+                return outcome;
+            }
             let keys: Vec<Key> = transaction.puts().iter().map(Put::key).collect();
             if self.fault == Fault::StoppedJudgesAFence
                 && keys.is_empty()
@@ -4993,6 +5226,167 @@ mod tests {
             }
             _ => conformance_indexed(&Faulty::new(&inner, fault), &worker, &stopped, 1),
         }
+    }
+
+    fn run_first_faulty(fault: Fault) {
+        let inner = InMemoryRecordStore::new();
+        inner.set(Timestamp::from_millis(1_000));
+        let worker = inner.worker();
+        match fault {
+            Fault::LaggingClock | Fault::ReadsOnlyItsOwnWrites => {
+                conformance(&inner, &Faulty::new(&worker, fault), 1);
+            }
+            _ => conformance(&Faulty::new(&inner, fault), &worker, 1),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a minted key holds nothing")]
+    fn the_first_suite_catches_a_row_on_a_minted_key() {
+        run_first_faulty(Fault::MintedTaskHoldsARow);
+    }
+
+    #[test]
+    #[should_panic(expected = "Absent conflicts on a held key")]
+    fn the_first_suite_catches_an_absent_put_on_a_held_key() {
+        run_first_faulty(Fault::AbsentLandsOnAHeldKey);
+    }
+
+    #[test]
+    #[should_panic(expected = "Version(1) conflicts on version 2")]
+    fn the_first_suite_catches_a_put_at_a_stale_version() {
+        run_first_faulty(Fault::VersionLandsAtAnyVersion);
+    }
+
+    #[test]
+    #[should_panic(expected = "a failed check stops the put")]
+    fn the_first_suite_catches_puts_beside_a_failed_check() {
+        run_first_faulty(Fault::FailedCheckAppliesThePuts);
+    }
+
+    #[test]
+    #[should_panic(expected = "a failing check: a failed commit applies nothing")]
+    fn the_first_suite_catches_a_refused_put_in_a_scan() {
+        run_first_faulty(Fault::RefusedPutsScan);
+    }
+
+    #[test]
+    #[should_panic(expected = "each Note landed")]
+    fn the_first_suite_catches_a_kind_that_reads_as_absent() {
+        run_first_faulty(Fault::NotesReadAsAbsent);
+    }
+
+    #[test]
+    #[should_panic(expected = "against token 2")]
+    fn the_first_suite_catches_a_fence_of_the_low_32_bits() {
+        run_first_faulty(Fault::FenceComparesLow32Bits);
+    }
+
+    #[test]
+    #[should_panic(expected = "an unfenced put replaces the token, holder and deadline of a lease")]
+    fn the_first_suite_catches_a_fenced_unfenced_put() {
+        run_first_faulty(Fault::UnfencedLoweringIsFenced);
+    }
+
+    #[test]
+    #[should_panic(expected = "a scan of SourceCursor returns each key once, in key order")]
+    // Rules that call `scan` share this panic text. Only the scan rule uses cursors whose byte order differs from
+    // their case-insensitive order.
+    fn the_first_suite_catches_a_cursor_scan_that_ignores_case() {
+        run_first_faulty(Fault::CursorScanIgnoresCase);
+    }
+
+    #[test]
+    #[should_panic(expected = "the other handle scans the first handle's write")]
+    fn the_first_suite_catches_a_handle_that_reads_its_own_writes_only() {
+        run_first_faulty(Fault::ReadsOnlyItsOwnWrites);
+    }
+
+    #[test]
+    fn the_own_writes_fault_reads_its_own_version_after_a_peer_update() {
+        let inner = InMemoryRecordStore::new();
+        let faulty = Faulty::new(&inner, Fault::ReadsOnlyItsOwnWrites);
+        let mut mint = Mint::new(Timestamp::from_millis(0), 0);
+        let task = mint.task();
+        let own = Record::Task(task.clone());
+        let peer = Record::Subject(mint.subject());
+        let moved = super::with_token(&task, 5);
+        faulty
+            .commit(Transaction::new().put(own.clone(), Expect::Absent))
+            .unwrap();
+        inner
+            .commit(Transaction::new().put(moved.clone(), Expect::Version(1)))
+            .unwrap();
+        inner
+            .commit(Transaction::new().put(peer.clone(), Expect::Absent))
+            .unwrap();
+        let row = Versioned::new(own.clone(), 1);
+        assert_eq!(faulty.get(&own.key()).unwrap(), Some(row.clone()));
+        assert_eq!(faulty.scan(RecordKind::Task).unwrap(), vec![row]);
+        assert_eq!(faulty.get(&peer.key()).unwrap(), None);
+        assert_eq!(faulty.scan(RecordKind::Subject).unwrap(), Vec::new());
+        assert_eq!(
+            inner.get(&own.key()).unwrap(),
+            Some(Versioned::new(moved, 2))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "more than the bound of guards and puts is invalid")]
+    fn the_first_suite_catches_a_transaction_over_the_bound_in_two_parts() {
+        run_first_faulty(Fault::OversizedCommitsInTwoParts);
+    }
+
+    #[test]
+    #[should_panic(expected = "now never goes back across handles")]
+    fn the_first_suite_catches_a_lagging_peer_clock() {
+        run_first_faulty(Fault::LaggingClock);
+    }
+
+    #[test]
+    #[should_panic(expected = "Version(4294967298) conflicts on version 2")]
+    fn the_first_suite_catches_a_put_that_compares_low_32_bits() {
+        run_first_faulty(Fault::PutComparesLow32Bits);
+    }
+
+    #[test]
+    #[should_panic(expected = "a check under Version(4294967297) fails on version 1")]
+    fn the_first_suite_catches_a_check_that_compares_low_32_bits() {
+        run_first_faulty(Fault::CheckComparesLow32Bits);
+    }
+
+    #[test]
+    #[should_panic(expected = "a scan of SourceCursor returns each key once, in key order")]
+    // Rules that call `scan` share this panic text. Only the mixed-kinds rule commits a cursor whose key lies
+    // below a cursor that an earlier commit of the same handle inserted.
+    fn the_first_suite_catches_a_cursor_scan_in_commit_order() {
+        run_first_faulty(Fault::CursorScanInCommitOrder);
+    }
+
+    #[test]
+    #[should_panic(expected = "Version(2) conflicts on a Claim in any state")]
+    fn the_first_suite_catches_a_check_that_passes_the_version_before() {
+        run_first_faulty(Fault::CheckPassesTheVersionBefore);
+    }
+
+    #[test]
+    #[should_panic(expected = "the put landed")]
+    // Two rules share this panic text. Only the unfenced-put rule replaces a held lease deadline of u64::MAX.
+    fn the_first_suite_catches_a_kept_deadline_of_max() {
+        run_first_faulty(Fault::KeepsADeadlineOfMax);
+    }
+
+    #[test]
+    #[should_panic(expected = "the put landed")]
+    // Two rules share this panic text. Only the unfenced-put rule replaces a held lease deadline of 0.
+    fn the_first_suite_catches_a_kept_deadline_of_zero() {
+        run_first_faulty(Fault::KeepsADeadlineOfZero);
+    }
+
+    #[test]
+    #[should_panic(expected = "a scan returns every row of its kind, past a page of 1,000 rows")]
+    fn the_first_suite_catches_a_scan_that_stops_at_a_thousand_rows() {
+        run_first_faulty(Fault::ScanStopsAtAThousand);
     }
 
     #[test]
