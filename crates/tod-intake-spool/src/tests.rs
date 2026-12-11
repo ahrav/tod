@@ -94,8 +94,24 @@ fn spool(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
     (dir, spool)
 }
 
+/// `unavailable` also requires the answer's text to be one of the crate's two fixed texts or a step of the
+/// crate with the engine's code, so that no engine text stands in it.
 fn unavailable<T: std::fmt::Debug>(answer: Result<T, tod_core::port_error::PortError>) -> bool {
-    answer.expect_err("the call fails").kind() == PortErrorKind::Unavailable
+    let error = answer.expect_err("the call fails");
+    let fixed = [
+        "the spool handle closed after an engine error",
+        "the source's stored deliveries are damaged",
+    ];
+    let coded = |(step, code): (&str, &str)| {
+        let plain = |c: char| c.is_ascii_lowercase() || c == ' ' || c == '\'';
+        !step.is_empty() && step.chars().all(plain) && code.parse::<i32>().is_ok()
+    };
+    let detail = error.detail();
+    assert!(
+        fixed.contains(&detail) || detail.rsplit_once(" failed with code ").is_some_and(coded),
+        "the answer's text is a fixed step and a code: {detail}"
+    );
+    error.kind() == PortErrorKind::Unavailable
 }
 
 #[test]
@@ -916,5 +932,276 @@ fn a_delivery_row_holds_the_pinned_bytes() {
     assert_eq!(rows, expected, "each column holds the pinned bytes");
     drop(statement);
     drop(connection);
+    case.remove();
+}
+
+/// An authorizer runs as the engine prepares a statement, so a test's peer can commit between two statements
+/// of one call. `armed` keeps the hook quiet through `adopt` and the test's own calls.
+fn hooked(
+    dir: &Path,
+    armed: &Arc<AtomicBool>,
+    mut hook: impl FnMut(&AuthAction<'_>) + Send + 'static,
+) -> IntakeSpool {
+    let mut connection = other(dir, Duration::from_secs(5));
+    let live = Arc::clone(armed);
+    connection
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if live.load(Ordering::Relaxed) {
+                hook(&context.action);
+            }
+            Authorization::Allow
+        }))
+        .expect("install the authorizer");
+    IntakeSpool::adopt(connection, None).expect("adopt the connection")
+}
+
+#[test]
+fn a_peer_ack_between_a_reads_two_queries_stays_outside_its_snapshot() {
+    let mut case = case("read-snapshot");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    for key in ["a", "b", "c"] {
+        created.append(&name, &arrival(key)).expect("append");
+    }
+    drop(created);
+    let peer = IntakeSpool::open(&dir).expect("a peer opens");
+    let (armed, acked) = (Arc::default(), Arc::new(AtomicBool::new(false)));
+    let (once, through) = (Arc::clone(&acked), name.clone());
+    let handle = hooked(&dir, &armed, move |action| {
+        let rows =
+            matches!(action, AuthAction::Read { table_name, .. } if *table_name == "delivery");
+        if rows && !once.swap(true, Ordering::Relaxed) {
+            peer.ack(&through, at(BASE + 2))
+                .expect("the peer acknowledges between the read's two queries");
+        }
+    });
+    armed.store(true, Ordering::Relaxed);
+    let batch = handle
+        .read(&name, Position::START, 8)
+        .expect("the read answers from its one snapshot");
+    armed.store(false, Ordering::Relaxed);
+    assert!(
+        acked.load(Ordering::Relaxed),
+        "the peer acknowledged after the positions were read and before the rows were"
+    );
+    assert_eq!(
+        (batch.arrivals(), batch.position()),
+        (
+            [arrival("a"), arrival("b"), arrival("c")].as_slice(),
+            at(BASE + 3)
+        ),
+        "the read holds the rows of the snapshot its positions came from"
+    );
+    let later = handle.read(&name, Position::START, 8).expect("read");
+    assert_eq!(
+        (later.arrivals(), handle.acked(&name)),
+        ([arrival("c")].as_slice(), Ok(at(BASE + 2))),
+        "the next read starts after the peer's acknowledgement"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn ack_judges_through_by_a_read_under_its_write_lock() {
+    let mut case = case("ack-second-read");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        created.append(&name, &arrival(key)).expect("append");
+    }
+    drop(created);
+    let peer = IntakeSpool::open(&dir).expect("a peer opens");
+    let probe = other(&dir, Duration::ZERO);
+    let (armed, begun) = (Arc::default(), Arc::new(AtomicBool::new(false)));
+    let locked = Arc::new(AtomicU64::new(0));
+    let (once, held, producer) = (Arc::clone(&begun), Arc::clone(&locked), name.clone());
+    let handle = hooked(&dir, &armed, move |action| match action {
+        AuthAction::Transaction {
+            operation: TransactionOperation::Begin,
+        } if !once.swap(true, Ordering::Relaxed) => {
+            let third = peer.append(&producer, &arrival("c"));
+            assert_eq!(
+                third,
+                Ok(at(BASE + 3)),
+                "the peer appends before the write begins"
+            );
+        }
+        AuthAction::Update { table_name, .. } if *table_name == "source" => {
+            match probe.execute_batch("BEGIN IMMEDIATE") {
+                Err(error) if super::busy(&error) => held.fetch_add(1, Ordering::Relaxed),
+                other => panic!("a second writer began inside the acknowledgement: {other:?}"),
+            };
+        }
+        _ => {}
+    });
+    armed.store(true, Ordering::Relaxed);
+    let answer = handle.ack(&name, at(BASE + 3));
+    armed.store(false, Ordering::Relaxed);
+    assert!(begun.load(Ordering::Relaxed), "the peer appended");
+    assert_eq!(
+        answer,
+        Ok(()),
+        "the acknowledgement takes the last position it reads under its write lock"
+    );
+    assert!(
+        locked.load(Ordering::Relaxed) > 0,
+        "the write lock stood from the write's begin to the update"
+    );
+    assert_eq!(
+        (handle.acked(&name), handle.last(&name)),
+        (Ok(at(BASE + 3)), Ok(at(BASE + 3))),
+        "the acknowledgement covers the peer's delivery"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_refused_adopt_leaves_a_log_that_holds_frames() {
+    let mut case = case("refusal-hot-log");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let writer = other(&dir, Duration::from_secs(5));
+    writer
+        .set_db_config(super::HOLD, true)
+        .expect("keep the log at close");
+    writer
+        .execute_batch("PRAGMA application_id = 7")
+        .expect("write a frame to the log");
+    drop(writer);
+    let path = dir.join(FILE_NAME);
+    let log = super::sidecar(&path, "-wal");
+    let bytes = || (std::fs::read(&path).ok(), std::fs::read(&log).ok());
+    let before = bytes();
+    assert!(
+        before.1.as_ref().is_some_and(|log| !log.is_empty()),
+        "the fixture's log holds frames"
+    );
+    // `open` names a log it made as its own; here the log stood before, with frames, under that same mark.
+    let refused = IntakeSpool::adopt(connect(&path).expect("connect"), Some(&path));
+    assert_eq!(
+        refused.expect_err("refused"),
+        OpenError::ApplicationId { found: 7 },
+        "the frame's application id is refused"
+    );
+    assert_eq!(
+        bytes(),
+        before,
+        "the refusal folds no frame into the file and keeps the log"
+    );
+    case.remove();
+}
+
+#[test]
+fn a_busy_lock_in_a_read_is_unavailable_and_the_handle_goes_on() {
+    let mut case = case("busy-read");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    // With the write-ahead log a reader waits for no lock. The rule also covers a file that another program
+    // moved to a rollback journal, where a writer's exclusive lock stops a read, so the test moves the file.
+    let mode: String = other(&dir, Duration::from_secs(5))
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("leave the write-ahead log");
+    assert_eq!(mode, "delete", "the file uses a rollback journal");
+    let handle = short(&dir);
+    let lock = other(&dir, Duration::from_secs(5));
+    lock.execute_batch("BEGIN EXCLUSIVE")
+        .expect("take the file's lock");
+    assert!(
+        unavailable(handle.read(&name, Position::START, 4)),
+        "a busy read is unavailable"
+    );
+    assert!(unavailable(handle.last(&name)), "a busy last");
+    assert!(unavailable(handle.acked(&name)), "a busy acked");
+    assert!(
+        unavailable(handle.ack(&name, at(BASE + 1))),
+        "a busy read at the start of an acknowledgement"
+    );
+    assert!(handle.lock().is_some(), "a busy read keeps the handle");
+    lock.execute_batch("COMMIT").expect("release the lock");
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        (batch.arrivals(), handle.last(&name)),
+        ([arrival("a")].as_slice(), Ok(at(BASE + 1))),
+        "the same handle reads once the lock is free"
+    );
+    drop((handle, lock));
+    case.remove();
+}
+
+#[test]
+fn a_stored_text_that_the_core_refuses_is_damage() {
+    let mut case = case("stored-text");
+    let (dir, created) = spool(&mut case);
+    let long_key = "k".repeat(DeliveryKey::MAX_LEN + 1);
+    let long_kind = "k".repeat(EventKind::MAX_LEN + 1);
+    let edits: [(&str, &str, &[u8]); 7] = [
+        ("key-bytes", "key", b"\xff\xfe"),
+        ("key-empty", "key", b""),
+        ("key-long", "key", long_key.as_bytes()),
+        ("kind-bytes", "kind", b"\xff\xfe"),
+        ("kind-empty", "kind", b""),
+        ("kind-upper", "kind", b"Failure"),
+        ("kind-long", "kind", long_kind.as_bytes()),
+    ];
+    for (name, _, _) in edits {
+        created
+            .append(&source(name), &arrival("a"))
+            .expect("append");
+    }
+    drop(created);
+    let edit = other(&dir, Duration::from_secs(5));
+    for (name, column, bytes) in edits {
+        let changed = edit
+            .execute(
+                &format!("UPDATE delivery SET {column} = ?2 WHERE source = ?1"),
+                params![name.as_bytes(), bytes],
+            )
+            .expect("store the text");
+        assert_eq!(changed, 1, "one row of {name} changed");
+    }
+    drop(edit);
+    for (name, _, _) in edits {
+        let handle = IntakeSpool::open(&dir).expect("open");
+        assert!(
+            unavailable(handle.read(&source(name), Position::START, 1)),
+            "{name}: a text the core refuses is damage"
+        );
+        assert!(handle.lock().is_none(), "{name}: damage closes the handle");
+    }
+    case.remove();
+}
+
+#[test]
+fn a_handles_close_folds_its_log_into_the_file() {
+    let mut case = case("close-folds");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    created.append(&name, &arrival("a")).expect("append");
+    assert!(!super::absent(&log), "an open handle keeps its log");
+    drop(created);
+    assert!(
+        super::absent(&log),
+        "the hold on the close checkpoint ends with create's checks"
+    );
+    let opened = IntakeSpool::open(&dir).expect("open");
+    opened.append(&name, &arrival("b")).expect("append");
+    drop(opened);
+    assert!(
+        super::absent(&log),
+        "the hold on the close checkpoint ends with open's checks"
+    );
+    let reopened = IntakeSpool::open(&dir).expect("open");
+    let batch = reopened.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("a"), arrival("b")],
+        "the folded file holds both deliveries"
+    );
+    drop(reopened);
     case.remove();
 }

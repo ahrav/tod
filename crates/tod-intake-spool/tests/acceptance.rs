@@ -290,6 +290,13 @@ mod acceptance {
             shared::connection(&base_one)
                 .execute_batch("UPDATE base SET position = 1")
                 .expect("write a base create cannot write");
+            let base_odd = made(&mut case, "base-odd", now);
+            shared::connection(&base_odd)
+                .execute_batch("UPDATE base SET position = position + 1")
+                .expect("write a base with a low bit set");
+            let both = made(&mut case, "foreign-both", now);
+            set_number(&both, "application_id", foreign);
+            set_number(&both, "user_version", 2);
             let empty_log = made(&mut case, "empty-log", now);
             set_number(&empty_log, "application_id", foreign);
             let reader = shared::connection(&empty_log);
@@ -351,6 +358,8 @@ mod acceptance {
                 (&older_dir, OpenError::Layout { found: 0, known: 1 }),
                 (&baseless, general.clone()),
                 (&base_one, general.clone()),
+                (&base_odd, general.clone()),
+                (&both, OpenError::ApplicationId { found: foreign }),
                 (&journal, general.clone()),
                 (&empty, OpenError::NoSpoolFile),
                 (&file_link, OpenError::NoSpoolFile),
@@ -657,7 +666,7 @@ mod acceptance {
                 .map(|_| SubjectId::mint(stamp, shared::id(&mut draws)).expect("a subject"))
                 .collect();
             subjects.sort_unstable_by(|a, b| b.cmp(a));
-            let repeats = vec![subjects[1], subjects[0], subjects[1]];
+            let repeats = vec![subjects[1], subjects[1], subjects[0], subjects[1]];
             let repeated_subjects = Arrival::new(
                 first.key().clone(),
                 first.kind().clone(),
