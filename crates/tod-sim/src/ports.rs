@@ -473,7 +473,7 @@ pub fn slot_ports(
 pub(crate) mod scripted {
     use std::collections::BTreeMap;
     use std::collections::btree_map::Entry;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use tod_core::verbs::Lease;
 
@@ -489,7 +489,9 @@ pub(crate) mod scripted {
 
     type Step = Box<dyn FnOnce() + Send>;
 
-    type Watch = Box<dyn Fn(SlotId, &Call, &Outcome) + Send>;
+    /// `after` clones the handle under the `watch` lock and runs the watcher with that lock released, so a
+    /// watcher may call `release` or `watch`.
+    type Watch = Arc<Mutex<Box<dyn Fn(SlotId, &Call, &Outcome) + Send>>>;
 
     #[derive(Default)]
     pub(crate) struct Scripted {
@@ -498,6 +500,10 @@ pub(crate) mod scripted {
         calls: Mutex<BTreeMap<SlotId, u32>>,
         seen: Mutex<Vec<Seen>>,
         watch: Mutex<Option<Watch>>,
+        /// `after` holds this lock while a watcher runs, and `before` takes it first, so a wrapper call that
+        /// reaches `before` from a watcher panics before it takes an ordinal, a step or a grant. A dead slot's
+        /// call and a clock or entropy call reach no engine method.
+        active: Mutex<()>,
     }
 
     /// The caller of `vacant` releases the map's guard before it drops a value handed back, so a capture whose
@@ -513,8 +519,8 @@ pub(crate) mod scripted {
         }
     }
 
-    /// Callers release every engine lock before they call `refuse`, because the refused script's `Drop` may
-    /// acquire any engine lock.
+    /// Callers release the map's guard before they call `refuse`, so the refused script's `Drop` may acquire
+    /// that lock. A registration made from a watcher runs while `after` holds `active` and the watcher's own lock.
     #[track_caller]
     fn refuse<V>(refused: Option<V>, what: &str, place: (SlotId, u32)) {
         if let Some(value) = refused {
@@ -541,9 +547,19 @@ pub(crate) mod scripted {
 
         #[track_caller]
         pub(crate) fn watch(&self, watch: impl Fn(SlotId, &Call, &Outcome) + Send + 'static) {
-            let mut held = hold(&self.watch, "watch");
-            assert!(held.is_none(), "a watch already stands");
-            *held = Some(Box::new(watch));
+            let refused = {
+                let mut held = hold(&self.watch, "watch");
+                if held.is_some() {
+                    Some(watch)
+                } else {
+                    *held = Some(Arc::new(Mutex::new(Box::new(watch))));
+                    None
+                }
+            };
+            if let Some(watch) = refused {
+                drop(watch);
+                panic!("a watch already stands");
+            }
         }
 
         pub(crate) fn seen(&self) -> Vec<Seen> {
@@ -562,11 +578,16 @@ pub(crate) mod scripted {
             [grants, steps].concat()
         }
 
-        /// `release` unlocks both mutexes before it drops what the steps and the watch captured.
+        /// `release` takes both guards before it moves anything out, and unlocks both before it drops what the
+        /// steps and the watch captured. A watcher that releases its engine runs on to its end, since `after`
+        /// holds a handle of its own.
         pub(crate) fn release(&self) {
-            let steps = std::mem::take(&mut *hold(&self.steps, "steps"));
-            let watch = hold(&self.watch, "watch").take();
-            drop((steps, watch));
+            let released = {
+                let mut steps = hold(&self.steps, "steps");
+                let mut watch = hold(&self.watch, "watch");
+                (std::mem::take(&mut *steps), watch.take())
+            };
+            drop(released);
         }
 
         fn record(&self, seen: Seen) {
@@ -576,6 +597,7 @@ pub(crate) mod scripted {
 
     impl Engine for Scripted {
         fn before(&self, slot: SlotId, call: &Call) -> Grant {
+            drop(hold(&self.active, "active watch"));
             let nth = {
                 let mut calls = hold(&self.calls, "calls");
                 let count = calls.entry(slot).or_default();
@@ -593,8 +615,10 @@ pub(crate) mod scripted {
 
         fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome) {
             self.record(Seen::After(slot, call.clone(), outcome.clone()));
-            if let Some(watch) = hold(&self.watch, "watch").as_ref() {
-                watch(slot, call, outcome);
+            let watch = hold(&self.watch, "watch").clone();
+            if let Some(watch) = watch {
+                let _active = hold(&self.active, "active watch");
+                (hold(&watch, "watcher"))(slot, call, outcome);
             }
         }
 
@@ -610,6 +634,7 @@ pub(crate) mod scripted {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
@@ -1443,6 +1468,117 @@ mod tests {
         assert_eq!(text, "a step already stands at (SlotId(0), 0)");
         assert!(stepped, "the first step runs at (A, 0)");
         assert_eq!(unused, [], "no script stays unreached");
+    }
+
+    fn message(payload: &(dyn Any + Send)) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_watcher_releases_its_engine_and_the_call_ends() {
+        let rig = rig();
+        let engine = Arc::downgrade(&rig.engine);
+        let (ran, runs) = mpsc::channel();
+        rig.engine.nest(B, 0, || {});
+        rig.engine.watch(move |_, _, _| {
+            ran.send(()).expect("the test counts the watcher's runs");
+            engine
+                .upgrade()
+                .expect("the rig holds the engine")
+                .release();
+        });
+        let first = rig.a.record_store.get(&Key::Task(task(2).id));
+        assert!(
+            first.is_ok(),
+            "the watched call ends with the adapter's answer"
+        );
+        let _ = rig.a.record_store.get(&Key::Task(task(3).id));
+        assert_eq!(runs.try_iter().count(), 1, "the released watcher runs once");
+        let afters = rig
+            .engine
+            .seen()
+            .iter()
+            .filter(|seen| matches!(seen, Seen::After(..)))
+            .count();
+        assert_eq!(afters, 2, "each call records its outcome once");
+        assert_eq!(
+            rig.engine.unused(),
+            [],
+            "the release dropped the queued step"
+        );
+    }
+
+    #[test]
+    fn a_watcher_entering_a_wrapper_panics_before_the_peer_call_counts() {
+        let rig = rig();
+        let b = rig.b.clone();
+        rig.engine.grant(B, 0, Grant::FailBefore);
+        rig.engine.watch(move |_, _, _| {
+            let _ = b.record_store.get(&Key::Task(task(2).id));
+        });
+        let entered = catch_unwind(AssertUnwindSafe(|| {
+            let _ = rig.a.record_store.get(&Key::Task(task(2).id));
+        }));
+        let payload = entered.expect_err("a watcher's wrapper call panics");
+        let text = message(&*payload);
+        assert!(
+            text.contains("active watch"),
+            "the panic names the guard: {text}"
+        );
+        assert_eq!(
+            rig.engine.unused(),
+            [(B, 0)],
+            "the peer's grant stays queued"
+        );
+        let peer = rig
+            .engine
+            .seen()
+            .iter()
+            .any(|seen| matches!(seen, Seen::Before(B, _)));
+        assert!(!peer, "the peer's call records nothing");
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_watcher_that_registers_a_second_watch_gets_the_duplicate_panic() {
+        let rig = rig();
+        let engine = Arc::downgrade(&rig.engine);
+        let (ran, runs) = mpsc::channel();
+        let (kept, offers) = mpsc::channel::<()>();
+        rig.engine.watch(move |_, _, _| {
+            ran.send(()).expect("the test counts the watcher's runs");
+            let offered = kept.clone();
+            let engine = engine.upgrade().expect("the rig holds the engine");
+            engine.watch(move |_, _, _| {
+                let _ = offered.send(());
+            });
+        });
+        for draw in [2, 3] {
+            let refused = catch_unwind(AssertUnwindSafe(|| {
+                let _ = rig.a.record_store.get(&Key::Task(task(draw).id));
+            }));
+            let payload = refused.expect_err("a second watch panics");
+            assert_eq!(message(&*payload), "a watch already stands");
+        }
+        assert_eq!(
+            runs.try_iter().count(),
+            2,
+            "the first watch stays installed"
+        );
+        rig.engine.release();
+        assert_eq!(
+            offers.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "every refused watch was dropped and none ran"
+        );
     }
 
     #[test]
