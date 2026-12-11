@@ -2086,6 +2086,60 @@ fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_wa
     remove(&parent);
 }
 
+/// A peer's commit at `FULL` can reach the log after a refusal samples it and before the refused connection commentlint: allow(JUDGE)
+/// closes last. A connection refused before `FULL` is verified therefore closes with its checkpoint off, and the commentlint: allow(JUDGE)
+/// empty log and its index stay beside the file until a connection at `FULL` closes. commentlint: allow(JUDGE)
+#[test]
+fn a_warm_refusal_before_full_is_verified_keeps_the_empty_log_and_index() {
+    use rusqlite::config::DbConfig::{
+        SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, SQLITE_DBCONFIG_WRITABLE_SCHEMA,
+    };
+
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-warm-unverified-full",
+    );
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let warm = Connection::open(dir.join(FILE_NAME)).expect("open the caller's connection");
+    warm.execute_batch("PRAGMA synchronous = OFF; SELECT clock_mark FROM meta;")
+        .expect("read the store at synchronous OFF");
+    let log = dir.join(format!("{FILE_NAME}-wal"));
+    let index = dir.join(format!("{FILE_NAME}-shm"));
+    assert_eq!(
+        fs::metadata(&log).expect("the read opened the log").len(),
+        0
+    );
+    assert!(
+        !warm
+            .db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+            .expect("read the close checkpoint setting"),
+        "the caller's close checkpoint is on"
+    );
+    warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+        .expect("turn on repair mode");
+    assert_eq!(
+        SqliteStore::from_connection(warm, clock()).expect_err("repair mode"),
+        failed("check the schema repair setting")
+    );
+    assert_eq!(
+        fs::metadata(&log).expect("the close keeps the log").len(),
+        0,
+        "the kept log holds no frame"
+    );
+    assert!(
+        index.try_exists().expect("check for the index"),
+        "the close keeps the index"
+    );
+    drop(SqliteStore::open(&dir, clock()).expect("a connection at FULL opens the store"));
+    assert_eq!(
+        listing(&dir).len(),
+        2,
+        "the close at FULL removes the log and its index"
+    );
+    case.remove();
+}
+
 #[test]
 fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
     let parent = fresh("rollback-beside-log");
