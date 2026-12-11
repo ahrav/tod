@@ -3422,7 +3422,8 @@ and the key, past the pair `after`. The caller passes `through`, the kernel's re
 an adapter reads no clock inside the read, so the suite tests the boundary. A `records_with` cursor of another kind
 follows `Key`'s order: an earlier kind starts at the first match and a later kind returns nothing. A `records_due`
 cursor is the pair of the last record's `time_of` and its key, and the key's kind breaks ties only at the cursor's
-time: a key of a later kind passes every row at that time and no row at a later one. `records_with` answers
+time: after a key of an earlier kind the page starts at the first row at that time, and after a key of a later
+kind it starts at the first row of the next time. `records_with` answers
 all twelve entries, and for a time entry it returns the records at exactly that time. A record whose time moves
 during a walk of `records_due` may be returned twice or not at all; a stopped handle answers both reads as a live
 one does.
@@ -3463,22 +3464,46 @@ handle's checks, so a closed handle answers `Unavailable` as every other read do
 
 The second layout step changes `record` and runs only on a store that holds no record, since a populated older
 store is refused, so its cost stays independent of history; the measurement against the busy timeout that
-"Layout steps under `user_version`" asks of the first step that changes `record` moves to the first step that runs
-over a populated store.
+"Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step
+that changes `record` on a store whose record table holds rows.
+
+The tests of this entry stand on three further choices. The kernel's base fixture runs its kernel over the
+wrapper whose `scan` panics, so every verb case fails a verb that scans, beside the one case that drives the six
+verbs of the moved scans. The hooked store of the kernel's test support answers a queued failure on an indexed
+read, runs a hook after one, and repeats a first page on request, each with a count of its runs, so a verb case
+shows that a failed or repeated read ends its verb with `Unavailable` and no write. The bounded-restart case's
+history grows every kind a later entry reads: every fifth history commit also holds an operation, an owner link,
+a verified claim, a finished child and a settled wait under a task and a subject of the commit's own, 35 records
+in that commit where "The kill harness and the facts it measured" states 30 for each, and the case reads the
+child's waits to the entry's end beside its first page of the current task's waits. With those records in every
+commit the acceptance binary took 3.95 to 4.04 seconds on the aarch64 host against 3.34 to 3.49 before them
+(five and six runs, taken in turn); with every fifth commit it takes 3.53 to 3.58 seconds over six runs, and a
+read that walks its kind still costs several hundred engine operations more on the larger store, against the
+bound of 64. A suite walk reads its first page before any
+other call on the reading handle and sizes its page budget from the store's rows only once it has read four
+times the page bound plus one page, so a handle that serves an indexed read from a view that only a `scan`
+refreshes fails its rule.
 
 This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
-index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". It also replaces, in
-"The reference kernel's verb bodies", the sentences on `intake`'s one scan for each chunk, on a chunk's time
-growing with the stored history and on the stored event count beside an intake measure, and the word "scan" in
-the `intake_health` bullet: a chunk makes one `event_by_delivery` read for each distinct arrival key, and health
-reads `pending_event_summary`. The health consistency checks and the finish refusal rules stay as recorded. It
-replaces three
+index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". In the first of
+them it replaces the sentence that a deferred read waits for the ticket of the verb that needs it: `records_due`
+and every new entry but `OperationTask` land here ahead of the verbs that call them, so that the units that
+follow build on one port and one layout step; a finish reads `OperationTask` now. It also replaces, in "The
+reference kernel's verb bodies", the sentence on `intake`'s one scan for each chunk and the word "scan" in the
+`intake_health` bullet: each plan of a chunk makes one `event_by_delivery` read for each distinct arrival key of
+the chunk, and health reads `pending_event_summary`. The SQLite adapter answers that read by an index seek, and
+the in-memory adapter filters the event kind, so a measure of intake names its adapter and still states the
+stored event count beside its rate. The health consistency checks and the finish refusal rules stay as
+recorded. It extends, in the same entry, the sentence on a row of another record variant: the kernel's two paged
+walks, the pager over `records_with` and the matching helper, check that each row's key sorts past the key
+before it, within a page and across pages, and a row that does not ends the verb with `Unavailable` before any
+commit, so a store that repeats a page cannot hold a verb in its loop. It replaces three
 published sentences of the record store's specification: one method and one layout step for each read (two
 general methods arrive in one step); the bounded backfill for a later projection (a populated older store is
 refused, and a backfill waits for the first deployed store); and "an index holds the working set" (five entries,
 `OperationTask`, `OwnerLinkTo`, `ResultOf`, `ChildOf` and `WaitTask`, are bounded by one task's or one finding's
 records and by no working set). It was weighed against one method for each lookup, which puts eight methods on a
-trait that seven types implement, and against a default body over `scan`, which lets an adapter that forgets a
+trait that every adapter and every test store implements, and against a default body over `scan`, which lets an adapter that forgets a
 read scan in silence.
 
 ### Lease renewal, the work queue, the wake context and a cancel that reaches the task tree
@@ -3628,6 +3653,27 @@ granted at once.
 
 **The kernel forbids unsafe code.** `crates/tod-kernel/src/lib.rs` carries `#![forbid(unsafe_code)]`, as "The
 core forbids unsafe code" promised with the kernel's first code.
+
+### Indexed intake, wait registration and refused opens
+
+This entry revises "Two general indexed reads and eight index entries". Intake completes every delivery lookup
+for a chunk before putting its first payload. A failed lookup therefore leaves no blob from that attempt. The
+in-memory store keeps an ordered set of `(delivery ID, event ID)` pairs alongside its rows. An accepted event
+put updates both under the same lock, including when the delivery ID changes. A delivery lookup seeks to the
+first event ID for that delivery and reads that row's current version. This avoids a history walk for each new
+arrival at the cost of one index entry per event.
+
+Wait registration accepts a first-page match immediately. For a match on a later page it starts again and
+requires the same ID and version, since a single peer commit can insert events on both sides of the previous
+cursor. While the wait is absent, a matching completion cannot be bound away or handled. The confirmed event
+was therefore the first eligible one at the start of the confirming walk. A competing registration still
+conflicts on the absent wait. The retry limit also bounds the number of walks.
+
+For the SQLite adapter this replaces the empty-log exception in "A refusal before `FULL` reads back keeps the
+close checkpoint off, and a link at the name is refused". A refused connection leaves its close checkpoint off:
+the log can gain committed frames between a length check and close. Empty-log cleanup requires an exclusive
+main-file lock and a fresh check of the log while that lock is held. If a peer holds the lock or has written
+frames, cleanup leaves the files for SQLite.
 
 ## Measures
 

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use rusqlite::hooks::{AuthContext, Authorization};
 use tod_core::port_error::PortErrorKind;
+use tod_core::ports::record_store::RecordKind;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
 
@@ -2203,6 +2204,62 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
     remove(&parent);
 }
 
+#[test]
+fn refusal_preserves_an_empty_wal_for_a_reader_or_a_retention_policy() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let parent = fresh("empty-wal-retention");
+    for (name, reader, keep, persist) in [
+        ("default", false, false, false),
+        ("reader", true, false, false),
+        ("checkpoint-disabled", false, true, false),
+        ("persistent-wal", false, false, true),
+    ] {
+        let dir = parent.join(name);
+        drop(SqliteStore::create(&dir, clock()).unwrap());
+        let path = dir.join(FILE_NAME);
+        let before = listing(&dir);
+        let bytes = fs::read(&path).unwrap();
+        let peer = reader.then(|| {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("BEGIN; SELECT clock_mark FROM meta")
+                .unwrap();
+            db
+        });
+        let db = Connection::open(&path).unwrap();
+        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep)
+            .unwrap();
+        if persist {
+            db.file_control(
+                Some(rusqlite::MAIN_DB),
+                rusqlite::FileControl::PersistWal(&mut 1),
+            )
+            .unwrap();
+        }
+        db.execute_batch("SELECT clock_mark FROM meta; PRAGMA query_only = ON")
+            .unwrap();
+        assert_eq!(
+            SqliteStore::from_connection(db, clock()).unwrap_err(),
+            failed("check that the connection writes")
+        );
+        if reader || keep || persist {
+            assert_held_empty_log(&dir, &bytes, name);
+        } else {
+            assert_eq!(listing(&dir), before);
+        }
+        if let Some(peer) = peer {
+            assert_eq!(
+                peer.query_row("SELECT clock_mark FROM meta", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            peer.execute_batch("COMMIT").unwrap();
+        }
+    }
+    remove(&parent);
+}
+
 /// When adoption fails before `FULL` verification, the empty log and its index remain beside the main file.
 /// After `open` fails, only the main file remains.
 #[test]
@@ -3102,6 +3159,44 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         "the first read of the record table stands inside the migration's transaction: {actions:?}"
     );
 
+    Connection::open(&path)
+        .expect("open the populated store")
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .expect("empty the log");
+    let bytes = fs::read(&path).expect("read the checkpointed store");
+    let mut connection = Connection::open(&path).expect("open for adoption");
+    let committed = Arc::new(Mutex::new(None));
+    let saved = Arc::clone(&committed);
+    let wal = dir.join(format!("{FILE_NAME}-wal"));
+    let peer_path = path.clone();
+    connection
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_CLOSE,
+            Some(move |_: rusqlite::trace::TraceEvent<'_>| {
+                assert!(fs::read(&wal).expect("read the empty log").is_empty());
+                let peer = Connection::open(&peer_path).expect("open a peer at close");
+                peer.execute_batch("UPDATE record SET version = version + 1")
+                    .expect("commit at close");
+                drop(peer);
+                *saved.lock().unwrap() = Some(fs::read(&wal).expect("read the peer's log"));
+            }),
+        )
+        .expect("install the close hook");
+    let adopted = SqliteStore::from_connection(connection, clock());
+    let frames = committed
+        .lock()
+        .unwrap()
+        .take()
+        .expect("peer committed at close");
+    assert_eq!(commit_frames(&frames), 1);
+    assert_refusal_keeps_the_files(
+        &dir,
+        &(bytes, frames),
+        adopted,
+        &refused,
+        "peer commit during close",
+    );
+
     Connection::open(newer.join(FILE_NAME))
         .and_then(|connection| {
             connection.execute_batch(
@@ -3121,5 +3216,36 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .expect("delete the record");
     drop(SqliteStore::open(&dir, clock()).expect("the empty store moves"));
     assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 1, 0)));
+    case.remove();
+}
+
+/// A store of layout 1 that holds one record is refused by `open` with its files as they were, for a record of
+/// each kind.
+#[test]
+fn a_store_of_layout_1_with_one_record_of_any_kind_is_refused() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-populated-kinds",
+    );
+    let refused = OpenError::PopulatedOlderLayout { found: 1, least: 2 };
+    for kind in RecordKind::ALL {
+        let dir = case.store(&format!("kind_{}", kind.code()));
+        fs::create_dir(&dir).expect("make the store directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
+        let path = dir.join(FILE_NAME);
+        layout_1(&path, "UTF-8");
+        Connection::open(&path)
+            .and_then(|connection| {
+                connection.execute(
+                    "INSERT INTO record (kind, key, version, body) VALUES (?1, x'01', 1, x'aa')",
+                    [kind.code()],
+                )
+            })
+            .expect("write a record at layout 1");
+        let before = store_and_log(&dir);
+        let opened = SqliteStore::open(&dir, clock());
+        let name = format!("a store that holds one {kind:?}");
+        assert_refusal_keeps_the_files(&dir, &before, opened, &refused, &name);
+    }
     case.remove();
 }

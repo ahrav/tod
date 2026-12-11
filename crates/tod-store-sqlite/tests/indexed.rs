@@ -1,6 +1,6 @@
 //! Tests of the SQLite store's `records_with` and `records_due`: a comparison with the in-memory store over
-//! seeded fixtures, the index columns each put writes, and each read's engine work after N and 10 N commits of
-//! history under other tasks and findings.
+//! seeded fixtures, the index columns each put writes, each read's engine work after N and 10 N commits of
+//! history under other tasks and findings, and a page's engine work with N and 10 N records under its own entry.
 
 mod scratch;
 
@@ -833,5 +833,150 @@ fn both_reads_cost_alike_after_ten_times_the_history() {
         long.2,
         short.2
     );
+    case.remove();
+}
+
+/// The records store A holds under each crowded entry; store B holds ten times as many.
+const MATCHES: usize = 70;
+/// The rows of each measured page of a crowded entry.
+const TAIL: usize = 5;
+
+/// `matches` operations of `owner`, `matches` open waits of `owner` with the deadline `AT + 10` and `matches`
+/// tasks claimable at `AT`.
+fn crowd(mint: &mut Mint, owner: TaskId, matches: usize) -> Vec<Record> {
+    let mut records = Vec::new();
+    for _ in 0..matches {
+        records.push(Record::Operation(
+            mint.operation(owner, OperationState::Intended),
+        ));
+        records.push(Record::Wait(mint.wait(owner, at(AT + 10), WaitState::Open)));
+        records.push(Record::Task(mint.task(None, TaskState::Pending, at(AT))));
+    }
+    records
+}
+
+/// Every key under `entry`, in the read's order.
+fn keys_under(store: &dyn RecordStore, entry: &IndexEntry) -> Vec<Key> {
+    let mut keys: Vec<Key> = Vec::new();
+    loop {
+        let page = store
+            .records_with(entry, keys.last(), PageLimit::MAX)
+            .expect("a page answers");
+        if page.is_empty() {
+            return keys;
+        }
+        keys.extend(page.iter().map(|row| row.record().key()));
+    }
+}
+
+/// The crowded entries of `owner`, each with the key that stands `TAIL` rows before its last in `store`.
+fn deep_cursors(store: &dyn RecordStore, owner: TaskId, matches: usize) -> Vec<(IndexEntry, Key)> {
+    let entries = [
+        IndexEntry::OperationTask(owner),
+        IndexEntry::WaitTask(owner),
+        IndexEntry::ClaimableFrom(at(AT)),
+        IndexEntry::OpenWaitDeadline(at(AT + 10)),
+    ];
+    let cursor = |entry: IndexEntry| {
+        let keys = keys_under(store, &entry);
+        assert_eq!(keys.len(), matches, "{entry:?} holds every crowded record");
+        let cursor = keys[keys.len() - TAIL - 1].clone();
+        (entry, cursor)
+    };
+    entries.map(cursor).to_vec()
+}
+
+/// The measured reads of the crowded entries, in order: for each entry, `records_with` for a first page of
+/// `TAIL` rows and for the page behind the entry's deep cursor; then, for each time entry, `records_due` for
+/// the same two pages. `after_each` runs after each read.
+fn crowded_reads(
+    store: &dyn RecordStore,
+    entries: &[(IndexEntry, Key)],
+    mut after_each: impl FnMut(),
+) -> Vec<Vec<Versioned>> {
+    let short = PageLimit::new(TAIL).expect("a limit in range");
+    let mut answers = Vec::new();
+    for (entry, cursor) in entries {
+        let first = store.records_with(entry, None, short);
+        answers.push(first.expect("a first page answers"));
+        after_each();
+        let deep = store.records_with(entry, Some(cursor), PageLimit::MAX);
+        answers.push(deep.expect("a deep page answers"));
+        after_each();
+    }
+    for (entry, cursor) in entries {
+        let (index, time) = match entry {
+            IndexEntry::ClaimableFrom(time) => (DueIndex::ClaimableFrom, *time),
+            IndexEntry::OpenWaitDeadline(time) => (DueIndex::OpenWaitDeadline, *time),
+            _ => continue,
+        };
+        let first = store.records_due(index, at(THROUGH), None, short);
+        answers.push(first.expect("a first due page answers"));
+        after_each();
+        let after = (time, cursor.clone());
+        let deep = store.records_due(index, at(THROUGH), Some(&after), PageLimit::MAX);
+        answers.push(deep.expect("a deep due page answers"));
+        after_each();
+    }
+    answers
+}
+
+/// A store with `MATCHES` records under each crowded entry and a store with ten times as many answer a first
+/// page of `TAIL` rows and the last `TAIL` rows behind a deep cursor as the in-memory store holding the same
+/// records does, with engine operations that differ by at most `SLACK`, for `records_with` over a task's
+/// operations, a task's waits and both time entries, and for `records_due` over both indexes.
+#[test]
+fn a_page_costs_alike_after_ten_times_the_matching_rows() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-crowd");
+    let mut mint = Mint::new();
+    let mut measured = Vec::new();
+    for (name, matches) in [("a", MATCHES), ("b", 10 * MATCHES)] {
+        let dir = case.store(name);
+        let owner = mint.task_id();
+        let records = crowd(&mut mint, owner, matches);
+        let memory = InMemoryRecordStore::new();
+        let store = SqliteStore::create(&dir, fixed(AT)).expect("create");
+        for chunk in records.chunks(PageLimit::MAX.get()) {
+            for target in [&memory as &dyn RecordStore, &store] {
+                let transaction = chunk
+                    .iter()
+                    .fold(Transaction::new(), |transaction, record| {
+                        transaction.put(record.clone(), Expect::Absent)
+                    });
+                target.commit(transaction).expect("the records land");
+            }
+        }
+        drop(store);
+        let entries = deep_cursors(&memory, owner, matches);
+        let expected = crowded_reads(&memory, &entries, || {});
+        assert_eq!(expected.len(), 12, "two pages of six reads");
+        assert!(
+            expected.iter().all(|answer| answer.len() == TAIL),
+            "each page of store {name} holds {TAIL} records"
+        );
+        let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+        let operations = count_operations(&mut connection);
+        let store = SqliteStore::from_connection(connection, fixed(AT)).expect("open the store");
+        operations.store(0, Ordering::Relaxed);
+        let mut costs = Vec::new();
+        let answers = crowded_reads(&store, &entries, || {
+            costs.push(operations.swap(0, Ordering::Relaxed));
+        });
+        assert_eq!(
+            answers, expected,
+            "store {name} answers as the in-memory store"
+        );
+        measured.push(costs);
+    }
+    for (read, (a, b)) in measured[0].iter().zip(&measured[1]).enumerate() {
+        assert!(
+            *a > 0 && *b > 0,
+            "read {read} costs engine operations: {a}, {b}"
+        );
+        assert!(
+            a.abs_diff(*b) <= SLACK,
+            "read {read} costs alike after ten times the matching rows: {a}, {b}"
+        );
+    }
     case.remove();
 }

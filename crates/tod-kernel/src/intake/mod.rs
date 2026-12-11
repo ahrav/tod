@@ -69,12 +69,15 @@ impl Kernel {
         // The read finds deliveries stored before this chunk; the set finds a repeat inside the chunk, whose
         // first arrival is still uncommitted.
         let mut seen = BTreeSet::new();
-        let (mut new, mut duplicates) = (Vec::new(), 0);
+        let mut pending = Vec::new();
         for arrival in batch.arrivals() {
-            if !seen.insert(arrival.key().clone()) || self.delivered(source, arrival.key())? {
-                duplicates += 1;
-                continue;
+            if seen.insert(arrival.key()) && !self.delivered(source, arrival.key())? {
+                pending.push(arrival);
             }
+        }
+        let duplicates = batch.arrivals().len() - pending.len();
+        let mut new = Vec::with_capacity(pending.len());
+        for arrival in pending {
             let payload = self
                 .ports
                 .blob_store
