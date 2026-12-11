@@ -2303,6 +2303,16 @@ mod conformance {
                 )
                 .with_correlation_id(id);
                 assert_eq!(sandbox.finish(id, result), expected, "the result's arrival");
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Live,
+                    "the first finish leaves the job live"
+                );
+                assert_eq!(
+                    read(&sandbox, id, 0, 64),
+                    logged(command, 4),
+                    "the first finish leaves the log"
+                );
                 sandbox.sever();
                 let severed = sandbox.finish(id, result);
                 sandbox.restore();
