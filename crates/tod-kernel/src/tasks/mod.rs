@@ -193,6 +193,8 @@ impl Kernel {
 
     /// The first pending event, in key order, that carries the wait's correlation id and is unbound or bound
     /// to the wait's task, found within `reach` of that id's pending events. `wait` is stored or planned.
+    /// A store that answers an event id at or before the id read before it, inside a page or on the next
+    /// page, breaks its paging contract, and the read ends with `Unavailable`.
     pub(crate) fn completion_of(
         &self,
         wait: &Wait,
