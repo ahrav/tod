@@ -1,0 +1,258 @@
+//! Two record stores over a worker's in-memory handle: the hooked store, which runs a case's hooks inside
+//! its calls and records each applied commit, and a wrapper that forwards every read and commit. `scan` panics
+//! on both, so a kernel verb that scans fails its case; a returned error would read as `Unavailable`.
+
+use std::sync::{Arc, Mutex};
+
+use tod_core::port_error::PortError;
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, RecordKind,
+    RecordStore, Transaction, Versioned,
+};
+use tod_core::records::{CorrelationId, DeliveryId, EventId, Key, SourceId, TaskId, Timestamp};
+
+use super::rig::{Hook, locked};
+
+/// How many times each hook of a hooked store has run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ran {
+    pub before_commit: usize,
+    pub before_read: usize,
+    pub after_get: usize,
+    /// Applied commits handed to the commit record.
+    pub recorded: usize,
+}
+
+/// The function a hooked store calls with each transaction after that commit applied.
+type CommitRecord = Box<dyn FnMut(&Transaction) + Send>;
+
+/// A store over a worker's handle that runs a queued hook before each commit and each indexed read, last
+/// first, and after the first `get` of a named key, so a peer's write lands between a verb's reads and its
+/// commit. The case keeps the handle through `records`, to arm its kill and read its commit count.
+pub struct Hooked {
+    inner: InMemoryRecordStore,
+    before_commit: Mutex<Vec<Hook>>,
+    after_get: Mutex<Vec<(Key, Hook)>>,
+    before_read: Mutex<Vec<Hook>>,
+    record: Mutex<Option<CommitRecord>>,
+    ran: Mutex<Ran>,
+}
+
+impl Hooked {
+    pub fn over(records: InMemoryRecordStore) -> Arc<Self> {
+        Arc::new(Self {
+            inner: records,
+            before_commit: Mutex::new(vec![]),
+            after_get: Mutex::new(vec![]),
+            before_read: Mutex::new(vec![]),
+            record: Mutex::new(None),
+            ran: Mutex::new(Ran::default()),
+        })
+    }
+
+    /// The worker's handle the store forwards to.
+    pub fn records(&self) -> &InMemoryRecordStore {
+        &self.inner
+    }
+
+    pub fn before_commit(&self, hook: impl FnOnce() + Send + 'static) {
+        locked(&self.before_commit).push(Box::new(hook));
+    }
+
+    /// Queues `hook` before the next indexed read, whichever of the six it is.
+    pub fn before_read(&self, hook: impl FnOnce() + Send + 'static) {
+        locked(&self.before_read).push(Box::new(hook));
+    }
+
+    pub fn after_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
+        locked(&self.after_get).push((key, Box::new(hook)));
+    }
+
+    /// From now on, each commit that applies hands its transaction to `record` after it applied.
+    pub fn record_commits(&self, record: impl FnMut(&Transaction) + Send + 'static) {
+        *locked(&self.record) = Some(Box::new(record));
+    }
+
+    pub fn ran(&self) -> Ran {
+        *locked(&self.ran)
+    }
+
+    fn read_hook(&self) {
+        let hook = locked(&self.before_read).pop();
+        if let Some(hook) = hook {
+            hook();
+            locked(&self.ran).before_read += 1;
+        }
+    }
+}
+
+impl RecordStore for Hooked {
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        let row = self.inner.get(key);
+        let hook = {
+            let mut hooks = locked(&self.after_get);
+            let at = hooks.iter().position(|(named, _)| named == key);
+            at.map(|at| hooks.remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+            locked(&self.ran).after_get += 1;
+        }
+        row
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        panic!("a kernel verb scans the {kind:?} records")
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.read_hook();
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.read_hook();
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read_hook();
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read_hook();
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read_hook();
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.read_hook();
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let hook = locked(&self.before_commit).pop();
+        if let Some(hook) = hook {
+            hook();
+            locked(&self.ran).before_commit += 1;
+        }
+        let kept = transaction.clone();
+        self.inner.commit(transaction)?;
+        if let Some(record) = locked(&self.record).as_mut() {
+            record(&kept);
+            locked(&self.ran).recorded += 1;
+        }
+        Ok(())
+    }
+}
+
+/// A store over a worker's handle whose `scan` panics and which forwards every other method unchanged.
+pub struct NoScan {
+    inner: InMemoryRecordStore,
+}
+
+impl NoScan {
+    pub fn over(records: InMemoryRecordStore) -> Arc<Self> {
+        Arc::new(Self { inner: records })
+    }
+
+    /// The worker's handle the store forwards to.
+    pub fn records(&self) -> &InMemoryRecordStore {
+        &self.inner
+    }
+}
+
+impl RecordStore for NoScan {
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.inner.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        panic!("a kernel verb scans the {kind:?} records")
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.inner.commit(transaction)
+    }
+}
