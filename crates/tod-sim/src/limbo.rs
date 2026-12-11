@@ -178,7 +178,7 @@ struct Faults {
     flying: Vec<(Timestamp, Operation, Vec<u8>)>,
     deliveries: Vec<(Timestamp, OperationId)>,
     calls: Vec<Call>,
-    landed: Vec<(Timestamp, DestinationId)>,
+    landed: Vec<(Timestamp, OperationId, DestinationId)>,
 }
 
 /// What the wrapper did with one `deliver` call, read off the destination around the call.
@@ -234,7 +234,8 @@ impl Faulty {
         for (_, operation, payload) in due {
             let landed = self.inner.deliver(&operation, &payload);
             landed.expect("an in-memory destination with no armed control holds the write");
-            self.faults().landed.push((now, operation.destination));
+            let record = (now, operation.id, operation.destination);
+            self.faults().landed.push(record);
         }
     }
 
@@ -355,8 +356,8 @@ pub struct Arm {
     pub deliveries: Vec<(Timestamp, OperationId)>,
     /// What the wrapper did with each call, in call order.
     pub calls: Vec<Call>,
-    /// The store time and destination of each request the wrapper landed late, in landing order.
-    pub landed: Vec<(Timestamp, DestinationId)>,
+    /// The store time, operation id and destination of each request the wrapper landed late, in landing order.
+    pub landed: Vec<(Timestamp, OperationId, DestinationId)>,
     /// Each effect request the arm made, in call order: the first session's and then the second session's for
     /// the ledger arm, one for each effect for the baseline.
     pub requests: Vec<EffectRequest>,

@@ -8,7 +8,7 @@ mod bench {
         use std::sync::OnceLock;
 
         use tod_core::port_error::PortErrorKind;
-        use tod_core::records::{DestinationId, Operation, OperationState, Timestamp};
+        use tod_core::records::{DestinationId, Operation, OperationId, OperationState, Timestamp};
         use tod_sim::limbo::{self, Arm, Call, Episode, Mode, ModeRun, Run};
 
         /// The required effects of each episode of `partial_timeout` and of every other mode.
@@ -267,6 +267,12 @@ mod bench {
                     record.deliveries.len(),
                     "{mode:?} {arm}: one record for each call"
                 );
+                let held = record.calls.iter().filter(|call| call.landing.is_some());
+                assert_eq!(
+                    record.landed.len(),
+                    held.count(),
+                    "{mode:?} {arm}: one landing for each request left in flight"
+                );
                 for (row, to) in episode.required.iter().enumerate() {
                     let missed = mode != Mode::None && counts[row] == 0;
                     let at = to.as_str();
@@ -285,8 +291,9 @@ mod bench {
                         continue;
                     }
                     let here = calls.filter(|(_, call)| call.to == *to);
-                    let show = |((sent, _), call): (&(Timestamp, _), &Call)| {
-                        applied(mode, row, *sent, call, to, &record.landed)
+                    let context = format!("{mode:?} {arm} row {row}");
+                    let show = |(&sent, call): (&(Timestamp, OperationId), &Call)| {
+                        applied(mode, row, sent, call, &record.landed, &context)
                     };
                     let shown: Vec<bool> = here.map(show).collect();
                     let owed: Vec<bool> = (0..shown.len())
@@ -310,15 +317,17 @@ mod bench {
             }
         }
 
-        /// Whether the wrapper's record of one call sent at `sent` to row `row` at `to` shows the effect of the
-        /// mode's fault, with `landed` the requests the wrapper landed late.
+        /// Whether `call`, the wrapper's record of one call to row `row` sent as `sent` (its store time and
+        /// operation id), shows the effect of the mode's fault, with `landed` the requests the wrapper landed
+        /// late and `context` the row's name in a failure. A call that left a request in flight requires that
+        /// request to land once, under its own id at its own destination, at or after its due time.
         fn applied(
             mode: Mode,
             row: usize,
-            sent: Timestamp,
+            sent: (Timestamp, OperationId),
             call: &Call,
-            to: &DestinationId,
-            landed: &[(Timestamp, DestinationId)],
+            landed: &[(Timestamp, OperationId, DestinationId)],
+            context: &str,
         ) -> bool {
             use PortErrorKind::{OutcomeUnknown, Refused, Unavailable};
             let seen = (call.answer, call.reached, call.written, call.landing);
@@ -330,11 +339,18 @@ mod bench {
                 let Some(due) = call.landing else {
                     return false;
                 };
-                let delay = due.as_millis() - sent.as_millis();
-                let lands = landed.iter().any(|(at, there)| there == to && *at >= due);
+                let delay = due.as_millis() - sent.0.as_millis();
+                let of = |&&(_, id, ref there): &&(Timestamp, OperationId, DestinationId)| {
+                    id == sent.1 && *there == call.to
+                };
+                let lands: Vec<_> = landed.iter().filter(of).collect();
+                assert!(
+                    matches!(lands[..], [(at, ..)] if *at >= due),
+                    "{context}: the request left in flight lands once under its own id at {}, at or after {due:?}: {lands:?}",
+                    call.to.as_str()
+                );
                 (call.answer, call.reached, call.written) == (unknown, 0, 0)
                     && range.contains(&delay)
-                    && lands
             };
             match mode {
                 Mode::TimeoutPre | Mode::Http500Pre => seen == dropped,
