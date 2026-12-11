@@ -3154,16 +3154,16 @@ The depth of the complete state graph search is 34.
 [ok] No violation found (17025ms).
 ```
 
-The checks at commits `aff99a990834` and `307015c35d9f` printed the same first three lines: every commit after
-`aff99a990834` changes `module main` alone, which holds the directed runs and no part of the checked instance. Earlier completed
-checks of the model's previous revisions found the same 5690695 distinct states at printed depths of 34 and 35,
-and a search of the same translation with TLC's coverage on printed 36: TLC's breadth-first search with several
-threads can print another depth in another run, so the distinct-state count is the figure to pin. The states
-generated fell from 28811631 to 28670429 when `mark`'s guard changed from a disjunction to a choice by the row's
-state: TLC enumerates each disjunct of an action as its own branch, so the old guard generated a successor twice
-where both disjuncts held, and the distinct states are the same. The checker's estimates of a missed state from a
-fingerprint collision at `6593a980bc2f`: `calculated (optimistic): val = 7.1E-6` and `based on the actual
-fingerprints: val = 1.0E-6`; the second figure differs between runs of one model.
+The checks at commits `aff99a990834` and `307015c35d9f` printed the same first three lines: every later change of
+the model is in `module main`, which holds the directed runs and no part of the checked instance. Earlier
+completed checks of the model's previous revisions found the same 5690695 distinct states at printed depths of 34
+and 35, and a search of the same translation with TLC's coverage on printed 36: TLC's breadth-first search with
+several threads can print another depth in another run, so the distinct-state count is the figure to pin. The
+states generated fell from 28811631 to 28670429 when `mark`'s guard changed from a disjunction to a choice by the
+row's state: TLC enumerates each disjunct of an action as its own branch, so the old guard generated a successor
+twice where both disjuncts held, and the distinct states are the same. The checker's estimates of a missed state
+from a fingerprint collision at `6593a980bc2f`: `calculated (optimistic):  val = 7.1E-6` and `based on the actual
+fingerprints:  val = 1.0E-6`; the second figure differs between runs of one model.
 
 The result is `exhaustive-within-bounds` on this instance, under decision 8's assumption: a commit tests its
 guards and applies its puts as one step, and outside `claim` and `settle` a verb's read and its commit are one
