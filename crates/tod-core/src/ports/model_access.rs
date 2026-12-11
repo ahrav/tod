@@ -33,7 +33,7 @@ pub struct Usage {
     pub output: u64,
 }
 
-/// For a refusal, `call` returns a `ModelAnswer` with `stop` set to `Refused` and charges the answer's `cost`.
+/// An answer represents a refusal with `stop` set to `Refused`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     End,
@@ -43,6 +43,7 @@ pub enum StopReason {
 
 /// `model` is the model that served, which can differ from the model asked; `cost` is what the answer
 /// charges, at most the request's quote.
+#[must_use = "an answer carries the cost the caller settles"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelAnswer {
     pub output: Vec<u8>,
@@ -57,7 +58,8 @@ pub struct ModelAnswer {
 pub enum ModelFault {
     /// A rate limit declined the request.
     Throttled,
-    /// The provider declined the request for want of capacity.
+    /// `Overloaded` covers provider capacity refusals and cases where the adapter can establish that the
+    /// request remained local.
     Overloaded,
     /// The request is too long for the model.
     TooLong,
@@ -71,6 +73,7 @@ pub enum ModelFault {
     Unauthorized,
 }
 
+/// `BackOff`, `Compact` and `Retry` permit a new `call` with a fresh correlation id and reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelRecovery {
     BackOff,
@@ -174,6 +177,7 @@ pub trait ModelAccess: Send + Sync {
     /// `quote` returns the greatest cost of a request of `model` with a prompt of `prompt_len` bytes and an
     /// output limit of `max_output`. A caller can obtain the bound before it holds or sends a prompt byte.
     /// Equal arguments give equal quotes.
+    #[must_use = "a quote is the bound of the cost a caller reserves"]
     fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost;
 
     /// The first `call` under a correlation id makes one provider attempt and blocks until the provider
@@ -255,21 +259,22 @@ impl InMemoryModelAccess {
 
     /// A second `fail_next` replaces the pending error.
     pub fn fail_next(&self, error: ModelError) {
-        let _replaced = self.state().scripted.replace(error);
+        self.lock().scripted = Some(error);
     }
 
     /// A later `on_call` replaces the hook.
     pub fn on_call(&self, hook: Box<dyn Fn() + Send + Sync>) {
-        let _replaced = self.state().hook.replace(Arc::from(hook));
+        // Bound to a name, the replaced hook drops after the guard, so its captures can lock the adapter.
+        let _replaced = self.lock().hook.replace(Arc::from(hook));
     }
 
     /// `calls` returns an owned snapshot of the call log.
     #[must_use]
     pub fn calls(&self) -> Vec<Sent> {
-        self.state().calls.clone()
+        self.lock().calls.clone()
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -315,7 +320,7 @@ impl InMemoryModelAccess {
 
 impl ModelAccess for InMemoryModelAccess {
     fn submit(&self, correlation: CorrelationId, _request: &[u8]) -> Result<Submitted, PortError> {
-        Ok(if self.state().accepted.insert(correlation) {
+        Ok(if self.lock().accepted.insert(correlation) {
             Submitted::New
         } else {
             Submitted::Duplicate
@@ -332,20 +337,28 @@ impl ModelAccess for InMemoryModelAccess {
         request: &ModelRequest<'_>,
     ) -> Result<ModelAnswer, ModelError> {
         let (scripted, hook) = {
-            let mut state = self.state();
+            let mut state = self.lock();
             if !state.spent.insert(correlation) {
                 return Err(ModelError::new(
                     ModelFault::Invalid,
                     "the correlation id is spent",
                 ));
             }
+            // Each field is named, so a field added to `ModelRequest` fails the build here.
+            let ModelRequest {
+                prompt,
+                breakpoints,
+                model,
+                instructions,
+                max_output,
+            } = *request;
             state.calls.push(Sent {
                 correlation,
-                prompt: request.prompt.to_vec(),
-                breakpoints: request.breakpoints.to_vec(),
-                model: request.model.clone(),
-                instructions: request.instructions.clone(),
-                max_output: request.max_output,
+                prompt: prompt.to_vec(),
+                breakpoints: breakpoints.to_vec(),
+                model: model.clone(),
+                instructions: instructions.clone(),
+                max_output,
             });
             (state.scripted.take(), state.hook.clone())
         };
@@ -370,6 +383,10 @@ pub fn conformance(model: &dyn ModelAccess, requests: [&[u8]; 2], run: u64) {
 /// Callers supply two distinct `requests` that `model` can answer. The suite calls under the two correlation
 /// ids it mints from `run` with the draws `0x8000` and `0x8001`, so a caller over a shared adapter passes a
 /// fresh `run` for each call.
+///
+/// # Panics
+///
+/// `conformance_calls` panics if `requests` are equal or if a rule fails, and it stops at the first failure.
 pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 2], run: u64) {
     assert_ne!(
         requests[0], requests[1],
@@ -379,24 +396,32 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
         CorrelationId::mint(Timestamp::from_millis(0), (u128::from(run) << 16) | draw)
             .expect("time 0 lies inside the id range")
     });
-    for (correlation, request) in ids.into_iter().zip(requests) {
-        let prompt_len = request.prompt.len() as u64;
-        let quote = model.quote(request.model, prompt_len, request.max_output);
+    let quote = |request: &ModelRequest<'_>| {
+        model.quote(
+            request.model,
+            request.prompt.len() as u64,
+            request.max_output,
+        )
+    };
+    let quotes = requests.map(|request| {
+        let first = quote(request);
         assert_eq!(
-            model.quote(request.model, prompt_len, request.max_output),
-            quote,
+            quote(request),
+            first,
             "rule 1: two quotes of one model, prompt length and output limit are equal"
         );
+        first
+    });
+    let fresh = |at: usize| {
         let answer = model
-            .call(correlation, request)
+            .call(ids[at], requests[at])
             .expect("rule 2: a call under a fresh correlation id answers");
         assert!(
-            answer.cost <= quote,
+            answer.cost <= quotes[at],
             "rule 2: an answer costs at most its request's quote"
         );
-    }
-    // The first id was sent `requests[0]` and the second `requests[1]`.
-    for (correlation, request) in ids.into_iter().zip([requests[0], requests[0]]) {
+    };
+    let spent = |correlation, request| {
         assert_eq!(
             model
                 .call(correlation, request)
@@ -405,17 +430,34 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
             Some(ModelFault::Invalid),
             "rule 3: a call under a spent correlation id answers Invalid, with the same request or another"
         );
+    };
+    // Spending the higher correlation id leaves the lower id fresh.
+    fresh(1);
+    spent(ids[1], requests[0]);
+    fresh(0);
+    spent(ids[0], requests[0]);
+    spent(ids[1], requests[1]);
+    spent(ids[0], requests[1]);
+    for (request, first) in requests.into_iter().zip(quotes) {
+        assert_eq!(
+            quote(request),
+            first,
+            "rule 1: a quote after the calls equals the quote before them"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRecovery, ModelRequest,
-        StopReason, Submitted, Usage,
+        InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery,
+        ModelRequest, Sent, StopReason, Submitted, Usage, conformance_calls,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{CorrelationId, Cost, InstructionVersion, ModelVersion, Timestamp};
+    use std::collections::BTreeSet;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Mutex;
 
     const HOLD: Cost = Cost::from_billionths(7);
     const ZERO: Cost = Cost::from_billionths(0);
@@ -464,6 +506,15 @@ mod tests {
             PortError::new(PortErrorKind::OutcomeUnknown, &long).detail()
         );
         assert_eq!(kept.detail().len(), PortError::MAX_DETAIL_LEN);
+        // A two-byte character spans the cut at byte 1,021, so the kept prefix ends before it.
+        let straddle = format!("{}\u{e9}bbb", "a".repeat(1_020));
+        assert_eq!(straddle.len(), 1_025);
+        let kept = ModelError::new(ModelFault::Unknown, &straddle);
+        assert_eq!(
+            kept.detail(),
+            PortError::new(PortErrorKind::OutcomeUnknown, &straddle).detail()
+        );
+        assert_eq!(kept.detail(), format!("{}\u{2026}", "a".repeat(1_020)));
     }
 
     #[test]
@@ -520,33 +571,51 @@ mod tests {
                 }
             }
         }
+        let stand_in = InMemoryModelAccess::new(5);
         assert_eq!(
-            InMemoryModelAccess::new(5).quote(&models[0], u64::MAX, u32::MAX),
-            Cost::from_billionths(u64::MAX)
+            [(1, 0), (0, 1)].map(|(len, limit)| stand_in.quote(&models[0], len, limit)),
+            [1_000, 4_000].map(Cost::from_billionths),
+            "the working rates are 1,000 and 4,000 billionths a byte"
         );
+        for (len, limit) in [
+            (u64::MAX, 0),
+            (u64::MAX / 1_000, u32::MAX),
+            (u64::MAX, u32::MAX),
+        ] {
+            assert_eq!(
+                stand_in.quote(&models[0], len, limit),
+                Cost::from_billionths(u64::MAX),
+                "({len}, {limit}) saturates"
+            );
+        }
     }
 
     #[test]
     fn the_output_is_the_framed_digest() {
         let model = ModelVersion::new("model-1").unwrap();
         let instructions = InstructionVersion::new("instructions-1").unwrap();
-        let request = ModelRequest {
-            prompt: b"a prompt",
-            breakpoints: &[2],
-            model: &model,
-            instructions: &instructions,
-            max_output: 32,
-        };
+        let seed = 0x8000_0000_0000_0009_u64;
+        let prompt = b"a\0\xff prompt";
         let mut framed = vec![1];
-        for field in [&9_u64.to_le_bytes()[..], b"model-1", b"a prompt"] {
+        for field in [&seed.to_le_bytes()[..], b"model-1", prompt] {
             framed.extend_from_slice(&(field.len() as u64).to_le_bytes());
             framed.extend_from_slice(field);
         }
-        let correlation = CorrelationId::mint(Timestamp::from_millis(1), 1).unwrap();
-        let answer = InMemoryModelAccess::new(9)
-            .call(correlation, &request)
-            .unwrap();
-        assert_eq!(answer.output, blake3::hash(&framed).as_bytes());
+        let digest = blake3::hash(&framed);
+        for (draw, limit, len) in [(1, 8, 8), (2, 32, 32), (3, 64, 32)] {
+            let request = ModelRequest {
+                prompt,
+                breakpoints: &[2],
+                model: &model,
+                instructions: &instructions,
+                max_output: limit,
+            };
+            let correlation = CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap();
+            let answer = InMemoryModelAccess::new(seed)
+                .call(correlation, &request)
+                .unwrap();
+            assert_eq!(answer.output, digest.as_bytes()[..len], "limit {limit}");
+        }
     }
 
     #[test]
@@ -567,5 +636,155 @@ mod tests {
         assert!(stand_in.call(submitted, &request).is_ok());
         assert!(stand_in.call(called, &request).is_ok());
         assert_eq!(stand_in.submit(called, b"request"), Ok(Submitted::New));
+        assert_eq!(
+            stand_in.submit(submitted, b"request"),
+            Ok(Submitted::Duplicate)
+        );
+        let logged = stand_in.calls().len();
+        assert_eq!(
+            stand_in
+                .call(called, &request)
+                .err()
+                .map(|error| error.fault()),
+            Some(ModelFault::Invalid)
+        );
+        assert_eq!(stand_in.calls().len(), logged);
+    }
+
+    #[test]
+    fn the_stand_in_answers_and_logs_any_offsets() {
+        let model = ModelVersion::new("model-1").unwrap();
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let irregular = ModelRequest {
+            prompt: b"a prompt",
+            breakpoints: &[6, 2, 2, 99, 8],
+            model: &model,
+            instructions: &instructions,
+            max_output: 16,
+        };
+        let regular = ModelRequest {
+            breakpoints: &[2, 6],
+            ..irregular
+        };
+        let empty = ModelRequest {
+            prompt: b"",
+            breakpoints: &[],
+            max_output: 0,
+            ..irregular
+        };
+        let [one, two] =
+            [1, 2].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
+        let stand_in = InMemoryModelAccess::default();
+        assert_eq!(
+            stand_in.call(one, &irregular),
+            InMemoryModelAccess::default().call(one, &regular)
+        );
+        assert_eq!(
+            stand_in.call(two, &empty).map(|answer| answer.output),
+            Ok(Vec::new())
+        );
+        let sent = |correlation, prompt: &[u8], breakpoints: &[u64], max_output| Sent {
+            correlation,
+            prompt: prompt.to_vec(),
+            breakpoints: breakpoints.to_vec(),
+            model: model.clone(),
+            instructions: instructions.clone(),
+            max_output,
+        };
+        assert_eq!(
+            stand_in.calls(),
+            [
+                sent(one, b"a prompt", &[6, 2, 2, 99, 8], 16),
+                sent(two, b"", &[], 0)
+            ]
+        );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Flaw {
+        Sound,
+        HighestIdSpent,
+        RequestKeyed,
+        ForgetsAfterInvalid,
+        QuoteGrows,
+    }
+
+    struct Flawed {
+        flaw: Flaw,
+        seen: Mutex<(BTreeSet<CorrelationId>, BTreeSet<Vec<u8>>, u64)>,
+    }
+
+    impl ModelAccess for Flawed {
+        fn submit(&self, _: CorrelationId, _: &[u8]) -> Result<Submitted, PortError> {
+            Ok(Submitted::New)
+        }
+
+        fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+            let quote = InMemoryModelAccess::default().quote(model, prompt_len, max_output);
+            let grown = if self.flaw == Flaw::QuoteGrows {
+                self.seen.lock().unwrap().2
+            } else {
+                0
+            };
+            Cost::from_billionths(quote.billionths() + grown)
+        }
+
+        fn call(
+            &self,
+            correlation: CorrelationId,
+            request: &ModelRequest<'_>,
+        ) -> Result<ModelAnswer, ModelError> {
+            let mut seen = self.seen.lock().unwrap();
+            let (ids, prompts, sent) = &mut *seen;
+            let spent = match self.flaw {
+                Flaw::Sound | Flaw::QuoteGrows => ids.contains(&correlation),
+                Flaw::HighestIdSpent => ids.last().is_some_and(|top| correlation <= *top),
+                Flaw::RequestKeyed => prompts.contains(request.prompt),
+                Flaw::ForgetsAfterInvalid => ids.remove(&correlation),
+            };
+            if spent {
+                return Err(ModelError::new(ModelFault::Invalid, "spent"));
+            }
+            ids.insert(correlation);
+            prompts.insert(request.prompt.to_vec());
+            *sent += 1;
+            InMemoryModelAccess::default().call(correlation, request)
+        }
+    }
+
+    #[test]
+    fn the_call_suite_fails_each_flawed_adapter() {
+        let model = ModelVersion::new("model-1").unwrap();
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let first = ModelRequest {
+            prompt: b"first",
+            breakpoints: &[],
+            model: &model,
+            instructions: &instructions,
+            max_output: 8,
+        };
+        let second = ModelRequest {
+            prompt: b"second",
+            ..first
+        };
+        let flawed = |flaw| Flawed {
+            flaw,
+            seen: Mutex::default(),
+        };
+        conformance_calls(&flawed(Flaw::Sound), [&first, &second], 1);
+        for (flaw, rule) in [
+            (Flaw::HighestIdSpent, "rule 2"),
+            (Flaw::RequestKeyed, "rule 3"),
+            (Flaw::ForgetsAfterInvalid, "rule 3"),
+            (Flaw::QuoteGrows, "rule 1"),
+        ] {
+            let adapter = flawed(flaw);
+            let failure = catch_unwind(AssertUnwindSafe(|| {
+                conformance_calls(&adapter, [&first, &second], 1);
+            }))
+            .expect_err("the suite fails a flawed adapter");
+            let message = failure.downcast_ref::<String>().unwrap();
+            assert!(message.contains(rule), "{flaw:?}: {message}");
+        }
     }
 }
