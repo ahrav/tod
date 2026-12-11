@@ -403,7 +403,9 @@ mod mix {
             )
         }
 
-        /// Every entry under `dir` by its relative path, with a file's bytes and `None` for a directory. commentlint: allow(JUDGE)
+        /// Every entry under `dir` by its relative path, with a regular file's bytes and `None` for a directory. commentlint: allow(JUDGE)
+        /// It reads each entry's type through `symlink_metadata`, which follows no link, and reads the bytes of an commentlint: allow(JUDGE)
+        /// entry of type regular file alone; any other type fails the case with the path. commentlint: allow(JUDGE)
         pub fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
             let mut found = BTreeMap::new();
             let mut pending = vec![dir.to_path_buf()];
@@ -411,14 +413,16 @@ mod mix {
                 for entry in fs::read_dir(&at).expect("the directory reads") {
                     let path = entry.expect("the entry reads").path();
                     let relative = path.strip_prefix(dir).expect("under dir").to_path_buf();
-                    if fs::symlink_metadata(&path)
+                    let kind = fs::symlink_metadata(&path)
                         .expect("metadata reads")
-                        .is_dir()
-                    {
+                        .file_type();
+                    if kind.is_dir() {
                         pending.push(path);
                         found.insert(relative, None);
-                    } else {
+                    } else if kind.is_file() {
                         found.insert(relative, Some(fs::read(&path).expect("the file reads")));
+                    } else {
+                        panic!("the snapshot reads no entry of type {kind:?}: {path:?}");
                     }
                 }
             }
@@ -826,6 +830,26 @@ mod mix {
         made_blobs(&dir, &existing, &[]);
         drop(stores::create(&existing).expect("a retry makes both stores"));
         assert_eq!(names(&existing), [BLOBS, RECORDS]);
+        dir.finish();
+    }
+
+    /// The snapshot fails on a link, whether it names a file or nothing, and reads no byte through it. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn the_snapshot_fails_on_a_link() {
+        let dir = scratch("mix-snapshot-link");
+        let held = dir.owner_dir(dir.join("held"));
+        let target = dir.made_file(dir.join("target"));
+        fs::write(&target, b"outside").expect("the link's target is written");
+        for (name, to) in [("file", target.clone()), ("dangling", dir.join("nowhere"))] {
+            let link = dir.made_file(held.join(name));
+            std::os::unix::fs::symlink(&to, &link).expect("the link is made");
+            let path = held.clone();
+            let taken = std::panic::catch_unwind(move || snapshot(&path));
+            assert!(taken.is_err(), "{name}: the snapshot refuses the link");
+            fs::remove_file(&link).expect("the link is removed");
+        }
+        assert_eq!(snapshot(&held), BTreeMap::new());
         dir.finish();
     }
 
