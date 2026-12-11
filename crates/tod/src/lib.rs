@@ -134,6 +134,35 @@ mod tests {
         }
     }
 
+    /// Each measured bench main is the one call of `tod::footprint::bench`: its text names neither `Footprint` commentlint: allow(JUDGE)
+    /// nor `measure_line` and holds no digit, so it builds no result value and holds no number. The test reads commentlint: allow(JUDGE)
+    /// the two files' text; a main that reached the same end through another public item would pass it. commentlint: allow(JUDGE)
+    #[test]
+    fn each_measured_bench_main_is_one_call_of_the_bench() {
+        let mains = [
+            (
+                "bytes_per_event",
+                include_str!("../benches/bytes_per_event.rs"),
+            ),
+            ("hot_bytes", include_str!("../benches/hot_bytes.rs")),
+        ];
+        assert_eq!(mains.map(|(name, _)| name), MEASURED);
+        for (name, source) in mains {
+            assert_eq!(
+                source.matches("tod::footprint::bench(").count(),
+                1,
+                "{name}: one call of the bench"
+            );
+            for item in ["Footprint", "measure_line"] {
+                assert!(!source.contains(item), "{name}: names {item}");
+            }
+            assert!(
+                !source.chars().any(|c| c.is_ascii_digit()),
+                "{name}: holds a digit"
+            );
+        }
+    }
+
     /// The manifest's `[[bench]]` tables name exactly the six measures, each with `harness = false`, and
     /// `autobenches = false` makes those tables the whole set of bench targets.
     #[test]
