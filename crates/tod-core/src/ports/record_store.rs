@@ -4918,10 +4918,10 @@ fn refused_commit_changes_no_read(
     }
 }
 
-/// The test moves the fixture's middle record out of the read through `other`, reads a moved operation or wait commentlint: allow(JUDGE)
-/// under its new entry, and moves it back. Its key and body come from `paged.rows` and its version from a read by that key, commentlint: allow(JUDGE)
-/// so the suite writes only the fixture's own record. The test checks every returned record against
-/// `paged.rows` before the first write.
+/// The rule moves the fixture's middle record out of the read through `other`, reads a moved operation or wait
+/// under its new entry, and moves the record back. The record's key and body come from `paged.rows` and its
+/// version from a read by that key, so the suite writes only the fixture's own record. The rule compares every
+/// record of its first walk with `paged.rows` before the first write.
 fn leaves_in_the_commit_that_changes_it(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
@@ -5874,9 +5874,9 @@ mod tests {
         fixture
     }
 
-    /// A task's rows from the table: a parent gives `ChildOf`; a `Pending` or `Running` task holds `ClaimableFrom` commentlint: allow(JUDGE)
-    /// at its `created_at` with no expiry and at one past its expiry with one, and holds no time at the largest commentlint: allow(JUDGE)
-    /// expiry; a `Waiting`, `Done` or `Cancelled` task holds no time.
+    /// A task with a parent has a `ChildOf` entry. `ClaimableFrom` indexes only `Pending` or `Running` tasks
+    /// whose expiry is unset or below the largest time. It indexes them at `created_at` when the expiry is unset
+    /// and one millisecond after the expiry otherwise.
     fn task_rows(mint: &mut Mint) -> Vec<(Record, Vec<IndexEntry>)> {
         let at = |millis: u64| Timestamp::from_millis(millis);
         let Record::Task(plain) = mint.record(RecordKind::Task, false) else {

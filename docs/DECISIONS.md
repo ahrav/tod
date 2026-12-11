@@ -3422,7 +3422,8 @@ and the key, past the pair `after`. The caller passes `through`, the kernel's re
 an adapter reads no clock inside the read, so the suite tests the boundary. A `records_with` cursor of another kind
 follows `Key`'s order: an earlier kind starts at the first match and a later kind returns nothing. A `records_due`
 cursor is the pair of the last record's `time_of` and its key, and the key's kind breaks ties only at the cursor's
-time: a key of a later kind passes every row at that time and no row at a later one. `records_with` answers
+time: after a key of an earlier kind the page starts at the first row at that time, and after a key of a later
+kind it starts at the first row of the next time. `records_with` answers
 all twelve entries, and for a time entry it returns the records at exactly that time. A record whose time moves
 during a walk of `records_due` may be returned twice or not at all; a stopped handle answers both reads as a live
 one does.
@@ -3465,6 +3466,19 @@ The second layout step changes `record` and runs only on a store that holds no r
 store is refused, so its cost stays independent of history; the measurement against the busy timeout that
 "Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step
 that changes `record` on a store whose record table holds rows.
+
+The tests of this entry stand on three further choices. The kernel's base fixture runs its kernel over the
+wrapper whose `scan` panics, so every verb case fails a verb that scans, beside the one case that drives the six
+verbs of the moved scans. The hooked store of the kernel's test support answers a queued failure on an indexed
+read, runs a hook after one, and repeats a first page on request, each with a count of its runs, so a verb case
+shows that a failed or repeated read ends its verb with `Unavailable` and no write. The bounded-restart case's
+history grows every kind a later entry reads: each history commit also holds an operation, an owner link, a
+verified claim, a finished child and a settled wait under a task and a subject of the commit's own, 35 records a
+commit where "The kill harness and the facts it measured" states 30, and the case reads the child's waits to the
+entry's end beside its first page of the current task's waits. A suite walk reads its first page before any
+other call on the reading handle and sizes its page budget from the store's rows only once it has read four
+times the page bound plus one page, so a handle that serves an indexed read from a view that only a `scan`
+refreshes fails its rule.
 
 This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
 index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". In the first of
