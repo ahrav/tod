@@ -532,6 +532,9 @@ mod acceptance {
                 let unknown = KernelError::OutcomeUnknown;
                 world.refused(&worker, unknown, || worker.kernel.dispatch(&lease, id));
             }
+            let rule = "a reconcile returns the state it leaves stored";
+            assert_eq!(worker.kernel.reconcile(lost), CONFIRMED, "{rule}");
+            world.assert_confirmed(lost);
             world.checked();
         }
 
@@ -548,6 +551,14 @@ mod acceptance {
             for id in [first, second, found] {
                 world.unreached(&holder, &lease, id);
             }
+            let sent = holder.destination.calls().len();
+            world.unreached(&holder, &lease, first);
+            let again = [
+                ("lookup", first, vec![]),
+                ("deliver", first, first_payload.clone()),
+            ];
+            let rule = "an unreached send again follows its lookup and leaves the row Dispatched";
+            assert_eq!(holder.destination.calls()[sent..], again, "{rule}");
             assert!(
                 world.writes().is_empty(),
                 "an unreached destination holds no write"
