@@ -3453,7 +3453,10 @@ the six equality columns take single-column partial indexes like the landed four
 cursor's kind as `?kind <= entry kind AND key > ?key`, binding a zero-length key for a cursor of an earlier kind,
 since the row-value form `(kind, key) > (?, ?)` walks the entry's rows from the start on every page. `records_due`
 maps a cursor of another kind in Rust: an earlier kind starts at the cursor's time with a zero-length key, a later
-kind one millisecond past it, and a later kind at the largest time returns an empty page with no statement.
+kind one millisecond past it, and a later kind at the largest time returns an empty page with no statement. The
+landed entry of a source's pending events is answered by `records_with` through the landed index on
+`(pending_source, pending_since)`, so each page sorts that source's pending events; the verbs read that entry
+through `pending_event_summary` alone.
 
 This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
 index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". It replaces three
