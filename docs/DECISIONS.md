@@ -2407,16 +2407,16 @@ standard output:
 Model checking completed. No error has been found.
 28811631 states generated, 5690695 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 34.
-[ok] No violation found (17234ms).
+[ok] No violation found (16754ms).
 ```
 
-Two earlier completed checks, on the model before the pre-review fixes renamed two definitions and changed two
-witnesses and the runs of `module main` (none of which adds or removes a state), found the same 28811631 states
-generated and 5690695 distinct states, at printed depths of 34 and 35: TLC's breadth-first search with several
-workers can print depths one level apart between runs, so the distinct-state count is the figure to pin. The
-checker's estimates of a missed state from a fingerprint collision were `calculated (optimistic):  val = 7.1E-6`
-in all three runs, and `based on the actual fingerprints:  val = 1.1E-5` at the last commit (`1.2E-6` and
-`6.4E-4` in the earlier runs).
+Three earlier completed checks, on the model before the pre-review fixes named two definitions, changed two
+witnesses, the runs of `module main` and the comments (none of which adds or removes a state), found the same
+28811631 states generated and 5690695 distinct states, at printed depths of 34, 35 and 34: TLC's breadth-first
+search with several workers can print depths one level apart between runs, so the distinct-state count is the
+figure to pin. The checker's estimates of a missed state from a fingerprint collision were `calculated
+(optimistic):  val = 7.1E-6` in all four runs, and `based on the actual fingerprints:  val = 4.0E-6` at the last
+commit (`1.2E-6`, `6.4E-4` and `1.1E-5` in the earlier runs).
 
 The result is `exhaustive-within-bounds` on this instance, under decision 8's assumption: a commit tests its
 guards and applies its puts as one step, and outside `claim` and `settle` a verb's read and its commit are one
@@ -2455,16 +2455,17 @@ conjunction of its conjuncts.
 | `opId` (salt from the worker) | `oneRow`; `i2` | `oneRow`: two rows, one under each worker's id |
 | `destinationKey` (key from the worker) | `oneWrite` | two held writes for the action |
 | `markSource` (admits `Unknown`) | `noMarkFromUnknown` | `hist.admits` holds `Unknown` |
-| `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write: w1's first send is refused, w2's send again lands, then w1's outcome commits |
-| `uncertainDeliveryTarget` (`Failed`) | `unknownIfUnestablished` | `hist.uncertain` holds `Failed`; the trace takes a lost answer, so a write is held |
+| `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write: a first send is refused, the other worker's send again lands, then the refused send's outcome commits |
+| `uncertainDeliveryTarget` (`Failed`) | `unknownIfUnestablished` | `hist.uncertain` holds `Failed` after a dropped request, with no held write |
 | `settleEligible` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | `TimedOut` over a first `Completed`; a second applied settlement |
-| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | the loser's pick over the first; a second applied settlement |
+| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | the loser's pick over the first; a stale pick over a first `Cancelled`; a second applied settlement |
 | `fencePasses` (always `true`) | `fencedPuts`; `i6` | `hist.fenced` holds `(1, 2)` |
 | `grantToken` (the read token) | `grantsRise` | `hist.grants` holds `(0, 0)` |
 | `claimVersionOK` (always `true`) | `distinctGrants` | both workers hold token 1 |
 
 Each of the sixteen runs printed `Error: Invariant q_inv is violated.` and a line that starts `[violation] Found
-an issue`, with status 1, inside its limit. Under the `markSource` variant a mark from `Unknown` raises the
+an issue`, with status 1, inside its limit. The clauses are those of the runs at the model's last commit; with
+several workers the checker can report another short trace to the same clause in another run. Under the `markSource` variant a mark from `Unknown` raises the
 operation's version without end, so no variant runs with all three invariants or to completion.
 
 Each witness of the three sheets' witness plans is a named `val` of `module tod_kernel`, false at the start. The
