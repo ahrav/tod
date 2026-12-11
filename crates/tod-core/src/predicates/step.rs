@@ -233,6 +233,45 @@ mod tests {
         (states[earlier].snapshot(), states[earlier + 1].snapshot())
     }
 
+    fn only(states: &[Fixture], keep: fn(&Key) -> bool) -> Vec<Fixture> {
+        let mut bare = states.to_vec();
+        for state in &mut bare {
+            state.records.retain(|key, _| keep(key));
+        }
+        bare
+    }
+
+    #[test]
+    fn the_step_functions_read_no_record_outside_their_clause() {
+        let states = history();
+        let waits = only(&states, |key| matches!(key, Key::Wait(_)));
+        let tasks = only(&states, |key| matches!(key, Key::Task(_)));
+        let operations = only(&states, |key| matches!(key, Key::Operation(_)));
+        for step in 0..states.len() - 1 {
+            let (before, after) = pair(&states, step);
+            let (earlier, later) = pair(&waits, step);
+            assert_eq!(i3_c(&earlier, &later), i3_c(&before, &after), "{step}");
+            assert_eq!(i3_d(&earlier, &later), i3_d(&before, &after), "{step}");
+            let (earlier, later) = pair(&tasks, step);
+            assert_eq!(i6_h(&earlier, &later), i6_h(&before, &after), "{step}");
+            let (earlier, later) = pair(&operations, step);
+            assert_eq!(i2_a(&earlier, &later), i2_a(&before, &after), "{step}");
+        }
+        let mut edited = waits;
+        edited[2].at = 1_999;
+        edited[2].edit_wait(1, |_| {});
+        let (before, after) = pair(&edited, 1);
+        assert_clauses(&check_step(&before, &after), &["I3.c", "I3.d"]);
+        let mut edited = tasks;
+        edited[3].edit_task(2, |task| task.fencing_token = token(1));
+        let (before, after) = pair(&edited, 2);
+        assert_only(&check_step(&before, &after), "I6.h");
+        let mut edited = operations;
+        edited[1].remove(&Key::Operation(operation_id(1, MAIL)));
+        let (before, after) = pair(&edited, 0);
+        assert_only(&check_step(&before, &after), "I2.a");
+    }
+
     #[test]
     fn a_settled_wait_whose_version_moved_fails_i3_c() {
         let mut states = history();
@@ -551,11 +590,21 @@ mod tests {
 
     #[test]
     fn a_difference_under_a_token_one_behind_or_an_unstored_task_fails_i6_c() {
-        let (before, after) = pair(&history(), 0);
-        for (task, held) in [(1, 0), (1, 2), (9, 1)] {
-            let tally = i6_c(&before, &after, task_id(task), token(held));
-            let lease = Concern::Key(Key::Task(task_id(task)));
-            assert_violation(&tally, "i6_c", "I6.c, I6.d", &lease);
+        let mut several = history();
+        several[1].wait(4, 1, 5_000, WaitState::Open);
+        let lone = only(&history(), |key| {
+            *key == Key::Task(task_id(1)) || matches!(key, Key::Wait(_))
+        });
+        for states in [history(), several, lone] {
+            let (before, after) = pair(&states, 0);
+            for (task, held) in [(1, 0), (1, 2), (9, 1)] {
+                let tally = i6_c(&before, &after, task_id(task), token(held));
+                let lease = Concern::Key(Key::Task(task_id(task)));
+                assert_violation(&tally, "i6_c", "I6.c, I6.d", &lease);
+                assert_eq!(tally.premise_count("i6_c"), 1);
+            }
+            let tally = i6_c(&before, &after, task_id(1), token(1));
+            assert!(tally.is_clean(), "{tally:?}");
             assert_eq!(tally.premise_count("i6_c"), 1);
         }
     }

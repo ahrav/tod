@@ -231,7 +231,7 @@ fn work<'a>(
 #[cfg(test)]
 mod tests {
     use super::super::snapshot::fixture::{
-        Fixture, MAIL, TRACKER, assert_clauses, assert_only, assert_violation, correlation,
+        Fixture, MAIL, TRACKER, assert_clauses, assert_only, assert_violation, at, correlation,
         delivery, destination, event_id, operation_id, receipt, source, task_id,
     };
     use super::super::{Concern, HeldWrite, Tally, check_end, i1_a, i3_a};
@@ -314,6 +314,29 @@ mod tests {
     fn assert_only_end(fixture: &Fixture, function: fn(&Fixture) -> Tally, clause: &str) {
         assert_only(&function(fixture), clause);
         assert_only(&check_end(&fixture.snapshot(), &expected()), clause);
+    }
+
+    #[test]
+    fn the_end_conditions_read_no_record_outside_their_clause() {
+        let full = final_state();
+        let mut bare = full.clone();
+        bare.records.retain(|key, _| matches!(key, Key::Event(_)));
+        for event in 1..=9 {
+            bare.edit_event(event, |event| {
+                (event.status, event.task) = (EventStatus::Pending, None);
+                event.correlation_id = None;
+            });
+        }
+        assert_eq!(intake(&bare), intake(&full));
+        bare.remove(&Key::Event(event_id(4)));
+        assert_only(&intake(&bare), "I1.e");
+        let mut bare = full.clone();
+        bare.records
+            .retain(|key, _| matches!(key, Key::Event(_) | Key::Wait(_)));
+        bare.edit_wait(2, |wait| wait.deadline = at(20_000));
+        assert_eq!(waits(&bare), waits(&full));
+        bare.edit_wait(2, |wait| wait.state = WaitState::Open);
+        assert_only(&waits(&bare), "end_waits");
     }
 
     #[test]
@@ -409,6 +432,11 @@ mod tests {
         for fixture in [receipt_differs, orphan, misplaced, second_receipt, copied] {
             assert_only_end(&fixture, operations, "I2.i");
         }
+        let mut ownerless = final_state();
+        ownerless.operation(9, MAIL, OperationState::Unknown, None);
+        ownerless.send(9, MAIL);
+        ownerless.write(9, MAIL, "kept");
+        assert_only(&operations(&ownerless), "I2.i");
         let mut lone = final_state();
         lone.write(7, TRACKER, "orphan");
         let orphan = Concern::Key(Key::Operation(operation_id(7, TRACKER)));
@@ -462,6 +490,20 @@ mod tests {
             tally.violations[0].concern, operation,
             "its receipt under another id"
         );
+        let mut unlogged = final_state();
+        unlogged.operation(9, "audit", OperationState::Confirmed, Some("kept"));
+        let operation = Concern::Key(Key::Operation(operation_id(9, "audit")));
+        assert_violation(&operations(&unlogged), "end_operations", "I2.e", &operation);
+    }
+
+    #[test]
+    fn a_failed_operation_is_no_failure_of_end_operations() {
+        let mut fixture = final_state();
+        fixture.operation(1, MAIL, OperationState::Failed, None);
+        fixture.operation(9, MAIL, OperationState::Failed, None);
+        let tally = operations(&fixture);
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(tally.premise_count("end_operations"), 6);
     }
 
     #[test]
@@ -666,9 +708,26 @@ mod tests {
         rebound.edit_event(2, |event| event.task = Some(task_id(2)));
         let mut completion = final_state();
         completion.edit_event(2, |event| event.correlation_id = Some(correlation(1)));
-        for fixture in [pending, unrecorded, foreign, rebound, completion] {
+        let mut first_pending = final_state();
+        first_pending.edit_event(1, |event| event.status = EventStatus::Pending);
+        let mut last_pending = final_state();
+        last_pending.edit_event(3, |event| event.status = EventStatus::Pending);
+        let rows = [pending, unrecorded, foreign, rebound, completion];
+        for fixture in rows.into_iter().chain([first_pending, last_pending]) {
             assert_only_end(&fixture, work, "I6.g");
         }
+        let mut two_rows = final_state();
+        two_rows.edit_event(2, |event| event.status = EventStatus::Pending);
+        two_rows.edit_wait(2, |wait| wait.state = WaitState::Open);
+        let tally = work(&two_rows);
+        let open: Vec<_> = tally
+            .violations
+            .iter()
+            .map(|found| &found.concern)
+            .collect();
+        let rows = ["r2", "r3"].map(|key| Concern::Delivery(delivery("alpha", key)));
+        assert_eq!(open, rows.iter().collect::<Vec<_>>(), "{tally:?}");
+        assert_clauses(&tally, &["I6.g", "I6.g"]);
         let mut unconfirmed = final_state();
         unconfirmed.edit_operation(1, TRACKER, |operation| {
             (operation.state, operation.receipt) = (OperationState::Unknown, None);
@@ -736,6 +795,11 @@ mod tests {
             fixture.edit_operation(5, TRACKER, |operation| operation.task = task_id(1));
             assert_violation(&work(&fixture), "end_work", "I2.c", &r2);
         }
+        let mut cancelled = final_state();
+        cancelled.operation(5, MAIL, OperationState::Intended, None);
+        cancelled.edit_operation(5, MAIL, |operation| operation.task = task_id(2));
+        let r4 = Concern::Delivery(delivery("alpha", "r4"));
+        assert_violation(&work(&cancelled), "end_work", "I2.c", &r4);
     }
 
     #[test]
@@ -797,6 +861,11 @@ mod tests {
         let mut handled = final_state();
         handled.event(10, ("replies", "c4"), EventStatus::Handled, None, Some(2));
         assert_eq!(waits(&handled).accepted_count("lost_completion_pending"), 1);
+        let mut beside_cancelled = final_state();
+        let pending = EventStatus::Pending;
+        beside_cancelled.event(10, ("replies", "c4"), pending, Some(3), Some(3));
+        let tally = waits(&beside_cancelled);
+        assert_eq!(tally.accepted_count("lost_completion_pending"), 2);
         let mut second_loser = final_state();
         let pending = EventStatus::Pending;
         second_loser.event(10, ("replies", "c4"), pending, None, Some(1));
@@ -840,6 +909,13 @@ mod tests {
                 1,
                 "planned cancel {cancelled}"
             );
+        }
+        for held in [TaskState::Pending, TaskState::Waiting] {
+            let mut fixture = final_state();
+            fixture.edit_task(4, |task| task.state = held);
+            let tally = check_end(&fixture.snapshot(), &expected());
+            assert!(tally.is_clean(), "{held:?}: {tally:?}");
+            assert_eq!(tally.accepted_count("blocked_task"), 1, "{held:?}");
         }
     }
 }

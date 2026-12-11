@@ -167,6 +167,50 @@ mod tests {
     }
 
     #[test]
+    fn i5_e_reads_the_answers_state_and_the_sources_own_records_alone() {
+        let mut bare = history();
+        bare.records
+            .retain(|key, _| matches!(key, Key::Event(_) | Key::SourceCursor(_)));
+        for (name, millis, state) in PASSING_PROBES {
+            let answer = IntakeHealth {
+                checked_at: Some(at(1)),
+                pending: 7,
+                oldest_pending_at: Some(at(1)),
+                ..IntakeHealth::new(state, Position::START, 0)
+            };
+            let snapshot = bare.snapshot().stamped(at(millis));
+            let tally = i5_e(&snapshot, &source(name), &answer);
+            assert!(tally.is_clean(), "{name} at {millis}: {tally:?}");
+        }
+    }
+
+    #[test]
+    fn the_state_functions_read_no_record_outside_their_clause() {
+        let full = history().snapshot();
+        let mut bare = history();
+        bare.records.retain(|key, _| matches!(key, Key::Event(_)));
+        for event in 1..=4 {
+            bare.edit_event(event, |event| {
+                (event.status, event.task) = (EventStatus::Pending, None);
+                event.correlation_id = None;
+            });
+        }
+        assert_eq!(i1_a(&bare.snapshot()), i1_a(&full));
+        assert_eq!(i1_b(&bare.snapshot()), i1_b(&full));
+        bare.push("gamma", &["g1"], 1, 2);
+        assert_only(&i1_b(&bare.snapshot()), "I1.b");
+        bare.remove(&Key::Event(event_id(1)));
+        assert_only(&i1_a(&bare.snapshot()), "I1.a");
+        let mut bare = history();
+        bare.records
+            .retain(|key, _| matches!(key, Key::Event(_) | Key::Wait(_)));
+        bare.edit_event(1, |event| event.task = Some(task_id(9)));
+        assert_eq!(i3_a(&bare.snapshot()), i3_a(&full));
+        bare.edit_wait(1, |wait| wait.state = WaitState::Open);
+        assert_only(&i3_a(&bare.snapshot()), "I3.a");
+    }
+
+    #[test]
     fn an_event_removed_below_the_stored_position_fails_i1_a() {
         let mut fixture = history();
         fixture.remove(&Key::Event(event_id(1)));
