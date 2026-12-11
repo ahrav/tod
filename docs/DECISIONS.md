@@ -932,7 +932,10 @@ counts no 0 at any page size; the lead's ruling named 2^41 bytes, and the bound 
 the count rounds up, so a length from 2^41 - 511 bytes on wraps at 512-byte pages. A compartment's file of
 1,024-byte pages reaches that length at about 2^31 pages, far past any store this unit serves. The
 guarantee covers the log as `adopt` receives it; a schema read the caller made before `adopt` has already run
-that deletion, and the caller hands the connection over unused. These run before any setting, so a refused
+that deletion, and the caller hands the connection over unused. A statement that loads the schema, such as
+`PRAGMA cache_size` or `PRAGMA synchronous`, is such a read, so a caller that configures its connection with
+one before `adopt`, as the kill rule's cache size is, checks the file's length first: the length check stands
+among the caller's duties ahead of such configuration (the fourth delta round's C16). These run before any setting, so a refused
 connection on another root's file keeps its pager's settings. Then it sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, so a
 connection on a shared cache reads no other connection's uncommitted row; then it refuses, each as
 `Unsupported` with the check's name, a setting read back other than it was set, a read-only or `query_only`
@@ -940,7 +943,7 @@ connection, an attached database (any answer for the third schema slot but "no s
 other than normal, and a connection whose `temp` schema holds an object, since the fixed statement texts name
 `blob` without a schema and a `temp` table or trigger would take their writes; and a check transaction that does
 not start or does not end. The caller of `adopt` opens the connection on a private cache and the engine's
-default file system, finalizes its statements, runs the lazy open's name checks itself, hands over a
+default file system, finalizes its statements, runs the lazy open's name and length checks itself, hands over a
 connection that owns its native handle, hands it over configured and unused, and hands over a connection with
 no authorizer of its own; `adopt` states these duties, because a peer on a shared cache can lower the pager's
 level later, a file system that holds the file locked reads as locking mode normal, an unfinalized statement
