@@ -3154,8 +3154,8 @@ The depth of the complete state graph search is 34.
 [ok] No violation found (17025ms).
 ```
 
-The checks at commits `aff99a990834` and `307015c35d9f` printed the same first three lines: the commits after it
-change `module main` alone, which holds the directed runs and no part of the checked instance. Earlier completed
+The checks at commits `aff99a990834` and `307015c35d9f` printed the same first three lines: every commit after
+`aff99a990834` changes `module main` alone, which holds the directed runs and no part of the checked instance. Earlier completed
 checks of the model's previous revisions found the same 5690695 distinct states at printed depths of 34 and 35,
 and a search of the same translation with TLC's coverage on printed 36: TLC's breadth-first search with several
 threads can print another depth in another run, so the distinct-state count is the figure to pin. The states
