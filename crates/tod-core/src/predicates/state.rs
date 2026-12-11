@@ -1,0 +1,223 @@
+use super::{Check, Concern, Snapshot, Tally};
+use crate::records::{DeliveryId, EventStatus, Key, SourceId, WaitState};
+use crate::verbs::{HealthState, IntakeHealth};
+
+/// I1.a requires a stored event with the same delivery id for each of a source's first `stored` pushes.
+#[must_use]
+pub fn i1_a(snapshot: &Snapshot) -> Tally {
+    let mut check = Check::new("i1_a");
+    let events = snapshot.events_by_delivery();
+    for log in snapshot.sources().values() {
+        for key in log.pushed.iter().take(log.stored) {
+            check.premise();
+            if !events.contains_key(&(&log.source, key)) {
+                let delivery = DeliveryId::new(log.source.clone(), key.clone());
+                check.fail("I1.a", Concern::Delivery(delivery));
+            }
+        }
+    }
+    check.done()
+}
+
+#[must_use]
+pub fn i1_b(snapshot: &Snapshot) -> Tally {
+    let mut check = Check::new("i1_b");
+    for log in snapshot.sources().values().filter(|log| log.acked > 0) {
+        check.premise();
+        if log.acked > log.stored {
+            check.fail("I1.b", Concern::Source(log.source.clone()));
+        }
+    }
+    check.done()
+}
+
+#[must_use]
+pub fn i3_a(snapshot: &Snapshot) -> Tally {
+    let mut check = Check::new("i3_a");
+    for event in snapshot.events() {
+        let Some(correlation) = event.correlation_id else {
+            continue;
+        };
+        if event.status == EventStatus::Handled {
+            check.premise();
+            let settled = snapshot
+                .wait(correlation)
+                .is_some_and(|wait| wait.state != WaitState::Open);
+            if !settled {
+                check.fail("I3.a", Concern::Key(Key::Event(event.id)));
+            }
+        }
+    }
+    check.done()
+}
+
+/// I5.e and I5.f evaluate `answer.state` for `source` at `snapshot.at()`. The cursor's age counts from its
+/// `checked_at`, or from its `created_at` where `checked_at` is `None`. At an age up to and including
+/// `stale_after_ms`, the required state is `Unreadable` where the cursor holds a `last_failure`, else `Busy`
+/// where the source has a `Pending` event, else `Quiet`. At a greater age `Stale` is allowed, and `Unreadable`
+/// too where the cursor holds a `last_failure`. A wrong answer is I5.f where the cursor holds a `last_failure`
+/// at an age within the bound, else I5.e. A source without a cursor fails I5.e.
+#[must_use]
+pub fn i5_e(snapshot: &Snapshot, source: &SourceId, answer: &IntakeHealth) -> Tally {
+    let mut check = Check::new("i5_e");
+    check.premise();
+    let concern = Concern::Source(source.clone());
+    let Some(cursor) = snapshot.cursor(source.clone()) else {
+        check.fail("I5.e", concern);
+        return check.done();
+    };
+    let since = cursor.checked_at.unwrap_or(cursor.created_at);
+    let elapsed = snapshot.at().as_millis().saturating_sub(since.as_millis());
+    let past = elapsed > cursor.stale_after_ms;
+    let failed = cursor.last_failure.is_some();
+    let pending = snapshot
+        .events()
+        .any(|event| event.delivery_id.source() == source && event.status == EventStatus::Pending);
+    let allowed: &[HealthState] = match (past, failed, pending) {
+        (true, true, _) => &[HealthState::Stale, HealthState::Unreadable],
+        (true, false, _) => &[HealthState::Stale],
+        (false, true, _) => &[HealthState::Unreadable],
+        (false, false, true) => &[HealthState::Busy],
+        (false, false, false) => &[HealthState::Quiet],
+    };
+    if !allowed.contains(&answer.state) {
+        check.fail(if failed && !past { "I5.f" } else { "I5.e" }, concern);
+    }
+    check.done()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::check_state;
+    use super::super::snapshot::fixture::{
+        Fixture, STALE_AFTER_MS, at, correlation, event_id, source,
+    };
+    use super::{IntakeHealth, Tally, i1_a, i1_b, i3_a, i5_e};
+    use crate::records::{EventStatus, Key, Position, WaitState};
+    use crate::verbs::HealthState;
+
+    const NOW: u64 = 1_000;
+    const BOUND: u64 = NOW + STALE_AFTER_MS;
+
+    fn history() -> Fixture {
+        let mut fixture = Fixture::new(NOW);
+        fixture.push("alpha", &["a1", "a2", "a3"], 2, 2);
+        fixture.event(1, ("alpha", "a1"), EventStatus::Handled, Some(1), Some(1));
+        fixture.event(2, ("alpha", "a2"), EventStatus::Handled, None, None);
+        fixture.wait(1, 1, 5_000, WaitState::Completed);
+        fixture.push("gamma", &["g1"], 1, 1);
+        fixture.event(3, ("gamma", "g1"), EventStatus::Pending, None, None);
+        fixture.cursor("alpha", 900, Some(NOW), None);
+        fixture.cursor("beta", 900, Some(NOW), Some(NOW + 50));
+        fixture.cursor("gamma", 900, Some(NOW), None);
+        fixture.cursor("delta", NOW, None, Some(NOW + 50));
+        fixture
+    }
+
+    fn probe(fixture: &Fixture, name: &str, millis: u64, state: HealthState) -> Tally {
+        let snapshot = fixture.snapshot().stamped(at(millis));
+        i5_e(
+            &snapshot,
+            &source(name),
+            &IntakeHealth::new(state, Position::START, 0),
+        )
+    }
+
+    fn assert_only(tally: &Tally, clause: &str) {
+        assert_eq!(tally.clauses(), [clause], "{tally:?}");
+    }
+
+    const PASSING_PROBES: [(&str, u64, HealthState); 5] = [
+        ("alpha", BOUND, HealthState::Quiet),
+        ("alpha", BOUND + 1, HealthState::Stale),
+        ("beta", BOUND, HealthState::Unreadable),
+        ("beta", BOUND + 1, HealthState::Stale),
+        ("gamma", BOUND, HealthState::Busy),
+    ];
+
+    #[test]
+    fn the_state_history_passes_every_check() {
+        let tally = check_state(&history().snapshot());
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(
+            tally.premise_count("i1_a"),
+            3,
+            "a1, a2 and g1; a3 lies past the position"
+        );
+        assert_eq!(
+            tally.premise_count("i1_b"),
+            2,
+            "alpha and gamma, acknowledged as stored"
+        );
+        assert_eq!(
+            tally.premise_count("i3_a"),
+            1,
+            "a1 alone; a2 carries no correlation"
+        );
+        for (name, millis, state) in PASSING_PROBES {
+            let tally = probe(&history(), name, millis, state);
+            assert!(tally.is_clean(), "{name} at {millis}: {tally:?}");
+            assert_eq!(tally.premise_count("i5_e"), 1);
+        }
+    }
+
+    #[test]
+    fn an_event_removed_below_the_stored_position_fails_i1_a() {
+        let mut fixture = history();
+        fixture.remove(&Key::Event(event_id(1)));
+        assert_only(&i1_a(&fixture.snapshot()), "I1.a");
+        assert_only(&check_state(&fixture.snapshot()), "I1.a");
+    }
+
+    #[test]
+    fn an_acknowledgement_past_the_stored_length_fails_i1_b() {
+        let mut fixture = history();
+        fixture.push("alpha", &["a1", "a2", "a3"], 2, 3);
+        assert_only(&i1_b(&fixture.snapshot()), "I1.b");
+        assert_only(&check_state(&fixture.snapshot()), "I1.b");
+    }
+
+    #[test]
+    fn a_handled_completion_beside_an_open_wait_or_no_wait_fails_i3_a() {
+        let mut open = history();
+        open.edit_wait(1, |wait| wait.state = WaitState::Open);
+        assert_only(&i3_a(&open.snapshot()), "I3.a");
+        assert_only(&check_state(&open.snapshot()), "I3.a");
+        let mut absent = history();
+        absent.remove(&Key::Wait(correlation(1)));
+        assert_only(&i3_a(&absent.snapshot()), "I3.a");
+        assert_only(&check_state(&absent.snapshot()), "I3.a");
+    }
+
+    #[test]
+    fn an_answer_the_snapshot_forbids_fails_i5_e_or_i5_f() {
+        for (name, millis, state, clause) in [
+            ("alpha", BOUND + 1, HealthState::Quiet, "I5.e"),
+            ("alpha", BOUND, HealthState::Stale, "I5.e"),
+            ("beta", BOUND, HealthState::Quiet, "I5.f"),
+            ("beta", BOUND + 1, HealthState::Quiet, "I5.e"),
+            ("gamma", BOUND, HealthState::Quiet, "I5.e"),
+        ] {
+            let tally = probe(&history(), name, millis, state);
+            assert_eq!(tally.clauses(), [clause], "{name} at {millis}: {tally:?}");
+            assert_eq!(tally.premise_count("i5_e"), 1);
+        }
+    }
+
+    #[test]
+    fn a_probe_of_a_source_without_a_cursor_fails_i5_e() {
+        assert_only(&probe(&history(), "omega", NOW, HealthState::Quiet), "I5.e");
+    }
+
+    #[test]
+    fn unreadable_past_the_bound_with_a_failure_stored_is_accepted() {
+        let tally = probe(&history(), "beta", BOUND + 1, HealthState::Unreadable);
+        assert!(tally.is_clean(), "{tally:?}");
+    }
+
+    #[test]
+    fn stale_with_a_failure_and_no_good_check_is_accepted() {
+        let tally = probe(&history(), "delta", BOUND + 1, HealthState::Stale);
+        assert!(tally.is_clean(), "{tally:?}");
+    }
+}
