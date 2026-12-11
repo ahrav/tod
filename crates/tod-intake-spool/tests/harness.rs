@@ -166,6 +166,20 @@ fn a_tally_fails_unless_every_planned_site_is_reached_killed_and_checked() {
 }
 
 #[test]
+fn scratch_refuses_to_record_a_child_of_a_linked_directory() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "linked-parent");
+    let empty = case.path().join("empty");
+    let link = case.path().join("link");
+    fs::create_dir(&empty).expect("make an empty directory inside the case");
+    std::os::unix::fs::symlink("empty", &link).expect("link to the empty directory");
+    let refused = catch_unwind(AssertUnwindSafe(|| case.file(link.join("unused"))));
+    fs::remove_file(link).expect("unlink the fixture");
+    fs::remove_dir(empty).expect("remove the empty directory");
+    fs::remove_dir(case.path()).expect("remove the empty case");
+    assert!(refused.is_err(), "registration must reject a linked parent");
+}
+
+#[test]
 fn a_scratch_teardown_removes_by_name_and_fails_on_an_unrecorded_entry() {
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "unrecorded");
     let root = case.path().to_path_buf();

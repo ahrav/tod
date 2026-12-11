@@ -2114,6 +2114,13 @@ that yields the same value as the code, with the reason beside it. Its first ent
 intake spool's `connect`, which joins open flags of one bit each. A mutant that a test can tell from the code
 gets a test and no entry.
 
+### Report equivalent mutants in the raw count
+
+This replaces the exclusion in "Mutation runs take the nextest profile". The workspace selects nextest only.
+The four open flags have separate bits, so each of the three OR-to-XOR replacements gives SQLite the same
+flags. The name cargo-mutants matches does not include the operands: an exclusion by function name could hide
+a different expression whose flags overlap. Report equivalent survivors separately from caught mutants.
+
 ## SQLite record store
 
 ### `rusqlite` with the engine compiled in; five crates
@@ -2715,6 +2722,21 @@ the caller's error: the later spool's reads are `Refused` while its `last` stand
 deliveries at or below the cursor unread. Nothing in the spool detects that case, since a cursor carries no
 spool identity.
 
+### Reserve a separate position range for each creation time
+
+This replaces the caller-side append-count condition and exhaustion rule in "Positions start from a base". For each source,
+the spool issues positions from `B + 1` through `min(B + 2^20, i64::MAX)`, inclusive. An acknowledgement
+does not refill this range. When the range is full, `append` returns `Refused` without accepting the delivery.
+With the next millisecond's base at `B + 2^20`, even a cursor at the old ceiling reads the first new delivery.
+Without this bound a later spool could issue the retained cursor itself; the kernel would then acknowledge
+the new delivery without creating its event. Successful appends use the existing update and do not read a clock.
+An exhausted source stops accepting arrivals, even after a prune. Resume production on a replacement spool after draining the old one.
+
+Before rollover, stop the old producers and drain every source. Existing layout-1 spools can contain positions
+issued beyond the ceiling. Keep those deliveries readable and acknowledgeable; use a replacement timestamp
+whose base is at least the greatest position already issued by any source. This also applies to retained
+record-store cursors when restoring from backups. If no such timestamp fits, restore the three stores together.
+
 ### The spool takes six file rules
 
 The spool's file `spool.db` takes the six rules that a criterion of the durable intake specification (issue
@@ -2822,6 +2844,29 @@ can wait its whole busy timeout and answer `Unavailable`; the kernel's next chun
 one handle run one at a time behind its mutex, and the busy timeout bounds each call's wait for the engine's
 lock alone, so each producer thread takes a handle of its own.
 
+### Validate the first handle without changing a refused directory
+
+This replaces the fresh-sidecar cleanup rule and the validation order in "The spool takes six file rules".
+The first handle verifies the headers and base before opening the spool for normal use. For an absent or
+empty WAL, SQLite reads the main file with `immutable=1`. For a nonempty WAL the bundled `unix-excl` VFS
+reads the committed overlay using a heap index. The validation connection has checkpoints on close disabled
+when it reads a WAL. Neither path needs to create, rebuild or remove the candidate's sidecars. Files of zero
+or one byte are refused before opening SQLite. A filesystem metadata failure retains its OS error code.
+
+`create` and `open` serialize admission with a lock on the parent directory. A shared lock on the spool
+directory lasts through SQLite connection teardown. With admissions serialized, an exclusive lock on the
+spool directory identifies a first handle; an existing live handle has already checked the candidate.
+Appends, reads and acknowledgements take neither admission step. A first open reuses the base checked under
+exclusive admission. An additional handle checks the headers and base on its own connection. Both set and
+verify `synchronous=FULL` on the operational connection before returning it.
+The directory locks are advisory. Spool owners must use these constructors and keep paths stable;
+other SQLite clients must close before the first handle opens. Each spool has one physical parent; keep
+spools separate rather than nesting one inside another or reaching one through multiple bind mounts. Sibling
+spools share the short admission critical section. No other application may take advisory locks on the spool
+directory or its parent. Stop old processes before upgrading. Byte preservation covers rejected candidates;
+after successful validation, an operational I/O error can leave SQLite's normal sidecars in place.
+A killed process releases its locks through the kernel; the next first handle validates again.
+
 ### A source row that breaks the layout's rule is damage in every call
 
 The layout keeps each source's row at `1 <= acked <= last`. A file that another program altered can hold a row
@@ -2830,6 +2875,14 @@ raised before it inserts, so each of the five calls answers such a row as damage
 handle closed and nothing written. Before this entry a `read` or an `ack` compared its position with a `last`
 below 1 and answered `Refused`, which told the kernel that its cursor stood past the spool, and an `append`
 stored a delivery that no `read` could return. A planted-defect run of the crate's tests found the difference.
+
+### Check the source's base before advancing it
+
+This replaces the check after increment in "A source row that breaks the layout's rule is damage in every call".
+The range check also enforces the spool's base: `B <= acked <= last`. The producer checks the original
+row under its write lock. If the update does not advance the position, an indexed lookup distinguishes
+a damaged row (`Unavailable`, handle closed) from an exhausted range (`Refused`, handle still usable).
+This replaces checking only the returned, incremented row: even a saturated row can be damaged.
 
 ### The engine loads no stored row past 4,194,304 bytes
 
@@ -2840,6 +2893,15 @@ answers `Unavailable` and the handle closes, as for any engine error. A row unde
 `append` is loaded and answered as damage. Before this entry the engine loaded a stored cell of any length up
 to its own default of 1,000,000,000 bytes before `read` checked it. The limit is `rusqlite`'s `limits` feature,
 which adds no crate.
+
+### Bound the values projected for one delivery
+
+This replaces the read-bound claim in "The engine loads no stored row past 4,194,304 bytes". SQLite can
+read individual overflow columns below the connection limit even when their sum exceeds it. The read checks
+the aggregate size in its existing ordered query before returning the values to Rust. The bound covers the
+delivery values, not SQLite's on-disk record headers, its page cache, or the sum of several deliveries in a batch.
+The `rusqlite` `functions` feature adds no dependency. A connection-local scalar accepts six lengths and the
+remaining byte budget, so SQLite can reject an oversized row before projecting its values.
 
 ### `create`'s engine steps stand in a private function
 
@@ -2865,9 +2927,8 @@ boundary. `create` and `open` check names, not open files: the caller keeps the 
 ancestors in place and writable by the owner alone for each call and for each handle's life, and only this
 crate's handles make or replace entries in the spool directory, its engine files among them. A replacement
 after `open`'s checks reaches the engine unchecked. The spool, the record store and the blob store are one
-unit for restore: none is restored or recreated alone, except a spool created later under a clock that reads
-later, which positions from a base allow when every source of the earlier spool took at most d times 2^20
-appends, d the milliseconds between the two creations. A later spool replaces an earlier one only once no
+unit for restore. For spool-only replacement, follow the timestamp and legacy high-water rules in
+"Reserve a separate position range for each creation time". A later spool replaces an earlier one only once no
 producer appends to the earlier spool and every one of its sources is acknowledged through its last position;
 where the earlier spool is lost, its unacknowledged deliveries are lost with it.
 
@@ -2894,12 +2955,12 @@ harness's own rules: a `TOD_SEED` that does not parse fails a case, the draws of
 SplitMix64's published values so a recorded seed replays its plan, and a draw reaches both ends of its range.
 Both files stand apart from the graded filters.
 
-`tests/private_cache.rs` holds one case in a binary of its own, apart from the graded filters. The case turns on
-the engine's shared cache for its process through `rusqlite::ffi::sqlite3_enable_shared_cache`, the one `unsafe`
-call in the workspace's own files, and shows that a handle of `create` and of `open` reads beside a peer's open
-write, where a connection on the process's default cache meets the peer's table lock with code 262. The
-workspace leaves the shared cache off, so the private-cache flag of `connect`, on which the rule for the locked
-code 6 rests, shows its effect in that process alone. The crate's `src/` keeps `#![forbid(unsafe_code)]`. Two
+Each scratch case owns its tree under a stable parent. When recording a name and again before removing it,
+the harness checks that every existing ancestor inside the case is a directory rather than a symlink. Workers
+must stop before teardown: pathname validation and removal are separate filesystem operations.
+
+The workspace leaves SQLite's process-wide shared cache off. The adapter explicitly selects a private cache;
+the suite does not call unsafe FFI to change the process default for a mutation check. Two
 unit tests call private functions for an answer that `open`'s own checks of the names give first: `connect` on a
 link to a spool file, which the engine refuses with code 1550, and `sync_dir` on an absent directory.
 

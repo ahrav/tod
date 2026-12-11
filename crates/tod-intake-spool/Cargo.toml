@@ -9,7 +9,7 @@ description = "Tod's intake spool: one SQLite file that a producer appends deliv
 layer = "adapter"
 
 [dependencies]
-rusqlite = { workspace = true, features = ["limits"] }
+rusqlite = { workspace = true, features = ["functions", "limits"] }
 tod-core = { path = "../tod-core" }
 
 [dev-dependencies]

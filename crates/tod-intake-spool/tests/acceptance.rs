@@ -179,8 +179,6 @@ mod acceptance {
         use crate::scratch::Scratch;
         use crate::shared::{self, Book, Model, at, base, compare, source};
 
-        /// The names, modes and bytes of a directory's entries, and the directory's own mode. The shared-memory
-        /// index is the engine's scratch, rebuilt by any reader, so its bytes stand outside the comparison.
         fn snapshot(dir: &Path) -> (u32, Vec<(OsString, u32, Vec<u8>)>) {
             let mode = fs::metadata(dir)
                 .expect("read the directory")
@@ -196,11 +194,7 @@ mod acceptance {
                         .permissions()
                         .mode();
                     let name = entry.file_name();
-                    let bytes = if name == "spool.db-shm" {
-                        Vec::new()
-                    } else {
-                        fs::read(entry.path()).expect("read an entry's bytes")
-                    };
+                    let bytes = fs::read(entry.path()).expect("read an entry's bytes");
                     (name, mode, bytes)
                 })
                 .collect();
@@ -314,6 +308,9 @@ mod acceptance {
             let wal_beside_empty = owner_dir(&mut case, "wal-beside-empty");
             owner_file(&mut case, &wal_beside_empty, &[]);
             fs::write(wal_beside_empty.join("spool.db-wal"), &noise).expect("write a log");
+            let one = owner_dir(&mut case, "one-byte");
+            owner_file(&mut case, &one, &[1]);
+            fs::write(one.join("spool.db-wal"), b"fixture").expect("write fixture bytes");
             let journal = owner_dir(&mut case, "hot-journal");
             let rollback = owner_dir(&mut case, "rollback-writer");
             let writer = rusqlite::Connection::open(rollback.join(FILE_NAME)).expect("create");
@@ -365,6 +362,7 @@ mod acceptance {
                 (&file_link, OpenError::NoSpoolFile),
                 (&zero, OpenError::ApplicationId { found: 0 }),
                 (&wal_beside_empty, OpenError::ApplicationId { found: 0 }),
+                (&one, OpenError::ApplicationId { found: 0 }),
                 (&random, general),
             ];
             cases.extend(moded.iter().map(|dir| (dir, OpenError::ModeBits)));
@@ -505,13 +503,11 @@ mod acceptance {
             // The keeper defers the last-connection checkpoint, so the children append to a log with several
             // commits. The keeper closes while the last child holds its connection, and the reopen after the
             // last kill rebuilds the index from that log.
-            let mut keeper = Some(shared::connection(&dir));
+            let mut keeper = Some(IntakeSpool::open(&dir).expect("open the keeper"));
             keeper
                 .as_ref()
                 .expect("the keeper")
-                .query_row("SELECT count(*) FROM delivery", [], |row| {
-                    row.get::<_, i64>(0)
-                })
+                .read(&name, Position::START, 1)
                 .expect("the keeper reads");
             let mut appends: Vec<usize> = (0..plan.arrivals.len()).collect();
             appends.push(plan.drawn);
@@ -816,7 +812,8 @@ mod acceptance {
             }
             let mut case = shared::case("several-producers");
             let dir = case.spool("spool");
-            drop(IntakeSpool::create(&dir, Timestamp::from_millis(plan.now)).expect("create"));
+            let keeper =
+                IntakeSpool::create(&dir, Timestamp::from_millis(plan.now)).expect("create");
             let lock = shared::connection(&dir);
             lock.execute_batch("BEGIN IMMEDIATE")
                 .expect("hold the write lock");
@@ -858,6 +855,7 @@ mod acceptance {
             let name = source("producer");
             let mut book = Book::new(base(plan.now));
             book.deliveries = taken;
+            drop((lock, keeper));
             let spool = IntakeSpool::open(&dir).expect("open");
             compare(
                 &spool,

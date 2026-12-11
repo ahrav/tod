@@ -4,7 +4,3 @@
 # The tests of a mutant's package run under nextest with the profile of .config/nextest.toml, as the
 # workspace's own check does.
 test_tool = "nextest"
-
-# `connect` of the intake spool joins the engine's open flags, each one bit of its own, so `^` in place of
-# `|` yields the same value.
-exclude_re = ['replace \| with \^ in connect$']

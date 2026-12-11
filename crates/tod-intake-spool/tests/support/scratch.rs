@@ -4,6 +4,10 @@
 //! non-recursive call, the last recorded first, and then removes the case's directory: it reads no directory's
 //! entries and calls no recursive removal, so an entry the case did not record fails the teardown. A failed
 //! check panics before `remove`, which leaves the directory in place.
+//!
+//! The caller supplies a trusted, stable parent. The case is the sole owner of its tree and stops its
+//! workers before teardown. Ancestors may change between registration and removal, but must remain
+//! stable during each call: the directory checks and the unlink are separate filesystem operations.
 #![allow(
     dead_code,
     reason = "each test binary takes the part of the module it needs"
@@ -34,7 +38,7 @@ impl Scratch {
         assert!(
             matches!(
                 (parts.next(), parts.next()),
-                (Some(Component::Normal(_)), None)
+                (Some(Component::Normal(part)), None) if part == std::ffi::OsStr::new(name)
             ),
             "the case name {name} is one plain component"
         );
@@ -61,14 +65,14 @@ impl Scratch {
 
     /// Records `path`, inside the case's directory, as a directory, and returns it.
     pub fn dir(&mut self, path: impl Into<PathBuf>) -> PathBuf {
-        let path = self.inside(path.into());
+        let path = self.inside(&path.into());
         self.dirs.push(path.clone());
         path
     }
 
     /// Records `path`, inside the case's directory, as a file, and returns it.
     pub fn file(&mut self, path: impl Into<PathBuf>) -> PathBuf {
-        let path = self.inside(path.into());
+        let path = self.inside(&path.into());
         self.files.push(path.clone());
         path
     }
@@ -94,29 +98,35 @@ impl Scratch {
 
     pub fn remove(self) {
         for file in self.files.iter().rev() {
-            passed_over(fs::remove_file(file), file);
+            passed_over(fs::remove_file(self.inside(file)), file);
         }
         for dir in self.dirs.iter().rev() {
-            passed_over(fs::remove_dir(dir), dir);
+            passed_over(fs::remove_dir(self.inside(dir)), dir);
         }
         if let Err(error) = fs::remove_dir(&self.root) {
             panic!("remove the case directory {}: {error}", self.root.display());
         }
     }
 
-    fn inside(&self, path: PathBuf) -> PathBuf {
-        let within = path.strip_prefix(&self.root).ok();
-        let below = within.is_some_and(|rest| {
-            let mut parts = rest.components().peekable();
-            parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
-        });
-        assert!(
-            below,
-            "{} stands inside the case directory {}",
-            path.display(),
-            self.root.display()
-        );
-        path
+    fn inside(&self, path: &Path) -> PathBuf {
+        let rest = path
+            .strip_prefix(&self.root)
+            .expect("a path under the case");
+        assert!(!rest.as_os_str().is_empty(), "a path below the case root");
+        let mut checked = self.root.clone();
+        for part in rest.components() {
+            let Component::Normal(name) = part else {
+                panic!("{} must contain only plain components", rest.display());
+            };
+            match fs::symlink_metadata(&checked) {
+                Ok(meta) => assert!(meta.is_dir(), "{} must be a directory", checked.display()),
+                // Cases also record expected files before their directories exist.
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => panic!("inspect {}: {error}", checked.display()),
+            }
+            checked.push(name);
+        }
+        checked
     }
 }
 

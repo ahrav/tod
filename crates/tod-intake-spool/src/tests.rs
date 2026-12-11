@@ -328,6 +328,10 @@ fn a_refused_commit_is_outcome_unknown_and_the_handle_closes() {
         "acked answers unavailable"
     );
     assert!(unavailable(handle.last(&name)), "last answers unavailable");
+    std::fs::File::open(&dir)
+        .unwrap()
+        .try_lock()
+        .expect("closing the failed connection releases its live-handle lock");
     let second = IntakeSpool::open(&dir).expect("a second handle opens");
     assert_eq!(
         second.last(&name),
@@ -602,10 +606,12 @@ fn append_answers_in_its_order() {
 #[test]
 fn a_source_at_the_top_of_the_range_takes_its_last_position_then_is_refused() {
     let mut case = case("top-of-range");
-    let (dir, created) = spool(&mut case);
+    let dir = case.spool("spool");
+    let now = (1 << 43) - 1;
+    let created = IntakeSpool::create(&dir, Timestamp::from_millis(now)).expect("create");
     let (name, next) = (source("producer"), source("next"));
     created.append(&name, &arrival("a")).expect("append");
-    created.ack(&name, at(BASE + 1)).expect("ack");
+    created.ack(&name, at((now << 20) + 1)).expect("ack");
     drop(created);
     other(&dir, Duration::from_secs(5))
         .execute("UPDATE source SET last = ?1, acked = ?1", [i64::MAX - 1])
@@ -639,9 +645,75 @@ fn a_source_at_the_top_of_the_range_takes_its_last_position_then_is_refused() {
     );
     assert_eq!(
         handle.append(&next, &arrival("d")),
-        Ok(at(BASE + 1)),
+        Ok(at((now << 20) + 1)),
         "the handle goes on"
     );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn the_last_cursor_of_a_millisecond_reads_the_next_spools_first_delivery() {
+    let mut case = case("position-rollover");
+    let (dir, first) = spool(&mut case);
+    let name = source("producer");
+    let ceiling = BASE + (1 << 20);
+    let penultimate = i64::try_from(ceiling - 1).expect("fits");
+    other(&dir, Duration::ZERO)
+        .execute(
+            "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
+            params![name.as_str().as_bytes(), penultimate],
+        )
+        .expect("seed a fully acknowledged source one delivery short of the boundary");
+    let cursor = first.append(&name, &arrival("old")).expect("last append");
+    assert_eq!(cursor, at(ceiling));
+    first.ack(&name, cursor).expect("drain");
+    drop(first);
+    let first = IntakeSpool::open(&dir).expect("reopen");
+    let full = first
+        .append(&name, &arrival("overflow"))
+        .expect_err("full source");
+    assert_eq!(full.kind(), PortErrorKind::Refused);
+    assert_eq!(first.last(&name), Ok(cursor));
+    let empty = first.read(&name, cursor, 1).expect("read");
+    assert!(empty.arrivals().is_empty());
+    let next =
+        IntakeSpool::create(&case.spool("next"), Timestamp::from_millis(NOW + 1)).expect("create");
+    let new = arrival("new");
+    assert_eq!(next.append(&name, &new), Ok(at(ceiling + 1)));
+    assert_eq!(next.read(&name, cursor, 1).expect("read").arrivals(), [new]);
+    drop((first, next));
+    case.remove();
+}
+
+#[test]
+fn an_overlapping_legacy_source_can_be_drained_but_cannot_grow() {
+    let mut case = case("position-legacy");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    let old = arrival("old");
+    created.append(&name, &old).expect("append");
+    drop(created);
+    let last = BASE + (1 << 20) + 1;
+    let edit = other(&dir, Duration::ZERO);
+    let stored = i64::try_from(last).expect("fits");
+    edit.execute("UPDATE source SET last = ?1, acked = ?1 - 1", [stored])
+        .expect("seed positions");
+    edit.execute("UPDATE delivery SET position = ?1", [stored])
+        .expect("seed delivery");
+    drop(edit);
+    let handle = IntakeSpool::open(&dir).expect("open");
+    let full = handle
+        .append(&name, &arrival("new"))
+        .expect_err("full source");
+    assert_eq!(full.kind(), PortErrorKind::Refused);
+    let batch = handle.read(&name, Position::START, 2).expect("read");
+    assert_eq!(
+        (batch.position(), batch.arrivals()),
+        (at(last), [old].as_slice())
+    );
+    handle.ack(&name, at(last)).expect("ack");
+    assert_eq!(handle.acked(&name), Ok(at(last)));
     drop(handle);
     case.remove();
 }
@@ -1103,7 +1175,7 @@ fn ack_judges_through_by_a_read_under_its_write_lock() {
 }
 
 #[test]
-fn a_refused_adopt_leaves_a_log_that_holds_frames() {
+fn a_quiescent_check_reads_the_wal_and_preserves_its_index() {
     let mut case = case("refusal-hot-log");
     let (dir, created) = spool(&mut case);
     drop(created);
@@ -1117,14 +1189,19 @@ fn a_refused_adopt_leaves_a_log_that_holds_frames() {
     drop(writer);
     let path = dir.join(FILE_NAME);
     let log = super::sidecar(&path, "-wal");
-    let bytes = || (std::fs::read(&path).ok(), std::fs::read(&log).ok());
+    let bytes = || {
+        (
+            std::fs::read(&path).ok(),
+            std::fs::read(&log).ok(),
+            std::fs::read(super::sidecar(&path, "-shm")).ok(),
+        )
+    };
     let before = bytes();
     assert!(
         before.1.as_ref().is_some_and(|log| !log.is_empty()),
         "the fixture's log holds frames"
     );
-    // `open` names a log it made as its own; here the log stood before, with frames, under that same mark.
-    let refused = IntakeSpool::adopt(connect(&path).expect("connect"), Some(&path));
+    let refused = super::check_quiescent(&path);
     assert_eq!(
         refused.expect_err("refused"),
         OpenError::ApplicationId { found: 7 },
@@ -1302,7 +1379,7 @@ fn open_refuses_a_base_below_the_first_one_create_writes() {
 }
 
 #[test]
-fn a_source_row_that_breaks_the_layouts_rule_is_damage_in_every_call() {
+fn invalid_source_positions_are_damage_in_every_call() {
     let mut case = case("position-below");
     let (dir, created) = spool(&mut case);
     drop(created);
@@ -1316,6 +1393,8 @@ fn a_source_row_that_breaks_the_layouts_rule_is_damage_in_every_call() {
         ("minus-one", -1, -1),
         ("crossed", base + 1, base + 2),
         ("acked-zero", base + 1, 0),
+        ("below-base", 1, 1),
+        ("acked-below-base", base + 1, base - 1),
     ];
     for (name, last, acked) in rows {
         edit.execute(
@@ -1351,7 +1430,6 @@ fn a_source_row_that_breaks_the_layouts_rule_is_damage_in_every_call() {
             );
         }
     }
-    // An append reads no positions first: it raises the stored last position and checks the raised row.
     for (name, _, _) in rows {
         let handle = IntakeSpool::open(&dir).expect("open");
         assert!(
@@ -1395,7 +1473,7 @@ fn a_failed_open_names_its_step_and_the_engines_code() {
     std::fs::write(&path, [0x5a; 4096]).expect("write a file that is no database");
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
         .expect("set 0600");
-    let step = super::SYNCHRONOUS;
+    let step = super::CHECK;
     assert_eq!(
         IntakeSpool::open(&dir).expect_err("refused"),
         OpenError::Failed { step, code: 26 },
@@ -1483,7 +1561,8 @@ fn a_refused_commit_of_the_log_switch_fails_create_at_that_step() {
         }))
         .expect("install the commit hook");
     let base = i64::try_from(BASE).expect("fits");
-    let failed = IntakeSpool::lay(connection, &dir, base, super::sync_dir).expect_err("refused");
+    let failed =
+        IntakeSpool::lay(connection, &dir, base, super::sync_dir, None).expect_err("refused");
     let step = "switch to the write-ahead log";
     assert_eq!(
         failed,
@@ -1532,7 +1611,7 @@ fn create_syncs_the_directory_and_its_parent_between_the_log_switch_and_the_layo
         super::sync_dir(path, step)
     };
     let base = i64::try_from(BASE).expect("fits");
-    let handle = IntakeSpool::lay(connection, &dir, base, sync).expect("lay the spool");
+    let handle = IntakeSpool::lay(connection, &dir, base, sync, None).expect("lay the spool");
     assert_eq!(
         *events.lock().expect("the events"),
         [
@@ -1570,7 +1649,8 @@ fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_com
             }
             super::sync_dir(path, step)
         };
-        let failed = IntakeSpool::lay(connection, &dir, base, sync).expect_err("the sync fails");
+        let failed =
+            IntakeSpool::lay(connection, &dir, base, sync, None).expect_err("the sync fails");
         let step = [super::DIR_SYNC, super::PARENT_SYNC, super::DIR_SYNC][failing as usize];
         assert_eq!(
             (failed, calls.load(Ordering::Relaxed)),
@@ -1593,44 +1673,54 @@ fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_com
 }
 
 #[test]
-fn a_refused_adopt_cleans_a_log_only_where_it_is_marked_fresh_and_reads_absent_or_empty() {
-    let mut case = case("refusal-cleanup");
-    // Each row: the path `adopt` is handed as the fresh file, and whether the log and its index stay.
-    let rows: [(&str, Option<&str>, bool); 4] = [
-        ("unmarked", None, true),
-        ("empty-log", Some("spool.db"), false),
-        ("absent-log", Some("elsewhere.db"), false),
-        ("unreadable-log", Some("spool.db/under"), true),
+fn one_byte_file_with_sidecars_is_refused_intact() {
+    let mut case = case("one-byte-sidecars");
+    let path = unlaid(&mut case).join(FILE_NAME);
+    let files = [
+        (&path, &[1][..]),
+        (&super::sidecar(&path, "-wal"), b"log"),
+        (&super::sidecar(&path, "-shm"), b"index"),
     ];
-    for (name, fresh, stays) in rows {
-        let dir = case.spool(name);
-        drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
-        other(&dir, Duration::from_secs(5))
-            .execute_batch("PRAGMA application_id = 7")
-            .expect("make the file foreign");
-        let path = dir.join(FILE_NAME);
-        let sidecars = || {
-            let stands = |suffix| !super::absent(&super::sidecar(&path, suffix));
-            (stands("-wal"), stands("-shm"))
-        };
-        assert_eq!(
-            sidecars(),
-            (false, false),
-            "{name}: the file is closed clean"
-        );
-        let fresh = fresh.map(|name| dir.join(name));
-        let refused = IntakeSpool::adopt(connect(&path).expect("connect"), fresh.as_deref());
-        assert_eq!(
-            refused.expect_err("refused"),
-            OpenError::ApplicationId { found: 7 },
-            "{name}: the foreign file is refused"
-        );
-        assert_eq!(
-            sidecars(),
-            (stays, stays),
-            "{name}: the log and its index after the refusal"
-        );
+    for (file, bytes) in files {
+        std::fs::write(file, bytes).unwrap();
     }
+    assert_eq!(
+        IntakeSpool::open(path.parent().unwrap()).unwrap_err(),
+        OpenError::ApplicationId { found: 0 }
+    );
+    for (file, bytes) in files {
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+    }
+    case.remove();
+}
+
+#[test]
+fn read_applies_the_connection_length_limit_to_the_whole_delivery() {
+    let mut case = case("aggregate-row-limit");
+    let (dir, handle) = spool(&mut case);
+    let name = source("aggregate");
+    let event = Arrival::new(
+        DeliveryKey::new(&"k".repeat(128)).expect("valid key"),
+        EventKind::new("event").expect("valid kind"),
+        Vec::new(),
+        vec![42; 960],
+    );
+    handle.append(&name, &event).expect("append valid delivery");
+    let limited = IntakeSpool::open(&dir).expect("open");
+    limited
+        .lock()
+        .as_ref()
+        .expect("live connection")
+        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1024)
+        .expect("lower read limit");
+    let normal = handle.read(&name, Position::START, 1).expect("normal read");
+    assert_eq!(normal.arrivals(), [event]);
+    let error = limited
+        .read(&name, Position::START, 1)
+        .expect_err("key and payload together exceed 1024 bytes");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    assert_eq!(error.detail(), "read the deliveries failed with code 18");
+    assert!(limited.lock().is_none());
     case.remove();
 }
 
@@ -1770,8 +1860,6 @@ fn open_refuses_a_mode_bit_that_the_directory_and_the_file_both_carry() {
     case.remove();
 }
 
-/// `open` marks the file fresh only where neither the log nor its index stood before it connected. Each row
-/// holds one of the two before the open, so the refusal keeps the close checkpoint off and the name stays.
 #[test]
 fn a_refused_open_removes_no_log_or_index_that_stood_before_it() {
     let mut case = case("refusal-one-sidecar");
@@ -1793,56 +1881,133 @@ fn a_refused_open_removes_no_log_or_index_that_stood_before_it() {
             OpenError::ApplicationId { found: 7 },
             "{suffix}: the foreign file is refused"
         );
-        assert!(
-            stands(suffix),
-            "{suffix}: the file that stood before the open stands after the refusal"
-        );
+        for side in ["-wal", "-shm"] {
+            assert_eq!(stands(side), side == suffix, "{suffix}: unexpected {side}");
+            if side == suffix {
+                assert!(
+                    std::fs::read(super::sidecar(&path, side))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
     }
     case.remove();
 }
 
-/// The layout's rule for a source row is `1 <= acked <= last`; a row at 1 and 1 stands at its low edge.
 #[test]
-fn a_source_row_at_the_low_edge_of_the_layouts_rule_is_served_by_every_call() {
-    let mut case = case("position-edge");
+fn forbidden_directory_mode_precedes_child_lookup() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("unsearchable");
+    let dir = unlaid(&mut case);
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o640)).unwrap();
+    let refused = IntakeSpool::open(&dir).unwrap_err();
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
+    assert_eq!(refused, OpenError::ModeBits);
+    case.remove();
+}
+
+#[test]
+fn header_refusal_precedes_schema_settings_or_writing_statements() {
+    let mut case = case("header-order");
+    let (dir, handle) = spool(&mut case);
+    drop(handle);
+    for (sql, reason) in [
+        (
+            "PRAGMA user_version=2",
+            OpenError::Layout { found: 2, known: 1 },
+        ),
+        (
+            "PRAGMA application_id=17",
+            OpenError::ApplicationId { found: 17 },
+        ),
+    ] {
+        other(&dir, Duration::ZERO).execute_batch(sql).unwrap();
+        let mut connection = connect(&dir.join(FILE_NAME)).unwrap();
+        connection
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 128)
+            .unwrap();
+        let denied = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&denied);
+        connection
+            .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Pragma {
+                    pragma_name: "application_id" | "user_version",
+                    pragma_value: None,
+                }
+                | AuthAction::Transaction { .. } => Authorization::Allow,
+                _ => {
+                    seen.store(true, Ordering::Relaxed);
+                    Authorization::Deny
+                }
+            }))
+            .unwrap();
+        assert_eq!(IntakeSpool::adopt(connection, None).unwrap_err(), reason);
+        assert!(!denied.load(Ordering::Relaxed));
+    }
+    case.remove();
+}
+
+#[test]
+fn validation_only_authorizes_header_and_base_reads() {
+    let mut case = case("validation-reads");
+    let (dir, handle) = spool(&mut case);
+    drop(handle);
+    for sql in [None, Some("UPDATE base SET position=1")] {
+        let mut connection = other(&dir, Duration::ZERO);
+        if let Some(sql) = sql {
+            connection.execute_batch(sql).unwrap();
+        }
+        let base_seen = Arc::new(AtomicBool::new(false));
+        let read_base = Arc::clone(&base_seen);
+        connection
+            .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Pragma {
+                    pragma_name: "application_id" | "user_version",
+                    pragma_value: None,
+                }
+                | AuthAction::Select
+                | AuthAction::Transaction { .. } => Authorization::Allow,
+                AuthAction::Read {
+                    table_name: "base",
+                    column_name: "id" | "position",
+                } => {
+                    read_base.store(true, Ordering::Relaxed);
+                    Authorization::Allow
+                }
+                _ => Authorization::Deny,
+            }))
+            .unwrap();
+        let expected = if sql.is_some() {
+            Err(OpenError::Failed {
+                step: super::CHECK,
+                code: 0,
+            })
+        } else {
+            Ok(BASE as i64)
+        };
+        assert_eq!(super::check(&connection), expected);
+        assert!(base_seen.load(Ordering::Relaxed));
+    }
+    case.remove();
+}
+
+#[test]
+fn damage_takes_precedence_over_position_exhaustion() {
+    let mut case = case("position-damaged-full");
     let (dir, created) = spool(&mut case);
     let name = source("edge");
-    other(&dir, Duration::from_secs(5))
-        .execute(
-            "INSERT INTO source (name, last, acked) VALUES (?1, 1, 1)",
-            [name.as_str().as_bytes()],
-        )
-        .expect("store a source's positions");
-    assert_eq!(
-        (created.last(&name), created.acked(&name)),
-        (Ok(at(1)), Ok(at(1))),
-        "the row's positions are answered"
-    );
-    let batch = created.read(&name, Position::START, 4).expect("read");
-    assert_eq!(
-        (batch.arrivals(), batch.position()),
-        ([].as_slice(), at(1)),
-        "a read finds no delivery after position 1"
-    );
-    assert_eq!(created.ack(&name, at(1)), Ok(()), "a repeated ack is old");
-    assert_eq!(
-        created.append(&name, &arrival("a")),
-        Ok(at(2)),
-        "an append takes the position after the row's last"
-    );
-    let batch = created.read(&name, Position::START, 4).expect("read");
-    assert_eq!(
-        (batch.arrivals(), batch.position()),
-        ([arrival("a")].as_slice(), at(2)),
-        "the delivery reads back"
-    );
-    assert_eq!(
-        created.ack(&name, at(2)),
-        Ok(()),
-        "the delivery is released"
-    );
-    assert_eq!(created.acked(&name), Ok(at(2)), "the ack stands");
-    drop(created);
+    let edit = other(&dir, Duration::ZERO);
+    edit.execute(
+        "INSERT INTO source (name, last, acked) VALUES (?1, ?2, 1)",
+        params![name.as_str().as_bytes(), i64::MAX],
+    )
+    .expect("store a source's positions");
+    let error = created.append(&name, &arrival("a")).expect_err("damage");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    assert_eq!(error.detail(), "the source's stored deliveries are damaged");
+    assert!(created.lock().is_none());
+    drop((edit, created));
     case.remove();
 }
 
