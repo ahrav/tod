@@ -476,6 +476,10 @@ mod acceptance {
             );
 
             let sent = holder.destination.calls().len();
+            let dispatched = Ok(OperationState::Dispatched);
+            assert_eq!(holder.kernel.reconcile(first), dispatched);
+            assert_eq!(holder.destination.calls()[sent..], lookups(&[first]));
+            let sent = sent + 1;
             assert_eq!(holder.kernel.dispatch(&lease, first), CONFIRMED);
             let again = [("lookup", first, vec![]), ("deliver", first, first_payload)];
             assert_eq!(
