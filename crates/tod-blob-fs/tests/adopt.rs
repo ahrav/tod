@@ -7,8 +7,8 @@ mod scratch;
 mod adopt {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
 
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     use rusqlite::{Connection, OpenFlags, params};
@@ -47,6 +47,23 @@ mod adopt {
 
     fn open(root: &Path) -> FsBlobStore {
         FsBlobStore::open(root).expect("open the store")
+    }
+
+    /// `witness` gives a marker for a hook of the connection to own, and a weak reference to it. The hook holds
+    /// the marker's only strong reference, so the weak reference reads none once the engine dropped the hook,
+    /// which it does when the connection closes.
+    fn witness() -> (Arc<()>, Weak<()>) {
+        let marker = Arc::new(());
+        let weak = Arc::downgrade(&marker);
+        (marker, weak)
+    }
+
+    /// `closed` asserts that the connection whose hook owns the marker behind `weak` closed.
+    fn closed(weak: &Weak<()>, what: &str) {
+        assert!(
+            weak.upgrade().is_none(),
+            "{what}: the refusal dropped the caller's connection, and its close dropped the hook"
+        );
     }
 
     fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (Scratch, PathBuf) {
@@ -474,7 +491,10 @@ mod adopt {
     /// 20,000 bytes once the connection's first read made the log, and the peer drops while the connection
     /// holds its lock, so the refused close is the file's last and finds the peer's frames. That close's
     /// checkpoint sends its size hint before its first interrupt check: a chunk rounds the file up to
-    /// 65,536 bytes and a memory map extends it to the peer's committed size.
+    /// 65,536 bytes and a memory map extends it to the peer's committed size. The progress handler owns the
+    /// only strong reference to a marker, so the marker's release right after `adopt` returns shows the
+    /// refused connection closed, and the handler keeps the log's bytes as the peer's commit left them, which
+    /// the case compares whole with the log after the close.
     #[test]
     fn a_refused_adopt_beside_a_peers_frames_keeps_the_files_length() {
         for setting in ["the chunk size", "the memory map"] {
@@ -507,17 +527,24 @@ mod adopt {
                 "{setting}: no log stands before adopt's first read"
             );
             let peer = Arc::new(AtomicBool::new(false));
+            let frames = Arc::new(Mutex::new(None));
             let (fired, at_root, at_log) = (Arc::clone(&peer), root.clone(), log.clone());
+            let kept = Arc::clone(&frames);
+            let (marker, weak) = witness();
             let payload = vec![0x5A_u8; 20_000];
             let put = payload.clone();
             connection
                 .progress_handler(
                     1,
                     Some(move || {
+                        let _owned = &marker;
                         if !fired.load(Ordering::SeqCst) && at_log.exists() {
                             fired.store(true, Ordering::SeqCst);
                             let peer = open(&at_root);
                             assert_eq!(peer.put(at, &put), Ok(ContentHash::of(&put)));
+                            drop(peer);
+                            let log = fs::read(&at_log).expect("read the log the peer left");
+                            *kept.lock().expect("an unpoisoned lock") = Some(log);
                         }
                         false
                     }),
@@ -531,6 +558,7 @@ mod adopt {
                 }),
                 "{setting}"
             );
+            closed(&weak, setting);
             assert!(peer.load(Ordering::SeqCst), "{setting}: the peer committed");
             let after = fs::read(&path).expect("read the file");
             assert_eq!(
@@ -539,8 +567,15 @@ mod adopt {
                 "{setting}: the refused close keeps the file's length"
             );
             assert!(after == before, "{setting}: the file's bytes stay");
-            let frames = fs::metadata(&log).map_or(0, |found| found.len());
-            assert!(frames > 0, "{setting}: the log keeps the peer's frames");
+            let frames = frames.lock().expect("an unpoisoned lock").take();
+            assert!(
+                frames.as_ref().is_some_and(|log| !log.is_empty()),
+                "{setting}: the peer's commit left frames in the log"
+            );
+            assert!(
+                frames == Some(fs::read(&log).expect("read the log")),
+                "{setting}: the log keeps the peer's frames byte for byte"
+            );
             assert_eq!(
                 store.get(at, &ContentHash::of(&payload)),
                 Ok(Some(payload.clone())),
@@ -563,7 +598,12 @@ mod adopt {
     /// file's last and finds the peer's frames past the file's length. The compartment's file runs in
     /// rollback mode, so committed write-ahead frames reside only in the attached file's log. `adopt` refuses
     /// the attachment directly after the transaction check and keeps the close checkpoint held; a close
-    /// checkpoint would round the attached file up to 65,536 bytes through its chunk size.
+    /// checkpoint would round the attached file up to 65,536 bytes through its chunk size. A progress handler
+    /// owns the only strong reference to a marker, and the marker's release right after `adopt` returns shows
+    /// the refused connection closed before the case reads the files. Two more connections pin the check's
+    /// place, each shown closed the same way: one on a foreign file with a database attached is refused for
+    /// the attachment ahead of the file check, and one with a database attached inside a transaction is
+    /// refused by the transaction check ahead of it.
     #[test]
     fn a_refused_attachment_keeps_the_attached_files_length_and_log() {
         let at = compartment(11);
@@ -585,7 +625,7 @@ mod adopt {
         made.execute_batch("CREATE TABLE item (data BLOB NOT NULL)")
             .expect("make the attached table");
         made.close().expect("close the attached file");
-        let connection = engine_open(&path);
+        let mut connection = engine_open(&path);
         connection
             .execute(
                 "ATTACH DATABASE ?1 AS other",
@@ -617,6 +657,10 @@ mod adopt {
             "the peer's frames grow the file past its length: {}",
             before.len()
         );
+        let (marker, weak) = witness();
+        connection
+            .progress_handler(1, Some(move || Arc::strong_count(&marker) == 0))
+            .expect("install the progress handler");
         let store = open(&root);
         assert_eq!(
             store.adopt(at, connection),
@@ -624,6 +668,7 @@ mod adopt {
                 check: "check for attached databases"
             })
         );
+        closed(&weak, "the refused attachment");
         let after = file();
         assert_eq!(
             after.len(),
@@ -635,6 +680,37 @@ mod adopt {
             log() == frames,
             "the attached file's log keeps the peer's frames"
         );
+        let foreign = dir.made_database(dir.join("foreign.db"));
+        Connection::open(&foreign)
+            .and_then(|made| made.execute_batch("CREATE TABLE item (data BLOB)"))
+            .expect("make the foreign file");
+        for (what, main, begin, refused) in [
+            (
+                "a foreign file",
+                &foreign,
+                false,
+                OpenError::Unsupported {
+                    check: "check for attached databases",
+                },
+            ),
+            ("a transaction", &path, true, OpenError::InTransaction),
+        ] {
+            let mut connection = engine_open(main);
+            connection
+                .execute_batch("ATTACH DATABASE ':memory:' AS extra")
+                .expect("attach a database");
+            if begin {
+                connection
+                    .execute_batch("BEGIN")
+                    .expect("begin a transaction");
+            }
+            let (marker, weak) = witness();
+            connection
+                .progress_handler(1, Some(move || Arc::strong_count(&marker) == 0))
+                .expect("install the progress handler");
+            assert_eq!(store.adopt(at, connection), Err(refused), "{what}");
+            closed(&weak, what);
+        }
         drop(store);
         dir.finish();
     }
