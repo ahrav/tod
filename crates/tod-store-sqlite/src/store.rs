@@ -51,7 +51,8 @@ const BY_CORRELATION: &str = "SELECT key, version, body FROM main.record INDEXED
 const OPEN_WAITS: &str = "SELECT key, version, body FROM main.record INDEXED BY record_open_wait_task \
     WHERE open_wait_task = ?1 AND kind = ?2 AND key > ?3 ORDER BY key LIMIT ?4";
 /// The named parameters of the twelve entry columns in `IndexEntry`'s order; each column is the name past the
-/// colon, and its index is `record_` and the column.
+/// colon, and its index is `record_` and the column. A put binds each of them, null where the record holds no
+/// entry of that column.
 const ENTRY_PARAMS: [&str; 12] = [
     ":delivery",
     ":pending_source",
@@ -71,28 +72,40 @@ const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
 
 /// The thirteen index columns of a row, each set or null: the twelve entry columns in `ENTRY_PARAMS` order and
 /// `pending_since`.
-#[derive(Default)]
 struct Columns {
     entries: [Option<Vec<u8>>; 12],
     pending_since: Option<i64>,
 }
 
-/// The position of `entry`'s column in `ENTRY_PARAMS` and the value it stores. A time column holds the 8
-/// big-endian bytes of its milliseconds, so byte order is time order.
-fn column(entry: &IndexEntry) -> (usize, Vec<u8>) {
+/// The named parameter of `entry`'s column and the value it stores. A time column holds the 8 big-endian bytes
+/// of its milliseconds, so byte order is time order.
+fn column(entry: &IndexEntry) -> (&'static str, Vec<u8>) {
     match entry {
-        IndexEntry::Delivery(delivery) => (0, delivery.to_bytes()),
-        IndexEntry::PendingSource(source) => (1, source.as_str().as_bytes().to_vec()),
-        IndexEntry::PendingCorrelation(id) => (2, id.to_bytes().into()),
-        IndexEntry::OpenWaitTask(task) => (3, task.to_bytes().into()),
-        IndexEntry::OperationTask(task) => (4, task.to_bytes().into()),
-        IndexEntry::OwnerLinkTo(subject) => (5, subject.to_bytes().into()),
-        IndexEntry::ResultOf(subject) => (6, subject.to_bytes().into()),
-        IndexEntry::ChildOf(task) => (7, task.to_bytes().into()),
-        IndexEntry::PendingEventTask(task) => (8, task.to_bytes().into()),
-        IndexEntry::WaitTask(task) => (9, task.to_bytes().into()),
-        IndexEntry::ClaimableFrom(at) => (10, time(*at)),
-        IndexEntry::OpenWaitDeadline(at) => (11, time(*at)),
+        IndexEntry::Delivery(delivery) => (":delivery", delivery.to_bytes()),
+        IndexEntry::PendingSource(source) => {
+            (":pending_source", source.as_str().as_bytes().to_vec())
+        }
+        IndexEntry::PendingCorrelation(id) => (":pending_correlation", id.to_bytes().into()),
+        IndexEntry::OpenWaitTask(task) => (":open_wait_task", task.to_bytes().into()),
+        IndexEntry::OperationTask(task) => (":operation_task", task.to_bytes().into()),
+        IndexEntry::OwnerLinkTo(subject) => (":owner_link_to", subject.to_bytes().into()),
+        IndexEntry::ResultOf(subject) => (":result_of", subject.to_bytes().into()),
+        IndexEntry::ChildOf(task) => (":child_of", task.to_bytes().into()),
+        IndexEntry::PendingEventTask(task) => (":pending_event_task", task.to_bytes().into()),
+        IndexEntry::WaitTask(task) => (":wait_task", task.to_bytes().into()),
+        IndexEntry::ClaimableFrom(at) => (DUE_CLAIMABLE, time(*at)),
+        IndexEntry::OpenWaitDeadline(at) => (DUE_DEADLINE, time(*at)),
+    }
+}
+
+const DUE_CLAIMABLE: &str = ":claimable_from";
+const DUE_DEADLINE: &str = ":open_wait_deadline";
+
+/// The named parameter of `index`'s time column.
+const fn due_column(index: DueIndex) -> &'static str {
+    match index {
+        DueIndex::ClaimableFrom => DUE_CLAIMABLE,
+        DueIndex::OpenWaitDeadline => DUE_DEADLINE,
     }
 }
 
@@ -100,17 +113,20 @@ fn time(at: Timestamp) -> Vec<u8> {
     at.as_millis().to_be_bytes().to_vec()
 }
 
-/// The entry of `index` at `at`.
-const fn due_entry(index: DueIndex, at: Timestamp) -> IndexEntry {
-    match index {
-        DueIndex::ClaimableFrom => IndexEntry::ClaimableFrom(at),
-        DueIndex::OpenWaitDeadline => IndexEntry::OpenWaitDeadline(at),
+/// The time a cell of a time column holds: 8 big-endian bytes of milliseconds.
+fn due_time(cell: rusqlite::Result<ValueRef<'_>>) -> Option<Timestamp> {
+    match cell {
+        Ok(ValueRef::Blob(bytes)) => {
+            let millis = <[u8; 8]>::try_from(bytes).ok()?;
+            Some(Timestamp::from_millis(u64::from_be_bytes(millis)))
+        }
+        _ => None,
     }
 }
 
-/// The column name of `ENTRY_PARAMS[at]`.
-fn column_name(at: usize) -> &'static str {
-    &ENTRY_PARAMS[at][1..]
+/// The column a named parameter binds: the name past its colon.
+fn column_name(param: &'static str) -> &'static str {
+    param.trim_start_matches(':')
 }
 
 /// `commit` prepares each `Encoded` before `BEGIN IMMEDIATE`.
@@ -127,14 +143,22 @@ impl Encoded {
     fn of(put: &Put) -> Result<Self, CommitError> {
         let record = put.record();
         let body = encode(record).map_err(|_| CommitError::Invalid)?;
-        let mut columns = Columns::default();
+        let mut pending_since = None;
+        let mut held = Vec::new();
         for entry in index_entries(record) {
             if let (IndexEntry::PendingSource(_), Record::Event(event)) = (&entry, record) {
-                columns.pending_since = Some(event.created_at.as_millis().cast_signed());
+                pending_since = Some(event.created_at.as_millis().cast_signed());
             }
-            let (at, value) = column(&entry);
-            columns.entries[at] = Some(value);
+            held.push(column(&entry));
         }
+        let entries = ENTRY_PARAMS.map(|param| {
+            let at = held.iter().position(|(name, _)| *name == param)?;
+            Some(held.swap_remove(at).1)
+        });
+        let columns = Columns {
+            entries,
+            pending_since,
+        };
         let key = put.key();
         Ok(Self {
             bytes: key.to_bytes(),
@@ -395,14 +419,8 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versio
         Wanted::Any => true,
         Wanted::Entry(entry) => index_entries(&record).contains(entry),
         Wanted::Due(index) => {
-            let Ok(ValueRef::Blob(cell)) = row.get_ref(3) else {
-                return Err(Bad::Damaged);
-            };
-            let Ok(at) = <[u8; 8]>::try_from(cell) else {
-                return Err(Bad::Damaged);
-            };
-            let entry = due_entry(index, Timestamp::from_millis(u64::from_be_bytes(at)));
-            index_entries(&record).contains(&entry)
+            let at = due_time(row.get_ref(3)).ok_or(Bad::Damaged)?;
+            index.time_of(&record) == Some(at)
         }
     };
     match (Key::from_bytes(kind, key), version) {
@@ -632,8 +650,8 @@ impl RecordStore for SqliteStore {
         page: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         let kind = entry.kind();
-        let (at, value) = column(entry);
-        let name = column_name(at);
+        let (param, value) = column(entry);
+        let name = column_name(param);
         let sql = format!(
             "SELECT key, version, body FROM main.record INDEXED BY record_{name} WHERE {name} = ?1 \
              AND kind = ?2 AND ?3 <= ?2 AND key > ?4 ORDER BY key LIMIT ?5"
@@ -660,8 +678,7 @@ impl RecordStore for SqliteStore {
         page: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         let kind = index.kind();
-        let (at, _) = column(&due_entry(index, through));
-        let name = column_name(at);
+        let name = column_name(due_column(index));
         let sql = format!(
             "SELECT key, version, body, {name} FROM main.record INDEXED BY record_{name} \
              WHERE kind = ?1 AND {name} <= ?2 AND ({name}, key) > (?3, ?4) ORDER BY {name}, key LIMIT ?5"
@@ -672,7 +689,11 @@ impl RecordStore for SqliteStore {
             Some((at, key)) if key.kind() < kind => (time(*at), Vec::new()),
             Some((at, _)) => match at.as_millis().checked_add(1) {
                 Some(next) => (time(Timestamp::from_millis(next)), Vec::new()),
-                None => return Ok(Vec::new()),
+                None => {
+                    // The handle's checks run as for every other read before the empty page returns.
+                    self.settled().idle()?;
+                    return Ok(Vec::new());
+                }
             },
         };
         let bound = params![kind.code(), time(through), from, key, limit(page)];
