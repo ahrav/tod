@@ -9,7 +9,7 @@
 //! Destination text identifies each required effect. Each held write after the first at the same destination
 //! counts as a duplicate.
 //!
-//! The modes come from the LIMBO paper (https://arxiv.org/abs/2609.29095). The `docs/DECISIONS.md` entry
+//! The modes come from the LIMBO paper (<https://arxiv.org/abs/2609.29095>). The `docs/DECISIONS.md` entry
 //! "LIMBO runs twelve fault modes over one keyed destination (decision 17)" separates the paper's fault model
 //! from the harness's choices.
 
@@ -155,7 +155,7 @@ enum Fault {
 }
 
 /// The 181-point grid approximates a log-uniform delay over `TAIL_MS`. The ideal ratio between neighbouring
-/// points is (7,200,000 / 40,000)^(1/180) = 180^(1/180), about 1.029273. Point `i + 1` is
+/// points is (7,200,000 / 40,000)^(1/180) = 180^(1/180), about 1.029270. Point `i + 1` is
 /// `point_i * 102_927 / 100_000`, rounded down to a whole millisecond, and the last point is 7,196,962 ms.
 fn tail_delay(draw: u64) -> u64 {
     let steps = draw % 181;
@@ -574,6 +574,9 @@ pub fn run(seed: u64) -> Run {
 
 /// The run's score: the benchmark's name keys the seed, the count of episodes and, for each mode, the required
 /// count and each arm's duplicates, completions and sends.
+/// # Panics
+///
+/// `score` panics if a mode appears more than once in `run.modes`.
 #[must_use]
 pub fn score(run: &Run) -> Score {
     let mut modes = Score::new();
@@ -663,24 +666,24 @@ mod tests {
     #[test]
     fn an_arm_counts_its_duplicates_and_completions() {
         let destination = InMemoryDestination::new();
-        for draw in [2, 3, 4] {
+        for draw in [2, 3, 4, 5] {
             destination.deliver(&operation(draw), b"row").unwrap();
         }
         let held = destination.writes(&to());
         let arm = Arm {
             writes: vec![
                 held.clone(),
-                held[..2].to_vec(),
+                held[..3].to_vec(),
                 held[..1].to_vec(),
                 Vec::new(),
             ],
-            completed: vec![true, false, true, false],
+            completed: vec![true, true, true, false],
             operations: Vec::new(),
-            sends: 3,
+            sends: 4,
             faults: 0,
         };
-        assert_eq!(arm.duplicates(), 3);
-        assert_eq!(arm.completions(), 2);
+        assert_eq!(arm.duplicates(), 5);
+        assert_eq!(arm.completions(), 3);
     }
 
     #[test]

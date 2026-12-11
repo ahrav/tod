@@ -197,6 +197,18 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "a score key is lowercase ASCII letters, digits and underscores")]
+    fn an_empty_key_is_refused() {
+        let _ = Score::new().count("", 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "a score key is lowercase ASCII letters, digits and underscores")]
+    fn an_uppercase_key_is_refused() {
+        let _ = Score::new().count("Sends", 1);
+    }
+
+    #[test]
     #[should_panic(expected = "a score object holds each key once")]
     fn a_key_one_object_holds_twice_is_refused() {
         let _ = Score::new().count("sends", 1).flag("sends", true);

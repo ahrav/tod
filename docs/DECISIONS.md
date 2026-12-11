@@ -2168,7 +2168,7 @@ writes alone.
   `partial_timeout`, and supplies the other seven modes itself. It faults sends alone, answers every lookup, and
   reads no clock: the harness passes it the store's time, and a request in flight lands once that time reaches
   its landing time. The tail delay is a point of a grid of 181 points, so the draw needs no floating point: the
-  ideal ratio of neighbouring points is 180^(1/180), about 1.029273, and point `i + 1` is
+  ideal ratio of neighbouring points is 180^(1/180), about 1.029270, and point `i + 1` is
   `point_i * 102_927 / 100_000` rounded down to a whole millisecond, from 40,000 ms to a last point of
   7,196,962 ms. The wrapper aims a one-shot fault at the first send of each required row, keeps `outage`
   aimed at every send, and aims none in the control.
@@ -2187,7 +2187,7 @@ writes alone.
 - A required effect is named by its destination text, and a duplicate is a held write beyond the first at one
   destination. The destination keeps one write for an operation id whatever a caller sends, so a count by
   operation id would read zero for any kernel. A completion is a required effect whose operation is stored
-  `Confirmed`, or for the baseline one whose attempt returned a receipt. `sends` counts the arm's calls into the
+  `Confirmed`, or for the baseline one whose attempt returned a receipt. `sends` counts the arm's `deliver` calls into the
   wrapper.
 - Under these two fixed policies the late modes score as `timeout_post` does: the 30-second lease ends before
   the 40-second shortest delay, the successor's lookup finds nothing, and the end of the episode lands every

@@ -196,19 +196,6 @@ mod bench {
                     }
                 }
             }
-            for (arm, _) in ARMS {
-                let counts = &limbo["modes"]["none"][arm];
-                assert_eq!(
-                    counts["completions"].as_u64(),
-                    Some(EPISODES),
-                    "the line's control {arm} completions at TOD_SEED={seed}"
-                );
-                assert_eq!(
-                    counts["sends"].as_u64(),
-                    Some(EPISODES),
-                    "the line's control {arm} sends at TOD_SEED={seed}"
-                );
-            }
             assert_control(run);
         }
 
