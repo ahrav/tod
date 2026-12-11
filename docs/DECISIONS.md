@@ -1500,6 +1500,182 @@ specification, and none asks more of a kernel than decision 8 does.
   step's destination holds exactly the sends of that step's own dispatch, so a verb that delivers another step's
   operation early fails at the verb that sent it.
 
+### How the cases of I3, I4 and I5 build their fixtures
+
+The ten cases of part two reuse part one's helpers and add builders for scope chains, facts, notes and delegated
+tasks; each record a builder makes is one store commit through the setup handle. Each choice below reads a rule of
+decision 8 or a fixture condition of the ticket, so none asks more of a kernel than the specification does.
+
+- **I3.** "Readable before registration" means two reads: the observer reads the completion `Pending` and
+  unbound, and the task's own `read` of it is admitted. Every `bind` of a correlated completion starts no task:
+  before registration it returns none and leaves every task as it was, and a completion of another correlation id
+  binds to nothing while a wait is open; after registration the matching completion binds to the wait's task and
+  stays `Pending` until its settlement. In the "before" variants two completions of other correlation ids stand
+  beside the matching one, with the host's clock moved a millisecond between the three intakes, and in the
+  "after" variant one stands before the registration; each registration leaves them as they were. On a drawn half
+  of the seeds a "before" registration is a `commit_step` that carries the wait and ends `Continue`, since a park
+  needs an open wait, and the task stays `Running`; the "after" variant registers through `register_wait` on
+  every seed, and on a drawn half of the seeds a `Continue` step then opens a second wait on a fresh correlation
+  id while the other completion is pending: the new wait reads `Open`, the task stays `Running` and the other
+  completion keeps its record and store version across the step. Every check of a wait also compares its deadline with the one the fixture requested. OQ2 leaves
+  open what happens to a completion that a racing registration left pending, and in which status a completion
+  ends that settles no wait; no case asserts either. In the "settled before registration" variant the
+  completion's `settle_wait` returns `NotRegistered` and settles no wait, the case reads it `Pending` before
+  registration as decision 11's row requires, and the completion settles the wait at registration, where the case
+  asserts `Handled`. `first_settlement_wins` holds its six orders in one table with the state the first settlement
+  stores, puts the store's clock exactly at the deadline or past it, and compares the wait's record and store
+  version after each later attempt; its task parks on the open wait first, so a first completion or timeout also
+  wakes it to `Pending`, and a winning completion reads `Handled` right after its settlement, before any later
+  attempt. Decision 8 makes a matching registration and a settlement each one commit, so the matching
+  registration of the "before" variants, the settlement of the "after" variant, whose task is `Running`, and a
+  first completion or timeout of `first_settlement_wins`, whose task is `Waiting`, use the shared kill sweep.
+  Its clean run counts the worker's commits; each cut replays the same schedule on fresh ports. An interrupted
+  call must preserve the observer's pre-call records and their versions. A successor recovers from the stored
+  records, so a partial commit cannot disappear behind a successful retry. A losing settlement after cancellation
+  must also leave the task cancelled. A cancel commits the task before its waits, so no cut sweep judges it.
+  A second running task holds an open wait whose correlation id can sort before or after the settled wait's.
+  Its task and wait keep their records and store versions across every attempt. In `takeover_settles_same_wait_once` the successor finds the wait by a scan of its own store
+  handle, which must match the observer's, reads it through its own kernel and settles it. Where it claims first,
+  the open wait's record and store version hold across the claim and across a `register_wait` that returns
+  `Open`; where it settles first, the settled wait's record and store version hold across the claim. It then
+  settles again with the same completion and registers again through `register_wait`, with the requested deadline
+  or a later one, and each of those calls leaves every record and store version as it was. On a drawn half of the
+  seeds it also registers again through a `Continue` step, which leaves every record but the task's as it was.
+- **I4.** The fixture's root scope is granted the case's full authority by a commit that raises its goal version.
+  A delegated scope stands in the fixture's compartment. The revoked fact and the control fact each stand in a
+  compartment bounded by a root scope of its own; every other cited record stands in the fixture's compartment.
+  Every narrowed authority is built from `Authority::empty()`. The direct case's actor sits three delegations
+  below the root, and its three bystanders stand in scopes under levels 0 to 2, beside the next level down; a
+  table in the file gives which of them reads after each level's narrowing. In the delegated case every task of
+  the chain reads the fact, and every task at or below the narrowed scope is denied. Two ancestors then hold
+  overlapping read sets: the leaf reads their shared compartment and is denied each compartment granted by
+  just one of them. Each note in a chain has one to four citations. The next note, where present, occupies one
+  of those slots. When another slot is available, some schedules also cite a side note containing a claim in
+  the reader's compartment. After revocation, the first read targets the outermost note, before a direct read
+  can reveal the fact's denial. The note that cites the fact and every note above it are denied; the notes
+  below it and the control chain of the same shape remain readable. A nested chain of three notes, with its own
+  control chain, stands on every seed: its middle note cites a readable side note and the last note, which cites
+  the fact, and a draw places the side note before or after the last note among the citations and mints it
+  before or after the last note, so it sorts before or after it by key. After revocation all three notes of the
+  nested chain are denied. A denied publish leaves the operation's record and
+  its store version as they were, since decision 8 checks the publish set before the dispatch mark. Where the
+  actor's own scope is narrowed, the second task is the actor's delegator in the parent scope, which serves the
+  same finding in the same compartment; its request moves the intended operation to its own task, scope and bytes
+  and sends nothing, and its dispatch delivers those bytes.
+- **I5.** An `intake_health` answer is judged by its six fields and the whole stored failure beside its time, and
+  the call applies no commit on the polling handle and leaves the observer's snapshot as it was. The burst's first
+  intake call takes at most half of the bundles, so at least two calls store events at two store times; a wave
+  ends only at its last push. Each call's stored and duplicate counts must account for the push prefix it
+  consumed, so a later empty poll cannot make up an earlier duplicate count. Around every successful intake call
+  of the three cases, and of the completions of I3, the observer's event rows show each earlier event at its
+  store version and one new event for each key the consumed deliveries hold for the first time, from the source,
+  at the store's time, under exactly the ids the call returned; a failed read leaves every event row as it was.
+  Each distinct bundle has an
+  event from the registered source, with the pushed bytes in the blob store and the store time of its intake
+  call. The worker handles all but the last event and the host reads `Busy` with one pending. Binding that
+  event preserves its pending count and oldest time until the handling step. The quiet case registers a
+  second source with one pending event of its own. It reads the fixture's source at the staleness bound
+  from the cursor's creation and one millisecond past it, then resumes good checks. A failed empty read
+  shows `Unreadable` with zero pending; a successful empty read clears the failure. In the unreadable case
+  the second source holds the oldest pending event. The fixture's source takes in a first batch on a good
+  check. Each failed read leaves the stored events and their versions as
+  they were, and the good read keeps them and adds the held-back ones. With a failure stored on the second source
+  only, both sources are polled at the same store time: the peer reads `Unreadable` with its own evidence,
+  and the fixture's source reads `Busy` with no failure. The interval accounts for the peer's earlier good
+  check, so every failed read falls within its own source's staleness bound. The fixture's source then reads
+  `Stale` one millisecond past the bound from its good read, with the same backlog.
+- **Later rules.** The integrity specification (#23) adds invariant 7 and asks the sealed cases to meet three
+  conditions. A task is exposed (its decision 2) once it took in an untrusted item: an event bound to it, a
+  completion that settled its wait and that `read` served it, or a note over an event that `read` served it;
+  whether exposure passes to a child task is open (its OQ3). `dispatch` refuses a send by an exposed task that
+  `read` served a private compartment's record (its decision 2), and `read` refuses to a task of a sibling project
+  a `Claimed` claim with `untrusted_origin` true and a note whose citations reach it (its decision 4). The file
+  meets the three conditions: every claim it builds has `untrusted_origin` false; no task that reads a record of
+  another compartment dispatches to `Confirmed`; and no assertion compares a commit count, a record count or the
+  records of a kind across a `read`. How the host records what a task took in and read belongs to the gate's
+  package (its OQ3), and a `read` may commit such a record. Across reads the cases compare only named records with
+  their store versions, among them the delegated task's own scope, so a `read` that commits records no case names
+  leaves every case's result as it is.
+
+### Two rules added before the seal
+
+Two rules bind the cases of I3, I4 and I5 before the file is sealed. Each is carried by a helper of part two, so
+a case cannot make the call without the check.
+
+- **The state between two verbs.** Every case of part two that requests an effect and dispatches it later does
+  both through `requested` and `dispatched` of the I4 module. Directly after `request_effect` the operation stands
+  `Intended` with no receipt, and every destination of the fixture holds the sends and writes it held before the
+  call; for the publish case's label, the first effect of the run, that is every destination quiet. Directly
+  after an admitted `dispatch` the operation stands `Confirmed` with the receipt of its one write, its
+  destination saw exactly one more send, of the operation's id, and holds exactly one more write, under that id,
+  and every other destination holds what it held before. Directly after a denied `dispatch` the operation keeps
+  its record and its store version, and every destination holds what it held before. A kernel that sends at
+  request time and only confirms at dispatch fails at the request.
+- **Every intake call.** Every successful intake call of part two goes through `intake_once` of the I5 module:
+  the burst's waves, the drains of `intake_checked` (the I3 completions and the unreadable case's first batch),
+  the drain of `finding_task_checked`, which the I3 and I4 cases use in place of part one's `finding_task`, the
+  second source's intake, the quiet case's empty polls and the unreadable case's good read. Directly after the
+  call the position it returns equals the position the source's stored cursor holds and the position the source
+  acknowledges, and only then does `stored_new_events` judge the events it added. Every refused intake call of
+  part two goes through `intake_refused`, after which the source acknowledges the position its stored cursor
+  holds. A kernel that returns or acknowledges a position past its stored cursor fails at the call that did it.
+
+The unreadable case's second source stands in a scope and a compartment of its own, bounded by a root scope the
+fixture commits, and its one event is read stored under them, with its bytes in that compartment. The quiet
+case's second source keeps the fixture's scope and compartment, so a health answer that counts pending events by
+compartment instead of by source still fails there.
+
+### Checks put back and closed before the seal
+
+A reader that built none of the second part of the invariant file read its commits one by one for weakened
+assertions, before the file is sealed. It found one check lost between two commits and three checks that take less
+than their cases state. Four points close them. The fourth sharpens the second rule of "Two rules added before the
+seal": an intake call is now judged against the fixture's own pushes, not against the kernel's stored cursor.
+
+- **The delegated case keeps its acting task.** After the denied reads of
+  `delegated_task_resolves_current_grants` the stored leaf task still names its own scope and the task that
+  delegated it, `(own.id, Some(chain.levels[depth - 1].task))`, beside the equality of the actor's scope record
+  and its store version. A read gate that denies correctly and clears the acting task's `parent_task` fails.
+- **The publish case's label and its denied baseline.** Directly after the label's `request_effect` every
+  destination is quiet; directly after its dispatch the destination holds exactly the label's one send and its one
+  write of the label's bytes, and every other destination is quiet. The denied dispatch of the actor's comment is
+  compared with the operation row the case read at the request, `Intended` with no receipt at that store version,
+  so a read between the request and the dispatch cannot move the baseline.
+- **Every intake call is judged against the fixture's pushes.** `intake_once` takes the positions the fixture's
+  pushes of the source returned. The call consumes the next of them, one for each event it stores and each
+  duplicate it counts, and directly after it the returned position, the stored cursor and the acknowledgement
+  each stand at the position of the last consumed push, or at the stored position before the call where it
+  consumes none; `stored_new_events` judges the added events through that position. The stored position before
+  the call must end a prefix of the pushes. `intake_refused` also holds the stored position across a refused
+  call. The fixture keeps the positions its pushes returned, and the second source passes the one position its
+  push returned. A kernel that returns, stores and acknowledges one agreed position past the last push fails.
+- **The burst's last scan.** After the drain of `burst_with_service_stopped` the scan holds exactly the original
+  bundles, by delivery key and by event id, each `Handled` under the task that bound it. A late step that
+  overwrites a handled event's delivery key fails.
+
+The four read-backs of a stored authority that earlier commits removed, the two empty-fixture checks of the burst
+and the replay of each wait cut on a fresh store stay as they are: each read-back was a commit of the fixture
+whose behavior the cases assert, and the reader judged the other two sound.
+
+### The intake checks keep each cursor's registration
+
+This entry replaces the closing paragraph of "Two rules added before the seal" on where the second sources of I5
+stand, and sharpens its second rule.
+
+- **Two peers in the unreadable case.** The unreadable case registers two more sources. `nightly` stands in the
+  fixture's scope and compartment, holds the store's oldest pending event and later a failure of its own, so the
+  fixture source's readings (`Busy`, no failure, its own oldest time) fail a kernel that takes the failure or the
+  oldest pending time over the compartment. `weekly` stands in a scope and a compartment of its own, bounded by a
+  root scope the fixture commits, and its one event is read stored under them, with its bytes in that
+  compartment. The quiet case keeps its one peer in the fixture's scope and compartment. Each peer's event is keyed
+  by the peer's name.
+- **The cursor across an intake call.** `intake_once` keeps the source's stored cursor from before the call.
+  Directly after a successful call the stored cursor equals that cursor with its position at the call's endpoint,
+  its good check at the store's time and no failure, so a call that rewrites the cursor's scope, compartment,
+  staleness bound or creation time fails at that call. Each event the call adds stands in the scope and the
+  compartment of the cursor before the call. Directly after a refused call, `intake_refused` finds the stored
+  cursor equal to the cursor before it in every field but the failure.
+
 ### Operations are compared whole at every observation point
 
 This entry extends three bullets of "What the cases check beyond decision 11's rows": the kill-cut checks of
@@ -1578,6 +1754,92 @@ case, and the campaign's grader reads them that way; `cargo nextest run --worksp
 them under nextest on demand. A new gate starts in observe mode and enforces later: the reference kernel's change removes the line, and
 from then on the default run enforces the cases. The setting needs cargo-nextest 0.9.77 or later; the build host
 runs 0.9.152.
+
+### Other sources, the placed source and the failure's time
+
+This entry extends "The intake checks keep each cursor's registration" with three checks of the I5 cases and
+corrects one sort of the burst case, before the file is sealed.
+
+- **Every other source across an intake call.** Right before each intake call, `intake_once` and
+  `intake_refused` read every other source's cursor with its store version and the source's acknowledged
+  position; right after the call they require each unchanged. A call that also rewrites another source's
+  cursor, or acknowledges another source past its stored position, fails at that call. Every intake call of
+  this part of the file goes through one of the two helpers.
+- **A failure of the placed source.** The unreadable case fails one read of `weekly`, the source with a scope
+  and a compartment of its own, through `intake_refused` and within its bound, and reads its health with its
+  own evidence. The failure stands on `weekly`'s cursor under the scope and the compartment of `weekly`'s own
+  event, apart from the fixture's, so a failure commit that copies another cursor's placement onto `weekly`
+  fails.
+- **The failure's time.** The step draw of the unreadable case leaves one millisecond after the good read, and
+  `nightly` and `weekly` fail at that millisecond, strictly after the fixture source's good check. The fixture
+  source still reads `Busy` with no failure, so a health reading that takes the compartment's newest failure
+  only when it is strictly newer than the queried cursor's good check fails. Before the fixture source's good
+  read, while it still holds its last failure, an empty good read of `nightly` through `intake_once` leaves the
+  compartment a good check newer than that failure, and the fixture source still reads `Unreadable` with its own
+  failure's time, so a health reading that reports `Unreadable` only where the failure is newer than the
+  compartment's newest good check fails.
+- **The burst's last scan and the returned ids.** The two lists of the final scan are sorted by the delivery key
+  alone, through a destructuring closure, and compared whole. `stored_new_events` requires as many returned ids
+  as added events and finds each added event's id among the returned ones by equality, which holds exactly when
+  the returned ids are the added events' ids, each once. No set or sort of this part of the file orders an event
+  id, and no line reads a tuple field by `.0`.
+
+### Every source's health is compared whole at every event
+
+This entry replaces the bullet "The failure's time" of "Other sources, the placed source and the failure's time".
+Its checks stay: `nightly` and `weekly` fail strictly after the fixture source's good read, and the fixture source
+reads `Unreadable` with its own failure's time while a sibling holds a newer good check. Its schedule changes: that
+bullet put `nightly`'s empty good read at the store time of the fixture source's good read and both other sources'
+failures at one millisecond. The shared check time let a kernel that copies the compartment's newest good check
+into a failing cursor, or reports a sibling's check time, pass; and no `Stale` reading stood while a sibling held a
+newer good check. The two health cases, `i5::quiet_vs_broken_intake` and `i5::unreadable_source_is_named`, now take
+one rule in place of one more read at one time.
+
+- **A model for each source.** `Sources` keeps a `Known` entry for each source of the case: the store time of
+  its cursor's creation, of its last good check and of its last failure with the failure's kind, its staleness
+  bound, its stored position and the store time of each of its pending events. `Sources::peer`,
+  `Sources::intake` and `Sources::refused` change the entries of the source they address and of no other.
+- **Every source read whole, at every event.** Every intake call, refused read and move of the store's clock in
+  the two cases goes through `Sources::intake`, `Sources::refused` or `Sources::clock` (registration through
+  `Sources::peer`), and each ends in `Sources::every_source_reads`. That helper reads the health of every source
+  through the host's handle and a second worker's, and compares each answer whole, through `health_reads`, with
+  the answer the source's own entries give: the state, the position, the check time, the failure's time and
+  kind, the pending count and the oldest pending time. Both handles read one answer. A kernel that takes one of
+  these from another source of the compartment fails at the first event where the two sources differ in it.
+- **Every event at a store time of its own.** No two good checks or failures of different sources in one
+  compartment share a millisecond, and `Sources` asserts it at each one. The unreadable case's step draw
+  reserves five milliseconds before its first run: `nightly`'s good read one millisecond after the fixture
+  source's last failure and one step before the fixture source's good read, then the failures of `nightly` and
+  `weekly` and their good reads, one millisecond each.
+- **The state the contract leaves open is never observed.** The specification's decision 8 says: "The reference
+  kernel also counts a failed attempt as a sign of life, so a long outage reads `Unreadable`; that choice is
+  package 8's to fix, and no sealed case observes it." This file's entry "The verbs' types are plain values in
+  `tod_core::verbs`" records the same point. So no health reading is taken of a source that stands more than
+  its bound past its last good check, or past its creation before any check, while it holds a stored failure;
+  `Known::answer` asserts this before each reading, so a later change of the script cannot walk into that state
+  unseen. `nightly` and `weekly` each make a good read after their failures, at a millisecond of its own and
+  inside its bound, before the store's clock moves to the fixture source's bound.
+- **`Stale` beside a newer sibling.** With `nightly` and `weekly` recovered, the fixture source reads `Stale`
+  one millisecond past its own bound while `nightly` holds a newer good check and reads `Busy`, so a kernel that
+  judges staleness from the compartment's newest check fails.
+
+### A source's failure is compared whole with its stored cursor's
+
+This entry amends "Every source's health is compared whole at every event". Its schedule, its readings and its
+other checks stay. Two points change:
+
+- **The failure is compared whole.** `Known` keeps whether a source holds a failure and the store time of that
+  failure, and no kind. At every event, for every source and through both handles, `Sources::every_source_reads`
+  compares the failure that the health answer reports, whole, with the failure stored in that source's cursor,
+  read through the observer, and requires the stored failure's time to be the one `Known` holds, so the compared
+  failure is present where the script made one and absent where it made none. The helper compared the failure by
+  its time and its kind alone, so a kernel that reports a source's failure with another detail passed wherever
+  no explicit comparison stood; `nightly` had none. The four explicit comparisons for the fixture source and
+  `weekly` stay.
+- **No name outside decision 10's list.** The health helper took the kind through
+  `tod_core::port_error::PortErrorKind`, a name outside the closed list of names that the specification's
+  decision 10 gives this file. The import and each use of it are gone; the refused call's assertion still
+  compares the call's error with the exact refusal.
 
 ### Two integrity files stand apart from the sealed one
 
