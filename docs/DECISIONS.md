@@ -1117,6 +1117,16 @@ kernel's port calls from the log rather than from the adapter's final state. The
 clock past each good check's bound while each failure stays within its own, so a kernel that ages a source from
 its good check alone, or from a sibling's, reads stale where the cases expect unreadable.
 
+The fixture gained three parts after defects planted in a scratch copy of the kernel passed the cases. The
+scripted intake holds a source's next reads in order, so a case fails the read of a call's second chunk and
+shows the first chunk stored and acknowledged beside the stored failure. It loses a source's next
+acknowledgement, so the call answers `Unavailable` and the next empty read's acknowledgement moves the
+acknowledged position. The first worker's clock stands behind a hook that runs a second kernel handle's whole
+`intake` at the kernel's next reading of it; the kernel reads that clock to mint an id, between its read and its
+commit, so a case holds two handles on one read's deliveries with no wrapper of the record store. The planted
+defects were a later chunk's failure left unstored, an acknowledgement's error swallowed, and a cursor put under
+a version read again just before the commit.
+
 ## Kernel verbs
 
 ### Fifteen verbs on one handle, split between the run and the host

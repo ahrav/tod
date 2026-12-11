@@ -600,6 +600,13 @@ mod tests {
         assert_eq!(decode(&long_then_cut), Err(BundleError::TooLong));
         let long_and_not_utf8 = [&[0x01, 0x81, 0x02][..], &[0xff; 257][..]].concat();
         assert_eq!(decode(&long_and_not_utf8), Err(BundleError::TooLong));
+        // The invariant's length is bounded before its bytes as the build's is: 257 over cut bytes and over
+        // bytes outside UTF-8.
+        let long_invariant = [&FIRST[..4], &[0x81, 0x02][..]].concat();
+        let invariant_then_cut = [&long_invariant[..], &[0x69; 8][..]].concat();
+        assert_eq!(decode(&invariant_then_cut), Err(BundleError::TooLong));
+        let invariant_not_utf8 = [&long_invariant[..], &[0xff; 257][..]].concat();
+        assert_eq!(decode(&invariant_not_utf8), Err(BundleError::TooLong));
         let many_then_cut = [&FIRST[..6], &[0x41][..]].concat();
         assert_eq!(decode(&many_then_cut), Err(BundleError::TooLong));
         let bad = bundle("", "", 1, "i", &[]);
@@ -679,5 +686,8 @@ mod tests {
         for (error, text) in texts {
             assert_eq!(error.to_string(), text);
         }
+        // The error is `Copy` and an `std::error::Error`, as the core's other error types are.
+        fn value<E: Copy + std::error::Error>(_: E) {}
+        value(BundleError::TooLong);
     }
 }
