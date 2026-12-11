@@ -9,6 +9,10 @@ use tod_core::verbs::{EffectRequest, Lease, Question};
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
+/// The store versions of its operation a send needs: the mark, the outcome, and the receipt or lookup that
+/// settles an `Unknown` outcome.
+const SEND_VERSIONS: u64 = 3;
+
 /// What `dispatch` found before any destination call.
 #[expect(
     clippy::large_enum_variant,
@@ -101,7 +105,8 @@ impl Kernel {
 
     /// The put that `request` makes over `current`, the operation its id names as stored or as planned: a new
     /// `Intended` operation, or the replaced task, scope and payload of one still `Intended`. An operation past
-    /// its dispatch mark stays as stored, and the plan is `None`.
+    /// its dispatch mark stays as stored, and the plan is `None`. A replacement whose put would leave fewer
+    /// versions than a send needs returns `OutOfRange` before the payload is stored.
     pub(crate) fn plan_effect(
         &self,
         task: &Task,
@@ -113,6 +118,11 @@ impl Kernel {
             .is_some_and(|(operation, _)| operation.state != OperationState::Intended)
         {
             return Ok(None);
+        }
+        if let Some((_, Expect::Version(version))) = &current
+            && version.checked_add(1 + SEND_VERSIONS).is_none()
+        {
+            return Err(KernelError::OutOfRange);
         }
         let payload = self
             .ports
@@ -139,10 +149,15 @@ impl Kernel {
         Ok(Some(put))
     }
 
-    /// Refuses a cancelled task before the fence is consulted. Then it checks the fence, the operation's task
-    /// and its state; it checks the publish set of the task's effective authority, and commits the fenced
-    /// mark with a guard on each scope version it read, before the destination call. The call that meets an
-    /// outcome it cannot establish stores `Unknown` and returns it.
+    /// Refuses a cancelled task before the fence is consulted. Then it checks the fence and the operation's
+    /// task. An `Unknown`, `Confirmed` or `Failed` operation answers from its state once the task's version
+    /// stands across both task reads, and writes nothing at any store version. For an `Intended` or
+    /// `Dispatched` one it checks the publish set of the task's effective authority; on `Dispatched` it then
+    /// looks the write up, and a held write's confirmation takes one store version of the operation. A send
+    /// needs three versions left (the mark, the outcome, and the receipt or lookup that settles an `Unknown`
+    /// outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits the fenced mark with a
+    /// guard on each scope version it read before the destination call. The call that meets an outcome it
+    /// cannot establish stores `Unknown` and returns it.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -174,10 +189,6 @@ impl Kernel {
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
         if operation.task != task.id {
             return Err(KernelError::WrongTask);
-        }
-        // The mark and the outcome commit each take a store version of the operation.
-        if version.checked_add(2).is_none() {
-            return Err(KernelError::OutOfRange);
         }
         let first = match operation.state {
             OperationState::Intended => true,
@@ -212,8 +223,15 @@ impl Kernel {
         if !first {
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {
+                // The confirmation takes one store version of the operation.
+                if version == u64::MAX {
+                    return Err(KernelError::OutOfRange);
+                }
                 return Ok(Plan::Done(Mark::Held(receipt)));
             }
+        }
+        if version.checked_add(SEND_VERSIONS).is_none() {
+            return Err(KernelError::OutOfRange);
         }
         let mut transaction = guarded(lease, task_version);
         for (scope, scope_version) in chain {

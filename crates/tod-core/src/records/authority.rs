@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use super::{CompartmentId, DestinationId};
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// What a scope grants: a read set of compartments and a publish set of destinations. It starts empty and
 /// grows by its builders.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
