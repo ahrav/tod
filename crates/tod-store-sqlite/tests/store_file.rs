@@ -1160,7 +1160,6 @@ fn writes(actions: &[String]) -> Vec<&String> {
         "\"journal_mode\"",
         "\"locking_mode\"",
         "\"query_only\"",
-        "\"schema_version\"",
         "\"page_size\"",
         "\"page_count\"",
         "\"count_changes\"",
