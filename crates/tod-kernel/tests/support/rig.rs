@@ -20,7 +20,7 @@ use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
 
 use super::destination::Scripted;
-use super::store::Hooked;
+use super::store::{Hooked, NoScan};
 
 pub const START: u64 = 1_000_000;
 pub const STALE_AFTER_MS: u64 = 10_000;
@@ -65,9 +65,9 @@ pub fn tracker() -> DestinationId {
 }
 
 impl Rig {
-    /// The rig with its kernel over a plain in-memory handle.
+    /// The rig with its kernel over the wrapper whose `scan` panics, so each case fails a verb that scans.
     pub fn new() -> Self {
-        Self::over(Arc::new).0
+        Self::over(NoScan::over).0
     }
 
     /// The rig with its kernel over the store `store` builds from a fresh handle of the rig's records, and that

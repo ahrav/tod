@@ -9,8 +9,8 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{
-    Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
-    TRANSACTION_BOUND, Transaction,
+    DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind,
+    RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -2905,6 +2905,205 @@ fn the_seed_reader_takes_decimal_u64_text_and_refuses_the_rest() {
     for refused in ["", "+5", "-1", "18446744073709551616", " 5", "0x5"] {
         assert_eq!(parse_seed(Some(refused)), None, "{refused:?}");
     }
+}
+
+/// A case that reads its seed fails in a fresh process whose `TOD_SEED` does not parse, and passes under a
+/// decimal value.
+#[test]
+fn a_case_fails_under_a_seed_that_does_not_parse() {
+    let case = |seed: &str| {
+        let binary = std::env::current_exe().expect("the path of this test binary");
+        std::process::Command::new(binary)
+            .args(["--exact", "no_verb_scans_a_record_kind"])
+            .env("TOD_SEED", seed)
+            .output()
+            .expect("the test binary runs")
+    };
+    let refused = case("sixty-three");
+    assert!(!refused.status.success(), "the case fails under a text");
+    let said = String::from_utf8_lossy(&refused.stdout);
+    let rule = "is not a decimal unsigned 64-bit value";
+    assert!(said.contains(rule), "the failure names the seed: {said}");
+    let replayed = case("63");
+    let said = String::from_utf8_lossy(&replayed.stdout);
+    assert!(replayed.status.success(), "the case passes at 63: {said}");
+    assert!(said.contains("1 passed"), "the case ran: {said}");
+}
+
+#[test]
+fn a_stream_follows_its_seed_and_its_label() {
+    let draws = |seed, label| {
+        let mut stream = Stream::new(seed, label);
+        [stream.draw(), stream.draw(), stream.draw()]
+    };
+    assert_eq!(draws(7, "case"), draws(7, "case"), "one seed, one stream");
+    assert_ne!(draws(7, "case"), draws(8, "case"), "another seed");
+    assert_ne!(draws(7, "case"), draws(7, "other"), "another label");
+    let mut stream = Stream::new(7, "case");
+    for _ in 0..64 {
+        assert!((3..=5).contains(&stream.between(3, 5)));
+        assert!(stream.index(4) < 4);
+    }
+}
+
+/// Each of the six indexed reads of the hooked store runs one queued hook before it reads, so the read returns
+/// the record the hook's peer put, and counts the hook; a read with no queued hook counts none.
+#[test]
+fn each_indexed_read_runs_its_queued_hook_first_and_counts_it() {
+    let rig = Rig::new();
+    let store = Hooked::over(rig.worker_store());
+    let compartment = CompartmentId::of(rig.scope);
+    let task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let event = |n: usize| {
+        let id = EventId::mint(rig.at(), rig.draw()).unwrap();
+        let key = DeliveryKey::new(&format!("hooked-{n}")).unwrap();
+        let delivery = DeliveryId::new(rig.source.clone(), key);
+        let kind = EventKind::new("build").unwrap();
+        let hash = ContentHash::of(b"payload");
+        let mut event = Event::new(id, delivery, kind, hash, rig.scope, compartment, rig.at());
+        event.correlation_id = Some(rig.correlation());
+        event
+    };
+    let wait = |deadline: u64| {
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let deadline = Timestamp::from_millis(deadline);
+        let id = rig.correlation();
+        Wait::new(
+            id,
+            task,
+            trigger,
+            deadline,
+            rule,
+            rig.scope,
+            compartment,
+            rig.at(),
+        )
+    };
+    let keys =
+        |rows: Vec<Versioned>| -> Vec<Key> { rows.iter().map(|row| row.record().key()).collect() };
+    type Read = Box<dyn Fn(&Hooked) -> Vec<Key>>;
+    let mut reads: Vec<(&str, Record, Read)> = Vec::new();
+    let by_delivery = event(0);
+    let delivery = by_delivery.delivery_id.clone();
+    reads.push((
+        "event_by_delivery",
+        Record::Event(by_delivery),
+        Box::new(move |store| {
+            keys(
+                store
+                    .event_by_delivery(&delivery)
+                    .unwrap()
+                    .into_iter()
+                    .collect(),
+            )
+        }),
+    ));
+    let correlated = event(1);
+    let correlation = correlated.correlation_id.unwrap();
+    reads.push((
+        "pending_events_by_correlation",
+        Record::Event(correlated),
+        Box::new(move |store| {
+            keys(
+                store
+                    .pending_events_by_correlation(correlation, None, PageLimit::MAX)
+                    .unwrap(),
+            )
+        }),
+    ));
+    let open = wait(START + 10);
+    reads.push((
+        "open_waits_of_task",
+        Record::Wait(open),
+        Box::new(move |store| {
+            keys(
+                store
+                    .open_waits_of_task(task, None, PageLimit::MAX)
+                    .unwrap(),
+            )
+        }),
+    ));
+    let held = wait(START + 20);
+    reads.push((
+        "records_with",
+        Record::Wait(held),
+        Box::new(move |store| {
+            let entry = IndexEntry::OpenWaitDeadline(Timestamp::from_millis(START + 20));
+            keys(store.records_with(&entry, None, PageLimit::MAX).unwrap())
+        }),
+    ));
+    let due = wait(START + 5);
+    reads.push((
+        "records_due",
+        Record::Wait(due),
+        Box::new(move |store| {
+            let through = Timestamp::from_millis(START + 5);
+            keys(
+                store
+                    .records_due(DueIndex::OpenWaitDeadline, through, None, PageLimit::MAX)
+                    .unwrap(),
+            )
+        }),
+    ));
+    for (ran, (name, record, read)) in reads.into_iter().enumerate() {
+        let key = record.key();
+        assert_eq!(
+            read(&store),
+            vec![],
+            "{name}: nothing before the hook's put"
+        );
+        assert_eq!(
+            store.ran().before_read,
+            ran,
+            "{name}: a read with no hook counts none"
+        );
+        store.before_read(peer_put(&rig, record));
+        assert_eq!(
+            read(&store),
+            vec![key],
+            "{name}: the hook's put stands before the read"
+        );
+        assert_eq!(store.ran().before_read, ran + 1, "{name}: the hook counted");
+    }
+    let summarized = event(2);
+    let pending = |store: &Hooked| store.pending_event_summary(&rig.source).unwrap().count();
+    let before = pending(&store);
+    store.before_read(peer_put(&rig, Record::Event(summarized)));
+    assert_eq!(
+        pending(&store),
+        before + 1,
+        "pending_event_summary: the hook's put is counted"
+    );
+    assert_eq!(
+        store.ran().before_read,
+        6,
+        "pending_event_summary: the hook counted"
+    );
+}
+
+/// Two handles that share a log: each handle's `calls` holds its own, and the log holds both under their labels.
+#[test]
+fn handles_that_share_a_log_keep_their_own_calls() {
+    let (rig, _, operation, _) = refusal_control();
+    let peer = rig.destination.sharing("peer", vec![]);
+    assert!(rig.destination.deliver(&operation, b"first").is_ok());
+    assert!(peer.deliver(&operation, b"second").is_ok());
+    assert!(peer.lookup(&operation).is_ok());
+    let id = operation.id;
+    assert_eq!(
+        rig.destination.calls(),
+        vec![("deliver", id, b"first".to_vec())]
+    );
+    let own = vec![("deliver", id, b"second".to_vec()), ("lookup", id, vec![])];
+    assert_eq!(peer.calls(), own);
+    let handles: Vec<&str> = rig
+        .destination
+        .log()
+        .iter()
+        .map(|call| call.handle)
+        .collect();
+    assert_eq!(handles, ["rig", "peer", "peer"], "one log for both handles");
+    assert_eq!(peer.log(), rig.destination.log());
 }
 
 /// A rig whose kernel runs over a handle the control keeps, an operation of a leased task, and a note that no
