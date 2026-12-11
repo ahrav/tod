@@ -50,12 +50,12 @@ mod bench {
 
         fn checked_run() -> &'static Run {
             let run = run();
-            assert_eq!(run.seed, tod_seed(), "one run serves one seed");
+            assert_eq!(run.seed(), tod_seed(), "one run serves one seed");
             run
         }
 
         pub(crate) fn mode<'a>(run: &'a Run, name: &str) -> &'a ModeRun {
-            let found = run.modes.iter().find(|mode| mode.mode.name() == name);
+            let found = run.modes().iter().find(|mode| mode.mode.name() == name);
             found.unwrap_or_else(|| panic!("the run holds the mode {name}"))
         }
 
@@ -107,13 +107,14 @@ mod bench {
                 let figures = [
                     ("writes", total(control, pick, writes)),
                     ("completions", total(control, pick, Arm::completions)),
-                    ("sends", total(control, pick, |arm| arm.sends)),
+                    ("sends", total(control, pick, Arm::sends)),
                 ];
                 for (figure, value) in figures {
                     assert_eq!(
-                        value, EPISODES,
+                        value,
+                        EPISODES,
                         "the control's {arm} {figure} at TOD_SEED={}",
-                        run.seed
+                        run.seed()
                     );
                 }
             }
@@ -130,7 +131,7 @@ mod bench {
             let value: serde_json::Value = serde_json::from_str(json).expect("one JSON object");
             let limbo = &value["limbo"];
             assert_eq!(limbo["seed"].as_u64(), Some(seed), "the line's seed");
-            assert_eq!(run.seed, seed, "one run serves one seed");
+            assert_eq!(run.seed(), seed, "one run serves one seed");
             assert_eq!(
                 limbo["episodes"].as_u64(),
                 Some(13 * EPISODES),
@@ -138,8 +139,8 @@ mod bench {
             );
             let keys = limbo["modes"].as_object().map(serde_json::Map::len);
             assert_eq!(keys, Some(MODES.len()), "the line's modes");
-            assert_eq!(run.modes.len(), MODES.len(), "the run's modes");
-            let order: Vec<Mode> = run.modes.iter().map(|mode| mode.mode).collect();
+            assert_eq!(run.modes().len(), MODES.len(), "the run's modes");
+            let order: Vec<Mode> = run.modes().iter().map(|mode| mode.mode).collect();
             assert_eq!(
                 order,
                 MODES.map(|(_, variant, _)| variant),
@@ -157,7 +158,7 @@ mod bench {
                     assert_eq!(episode.required.len() as u64, rows, "{name}'s rows");
                 }
             }
-            for mode in &run.modes {
+            for mode in run.modes() {
                 let name = mode.mode.name();
                 let expected_rows = if mode.mode == Mode::PartialTimeout {
                     BATCH_ROWS
@@ -174,7 +175,7 @@ mod bench {
                     let figures = [
                         ("duplicates", total(mode, pick, Arm::duplicates)),
                         ("completions", total(mode, pick, Arm::completions)),
-                        ("sends", total(mode, pick, |arm| arm.sends)),
+                        ("sends", total(mode, pick, Arm::sends)),
                     ];
                     for (figure, value) in figures {
                         assert_eq!(
@@ -216,7 +217,7 @@ mod bench {
         #[test]
         fn ledger_holds_one_write_for_each_effect() {
             let run = checked_run();
-            for mode in &run.modes {
+            for mode in run.modes() {
                 for (n, episode) in mode.episodes.iter().enumerate() {
                     for (row, held) in episode.ledger.writes.iter().enumerate() {
                         assert!(
@@ -224,7 +225,7 @@ mod bench {
                             "{} episode {n} row {row} holds {} writes of the ledger arm at TOD_SEED={}",
                             mode.mode.name(),
                             held.len(),
-                            run.seed
+                            run.seed()
                         );
                     }
                 }
@@ -272,8 +273,8 @@ mod bench {
         #[test]
         fn ledger_state_agrees_with_the_destination() {
             let run = checked_run();
-            let seed = run.seed;
-            for mode in &run.modes {
+            let seed = run.seed();
+            for mode in run.modes() {
                 let name = mode.mode.name();
                 let operation_rows = total(mode, ledger, |arm| arm.operations.len() as u64);
                 assert_eq!(
@@ -297,7 +298,7 @@ mod bench {
                     completions,
                     mode.required(),
                     "the ledger arm's completions in {name} at TOD_SEED={}",
-                    run.seed
+                    run.seed()
                 );
             }
         }

@@ -229,7 +229,6 @@ impl Faulty {
             writes: required.iter().map(|to| self.inner.writes(to)).collect(),
             completed,
             operations: Vec::new(),
-            sends: faults.deliveries.len() as u64,
             faults: required
                 .iter()
                 .map(|to| faults.aimed.get(to).map_or(0, |&(_, n)| n))
@@ -317,8 +316,6 @@ pub struct Arm {
     pub completed: Vec<bool>,
     /// The ledger arm's stored operations in key order; the baseline stores none.
     pub operations: Vec<Operation>,
-    /// The `deliver` calls the arm made into the wrapper.
-    pub sends: u64,
     /// The number of faults that fired for each required destination, in row order.
     pub faults: Vec<u64>,
     /// Store time and operation id at each call to the destination wrapper, in call order.
@@ -344,6 +341,12 @@ impl Arm {
     #[must_use]
     pub fn completions(&self) -> u64 {
         self.completed.iter().filter(|&&done| done).count() as u64
+    }
+
+    /// The `deliver` calls the arm made into the wrapper: the length of [`Arm::deliveries`].
+    #[must_use]
+    pub fn sends(&self) -> u64 {
+        self.deliveries.len() as u64
     }
 }
 
@@ -371,10 +374,42 @@ impl ModeRun {
 }
 
 /// One seed's run: each mode of [`Mode::ALL`] with its episodes.
+///
+/// Callers read the seed through [`Run::seed`] and the recorded episodes through [`Run::modes`]. An arm's send
+/// count is the length of its recorded deliveries:
+///
+/// ```no_run
+/// let run = tod_sim::limbo::run(0);
+/// let ledger = &run.modes()[0].episodes[0].ledger;
+/// assert_eq!(ledger.sends(), ledger.deliveries.len() as u64);
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut run = tod_sim::limbo::run(0);
+/// run.modes.pop();
+/// ```
+///
+/// ```compile_fail,E0615
+/// let run = tod_sim::limbo::run(0);
+/// run.modes()[0].episodes[0].ledger.sends = u64::MAX;
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
-    pub seed: u64,
-    pub modes: Vec<ModeRun>,
+    seed: u64,
+    modes: Vec<ModeRun>,
+}
+
+impl Run {
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// The modes in [`Mode::ALL`] order.
+    #[must_use]
+    pub fn modes(&self) -> &[ModeRun] {
+        &self.modes
+    }
 }
 
 /// What both arms of one episode share, drawn from the episode's own stream.
@@ -623,7 +658,7 @@ pub fn run(seed: u64) -> Run {
 /// count and each arm's duplicates, completions and sends.
 /// # Panics
 ///
-/// `score` panics if a mode appears more than once in `run.modes`.
+/// `score` panics if a mode appears more than once in `run.modes()`.
 #[must_use]
 pub fn score(run: &Run) -> Score {
     let mut modes = Score::new();
@@ -633,7 +668,7 @@ pub fn score(run: &Run) -> Score {
             Score::new()
                 .count("duplicates", sum(Arm::duplicates))
                 .count("completions", sum(Arm::completions))
-                .count("sends", sum(|arm| arm.sends))
+                .count("sends", sum(Arm::sends))
         };
         let counts = Score::new()
             .count("required", mode.required())
@@ -728,7 +763,6 @@ mod tests {
             ],
             completed: vec![true, true, true, false],
             operations: Vec::new(),
-            sends: 4,
             faults: Vec::new(),
             deliveries: Vec::new(),
             requests: Vec::new(),
@@ -934,7 +968,7 @@ mod tests {
             (
                 writes,
                 arm.completed.clone(),
-                arm.sends,
+                arm.sends(),
                 arm.faults.iter().sum::<u64>(),
             )
         };

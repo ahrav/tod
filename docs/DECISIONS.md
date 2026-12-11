@@ -2380,7 +2380,9 @@ writes alone.
   writes its JSON by hand.
 - An arm records fault counts by required destination: a repeat on one row cannot cover a missed fault on
   another. Its send history pairs store time with operation id so the baseline tests can distinguish retries
-  even when a refused or unavailable send leaves no write.
+  even when a refused or unavailable send leaves no write. `Arm::sends` is the length of that history, and a
+  `Run` holds its seed and modes in private fields that a caller reads through `Run::seed` and `Run::modes`, so
+  `score` counts the figures `run` observed and no caller's edit of them.
 - An arm's value also lists each request the arm made, the answer of each of the
   ledger arm's dispatches and the states its second session read at its takeover reconcile, and holds the
   ledger arm's task row as the episode left it. The 30-second wait, the second wording, the takeover reconcile,
