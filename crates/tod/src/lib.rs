@@ -1,6 +1,7 @@
 //! The bench targets of the six measures. Four print a budget from `BUDGETS`; `bytes_per_event` and
 //! `hot_bytes` print what `measure_line` returns for the stores that `footprint` fills with the event mix.
 //! `stores` wires the record store and the blob store under one root.
+//! If `stores::create` returns an error, retry `stores::create` in a fresh root.
 
 pub mod mix;
 

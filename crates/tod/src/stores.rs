@@ -1,4 +1,5 @@
 //! `create` and `open` return `Error::OneStore` when exactly one of `records` and `blobs` exists under `root`.
+//! If `create` returns an error, the caller retries `create` in a fresh root.
 //!
 //! Both functions resolve `root` to an absolute path once, at entry, and derive every later path from it. The commentlint: allow(JUDGE)
 //! caller provisions the root under its own trusted control and keeps the root and its ancestors in place, and commentlint: allow(JUDGE)
@@ -88,6 +89,9 @@ impl std::error::Error for Error {}
 /// `OneStore`. A blob store that fails after its directory exists and before its marker leaves both names: commentlint: allow(JUDGE)
 /// `create` then answers the record store's `PathExists` and `open` the blob store's `NoMarker`. A blob store commentlint: allow(JUDGE)
 /// that fails after its marker leaves a pair that `open` accepts. commentlint: allow(JUDGE)
+///
+/// The caller opens only a pair whose `create` returned both handles. After `create` returns an error, the
+/// caller retries `create` in a fresh root.
 pub fn create(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
     let root = &absolute(root).map_err(Error::Root)?;
     admit(root)?;
