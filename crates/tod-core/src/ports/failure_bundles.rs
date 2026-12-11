@@ -2,12 +2,100 @@
 //! locations of its artifacts.
 //!
 //! Provisional at M0: no verb calls it and `Ports` holds no field for it.
+//!
+//! A bundle's form 1 is its stored bytes: the tag 1 as a `postcard` varint, then the `postcard` encoding of the
+//! build, the seed, the invariant and the artifacts, in that order, with no framing between them. The key stays
+//! outside the bytes: it is the producer's delivery key, so one bundle under two keys is one blob.
+//! `docs/DECISIONS.md` records the form under "Ports".
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
+use serde::de::DeserializeOwned;
+
 use crate::port_error::PortError;
-use crate::records::Locator;
+use crate::ports::intake::Arrival;
+use crate::records::{DeliveryKey, EventKind, Locator, TextError};
+
+/// The event kind of every bundle's arrival, for every form version: the version tag stands in the payload.
+pub const FAILURE_BUNDLE_KIND: &str = "failure-bundle";
+
+/// The longest build text, in bytes. A working figure that no measurement backs.
+pub const MAX_BUILD_LEN: usize = 256;
+
+/// The longest invariant text, in bytes. A working figure that no measurement backs.
+pub const MAX_INVARIANT_LEN: usize = 256;
+
+/// The most artifact locations a bundle holds. A working figure that no measurement backs.
+pub const MAX_ARTIFACTS: usize = 64;
+
+/// The tag of form 1, the one form `encode` writes and `decode` reads.
+const FORM: u64 = 1;
+
+/// The failures of `FailureBundle::encode`, `FailureBundle::decode` and `FailureBundle::arrival`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleError {
+    /// `arrival` refuses the key as a `DeliveryKey`, for the reason it holds.
+    Key(TextError),
+    /// The build or the invariant is longer than its bound, or the bundle holds more than `MAX_ARTIFACTS`
+    /// artifacts.
+    TooLong,
+    /// `decode` reached the end of the bytes inside the tag or inside a field.
+    Truncated,
+    /// The tag `found` is no form version `decode` reads: 0, or 2 or more.
+    Version { found: u64 },
+    /// The build or the invariant is empty, or a field's bytes break the wire format: text outside UTF-8, a
+    /// varint longer than its type, or a locator its type refuses.
+    Malformed,
+    /// `decode` read the last field and bytes remain after it.
+    TrailingBytes,
+}
+
+impl fmt::Display for BundleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(reason) => write!(f, "the bundle's key is no delivery key: {reason}"),
+            Self::TooLong => f.write_str("a field of the bundle is longer than its bound"),
+            Self::Truncated => f.write_str("the bytes end inside the bundle"),
+            Self::Version { found } => write!(f, "the bundle's form version {found} is not 1"),
+            Self::Malformed => {
+                f.write_str("a field of the bundle is empty or breaks the wire format")
+            }
+            Self::TrailingBytes => f.write_str("bytes follow the bundle"),
+        }
+    }
+}
+
+impl std::error::Error for BundleError {}
+
+fn from_postcard(error: postcard::Error) -> BundleError {
+    match error {
+        postcard::Error::DeserializeUnexpectedEnd => BundleError::Truncated,
+        _ => BundleError::Malformed,
+    }
+}
+
+/// The value of type `T` at the start of `bytes`, and the bytes after it.
+fn take<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, &[u8]), BundleError> {
+    postcard::take_from_bytes(bytes).map_err(from_postcard)
+}
+
+/// The text at the start of `bytes`, of 1 to `max` bytes, and the bytes after it.
+fn text(bytes: &[u8], max: usize) -> Result<(String, &[u8]), BundleError> {
+    let (text, rest) = postcard::take_from_bytes::<&str>(bytes).map_err(from_postcard)?;
+    check_text(text, max)?;
+    Ok((text.to_owned(), rest))
+}
+
+fn check_text(text: &str, max: usize) -> Result<(), BundleError> {
+    match text.len() {
+        0 => Err(BundleError::Malformed),
+        len if len > max => Err(BundleError::TooLong),
+        _ => Ok(()),
+    }
+}
 
 /// The key of a failure bundle.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,6 +137,62 @@ impl FailureBundle {
             invariant,
             artifacts,
         }
+    }
+
+    /// The form 1 bytes of the bundle: a function of its build, seed, invariant and artifacts alone, so equal
+    /// fields give equal bytes whatever the key. Refuses, in field order, an empty build or invariant with
+    /// `Malformed`, and a build or invariant past its bound or more than `MAX_ARTIFACTS` artifacts with `TooLong`.
+    pub fn encode(&self) -> Result<Vec<u8>, BundleError> {
+        check_text(&self.build, MAX_BUILD_LEN)?;
+        check_text(&self.invariant, MAX_INVARIANT_LEN)?;
+        if self.artifacts.len() > MAX_ARTIFACTS {
+            return Err(BundleError::TooLong);
+        }
+        let fields = (
+            FORM,
+            &self.build,
+            self.seed,
+            &self.invariant,
+            &self.artifacts,
+        );
+        postcard::to_allocvec(&fields).map_err(from_postcard)
+    }
+
+    /// The bundle under `key` whose form 1 bytes are `bytes`. Reads the tag as a varint into a `u64`, then each
+    /// field in order with its bound, and checks for a trailing byte last; of two defects the earlier in that
+    /// order is reported. Accepts a varint that carries a needless byte: the bytes are not compared with their
+    /// re-encoding.
+    pub fn decode(key: BundleKey, bytes: &[u8]) -> Result<Self, BundleError> {
+        let (found, rest) = take::<u64>(bytes)?;
+        if found != FORM {
+            return Err(BundleError::Version { found });
+        }
+        let (build, rest) = text(rest, MAX_BUILD_LEN)?;
+        let (seed, rest) = take::<u64>(rest)?;
+        let (invariant, rest) = text(rest, MAX_INVARIANT_LEN)?;
+        let (count, mut rest) = take::<u64>(rest)?;
+        if count > MAX_ARTIFACTS as u64 {
+            return Err(BundleError::TooLong);
+        }
+        let mut artifacts = Vec::new();
+        for _ in 0..count {
+            let (artifact, after) = take::<Locator>(rest)?;
+            artifacts.push(artifact);
+            rest = after;
+        }
+        if !rest.is_empty() {
+            return Err(BundleError::TrailingBytes);
+        }
+        Ok(Self::new(key, build, seed, invariant, artifacts))
+    }
+
+    /// The bundle's arrival: its key as the delivery key, the kind `FAILURE_BUNDLE_KIND`, no subject, no task,
+    /// no correlation id, and `encode`'s bytes as the payload. Refuses a key that `DeliveryKey` refuses with
+    /// `Key`, before any refusal of `encode`.
+    pub fn arrival(&self) -> Result<Arrival, BundleError> {
+        let key = DeliveryKey::new(&self.key.0).map_err(BundleError::Key)?;
+        let kind = EventKind::new(FAILURE_BUNDLE_KIND).expect("the bundle kind is a valid label");
+        Ok(Arrival::new(key, kind, Vec::new(), self.encode()?))
     }
 }
 
@@ -97,4 +241,273 @@ pub fn conformance(bundles: &dyn FailureBundles, prepared: &FailureBundle, unkno
         Ok(Some(prepared.clone())),
         "a prepared bundle reads back again"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BundleError, BundleKey, FAILURE_BUNDLE_KIND, FailureBundle, MAX_ARTIFACTS, MAX_BUILD_LEN,
+        MAX_INVARIANT_LEN,
+    };
+    use crate::records::{ContentHash, DeliveryKey, EventKind, Locator, TextError};
+
+    fn bundle(
+        key: &str,
+        build: &str,
+        seed: u64,
+        invariant: &str,
+        artifacts: &[&str],
+    ) -> FailureBundle {
+        let artifacts = artifacts
+            .iter()
+            .map(|text| Locator::new(text).unwrap())
+            .collect();
+        FailureBundle::new(
+            BundleKey::new(key),
+            build.to_owned(),
+            seed,
+            invariant.to_owned(),
+            artifacts,
+        )
+    }
+
+    /// The two vectors of form 1, written as bytes.
+    const FIRST: [u8; 7] = [0x01, 0x01, 0x62, 0x01, 0x01, 0x69, 0x00];
+    const SECOND: [u8; 19] = [
+        0x01, 0x07, 0x62, 0x75, 0x69, 0x6c, 0x64, 0x2d, 0x37, 0xac, 0x02, 0x02, 0x69, 0x32, 0x01,
+        0x03, 0x61, 0x2f, 0x62,
+    ];
+
+    fn first() -> FailureBundle {
+        bundle("k", "b", 1, "i", &[])
+    }
+
+    fn second() -> FailureBundle {
+        bundle("k", "build-7", 300, "i2", &["a/b"])
+    }
+
+    fn decode(bytes: &[u8]) -> Result<FailureBundle, BundleError> {
+        FailureBundle::decode(BundleKey::new("k"), bytes)
+    }
+
+    #[test]
+    fn the_two_vectors_are_the_encodings() {
+        assert_eq!(first().encode(), Ok(FIRST.to_vec()));
+        assert_eq!(second().encode(), Ok(SECOND.to_vec()));
+    }
+
+    #[test]
+    fn the_arrival_carries_the_key_the_kind_and_the_encoding_alone() {
+        assert_eq!(FAILURE_BUNDLE_KIND, "failure-bundle");
+        let arrival = bundle("run-9/bundle", "build-7", 300, "i2", &["a/b"])
+            .arrival()
+            .unwrap();
+        assert_eq!(arrival.key(), &DeliveryKey::new("run-9/bundle").unwrap());
+        assert_eq!(arrival.kind(), &EventKind::new("failure-bundle").unwrap());
+        assert_eq!(arrival.subjects(), []);
+        assert_eq!(arrival.task(), None);
+        assert_eq!(arrival.correlation_id(), None);
+        assert_eq!(arrival.payload(), SECOND);
+    }
+
+    #[test]
+    fn decode_returns_what_encode_took() {
+        let longest = bundle(
+            "k",
+            &"b".repeat(MAX_BUILD_LEN),
+            u64::MAX,
+            &"\u{e9}".repeat(MAX_INVARIANT_LEN / 2),
+            &vec!["a/\u{e9}\0"; MAX_ARTIFACTS],
+        );
+        for bundle in [
+            first(),
+            second(),
+            bundle("k", "b", 0, "i", &["x"; 2]),
+            longest,
+        ] {
+            let bytes = bundle.encode().unwrap();
+            assert_eq!(decode(&bytes), Ok(bundle));
+        }
+        assert_eq!(decode(&FIRST), Ok(first()));
+        assert_eq!(decode(&SECOND), Ok(second()));
+        let other = FailureBundle::decode(BundleKey::new("other"), &SECOND);
+        assert_eq!(other, Ok(bundle("other", "build-7", 300, "i2", &["a/b"])));
+    }
+
+    #[test]
+    fn a_field_past_its_bound_is_too_long_both_ways() {
+        let long_build = bundle("k", &"b".repeat(MAX_BUILD_LEN + 1), 1, "i", &[]);
+        let long_invariant = bundle("k", "b", 1, &"i".repeat(MAX_INVARIANT_LEN + 1), &[]);
+        let many = bundle("k", "b", 1, "i", &vec!["a"; MAX_ARTIFACTS + 1]);
+        for bundle in [long_build, long_invariant, many] {
+            assert_eq!(bundle.encode(), Err(BundleError::TooLong));
+            assert_eq!(bundle.arrival(), Err(BundleError::TooLong));
+        }
+        // The same bytes, as an unchecked writer gives them.
+        let unchecked = |build: &str, invariant: &str, artifacts: Vec<Locator>| {
+            postcard::to_allocvec(&(1_u64, build, 1_u64, invariant, artifacts)).unwrap()
+        };
+        let a = || Locator::new("a").unwrap();
+        let rows = [
+            unchecked(&"b".repeat(MAX_BUILD_LEN + 1), "i", vec![]),
+            unchecked("b", &"i".repeat(MAX_INVARIANT_LEN + 1), vec![]),
+            unchecked("b", "i", vec![a(); MAX_ARTIFACTS + 1]),
+        ];
+        for bytes in rows {
+            assert_eq!(decode(&bytes), Err(BundleError::TooLong));
+        }
+        let at_bounds = unchecked(
+            &"b".repeat(MAX_BUILD_LEN),
+            &"i".repeat(MAX_INVARIANT_LEN),
+            vec![a(); MAX_ARTIFACTS],
+        );
+        assert!(decode(&at_bounds).is_ok());
+    }
+
+    #[test]
+    fn an_empty_build_or_invariant_is_malformed_both_ways() {
+        for bundle in [bundle("k", "", 1, "i", &[]), bundle("k", "b", 1, "", &[])] {
+            assert_eq!(bundle.encode(), Err(BundleError::Malformed));
+        }
+        assert_eq!(
+            decode(&[0x01, 0x00, 0x01, 0x01, 0x69, 0x00]),
+            Err(BundleError::Malformed)
+        );
+        assert_eq!(
+            decode(&[0x01, 0x01, 0x62, 0x01, 0x00, 0x00]),
+            Err(BundleError::Malformed)
+        );
+    }
+
+    #[test]
+    fn every_proper_prefix_is_truncated() {
+        for whole in [&FIRST[..], &SECOND[..]] {
+            for end in 0..whole.len() {
+                assert_eq!(
+                    decode(&whole[..end]),
+                    Err(BundleError::Truncated),
+                    "{:02x?}",
+                    &whole[..end]
+                );
+            }
+        }
+        assert_eq!(decode(&[0x80]), Err(BundleError::Truncated));
+    }
+
+    #[test]
+    fn a_tag_other_than_one_is_another_version() {
+        for (tag, found) in [(vec![0x00], 0), (vec![0x02], 2), (vec![0xac, 0x02], 300)] {
+            let bytes = [&tag[..], &FIRST[1..]].concat();
+            assert_eq!(decode(&bytes), Err(BundleError::Version { found }));
+        }
+        let max = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(decode(&max), Err(BundleError::Version { found: u64::MAX }));
+        // A tag 1 with a needless byte is still the tag 1: the bytes are not compared with their re-encoding.
+        let needless = [&[0x81, 0x00][..], &FIRST[1..]].concat();
+        assert_eq!(decode(&needless), Ok(first()));
+    }
+
+    #[test]
+    fn a_refused_locator_and_text_outside_utf8_are_malformed() {
+        let empty_locator = [&FIRST[..6], &[0x01, 0x00][..]].concat();
+        assert_eq!(decode(&empty_locator), Err(BundleError::Malformed));
+        let long = "a".repeat(Locator::MAX_LEN + 1);
+        let long_locator =
+            postcard::to_allocvec(&(1_u64, "b", 1_u64, "i", vec![long.as_str()])).unwrap();
+        assert_eq!(decode(&long_locator), Err(BundleError::Malformed));
+        let bad_build = [0x01, 0x01, 0xff, 0x01, 0x01, 0x69, 0x00];
+        assert_eq!(decode(&bad_build), Err(BundleError::Malformed));
+        let bad_invariant = [0x01, 0x01, 0x62, 0x01, 0x01, 0xc3, 0x00];
+        assert_eq!(decode(&bad_invariant), Err(BundleError::Malformed));
+        let bad_locator = [&FIRST[..6], &[0x01, 0x01, 0x80][..]].concat();
+        assert_eq!(decode(&bad_locator), Err(BundleError::Malformed));
+    }
+
+    #[test]
+    fn a_byte_after_the_last_field_is_trailing() {
+        for whole in [&FIRST[..], &SECOND[..]] {
+            for extra in [0x00, 0x01, 0xff] {
+                let bytes = [whole, &[extra][..]].concat();
+                assert_eq!(decode(&bytes), Err(BundleError::TrailingBytes));
+            }
+        }
+    }
+
+    #[test]
+    fn the_earlier_defect_is_reported() {
+        // A tag of 2 before a cut body; an empty build before a long invariant; a long build before an empty
+        // invariant; a count past the bound before its cut artifacts; a refused key before an empty build.
+        assert_eq!(decode(&[0x02]), Err(BundleError::Version { found: 2 }));
+        let empty_then_long = postcard::to_allocvec(&(
+            1_u64,
+            "",
+            1_u64,
+            "i".repeat(MAX_INVARIANT_LEN + 1),
+            Vec::<u8>::new(),
+        ))
+        .unwrap();
+        assert_eq!(decode(&empty_then_long), Err(BundleError::Malformed));
+        let long_then_bad =
+            postcard::to_allocvec(&(1_u64, "b".repeat(MAX_BUILD_LEN + 1), 1_u64, "")).unwrap();
+        assert_eq!(decode(&long_then_bad), Err(BundleError::TooLong));
+        let many_then_cut = [&FIRST[..6], &[0x41][..]].concat();
+        assert_eq!(decode(&many_then_cut), Err(BundleError::TooLong));
+        let bad = bundle("", "", 1, "i", &[]);
+        assert_eq!(bad.arrival(), Err(BundleError::Key(TextError::Empty)));
+    }
+
+    #[test]
+    fn a_key_the_delivery_key_refuses_gives_key() {
+        let empty = bundle("", "b", 1, "i", &[]);
+        assert_eq!(empty.arrival(), Err(BundleError::Key(TextError::Empty)));
+        let long = bundle(&"k".repeat(DeliveryKey::MAX_LEN + 1), "b", 1, "i", &[]);
+        assert_eq!(long.arrival(), Err(BundleError::Key(TextError::TooLong)));
+        let longest = bundle(&"k".repeat(DeliveryKey::MAX_LEN), "b", 1, "i", &[]);
+        assert_eq!(
+            longest.arrival().map(|arrival| arrival.payload().to_vec()),
+            Ok(FIRST.to_vec())
+        );
+    }
+
+    #[test]
+    fn two_keys_give_one_hash() {
+        let one = bundle("one", "build-7", 300, "i2", &["a/b"])
+            .encode()
+            .unwrap();
+        let two = bundle("two", "build-7", 300, "i2", &["a/b"])
+            .encode()
+            .unwrap();
+        assert_eq!(ContentHash::of(&one), ContentHash::of(&two));
+        let three = bundle("one", "build-7", 301, "i2", &["a/b"])
+            .encode()
+            .unwrap();
+        assert_ne!(ContentHash::of(&one), ContentHash::of(&three));
+    }
+
+    #[test]
+    fn each_error_reads_as_text() {
+        let texts = [
+            (
+                BundleError::Key(TextError::Empty),
+                "the bundle's key is no delivery key: the text is empty",
+            ),
+            (
+                BundleError::TooLong,
+                "a field of the bundle is longer than its bound",
+            ),
+            (BundleError::Truncated, "the bytes end inside the bundle"),
+            (
+                BundleError::Version { found: 2 },
+                "the bundle's form version 2 is not 1",
+            ),
+            (
+                BundleError::Malformed,
+                "a field of the bundle is empty or breaks the wire format",
+            ),
+            (BundleError::TrailingBytes, "bytes follow the bundle"),
+        ];
+        for (error, text) in texts {
+            assert_eq!(error.to_string(), text);
+        }
+    }
 }
