@@ -35,6 +35,11 @@ INSERT INTO child SELECT kind FROM record;";
 
 const MARK: i64 = 777;
 
+/// The binary's layout steps followed by `later`, each a test-only step.
+fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
+    [layout::STEPS, later].concat()
+}
+
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
 
@@ -142,21 +147,21 @@ fn store_with_rows(name: &str) -> (PathBuf, Vec<Row>) {
 #[test]
 fn a_second_step_moves_a_store_that_holds_rows() {
     let (dir, held) = store_with_rows("second-step");
-    let steps = [layout::STEPS[0], SECOND_STEP];
-    let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 2");
+    let steps = after_steps(&[SECOND_STEP]);
+    let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3");
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (2, (1, 2, 1, MARK)));
+    assert_eq!((user_version, meta), (3, (1, 3, 1, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
 
-    let again = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("reopen at 2");
+    let again = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("reopen at 3");
     drop(again);
     assert_eq!(
         SqliteStore::open(&dir, clock()).expect_err("the shorter step list"),
-        OpenError::NewerLayout { found: 2, known: 1 }
+        OpenError::NewerLayout { found: 3, known: 2 }
     );
     remove(&dir);
 }
@@ -165,7 +170,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
 fn a_failing_last_step_leaves_the_store_as_it_was() {
     let (dir, held) = store_with_rows("failing-step");
     let before = state(&connect(&dir));
-    let steps = [layout::STEPS[0], SECOND_STEP, FAILING_STEP];
+    let steps = after_steps(&[SECOND_STEP, FAILING_STEP]);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a failing step"),
         OpenError::Failed {
@@ -176,10 +181,10 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 1, 1, MARK));
+    assert_eq!(before.2, (1, 2, 1, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
-    SqliteStore::open(&dir, clock()).expect("the store still opens at layout 1");
+    SqliteStore::open(&dir, clock()).expect("the store still opens at layout 2");
     remove(&dir);
 }
 
@@ -410,7 +415,7 @@ fn an_engine_code_takes_the_class_of_its_primary_code() {
 fn a_refused_meta_write_leaves_the_store_as_it_was() {
     let (dir, held) = store_with_rows("freezing-step");
     let before = state(&connect(&dir));
-    let steps = [layout::STEPS[0], SECOND_STEP, FREEZING_STEP];
+    let steps = after_steps(&[SECOND_STEP, FREEZING_STEP]);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a refused meta write"),
         OpenError::Failed {
@@ -428,7 +433,11 @@ fn a_refused_meta_write_leaves_the_store_as_it_was() {
 
 #[test]
 fn a_refused_store_with_a_pending_step_stays_unmoved() {
-    let steps = [layout::STEPS[0], SECOND_STEP];
+    let steps = after_steps(&[SECOND_STEP]);
+    // The same steps move the unchanged store, so each refusal below comes from its schema change.
+    let (control, _) = store_with_rows("refused-pending-control");
+    drop(SqliteStore::with_steps(connect(&control), clock(), &steps).expect("move to layout 3"));
+    remove(&control);
     for (name, change) in [
         ("refused-pending", "DROP INDEX record_delivery"),
         (
@@ -465,9 +474,9 @@ fn a_refused_store_with_a_pending_step_stays_unmoved() {
 #[test]
 fn migrate_judges_the_store_under_the_write_lock() {
     let (dir, _) = store_with_rows("recheck");
-    let three = [layout::STEPS[0], REPEATABLE_STEP, THIRD_STEP];
-    let two = [layout::STEPS[0], REPEATABLE_STEP];
-    drop(SqliteStore::with_steps(connect(&dir), clock(), &three).expect("move to layout 3"));
+    let three = after_steps(&[REPEATABLE_STEP, THIRD_STEP]);
+    let two = after_steps(&[REPEATABLE_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &three).expect("move to layout 4"));
     let stale = connect(&dir);
     let writer = connect(&dir);
     writer
@@ -488,11 +497,11 @@ fn migrate_judges_the_store_under_the_write_lock() {
     writer.execute_batch("ROLLBACK").expect("free the lock");
     assert_eq!(
         migrate(&stale, &two, &dir.join(FILE_NAME)),
-        Err(OpenError::NewerLayout { found: 3, known: 2 })
+        Err(OpenError::NewerLayout { found: 4, known: 3 })
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (3, (1, 3, 1, MARK)));
+    assert_eq!((moved.1, moved.2), (4, (1, 4, 1, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -503,8 +512,8 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((3, 1)),
-        "the store already at layout 3 needs no step"
+        Ok((4, 1)),
+        "the store already at layout 4 needs no step"
     );
     assert_eq!(
         data_version(),
@@ -661,7 +670,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 1, 1, 0),
+        (1, 2, 1, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -672,7 +681,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
 fn from_connection_refuses_a_connection_with_a_temp_object() {
     let (dir, held) = store_with_rows("temp-object");
     let before = state(&connect(&dir));
-    for steps in [layout::STEPS, &[layout::STEPS[0], SECOND_STEP][..]] {
+    for steps in [layout::STEPS, &after_steps(&[SECOND_STEP])[..]] {
         let connection = connect(&dir);
         connection
             .execute_batch(
@@ -699,7 +708,7 @@ fn from_connection_refuses_a_connection_with_a_temp_object() {
 fn a_step_whose_marker_write_takes_no_effect_rolls_back() {
     let (dir, held) = store_with_rows("ignored-marker");
     let before = state(&connect(&dir));
-    let steps = [layout::STEPS[0], IGNORING_STEP];
+    let steps = after_steps(&[IGNORING_STEP]);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("an ignored update"),
         OpenError::Meta
@@ -715,7 +724,7 @@ fn a_step_whose_marker_write_takes_no_effect_rolls_back() {
 fn a_refused_commit_leaves_the_store_as_it_was() {
     let (dir, held) = store_with_rows("refused-commit");
     let before = state(&connect(&dir));
-    let steps = [layout::STEPS[0], DEFERRED_VIOLATION];
+    let steps = after_steps(&[DEFERRED_VIOLATION]);
     let connection = connect(&dir);
     connection
         .execute_batch("PRAGMA foreign_keys = ON")
@@ -940,7 +949,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
     let edits = [
         "DELETE FROM meta",
-        "UPDATE meta SET layout = 2",
+        "UPDATE meta SET layout = 3",
         "UPDATE meta SET form_level = 2",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
@@ -1721,7 +1730,7 @@ mod adapter {
     fn a_handle_opened_across_a_layout_step_commits() {
         let (dir, store) = store_with("stepped-commit", subject(1));
         drop(store);
-        let steps = [crate::layout::STEPS[0], super::SECOND_STEP];
+        let steps = super::after_steps(&[super::SECOND_STEP]);
         let stepped =
             SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 2");
         assert_eq!(stepped.commit(put(subject(2))), Ok(()));
@@ -2368,25 +2377,25 @@ fn a_refused_migration_beside_a_log_keeps_the_store_file_and_the_log() {
     let cases = [
         (
             "failing-step-log",
-            vec![layout::STEPS[0], SECOND_STEP, FAILING_STEP],
+            after_steps(&[SECOND_STEP, FAILING_STEP]),
             false,
             failed(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
         ),
         (
             "freezing-step-log",
-            vec![layout::STEPS[0], SECOND_STEP, FREEZING_STEP],
+            after_steps(&[SECOND_STEP, FREEZING_STEP]),
             false,
             failed(1811),
         ),
         (
             "ignored-marker-log",
-            vec![layout::STEPS[0], IGNORING_STEP],
+            after_steps(&[IGNORING_STEP]),
             false,
             OpenError::Meta,
         ),
         (
             "refused-commit-log",
-            vec![layout::STEPS[0], DEFERRED_VIOLATION],
+            after_steps(&[DEFERRED_VIOLATION]),
             true,
             failed(787),
         ),
