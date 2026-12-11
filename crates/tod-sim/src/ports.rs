@@ -500,27 +500,43 @@ pub(crate) mod scripted {
         watch: Mutex<Option<Watch>>,
     }
 
-    #[track_caller]
-    fn vacant<V>(entry: Entry<'_, (SlotId, u32), V>, value: V, what: &str) {
+    /// The caller of `vacant` releases the map's guard before it drops a value handed back, so a capture whose
+    /// `Drop` takes that lock can acquire it.
+    #[must_use]
+    fn vacant<V>(entry: Entry<'_, (SlotId, u32), V>, value: V) -> Option<V> {
         match entry {
             Entry::Vacant(vacant) => {
                 vacant.insert(value);
+                None
             }
-            Entry::Occupied(taken) => panic!("a {what} already stands at {:?}", taken.key()),
+            Entry::Occupied(_) => Some(value),
+        }
+    }
+
+    /// Callers release every engine lock before they call `refuse`, because the refused script's `Drop` may
+    /// acquire any engine lock.
+    #[track_caller]
+    fn refuse<V>(refused: Option<V>, what: &str, place: (SlotId, u32)) {
+        if let Some(value) = refused {
+            drop(value);
+            panic!("a {what} already stands at {place:?}");
         }
     }
 
     impl Scripted {
         #[track_caller]
         pub(crate) fn grant(&self, slot: SlotId, nth: u32, grant: Grant) {
-            let mut grants = hold(&self.grants, "grants");
-            vacant(grants.entry((slot, nth)), grant, "grant");
+            let refused = vacant(hold(&self.grants, "grants").entry((slot, nth)), grant);
+            refuse(refused, "grant", (slot, nth));
         }
 
         #[track_caller]
         pub(crate) fn nest(&self, slot: SlotId, nth: u32, step: impl FnOnce() + Send + 'static) {
-            let mut steps = hold(&self.steps, "steps");
-            vacant(steps.entry((slot, nth)), Box::new(step), "step");
+            let refused = vacant(
+                hold(&self.steps, "steps").entry((slot, nth)),
+                Box::new(step),
+            );
+            refuse(refused, "step", (slot, nth));
         }
 
         #[track_caller]
@@ -595,7 +611,9 @@ pub(crate) mod scripted {
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::Arrival;
@@ -1372,6 +1390,59 @@ mod tests {
             Some(PortErrorKind::Unavailable),
             "the first grant stands"
         );
+    }
+
+    #[test]
+    fn the_scripted_engine_drops_a_refused_script_with_its_lock_released() {
+        /// `Listing::drop` takes the steps lock, so it shows whether `nest` released that lock before it dropped
+        /// the refused step.
+        struct Listing {
+            engine: Arc<Scripted>,
+            listed: mpsc::Sender<Vec<(SlotId, u32)>>,
+        }
+        impl Drop for Listing {
+            fn drop(&mut self) {
+                let _ = self.listed.send(self.engine.unused());
+            }
+        }
+        const BOUND: Duration = Duration::from_secs(10);
+        let (listed, lists) = mpsc::channel();
+        let (done, ends) = mpsc::channel();
+        // The case runs on its own thread, so a capture that waits on a held lock fails the bounded waits below.
+        thread::spawn(move || {
+            let rig = rig();
+            let (ran, first) = mpsc::channel();
+            rig.engine.nest(A, 0, move || {
+                ran.send(()).expect("the case waits for the first step");
+            });
+            let listing = Listing {
+                engine: Arc::clone(&rig.engine),
+                listed,
+            };
+            let refused = catch_unwind(AssertUnwindSafe(|| {
+                rig.engine.nest(A, 0, move || drop(listing));
+            }));
+            let payload = refused.expect_err("a second step at (A, 0) panics");
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            let _ = rig.a.record_store.now();
+            let stepped = first.try_recv().is_ok();
+            let unused = rig.engine.unused();
+            rig.engine.release();
+            let _ = done.send((text, stepped, unused));
+        });
+        let list = lists
+            .recv_timeout(BOUND)
+            .expect("the refused step's capture reads the scripts");
+        assert_eq!(list, [(A, 0)], "the capture sees the first step");
+        let (text, stepped, unused) = ends
+            .recv_timeout(BOUND)
+            .expect("the engine runs on after the refusal");
+        assert_eq!(text, "a step already stands at (SlotId(0), 0)");
+        assert!(stepped, "the first step runs at (A, 0)");
+        assert_eq!(unused, [], "no script stays unreached");
     }
 
     #[test]
