@@ -3204,7 +3204,10 @@ oracle-on failures include the two replay commands, since both commands enable t
   panics with the lock's name where the lock is held: on the rig's one thread a held lock is a defect of the
   rig. No `.lock()` call stands in `crates/tod-sim/src`. No lock is held across `before`; the slot's dead flag
   and dead-call count are atomics.
-- The rig has no `Drop` impl and sets no panic hook; only the binary's `main` ends the process.
+- The rig has no `Drop` impl and sets no panic hook; only the binary's `main` ends the process. The one
+  `impl Drop` in `crates/tod-sim/src` is `OnDrop`, a capture type of the wrappers' unit tests in the `cfg(test)`
+  module of `ports.rs`: the scripted engine is `pub(crate)` under `cfg(test)`, so an integration test under
+  `tests/` cannot reach it, and the rule concerns the rig's library code.
 - The rig's source holds none of `HashMap`, `HashSet`, `thread_local`, `static mut`, `Instant`, `SystemTime`,
   `std::thread` and `set_hook`, so a run iterates ordered collections, starts no thread, keeps no mutable
   process-wide state and reads no host clock.
@@ -3242,6 +3245,25 @@ strengthened until they saw each defect that lies inside this unit's claims. Fiv
 - The tests judge that a wrapper returns an adapter's error where the in-memory adapter can produce one: a
   source read, a `deliver` and a commit. The in-memory store reads, blob calls, `ack` and `lookup` return no
   error, so no test shows a wrapper forwarding one from them.
+
+### The scripted engine drops what a test supplied outside its registry locks and under `active`
+
+The scripted engine of the wrappers' tests drops a step, a watch or a closure that a test supplied at five
+points, and a capture's `Drop` that calls a wrapper or the engine's own registration methods is safe at each:
+
+- `nest`, `grant` and `watch` drop a refused script after the guard of its map is released, then panic. From a
+  watcher they run under `active`, so a capture's wrapper call panics once, before the refusal's own panic.
+- `before` runs a step with every engine lock released, so the step's captures drop as a nested call does.
+- `release` takes both guards, releases both, then drops each step and the watch in an unwind boundary of its
+  own and resumes the first panic after the last drop. Under `active`, two captures whose wrapper calls panic give
+  one catchable panic.
+- `after` runs the watcher in an unwind boundary and drops its handle while `active` is still held, then resumes
+  the watcher's panic. A watcher that released itself leaves that handle as the last one, so its captures drop
+  under the guard, and a wrapper call from them panics before it takes an ordinal, a step or a grant.
+- The engine's own fields drop when its last handle goes, and a capture that reaches the engine through a slot's
+  `Ports` holds a handle, so no capture of a dropping engine reaches it.
+
+`unused` and `seen` copy what they read and drop no value a test supplied.
 
 ### Seeds and the fault plan
 

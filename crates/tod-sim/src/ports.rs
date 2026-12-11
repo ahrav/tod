@@ -471,8 +471,10 @@ pub fn slot_ports(
 
 #[cfg(test)]
 pub(crate) mod scripted {
+    use std::any::Any;
     use std::collections::BTreeMap;
     use std::collections::btree_map::Entry;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::sync::{Arc, Mutex};
 
     use tod_core::verbs::Lease;
@@ -490,7 +492,8 @@ pub(crate) mod scripted {
     type Step = Box<dyn FnOnce() + Send>;
 
     /// `after` clones the handle under the `watch` lock and runs the watcher with that lock released, so a
-    /// watcher may call `release` or `watch`.
+    /// watcher may call `release` or `watch`. A watcher that released itself leaves `after` the last handle,
+    /// which `after` drops under `active`.
     type Watch = Arc<Mutex<Box<dyn Fn(SlotId, &Call, &Outcome) + Send>>>;
 
     #[derive(Default)]
@@ -500,10 +503,25 @@ pub(crate) mod scripted {
         calls: Mutex<BTreeMap<SlotId, u32>>,
         seen: Mutex<Vec<Seen>>,
         watch: Mutex<Option<Watch>>,
-        /// `after` holds this lock while a watcher runs, and `before` takes it first, so a wrapper call that
-        /// reaches `before` from a watcher panics before it takes an ordinal, a step or a grant. A dead slot's
-        /// call and a clock or entropy call reach no engine method.
+        /// `after` holds this lock while a watcher runs and while it drops its handle of the watcher, and `before`
+        /// takes it first, so a wrapper call that reaches `before` from a watcher, or from the `Drop` of what a
+        /// released watcher or a step it released captured, panics before it takes an ordinal, a step or a
+        /// grant. Calls on dead slots, clock calls and entropy calls bypass the engine.
         active: Mutex<()>,
+    }
+
+    /// `settle` runs `run` in an unwind boundary of its own and keeps the first panic in `first`, so each later
+    /// drop of a series runs outside an unwind and its panic leaves the first one in place.
+    fn settle(first: &mut Option<Box<dyn Any + Send>>, run: impl FnOnce()) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(run)) {
+            first.get_or_insert(payload);
+        }
+    }
+
+    fn resume(first: Option<Box<dyn Any + Send>>) {
+        if let Some(payload) = first {
+            resume_unwind(payload);
+        }
     }
 
     /// The caller of `vacant` releases the map's guard before it drops a value handed back, so a capture whose
@@ -579,15 +597,21 @@ pub(crate) mod scripted {
         }
 
         /// `release` takes both guards before it moves anything out, and unlocks both before it drops what the
-        /// steps and the watch captured. A watcher that releases its engine runs on to its end, since `after`
-        /// holds a handle of its own.
+        /// steps and the watch captured. It drops each step and the watch in its own `settle` call, and after the
+        /// last drop it resumes the first panic those calls caught. The handle that `after` holds keeps a running
+        /// watcher alive across its own `release`.
         pub(crate) fn release(&self) {
-            let released = {
+            let (steps, watch) = {
                 let mut steps = hold(&self.steps, "steps");
                 let mut watch = hold(&self.watch, "watch");
                 (std::mem::take(&mut *steps), watch.take())
             };
-            drop(released);
+            let mut first = None;
+            for step in steps.into_values() {
+                settle(&mut first, || drop(step));
+            }
+            settle(&mut first, || drop(watch));
+            resume(first);
         }
 
         fn record(&self, seen: Seen) {
@@ -618,7 +642,12 @@ pub(crate) mod scripted {
             let watch = hold(&self.watch, "watch").clone();
             if let Some(watch) = watch {
                 let _active = hold(&self.active, "active watch");
-                (hold(&watch, "watcher"))(slot, call, outcome);
+                let mut first = None;
+                settle(&mut first, || {
+                    (hold(&watch, "watcher"))(slot, call, outcome)
+                });
+                settle(&mut first, || drop(watch));
+                resume(first);
             }
         }
 
@@ -637,8 +666,6 @@ mod tests {
     use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Mutex, mpsc};
-    use std::thread;
-    use std::time::Duration;
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::Arrival;
@@ -1417,57 +1444,171 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_scripted_engine_drops_a_refused_script_with_its_lock_released() {
-        /// `Listing::drop` takes the steps lock, so it shows whether `nest` released that lock before it dropped
-        /// the refused step.
-        struct Listing {
-            engine: Arc<Scripted>,
-            listed: mpsc::Sender<Vec<(SlotId, u32)>>,
+    /// A capture whose `Drop` runs the closure it holds, so a case sees what the scripted engine allows at the
+    /// point where it drops a script that a test supplied.
+    struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+
+    impl OnDrop {
+        fn new(run: impl FnOnce() + Send + 'static) -> Self {
+            Self(Some(Box::new(run)))
         }
-        impl Drop for Listing {
-            fn drop(&mut self) {
-                let _ = self.listed.send(self.engine.unused());
+    }
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(run) = self.0.take() {
+                run();
             }
         }
-        const BOUND: Duration = Duration::from_secs(10);
-        let (listed, lists) = mpsc::channel();
-        let (done, ends) = mpsc::channel();
-        // The case runs on its own thread, so a capture that waits on a held lock fails the bounded waits below.
-        thread::spawn(move || {
-            let rig = rig();
-            let (ran, first) = mpsc::channel();
-            rig.engine.nest(A, 0, move || {
-                ran.send(()).expect("the case waits for the first step");
-            });
-            let listing = Listing {
-                engine: Arc::clone(&rig.engine),
-                listed,
-            };
-            let refused = catch_unwind(AssertUnwindSafe(|| {
-                rig.engine.nest(A, 0, move || drop(listing));
-            }));
-            let payload = refused.expect_err("a second step at (A, 0) panics");
-            let text = payload
-                .downcast_ref::<String>()
-                .cloned()
-                .unwrap_or_default();
-            let _ = rig.a.record_store.now();
-            let stepped = first.try_recv().is_ok();
-            let unused = rig.engine.unused();
-            rig.engine.release();
-            let _ = done.send((text, stepped, unused));
+    }
+
+    #[test]
+    fn the_scripted_engine_drops_a_refused_script_with_its_lock_released() {
+        let rig = rig();
+        let (ran, first) = mpsc::channel();
+        rig.engine.nest(A, 0, move || {
+            ran.send(()).expect("the case waits for the first step");
         });
-        let list = lists
-            .recv_timeout(BOUND)
-            .expect("the refused step's capture reads the scripts");
-        assert_eq!(list, [(A, 0)], "the capture sees the first step");
-        let (text, stepped, unused) = ends
-            .recv_timeout(BOUND)
-            .expect("the engine runs on after the refusal");
-        assert_eq!(text, "a step already stands at (SlotId(0), 0)");
-        assert!(stepped, "the first step runs at (A, 0)");
-        assert_eq!(unused, [], "no script stays unreached");
+        let (listed, lists) = mpsc::channel();
+        let engine = Arc::clone(&rig.engine);
+        // The capture's `Drop` takes the steps lock, so a refusal that drops it under that lock panics inside a
+        // panic and aborts the test process.
+        let listing = OnDrop::new(move || {
+            let _ = listed.send(engine.unused());
+        });
+        let refused = catch_unwind(AssertUnwindSafe(|| {
+            rig.engine.nest(A, 0, move || drop(listing));
+        }));
+        let payload = refused.expect_err("a second step at (A, 0) panics");
+        assert_eq!(
+            message(&*payload),
+            "a step already stands at (SlotId(0), 0)"
+        );
+        assert_eq!(
+            lists.try_recv(),
+            Ok(vec![(A, 0)]),
+            "the capture sees the first step"
+        );
+        let _ = rig.a.record_store.now();
+        assert!(first.try_recv().is_ok(), "the first step runs at (A, 0)");
+        assert_eq!(rig.engine.unused(), NONE, "no script stays unreached");
+    }
+
+    /// `peer_probe` builds a capture whose `Drop` calls B's store wrapper.
+    fn peer_probe(rig: &Rig) -> OnDrop {
+        let b = rig.b.clone();
+        OnDrop::new(move || {
+            let _ = b.record_store.get(&Key::Task(task(2).id));
+        })
+    }
+
+    /// `peer_untouched` asserts that no call reached B's engine methods and that B's slot is live.
+    fn peer_untouched(rig: &Rig) {
+        let peer = rig
+            .engine
+            .seen()
+            .iter()
+            .any(|seen| matches!(seen, Seen::Before(B, _)));
+        assert!(!peer, "the peer's call records nothing");
+        assert!(!rig.gate_b.is_dead(), "the peer's slot stays live");
+    }
+
+    #[test]
+    fn a_released_watcher_drops_its_captures_under_the_active_guard() {
+        let rig = rig();
+        let engine = Arc::downgrade(&rig.engine);
+        rig.engine.grant(B, 0, Grant::FailBefore);
+        let probe = peer_probe(&rig);
+        rig.engine.watch(move |_, _, _| {
+            let _held = &probe;
+            engine
+                .upgrade()
+                .expect("the rig holds the engine")
+                .release();
+        });
+        let entered = catch_unwind(AssertUnwindSafe(|| {
+            let _ = rig.a.record_store.get(&Key::Task(task(2).id));
+        }));
+        let payload = entered.expect_err("the capture's wrapper call panics");
+        let text = message(&*payload);
+        assert!(
+            text.contains("active watch"),
+            "the panic names the guard: {text}"
+        );
+        assert_eq!(
+            rig.engine.unused(),
+            [(B, 0)],
+            "the peer's grant stays queued"
+        );
+        peer_untouched(&rig);
+        let read = rig.b.record_store.get(&Key::Task(task(2).id));
+        assert_eq!(
+            failed(read),
+            Some(PortErrorKind::Unavailable),
+            "B's first call takes the grant at (B, 0)"
+        );
+        assert_eq!(rig.engine.unused(), NONE);
+    }
+
+    #[test]
+    fn a_watcher_that_panics_after_its_release_keeps_its_own_panic() {
+        let rig = rig();
+        let engine = Arc::downgrade(&rig.engine);
+        rig.engine.grant(B, 0, Grant::FailBefore);
+        let probe = peer_probe(&rig);
+        rig.engine.watch(move |_, _, _| {
+            let _held = &probe;
+            engine
+                .upgrade()
+                .expect("the rig holds the engine")
+                .release();
+            panic!("the watcher fails after its release");
+        });
+        let failed_call = catch_unwind(AssertUnwindSafe(|| {
+            let _ = rig.a.record_store.get(&Key::Task(task(2).id));
+        }));
+        let payload = failed_call.expect_err("the watcher's panic reaches the caller");
+        assert_eq!(message(&*payload), "the watcher fails after its release");
+        assert_eq!(
+            rig.engine.unused(),
+            [(B, 0)],
+            "the capture's call took nothing"
+        );
+        peer_untouched(&rig);
+    }
+
+    #[test]
+    fn a_watcher_s_release_drops_each_step_on_its_own() {
+        let rig = rig();
+        let engine = Arc::downgrade(&rig.engine);
+        let (dropped, drops) = mpsc::channel::<()>();
+        for nth in [0, 1] {
+            let (probe, dropped) = (peer_probe(&rig), dropped.clone());
+            rig.engine.nest(B, nth, move || drop((probe, dropped)));
+        }
+        drop(dropped);
+        rig.engine.watch(move |_, _, _| {
+            engine
+                .upgrade()
+                .expect("the rig holds the engine")
+                .release();
+        });
+        let released = catch_unwind(AssertUnwindSafe(|| {
+            let _ = rig.a.record_store.get(&Key::Task(task(2).id));
+        }));
+        let payload = released.expect_err("the first capture's wrapper call panics");
+        let text = message(&*payload);
+        assert!(
+            text.contains("active watch"),
+            "the panic names the guard: {text}"
+        );
+        assert_eq!(
+            drops.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "both steps dropped"
+        );
+        assert_eq!(rig.engine.unused(), NONE, "the release took both steps");
+        peer_untouched(&rig);
     }
 
     fn message(payload: &(dyn Any + Send)) -> String {
