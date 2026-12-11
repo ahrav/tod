@@ -1858,7 +1858,11 @@ fn a_store_file_cut_inside_a_page_is_damaged_beside_a_log() {
                 let dir = parent.join(format!("{name}-{cut}-{adopt}"));
                 store_beside_log(&dir, &base, cut, &log);
                 let before = store_and_log(&dir);
-                assert_eq!(before.0.len(), base.len() - cut, "the cut stands");
+                assert_eq!(
+                    before.0.as_ref().map(Vec::len),
+                    Some(base.len() - cut),
+                    "the cut stands"
+                );
                 for again in [adopt, false] {
                     assert_refusal_keeps_the_files(
                         &dir,
@@ -2171,15 +2175,23 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
     remove(&parent);
 }
 
-/// The main file's bytes and the log's bytes. An absent file reads as no bytes, as the engine reads an absent
-/// log; a log that held bytes before a call is compared byte for byte.
-fn store_and_log(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+/// The main file's bytes and the log's bytes, each `None` where no file stands at its name, so an absent file
+/// and an empty one compare unequal.
+fn store_and_log(dir: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let read = |name: &str| match fs::read(dir.join(name)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => panic!("read {name}: {error}"),
     };
     (read(FILE_NAME), read(&format!("{FILE_NAME}-wal")))
+}
+
+/// A file's state as `store_and_log` reads it, for a message: "absent" or its length in bytes.
+fn described(file: Option<&Vec<u8>>) -> String {
+    file.map_or_else(
+        || "absent".to_owned(),
+        |bytes| format!("{} bytes", bytes.len()),
+    )
 }
 
 /// The page numbers of a log's frames up to the first frame that carries other salts.
@@ -2255,12 +2267,12 @@ fn edited(parent: &Path, name: &str, base: &[u8], sql: &str) -> Vec<u8> {
 }
 
 /// Runs `call` on the store at `dir` and asserts its refusal, and that the main file and the log hold after
-/// the refused handle or connection closed the bytes they held before. `before` is read before the caller's
-/// connection opens, since a read of the main file through the standard library drops the locks that the
-/// process's connection holds on it.
+/// the refused handle or connection closed the bytes they held before, and a file absent before stays absent.
+/// `before` is read before the caller's connection opens, since a read of the main file through the standard
+/// library drops the locks that the process's connection holds on it.
 fn assert_refusal_keeps_the_files(
     dir: &Path,
-    before: &(Vec<u8>, Vec<u8>),
+    before: &(Option<Vec<u8>>, Option<Vec<u8>>),
     refusal: Result<SqliteStore, OpenError>,
     expected: &OpenError,
     case: &str,
@@ -2269,15 +2281,15 @@ fn assert_refusal_keeps_the_files(
     let after = store_and_log(dir);
     assert!(
         after.0 == before.0,
-        "{case}: the main file changed from {} to {} bytes",
-        before.0.len(),
-        after.0.len()
+        "{case}: the main file changed from {} to {}",
+        described(before.0.as_ref()),
+        described(after.0.as_ref())
     );
     assert!(
         after.1 == before.1,
-        "{case}: the log changed from {} to {} bytes",
-        before.1.len(),
-        after.1.len()
+        "{case}: the log changed from {} to {}",
+        described(before.1.as_ref()),
+        described(after.1.as_ref())
     );
 }
 
@@ -2690,16 +2702,16 @@ fn a_refused_connection_that_closes_last_keeps_a_peers_commit() {
         );
         let (store, log) = store_and_log(&dir);
         assert!(
-            store == bytes,
-            "less {cut} bytes: the main file changed from {} to {} bytes",
+            store.as_deref() == Some(bytes),
+            "less {cut} bytes: the main file changed from {} bytes to {}",
             bytes.len(),
-            store.len()
+            described(store.as_ref())
         );
         assert!(
-            log == committed,
-            "less {cut} bytes: the log changed from {} to {} bytes",
+            log.as_ref() == Some(&committed),
+            "less {cut} bytes: the log changed from {} bytes to {}",
             committed.len(),
-            log.len()
+            described(log.as_ref())
         );
     }
     remove(&parent);
