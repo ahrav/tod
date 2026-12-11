@@ -5435,10 +5435,11 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     use super::{
-        CommitError, DueIndex, Expect, InMemoryRecordStore, IndexEntry, Key, Mint, PAGE_BOUND,
-        PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind, RecordStore,
+        CommitError, DueIndex, EqualRead, Expect, InMemoryRecordStore, IndexEntry, Key, Mint,
+        PAGE_BOUND, PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind, RecordStore,
         TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
-        correlation_id, index_entries, judge, read_in_pages, wait_of, with_schema,
+        correlation_id, index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it,
+        read_in_pages, touched, wait_of, waits_of_a_task, with_schema,
     };
     use crate::port_error::PortError;
     use crate::records::{
@@ -6057,6 +6058,9 @@ mod tests {
         WithKeepsARefusedEntry,
         WithKeepsItsFirstPage,
         WithHidesARowBesideALeave,
+        WithLeavesOutAKey,
+        WithReturnsAnotherVersionOfAKey,
+        GetChangesTheBodyOfAKey,
         DueOrdersByKey,
         DueReadsTheClock,
         DueRepeatsTheCursorRow,
@@ -6362,7 +6366,11 @@ mod tests {
         }
 
         fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            self.inner.get(key)
+            let held = self.inner.get(key)?;
+            if self.fault == Fault::GetChangesTheBodyOfAKey && self.stray.as_ref() == Some(key) {
+                return Ok(held.map(|row| Versioned::new(touched(row.record()), row.version())));
+            }
+            Ok(held)
         }
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -6644,6 +6652,21 @@ mod tests {
             match (self.fault, after) {
                 (Fault::StoppedLosesTheNewReads, _) => return Ok(Vec::new()),
                 (Fault::WithDropsLandedEntries, _) if landed => return Ok(Vec::new()),
+                (Fault::WithLeavesOutAKey | Fault::WithReturnsAnotherVersionOfAKey, _) => {
+                    let rows = self.inner.records_with(entry, after, limit)?.into_iter();
+                    let aimed = |row: &Versioned| {
+                        let key = row.record().key();
+                        self.stray.as_ref().is_some_and(|stray| key == *stray)
+                    };
+                    if self.fault == Fault::WithLeavesOutAKey {
+                        return Ok(rows.filter(|row| !aimed(row)).collect());
+                    }
+                    let later = |row: Versioned| {
+                        let gain = u64::from(aimed(&row));
+                        Versioned::new(row.record().clone(), row.version() + gain)
+                    };
+                    return Ok(rows.map(later).collect());
+                }
                 (Fault::WithKeepsItsFirstPage | Fault::WithHidesARowBesideALeave, None)
                     if !landed =>
                 {
@@ -7408,6 +7431,55 @@ mod tests {
     #[should_panic(expected = "the other records stay in the read when one leaves")]
     fn the_second_suite_catches_a_row_hidden_while_another_is_out_of_its_entry() {
         run_faulty(Fault::WithHidesARowBesideALeave);
+    }
+
+    fn run_leave_rule(fault: Fault, place: fn(usize) -> usize) {
+        let inner = InMemoryRecordStore::new();
+        inner.set(Timestamp::from_millis(1_000));
+        let worker = inner.worker();
+        let mut mint = Mint::new(Timestamp::from_millis(1_000), 1);
+        let EqualRead {
+            name,
+            entry,
+            candidates,
+            misses,
+        } = waits_of_a_task(&mut mint);
+        let others: Vec<Record> = misses.iter().map(|(record, _)| record.clone()).collect();
+        let foreign = others
+            .iter()
+            .map(Record::key)
+            .find(|key| key.kind() == entry.kind())
+            .expect("a miss of the entry's kind");
+        let paged = land_paged(&inner, PagedRead::With(entry), candidates, &others, foreign);
+        let key = paged.rows[place(paged.rows.len())].record().key();
+        let faulty = Faulty {
+            stray: Some(key),
+            ..Faulty::new(&inner, fault)
+        };
+        leaves_in_the_commit_that_changes_it(&faulty, &worker, &paged, name);
+    }
+
+    #[test]
+    fn the_leave_rule_passes_the_in_memory_store() {
+        run_leave_rule(Fault::WithKeepsARefusedEntry, |rows| rows / 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "the read holds every fixture record before one leaves")]
+    fn the_second_suite_catches_a_walk_that_leaves_out_a_fixture_record() {
+        run_leave_rule(Fault::WithLeavesOutAKey, |_| 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "the read by key returns the fixture's middle record")]
+    fn the_second_suite_catches_a_read_by_key_that_returns_another_body() {
+        run_leave_rule(Fault::GetChangesTheBodyOfAKey, |rows| rows / 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "the read holds the fixture's middle record at its stored version")]
+    fn the_second_suite_catches_a_walk_that_returns_another_version_of_a_record() {
+        run_leave_rule(Fault::WithReturnsAnotherVersionOfAKey, |rows| rows / 2);
     }
 
     #[test]
