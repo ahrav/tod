@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
 use rusqlite::hooks::{AuthContext, Authorization};
+use rusqlite::{Connection, OpenFlags};
 use tod_core::port_error::PortErrorKind;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
@@ -678,26 +678,13 @@ fn open_refuses_a_write_protected_store_file() {
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("set 0400");
-    if fs::OpenOptions::new().write(true).open(&path).is_ok() {
-        // The process writes a 0400 file, so the engine opens it for writing and the store opens.
-        let store = SqliteStore::open(&dir, clock()).expect("a 0400 file that the process writes");
-        store.now().expect("a reading of the opened store");
-        drop(store);
-    } else {
-        let before = listing(&dir);
-        let refusal = SqliteStore::open(&dir, clock()).expect_err("a write-protected file");
-        assert!(
-            matches!(
-                refusal,
-                OpenError::Failed {
-                    step: "open the store file",
-                    ..
-                }
-            ),
-            "{refusal:?}"
-        );
-        assert_eq!(listing(&dir), before);
-    }
+    let before = listing(&dir);
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).map(drop),
+        Err(failed(OPEN_FILE)),
+        "a write-protected file, whatever the process's privilege"
+    );
+    assert_eq!(listing(&dir), before);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
     remove(&parent);
 }
@@ -2499,13 +2486,19 @@ fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
                 set_mode(&journal, 0o600);
             }
             let before = store_and_log(&dir);
-            assert_refusal_keeps_the_files(
-                &dir,
-                &before,
-                adopt_or_open(&dir, adopt, lagging()),
-                expected,
-                &name,
-            );
+            // A privileged process may write a 0400 file, so the caller's connection on a write-protected
+            // store file asks for read-only access.
+            let refusal = if adopt && case.store_mode & 0o200 == 0 {
+                let connection = Connection::open_with_flags(
+                    dir.join(FILE_NAME),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .expect("open the caller's read-only connection");
+                SqliteStore::from_connection(connection, lagging())
+            } else {
+                adopt_or_open(&dir, adopt, lagging())
+            };
+            assert_refusal_keeps_the_files(&dir, &before, refusal, expected, &name);
         }
     }
     remove(&parent);
