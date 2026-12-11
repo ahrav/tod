@@ -21,6 +21,7 @@ use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Event, Key, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
 };
+use tod_core::trace::TraceError;
 
 mod gate;
 mod intake;
@@ -28,6 +29,7 @@ mod leases;
 mod ledger;
 mod router;
 mod tasks;
+mod trace;
 
 /// The verb returns `KernelError::Contended` when every one of `ATTEMPTS` plans of one transaction meets
 /// `Conflict` or finds that the rows it read changed under it; a verb that commits in phases gives each phase
@@ -84,6 +86,7 @@ pub enum KernelError {
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
+    Trace(TraceError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +135,7 @@ impl fmt::Display for KernelError {
             Self::Contended => f.write_str("the records kept changing under the call"),
             Self::OutOfRange => f.write_str("a clock or a token is out of range"),
             Self::NotLeased => f.write_str("no claim granted the lease"),
+            Self::Trace(error) => write!(f, "the trace refused: {error}"),
         }
     }
 }
