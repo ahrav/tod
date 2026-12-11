@@ -808,6 +808,56 @@ ordinals are counted on the shared family, so one seed and one order of `worker(
 same stream of draws; the same ids also need the same clock reading at each mint and the same order of draws,
 so a driver that replays ids makes its `worker()` calls from one thread in one order.
 
+### The model access port quotes and calls, with seven fault classes
+
+This entry adds to "Six ports are called at M0 and thirteen are provisional", whose table gives `ModelAccess`
+one submit method.
+
+1. `ModelAccess` gains `quote(model, prompt_len, max_output) -> Cost` and a synchronous
+   `call(correlation, &ModelRequest) -> Result<ModelAnswer, ModelError>`, additions that the provisional ports'
+   rule allows (a method added later is free). `submit` keeps its repeat rule and has no caller. The module's
+   sentence on the wait that an answer settles is true of `submit` alone. `submit` and `call` keep separate
+   histories of ids, and no rule crosses the two: a `call` under an id that `call` spent sends nothing and
+   answers `Invalid`. `quote` reads sizes alone, so a caller prices a request before it holds or sends a byte.
+2. `call` returns its answer, where the M0 contract has work that outlasts a call complete as an intake event.
+   One model turn is one send, reserved before it and settled after it inside one kernel call, and a call that
+   returns its answer needs no stored state for a request in flight. Its correlation id pairs one reservation
+   with one attempt; it settles no wait, and no completion event follows it.
+3. `call` returns an error type of its own, `ModelError`, as the record store's commit returns `CommitError`.
+   This adds an exception to "One port error, in its own module" and to "Port traits are synchronous and
+   object-safe", which say that every fallible port method but the commit returns `PortError`. The other way
+   was seven kinds added to the `PortErrorKind` that every port shares, where six of them mean nothing to any
+   other port and a caller would need a wildcard arm for the kinds of other ports. `ModelError::new` keeps its
+   detail as `PortError::new` keeps one, so the bound of 1,024 bytes and its cut rule have one home. It has no
+   `Display` and no `std::error::Error`; its detail is for a person at the adapter's side, and the kernel
+   stores and replies the class alone.
+4. The classes (`ModelFault`), the recoveries (`ModelRecovery`) and the stop reasons (`StopReason`) are closed
+   enums with no `#[non_exhaustive]`. Each class has one recovery, one charge and one fixed name, each a total
+   function of the core with no wildcard arm, which `#[deny(clippy::wildcard_enum_match_arm,
+   clippy::match_wildcard_for_single_variants)]` keeps so: `Throttled` (`throttled`) and `Overloaded`
+   (`overloaded`) back off, `TooLong` (`too-long`) compacts, `Server` (`server`) and `Unknown` (`unknown`)
+   retry, and `Invalid` (`invalid`) and `Unauthorized` (`unauthorized`) stop. `charge(hold)` is the hold for
+   `Server` and `Unknown` and zero for the rest, so a later unit passes its result to the settle. A refused
+   answer is no class: it is an answer with `StopReason::Refused`, and it charges its cost as every answer
+   does. An adapter that cannot show that a failed request went unbilled reports `Server` or `Unknown`.
+5. `InMemoryModelAccess` is a seeded stand-in and stays the port's one in-memory adapter. `new(seed)` beside
+   `Default`, which is `new(0)`, departs from the M0 rule that an in-memory adapter derives `Default` and has
+   no `new`: the seed is what a later unit passes from `InMemoryPorts::new(seed)`, and the stand-in holds it
+   as a number and reads no entropy port, so no id that a seed mints moves. Its answer is a function of the
+   seed and of the request's prompt, model and output limit: up to 32 bytes of a BLAKE3 digest framed as the
+   operation id frames its fields. Its controls are one scripted fault (`fail_next`), a standing hook that
+   each sent call runs with the adapter's lock released (`on_call`), and the log of every sent call
+   (`calls`). A spent call is not sent: it adds no log entry, leaves the scripted fault armed and runs no
+   hook. Its prices, `PRICE_IN` of 1,000 and `PRICE_OUT` of 4,000 billionths of a dollar a byte, are working
+   values with no measurement behind them, and its quote reads lengths alone. The stand-in's answer costs at
+   most its quote by construction; a real adapter owes that premise and measures it (OQ4).
+
+The suite of the two methods, `conformance_calls(model, requests, run)`, stands beside `conformance`, which
+keeps its parameters. It mints two correlation ids at time 0 from `run` with the draws `0x8000` and `0x8001`,
+apart from the submit helper's draws, and checks three rules through the trait: equal quotes for equal
+arguments, an answer under a fresh id that costs at most its quote, and `Invalid` for a second call under each
+id, with the same request and with the other one.
+
 ## Kernel verbs
 
 ### Fifteen verbs on one handle, split between the run and the host

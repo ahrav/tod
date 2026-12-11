@@ -805,13 +805,160 @@ mod conformance {
     }
 
     mod model_access {
-        use tod_core::ports::model_access::{InMemoryModelAccess, conformance};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use tod_core::ports::model_access::{
+            InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRequest, Sent,
+            conformance, conformance_calls,
+        };
+        use tod_core::records::{CorrelationId, InstructionVersion, ModelVersion, Timestamp};
 
         #[test]
         fn in_memory() {
+            // Each adapter value keeps its own acceptance history, so `fresh` can reuse run 1.
             let model = InMemoryModelAccess::default();
             conformance(&model, [b"first\0\xff request", b"second request"], 1);
             conformance(&model, [b"first\0\xff request", b"second request"], 2);
+            let fresh = InMemoryModelAccess::default();
+            conformance(&fresh, [b"first\0\xff request", b"second request"], 1);
+
+            let models = ["model-1", "model-2"].map(|text| ModelVersion::new(text).unwrap());
+            let instructions = InstructionVersion::new("instructions-1").unwrap();
+            let first = ModelRequest {
+                prompt: b"first\0\xff request",
+                breakpoints: &[5, 10],
+                model: &models[0],
+                instructions: &instructions,
+                max_output: 8,
+            };
+            let second = ModelRequest {
+                prompt: b"second request",
+                breakpoints: &[6, 13],
+                model: &models[1],
+                instructions: &instructions,
+                max_output: 64,
+            };
+            conformance_calls(&model, [&first, &second], 3);
+            conformance_calls(&model, [&first, &second], 4);
+
+            let sent = |correlation, request: &ModelRequest<'_>| Sent {
+                correlation,
+                prompt: request.prompt.to_vec(),
+                breakpoints: request.breakpoints.to_vec(),
+                model: request.model.clone(),
+                instructions: request.instructions.clone(),
+                max_output: request.max_output,
+            };
+            let suite_id = |run: u128, draw| {
+                CorrelationId::mint(Timestamp::from_millis(0), (run << 16) | draw).unwrap()
+            };
+            let expected: Vec<Sent> = [3, 4]
+                .into_iter()
+                .flat_map(|run| {
+                    [
+                        sent(suite_id(run, 0x8000), &first),
+                        sent(suite_id(run, 0x8001), &second),
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                model.calls(),
+                expected,
+                "the log holds each sent call in order, and no spent call"
+            );
+
+            let mut draw = 0;
+            let mut fresh_id = || {
+                draw += 1;
+                CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap()
+            };
+            let spent = suite_id(3, 0x8000);
+            for fault in ModelFault::ALL {
+                let scripted = ModelError::new(fault, &format!("scripted {}", fault.as_str()));
+                model.fail_next(scripted.clone());
+                let logged = model.calls().len();
+                let refused = model.call(spent, &second).unwrap_err();
+                assert_eq!(refused.fault(), ModelFault::Invalid);
+                assert_ne!(
+                    refused, scripted,
+                    "a spent call leaves the scripted fault armed"
+                );
+                assert_eq!(model.calls().len(), logged);
+                let correlation = fresh_id();
+                assert_eq!(model.call(correlation, &first), Err(scripted.clone()));
+                assert_eq!(model.calls().len(), logged + 1);
+                assert_eq!(model.calls().last(), Some(&sent(correlation, &first)));
+                let repeat = model.call(correlation, &first).unwrap_err();
+                assert_eq!(repeat.fault(), ModelFault::Invalid);
+                assert_ne!(repeat, scripted);
+                assert_eq!(model.calls().len(), logged + 1);
+                assert!(model.call(fresh_id(), &first).is_ok());
+            }
+
+            for seed in [0, 1, 63, u64::MAX] {
+                let one = InMemoryModelAccess::new(seed).call(fresh_id(), &second);
+                let two = InMemoryModelAccess::new(seed).call(fresh_id(), &second);
+                assert_eq!(one, two, "seed {seed}: the answer reads no correlation id");
+                assert!(one.is_ok());
+            }
+            assert_eq!(
+                InMemoryModelAccess::default().call(fresh_id(), &first),
+                InMemoryModelAccess::new(0).call(fresh_id(), &first)
+            );
+            let mut output = |seed| {
+                InMemoryModelAccess::new(seed)
+                    .call(fresh_id(), &second)
+                    .unwrap()
+                    .output
+            };
+            assert_ne!(output(0), output(1));
+
+            let forward = InMemoryModelAccess::new(7);
+            let backward = InMemoryModelAccess::new(7);
+            let forward_first = forward.call(fresh_id(), &first);
+            let forward_second = forward.call(fresh_id(), &second);
+            let backward_second = backward.call(fresh_id(), &second);
+            let backward_first = backward.call(fresh_id(), &first);
+            assert_eq!(
+                forward_first, backward_first,
+                "the answer reads no call order"
+            );
+            assert_eq!(
+                forward_second, backward_second,
+                "the answer reads no call order"
+            );
+
+            // The adapter releases its lock before it runs the hook, so the hook's `calls` returns.
+            let hooked = Arc::new(InMemoryModelAccess::default());
+            let runs = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (weak, counted, observed) = (Arc::downgrade(&hooked), runs.clone(), seen.clone());
+            hooked.on_call(Box::new(move || {
+                let adapter = weak.upgrade().unwrap();
+                counted.fetch_add(1, Ordering::SeqCst);
+                let last = adapter.calls().last().map(|entry| entry.correlation);
+                let quote = adapter.quote(&ModelVersion::new("model-1").unwrap(), 15, 8);
+                observed.lock().unwrap().push((last, quote));
+            }));
+            let in_flight = fresh_id();
+            assert!(hooked.call(in_flight, &first).is_ok());
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            let quote = hooked.quote(first.model, 15, 8);
+            assert_eq!(*seen.lock().unwrap(), [(Some(in_flight), quote)]);
+            assert!(hooked.call(in_flight, &first).is_err());
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "a spent call runs no hook");
+            let later = Arc::new(AtomicUsize::new(0));
+            let counted_later = later.clone();
+            hooked.on_call(Box::new(move || {
+                counted_later.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert!(hooked.call(fresh_id(), &second).is_ok());
+            assert_eq!(
+                (runs.load(Ordering::SeqCst), later.load(Ordering::SeqCst)),
+                (1, 1),
+                "a later hook replaces the first"
+            );
         }
     }
 
