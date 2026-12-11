@@ -176,6 +176,7 @@ impl SqliteStore {
             clock,
             false,
             true,
+            Some(&path),
             schema.map(|schema| (meta, schema)),
         )
     }
@@ -208,8 +209,9 @@ impl SqliteStore {
     /// keeps every frame it holds, a peer's frames committed during the checks among them. Where the log reads
     /// absent or empty as the refusal returns, the close runs the checkpoint, which folds nothing and removes the
     /// empty log and index that the connection opened; frames that a peer commits between that read and the close
-    /// are folded into the main file. A refused pending step can leave uncommitted frames in the log that the
-    /// engine's cache spilled before the step failed; recovery reads past them.
+    /// are folded into the main file. `open` reads the log's length by the path it took, whose bytes need not be commentlint: allow(JUDGE)
+    /// UTF-8. A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before commentlint: allow(JUDGE)
+    /// the step failed; recovery reads past them. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///
@@ -253,7 +255,7 @@ impl SqliteStore {
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| validate(&connection, layout::STEPS, &path));
         // The connection opens at the engine's default sync level, `FULL`, whether or not the statement took effect.
-        Self::settle(connection, clock, false, true, checked)
+        Self::settle(connection, clock, false, true, Some(&path), checked)
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -343,7 +345,7 @@ impl SqliteStore {
         let mut full = false;
         let checked =
             admit(&connection, &mut full).and_then(|main| validate(&connection, steps, &main));
-        Self::settle(connection, clock, keep, full, checked)
+        Self::settle(connection, clock, keep, full, None, checked)
     }
 
     /// An admitted handle takes back `keep`, the close checkpoint setting that the connection had before the commentlint: allow(JUDGE)
@@ -352,16 +354,21 @@ impl SqliteStore {
     /// takes back `keep`, and a close checkpoint removes the empty log and index that the connection opened. A commentlint: allow(JUDGE)
     /// checkpoint at a lower level, such as `OFF`, would fold a peer's later frames into the main file unsynced. commentlint: allow(JUDGE)
     /// The attachment check comes before that readback, and the main log's length says nothing of an attached commentlint: allow(JUDGE)
-    /// database's log. commentlint: allow(JUDGE)
+    /// database's log. `open` and `create` pass `main`, the main file's path as they took it, whose bytes need not commentlint: allow(JUDGE)
+    /// be UTF-8; `from_connection` passes none, and `settle` then reads the connection's own name, which `admit` commentlint: allow(JUDGE)
+    /// refuses as no name before the first read where it is no UTF-8. commentlint: allow(JUDGE)
     fn settle(
         connection: Connection,
         clock: HostClock,
         keep: bool,
         full: bool,
+        main: Option<&Path>,
         checked: Result<(Meta, Vec<layout::SchemaRow>), OpenError>,
     ) -> Result<Self, OpenError> {
-        let empty = |main: &str| !main.is_empty() && log_len(Path::new(main)).is_ok_and(|n| n == 0);
-        let released = (checked.is_ok() || full && connection.path().is_some_and(empty))
+        let main = main.or_else(|| connection.path().map(Path::new));
+        let empty =
+            |main: &Path| !main.as_os_str().is_empty() && log_len(main).is_ok_and(|n| n == 0);
+        let released = (checked.is_ok() || full && main.is_some_and(empty))
             .then(|| connection.set_db_config(NO_CHECKPOINT, keep));
         let (meta, schema) = checked?;
         released.transpose().map_err(OpenError::engine(HOLD_LOG))?;
