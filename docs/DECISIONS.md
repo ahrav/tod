@@ -2495,10 +2495,13 @@ judges the one it is given.
   reference kernel's outcome commit does exactly that, and a single-record commit that marks a send, rewrites
   the payload's hash, puts a `Confirmed` outcome with no receipt or a `Failed` or `Unknown` one with a receipt,
   answers an operation that already held a receipt, or puts the record again unchanged is judged like any
-  other. The receipt rule recognizes a possible outcome;
-  it checks no receipt's value against the destination. The exemption reads the
-  shape of the put: the snapshots and the lease are its inputs (decision 7), and they carry the destination's
-  answer only through that put.
+  other. Before the exemption is granted, the earlier snapshot's log of the operation's own destination holds a
+  send of the operation's id, and for a `Confirmed` put a held write of that id with the put's receipt, as the
+  lead ruled on the fourth round's C7. A put that this evidence contradicts, such as a `Failed` put with no send
+  or a `Confirmed` put whose receipt differs from the held write's, is judged like any other difference. The
+  snapshots and the lease are the exemption's inputs (decision 7); the logs are cumulative, so the send and the
+  write may come from any earlier call, and the evidence shows a possible outcome without naming the send that
+  answered.
 - `i6_h` judges the commit in which a task enters `Cancelled`, and no change of the holder or the expiry, so a
   finish that clears the holder and keeps the token passes.
 - No rule reads what the first `dispatch` that meets an unknown outcome returns, the order of `dispatch`'s
@@ -2611,7 +2614,7 @@ combination of the inputs its clause names, and each case compares the clauses a
 written from the decision text above: positions and event sets for `i1_a`, `i1_b` and `end_intake`; event and
 wait for `i3_a`; cursor, stored failure, pending event, age and answer for `i5_e`; wait states, times and
 deadlines for `i3_c` and `i3_d`; task states and tokens for `i6_h`; state pairs and changes for `i2_a`; lease
-task, token and difference for `i6_c`; operation, task, receipt, write and send for `end_operations`; wait and
+task, token, difference, send and held write for `i6_c`; operation, task, receipt, write and send for `end_operations`; wait and
 completion for `end_waits`; task, plan and a pair of rows for `end_work`. One case a kind strips every record
 kind its functions do not name and compares the whole result with the full history's. The single edits stay,
 since each names the check it breaks. A table covers the inputs it lists and no others: a defect that reads an

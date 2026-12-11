@@ -109,9 +109,10 @@ fn handed_over(before: &Snapshot, after: &Snapshot, from: &Operation, to: &Opera
 /// `I6.c, I6.d` alone; with a matching token, a `Cancelled` task reports I6.h. The delivery exemption applies
 /// when exactly one record changes: an operation of `task` that moves from `Dispatched` or `Unknown` with no
 /// receipt to `Confirmed`, `Failed` or `Unknown`, with every field other than its state and receipt unchanged.
-/// The later operation holds a receipt exactly where its state is `Confirmed`. The snapshots carry the
-/// destination's answer only through the operation's later state and receipt, so any receipt value meets the
-/// receipt rule for `Confirmed`.
+/// The later operation holds a receipt exactly where its state is `Confirmed`. The exemption also asks the
+/// destination's evidence in `before`: its log holds a send of the operation's id, and for `Confirmed` it holds
+/// the operation's write with the later receipt. This evidence shows that an answer is possible, and it leaves
+/// open which send the answer came from.
 pub fn i6_c(before: &Snapshot, after: &Snapshot, task: TaskId, token: FencingToken) -> Tally {
     let mut check = Check::new("i6_c");
     let diff = RecordDiff::between(before, after);
@@ -143,7 +144,11 @@ fn answers_a_delivery(
     };
     let mut answered = earlier.clone();
     (answered.state, answered.receipt) = (later.state, later.receipt.clone());
+    let log = before.destinations().get(&earlier.destination);
+    let kept = before.held_write(earlier).map(|write| &write.receipt);
     earlier.task == task
+        && log.is_some_and(|log| log.sends.contains(id))
+        && (later.state != Confirmed || kept == later.receipt.as_ref())
         && matches!(earlier.state, Dispatched | Unknown)
         && matches!(later.state, Confirmed | Failed | Unknown)
         && later.state != earlier.state
@@ -174,6 +179,10 @@ mod tests {
         fixture.wait(2, 2, 2_000, WaitState::Open);
         fixture.operation(2, TRACKER, OperationState::Dispatched, None);
         fixture.operation(1, MAIL, OperationState::Unknown, None);
+        for (task, to) in [(2, TRACKER), (1, MAIL)] {
+            fixture.send(task, to);
+            fixture.write(task, to, to);
+        }
         let mut states = vec![fixture.clone()];
         let mut next = |at: u64, change: &dyn Fn(&mut Fixture)| {
             fixture.at = at;
@@ -433,13 +442,28 @@ mod tests {
             .into_iter()
             .flat_map(|held| (4..=6).map(move |stored| (held, stored)))
         {
-            for earlier in OPERATION_STATES {
+            let evidence = [
+                (true, Some(MAIL)),
+                (true, Some("other")),
+                (true, None),
+                (false, Some(MAIL)),
+            ];
+            for (earlier, (sent, kept)) in OPERATION_STATES
+                .into_iter()
+                .flat_map(|earlier| evidence.map(move |logged| (earlier, logged)))
+            {
                 let mut before = Fixture::new(1_000);
                 if let Some(state) = held {
                     before.task(1, state, stored);
                 }
                 before.task(2, TaskState::Running, 1);
                 before.operation(1, MAIL, earlier, None);
+                if sent {
+                    before.send(1, MAIL);
+                }
+                if let Some(kept) = kept {
+                    before.write(1, MAIL, kept);
+                }
                 before.operation(2, TRACKER, Dispatched, None);
                 before.wait(7, 1, 5_000, WaitState::Open);
                 let answered = |state: &Fixture, task: u128, to: &str, later: OperationState| {
@@ -507,7 +531,9 @@ mod tests {
                 for later in OPERATION_STATES {
                     let exempt = matches!(earlier, Dispatched | Unknown)
                         && matches!(later, Confirmed | Failed | Unknown)
-                        && later != earlier;
+                        && later != earlier
+                        && sent
+                        && (later != Confirmed || kept == Some(MAIL));
                     differences.push((
                         "its own outcome",
                         answered(&before, 1, MAIL, later),
@@ -528,7 +554,9 @@ mod tests {
                         (false, Some(TaskState::Cancelled), _) => &["I6.h"],
                         (false, ..) => &[],
                     };
-                    let case = format!("{held:?} token {stored}, {earlier:?}, {name}: {found:?}");
+                    let case = format!(
+                        "{held:?} token {stored}, {earlier:?}, sent {sent}, kept {kept:?}, {name}: {found:?}"
+                    );
                     assert_eq!(found.premises["i6_c"], u64::from(!unjudged), "{case}");
                     let clauses: Vec<_> =
                         found.violations.iter().map(|found| found.clause).collect();
@@ -562,6 +590,49 @@ mod tests {
                 let tally = i6_c(&before.snapshot(), &after.snapshot(), task_id(1), token(5));
                 assert_violation(&tally, "i6_c", clause, &lease);
                 assert_eq!(tally.premise_count("i6_c"), 1, "{earlier:?} to {later:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_outcome_the_destination_log_contradicts_is_judged_by_i6_c() {
+        use OperationState::{Confirmed, Dispatched, Failed, Unknown};
+        let lease = Concern::Key(Key::Task(task_id(1)));
+        for (held, stored, clause) in [
+            (TaskState::Running, 4, Some("I6.c, I6.d")),
+            (TaskState::Cancelled, 5, Some("I6.h")),
+            (TaskState::Running, 5, None),
+        ] {
+            for (earlier, later, sent, kept) in [
+                (Dispatched, Failed, false, None),
+                (Unknown, Failed, false, None),
+                (Dispatched, Unknown, false, None),
+                (Dispatched, Confirmed, false, Some(MAIL)),
+                (Dispatched, Confirmed, true, Some("other")),
+                (Unknown, Confirmed, true, Some("other")),
+                (Unknown, Confirmed, true, None),
+            ] {
+                let mut before = Fixture::new(1_000);
+                before.task(1, held, stored);
+                before.operation(1, MAIL, earlier, None);
+                if sent {
+                    before.send(1, MAIL);
+                }
+                if let Some(kept) = kept {
+                    before.write(1, MAIL, kept);
+                }
+                let mut after = before.clone();
+                after.edit_operation(1, MAIL, |operation| {
+                    operation.state = later;
+                    operation.receipt = (later == Confirmed).then(|| receipt(MAIL));
+                });
+                let tally = i6_c(&before.snapshot(), &after.snapshot(), task_id(1), token(5));
+                let case = format!("{held:?} token {stored}, {earlier:?} to {later:?}, {kept:?}");
+                assert_eq!(tally.premise_count("i6_c"), 1, "{case}: sent {sent}");
+                match clause {
+                    Some(clause) => assert_violation(&tally, "i6_c", clause, &lease),
+                    None => assert!(tally.is_clean(), "{case}: {tally:?}"),
+                }
             }
         }
     }
