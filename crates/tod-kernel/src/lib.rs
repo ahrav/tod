@@ -19,7 +19,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Event, Key, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
@@ -68,10 +68,12 @@ pub enum KernelError {
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
     /// The record's state machine rejects the requested transition, a step or a new wait or intent names a task
-    /// that is not `Running`, or a finish would leave an operation unsent.
+    /// that is not `Running`, a finish meets an open wait of its task, a step marks a completion handled while
+    /// its wait is absent or `Open`, or a `Continue` step marks an event handled and names no wait of its task
+    /// and no effect.
     IllegalTransition,
-    /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
-    /// a completion and its wait belong to different tasks.
+    /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, a
+    /// completion and its wait belong to different tasks, or a registration names another task's wait.
     WrongTask,
     /// A completion event lacks the wait's correlation id.
     NotCorrelated,
@@ -199,7 +201,16 @@ macro_rules! stored {
     )+};
 }
 
-stored!(Scope, Event, Task, Wait, Operation, SourceCursor);
+stored!(
+    Scope,
+    Event,
+    Task,
+    Wait,
+    Operation,
+    SourceCursor,
+    Link,
+    Claim
+);
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
 /// `Unavailable`.

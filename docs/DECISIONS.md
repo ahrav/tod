@@ -3639,6 +3639,89 @@ records and by no working set). It was weighed against one method for each looku
 trait that seven types implement, and against a default body over `scan`, which lets an adapter that forgets a
 read scan in silence.
 
+### The staged finish, a completion beside its settled wait, and a handled mark that names its continuation
+
+Decisions 6, 7 and 8 of the tasks, ledger and gate specification change three rules of the kernel. This entry
+extends the task bullet of decision 9 of the contract (#1), "a step parks into `Waiting` only with an open wait",
+with its mirror: the edge from `Running` to `Done` in `machines::task` is legal only with no open wait, and no
+other edge changes. It replaces the sentences on `commit_step`, `register_wait` and `settle_wait` in "The
+reference kernel's verb bodies" where they differ from what follows, and it closes the two questions that
+"`commit_step` refuses two steps, by the decision panel's ruling" left open for the tasks, leases and waits
+package.
+
+**The order of `commit_step`.** The fence first (`NotFound`, `NotLeased`, `LeaseLost`), then a task that is not
+`Running` (`IllegalTransition`). The step's waits are read: a stored correlation id keeps its stored wait, with
+the wait's task, and a new wait is planned `Open`, or `Completed` beside its pending completion. Each handled
+event in list order: `NotFound`, `WrongTask`, then the completion rule. Then the continuation rule, once. Then a
+park's witness as before, or a finish's wait check, `Unproven(Evidence)` and `Unproven(ProtectedCheck)`. Every
+refusal stands before the first blob put, so a refused step stores nothing; `TooLarge` comes last, from the
+store's answer to the commit.
+
+**A staged finish (decision 6).** A finishing step names the first check it fails and commits nothing, so the task
+stays `Running` and a later finish is judged afresh.
+
+- The wait check: no wait of the task is `Open`, the step's own waits counted. A finishing step whose new wait is
+  born `Completed` passes; one whose new wait is planned `Open` is refused with `IllegalTransition`.
+- `Evidence`: every operation of the task, read through `OperationTask`, and the stored operation of each effect
+  the step names, by its derived id, is `Confirmed`. A finish that names a confirmed action again commits; one that
+  carries a new intent is refused. A task with an operation that is `Intended`, `Dispatched`, `Unknown` or `Failed`
+  ends by `cancel_task`. This closes the finish over an `Unknown` operation with no write held, which the reference
+  kernel admitted.
+- `ProtectedCheck`: a task that serves the goal passes. For a task that serves a finding the scope chain is read
+  first, and a chain that cannot be resolved fails the stage. A link counts where it stands under `OwnerLinkTo` of
+  the finding, its origin is `Owner`, its kind text is `judges` and every scope of the chain can read its
+  compartment. The claims are read under `ResultOf` of the finding. A counted link fails where its evidence holds
+  other than one blob, where a `Disputed` claim holds that blob, or where no `Verified` claim holds it; the claim it
+  counts is the first `Verified` one in key order. No rule reads a claim's flag, run, scope or compartment. An owner
+  link outside the read set does not block; it belongs to the stage `UnseenRun`, which waits.
+- The finish reads through indexed entries with the host's own reach, never through `read`. Its commit puts the
+  task under the version read first, which guards the set of the task's operations, and checks each scope of the
+  chain and each counted link with its counted claim. A moved guard starts a fresh judgment, so a result that turns
+  `Disputed` under the finish gives `Unproven(ProtectedCheck)`. A verdict over more links than the transaction bound
+  holds, about thirty under a chain of two, is refused `TooLarge`.
+
+This answers, for this package, the sentence of the integrity specification (#23) that left several results on
+one judge link to the checker's package: a `Disputed` result on a link's copy fails the link whatever stands beside
+it, and a link whose evidence holds other than one blob fails. The checker's package widens the second rule when a
+link of several blobs has a reader.
+
+**A completion leaves `Pending` only beside its settled wait (decision 7).** This answers the contract's OQ2 and
+the simulation rig's OQ1. At every commit boundary each `Handled` event that carries a correlation id has the wait
+of that id stored in a state other than `Open`.
+
+- A step that lists a pending completion as handled is refused with `IllegalTransition` where its wait is absent,
+  stored `Open` or planned `Open` by the step, and admitted where the wait is stored settled or born `Completed` in
+  the step. The reference kernel skipped the check for a wait the step named, and for one stored `Open`. The
+  rule reads the wait of the event's correlation id whatever task that wait serves, so an event bound to the
+  step's task beside another task's settled wait is admitted; the invariant asks only that the wait be settled.
+- `settle_wait` with a completion answers in one order: `NotRegistered`, `NotFound` for an absent event,
+  `NotCorrelated`, `WrongTask`, then the wait's state. A completion offered to a settled wait ends `Handled` and
+  bound to the wait's task in a commit of the event alone, and the call returns `AlreadySettled(state)` with the
+  wait's row and version unchanged; an event already `Handled`, bound or not, is left as stored. That branch can now
+  return `Contended` or `Unavailable`. A timeout offered to a settled wait answers `AlreadySettled(state)` at any
+  store time.
+- A `register_wait` or a step whose own commit stored a wait `Open` reads that id's pending events once more, to
+  the end, and settles the wait with the completion the matching helper returns, as `settle_wait` does.
+  `register_wait` then returns `Completed`, or the state `settle_wait` reports; a parking step returns `Ok` with its
+  task `Pending`. Where that read or that second commit fails, the wait stays stored `Open`, `register_wait` returns
+  `Open` and a step returns `Ok`; the host's poll settles the wait. A registration that finds the wait stored takes
+  no second look.
+- `register_wait` refuses a repeat of a stored correlation id by a task other than the stored wait's task with
+  `WrongTask`, and a repeat by the wait's own task keeps answering the stored state and writes nothing. This narrows
+  the sentence of decision 8 of the contract, "Registering an existing correlation id changes nothing. It returns
+  the stored state.", which the reference kernel followed for any caller.
+
+**A handled mark names its continuation (decision 8).** A `Continue` step that marks an event handled commits only
+where a wait the step names is stored, or put by its commit, with the lease's task as its task, or the step names
+an effect, stored ahead or put by its commit. The named wait's state is not read, so a run that called
+`register_wait` or `request_effect` first names that request again, also after the wait settled. Another task's
+wait does not count, which the reference kernel admitted. Both refusals are `IllegalTransition`. A park still needs
+an open wait of the task after its commit, and a finishing step with a bare mark stays legal.
+
+What waits: a registration that overlaps a finish under one lease is not seen by that finish, since a
+registration puts no task row; an owner link or a result first committed after a finish read the finding's links is
+ordered after that finish.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

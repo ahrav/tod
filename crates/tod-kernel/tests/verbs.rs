@@ -25,7 +25,7 @@ use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
     Step, StepEnd,
 };
-use tod_kernel::{DenialKind, Kernel, KernelError};
+use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
 mod support;
 
@@ -849,10 +849,24 @@ fn a_task_that_is_not_running_takes_no_step_wait_or_intent_and_stores_no_payload
         "no blob put"
     );
     assert_eq!(rig.event_status(foreign), EventStatus::Pending);
-    // A finished task's lease adds no wait and no intent.
+    // A finish over the parked step's open wait is refused, and the task stays running until a timeout
+    // settles that wait.
     let lease = rig.kernel.claim(lease.task).unwrap();
-    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-    assert_eq!(rig.kernel.commit_step(&lease, finish), Ok(()));
+    let finish = || Step::new(vec![], vec![], vec![], StepEnd::Finish);
+    assert_eq!(
+        rig.kernel.commit_step(&lease, finish()),
+        Err(KernelError::IllegalTransition)
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    assert_eq!(
+        rig.kernel.settle_wait(correlation, Settlement::Timeout),
+        Ok(SettleOutcome::Settled)
+    );
+    // A finished task's lease adds no wait and no intent.
+    assert_eq!(rig.kernel.commit_step(&lease, finish()), Ok(()));
     let late = rig.correlation();
     let waited = rig.kernel.register_wait(&lease, wait_on(late, START + 90));
     assert_eq!(waited, Err(KernelError::IllegalTransition));
@@ -1025,15 +1039,23 @@ fn receipts_and_lookups_settle_an_unknown_outcome_once() {
         Ok(OperationState::Confirmed)
     );
     assert_eq!((scripted.hooks_ran(), scripted.faults_ran()), (1, 1));
-    // A finished task refuses a cancel.
-    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-    assert_eq!(rig.kernel.commit_step(&lease, finish), Ok(()));
-    let done = rig.row(&Key::Task(lease.task));
+    // A task with a `Failed` operation cannot finish, and it ends by a cancel.
+    let finish = || Step::new(vec![], vec![], vec![], StepEnd::Finish);
     assert_eq!(
-        rig.kernel.cancel_task(lease.task),
+        rig.kernel.commit_step(&lease, finish()),
+        Err(KernelError::Unproven(CheckStage::Evidence))
+    );
+    assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Cancelled);
+    // A finished task refuses a cancel.
+    let finished = rig.leased_task("finished");
+    assert_eq!(rig.kernel.commit_step(&finished, finish()), Ok(()));
+    let done = rig.row(&Key::Task(finished.task));
+    assert_eq!(
+        rig.kernel.cancel_task(finished.task),
         Err(KernelError::IllegalTransition)
     );
-    assert_eq!(rig.row(&Key::Task(lease.task)), done);
+    assert_eq!(rig.row(&Key::Task(finished.task)), done);
 }
 
 #[test]
@@ -1441,19 +1463,34 @@ fn a_step_marks_a_bound_completion_handled_only_beside_its_wait() {
         (EventStatus::Handled, Some(lease.task))
     );
     assert_eq!(rig.wait(awaited).state, WaitState::Completed);
-    // A completion whose wait is stored before the step may be marked beside an intent.
+    // A completion whose wait is stored `Open` stays pending beside an intent, and the same step marks it
+    // once a timeout settled that wait.
     let later = rig.correlation();
     let registered = rig.kernel.register_wait(&lease, wait_on(later, START + 50));
     assert_eq!(registered, Ok(WaitState::Open));
     let late = arrival("late").with_task(lease.task);
     let late = rig.take_in(late.with_correlation_id(later));
-    let step = Step::new(
-        vec![late],
-        vec![],
-        vec![comment(b"after")],
-        StepEnd::Continue,
+    let step = || {
+        Step::new(
+            vec![late],
+            vec![],
+            vec![comment(b"after")],
+            StepEnd::Continue,
+        )
+    };
+    assert_eq!(
+        rig.kernel.commit_step(&lease, step()),
+        Err(KernelError::IllegalTransition)
     );
-    assert_eq!(rig.kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(rig.event_status(late), EventStatus::Pending);
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    assert_eq!(
+        rig.kernel.settle_wait(later, Settlement::Timeout),
+        Ok(SettleOutcome::Settled)
+    );
+    assert_eq!(rig.kernel.commit_step(&lease, step()), Ok(()));
     assert_eq!(rig.event_status(late), EventStatus::Handled);
 }
 
@@ -1682,7 +1719,7 @@ fn a_finish_is_refused_while_an_operation_waits_for_its_send() {
         .commit_step(&lease, finish(vec![effect(b"in the finish")]));
     assert_eq!(
         refused,
-        Err(KernelError::IllegalTransition),
+        Err(KernelError::Unproven(CheckStage::Evidence)),
         "its own new intent"
     );
     assert_eq!(rig.row(&Key::Task(lease.task)), before);
@@ -1700,7 +1737,7 @@ fn a_finish_is_refused_while_an_operation_waits_for_its_send() {
     let refused = rig.kernel.commit_step(&lease, finish(vec![]));
     assert_eq!(
         refused,
-        Err(KernelError::IllegalTransition),
+        Err(KernelError::Unproven(CheckStage::Evidence)),
         "an earlier intent"
     );
     assert_eq!(
