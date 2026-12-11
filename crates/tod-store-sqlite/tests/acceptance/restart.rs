@@ -1,6 +1,7 @@
 //! `restart_cost_bounded`: two stores with equal current state, store A after N commits of history and store B
-//! after 10 N, run `from_connection` and answer `get`, the four indexed reads and two misses with equal results
-//! and progress callback counts that differ by at most 64. The restart bound applies only to stores measured
+//! after 10 N, run `from_connection` and answer `get`, the four indexed reads, two misses and the reads a verb
+//! makes through the eight later entries with equal results and progress callback counts that differ by at most
+//! 64. The restart bound applies only to stores measured
 //! after a clean close, which removes the write-ahead log.
 
 use std::fs;
@@ -10,12 +11,14 @@ use std::sync::atomic::Ordering;
 
 use rusqlite::Connection;
 use tod_core::ports::record_store::{
-    Expect, PageLimit, PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
+    DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
+    Transaction, Versioned,
 };
 use tod_core::records::{
-    CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
-    EventKind, EventStatus, Key, ScopeId, Serves, SourceId, Task, TaskId, Timestamp, Trigger, Wait,
-    WaitState,
+    CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId,
+    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key, Link,
+    LinkId, LinkKind, Operation, OperationId, Origin, RunId, ScopeId, Serves, SourceId, Statement,
+    SubjectId, Task, TaskId, Timestamp, Trigger, Wait, WaitState,
 };
 use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
 
@@ -156,8 +159,8 @@ fn copy_store(from: &Path, to: &Path) {
     harness::owner_file(&to.join(FILE_NAME), &bytes);
 }
 
-/// What one store answers, with the engine operations each answer cost: the open, `get`, the four indexed reads
-/// and two misses.
+/// What one store answers, with the engine operations each answer cost: the open, `get`, the four indexed reads,
+/// two misses and the eight reads through the later entries.
 #[derive(Debug)]
 struct Costed {
     answers: (
@@ -167,9 +170,134 @@ struct Costed {
         Vec<Versioned>,
         Vec<Versioned>,
     ),
-    costs: [u64; 8],
+    costs: [u64; 16],
     misses: (Option<Versioned>, Option<Versioned>),
+    later: Vec<Vec<Versioned>>,
     scan: u64,
+}
+
+/// The current state's records that hold the later entries: a child of the task, an operation of the task, and
+/// an owner link to a subject with a verified claim of it.
+struct Later {
+    child: Task,
+    operation: Operation,
+    link: Link,
+    claim: Claim,
+}
+
+impl Later {
+    fn new(fixture: &mut Fixture) -> Self {
+        let (scope, compartment, task) = (fixture.scope, fixture.compartment, fixture.task.id);
+        let mut id = || {
+            let draw = fixture.draw();
+            (fixture.minted(), draw)
+        };
+        let (time, draw) = id();
+        let child_id = TaskId::mint(time, draw).expect("an id time inside the id range");
+        let mut child = Task::new(child_id, Serves::Goal, scope, compartment, Fixture::at());
+        child.parent_task = Some(task);
+        let effect = EffectKind::new("report").expect("a valid label");
+        let destination = DestinationId::new("tracker").expect("a valid label");
+        let operation_id =
+            OperationId::derive(compartment, task, Serves::Goal, &effect, &destination);
+        let hash = ContentHash::of(b"operation");
+        let operation = Operation::new(
+            operation_id,
+            task,
+            hash,
+            destination,
+            scope,
+            compartment,
+            Fixture::at(),
+        );
+        let (time, draw) = id();
+        let subject = SubjectId::mint(time, draw).expect("an id time inside the id range");
+        let (time, draw) = id();
+        let (link_id, from) = (LinkId::mint(time, draw), SubjectId::mint(time, draw + 1));
+        let link = Link::new(
+            link_id.expect("an id time inside the id range"),
+            from.expect("an id time inside the id range"),
+            subject,
+            LinkKind::new("judges").expect("a valid label"),
+            Origin::Owner,
+            scope,
+            compartment,
+            Fixture::at(),
+        );
+        let (time, draw) = id();
+        let (claim_id, run) = (ClaimId::mint(time, draw), RunId::mint(time, draw));
+        let statement = Statement::new("holds").expect("a valid statement");
+        let mut claim = Claim::new(
+            claim_id.expect("an id time inside the id range"),
+            subject,
+            statement,
+            run.expect("an id time inside the id range"),
+            false,
+            scope,
+            compartment,
+            Fixture::at(),
+        );
+        claim.state = ClaimState::Verified;
+        Self {
+            child,
+            operation,
+            link,
+            claim,
+        }
+    }
+
+    fn records(&self) -> [Record; 4] {
+        [
+            Record::Task(self.child.clone()),
+            Record::Operation(self.operation.clone()),
+            Record::Link(self.link.clone()),
+            Record::Claim(self.claim.clone()),
+        ]
+    }
+}
+
+/// The reads a verb makes through the later entries of the current state's task and subject, each followed by
+/// `cost`. The history's settled waits hold `WaitTask` of the task too, so that read takes its first page of
+/// `open` rows, the open waits, whose keys come before every history key.
+fn later_reads(
+    store: &SqliteStore,
+    fixture: &Fixture,
+    later: &Later,
+    open: usize,
+    mut cost: impl FnMut(),
+) -> Vec<Vec<Versioned>> {
+    let (task, subject) = (fixture.task.id, later.link.to);
+    let limit = PageLimit::MAX;
+    let first = PageLimit::new(open).expect("a page of the open waits");
+    let deadline = Timestamp::from_millis(AT + 3_600_000);
+    let mut answers = Vec::new();
+    for (entry, limit) in [
+        (IndexEntry::OperationTask(task), limit),
+        (IndexEntry::OwnerLinkTo(subject), limit),
+        (IndexEntry::ResultOf(subject), limit),
+        (IndexEntry::ChildOf(task), limit),
+        (IndexEntry::PendingEventTask(task), limit),
+        (IndexEntry::WaitTask(task), first),
+    ] {
+        answers.push(
+            store
+                .records_with(&entry, None, limit)
+                .expect("records_with answers"),
+        );
+        cost();
+    }
+    for (index, through) in [
+        (DueIndex::ClaimableFrom, Fixture::at()),
+        (DueIndex::OpenWaitDeadline, deadline),
+    ] {
+        answers.push(
+            store
+                .records_due(index, through, None, limit)
+                .expect("records_due answers"),
+        );
+        cost();
+    }
+    answers
 }
 
 /// Misses whose keys sort past every history event and every history delivery, so a walk of the growing kind
@@ -184,10 +312,10 @@ fn misses(fixture: &Fixture) -> (Key, DeliveryId) {
     )
 }
 
-fn measure(dir: &Path, fixture: &Fixture, current: &Event) -> Costed {
+fn measure(dir: &Path, fixture: &Fixture, current: &Event, later: &Later, open: usize) -> Costed {
     let mut connection = Connection::open(dir.join(FILE_NAME)).expect("the case's connection");
     let operations = harness::count_operations(&mut connection);
-    let mut costs = [0; 8];
+    let mut costs = [0; 16];
     let mut cost = |index: usize| costs[index] = operations.swap(0, Ordering::Relaxed);
     let store = SqliteStore::from_connection(connection, stepped()).expect("open the store");
     cost(0);
@@ -217,6 +345,10 @@ fn measure(dir: &Path, fixture: &Fixture, current: &Event) -> Costed {
         .event_by_delivery(&unused)
         .expect("a missed delivery read answers");
     cost(7);
+    let mut next = 8..;
+    let later = later_reads(&store, fixture, later, open, || {
+        cost(next.next().expect("an unbounded range"));
+    });
     drop(cost);
     let scanned = store
         .scan(RecordKind::Event)
@@ -227,6 +359,7 @@ fn measure(dir: &Path, fixture: &Fixture, current: &Event) -> Costed {
         answers: (task, delivery, summary, events, waits),
         costs,
         misses: (missed, unheard),
+        later,
         scan,
     }
 }
@@ -254,10 +387,12 @@ pub fn case() {
         task: task.clone(),
         shared: None,
     };
-    let current: Vec<Event> = (0..3)
+    let mut current: Vec<Event> = (0..3)
         .map(|n| fixture.event(EventStatus::Pending, 500 - n))
         .collect();
+    current[0].task = Some(task.id);
     let open: Vec<Wait> = (0..3).map(|_| fixture.wait(WaitState::Open)).collect();
+    let later = Later::new(&mut fixture);
     fixture.shared = Some(current[1].delivery_id.clone());
     let mut state = Transaction::new().put(Record::Task(task.clone()), Expect::Absent);
     for record in current
@@ -265,6 +400,7 @@ pub fn case() {
         .cloned()
         .map(Record::Event)
         .chain(open.iter().cloned().map(Record::Wait))
+        .chain(later.records())
     {
         state = state.put(record, Expect::Absent);
     }
@@ -278,10 +414,14 @@ pub fn case() {
     copy_store(&a, &b);
     commit_history(&b, &mut fixture, 9 * HISTORY);
     let (short, long) = (
-        measure(&a, &fixture, &current[1]),
-        measure(&b, &fixture, &current[1]),
+        measure(&a, &fixture, &current[1], &later, open.len()),
+        measure(&b, &fixture, &current[1], &later, open.len()),
     );
     assert_eq!(short.answers, long.answers, "both stores answer alike");
+    assert_eq!(
+        short.later, long.later,
+        "both stores answer the later reads alike"
+    );
     let row = |record: Record| Some(Versioned::new(record, 1));
     let rows = |records: Vec<Record>| -> Vec<Versioned> {
         let mut rows: Vec<Versioned> = records
@@ -292,6 +432,24 @@ pub fn case() {
         rows
     };
     let oldest = current.iter().map(|event| event.created_at).min();
+    let waits = rows(open.iter().cloned().map(Record::Wait).collect());
+    let later_expected = vec![
+        rows(vec![Record::Operation(later.operation.clone())]),
+        rows(vec![Record::Link(later.link.clone())]),
+        rows(vec![Record::Claim(later.claim.clone())]),
+        rows(vec![Record::Task(later.child.clone())]),
+        rows(vec![Record::Event(current[0].clone())]),
+        waits.clone(),
+        rows(vec![
+            Record::Task(task.clone()),
+            Record::Task(later.child.clone()),
+        ]),
+        waits,
+    ];
+    assert_eq!(
+        short.later, later_expected,
+        "the later reads answer the current state"
+    );
     let expected = (
         row(Record::Task(task)),
         row(Record::Event(current[1].clone())),

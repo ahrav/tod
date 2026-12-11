@@ -2,7 +2,7 @@
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass and any pending layout steps have run. `now` reads the store's clock.
 //!
-//! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the four indexed commentlint: allow(JUDGE)
+//! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed commentlint: allow(JUDGE)
 //! reads use the index columns that every put writes. A handle is quarantined when its commit meets an engine commentlint: allow(JUDGE)
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it commentlint: allow(JUDGE)
 //! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets commentlint: allow(JUDGE)
@@ -59,6 +59,8 @@ const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
 const ROLLBACK_JOURNAL: &str = "refuse a rollback journal beside the store file";
 const OPEN_FILE: &str = "open the store file";
 const PENDING_STEPS: &str = "run the pending layout steps";
+const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
+const POPULATED_STEP: &str = "check for stored records";
 const HOLD_LOG: &str = "set the close checkpoint";
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -278,8 +280,9 @@ impl SqliteStore {
     /// whose `temp` schema contains an object. In one read transaction it reads the schema table, checks the main commentlint: allow(JUDGE)
     /// file's length against its page size and page count, and reads the header and the `meta` row, in that commentlint: allow(JUDGE)
     /// order, and it then refuses a store that the engine marks read-only. Where the store's layout is older than commentlint: allow(JUDGE)
-    /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock and then the commentlint: allow(JUDGE)
-    /// steps still pending. commentlint: allow(JUDGE)
+    /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock, refuses a store commentlint: allow(JUDGE)
+    /// below layout 2 that holds a record with one `SELECT EXISTS` over the record table, and then runs the steps commentlint: allow(JUDGE)
+    /// still pending. A refusal writes nothing. commentlint: allow(JUDGE)
     ///
     /// A refused connection closes without the checkpoint, as `open`'s refused handle does, except where commentlint: allow(JUDGE)
     /// `synchronous=FULL` read back before the refusal and the main file's log reads absent or empty as the refusal commentlint: allow(JUDGE)
@@ -326,7 +329,7 @@ impl SqliteStore {
     /// `Damaged` where the engine answers "not a database" or "corrupt" at any step, where the main file's length commentlint: allow(JUDGE)
     /// is no whole number of pages, and where the main file, beside an absent or empty log, is shorter than its commentlint: allow(JUDGE)
     /// page count times its page size. commentlint: allow(JUDGE)
-    /// Then the first reason that holds from `ApplicationId` to `NewerFormLevel`, in `OpenError`'s order. commentlint: allow(JUDGE)
+    /// Then the first reason that holds from `ApplicationId` to `PopulatedOlderLayout`, in `OpenError`'s order. commentlint: allow(JUDGE)
     /// `Failed` for each refusal of the connection named above that has no variant of its own (a read-only or commentlint: allow(JUDGE)
     /// `query_only` connection, an attachment, a rollback journal, exclusive locking, the schema repair setting, a commentlint: allow(JUDGE)
     /// `temp` object), for a setting that reads back other than as set, and for any other engine or filesystem commentlint: allow(JUDGE)
@@ -524,7 +527,8 @@ fn check(
 }
 
 /// `migrate` rechecks the store under the write lock, so it applies only the steps that are still pending
-/// and refuses a store that another process moved past this binary's layout.
+/// and refuses a store that another process moved past this binary's layout. It then refuses a store below
+/// `layout::LEAST_POPULATED` that holds a record, before any step runs.
 fn migrate(
     connection: &Connection,
     steps: &[&str],
@@ -538,6 +542,12 @@ fn migrate(
             let (current, meta, schema) = check(guard, steps, main)?;
             if current == steps.len() {
                 return Ok((meta, schema));
+            }
+            if meta.layout < layout::LEAST_POPULATED && scalar(guard, POPULATED, POPULATED_STEP)? {
+                return Err(OpenError::PopulatedOlderLayout {
+                    found: meta.layout,
+                    least: layout::LEAST_POPULATED,
+                });
             }
             layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
             // `migrate` requires `check` to confirm completion before `COMMIT`, even when `apply` succeeds.
