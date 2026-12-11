@@ -3730,7 +3730,9 @@ struct Reads {
 }
 
 /// The scan keeps the held and the fresh subject alone, so a comparison with literal rows holds on a store with
-/// other subjects. Each refused commit's check compares the whole scan of the kind beside these reads.
+/// other subjects. Beside these reads, each refused commit's check compares the live handle's whole scan of the
+/// kind with its scan before, and each read through the stopped handle compares the stopped handle's whole scan
+/// of the kind with the live handle's.
 #[track_caller]
 fn every_read(handle: &dyn RecordStore, subjects: [&Key; 2], event: &Event, task: TaskId) -> Reads {
     let correlation = event
@@ -3788,6 +3790,16 @@ fn stopped_handle_refuses_commits(
     assert_eq!(every_read(store, keys, &event, task), before, "{rule}");
     let rule = "the stopped handle answers every read as the live handle does";
     assert_eq!(every_read(stopped, keys, &event, task), before, "{rule}");
+    let rule =
+        "the stopped handle's whole scan of Subject equals the live handle's before the live write";
+    let subject_scans = || {
+        (
+            scan(stopped, RecordKind::Subject),
+            scan(store, RecordKind::Subject),
+        )
+    };
+    let (stopped_scan, live_scan) = subject_scans();
+    assert_eq!(stopped_scan, live_scan, "{rule}");
     let first_reading = stopped.now().expect("the stopped handle reads the clock");
     let missing = mint.task().id;
     let later = SchemaVersion::INITIAL
@@ -3864,6 +3876,10 @@ fn stopped_handle_refuses_commits(
     };
     let rule = "the stopped handle reads a later commit of the live handle";
     assert_eq!(every_read(stopped, keys, &event, task), after, "{rule}");
+    let rule =
+        "the stopped handle's whole scan of Subject equals the live handle's after the live write";
+    let (stopped_scan, live_scan) = subject_scans();
+    assert_eq!(stopped_scan, live_scan, "{rule}");
     let rule = "the live handle reads its own commit";
     assert_eq!(every_read(store, keys, &event, task), after, "{rule}");
     let retry = put(&with_alias(&held_subject, "retried"), Expect::Version(1));
@@ -4303,6 +4319,11 @@ mod tests {
         FreezesAtARefusal,
         StoppedJudgesAFence,
         StoppedWritesAnotherSubject,
+        /// The handle's scan of Subject leaves out the row of the least key: at every scan, or, with
+        /// `after_a_live_commit`, once the kind holds more rows than at the handle's first scan of it.
+        StoppedScanLeavesOutASubject {
+            after_a_live_commit: bool,
+        },
         PagesReturnAStrayRow,
     }
 
@@ -4318,6 +4339,7 @@ mod tests {
         firsts: Mutex<Vec<Record>>,
         times: Mutex<BTreeMap<Key, Timestamp>>,
         answers: Mutex<Vec<(String, Box<dyn Any + Send>)>>,
+        first_subject_count: Mutex<Option<usize>>,
         stray: Option<Key>,
     }
 
@@ -4333,6 +4355,7 @@ mod tests {
                 firsts: Mutex::new(Vec::new()),
                 times: Mutex::new(BTreeMap::new()),
                 answers: Mutex::new(Vec::new()),
+                first_subject_count: Mutex::new(None),
                 stray: None,
             }
         }
@@ -4572,6 +4595,21 @@ mod tests {
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
             let mut rows = self.inner.scan(kind)?;
+            if let Fault::StoppedScanLeavesOutASubject {
+                after_a_live_commit,
+            } = self.fault
+                && kind == RecordKind::Subject
+                && !rows.is_empty()
+            {
+                let mut first = self
+                    .first_subject_count
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let first = *first.get_or_insert(rows.len());
+                if !after_a_live_commit || rows.len() > first {
+                    rows.remove(0);
+                }
+            }
             if self.fault == Fault::SubjectScanOrdersByDraw {
                 rows.sort_by_key(|row| match row.record().key() {
                     Key::Subject(id) => u128::from_be_bytes(id.to_bytes()) << 48,
@@ -4948,7 +4986,8 @@ mod tests {
             }
             Fault::LaggingStoppedClock
             | Fault::StoppedJudgesAFence
-            | Fault::StoppedWritesAnotherSubject => {
+            | Fault::StoppedWritesAnotherSubject
+            | Fault::StoppedScanLeavesOutASubject { .. } => {
                 conformance_indexed(&inner, &worker, &Faulty::new(&stopped, fault), 1);
             }
             _ => conformance_indexed(&Faulty::new(&inner, fault), &worker, &stopped, 1),
@@ -5244,6 +5283,18 @@ mod tests {
             (
                 Fault::StoppedWritesAnotherSubject,
                 "a commit the stopped handle refuses applies nothing",
+            ),
+            (
+                Fault::StoppedScanLeavesOutASubject {
+                    after_a_live_commit: false,
+                },
+                "the stopped handle's whole scan of Subject equals the live handle's before the live write",
+            ),
+            (
+                Fault::StoppedScanLeavesOutASubject {
+                    after_a_live_commit: true,
+                },
+                "the stopped handle's whole scan of Subject equals the live handle's after the live write",
             ),
             (
                 Fault::SummaryComparesSignedTimes,
