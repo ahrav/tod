@@ -10,7 +10,7 @@ use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, ToolReque
 
 use crate::leases::guarded;
 use crate::ledger::operation_id;
-use crate::{Kernel, KernelError, Plan, unavailable, unpack};
+use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
 /// How far `completion_of` reads a correlation id's pending events: one page of `PageLimit::MAX`, or every
 /// page to the end.
@@ -208,6 +208,7 @@ impl Kernel {
             let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
             for row in page {
                 let (event, version) = unpack::<Event>(row)?;
+                advances(after.as_ref(), &event.id)?;
                 if event.task.is_none_or(|bound| bound == wait.task) {
                     return Ok(Some((event, version)));
                 }
@@ -368,19 +369,21 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
+    use tod_core::port_error::PortError;
     use tod_core::ports::record_store::{
-        Expect, IndexEntry, PAGE_BOUND, PageLimit, Record, RecordStore, Transaction,
+        CommitError, DueIndex, Expect, IndexEntry, PAGE_BOUND, PageLimit, PendingSummary, Record,
+        RecordKind, RecordStore, Transaction, Versioned,
     };
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-        DestinationId, EffectKind, Event, EventId, EventKind, Operation, OperationId,
+        DestinationId, EffectKind, Event, EventId, EventKind, Key, Operation, OperationId,
         OperationState, Receipt, ScopeId, Serves, SourceId, TaskId, Timestamp, Trigger, Wait,
         WorkerId,
     };
 
     use super::Reach;
-    use crate::Kernel;
+    use crate::{Kernel, KernelError};
 
     /// A full page of pending events of one correlation id bound to another task, then one unbound: one page
     /// of the matching read finds no completion, and the read to the end finds the unbound event.
@@ -511,5 +514,159 @@ mod tests {
         );
         assert_eq!(ids(&kernel), Ok(want), "the 65th row on the second page");
         assert_eq!(kernel.leaves_unsent(task, [].iter()), Ok(true));
+    }
+
+    /// `Stuck` simulates a stalled cursor by requesting the first page on every call to
+    /// `pending_events_by_correlation` or `records_with`, and panics past four such calls.
+    struct Stuck {
+        inner: std::sync::Arc<dyn RecordStore>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Stuck {
+        fn read(&self) {
+            let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(n < 4, "a walk over a stuck store ends");
+        }
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl RecordStore for Stuck {
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.inner.now()
+        }
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.inner.get(key)
+        }
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            _: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.read();
+            self.inner
+                .pending_events_by_correlation(correlation, None, limit)
+        }
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
+        }
+        fn records_with(
+            &self,
+            entry: &IndexEntry,
+            _: Option<&Key>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.read();
+            self.inner.records_with(entry, None, limit)
+        }
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_due(index, through, after, limit)
+        }
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)
+        }
+    }
+
+    /// The finish and registration walks each return `Unavailable` after two page reads when the second page
+    /// repeats the first.
+    #[test]
+    fn a_walk_over_a_page_that_repeats_returns_unavailable() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(1);
+        let (Some(scope), Some(task), Some(other)) = (
+            ScopeId::mint(at, 1),
+            TaskId::mint(at, 2),
+            TaskId::mint(at, 3),
+        ) else {
+            panic!("a time inside the 48-bit range")
+        };
+        let correlation = CorrelationId::mint(at, 4).expect("a time inside the 48-bit range");
+        let compartment = CompartmentId::of(scope);
+        let tracker = DestinationId::new("tracker").expect("a destination id");
+        let source = SourceId::new("ci").expect("a source id");
+        let mut batch = Transaction::new();
+        for n in 0..PAGE_BOUND {
+            let kind = EffectKind::new(&format!("effect-{n}")).expect("an effect kind");
+            let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &tracker);
+            let hash = ContentHash::of(b"payload");
+            let mut held = Operation::new(id, task, hash, tracker.clone(), scope, compartment, at);
+            held.state = OperationState::Confirmed;
+            held.receipt = Some(Receipt::new("receipt").expect("a receipt"));
+            batch = batch.put(Record::Operation(held), Expect::Absent);
+        }
+        assert_eq!(ports.record_store().commit(batch), Ok(()));
+        let mut batch = Transaction::new();
+        for n in 0..PAGE_BOUND as u128 {
+            let id = EventId::mint(at, 10 + n).expect("a time inside the 48-bit range");
+            let key = DeliveryKey::new(&format!("d{n}")).expect("a delivery key");
+            let delivery = DeliveryId::new(source.clone(), key);
+            let kind = EventKind::new("build").expect("an event kind");
+            let hash = ContentHash::of(b"payload");
+            let mut event = Event::new(id, delivery, kind, hash, scope, compartment, at);
+            event.correlation_id = Some(correlation);
+            event.task = Some(other);
+            batch = batch.put(Record::Event(event), Expect::Absent);
+        }
+        assert_eq!(ports.record_store().commit(batch), Ok(()));
+        let worker = WorkerId::mint(at, 5).expect("a worker id");
+        let stuck = || {
+            std::sync::Arc::new(Stuck {
+                inner: ports.ports().record_store,
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            })
+        };
+        let kernel_over = |store: &std::sync::Arc<Stuck>| {
+            let mut wired = ports.ports();
+            wired.record_store = store.clone();
+            Kernel::new(wired, worker)
+        };
+        let finishing = stuck();
+        assert_eq!(
+            kernel_over(&finishing).leaves_unsent(task, [].iter()),
+            Err(KernelError::Unavailable)
+        );
+        assert_eq!(finishing.reads(), 2, "the repeated page ends the walk");
+        let wait = Wait::new(
+            correlation,
+            task,
+            Trigger::CompletionEvent,
+            Timestamp::from_millis(100),
+            CancelRule::WithTask,
+            scope,
+            compartment,
+            at,
+        );
+        let registering = stuck();
+        assert_eq!(
+            kernel_over(&registering).completion_of(&wait, Reach::ToEnd),
+            Err(KernelError::Unavailable)
+        );
+        assert_eq!(registering.reads(), 2, "the repeated page ends the walk");
+        let control = Kernel::new(ports.ports(), worker);
+        assert_eq!(control.leaves_unsent(task, [].iter()), Ok(false));
+        assert_eq!(control.completion_of(&wait, Reach::ToEnd), Ok(None));
     }
 }

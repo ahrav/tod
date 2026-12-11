@@ -159,6 +159,14 @@ fn unavailable(_: PortError) -> KernelError {
     KernelError::Unavailable
 }
 
+/// `advances` enforces forward progress across page boundaries.
+pub(crate) fn advances<T: Ord>(after: Option<&T>, next: &T) -> Result<(), KernelError> {
+    match after {
+        Some(after) if next <= after => Err(KernelError::Unavailable),
+        _ => Ok(()),
+    }
+}
+
 /// What one attempt of a verb decided: a result that needs no write, a transaction to commit first, or a
 /// fresh attempt because the rows it read changed under it.
 enum Plan<T> {
@@ -230,6 +238,10 @@ impl Kernel {
 
     /// Every record that holds `entry`, in key order with its store version, read page by page through
     /// `records_with` until a page comes back shorter than `PageLimit::MAX`. `entry` holds records of `T::KIND`.
+    /// Each page reflects the store's committed state at the time of its own read. A record that enters `entry`
+    /// at or behind the cursor falls outside later pages, and a record that leaves `entry` after its page was
+    /// read stays in the result. `records_holding` returns `Unavailable` if a key sorts at or before the
+    /// preceding key.
     pub(crate) fn records_holding<T: Stored>(
         &self,
         entry: &IndexEntry,
@@ -243,8 +255,10 @@ impl Kernel {
                 .records_with(entry, after.as_ref(), PageLimit::MAX)
                 .map_err(unavailable)?;
             let last = page.len() < PageLimit::MAX.get();
-            after = page.last().map(|row| row.record().key());
             for row in page {
+                let key = row.record().key();
+                advances(after.as_ref(), &key)?;
+                after = Some(key);
                 rows.push(unpack(row)?);
             }
             if last {
