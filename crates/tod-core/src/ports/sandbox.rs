@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use super::runner::Submitted;
@@ -43,7 +44,8 @@ pub enum Recovery {
 
 /// `Unknown`: the probe did not reach the authority. `Gone`: it reached the authority and the handle is not
 /// live. `Live`: it reached the authority, the instance has not ended and, for a job, a submit under the id was
-/// accepted. The derived order is `Unknown < Gone < Live`.
+/// accepted. A probe that gets no valid answer from the authority, declined, lost or late, is `Unknown`; a valid
+/// answer that the handle is not live is `Gone`. The derived order is `Unknown < Gone < Live`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Presence {
     Unknown,
@@ -87,9 +89,11 @@ pub trait Sandbox: Send + Sync {
     /// an ended instance included; an instance that has ended, was released or was never issued answers
     /// `Refused`; a command that is empty, or whose byte 0 is not `COMMAND_V1`, answers `Refused`; otherwise the
     /// call accepts one job and answers `New`. The key is the correlation id alone, across instances, and the
-    /// bytes after byte 0 are the adapter's. The sandbox's compute backend issued the `sandbox` handle. After
-    /// `OutcomeUnknown`, the sandbox may already have accepted a job under `correlation`, and a retry under
-    /// `correlation` returns `New` or `Duplicate`. See `Submitted` for the repeat rule.
+    /// bytes after byte 0 are the adapter's. `sandbox` names an instance of the sandbox's compute backend. After
+    /// `OutcomeUnknown`, the sandbox may already have accepted a job under `correlation`; a retry under
+    /// `correlation` is judged in the same order, and one that succeeds answers `New` or `Duplicate`. The job's
+    /// result arrives later as an intake event under `correlation`; `InMemorySandbox::finish` returns that arrival
+    /// for a test to push, and publishes nothing. See `Submitted` for the repeat rule.
     fn submit(
         &self,
         sandbox: Instance,
@@ -114,7 +118,8 @@ pub trait Sandbox: Send + Sync {
     /// `probe` answers `Unknown` for every handle where the authority is not reached in this call, a handle
     /// that read `Gone` before and one never issued included. Reached, a job is `Live` where a submit under its
     /// id was accepted and its instance is live, and `Gone` otherwise; a workspace or a cache is `Live` where
-    /// its instance is live, with or without a job, and `Gone` otherwise. While the authority is reached, a
+    /// its instance, an instance of the sandbox's compute backend, is live, with or without a job, and `Gone`
+    /// otherwise. A probe that gets no valid answer from the authority is `Unknown`. While the authority is reached, a
     /// handle of an issued instance that ended stays `Gone`. A `Gone` answer can precede `Live` in two cases: a
     /// job id with no accepted submit reads `Live` once a submit under it is accepted, and a workspace or a
     /// cache of an instance not yet issued reads `Live` once the backend issues the instance. Each probe is a
@@ -136,13 +141,21 @@ pub struct Submission {
 /// declares `Rebuild` for a workspace and `Recompute` for a cache. Its controls set what a peer would do: a
 /// job's output, its result, a failed or lost submit and an authority out of reach. A control that names a job
 /// the adapter does not hold (no accepted submit, or its instance ended) panics.
-#[derive(Debug)]
 pub struct InMemorySandbox {
     compute: Arc<InMemoryCompute>,
     state: Mutex<SandboxState>,
 }
 
-#[derive(Debug, Default)]
+/// Formats no field, so a formatter runs while the adapter holds no lock.
+impl fmt::Debug for InMemorySandbox {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InMemorySandbox")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
 struct SandboxState {
     severed: bool,
     fault: Option<Fault>,
@@ -150,24 +163,59 @@ struct SandboxState {
     submitted: Vec<Submission>,
 }
 
-impl SandboxState {
-    fn held_job(&mut self, job: CorrelationId, compute: &InMemoryCompute) -> Option<&mut Job> {
-        self.jobs
-            .get_mut(&job)
-            .filter(|held| compute.holds(held.instance))
-    }
-}
-
-#[derive(Debug)]
 enum Fault {
     Fail(PortErrorKind),
     LoseResponse,
 }
 
-#[derive(Debug)]
 struct Job {
     instance: Instance,
     log: Vec<u8>,
+}
+
+impl Job {
+    /// The adapter holds a job while its instance stands in the compute adapter's live set at this call.
+    fn held(&self, compute: &InMemoryCompute) -> bool {
+        compute.holds(self.instance)
+    }
+}
+
+impl SandboxState {
+    fn held_job(&self, job: CorrelationId, compute: &InMemoryCompute) -> Option<&Job> {
+        self.jobs.get(&job).filter(|held| held.held(compute))
+    }
+
+    /// Rows 2 to 5 of `Sandbox::submit`'s order. The caller holds the sandbox lock through this call, so the
+    /// check of an accepted id, the read of the instance's liveness and the insert form one step of the sandbox's
+    /// state, and overlapping submits of one id accept at most one job.
+    fn admit(
+        &mut self,
+        compute: &InMemoryCompute,
+        instance: Instance,
+        correlation: CorrelationId,
+        command: &[u8],
+    ) -> Result<Submitted, PortError> {
+        let Entry::Vacant(free) = self.jobs.entry(correlation) else {
+            return Ok(Submitted::Duplicate);
+        };
+        if !compute.holds(instance) {
+            return Err(PortError::new(
+                PortErrorKind::Refused,
+                "the instance is not live",
+            ));
+        }
+        if command.first() != Some(&COMMAND_V1) {
+            return Err(PortError::new(
+                PortErrorKind::Refused,
+                "the command is not of version 1",
+            ));
+        }
+        free.insert(Job {
+            instance,
+            log: Vec::new(),
+        });
+        Ok(Submitted::New)
+    }
 }
 
 /// The kind of a failed answer, so a suite compares answers by kind and leaves the detail aside.
@@ -183,38 +231,6 @@ fn unheld(job: CorrelationId) -> ! {
     panic!(
         "the sandbox holds the job {job:?}: an accepted submit names it and its instance is live"
     )
-}
-
-/// The caller holds the sandbox lock from its read of `live` through this call, so the read, the check of an
-/// accepted id and the insert of a new job form one step of the sandbox's state, and overlapping submits of one id
-/// accept one job.
-fn admit_job(
-    jobs: &mut BTreeMap<CorrelationId, Job>,
-    live: bool,
-    instance: Instance,
-    correlation: CorrelationId,
-    command: &[u8],
-) -> Result<Submitted, PortError> {
-    let Entry::Vacant(free) = jobs.entry(correlation) else {
-        return Ok(Submitted::Duplicate);
-    };
-    if !live {
-        return Err(PortError::new(
-            PortErrorKind::Refused,
-            "the instance is not live",
-        ));
-    }
-    if command.first() != Some(&COMMAND_V1) {
-        return Err(PortError::new(
-            PortErrorKind::Refused,
-            "the command is not of version 1",
-        ));
-    }
-    free.insert(Job {
-        instance,
-        log: Vec::new(),
-    });
-    Ok(Submitted::New)
 }
 
 impl InMemorySandbox {
@@ -240,7 +256,11 @@ impl InMemorySandbox {
     #[track_caller]
     pub fn append(&self, job: CorrelationId, bytes: &[u8]) {
         let mut state = self.state();
-        if let Some(held) = state.held_job(job, &self.compute) {
+        if let Some(held) = state
+            .jobs
+            .get_mut(&job)
+            .filter(|held| held.held(&self.compute))
+        {
             held.log.extend_from_slice(bytes);
             return;
         }
@@ -250,8 +270,9 @@ impl InMemorySandbox {
 
     /// Returns the arrival that carries the result of `job`, for a test to push into a source; the adapter
     /// publishes nothing. Its delivery key is the 32 lowercase hexadecimal characters of the id's 16 bytes, its
-    /// kind `tool-result`, its payload `result` and its correlation id `job`. The job keeps its state: it still
-    /// probes `Live` and its log still reads.
+    /// kind `tool-result`, its payload `result` and its correlation id `job`. `finish` acts whether or not the
+    /// authority is severed and changes no job and no log byte, so a probe and a read answer after it as they
+    /// answered before it.
     ///
     /// # Panics
     ///
@@ -319,18 +340,17 @@ impl Sandbox for InMemorySandbox {
                 "the sandbox is out of reach",
             ))
         } else {
-            let live = self.compute.holds(sandbox);
             match fault {
                 Some(Fault::Fail(kind)) => Err(PortError::new(kind, "the submit failed as armed")),
                 Some(Fault::LoseResponse) => {
                     let _replaced_by_the_lost_answer =
-                        admit_job(&mut state.jobs, live, sandbox, correlation, command);
+                        state.admit(&self.compute, sandbox, correlation, command);
                     Err(PortError::new(
                         PortErrorKind::OutcomeUnknown,
                         "the submit's response was lost",
                     ))
                 }
-                None => admit_job(&mut state.jobs, live, sandbox, correlation, command),
+                None => state.admit(&self.compute, sandbox, correlation, command),
             }
         };
         state.submitted.push(Submission {
@@ -342,7 +362,7 @@ impl Sandbox for InMemorySandbox {
     }
 
     fn log(&self, job: CorrelationId, from: u64, max: usize) -> Result<JobLog, PortError> {
-        let mut state = self.state();
+        let state = self.state();
         if state.severed {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -381,7 +401,7 @@ impl Sandbox for InMemorySandbox {
         clippy::match_wildcard_for_single_variants
     )]
     fn probe(&self, handle: ResourceHandle) -> Presence {
-        let mut state = self.state();
+        let state = self.state();
         if state.severed {
             return Presence::Unknown;
         }
@@ -397,8 +417,10 @@ impl Sandbox for InMemorySandbox {
 
 /// The suite panics at the first broken rule. `instance` is a live instance and `commands` are two distinct
 /// commands whose byte 0 is `COMMAND_V1`. The caller's precondition: the authority is reached and `instance` is
-/// live for the whole call, and no earlier submit to this adapter value accepted an id minted from `run`, on any
-/// instance. It submits only under correlation ids it mints from `run`. It leaves `instance` live.
+/// live for the whole call, no fault is armed at the start or during the call, no earlier submit to this adapter
+/// value accepted an id minted from `run`, on any instance, and no other caller submits under those ids during
+/// the call; a refused submit takes no id. It submits only under correlation ids it mints from `run`. It leaves
+/// `instance` live.
 pub fn conformance(sandbox: &dyn Sandbox, instance: Instance, commands: [&[u8]; 2], run: u64) {
     submits_once(
         &|correlation, command| sandbox.submit(instance, correlation, command),
@@ -423,10 +445,12 @@ const fn handle_of(kind: ResourceKind, job: CorrelationId, instance: Instance) -
 /// The recovery suite panics at the first broken rule. `instance` is a live instance, `end` ends it and `reach`
 /// takes the authority out of reach (`false`) and back (`true`). The caller's precondition: the authority is
 /// reached at the start, only `reach` and `end` change its reach or the instance's liveness during the call, and
-/// no earlier submit to this adapter value accepted an id minted from `run`, on any instance. It mints its ids
-/// from `run` as `conformance` does. It checks the declared recoveries, then probes one handle of each kind and a
-/// job with no accepted submit while the instance is live, while the authority is out of reach, after it is back
-/// and after the instance ended. On a normal return it leaves the authority reached and the instance ended; a
+/// no earlier submit to this adapter value accepted an id minted from `run`, on any instance, no other caller
+/// submits under those ids, and no fault is armed at the start or during the call. It mints its ids from `run`
+/// as `conformance` does. It checks the declared recoveries, then probes the job, the workspace and the cache of
+/// the instance and a job with no accepted submit while the instance is live, while the authority is out of
+/// reach and after it is back; after the instance ended it probes the job, the workspace and the cache reached,
+/// out of reach and reached again. On a normal return it leaves the authority reached and the instance ended; a
 /// broken rule panics at once and can leave the authority out of reach or the instance live.
 pub fn conformance_recovery(
     sandbox: &dyn Sandbox,
@@ -447,6 +471,11 @@ pub fn conformance_recovery(
     };
     let [job, workspace, cache] = ResourceKind::ALL.map(|kind| handle_of(kind, a, instance));
     let three = [job, workspace, cache];
+    assert_eq!(
+        three.map(ResourceHandle::kind),
+        ResourceKind::ALL,
+        "the suite builds a handle of each kind it names"
+    );
     let four = [job, workspace, cache, ResourceHandle::Job(b)];
     let probe = |handle| sandbox.probe(handle);
     let v1: &[u8] = &[COMMAND_V1];
@@ -576,4 +605,88 @@ pub fn conformance_recovery(
         [Presence::Gone; 3],
         "a handle of an ended instance never reads live again"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{COMMAND_V1, InMemorySandbox, Sandbox, Submitted};
+    use crate::port_error::PortErrorKind;
+    use crate::ports::compute::{Compute, InMemoryCompute, Instance};
+    use crate::records::{CorrelationId, TaskId, Timestamp};
+
+    fn job(draw: u128) -> CorrelationId {
+        CorrelationId::mint(Timestamp::from_millis(7), draw).expect("a time inside the id range")
+    }
+
+    fn provisioned() -> (Arc<InMemoryCompute>, InMemorySandbox, Instance) {
+        let compute = Arc::new(InMemoryCompute::default());
+        let sandbox = InMemorySandbox::new(Arc::clone(&compute));
+        let owner = TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+        let instance = compute
+            .provision(owner, Timestamp::from_millis(60_000))
+            .expect("provision answers");
+        (compute, sandbox, instance)
+    }
+
+    #[test]
+    fn the_controls_drop_the_lock_before_they_panic() {
+        let (compute, sandbox, instance) = provisioned();
+        let ended = job(2);
+        assert_eq!(
+            sandbox.submit(instance, ended, &[COMMAND_V1]),
+            Ok(Submitted::New),
+            "submit answers"
+        );
+        assert_eq!(compute.release(instance), Ok(()), "release answers");
+        for unheld in [job(1), ended] {
+            let appended = panic::catch_unwind(AssertUnwindSafe(|| sandbox.append(unheld, b"a")));
+            assert!(
+                appended.is_err(),
+                "append panics for a job it does not hold"
+            );
+            assert!(
+                !sandbox.state.is_poisoned(),
+                "append drops the lock before it panics"
+            );
+            let finished = panic::catch_unwind(AssertUnwindSafe(|| sandbox.finish(unheld, b"r")));
+            assert!(
+                finished.is_err(),
+                "finish panics for a job it does not hold"
+            );
+            assert!(
+                !sandbox.state.is_poisoned(),
+                "finish drops the lock before it panics"
+            );
+        }
+    }
+
+    #[test]
+    fn a_submit_waiting_on_the_lock_reads_liveness_after_a_release() {
+        let (compute, sandbox, instance) = provisioned();
+        let started = AtomicBool::new(false);
+        let answer = std::thread::scope(|scope| {
+            let guard = sandbox.state();
+            let submit = scope.spawn(|| {
+                started.store(true, Ordering::SeqCst);
+                sandbox
+                    .submit(instance, job(1), &[COMMAND_V1])
+                    .map_err(|error| error.kind())
+            });
+            while !started.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            assert_eq!(compute.release(instance), Ok(()), "release answers");
+            drop(guard);
+            submit.join().expect("the submit returns")
+        });
+        assert_eq!(
+            answer,
+            Err(PortErrorKind::Refused),
+            "a submit that takes the lock after a release reads the instance ended"
+        );
+    }
 }
