@@ -1311,7 +1311,8 @@ fn assert_open_store_modes(dir: &Path) {
 fn the_modes_hold_under_a_umask_that_clears_owner_bits_and_under_none() {
     if let Some(parent) = std::env::var_os(UMASK_CHILD) {
         let parent = PathBuf::from(parent);
-        File::create(parent.join("control")).expect("create the control file with no mode request");
+        File::create_new(parent.join("control"))
+            .expect("create the control file with no mode request");
         let store = SqliteStore::create(&parent.join("store"), clock()).expect("create");
         store.now().expect("read the clock");
         assert_open_store_modes(&parent.join("store"));
@@ -1496,14 +1497,7 @@ fn from_connection_refuses_a_setting_or_a_transaction_that_took_no_effect() {
         );
         if name == "synchronous" {
             // The caller vetoed FULL. A verified FULL connection owns checkpoint and cleanup.
-            assert_eq!(
-                fs::read(dir.join(FILE_NAME)).expect("read the database"),
-                base
-            );
-            let wal = dir.join(format!("{FILE_NAME}-wal"));
-            if wal.try_exists().expect("check for a retained log") {
-                assert_eq!(fs::metadata(wal).expect("stat the log").len(), 0);
-            }
+            assert_held_empty_log(&dir, &base, name);
             drop(SqliteStore::open(&dir, clock()).expect("close at FULL"));
         }
         assert_eq!(listing(&dir), store_alone(&base), "{name}");
@@ -1951,6 +1945,32 @@ fn from_connection_refuses_a_store_file_whose_name_moved_and_keeps_the_log() {
     remove(&parent);
 }
 
+/// The `unix` VFS follows the symbolic link to the inode already held by the connection.
+#[test]
+fn from_connection_refuses_a_symbolic_link_at_the_name_and_keeps_the_log() {
+    let parent = fresh("linked-name");
+    let log = committed_log(&parent);
+    let dir = parent.join("store");
+    owner_store(&dir, b"");
+    place_log(&dir, &log);
+    let moved = parent.join("moved.db");
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+    fs::rename(dir.join(FILE_NAME), &moved).expect("move the name away");
+    std::os::unix::fs::symlink(&moved, dir.join(FILE_NAME)).expect("link the name to the file");
+    let before = listing(&dir);
+    assert!(
+        before.contains(&(format!("{FILE_NAME}-wal").into(), file(&log))),
+        "the log stands beside the link"
+    );
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("a link at the name"),
+        OpenError::NotRegularFile
+    );
+    assert_eq!(listing(&dir), before, "the committed log stays");
+    assert_eq!(entry(&moved), file(b""), "the moved file stands empty");
+    remove(&parent);
+}
+
 #[test]
 fn from_connection_refuses_schema_repair_mode() {
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA;
@@ -1970,6 +1990,7 @@ fn from_connection_refuses_schema_repair_mode() {
         })
         .expect("give an index a root page past the file");
     let before = listing(&dir);
+    let bytes = fs::read(&path).expect("read the closed store");
     let repair = Connection::open(&path).expect("open");
     repair
         .set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
@@ -1988,7 +2009,7 @@ fn from_connection_refuses_schema_repair_mode() {
             .expect_err("a root page past the file"),
         OpenError::Damaged { code: 11 }
     );
-    kept_empty_log(&dir, &before);
+    assert_held_empty_log(&dir, &bytes, "the cold refusal before FULL is verified");
     let warm = Connection::open(&path).expect("open");
     warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
         .expect("turn on repair mode");
@@ -2009,7 +2030,7 @@ fn from_connection_refuses_schema_repair_mode() {
         SqliteStore::from_connection(warm, clock()).expect_err("a schema cached in repair mode"),
         OpenError::Damaged { code: 11 }
     );
-    kept_empty_log(&dir, &before);
+    assert_held_empty_log(&dir, &bytes, "the warm refusal before FULL is verified");
     remove(&parent);
 }
 
@@ -2058,11 +2079,10 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
     remove(&parent);
 }
 
-/// A refusal at the `synchronous` statement, before `FULL` is verified, of a store with no log: the first read commentlint: allow(JUDGE)
-/// opened an empty log and its index, which hold no frame. `open`'s own connection runs at the engine's default commentlint: allow(JUDGE)
-/// `FULL`, so its close removes both; a caller's connection closes with the checkpoint off and keeps both. commentlint: allow(JUDGE)
+/// When adoption fails before `FULL` verification, the empty log and its index remain beside the main file.
+/// After `open` fails, only the main file remains.
 #[test]
-fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_was() {
+fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log() {
     let parent = fresh("unverified-full");
     let base = base_store(&parent);
     let bytes = &base[..1000];
@@ -2075,34 +2095,72 @@ fn a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_wa
             "adopted: {adopt}"
         );
         if adopt {
-            kept_empty_log(&dir, &store_alone(bytes));
+            assert_held_empty_log(&dir, bytes, "adopted");
+        } else {
+            assert_eq!(listing(&dir), store_alone(bytes), "opened");
         }
-        assert_eq!(listing(&dir), store_alone(bytes), "adopted: {adopt}");
     }
     remove(&parent);
 }
 
-/// A caller's connection refused before `FULL` is verified closes with the checkpoint off: the store file stands commentlint: allow(JUDGE)
-/// as `before` holds it, beside the empty log and the index that its first read opened. A refusal by `open` then commentlint: allow(JUDGE)
-/// closes its own connection, at `FULL`, with the checkpoint, which removes both. commentlint: allow(JUDGE)
-fn kept_empty_log(dir: &Path, before: &[(std::ffi::OsString, Entry)]) {
-    let log = dir.join(format!("{FILE_NAME}-wal"));
-    assert_eq!(fs::symlink_metadata(&log).expect("the kept log").len(), 0);
-    let index = dir.join(format!("{FILE_NAME}-shm"));
-    assert!(
-        index.try_exists().expect("check for the index"),
-        "the kept index"
-    );
-    let engine_files = [log.file_name(), index.file_name()];
-    let mut rest = listing(dir);
-    rest.retain(|(name, _)| !engine_files.contains(&Some(name.as_os_str())));
-    assert_eq!(rest, before, "the store file stands as it was");
-    SqliteStore::open(dir, clock()).expect_err("the store stays refused");
+fn assert_held_empty_log(dir: &Path, bytes: &[u8], case: &str) {
+    let found = listing(dir);
+    let names: Vec<_> = found.iter().map(|(name, _)| name.clone()).collect();
+    let wal = format!("{FILE_NAME}-wal");
+    let shm = format!("{FILE_NAME}-shm");
     assert_eq!(
-        listing(dir),
-        before,
-        "the close at FULL removes the log and index"
+        names,
+        [".", FILE_NAME, &shm, &wal].map(std::ffi::OsString::from),
+        "{case}"
     );
+    assert!(found.contains(&(FILE_NAME.into(), file(bytes))), "{case}");
+    assert!(found.contains(&(wal.into(), file(b""))), "{case}");
+}
+
+/// A checkpoint at `synchronous=OFF` would fold a peer's frames with no sync, so a connection refused before
+/// `FULL` verification keeps the close checkpoint off, also as the sole connection beside an empty log.
+#[test]
+fn a_warm_connection_at_synchronous_off_refused_before_full_keeps_its_empty_log() {
+    use rusqlite::config::DbConfig::{
+        SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, SQLITE_DBCONFIG_WRITABLE_SCHEMA,
+    };
+
+    let parent = fresh("unverified-off");
+    for (name, refusal) in [
+        ("attachment", "check for attached databases"),
+        ("repair", "check the schema repair setting"),
+    ] {
+        let dir = parent.join(name);
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        let bytes = fs::read(dir.join(FILE_NAME)).expect("read the closed store");
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("open");
+        connection
+            .execute_batch("SELECT clock_mark FROM meta; PRAGMA synchronous = OFF;")
+            .expect("read the store, then lower synchronous");
+        assert!(
+            !connection
+                .db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+                .expect("read the close checkpoint setting"),
+            "{name}: the caller's connection runs the close checkpoint"
+        );
+        if name == "attachment" {
+            connection
+                .execute_batch("ATTACH ':memory:' AS aux")
+                .expect("attach a database");
+        } else {
+            connection
+                .set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+                .expect("turn on repair mode");
+        }
+        assert_held_empty_log(&dir, &bytes, &format!("{name}, before the call"));
+        assert_eq!(
+            SqliteStore::from_connection(connection, clock()).expect_err(name),
+            failed(refusal),
+            "{name}"
+        );
+        assert_held_empty_log(&dir, &bytes, name);
+    }
+    remove(&parent);
 }
 
 /// A peer's commit at `FULL` can reach the log after a refusal samples it and before the refused connection commentlint: allow(JUDGE)
@@ -2375,6 +2433,12 @@ fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
             Some(b""),
             OpenError::ApplicationId { found: 0 },
             Some(OpenError::ApplicationId { found: 0 }),
+        ),
+        case(
+            "two_bytes",
+            Some(&base[..2]),
+            OpenError::Damaged { code: 26 },
+            Some(OpenError::Damaged { code: 26 }),
         ),
         case(
             "short_header",

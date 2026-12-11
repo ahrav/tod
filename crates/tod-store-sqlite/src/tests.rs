@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -50,8 +49,8 @@ fn fresh(name: &str) -> PathBuf {
         "/../../target/tod-store-sqlite-unit"
     ));
     fs::create_dir_all(&parent).expect("make the unit tests' directory");
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("set 0700");
     let mut case = scratch::Scratch::new(&parent, name);
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let store = case.store("store");
     cases().push((store.clone(), case));
     store
@@ -202,6 +201,32 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     assert_eq!((read("synchronous"), read("read_uncommitted")), (2, 0));
     drop(inner);
     drop(store);
+    remove(&dir);
+}
+
+/// A refused `open` relies on the `open_file` default of `synchronous=FULL` for its close checkpoint on a WAL
+/// store.
+#[test]
+fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
+    let dir = fresh("default-synchronous");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let connection = open_file(&dir.join(FILE_NAME)).expect("reopen the store file");
+    let synchronous = || -> i64 {
+        connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("read synchronous")
+    };
+    assert_eq!(synchronous(), 2, "the first read of the setting");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(mode, "wal");
+    assert_eq!(
+        synchronous(),
+        2,
+        "the setting after the journal mode reads wal"
+    );
+    drop(connection);
     remove(&dir);
 }
 
@@ -528,10 +553,13 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
             .expect("turn the close checkpoint on");
         assert!(!hold(&connection).expect("hold the log"), "{sql}");
-        let full = Cell::new(false);
-        let refusal = admit(&connection, &full).expect_err("an active statement");
+        let mut full = false;
+        let refusal = admit(&connection, &mut full).expect_err("an active statement");
         assert_eq!(refusal, OpenError::InTransaction, "{sql}");
-        assert!(!full.get(), "{sql}: the refusal verifies no FULL");
+        assert!(
+            !full,
+            "{sql}: no FULL readback after a rollback that left the statement active"
+        );
         assert!(
             refusal.to_string().contains("active statement"),
             "{refusal}"
@@ -542,9 +570,7 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"
         );
     }
-    let full = Cell::new(false);
-    assert!(admit(&connection, &full).is_ok());
-    assert!(full.get(), "an admitted connection reads back FULL");
+    assert!(admit(&connection, &mut false).is_ok());
     drop(connection);
     remove(&dir);
 }
@@ -559,12 +585,9 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
             "PRAGMA synchronous = OFF; BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;",
         )
         .expect("stage a write at synchronous OFF");
-    let full = Cell::new(false);
-    assert_eq!(admit(&connection, &full), Err(OpenError::InTransaction));
-    assert!(
-        !full.get(),
-        "a refusal inside a transaction closes with the checkpoint off whatever the rollback did"
-    );
+    let mut full = false;
+    assert_eq!(admit(&connection, &mut full), Err(OpenError::InTransaction));
+    assert!(full, "FULL reads back after a rollback that took effect");
     assert!(connection.is_autocommit());
     let level: i64 = connection
         .query_row("PRAGMA synchronous", [], |row| row.get(0))

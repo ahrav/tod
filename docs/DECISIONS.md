@@ -1424,6 +1424,43 @@ declined, each for the reason given:
 - C15, test authorizers that match the `Debug` text of an action: the adapter runs those statements as constants,
   and the lead kept the pattern under the earlier ruling.
 
+### A refusal before `FULL` reads back keeps the close checkpoint off, and a link at the name is refused
+
+This entry changes "A refusal closes without the checkpoint from the first check", "A refused connection must
+not checkpoint at an unverified sync level", "`from_connection` judges the file before its first read" and
+"`from_connection` takes a connection opened on the file at the path", by the campaign lead's ruling on the
+delta round of pull request 45 (its findings C3 and C16).
+
+A refused connection takes back its caller's close checkpoint setting beside a log that reads absent or empty
+as the refusal returns only where the refusal comes after `synchronous=FULL` reads back on that connection.
+`admit` records that readback, also for `InTransaction` after a rollback that took effect, where the checks
+run up to the readback. A refusal before it (a write-protected connection, an attachment, a name that is no
+UTF-8, every preflight reason, a moved file, exclusive locking, the repair setting, a failed or vetoed
+`synchronous` statement, and `InTransaction` where the rollback left the connection in use) closes without
+the checkpoint whatever the log's length, and leaves the empty log and index that the connection's first read
+opened, which the next close by a sole connection at `FULL` removes. The entry this one changes took back the
+caller's setting beside an empty log on every refusal; a caller's connection at `synchronous=OFF` then ran its
+close checkpoint at `OFF`, and frames that a peer commits and leaves between the refusal's read of the log and
+the close were folded into the main file with no sync, which "A refused connection must not checkpoint at an
+unverified sync level" forbids. `open`'s own connection opens at the engine's default sync level, `FULL`, so
+its refusals take back the setting beside an absent or empty log as before, and the acceptance case
+`refuses_malformed` keeps every fixture's directory as it was. The unit test
+`open_file_reads_the_engine_default_synchronous_full_on_a_wal_store` pins that default: it reopens a store in
+write-ahead-log mode through `open_file` and reads `synchronous` as 2 before any statement of the adapter sets it.
+A test hands over a warm connection at `OFF`
+with the close checkpoint on, refuses it at the attachment check and at the repair setting, and finds the
+empty log and index after it closed as the sole connection; the test of a refusal at the `synchronous`
+statement finds them beside its adopted connection again, and the cold and warm refusals of a schema cached
+in repair mode find them too.
+
+The preflight refuses as `NotRegularFile` an entry at the main file's name that is no regular file, as `open`
+refuses one, before the length test. The `unix` VFS follows a symbolic link at the name, so a link to the
+connection's own 0-byte file, moved away, passed the length test, which reads the link, and the moved-file
+check, which compares the inode behind the link; the engine's first read then found no page and deleted the
+log at the name. A test puts such a link beside a committed log and finds the refusal, the log byte for byte
+as it was and the moved file still empty. The moved-file check still compares inodes at the moment of the
+check, so a replacement after it reaches the engine and the precondition stays the caller's.
+
 ### One contract transaction is one SQL transaction
 
 `SqliteStore` implements `RecordStore`, and `commit(transaction)` runs these steps in order. Step 1 takes no
@@ -1938,25 +1975,28 @@ connection took back its close checkpoint setting wherever it had no attachment 
 or empty as the refusal returned, also where the refusal came before the adapter read `synchronous=FULL` back
 on the main pager. A peer that commits at `FULL` and closes between that read and the refused connection's close
 leaves the refused connection last, and its close folded the peer's frames into the main file at the caller's
-level (no sync at `OFF`) and removed the log (finding C1 of the record store's delta round). `admit` now marks
-the point where `FULL` reads back on a connection that entered idle, and a refused connection takes back the
-caller's setting only past that mark and beside an absent or empty main log. A refusal before the mark, every
-check up to and including the `synchronous` statement among them, and a refusal inside a transaction or with an
-active statement, whatever its `ROLLBACK` did, close with the checkpoint off; the second restores the rule that
-"A refusal closes without the checkpoint from the first check" states for that case, which the merged code had
-lost. Such a close leaves the empty log and index that the connection's first read opened beside the file; the
-next connection that closes last checkpoints the log at its own level and removes both. The attachment check comes before the mark, so the attachment test of the settle
-step is gone and an attached log still keeps every frame it holds. `open` and `create` run their own connection,
+level (no sync at `OFF`) and removed the log (finding C1 of the record store's delta round). `admit` marks the
+point where `FULL` reads back, and a refused connection takes back the caller's setting only past that mark and
+beside an absent or empty main log. A refusal before the mark, every check up to and including the `synchronous`
+statement among them and a refusal inside a transaction whose `ROLLBACK` left the connection in use, closes with
+the checkpoint off. Such a close leaves the empty log and index that the connection's first read opened beside
+the file; the next connection that closes last checkpoints the log at its own level and removes both. A refusal
+inside a transaction whose `ROLLBACK` left the connection idle runs the checks up to the readback and closes as a
+refusal past the mark, as the store file unit's entry "A refusal before `FULL` reads back keeps the close
+checkpoint off, and a link at the name is refused" rules it; with the merge of that unit's branch its rule
+replaces this entry's first form for that case, which kept the checkpoint off whatever the `ROLLBACK` did. The
+attachment check comes before the mark, so the attachment test of the settle step is gone and an attached log
+still keeps every frame it holds. `open` and `create` run their own connection,
 which opens at the engine's compiled default of `FULL` (`SQLITE_DEFAULT_SYNCHRONOUS` 2 in the bundled build),
 so their refusals keep the cleanup of a cleanly closed store that `refuses_malformed` asserts.
 
 The case `a_warm_refusal_before_full_is_verified_keeps_the_empty_log_and_index` of `tests/store_file.rs` refuses
 a warm connection at `synchronous=OFF` beside an empty log for the schema repair setting and finds the empty
 log and index after the close; it failed before this change. The adopted arm of
-`a_refusal_before_full_is_verified_beside_no_log_leaves_the_directory_as_it_was` and the cold and warm
-refusals of `from_connection_refuses_schema_repair_mode` now find the store file as it was beside the empty log
-and index, which a refusal by `open` then removes. The unit cases of `admit` read the mark: set on an admitted
-connection, unset on an active statement and on a rolled-back transaction.
+`a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log` and the cold and warm
+refusals of `from_connection_refuses_schema_repair_mode` find the store file as it was beside the empty log and
+index. The unit cases of `admit` read the mark: unset on an active statement, set after a rollback that took
+effect.
 
 ### Scratch teardown checks each recorded directory's device and birth time
 
