@@ -1074,8 +1074,9 @@ mod acceptance {
             }
         }
 
-        /// A claim applies to a link when its first evidence entry matches the link's blob. A copy cited second
-        /// leaves link attribution unchanged for both `Verified` and `Disputed` claims.
+        /// A claim applies to a link when its first evidence entry matches the link's blob. A copy cited second,
+        /// behind another blob or behind an event reference, leaves link attribution unchanged for both
+        /// `Verified` and `Disputed` claims.
         fn evidence_roles(n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -1091,6 +1092,15 @@ mod acceptance {
             fx.result(finding, verifier, ClaimState::Verified, &[&payload, &a]);
             fx.refused(UNPROVEN, commit);
             fx.result(finding, verifier, ClaimState::Disputed, &[&other, &a]);
+            let cited = EvidenceRef::Event(fx.event("cited", Some(lease.task), None));
+            let behind_an_event = |state: ClaimState| {
+                let mut claim = fx.result(finding, verifier, state, &[&a]);
+                claim.evidence.insert(0, cited);
+                fx.rig.put(Record::Claim(claim));
+            };
+            behind_an_event(ClaimState::Verified);
+            fx.refused(UNPROVEN, commit);
+            behind_an_event(ClaimState::Disputed);
             fx.result(finding, verifier, ClaimState::Verified, &[&a, &payload]);
             assert_eq!(commit(), Ok(()));
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
