@@ -185,6 +185,138 @@ mod tests {
     }
 
     #[test]
+    fn i1_a_and_i1_b_hold_over_every_position_and_every_set_of_events() {
+        let keys = ["k1", "k2", "k3"];
+        for (mask, stored, acked) in (0..8_usize)
+            .flat_map(|mask| (0..=4_usize).map(move |stored| (mask, stored)))
+            .flat_map(|(mask, stored)| (0..=4_usize).map(move |acked| (mask, stored, acked)))
+        {
+            let case = format!("events {mask:03b}, stored {stored}, acked {acked}");
+            let mut fixture = Fixture::new(NOW);
+            fixture.push("alpha", &keys, stored, acked);
+            for (bit, (event, key)) in (1..).zip(keys).enumerate() {
+                let (status, task) = [
+                    (EventStatus::Pending, None),
+                    (EventStatus::Handled, Some(1)),
+                ][bit % 2];
+                if mask >> bit & 1 == 1 {
+                    fixture.event(event, ("alpha", key), status, task, None);
+                }
+            }
+            let covered = stored.min(keys.len());
+            let missing = (0..covered).filter(|bit| mask >> bit & 1 == 0).count();
+            let found = i1_a(&fixture.snapshot());
+            assert_eq!(
+                found.violations.len(),
+                missing + usize::from(stored > keys.len()),
+                "{case}"
+            );
+            assert_eq!(found.premises["i1_a"], covered as u64, "{case}");
+            let found = i1_b(&fixture.snapshot());
+            assert_eq!(
+                found.violations.len(),
+                usize::from(acked > stored),
+                "{case}"
+            );
+            assert_eq!(found.premises["i1_b"], u64::from(acked > 0), "{case}");
+        }
+    }
+
+    #[test]
+    fn i3_a_holds_over_every_event_and_wait() {
+        let waits = [
+            None,
+            Some(WaitState::Open),
+            Some(WaitState::Completed),
+            Some(WaitState::TimedOut),
+            Some(WaitState::Cancelled),
+        ];
+        for (wait, now) in waits
+            .into_iter()
+            .flat_map(|wait| [(wait, NOW), (wait, 9_000)])
+        {
+            for status in [EventStatus::Pending, EventStatus::Handled] {
+                for (correlated, bound) in [None, Some(1)].into_iter().flat_map(|correlated| {
+                    [None, Some(1), Some(2)].map(|bound| (correlated, bound))
+                }) {
+                    let case = format!("{wait:?} at {now}, {status:?}, {correlated:?}, {bound:?}");
+                    let mut fixture = Fixture::new(now);
+                    fixture.event(1, ("replies", "c1"), status, bound, correlated);
+                    if let Some(state) = wait {
+                        fixture.wait(1, 1, 5_000, state);
+                    }
+                    let judged = status == EventStatus::Handled && correlated.is_some();
+                    let unsettled = matches!(wait, None | Some(WaitState::Open));
+                    let found = i3_a(&fixture.snapshot());
+                    assert_eq!(found.premises["i3_a"], u64::from(judged), "{case}");
+                    assert_eq!(
+                        found.violations.len(),
+                        usize::from(judged && unsettled),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i5_e_holds_over_every_cursor_event_time_and_answer() {
+        use HealthState::{Busy, Quiet, Stale, Unreadable};
+        let since = 2_000;
+        let cursors = [(None, since), (Some(since), 1_000)];
+        let failures = [None, Some(since - 10), Some(since + 10)];
+        let events = [
+            None,
+            Some(("alpha", None)),
+            Some(("alpha", Some(1))),
+            Some(("beta", None)),
+        ];
+        let ages = [0, STALE_AFTER_MS, STALE_AFTER_MS + 1, 50 * STALE_AFTER_MS];
+        for ((checked, created), failed) in cursors
+            .into_iter()
+            .flat_map(|cursor| failures.map(|failed| (cursor, failed)))
+        {
+            for (event, age) in events
+                .into_iter()
+                .flat_map(|event| ages.map(|age| (event, age)))
+            {
+                let mut fixture = Fixture::new(since + age);
+                fixture.cursor("alpha", created, checked, failed);
+                fixture.cursor("beta", created, checked, None);
+                if let Some((from, bound)) = event {
+                    fixture.event(1, (from, "k1"), EventStatus::Pending, bound, None);
+                }
+                fixture.event(2, ("alpha", "k2"), EventStatus::Handled, Some(1), None);
+                let (past, own) = (age > STALE_AFTER_MS, matches!(event, Some(("alpha", _))));
+                let allowed: &[HealthState] = match (past, failed.is_some(), own) {
+                    (true, true, _) => &[Stale, Unreadable],
+                    (true, false, _) => &[Stale],
+                    (false, true, _) => &[Unreadable],
+                    (false, false, true) => &[Busy],
+                    (false, false, false) => &[Quiet],
+                };
+                let clause = if !past && failed.is_some() {
+                    "I5.f"
+                } else {
+                    "I5.e"
+                };
+                for state in [Quiet, Busy, Stale, Unreadable] {
+                    let case = format!("{checked:?} {failed:?} {event:?} age {age} {state:?}");
+                    let found = probe(&fixture, "alpha", since + age, state);
+                    let clauses: Vec<_> =
+                        found.violations.iter().map(|found| found.clause).collect();
+                    let expected = if allowed.contains(&state) {
+                        vec![]
+                    } else {
+                        vec![clause]
+                    };
+                    assert_eq!(clauses, expected, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_state_functions_read_no_record_outside_their_clause() {
         let full = history().snapshot();
         let mut bare = history();

@@ -339,6 +339,237 @@ mod tests {
         assert_only(&waits(&bare), "end_waits");
     }
 
+    const TASK_STATES: [Option<TaskState>; 6] = [
+        None,
+        Some(TaskState::Pending),
+        Some(TaskState::Running),
+        Some(TaskState::Waiting),
+        Some(TaskState::Done),
+        Some(TaskState::Cancelled),
+    ];
+    const OPERATION_STATES: [OperationState; 5] = [
+        OperationState::Intended,
+        OperationState::Dispatched,
+        OperationState::Unknown,
+        OperationState::Confirmed,
+        OperationState::Failed,
+    ];
+
+    #[test]
+    fn end_intake_holds_over_every_position_and_every_set_of_events() {
+        for keys in [&["k1"][..], &["k1", "k2", "k1", "k3"]] {
+            let distinct = if keys.len() == 1 { 1 } else { 3 };
+            for (mask, stored, acked) in (0..1_usize << distinct)
+                .flat_map(|mask| (0..=keys.len()).map(move |stored| (mask, stored)))
+                .flat_map(|(mask, stored)| (0..=keys.len()).map(move |acked| (mask, stored, acked)))
+            {
+                let mut fixture = Fixture::new(1_000);
+                fixture.push("alpha", keys, stored, acked);
+                for (bit, (event, key)) in (1..).zip(["k1", "k2", "k3"]).enumerate() {
+                    if mask >> bit & 1 == 1 {
+                        fixture.event(event, ("alpha", key), EventStatus::Pending, None, None);
+                    }
+                }
+                let missing = (0..distinct).filter(|bit| mask >> bit & 1 == 0).count();
+                let short = usize::from(stored < keys.len() || acked < keys.len());
+                let found = intake(&fixture);
+                let case = format!("{keys:?}, events {mask:03b}, stored {stored}, acked {acked}");
+                assert_eq!(found.violations.len(), missing + short, "{case}");
+                assert_eq!(found.premises["end_intake"], distinct as u64, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn end_operations_holds_over_every_operation_task_write_and_send() {
+        use OperationState::{Confirmed, Dispatched, Intended, Unknown};
+        for (state, task) in OPERATION_STATES
+            .into_iter()
+            .flat_map(|state| TASK_STATES.map(|task| (state, task)))
+        {
+            for (kept, write, sent) in [None, Some("kept")]
+                .into_iter()
+                .flat_map(|kept| (0..4).map(move |write| (kept, write)))
+                .flat_map(|(kept, write)| [(kept, write, false), (kept, write, true)])
+            {
+                let mut fixture = Fixture::new(1_000);
+                if let Some(held) = task {
+                    fixture.task(1, held, 1);
+                }
+                fixture.operation(1, MAIL, state, kept);
+                fixture.held.entry(destination(MAIL)).or_default();
+                match write {
+                    1 => fixture.write(1, MAIL, "kept"),
+                    2 => fixture.write(1, MAIL, "another"),
+                    3 => {
+                        let write = HeldWrite::new(operation_id(1, MAIL), receipt("kept"));
+                        fixture
+                            .held
+                            .entry(destination(TRACKER))
+                            .or_default()
+                            .0
+                            .push(write);
+                    }
+                    _ => {}
+                }
+                if sent {
+                    fixture.send(1, MAIL);
+                }
+                let written = matches!(write, 1 | 2);
+                let mut expected = Vec::new();
+                if state == Confirmed && !written {
+                    expected.push("I2.e");
+                }
+                let open =
+                    matches!(state, Intended | Dispatched) && task != Some(TaskState::Cancelled);
+                if open || state == Unknown && !written && !sent {
+                    expected.push("I2.m");
+                }
+                let answered = write == 1 && state == Confirmed && kept.is_some();
+                if write > 0 && !answered {
+                    expected.push("I2.i");
+                }
+                let found = end_operations(&fixture.snapshot(), &ExpectedWork::default());
+                let clauses: Vec<_> = found.violations.iter().map(|found| found.clause).collect();
+                let case = format!(
+                    "{state:?}, task {task:?}, receipt {kept:?}, write {write}, sent {sent}"
+                );
+                assert_eq!(clauses, expected, "{case}");
+                assert_eq!(found.premises["end_operations"], 1, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn end_waits_holds_over_every_wait_and_completion() {
+        use EventStatus::{Handled, Pending};
+        let states = [
+            WaitState::Open,
+            WaitState::Completed,
+            WaitState::TimedOut,
+            WaitState::Cancelled,
+        ];
+        let completions = [None, Some(Pending), Some(Handled)]
+            .into_iter()
+            .flat_map(|status| [None, Some(1), Some(2)].map(|bound| (status, bound)));
+        for ((status, bound), state) in
+            completions.flat_map(|event| states.map(|state| (event, state)))
+        {
+            for (winner, stored) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut fixture = Fixture::new(1_000);
+                fixture.wait(1, 1, 5_000, state);
+                if stored {
+                    fixture.task(1, TaskState::Running, 1);
+                }
+                if let Some(status) = status {
+                    fixture.event(1, ("replies", "c1"), status, bound, Some(1));
+                }
+                if winner {
+                    fixture.event(2, ("replies", "c2"), Handled, Some(1), Some(1));
+                }
+                fixture.event(3, ("replies", "c3"), Pending, Some(1), Some(9));
+                let won = winner || (status, bound) == (Some(Handled), Some(1));
+                let settled = match state {
+                    WaitState::Open => false,
+                    WaitState::Completed => won,
+                    WaitState::TimedOut | WaitState::Cancelled => true,
+                };
+                let lost = settled && status == Some(Pending) && bound != Some(2);
+                let found = waits(&fixture);
+                let case = format!("{state:?}, {status:?} bound to {bound:?}, winner {winner}");
+                assert_eq!(found.violations.len(), usize::from(!settled), "{case}");
+                assert_eq!(
+                    found.accepted_count("lost_completion_pending"),
+                    u64::from(lost),
+                    "{case}"
+                );
+                assert_eq!(found.premises["end_waits"], 1, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn end_work_holds_over_every_task_plan_and_pair_of_rows() {
+        use OperationState::{Confirmed, Unknown};
+        let waits = [
+            None,
+            Some((1, WaitState::Open)),
+            Some((1, WaitState::Completed)),
+        ];
+        let waits = waits.into_iter().chain([Some((2, WaitState::Completed))]);
+        let operations = [None].into_iter().chain(OPERATION_STATES.map(Some));
+        let rows: Vec<_> = waits
+            .flat_map(|wait| operations.clone().map(move |operation| (wait, operation)))
+            .flat_map(|(wait, operation)| [false, true].map(|written| (wait, operation, written)))
+            .collect();
+        for (task, cancelled) in TASK_STATES
+            .into_iter()
+            .flat_map(|task| [(task, false), (task, true)])
+        {
+            for (arrival, (wait, operation, written)) in
+                [EventStatus::Handled, EventStatus::Pending]
+                    .into_iter()
+                    .flat_map(|arrival| rows.iter().map(move |row| (arrival, *row)))
+            {
+                let mut fixture = Fixture::new(1_000);
+                let bound = task.map(|_| 1);
+                fixture.event(1, ("alpha", "r1"), EventStatus::Handled, bound, None);
+                fixture.event(2, ("alpha", "r2"), arrival, bound, None);
+                if let Some(state) = task {
+                    fixture.task(1, state, 1);
+                }
+                if let Some((owner, state)) = wait {
+                    fixture.wait(1, owner, 5_000, state);
+                }
+                if let Some(state) = operation {
+                    fixture.operation(1, MAIL, state, None);
+                }
+                if written {
+                    fixture.write(1, MAIL, "kept");
+                }
+                let plan = vec![
+                    row("r1", RowKind::Wait(correlation(1))),
+                    row("r2", RowKind::Effect(destination(MAIL))),
+                ];
+                let plan = ExpectedWork::new(vec![PlannedTask::new(plan, cancelled)]);
+                let done = task == Some(TaskState::Done);
+                let stopped = task == Some(TaskState::Cancelled);
+                let unanswered = operation == Some(Unknown) && !written;
+                let blocked = task.is_some() && !done && !stopped && unanswered;
+                let mut expected = Vec::new();
+                if done && wait != Some((1, WaitState::Completed)) {
+                    expected.push("I6.g");
+                }
+                if done && !(arrival == EventStatus::Handled && operation == Some(Confirmed)) {
+                    expected.push("I6.g");
+                }
+                if !(done || stopped && cancelled || blocked) {
+                    expected.push("I6.i");
+                }
+                if task.is_none() {
+                    expected = vec!["I6.i"];
+                }
+                let pending = u64::from(arrival == EventStatus::Pending && (stopped || blocked));
+                let found = end_work(&fixture.snapshot(), &plan);
+                let clauses: Vec<_> = found.violations.iter().map(|found| found.clause).collect();
+                let case = format!(
+                    "task {task:?}, plan cancels {cancelled}, r2 {arrival:?}, wait {wait:?}, {operation:?}, written {written}"
+                );
+                assert_eq!(clauses, expected, "{case}");
+                assert_eq!(
+                    found.accepted_count("blocked_task"),
+                    u64::from(blocked),
+                    "{case}"
+                );
+                assert_eq!(
+                    found.accepted_count("pending_event_of_stopped_task"),
+                    pending,
+                    "{case}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_final_state_passes_every_end_condition() {
         let tally = check_end(&final_state().snapshot(), &expected());

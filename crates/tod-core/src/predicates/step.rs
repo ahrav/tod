@@ -241,6 +241,233 @@ mod tests {
         bare
     }
 
+    const WAIT_STATES: [WaitState; 4] = [
+        WaitState::Open,
+        WaitState::Completed,
+        WaitState::TimedOut,
+        WaitState::Cancelled,
+    ];
+    const TASK_STATES: [Option<TaskState>; 6] = [
+        None,
+        Some(TaskState::Pending),
+        Some(TaskState::Running),
+        Some(TaskState::Waiting),
+        Some(TaskState::Done),
+        Some(TaskState::Cancelled),
+    ];
+    const OPERATION_STATES: [OperationState; 5] = [
+        OperationState::Intended,
+        OperationState::Dispatched,
+        OperationState::Unknown,
+        OperationState::Confirmed,
+        OperationState::Failed,
+    ];
+
+    #[test]
+    fn i3_c_holds_over_every_wait_state_and_change() {
+        for (earlier, change) in WAIT_STATES
+            .into_iter()
+            .flat_map(|earlier| (0..8_usize).map(move |change| (earlier, change)))
+        {
+            let mut before = Fixture::new(1_000);
+            before.wait(1, 1, 5_000, earlier);
+            let mut after = before.clone();
+            match change {
+                0 => {}
+                1 => after.edit_wait(1, |_| {}),
+                2 => after.remove(&Key::Wait(correlation(1))),
+                3 => after.edit_wait(1, |wait| wait.deadline = at(6_000)),
+                to => after.edit_wait(1, |wait| wait.state = WAIT_STATES[to - 4]),
+            }
+            let judged = earlier != WaitState::Open;
+            let found = i3_c(&before.snapshot(), &after.snapshot());
+            let case = format!("{earlier:?}, change {change}");
+            assert_eq!(found.premises["i3_c"], u64::from(judged), "{case}");
+            assert_eq!(
+                found.violations.len(),
+                usize::from(judged && change > 0),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn i3_d_holds_over_every_wait_state_time_and_deadline() {
+        let earlier_states = [None].into_iter().chain(WAIT_STATES.map(Some));
+        for (earlier, later) in
+            earlier_states.flat_map(|earlier| WAIT_STATES.map(|later| (earlier, later)))
+        {
+            for (now, stored) in [1_999, 2_000, 2_001]
+                .into_iter()
+                .flat_map(|now| [(now, 2_000), (now, 1_000)])
+            {
+                let mut before = Fixture::new(1_500);
+                if let Some(state) = earlier {
+                    before.wait(1, 1, 2_000, state);
+                }
+                let mut after = before.clone();
+                after.at = now;
+                after.wait(1, 1, stored, later);
+                let opened = matches!(earlier, None | Some(WaitState::Open));
+                let judged = later == WaitState::TimedOut && opened;
+                let deadline = if earlier.is_some() { 2_000 } else { stored };
+                let found = i3_d(&before.snapshot(), &after.snapshot());
+                let case = format!("{earlier:?} to {later:?} at {now}, deadline {stored}");
+                assert_eq!(found.premises["i3_d"], u64::from(judged), "{case}");
+                assert_eq!(
+                    found.violations.len(),
+                    usize::from(judged && now < deadline),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn i6_h_holds_over_every_task_state_and_token() {
+        for (earlier, later) in TASK_STATES.into_iter().flat_map(|earlier| {
+            TASK_STATES
+                .into_iter()
+                .flatten()
+                .map(move |later| (earlier, later))
+        }) {
+            for stored in 4..=7 {
+                let mut before = Fixture::new(1_000);
+                if let Some(state) = earlier {
+                    before.task(1, state, 5);
+                }
+                let mut after = before.clone();
+                after.task(1, later, stored);
+                let enters = later == TaskState::Cancelled && earlier != Some(TaskState::Cancelled);
+                let kept = earlier.is_none() || stored <= 5;
+                let found = i6_h(&before.snapshot(), &after.snapshot());
+                let case = format!("{earlier:?} to {later:?}, token 5 to {stored}");
+                assert_eq!(found.premises["i6_h"], u64::from(enters), "{case}");
+                assert_eq!(
+                    found.violations.len(),
+                    usize::from(enters && kept),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn i2_a_holds_over_every_state_pair_and_change() {
+        let elsewhere = CompartmentId::of(ScopeId::mint(at(1), 2).expect("inside the id range"));
+        for (earlier, later) in OPERATION_STATES
+            .into_iter()
+            .flat_map(|earlier| OPERATION_STATES.map(|later| (earlier, later)))
+        {
+            for change in 0..6 {
+                let mut before = Fixture::new(1_000);
+                before.task(1, TaskState::Running, 1);
+                before.task(2, TaskState::Running, 1);
+                before.operation(1, MAIL, earlier, None);
+                let mut after = before.clone();
+                after.edit_operation(1, MAIL, |operation| {
+                    operation.state = later;
+                    match change {
+                        1 => operation.payload_hash = ContentHash::of(b"other bytes"),
+                        2 => operation.task = task_id(2),
+                        3 => operation.destination = destination(TRACKER),
+                        4 => operation.compartment = elsewhere,
+                        _ => {}
+                    }
+                });
+                if change == 5 {
+                    after.remove(&Key::Operation(operation_id(1, MAIL)));
+                }
+                let reset =
+                    later == OperationState::Intended && earlier != OperationState::Intended;
+                let found = i2_a(&before.snapshot(), &after.snapshot());
+                let case = format!("{earlier:?} to {later:?}, change {change}");
+                assert_eq!(found.premises["i2_a"], 1, "{case}");
+                assert_eq!(
+                    found.violations.len(),
+                    usize::from(change > 1 || reset),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn i6_c_holds_over_every_lease_task_token_and_difference() {
+        use OperationState::{Confirmed, Dispatched, Failed, Unknown};
+        for (held, stored) in TASK_STATES
+            .into_iter()
+            .flat_map(|held| (4..=6).map(move |stored| (held, stored)))
+        {
+            for earlier in OPERATION_STATES {
+                let mut before = Fixture::new(1_000);
+                if let Some(state) = held {
+                    before.task(1, state, stored);
+                }
+                before.task(2, TaskState::Running, 1);
+                before.operation(1, MAIL, earlier, None);
+                before.operation(2, TRACKER, Dispatched, None);
+                let answered = |state: &Fixture, task: u128, to: &str, later: OperationState| {
+                    let mut after = state.clone();
+                    after.edit_operation(task, to, |operation| {
+                        operation.state = later;
+                        operation.receipt = (later == Confirmed).then(|| receipt(to));
+                    });
+                    after
+                };
+                let mut differences = vec![("nothing", before.clone(), true)];
+                let mut one_wait = before.clone();
+                one_wait.wait(1, 1, 5_000, WaitState::Open);
+                let mut two_waits = one_wait.clone();
+                two_waits.wait(2, 1, 5_000, WaitState::Open);
+                let mut removed = before.clone();
+                removed.remove(&Key::Operation(operation_id(1, MAIL)));
+                let mut rehashed = answered(&before, 1, MAIL, Confirmed);
+                rehashed.edit_operation(1, MAIL, |operation| {
+                    operation.payload_hash = ContentHash::of(b"other bytes");
+                });
+                let mut beside = answered(&before, 1, MAIL, Confirmed);
+                beside.wait(1, 1, 5_000, WaitState::Open);
+                differences.extend([
+                    ("a wait", one_wait, false),
+                    ("two waits", two_waits, false),
+                    ("its operation removed", removed, false),
+                    ("an outcome with other bytes", rehashed, false),
+                    ("an outcome beside a wait", beside, false),
+                    (
+                        "another task's outcome",
+                        answered(&before, 2, TRACKER, Confirmed),
+                        false,
+                    ),
+                ]);
+                for later in OPERATION_STATES {
+                    let exempt = matches!(earlier, Dispatched | Unknown)
+                        && matches!(later, Confirmed | Failed | Unknown)
+                        && later != earlier;
+                    differences.push((
+                        "its own outcome",
+                        answered(&before, 1, MAIL, later),
+                        exempt,
+                    ));
+                }
+                for (name, after, unjudged) in differences {
+                    let found = i6_c(&before.snapshot(), &after.snapshot(), task_id(1), token(5));
+                    let expected: &[&str] = match (unjudged, held, stored) {
+                        (true, ..) => &[],
+                        (false, None, _) | (false, _, 4 | 6) => &["I6.c, I6.d"],
+                        (false, Some(TaskState::Cancelled), _) => &["I6.h"],
+                        (false, ..) => &[],
+                    };
+                    let case = format!("{held:?} token {stored}, {earlier:?}, {name}: {found:?}");
+                    assert_eq!(found.premises["i6_c"], u64::from(!unjudged), "{case}");
+                    let clauses: Vec<_> =
+                        found.violations.iter().map(|found| found.clause).collect();
+                    assert_eq!(clauses, expected, "{case}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_step_functions_read_no_record_outside_their_clause() {
         let states = history();
