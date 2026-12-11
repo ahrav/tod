@@ -2884,6 +2884,15 @@ harness's own rules: a `TOD_SEED` that does not parse fails a case, the draws of
 SplitMix64's published values so a recorded seed replays its plan, and a draw reaches both ends of its range.
 Both files stand apart from the graded filters.
 
+`tests/private_cache.rs` holds one case in a binary of its own, apart from the graded filters. The case turns on
+the engine's shared cache for its process through `rusqlite::ffi::sqlite3_enable_shared_cache`, the one `unsafe`
+call in the workspace's own files, and shows that a handle of `create` and of `open` reads beside a peer's open
+write, where a connection on the process's default cache meets the peer's table lock with code 262. The
+workspace leaves the shared cache off, so the private-cache flag of `connect`, on which the rule for the locked
+code 6 rests, shows its effect in that process alone. The crate's `src/` keeps `#![forbid(unsafe_code)]`. Two
+unit tests call private functions for an answer that `open`'s own checks of the names give first: `connect` on a
+link to a spool file, which the engine refuses with code 1550, and `sync_dir` on an absent directory.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

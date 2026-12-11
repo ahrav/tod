@@ -438,6 +438,11 @@ fn debug_text_holds_no_part_of_the_path() {
         assert!(!text.contains(part), "{text} holds {part}");
     }
     assert!(!text.contains('/'), "{text} holds no separator");
+    assert_eq!(
+        text,
+        format!("IntakeSpool {{ base: {BASE}, .. }}"),
+        "the text is the type's name and the base"
+    );
     drop(dir);
     drop(handle);
     case.remove();
@@ -1686,6 +1691,291 @@ fn the_engine_loads_no_stored_row_past_the_row_limit() {
             "the source's stored deliveries are damaged"
         ),
         "a row under the limit is loaded and answered as damage by its payload's bound"
+    );
+    case.remove();
+}
+
+/// `open` resolves the links of the directory's parent before it reads the directory's own entry, so a parent
+/// that is absent, or that stands under a regular file, fails in `resolve`, and a regular file as the parent
+/// fails at the entry.
+#[test]
+fn open_answers_no_spool_file_where_the_directorys_parent_is_absent_or_no_directory() {
+    let mut case = case("no-parent");
+    let file = case.file(case.path().join("file"));
+    std::fs::write(&file, b"a regular file").expect("write a regular file");
+    let absent = case.path().join("absent");
+    for (what, dir) in [
+        ("an absent parent", absent.join("spool")),
+        (
+            "a parent under a regular file",
+            file.join("under").join("spool"),
+        ),
+        ("a regular file as the parent", file.join("spool")),
+    ] {
+        assert_eq!(
+            IntakeSpool::open(&dir).expect_err("refused"),
+            OpenError::NoSpoolFile,
+            "{what} holds no spool"
+        );
+    }
+    assert!(super::absent(&absent), "open creates nothing");
+    case.remove();
+}
+
+/// A name of 256 bytes is longer than a file system stores, so the read of the entry fails with an error that
+/// is neither "not found" nor "not a directory".
+#[test]
+fn an_entry_that_cannot_be_read_fails_open_at_that_step_with_the_systems_code() {
+    let case = case("unreadable-entry");
+    let dir = case.path().join("n".repeat(256));
+    let error = std::fs::symlink_metadata(&dir).expect_err("the name is too long to read");
+    assert!(
+        !matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+        "the fixture's error is of another kind: {error:?}"
+    );
+    let code = error.raw_os_error().expect("the system's error number");
+    let step = "read the spool's metadata";
+    assert_eq!(
+        IntakeSpool::open(&dir).expect_err("refused"),
+        OpenError::Failed { step, code },
+        "an entry that cannot be read is a failure of its step, where an absent one is no spool file"
+    );
+    case.remove();
+}
+
+/// The directory and the file carry the same group or other bit in each row, so a check that compares the
+/// two modes with each other finds no difference.
+#[test]
+fn open_refuses_a_mode_bit_that_the_directory_and_the_file_both_carry() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("shared-mode-bit");
+    for bit in [0o040, 0o020, 0o010, 0o004, 0o002, 0o001, 0o077] {
+        let dir = case.spool(&format!("both-{bit:o}"));
+        drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
+        let path = dir.join(FILE_NAME);
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700 | bit)).expect("loosen");
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600 | bit)).expect("loosen");
+        assert_eq!(
+            IntakeSpool::open(&dir).expect_err("refused"),
+            OpenError::ModeBits,
+            "the bit {bit:o} on the directory and on the file is refused"
+        );
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).expect("restore");
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).expect("restore");
+        drop(IntakeSpool::open(&dir).expect("the owner-only spool opens"));
+    }
+    case.remove();
+}
+
+/// `open` marks the file fresh only where neither the log nor its index stood before it connected. Each row
+/// holds one of the two before the open, so the refusal keeps the close checkpoint off and the name stays.
+#[test]
+fn a_refused_open_removes_no_log_or_index_that_stood_before_it() {
+    let mut case = case("refusal-one-sidecar");
+    for suffix in ["-wal", "-shm"] {
+        let dir = case.spool(&format!("stood{suffix}"));
+        drop(IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create"));
+        other(&dir, Duration::from_secs(5))
+            .execute_batch("PRAGMA application_id = 7")
+            .expect("make the file foreign");
+        let path = dir.join(FILE_NAME);
+        let stands = |suffix| !super::absent(&super::sidecar(&path, suffix));
+        assert!(
+            !stands("-wal") && !stands("-shm"),
+            "{suffix}: the file is closed clean"
+        );
+        std::fs::write(super::sidecar(&path, suffix), []).expect("make the one file");
+        assert_eq!(
+            IntakeSpool::open(&dir).expect_err("refused"),
+            OpenError::ApplicationId { found: 7 },
+            "{suffix}: the foreign file is refused"
+        );
+        assert!(
+            stands(suffix),
+            "{suffix}: the file that stood before the open stands after the refusal"
+        );
+    }
+    case.remove();
+}
+
+/// The layout's rule for a source row is `1 <= acked <= last`; a row at 1 and 1 stands at its low edge.
+#[test]
+fn a_source_row_at_the_low_edge_of_the_layouts_rule_is_served_by_every_call() {
+    let mut case = case("position-edge");
+    let (dir, created) = spool(&mut case);
+    let name = source("edge");
+    other(&dir, Duration::from_secs(5))
+        .execute(
+            "INSERT INTO source (name, last, acked) VALUES (?1, 1, 1)",
+            [name.as_str().as_bytes()],
+        )
+        .expect("store a source's positions");
+    assert_eq!(
+        (created.last(&name), created.acked(&name)),
+        (Ok(at(1)), Ok(at(1))),
+        "the row's positions are answered"
+    );
+    let batch = created.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        (batch.arrivals(), batch.position()),
+        ([].as_slice(), at(1)),
+        "a read finds no delivery after position 1"
+    );
+    assert_eq!(created.ack(&name, at(1)), Ok(()), "a repeated ack is old");
+    assert_eq!(
+        created.append(&name, &arrival("a")),
+        Ok(at(2)),
+        "an append takes the position after the row's last"
+    );
+    let batch = created.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        (batch.arrivals(), batch.position()),
+        ([arrival("a")].as_slice(), at(2)),
+        "the delivery reads back"
+    );
+    assert_eq!(
+        created.ack(&name, at(2)),
+        Ok(()),
+        "the delivery is released"
+    );
+    assert_eq!(created.acked(&name), Ok(at(2)), "the ack stands");
+    drop(created);
+    case.remove();
+}
+
+/// A peer acknowledges through the last position as the handle's write begins, so the read under the write
+/// lock finds `through` equal to both stored positions.
+#[test]
+fn an_ack_that_a_peer_made_first_through_the_last_position_is_old() {
+    let mut case = case("ack-peer-first");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        created.append(&name, &arrival(key)).expect("append");
+    }
+    drop(created);
+    let peer = IntakeSpool::open(&dir).expect("a peer opens");
+    let (armed, begun) = (Arc::default(), Arc::new(AtomicBool::new(false)));
+    let (once, producer) = (Arc::clone(&begun), name.clone());
+    let handle = hooked(&dir, &armed, move |action| {
+        let begin = matches!(
+            action,
+            AuthAction::Transaction {
+                operation: TransactionOperation::Begin
+            }
+        );
+        if begin && !once.swap(true, Ordering::Relaxed) {
+            assert_eq!(
+                peer.ack(&producer, at(BASE + 2)),
+                Ok(()),
+                "the peer acknowledges before the write begins"
+            );
+        }
+    });
+    armed.store(true, Ordering::Relaxed);
+    let answer = handle.ack(&name, at(BASE + 2));
+    armed.store(false, Ordering::Relaxed);
+    assert!(begun.load(Ordering::Relaxed), "the peer acknowledged");
+    assert_eq!(
+        answer,
+        Ok(()),
+        "an ack at the acknowledged position is old, also where that is the last position"
+    );
+    assert_eq!(
+        (handle.acked(&name), handle.last(&name)),
+        (Ok(at(BASE + 2)), Ok(at(BASE + 2))),
+        "the peer's acknowledgement stands"
+    );
+    assert_eq!(
+        handle.append(&name, &arrival("c")),
+        Ok(at(BASE + 3)),
+        "the handle goes on"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn an_open_errors_text_names_its_reason_and_the_numbers_it_carries() {
+    let rows = [
+        (
+            OpenError::NowOutOfRange,
+            "the creation time is 0 or at least 2^43 milliseconds",
+        ),
+        (OpenError::PathExists, "the spool path already exists"),
+        (OpenError::NoSpoolFile, "the path holds no spool file"),
+        (
+            OpenError::ModeBits,
+            "the spool directory or the spool file has a group or other mode bit",
+        ),
+        (
+            OpenError::ApplicationId { found: 0x546F_6452 },
+            "the spool file's application id 0x546f6452 differs from the spool's",
+        ),
+        (
+            OpenError::ApplicationId { found: -1 },
+            "the spool file's application id 0xffffffff differs from the spool's",
+        ),
+        (
+            OpenError::Layout { found: 2, known: 1 },
+            "the spool file's layout 2 differs from this binary's layout 1",
+        ),
+        (
+            OpenError::Failed {
+                step: super::SYNCHRONOUS,
+                code: 26,
+            },
+            "set synchronous to FULL failed with code 26",
+        ),
+    ];
+    for (error, text) in rows {
+        assert_eq!(error.to_string(), text, "the text of {error:?}");
+    }
+}
+
+/// `open` reads each name before the engine opens the file, so the engine's own refusal of a link is reached
+/// through `connect` alone.
+#[test]
+fn connect_follows_no_link_to_a_spool_file() {
+    let mut case = case("connect-link");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let link = case.file(case.path().join("link.db"));
+    std::os::unix::fs::symlink(dir.join(FILE_NAME), &link).expect("link to the spool file");
+    let step = "open the spool file";
+    assert_eq!(
+        connect(&link).expect_err("the engine opens no link"),
+        OpenError::Failed { step, code: 1550 },
+        "the engine refuses a link in the name by its code for one"
+    );
+    drop(connect(&dir.join(FILE_NAME)).expect("the file itself opens"));
+    case.remove();
+}
+
+/// `create` hands `sync_dir` to `lay`. An absent directory cannot be opened, so its sync fails with the step
+/// the caller names and the system's error number.
+#[test]
+fn sync_dir_opens_the_directory_it_syncs_and_names_the_callers_step() {
+    let case = case("sync-dir");
+    let absent = case.path().join("absent");
+    let code = std::fs::File::open(&absent)
+        .expect_err("no directory stands there")
+        .raw_os_error()
+        .expect("the system's error number");
+    for step in [super::DIR_SYNC, super::PARENT_SYNC] {
+        assert_eq!(
+            super::sync_dir(&absent, step),
+            Err(OpenError::Failed { step, code }),
+            "the sync of an absent directory fails at the step {step}"
+        );
+    }
+    assert_eq!(
+        super::sync_dir(case.path(), super::DIR_SYNC),
+        Ok(()),
+        "the sync of a directory that stands succeeds"
     );
     case.remove();
 }
