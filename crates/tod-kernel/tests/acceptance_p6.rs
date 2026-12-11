@@ -842,8 +842,12 @@ mod acceptance {
                 false,
                 ClaimState::Claimed,
             )));
+            let Key::TraceEntry(trace) = put_quiet(&rig, Quiet::Trace, elsewhere, foreign) else {
+                panic!("{run}: a trace entry under a trace key");
+            };
             if let Record::Claim(mut held) = claim.clone().into_record() {
                 held.subject = put_subject(&rig, elsewhere, foreign);
+                held.evidence = vec![EvidenceRef::Event(foreign_event), EvidenceRef::Trace(trace)];
                 rig.put(Record::Claim(held));
                 claim = rig.row(&claim.record().key());
             }
@@ -865,6 +869,16 @@ mod acceptance {
                 assert_eq!(store.records().commits(), commits, "{run}");
             }
             assert_eq!(facts(&rig, task), (false, false), "{run}");
+            let mut subjected = rig.event(put_event(&rig, project, home, None));
+            subjected.subjects = vec![put_subject(&rig, elsewhere, foreign)];
+            rig.put(Record::Event(subjected.clone()));
+            let served = rig.kernel.read(task, &Key::Event(subjected.id));
+            assert_eq!(served, Ok(Record::Event(subjected)), "{run}");
+            assert_eq!(
+                facts(&rig, task),
+                (true, false),
+                "{run}: a home event that names a foreign subject"
+            );
 
             let states = [
                 TaskState::Pending,
@@ -1002,6 +1016,36 @@ mod acceptance {
                 }
                 held = !held;
             }
+
+            let lease = rig.leased_task(&format!("late-{}", rig.draw()));
+            let task = lease.task;
+            let requested = rig.kernel.request_effect(&lease, comment("notice", &body));
+            let id = expected_id(home, task, "notice");
+            assert_eq!(requested, Ok(id), "{run}");
+            let reader = kernel_of(
+                &rig,
+                NoScan::over(rig.worker_store()),
+                rig.destination.clone(),
+            );
+            let key = private.clone();
+            rig.destination
+                .on_deliver(move || assert!(reader.read(task, &key).is_ok()));
+            assert_eq!(facts(&rig, task), (true, false), "{run}: before the call");
+            let sent = rig.kernel.dispatch(&lease, id);
+            assert_eq!(
+                sent,
+                Ok(OperationState::Confirmed),
+                "{run}: a private read after the mark's commit leaves that send"
+            );
+            assert_eq!(
+                rig.destination.hooks_ran(),
+                1,
+                "{run}: the read ran in the delivery"
+            );
+            assert_eq!(facts(&rig, task), (true, true), "{run}");
+            let stored = rig.operation(id);
+            assert_eq!(stored.state, OperationState::Confirmed, "{run}");
+            assert!(stored.receipt.is_some(), "{run}: the receipt is stored");
         }
 
         #[test]
@@ -1668,6 +1712,22 @@ mod acceptance {
                 }
                 assert_eq!(facts(&rig, task), owed, "{where_}");
             }
+
+            let hooked = Hooked::over(rig.worker_store());
+            let reader = kernel_on(&rig, hooked.clone());
+            let loaded = Arc::new(AtomicBool::new(false));
+            let flag = loaded.clone();
+            hooked.after_get(Key::Scope(first), move || {
+                flag.store(true, Ordering::SeqCst)
+            });
+            let claim = Key::Claim(put_claim(&rig, first, shared, false, ClaimState::Claimed));
+            let task = put_task(&rig, second, shared);
+            let served = reader.read(task, &claim);
+            assert_eq!(served, Ok(rig.row(&claim).into_record()), "{run}");
+            assert!(
+                !loaded.load(Ordering::SeqCst),
+                "{run}: a read loads the scope rows of its task's chain alone"
+            );
         }
 
         #[test]
@@ -1740,6 +1800,11 @@ mod acceptance {
                 assert_refused(observer, caller, scripted, KernelError::NotCorrelated, call);
             };
             refused_quietly("against an open wait");
+            assert_eq!(
+                KernelError::NotCorrelated.to_string(),
+                "the event lacks the wait's correlation id",
+                "{run}"
+            );
             let arrived = rig.event(home);
             assert_eq!(
                 (arrived.scope, arrived.compartment),
