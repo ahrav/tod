@@ -66,13 +66,11 @@ fn scope_reading(
 }
 
 fn widen_root(rig: &Rig, reads: &[CompartmentId]) {
-    let mut all = vec![CompartmentId::of(rig.scope)];
-    all.extend_from_slice(reads);
-    rig.put(Record::Scope(scope_reading(rig, rig.scope, None, &all)));
+    rig.put(Record::Scope(scope_reading(rig, rig.scope, None, reads)));
 }
 
 fn root_publishes(rig: &Rig, publishes: bool) {
-    let mut root = scope_reading(rig, rig.scope, None, &[CompartmentId::of(rig.scope)]);
+    let mut root = scope_reading(rig, rig.scope, None, &[]);
     if !publishes {
         root.authority = Authority::empty().with_read(CompartmentId::of(rig.scope));
     }
@@ -982,7 +980,7 @@ mod acceptance {
                 );
             }
             answers(kernel, &lease, "after the proposals");
-            let mut root = scope_reading(&rig, rig.scope, None, &[home]);
+            let mut root = scope_reading(&rig, rig.scope, None, &[]);
             root.authority = root.authority.with_publish(mail);
             rig.put(Record::Scope(root));
             let granted = kernel.dispatch(&lease, mailed);
@@ -1091,11 +1089,10 @@ mod acceptance {
                 .filter(|(verb, _)| *verb == "dispatch")
                 .map(|(_, answer)| answer.clone())
                 .collect();
-            let sent = ["Confirmed", "Unknown"].map(|state| Ok(state.to_owned()));
             let sent = vec![
-                sent[0].clone(),
+                Ok("Confirmed".to_owned()),
                 Err(KernelError::Unavailable),
-                sent[1].clone(),
+                Ok("Unknown".to_owned()),
             ];
             assert_eq!(dispatched, sent, "{run}: the placed faults fired");
             assert_eq!(
