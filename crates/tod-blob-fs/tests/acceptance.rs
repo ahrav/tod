@@ -101,10 +101,21 @@ mod acceptance {
                 Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), case, Some(seed()))
             }
 
+            /// `child_dir` gives the case's directory the parent named, resolved, and panics, before the child
+            /// writes anything, where it does not resolve strictly beneath the resolved scratch root.
             fn child_dir() -> PathBuf {
-                std::env::var_os(CASE_DIR)
-                    .expect("the parent names the case's directory")
-                    .into()
+                let named =
+                    std::env::var_os(CASE_DIR).expect("the parent names the case's directory");
+                let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+                    .expect("resolve the scratch root");
+                let dir = fs::canonicalize(&named).unwrap_or_else(|error| {
+                    panic!("resolve the case's directory {named:?}: {error}")
+                });
+                assert!(
+                    dir != base && dir.starts_with(&base),
+                    "the case's directory {named:?} resolves strictly beneath the scratch root {base:?}"
+                );
+                dir
             }
 
             fn made_store(dir: &Scratch, root: PathBuf, compartments: &[CompartmentId]) -> PathBuf {
@@ -2937,7 +2948,9 @@ mod acceptance {
 
             /// The case asserts on a building that fails under a file size limit. A run where no shell
             /// starts the child, or where the limit fails no building, ends before that assertion and
-            /// says so on standard error: such a run shows nothing about a failed building.
+            /// says so on standard error: such a run shows nothing about a failed building. First, two
+            /// children refuse their handoff and write nothing, so their panics reach standard error: one
+            /// named the scratch root itself, and one whose probe name already exists.
             #[test]
             fn a_failed_building_removes_its_files() {
                 const CASE: &str = "a_failed_building_removes_its_files";
@@ -2952,8 +2965,15 @@ mod acceptance {
                     let dir = child_dir();
                     let root = dir.join("root");
                     let control = dir.join("control");
-                    let unbound = fs::write(&control, vec![0; 1 << 16]).is_ok();
-                    fs::remove_file(&control).expect("remove the control file");
+                    let mut probe = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&control)
+                        .expect("create the probe file, whose name stands free");
+                    let unbound = probe.write_all(&[0; 1 << 16]).is_ok();
+                    drop(probe);
+                    fs::remove_file(&control).expect("remove the probe file this child made");
                     if unbound {
                         std::process::exit(UNBOUND);
                     }
@@ -2988,9 +3008,27 @@ mod acceptance {
                     return;
                 }
                 let dir = fresh_case(CASE);
-                dir.made_file(dir.join("control"));
+                let control = dir.made_file(dir.join("control"));
                 let root = made_store(&dir, dir.join("root"), &[home]);
                 drop(create(&dir, &root));
+                let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let outside = base.join("control");
+                assert!(!outside.exists(), "the scratch root holds no probe name");
+                owner_file(&control, b"kept");
+                for at in [base, &*dir] {
+                    let mut refused = Running::start(CASE, at, "limited", Stdio::null());
+                    let protocol = refused.protocol();
+                    let status = refused.wait();
+                    protocol.finish(&refused.what);
+                    assert!(!status.success(), "{at:?}: the child refuses the handoff");
+                }
+                assert!(!outside.exists(), "a refused handoff writes nothing");
+                assert_eq!(
+                    fs::read(&control).expect("read the existing probe name"),
+                    b"kept",
+                    "a probe name that exists keeps its bytes"
+                );
+                fs::remove_file(&control).expect("free the probe name");
                 let Ok(mut running) =
                     Running::start_under_a_file_size_limit(CASE, &dir, "limited", 16)
                 else {
