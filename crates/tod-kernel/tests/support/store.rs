@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tod_core::port_error::PortError;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, RecordKind,
     RecordStore, Transaction, Versioned,
@@ -14,11 +14,14 @@ use tod_core::records::{CorrelationId, DeliveryId, EventId, Key, SourceId, TaskI
 use super::rig::{Hook, locked};
 
 /// How many times each hook of a hooked store has run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 pub struct Ran {
     pub before_commit: usize,
     pub before_read: usize,
+    pub after_read: usize,
     pub after_get: usize,
+    pub read_faults: usize,
+    pub repeated: usize,
     /// Applied commits handed to the commit record.
     pub recorded: usize,
 }
@@ -34,9 +37,15 @@ pub struct Hooked {
     before_commit: Mutex<Vec<Hook>>,
     after_get: Mutex<Vec<(Key, Hook)>>,
     before_read: Mutex<Vec<Hook>>,
+    after_read: Mutex<Vec<Hook>>,
+    read_faults: Mutex<Vec<PortErrorKind>>,
+    repeating: Mutex<bool>,
+    wait_limits: Mutex<Vec<usize>>,
     record: Mutex<Option<CommitRecord>>,
     ran: Mutex<Ran>,
 }
+
+const REPEATS: usize = 4;
 
 impl Hooked {
     pub fn over(records: InMemoryRecordStore) -> Arc<Self> {
@@ -45,6 +54,10 @@ impl Hooked {
             before_commit: Mutex::new(vec![]),
             after_get: Mutex::new(vec![]),
             before_read: Mutex::new(vec![]),
+            after_read: Mutex::new(vec![]),
+            read_faults: Mutex::new(vec![]),
+            repeating: Mutex::new(false),
+            wait_limits: Mutex::new(vec![]),
             record: Mutex::new(None),
             ran: Mutex::new(Ran::default()),
         })
@@ -64,6 +77,20 @@ impl Hooked {
         locked(&self.before_read).push(Box::new(hook));
     }
 
+    /// The next of the six indexed reads to reach `inner` runs `hook` after obtaining its result and before
+    /// returning it.
+    pub fn after_read(&self, hook: impl FnOnce() + Send + 'static) {
+        locked(&self.after_read).push(Box::new(hook));
+    }
+
+    pub fn fail_next_read(&self, kind: PortErrorKind) {
+        locked(&self.read_faults).push(kind);
+    }
+
+    pub fn repeat_pages(&self) {
+        *locked(&self.repeating) = true;
+    }
+
     pub fn after_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
         locked(&self.after_get).push((key, Box::new(hook)));
     }
@@ -73,16 +100,50 @@ impl Hooked {
         *locked(&self.record) = Some(Box::new(record));
     }
 
+    pub fn wait_limits(&self) -> Vec<usize> {
+        locked(&self.wait_limits).clone()
+    }
+
     pub fn ran(&self) -> Ran {
         *locked(&self.ran)
     }
 
-    fn read_hook(&self) {
+    fn read_hook(&self) -> Result<(), PortError> {
         let hook = locked(&self.before_read).pop();
         if let Some(hook) = hook {
             hook();
             locked(&self.ran).before_read += 1;
         }
+        let fault = locked(&self.read_faults).pop();
+        match fault {
+            Some(kind) => {
+                locked(&self.ran).read_faults += 1;
+                Err(PortError::new(kind, "a queued read failure"))
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn read_done<T>(&self, answer: T) -> T {
+        let hook = locked(&self.after_read).pop();
+        if let Some(hook) = hook {
+            hook();
+            locked(&self.ran).after_read += 1;
+        }
+        answer
+    }
+
+    fn cursor<T>(&self, after: Option<T>) -> Option<T> {
+        if after.is_none() || !*locked(&self.repeating) {
+            return after;
+        }
+        let mut ran = locked(&self.ran);
+        ran.repeated += 1;
+        assert!(
+            ran.repeated <= REPEATS,
+            "a walk over a repeating store ends"
+        );
+        None
     }
 }
 
@@ -110,13 +171,13 @@ impl RecordStore for Hooked {
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-        self.read_hook();
-        self.inner.event_by_delivery(delivery)
+        self.read_hook()?;
+        self.read_done(self.inner.event_by_delivery(delivery))
     }
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-        self.read_hook();
-        self.inner.pending_event_summary(source)
+        self.read_hook()?;
+        self.read_done(self.inner.pending_event_summary(source))
     }
 
     fn pending_events_by_correlation(
@@ -125,9 +186,12 @@ impl RecordStore for Hooked {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.read_hook();
-        self.inner
-            .pending_events_by_correlation(correlation, after, limit)
+        self.read_hook()?;
+        let after = self.cursor(after);
+        self.read_done(
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit),
+        )
     }
 
     fn open_waits_of_task(
@@ -136,8 +200,9 @@ impl RecordStore for Hooked {
         after: Option<CorrelationId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.read_hook();
-        self.inner.open_waits_of_task(task, after, limit)
+        self.read_hook()?;
+        locked(&self.wait_limits).push(limit.get());
+        self.read_done(self.inner.open_waits_of_task(task, after, limit))
     }
 
     fn records_with(
@@ -146,8 +211,9 @@ impl RecordStore for Hooked {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.read_hook();
-        self.inner.records_with(entry, after, limit)
+        self.read_hook()?;
+        let after = self.cursor(after);
+        self.read_done(self.inner.records_with(entry, after, limit))
     }
 
     fn records_due(
@@ -157,8 +223,8 @@ impl RecordStore for Hooked {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.read_hook();
-        self.inner.records_due(index, through, after, limit)
+        self.read_hook()?;
+        self.read_done(self.inner.records_due(index, through, after, limit))
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
