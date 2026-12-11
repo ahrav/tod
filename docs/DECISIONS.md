@@ -2890,8 +2890,12 @@ payload's put returns before the commit that names its hash. It writes events an
 runs only the adapters' own statements, so no statement of its own rewrites or compacts a store; `rusqlite`
 stands under the package's `[dev-dependencies]` alone. One stepped clock drives the minted ids and the record
 store's host clock, and the draws are seeded, so two runs write the same rows. A refused clock read, put or
-commit is an error. The routine refuses a directory that already holds `records` or `blobs`, before any write,
-with `Occupied`, so it never makes one store beside another's data.
+commit is an error. Before any write, the routine refuses with `NotPrivate` a directory that is absent, a link,
+not a directory or writable by its group or others, and with `Occupied` a directory that already holds `records`
+or `blobs`, a dangling link among the cases; it then makes neither store beside another's data in the directory
+as the call found it. The caller keeps the directory and its ancestors in place, and lets no other process write
+under it, until the call returns: the checks are by name and the walk resolves the two store names again after
+both stores are dropped.
 
 The counts it returns are its own tallies: the events it committed; the puts whose pair of compartment and
 returned hash the run had not seen before; the summed length of those payloads. They show that the whole mix
@@ -2902,17 +2906,30 @@ The counting rule: after the mix is taken in and both stores are dropped, the fo
 regular file under the two store directories, of the bytes the filesystem allocates to the file, its block
 count times 512. Directories are left out of the sum, and the routine fails where a name ending in `-wal` or
 `-shm` remains. `hot_bytes` is that sum; `bytes_per_event` is that sum divided by 100,000, printed exactly.
-Both are read on a local filesystem with 4 KiB blocks that stores bytes as written.
+Both are read on a local filesystem with 4 KiB blocks that stores bytes as written. The block count holds what
+the filesystem charges to the file, its blocks of extent maps and any preallocation among them, so two readings
+compare on the same terms only on the same kind of filesystem.
 
 One pure function of the library, `measure_line`, returns a measure's line from the routine's result. It
 returns the line only for 100,000 events, 75,000 writing puts, a distinct sum of at least 307,200,000 and a byte
-sum at least the distinct sum, and `None` for any other result, so a reading of a store that did not take the
-whole mix in is never printed. Each of the two bench mains is one call of `footprint::bench` with its own target
+sum at least the distinct sum, and `None` for any other result, so a bench main that passes its own run's
+result prints no reading of a store that did not take the whole mix in. `measure_line` judges the tallies it is
+given, and `Footprint`'s fields are public, so a value built by hand with the whole mix's counts passes it. The
+lead's ruling on that hole keeps both public, since `tests/mix.rs` pins the line function from outside the
+library, and holds the rule that a bench main builds no result value and holds no number by two checks: the unit
+test `each_measured_bench_main_is_one_call_of_the_bench` of `src/lib.rs`, which reads the two bench files' text,
+binds them to their targets through the manifest test and finds there the one expected call, no `Footprint`, no
+`measure_line` and no digit; and the read of the judged files before landing, where a reader who built none of
+the code checks that each of the two mains is the one call. The text test reads the files' text alone, so a main
+that reached the same end through another public item is for the read to find. Each of the two bench mains is one call of `footprint::bench` with its own target
 name and the target's scratch directory, `CARGO_TARGET_TMPDIR`, which the compiler fills in. `bench` refuses a
 name outside `MEASURED` before any filesystem call, so its removal reaches `tmp/<measure>` for the two measured
-names alone. It removes that directory before and after, takes the mix in once, prints what the line function
-returns, and where that is `None` prints nothing to standard output, writes the tallies or the error to
-standard error and exits with a failure. A bench main holds no number and reads no
+names alone. It resolves `tmp/<measure>` to an absolute path once, removes that directory before and after,
+takes the mix in once and prints what the line function returns. Every failure, a removal that fails other than
+for an absent directory among them, writes its cause to standard error, prints nothing to standard output and
+exits with a failure. The cases drive the refusals before the take-in by exit status; no case observes standard
+output in a child process, and the path where a whole take-in meets a refusal of the line function runs on a
+host that breaks the counting rule's filesystem precondition alone. A bench main holds no number and reads no
 environment variable.
 
 ### The package `tod` wires the two stores behind two features
@@ -2946,23 +2963,28 @@ machete` finds no unused dependency.
 holds an adapter's error or the wiring's refusal. Each resolves `root` to an absolute path once, at entry, and
 derives every later path from it, so a change of the working directory during the call cannot split the pair.
 The record store stands in `records` and the blob store in `blobs` under the root; `create` makes the root with
-mode 0700 where it is absent, syncs the root's parent on every call before either store is made, so the root's
-own entry is behind a completed sync, passes the record store the system clock of its crate and makes the blob
+mode 0700 where it is absent, syncs the directory that holds the root's entry, opened as `root/..` so a root
+spelled with a final `..` syncs the right one, on every call before either store is made, passes the record store the system clock of its crate and makes the blob
 store with `Full`. A root that holds exactly one of the two names is refused by both functions with
-`OneStore`, and `open` refuses a blob store whose marker is not `Full` with `NotFull`, so the wiring never
-starts one store empty beside the other's data. Both functions refuse with `NotPrivate` an existing root that
-is a symbolic link or another entry that is not a directory, or that its group or others can write; an existing
-root's mode is kept as it is. The caller keeps the root and its ancestors in place and writable by their owner
-alone for the call and the life of both handles, as each adapter asks of its own directory; the checks judge
-the root by name.
+`OneStore`, and `open` refuses a blob store whose marker is not `Full` with `NotFull`, so the wiring starts no
+store empty beside the other's data in a root as the call found it. Both functions first refuse with
+`NotPrivate` an existing root that is a symbolic link or another entry that is not a directory, or that its group
+or others can write, and only then judge the two names; an existing root's mode is kept as it is. The caller
+provisions the root under its own trusted control, keeps the root and its ancestors in place and writable by
+their owner alone for the call and the life of both handles, and lets processes of this binary alone create or
+replace `records`, `blobs` and the entries inside them, as each adapter asks of its own directory. The checks
+judge the root and the two names by name before the adapters act, so an outside write between a check and an
+adapter's call can redirect a lookup or publish a store beside the other; the wiring reserves neither name.
 
 `open` creates neither store, nor the root, nor a marker; the record store's engine opens its log and index
 beside an existing store file, and the record store's `open` runs any pending layout step. `open` opens and
 judges the blob store first, so a `NotFull` refusal comes before the record store's `open` could run a layout
-step on a pair the wiring refuses. A record store handle whose rollback left its transaction open answers
-`Unavailable` to every call, and its `fault()` keeps the first fault; the caller drops both handles and calls
-`stores::open` again, whose `SqliteStore::open` opens a connection of its own with no authorizer and runs the
-checks that `from_connection` runs.
+step on a pair the wiring refuses, and then syncs the blob store's directory, so the marker's entry is behind a
+completed sync before a record handle exists. A record store handle whose rollback left its transaction open answers
+`Unavailable` to its record calls and `now`, and its `fault()` keeps the first fault; an ordinary quarantined
+handle still reads. The caller drops both handles and calls `stores::open` again, whose `SqliteStore::open` runs
+its own path checks, opens a connection of its own with no authorizer, and then runs the store validation that
+`from_connection` also runs on a connection it admits.
 
 ### `bytes_per_event` and `hot_bytes` are measured
 
@@ -2971,8 +2993,9 @@ budget". The budget table `BUDGETS` holds four rows: `burst_intake`, `recovery_t
 `oldest_pending_age` and `cost_per_accepted_report`, whose bench targets still print their budgets. The
 constant `MEASURED` names `bytes_per_event` and `hot_bytes`, whose bench targets print a measurement through
 the footprint and `measure_line`. The unit test over the manifest compares its bench targets with the four
-rows and the two measured names. Every other line of the two replaced entries stands: a budget only tightens,
-and a later reading is held against these.
+rows and the two measured names. Every other line of the two replaced entries stands: a budget only tightens.
+The first readings below are historical observations; the measure gate compares each pull request's reading
+with its base's, measured on the bench host.
 
 | Measure | Budget it replaces | First reading |
 |---|---|---|

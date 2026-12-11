@@ -8,7 +8,7 @@ mod mix {
     use tod::{Footprint, measure_line};
     use tod_core::records::ContentHash;
 
-    /// The ticket pins this hash, which a reference generator written apart from this code gave. commentlint: allow(JUDGE)
+    /// Issue #40 pins this hash, which a reference generator written apart from this code gave. commentlint: allow(JUDGE)
     const DIGEST: &str = "b258138eacbb252f146d29e8e2bd0747dd30f56cfb05605ccab2e587bc873bcd";
     const DIGEST_INPUT_LEN: usize = 7_254_474;
 
@@ -179,7 +179,7 @@ mod mix {
 
     #[test]
     fn seeds_0_to_3_each_repeat_25_000_payloads_of_their_own_compartment() {
-        let mut schedules = Vec::new();
+        let (mut lengths, mut choices, mut attributes) = (Vec::new(), Vec::new(), Vec::new());
         for seed in 0..4 {
             let events = events(seed);
             let mut first: BTreeMap<u64, (u64, usize)> = BTreeMap::new();
@@ -211,26 +211,38 @@ mod mix {
             }
             assert_eq!(repeats, REPEATS, "seed {seed}");
             assert_eq!(first.len() as u64, DISTINCT, "seed {seed}");
-            let summed: u64 = distinct_lengths(&events).values().sum();
+            let summed: u64 = first.values().map(|&(_, len)| len as u64).sum();
             assert_eq!(summed, mix::DISTINCT_BYTES, "seed {seed}");
-            // The plain stream's schedule alone, apart from the keyed attributes, differs from seed to seed. commentlint: allow(JUDGE)
-            let schedule: Vec<(u64, u64, u64, usize)> = events
+            // Each seeded part differs from seed to seed on its own: the shuffled lengths by payload index, the commentlint: allow(JUDGE)
+            // plain stream's choices without lengths, and the keyed attributes. commentlint: allow(JUDGE)
+            let by_index: Vec<usize> = first.values().map(|&(_, len)| len).collect();
+            let chosen: Vec<(u64, u64, u64)> = events
                 .iter()
-                .map(|event| (event.task, event.source, event.payload, event.len))
+                .map(|event| (event.task, event.source, event.payload))
+                .collect();
+            let keyed: Vec<(u64, u64, bool, String)> = events
+                .iter()
+                .map(|event| {
+                    let key = event.delivery_key.clone();
+                    (event.subject, event.kind, event.correlated, key)
+                })
                 .collect();
             assert!(
-                !schedules.contains(&schedule),
-                "seed {seed}: the plain schedule repeats an earlier seed's"
+                !lengths.contains(&by_index),
+                "seed {seed}: the shuffle repeats"
             );
-            schedules.push(schedule);
+            assert!(
+                !choices.contains(&chosen),
+                "seed {seed}: the choices repeat"
+            );
+            assert!(
+                !attributes.contains(&keyed),
+                "seed {seed}: the attributes repeat"
+            );
+            lengths.push(by_index);
+            choices.push(chosen);
+            attributes.push(keyed);
         }
-    }
-
-    fn distinct_lengths(events: &[MixEvent]) -> BTreeMap<u64, u64> {
-        events
-            .iter()
-            .map(|event| (event.payload, event.len as u64))
-            .collect()
     }
 
     #[test]
@@ -335,7 +347,7 @@ mod mix {
         };
         pub use tod_store_sqlite::{SqliteStore, system_clock};
 
-        /// The ticket's values, written here apart from the code under test. commentlint: allow(JUDGE)
+        /// The values of issue #40, written here apart from the code under test. commentlint: allow(JUDGE)
         pub const START: u64 = 1_800_000_000_000;
         pub const RECORDS: &str = "records";
         pub const BLOBS: &str = "blobs";
@@ -347,6 +359,12 @@ mod mix {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
                 .expect("the scratch directory's mode is set");
             dir
+        }
+
+        /// Makes `dir` with mode 0700 whatever the umask. commentlint: allow(JUDGE)
+        pub fn private_dir(dir: &Path) {
+            fs::create_dir(dir).expect("the directory is made");
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("the mode is set");
         }
 
         /// Every entry under `dir` by its relative path, with a file's bytes and `None` for a directory. commentlint: allow(JUDGE)
@@ -434,18 +452,19 @@ mod mix {
                 .expect("the clock is past the epoch")
                 .as_millis() as u64
         };
-        // A fresh handle reads the host's system clock, which falls between two readings taken around it. commentlint: allow(JUDGE)
+        // A handle whose store holds a clock mark of 0 reads the host's system clock, within ten minutes of the commentlint: allow(JUDGE)
+        // wall time around the read, so a step of the wall clock passes and a fixed or zero clock fails. commentlint: allow(JUDGE)
         let host_clock = |records: &SqliteStore| {
+            const SLACK: u64 = 600_000;
             let before = wall();
             let now = records.now().expect("the store's clock reads").as_millis();
             assert!(
-                before <= now && now <= wall(),
+                before - SLACK <= now && now <= wall() + SLACK,
                 "the store reads the system clock"
             );
         };
         for root in [dir.join("absent"), dir.join("empty")] {
             let (records, blobs) = stores::create(&root).expect("both stores are made");
-            host_clock(&records);
             assert_eq!(blobs.durability(), Durability::Full);
             let scope = ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids");
             let compartment = CompartmentId::of(scope);
@@ -460,18 +479,23 @@ mod mix {
             );
             let put = Transaction::new().put(Record::SourceCursor(cursor.clone()), Expect::Absent);
             records.commit(put).expect("the cursor commits");
+            // The commit ran before the handle's first reading, so the stored mark stays 0 for the reopen. commentlint: allow(JUDGE)
+            host_clock(&records);
             drop((records, blobs));
             let mode = fs::metadata(&root)
                 .expect("the root's metadata reads")
                 .permissions()
                 .mode();
-            if root.ends_with("absent") {
-                assert_eq!(
-                    mode & 0o777,
-                    0o700,
-                    "create makes an absent root with mode 0700"
-                );
-            }
+            let kept = if root.ends_with("absent") {
+                0o700
+            } else {
+                0o755
+            };
+            assert_eq!(
+                mode & 0o777,
+                kept,
+                "create makes an absent root 0700 and keeps an existing root's mode"
+            );
             assert_eq!(names(&root), [BLOBS, RECORDS]);
 
             let (records, blobs) = stores::open(&root).expect("both stores open again");
@@ -487,12 +511,18 @@ mod mix {
                 Some(Record::SourceCursor(cursor))
             );
             drop((records, blobs));
+            let before = snapshot(&root);
             assert!(matches!(
                 stores::create(&root),
                 Err(stores::Error::Records(
                     tod_store_sqlite::OpenError::PathExists
                 ))
             ));
+            assert_eq!(
+                snapshot(&root),
+                before,
+                "the refused create leaves the pair unchanged"
+            );
         }
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
@@ -512,6 +542,9 @@ mod mix {
         let absent = dir.join("absent");
         assert!(nothing(stores::open(&absent)));
         assert!(!absent.exists());
+        fs::write(dir.join("file"), b"kept").expect("a regular file is written");
+        assert!(nothing(stores::open(&dir.join("file").join("below"))));
+        assert_eq!(names(&dir), ["file"]);
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 
@@ -520,7 +553,7 @@ mod mix {
     fn stores_refuses_a_root_with_one_store_of_the_two() {
         let dir = scratch("mix-stores-one");
         let records_only = dir.join("records-only");
-        fs::create_dir(&records_only).expect("the root is made");
+        private_dir(&records_only);
         let records = SqliteStore::create(&records_only.join(RECORDS), host())
             .expect("the record store is made");
         let scope = ScopeId::mint(Timestamp::from_millis(START), 1).expect("the start has ids");
@@ -537,7 +570,7 @@ mod mix {
             .expect("the cursor commits");
         drop(records);
         let blobs_only = dir.join("blobs-only");
-        fs::create_dir(&blobs_only).expect("the root is made");
+        private_dir(&blobs_only);
         let blobs = FsBlobStore::create(&blobs_only.join(BLOBS), Durability::Full)
             .expect("the blob store is made");
         blobs.put(compartment, b"payload").expect("the blob is put");
@@ -562,8 +595,33 @@ mod mix {
                 before,
                 "open leaves the {held} root unchanged"
             );
+            let taken = take_in(root, 30);
+            assert!(
+                matches!(taken, Err(footprint::Error::Occupied)),
+                "take_in: {taken:?}"
+            );
+            assert_eq!(
+                snapshot(root),
+                before,
+                "take_in leaves the {held} root unchanged"
+            );
+            assert!(
+                matches!(stores::open(root), Err(stores::Error::OneStore)),
+                "open after take_in: {held}"
+            );
             assert_eq!(names(root), [held], "the root keeps its one store alone");
         }
+        // A link to nothing at a store name still holds the name. commentlint: allow(JUDGE)
+        let dangling = dir.join("dangling");
+        private_dir(&dangling);
+        std::os::unix::fs::symlink(dir.join("nowhere"), dangling.join(RECORDS))
+            .expect("the link is made");
+        let taken = take_in(&dangling, 30);
+        assert!(
+            matches!(taken, Err(footprint::Error::Occupied)),
+            "{taken:?}"
+        );
+        assert_eq!(names(&dangling), [RECORDS]);
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 
@@ -618,7 +676,39 @@ mod mix {
         let linked = dir.join("linked");
         std::os::unix::fs::symlink(&target, &linked).expect("the link is made");
         let trailing = PathBuf::from(format!("{}/", linked.display()));
-        for root in [&shared, &linked, &trailing] {
+        let others = dir.join("others");
+        fs::create_dir(&others).expect("the root is made");
+        fs::set_permissions(&others, fs::Permissions::from_mode(0o702)).expect("the mode is set");
+        let file = dir.join("file");
+        fs::write(&file, b"kept").expect("a regular file is written");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("the mode is set");
+        // A shared root and a linked root that each hold one store answer `NotPrivate`, judged before the pair. commentlint: allow(JUDGE)
+        let shared_one = dir.join("shared-one");
+        private_dir(&shared_one);
+        drop(
+            SqliteStore::create(&shared_one.join(RECORDS), host())
+                .expect("the record store is made"),
+        );
+        fs::set_permissions(&shared_one, fs::Permissions::from_mode(0o770))
+            .expect("the mode is set");
+        let one_target = dir.join("one-target");
+        private_dir(&one_target);
+        drop(
+            SqliteStore::create(&one_target.join(RECORDS), host())
+                .expect("the record store is made"),
+        );
+        let linked_one = dir.join("linked-one");
+        std::os::unix::fs::symlink(&one_target, &linked_one).expect("the link is made");
+        let held = [snapshot(&shared_one), snapshot(&one_target)];
+        for root in [
+            &shared,
+            &linked,
+            &trailing,
+            &others,
+            &file,
+            &shared_one,
+            &linked_one,
+        ] {
             assert!(
                 matches!(stores::create(root), Err(stores::Error::NotPrivate)),
                 "create: {root:?}"
@@ -630,7 +720,85 @@ mod mix {
         }
         assert_eq!(names(&shared), Vec::<String>::new());
         assert_eq!(names(&target), Vec::<String>::new());
+        assert_eq!(names(&others), Vec::<String>::new());
+        assert_eq!(fs::read(&file).expect("the file reads"), b"kept");
+        assert_eq!([snapshot(&shared_one), snapshot(&one_target)], held);
+        // `take_in` refuses a linked or a shared directory before it makes either store. commentlint: allow(JUDGE)
+        for root in [&shared, &linked, &others, &file] {
+            let taken = take_in(root, 30);
+            assert!(
+                matches!(taken, Err(footprint::Error::NotPrivate)),
+                "{root:?}: {taken:?}"
+            );
+        }
+        assert_eq!(names(&shared), Vec::<String>::new());
+        assert_eq!(names(&target), Vec::<String>::new());
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    /// `create` syncs the directory that holds the root's entry, opened through `..`: for a root spelled commentlint: allow(JUDGE)
+    /// `pair/child/..`, that is the parent of `pair`, and `child`, which its owner can search and cannot read, commentlint: allow(JUDGE)
+    /// is never opened. Where the parent of a root cannot be read, the sync fails before either store is made, commentlint: allow(JUDGE)
+    /// for an absent root and an existing one, and a retry after the mode is restored makes both stores. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_create_syncs_the_directory_that_holds_the_root() {
+        let dir = scratch("mix-stores-parent-sync");
+        let pair = dir.join("pair");
+        private_dir(&pair);
+        let child = pair.join("child");
+        private_dir(&child);
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o300)).expect("the mode is set");
+        if fs::File::open(&child).is_ok() {
+            // The process reads past mode bits, so the case observes nothing. commentlint: allow(JUDGE)
+            fs::set_permissions(&child, fs::Permissions::from_mode(0o700))
+                .expect("the mode is set");
+            fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+            return;
+        }
+        let (records, blobs) = stores::create(&child.join("..")).expect("both stores are made");
+        drop((records, blobs));
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        assert_eq!(names(&pair), [BLOBS, "child", RECORDS]);
+
+        let parent = dir.join("parent");
+        private_dir(&parent);
+        let existing = parent.join("existing");
+        private_dir(&existing);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).expect("the mode is set");
+        for root in [parent.join("absent"), existing.clone()] {
+            let refused = stores::create(&root);
+            assert!(
+                matches!(
+                    refused,
+                    Err(stores::Error::Root(std::io::ErrorKind::PermissionDenied))
+                ),
+                "{root:?}"
+            );
+            assert_eq!(
+                names(&root),
+                Vec::<String>::new(),
+                "{root:?}: neither store"
+            );
+        }
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("the mode is set");
+        drop(stores::create(&existing).expect("a retry makes both stores"));
+        assert_eq!(names(&existing), [BLOBS, RECORDS]);
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    /// An empty path names no root: each of the three calls refuses it and makes nothing. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn an_empty_path_is_refused() {
+        let empty = Path::new("");
+        assert!(matches!(stores::create(empty), Err(stores::Error::Root(_))));
+        assert!(matches!(stores::open(empty), Err(stores::Error::Root(_))));
+        let taken = take_in(empty, 30);
+        assert!(
+            matches!(taken, Err(footprint::Error::Directory(_))),
+            "{taken:?}"
+        );
     }
 
     /// `bench` refuses a name outside the measured two before any filesystem call, and fails where its commentlint: allow(JUDGE)
@@ -638,13 +806,28 @@ mod mix {
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     #[test]
     fn the_bench_fails_on_an_unknown_name_and_an_unusable_directory() {
+        // Every name resolves inside this fixture, so a bench that lost its guard could reach this fixture alone. commentlint: allow(JUDGE)
         let dir = scratch("mix-bench-refusals");
         fs::write(dir.join("sentinel"), b"kept").expect("a sentinel is written");
-        fs::create_dir(dir.join("burst_intake")).expect("a directory of another name is made");
+        let parent = dir.join("parent");
+        private_dir(&parent);
+        fs::write(parent.join("sentinel"), b"kept").expect("a sentinel is written");
+        fs::create_dir(parent.join("burst_intake")).expect("a directory of another name is made");
+        let absolute = dir.join("absolute");
+        private_dir(&absolute);
+        fs::write(absolute.join("sentinel"), b"kept").expect("a sentinel is written");
+        let absolute = absolute.display().to_string();
         let before = snapshot(&dir);
-        for name in ["", ".", "..", "burst_intake", "hot-bytes", "/"] {
+        for name in [
+            "",
+            ".",
+            "..",
+            "burst_intake",
+            "hot-bytes",
+            absolute.as_str(),
+        ] {
             assert_eq!(
-                footprint::bench(name, &dir),
+                footprint::bench(name, &parent),
                 std::process::ExitCode::FAILURE,
                 "{name:?}"
             );
@@ -654,7 +837,7 @@ mod mix {
                 "{name:?} leaves the parent unchanged"
             );
         }
-        let file = dir.join("sentinel");
+        let file = parent.join("sentinel");
         assert_eq!(
             footprint::bench("hot_bytes", &file),
             std::process::ExitCode::FAILURE
@@ -703,17 +886,10 @@ mod mix {
             Timestamp::from_millis(START + TAKEN as u64 - 1),
             "the last commit raised the clock mark to the last event's time"
         );
-        for kind in [
-            RecordKind::Scope,
-            RecordKind::Task,
-            RecordKind::Wait,
-            RecordKind::Operation,
-            RecordKind::TraceEntry,
-            RecordKind::Subject,
-            RecordKind::Link,
-            RecordKind::Claim,
-            RecordKind::Note,
-        ] {
+        for kind in RecordKind::ALL
+            .into_iter()
+            .filter(|kind| !matches!(kind, RecordKind::Event | RecordKind::SourceCursor))
+        {
             let rows = records.scan(kind).expect("the store scans");
             assert!(rows.is_empty(), "the footprint writes no {kind:?}");
         }
@@ -822,11 +998,26 @@ mod mix {
     fn two_footprints_of_the_same_events_are_equal() {
         let dir = scratch("mix-footprint-twice");
         let (first, second) = (dir.join("first"), dir.join("second"));
-        fs::create_dir(&first).expect("the first directory is made");
-        fs::create_dir(&second).expect("the second directory is made");
+        private_dir(&first);
+        private_dir(&second);
         let one = take_in(&first, 600).expect("the first footprint takes the events in");
         let two = take_in(&second, 600).expect("the second footprint takes the events in");
-        assert_eq!(one, two);
+        // The tallies and every file's name and length agree; allocated blocks can differ between trees. commentlint: allow(JUDGE)
+        let logical = |footprint: Footprint| {
+            (
+                footprint.events,
+                footprint.writing_puts,
+                footprint.distinct_bytes,
+            )
+        };
+        assert_eq!(logical(one), logical(two));
+        let lengths = |root: &Path| -> BTreeMap<PathBuf, Option<usize>> {
+            snapshot(root)
+                .into_iter()
+                .map(|(path, bytes)| (path, bytes.map(|bytes| bytes.len())))
+                .collect()
+        };
+        assert_eq!(lengths(&first), lengths(&second));
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 
@@ -883,14 +1074,15 @@ mod mix {
         let dir = scratch("mix-footprint-split");
         let footprint = take_in(&dir, EVENTS).expect("the footprint takes the mix in");
         let (records, blobs) = (walk(&dir.join(RECORDS)), walk(&dir.join(BLOBS)));
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        let figures = format!("{footprint:?}, records {records}, blobs {blobs}");
         let sum = records + blobs;
-        assert_eq!(sum, footprint.bytes);
+        assert_eq!(sum, footprint.bytes, "{figures}");
         let line =
             |measure, value| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#);
         assert_eq!(
             measure_line("hot_bytes", &footprint),
-            Some(line("hot_bytes", sum.to_string()))
+            Some(line("hot_bytes", sum.to_string())),
+            "{figures}"
         );
         let fraction = format!("{:05}", sum % 100_000);
         let per_event = match fraction.trim_end_matches('0') {
@@ -899,14 +1091,18 @@ mod mix {
         };
         assert_eq!(
             measure_line("bytes_per_event", &footprint),
-            Some(line("bytes_per_event", per_event))
+            Some(line("bytes_per_event", per_event)),
+            "{figures}"
         );
         let beyond = blobs
             .checked_sub(footprint.distinct_bytes)
-            .expect("the blob store holds at least the distinct payloads' length");
+            .unwrap_or_else(|| {
+                panic!("the blob store holds less than the distinct payloads' length: {figures}")
+            });
         println!(
             "records {records} blobs {blobs} distinct_bytes {} blobs_beyond_distinct {beyond} distinct_payloads {}",
             footprint.distinct_bytes, footprint.writing_puts
         );
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 }

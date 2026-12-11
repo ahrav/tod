@@ -28,13 +28,13 @@ use tod_core::records::{
 use tod_store_sqlite::SqliteStore;
 
 use crate::mix::MixEvent;
-use crate::stores::{BLOBS, RECORDS};
+use crate::stores::{self, BLOBS, RECORDS};
 use crate::{Footprint, MEASURED, measure_line, mix};
 
 /// The mix's clock starts here, in milliseconds, and advances one millisecond for each event. commentlint: allow(JUDGE)
 pub const START: u64 = 1_800_000_000_000;
-/// Each commit of the mix holds 30 events, the intake commit bound at mix v1; a change of the bound fails the commentlint: allow(JUDGE)
-/// build until a decision record moves the mix. commentlint: allow(JUDGE)
+/// Each commit of the mix holds at most 30 events, the intake commit bound at mix v1, and the last commit of a commentlint: allow(JUDGE)
+/// take holds the remainder; a change of the bound fails the build until a decision record moves the mix. commentlint: allow(JUDGE)
 const CHUNK: usize = 30;
 const _: () = assert!(CHUNK == COMMIT_BOUND);
 const STALE_AFTER_MS: u64 = 60_000;
@@ -53,6 +53,8 @@ pub enum Error {
     Records(tod_store_sqlite::OpenError),
     /// The blob store's adapter refused or failed at `create`. commentlint: allow(JUDGE)
     Blobs(tod_blob_fs::OpenError),
+    /// The directory is absent, a link, another entry that is not a directory, or writable by its group or others. commentlint: allow(JUDGE)
+    NotPrivate,
     /// `records` or `blobs` already names an entry under the directory, so neither store is made. commentlint: allow(JUDGE)
     Occupied,
     /// An id of the mix fell outside the range its type can mint. commentlint: allow(JUDGE)
@@ -69,9 +71,10 @@ pub enum Error {
     Version,
     /// A file whose name ends in `-wal` or `-shm` remains after both stores were dropped. commentlint: allow(JUDGE)
     EngineFile,
-    /// Resolving the directory, or reading an entry or its metadata under the two store directories, failed. commentlint: allow(JUDGE)
+    /// Reading an entry or its metadata under the two store directories failed, after both stores were dropped. commentlint: allow(JUDGE)
     Walk(ErrorKind),
-    /// `bench` alone returns this: making its directory failed. commentlint: allow(JUDGE)
+    /// Before either store exists: resolving the directory or reading the metadata of it or of a store name commentlint: allow(JUDGE)
+    /// failed. `bench` also reports with it a failure to remove or make its directory. commentlint: allow(JUDGE)
     Directory(ErrorKind),
 }
 
@@ -80,6 +83,9 @@ impl fmt::Display for Error {
         match self {
             Self::Records(error) => write!(f, "the record store: {error}"),
             Self::Blobs(error) => write!(f, "the blob store: {error}"),
+            Self::NotPrivate => {
+                f.write_str("the directory is not one that its owner alone can write")
+            }
             Self::Occupied => f.write_str("the directory already holds a store name"),
             Self::Mint => f.write_str("an id could not be minted"),
             Self::Text(error) => write!(f, "a text of the mix: {error}"),
@@ -89,7 +95,7 @@ impl fmt::Display for Error {
             Self::Version => f.write_str("a cursor's version has no successor"),
             Self::EngineFile => f.write_str("an engine log file remains"),
             Self::Walk(kind) => write!(f, "the walk of the stores: {kind}"),
-            Self::Directory(kind) => write!(f, "the bench's directory: {kind}"),
+            Self::Directory(kind) => write!(f, "the footprint's directory: {kind}"),
         }
     }
 }
@@ -102,61 +108,75 @@ impl From<TextError> for Error {
     }
 }
 
-/// The bench of `measure`, one of `MEASURED`: takes the whole mix in under `tmp/<measure>`, which it removes commentlint: allow(JUDGE)
-/// before and after, and prints what `measure_line` returns. A name outside `MEASURED` fails before any commentlint: allow(JUDGE)
-/// filesystem call. Where `measure_line` returns `None`, the bench writes the tallies to standard error, prints commentlint: allow(JUDGE)
-/// nothing to standard output and fails. commentlint: allow(JUDGE)
+/// The bench of `measure`, one of `MEASURED`: takes the whole mix in under `tmp/<measure>`, resolved to an commentlint: allow(JUDGE)
+/// absolute path once, which it removes before and after, and prints what `measure_line` returns. A name outside commentlint: allow(JUDGE)
+/// `MEASURED` fails before any filesystem call. Every failure, a removal that fails among them, writes its cause commentlint: allow(JUDGE)
+/// to standard error, prints nothing to standard output and returns `ExitCode::FAILURE`. commentlint: allow(JUDGE)
 pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
+    let fail = |cause: &dyn fmt::Display| {
+        eprintln!("the bench failed: {cause}");
+        ExitCode::FAILURE
+    };
     if !MEASURED.contains(&measure) {
-        eprintln!("the bench names no measured measure");
-        return ExitCode::FAILURE;
+        return fail(&"the bench names no measured measure");
     }
-    let dir = tmp.join(measure);
-    let _ = fs::remove_dir_all(&dir);
+    let dir = match std::path::absolute(tmp.join(measure)) {
+        Ok(dir) => dir,
+        Err(error) => return fail(&Error::Directory(error.kind())),
+    };
+    match fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            return fail(&Error::Directory(error.kind()));
+        }
+        _ => {}
+    }
     let taken = DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)
         .map_err(|error| Error::Directory(error.kind()))
         .and_then(|()| take_in(&dir, mix::EVENTS));
-    let _ = fs::remove_dir_all(&dir);
-    let line = match &taken {
-        Ok(footprint) => {
-            let line = measure_line(measure, footprint);
-            if line.is_none() {
-                eprintln!("the footprint is short of the whole mix: {footprint:?}");
-            }
-            line
-        }
-        Err(error) => {
-            eprintln!("the footprint failed: {error}");
-            None
-        }
+    let removed = fs::remove_dir_all(&dir);
+    let footprint = match taken {
+        Ok(footprint) => footprint,
+        Err(error) => return fail(&error),
     };
-    let Some(line) = line else {
-        return ExitCode::FAILURE;
+    if let Err(error) = removed {
+        return fail(&Error::Directory(error.kind()));
+    }
+    let Some(line) = measure_line(measure, &footprint) else {
+        return fail(&format_args!(
+            "measure_line refused the footprint {footprint:?}"
+        ));
     };
     println!("{line}");
     ExitCode::SUCCESS
 }
 
-/// Takes the first `count` events of the mix at seed 0, at most all of them, in under `dir`, an existing commentlint: allow(JUDGE)
-/// directory that holds neither `records` nor `blobs` when the call starts, and returns the routine's tallies commentlint: allow(JUDGE)
-/// with the footprint of the two stores. commentlint: allow(JUDGE)
+/// Takes the first `count` events of the mix at seed 0, at most all of them, in under `dir`, and returns the commentlint: allow(JUDGE)
+/// routine's tallies with the footprint of the two stores. `dir` is an existing directory that its owner alone commentlint: allow(JUDGE)
+/// can write and that holds neither `records` nor `blobs` when the call starts. The caller keeps `dir` and its commentlint: allow(JUDGE)
+/// ancestors in place, and lets no other process write under `dir`, from the call's start until it returns: the commentlint: allow(JUDGE)
+/// walk resolves the two store names again after both handles are dropped, and a check by name pins no entry. commentlint: allow(JUDGE)
 ///
 /// # Errors
 ///
-/// `Occupied` where `dir` already holds either name, before any write; `Walk` where resolving `dir` or the commentlint: allow(JUDGE)
-/// walk fails; the adapters' refusals at `create`; `Clock`, `Put` and `Commit` for a refused clock read, put or commentlint: allow(JUDGE)
-/// commit; `Mint`, `Text` and `Version` for an id, a text or a cursor version the mix cannot make; and commentlint: allow(JUDGE)
-/// `EngineFile`. commentlint: allow(JUDGE)
+/// `NotPrivate` and `Occupied` for a `dir` refused before any write; `Directory` where resolving `dir` or reading commentlint: allow(JUDGE)
+/// its metadata or a store name's fails; the adapters' refusals at `create`; `Clock`, `Put` and `Commit` for a commentlint: allow(JUDGE)
+/// refused clock read, put or commit; `Mint`, `Text` and `Version` for an id, a text or a cursor version the mix commentlint: allow(JUDGE)
+/// cannot make; `Walk` where the walk fails; and `EngineFile`. commentlint: allow(JUDGE)
 pub fn take_in(dir: &Path, count: u64) -> Result<Footprint, Error> {
-    let dir = &std::path::absolute(dir).map_err(|error| Error::Walk(error.kind()))?;
+    let dir = &stores::absolute(dir).map_err(Error::Directory)?;
+    match stores::present(dir).map_err(Error::Directory)? {
+        Some(found) if stores::is_private(&found) => {}
+        _ => return Err(Error::NotPrivate),
+    }
     for name in [RECORDS, BLOBS] {
-        match fs::symlink_metadata(dir.join(name)) {
-            Ok(_) => return Err(Error::Occupied),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::Walk(error.kind())),
+        if stores::present(&dir.join(name))
+            .map_err(Error::Directory)?
+            .is_some()
+        {
+            return Err(Error::Occupied);
         }
     }
     let at = Arc::new(AtomicU64::new(START));
@@ -188,7 +208,8 @@ fn settle(
 }
 
 /// Steps the host clock to each event's time and reads the record store's clock, so the store's clock mark commentlint: allow(JUDGE)
-/// rises with each commit as intake's would; the reading is the event's time and the time of its mints. commentlint: allow(JUDGE)
+/// rises with each commit as intake's would; the reading is the event's time and the time of its mints, and commentlint: allow(JUDGE)
+/// the chunk's first reading is a new cursor's `created_at`. commentlint: allow(JUDGE)
 fn take(
     records: &SqliteStore,
     blobs: &FsBlobStore,
@@ -208,14 +229,10 @@ fn take(
     let mut seen = BTreeSet::new();
     let mut cursors = BTreeMap::new();
     for (first, chunk) in (0_u64..).step_by(CHUNK).zip(taken.chunks(CHUNK)) {
-        let mut transaction = Transaction::new();
-        let mut lead_at = START + first;
-        for (i, event) in (first..).zip(chunk) {
+        let mut puts = Vec::with_capacity(chunk.len());
+        let mut put = |i: u64, event: &MixEvent| -> Result<Timestamp, Error> {
             at.store(START + i, Ordering::Relaxed);
-            let now = records.now().map_err(Error::Clock)?.as_millis();
-            if i == first {
-                lead_at = now;
-            }
+            let now = records.now().map_err(Error::Clock)?;
             let compartment = CompartmentId::of(ids.scopes[event.compartment as usize]);
             let bytes = mix::payload(SEED, event.payload, event.len);
             let hash = blobs.put(compartment, &bytes).map_err(Error::Put)?;
@@ -223,10 +240,20 @@ fn take(
                 tallies.writing_puts += 1;
                 tallies.distinct_bytes += bytes.len() as u64;
             }
-            let record = ids.event(i, now, event, hash)?;
-            transaction = transaction.put(Record::Event(record), Expect::Absent);
+            puts.push(Record::Event(ids.event(i, now, event, hash)?));
+            Ok(now)
+        };
+        let Some((lead, rest)) = chunk.split_first() else {
+            continue;
+        };
+        let lead_at = put(first, lead)?;
+        for (i, event) in (first + 1..).zip(rest) {
+            put(i, event)?;
         }
-        let lead = &chunk[0];
+        let mut transaction = Transaction::new();
+        for record in puts {
+            transaction = transaction.put(record, Expect::Absent);
+        }
         let (cursor, expect) = match cursors.remove(&lead.source) {
             Some((cursor, version)) => (cursor, Expect::Version(version)),
             None => (ids.cursor(lead, lead_at)?, Expect::Absent),
@@ -247,7 +274,13 @@ struct Ids {
 }
 
 impl Ids {
-    fn event(&self, i: u64, now: u64, event: &MixEvent, hash: ContentHash) -> Result<Event, Error> {
+    fn event(
+        &self,
+        i: u64,
+        now: Timestamp,
+        event: &MixEvent,
+        hash: ContentHash,
+    ) -> Result<Event, Error> {
         let scope = self.scopes[event.compartment as usize];
         let delivery = DeliveryId::new(
             source(event.source)?,
@@ -255,7 +288,6 @@ impl Ids {
         );
         let kind = EventKind::new(&format!("mix.kind.{}", event.kind))?;
         let id = mint(EventId::mint, now, EVENT_MINTS + 2 * i)?;
-        let at = Timestamp::from_millis(now);
         let mut record = Event::new(
             id,
             delivery,
@@ -263,7 +295,7 @@ impl Ids {
             hash,
             scope,
             CompartmentId::of(scope),
-            at,
+            now,
         );
         record.subjects = vec![self.subjects[event.subject as usize]];
         record.task = Some(self.tasks[event.task as usize]);
@@ -273,30 +305,28 @@ impl Ids {
         Ok(record)
     }
 
-    fn cursor(&self, lead: &MixEvent, created: u64) -> Result<SourceCursor, Error> {
+    fn cursor(&self, lead: &MixEvent, created: Timestamp) -> Result<SourceCursor, Error> {
         let scope = self.scopes[lead.compartment as usize];
-        let created = Timestamp::from_millis(created);
-        let compartment = CompartmentId::of(scope);
         Ok(SourceCursor::new(
             source(lead.source)?,
             STALE_AFTER_MS,
             scope,
-            compartment,
+            CompartmentId::of(scope),
             created,
         ))
     }
 }
 
-/// The `n`th mint of the mix, at `at` milliseconds: two draws of `Stream(0, "id", n)`, the first the high commentlint: allow(JUDGE)
-/// 64 bits. commentlint: allow(JUDGE)
-fn mint<T>(make: fn(Timestamp, u128) -> Option<T>, at: u64, n: u64) -> Result<T, Error> {
+/// The `n`th mint of the mix, at `at`: two draws of `Stream(0, "id", n)`, the first the high 64 bits. commentlint: allow(JUDGE)
+fn mint<T>(make: fn(Timestamp, u128) -> Option<T>, at: Timestamp, n: u64) -> Result<T, Error> {
     let mut draws = mix::Stream::keyed(SEED, ID_TAG, n);
     let draw = (u128::from(draws.draw()) << 64) | u128::from(draws.draw());
-    make(Timestamp::from_millis(at), draw).ok_or(Error::Mint)
+    make(at, draw).ok_or(Error::Mint)
 }
 
 fn minted<T>(make: fn(Timestamp, u128) -> Option<T>, mints: Range<u64>) -> Result<Vec<T>, Error> {
-    mints.map(|n| mint(make, START, n)).collect()
+    let start = Timestamp::from_millis(START);
+    mints.map(|n| mint(make, start, n)).collect()
 }
 
 fn source(index: u64) -> Result<SourceId, TextError> {
@@ -337,7 +367,7 @@ mod tests {
     use tod_core::records::{CompartmentId, ScopeId, SourceCursor, SourceId, Timestamp};
     use tod_store_sqlite::{SqliteStore, system_clock};
 
-    use super::{BLOBS, Error, RECORDS, START, allocated, settle, take};
+    use super::{BLOBS, Error, RECORDS, START, allocated, mint, settle, take};
     use crate::Footprint;
 
     const NONE: Footprint = Footprint {
@@ -420,30 +450,60 @@ mod tests {
         fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 
-    /// The first chunk at seed 0 leads with source 6; a cursor of that source stored beforehand makes its commentlint: allow(JUDGE)
-    /// commit under `Absent` a conflict, which ends the take with none of the chunk's events counted. commentlint: allow(JUDGE)
-    #[test]
-    fn a_refused_commit_ends_the_take() {
-        let dir = scratch("refused-commit");
-        let records = SqliteStore::create(&dir.join(RECORDS), Arc::new(system_clock))
-            .expect("the record store is made");
+    /// A record store over a host clock that `take` steps, and a `NoSync` blob store, under `dir`. commentlint: allow(JUDGE)
+    fn stepped_pair(dir: &std::path::Path) -> (SqliteStore, FsBlobStore, Arc<AtomicU64>) {
+        let at = Arc::new(AtomicU64::new(START));
+        let clock = Arc::clone(&at);
+        let host = Arc::new(move || {
+            Timestamp::from_millis(clock.load(std::sync::atomic::Ordering::Relaxed))
+        });
+        let records =
+            SqliteStore::create(&dir.join(RECORDS), host).expect("the record store is made");
         let blobs = FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
             .expect("the blob store is made");
-        let start = Timestamp::from_millis(START);
-        let scope = ScopeId::mint(start, 1).expect("the start has ids");
-        let source = SourceId::new("mix-source-6").expect("a source text");
-        let cursor = SourceCursor::new(source, 60_000, scope, CompartmentId::of(scope), start);
-        records
-            .commit(Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent))
-            .expect("the cursor commits");
-        let mut tallies = NONE;
-        let taken = take(&records, &blobs, &AtomicU64::new(START), 31, &mut tallies);
-        assert!(
-            matches!(taken, Err(Error::Commit(CommitError::Conflict(_)))),
-            "{taken:?}"
+        (records, blobs, at)
+    }
+
+    /// A cursor stored beforehand for the lead source of chunk 1, then of chunk 2, makes that chunk's commit commentlint: allow(JUDGE)
+    /// under `Absent` a conflict, which ends the take with the earlier chunks' events counted alone. commentlint: allow(JUDGE)
+    #[test]
+    fn a_refused_commit_ends_the_take() {
+        let events = crate::mix::events(0);
+        let (lead_1, lead_2) = (events[0].source, events[30].source);
+        assert_ne!(
+            lead_1, lead_2,
+            "the first two chunks lead with different sources"
         );
-        assert_eq!(tallies.events, 0, "no event of the refused chunk counts");
-        drop((records, blobs));
-        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        for (lead, counted) in [(lead_1, 0), (lead_2, 30)] {
+            let dir = scratch("refused-commit");
+            let (records, blobs, at) = stepped_pair(&dir);
+            let start = Timestamp::from_millis(START);
+            let scope = ScopeId::mint(start, 1).expect("the start has ids");
+            let source = SourceId::new(&format!("mix-source-{lead}")).expect("a source text");
+            let cursor = SourceCursor::new(source, 60_000, scope, CompartmentId::of(scope), start);
+            records
+                .commit(Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent))
+                .expect("the cursor commits");
+            let mut tallies = NONE;
+            let taken = take(&records, &blobs, &at, 90, &mut tallies);
+            assert!(
+                matches!(taken, Err(Error::Commit(CommitError::Conflict(_)))),
+                "{taken:?}"
+            );
+            assert_eq!(
+                tallies.events, counted,
+                "the refused chunk's events count for nothing"
+            );
+            drop((records, blobs));
+            fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        }
+    }
+
+    /// A time past the ids' range, `2^48` milliseconds, is an error of the mint; the fixed mix never reaches it. commentlint: allow(JUDGE)
+    #[test]
+    fn a_time_past_the_id_range_is_a_mint_error() {
+        let past = Timestamp::from_millis(1 << 48);
+        let minted = mint(tod_core::records::EventId::mint, past, 0);
+        assert!(matches!(minted, Err(Error::Mint)), "{minted:?}");
     }
 }

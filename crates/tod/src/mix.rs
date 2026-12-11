@@ -2,15 +2,23 @@
 //! and multiplies, shifts, xor and remainder. `docs/DECISIONS.md`, "The event mix, version 1", gives the commentlint: allow(JUDGE)
 //! parameters and their evidence. commentlint: allow(JUDGE)
 
+/// The events of a seed, one payload each. commentlint: allow(JUDGE)
 pub const EVENTS: u64 = 100_000;
+/// The events that repeat an earlier payload of their own compartment. commentlint: allow(JUDGE)
 pub const REPEATS: u64 = 25_000;
+/// The distinct payloads, with indexes `0..DISTINCT` in the order of their first events. commentlint: allow(JUDGE)
 pub const DISTINCT: u64 = EVENTS - REPEATS;
 /// `SIZE_TABLE`'s sum times 300.
 pub const DISTINCT_BYTES: u64 = 307_200_000;
+/// The compartments; task `t` stands in compartment `t % COMPARTMENTS`. commentlint: allow(JUDGE)
 pub const COMPARTMENTS: u64 = 4;
+/// The sources, two for each compartment: compartment `c` holds sources `2 c` and `2 c + 1`. commentlint: allow(JUDGE)
 pub const SOURCES: u64 = 8;
+/// The tasks, `0..TASKS`. commentlint: allow(JUDGE)
 pub const TASKS: u64 = 500;
+/// The subjects, `0..SUBJECTS`, one for each event. commentlint: allow(JUDGE)
 pub const SUBJECTS: u64 = 2_000;
+/// The kind labels, `0..KINDS`. commentlint: allow(JUDGE)
 pub const KINDS: u64 = 8;
 
 const GOLDEN_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -42,14 +50,23 @@ pub const SIZE_TABLE: [u64; 250] = [
 /// One event of the mix; `payload` is the index of its payload and `len` that payload's length. commentlint: allow(JUDGE)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MixEvent {
+    /// `task % COMPARTMENTS`. commentlint: allow(JUDGE)
     pub compartment: u64,
+    /// One of the two sources of the compartment, below `SOURCES`. commentlint: allow(JUDGE)
     pub source: u64,
+    /// Below `TASKS`. commentlint: allow(JUDGE)
     pub task: u64,
+    /// Below `SUBJECTS`, from the event's keyed stream. commentlint: allow(JUDGE)
     pub subject: u64,
+    /// Below `KINDS`, from the event's keyed stream. commentlint: allow(JUDGE)
     pub kind: u64,
+    /// Whether the event carries a correlation id, one event in eight by draw. commentlint: allow(JUDGE)
     pub correlated: bool,
+    /// 32 lowercase hex digits grouped 8-4-4-4-12 with hyphens. commentlint: allow(JUDGE)
     pub delivery_key: String,
+    /// The payload's index, below `DISTINCT`. commentlint: allow(JUDGE)
     pub payload: u64,
+    /// The payload's length in bytes, an entry of `SIZE_TABLE`. commentlint: allow(JUDGE)
     pub len: usize,
 }
 
@@ -144,9 +161,9 @@ fn push_line(seed: u64, shape: u64, draws: &mut Stream, out: &mut Vec<u8>) {
 /// 75,000 lengths; then for each event its task, its source, the repeat decision and, for a repeat, the pick. commentlint: allow(JUDGE)
 /// The repeat decision draw is taken only where the event's compartment holds an earlier event and distinct commentlint: allow(JUDGE)
 /// payloads remain; the event repeats where its compartment holds an earlier event and either all distinct commentlint: allow(JUDGE)
-/// payloads are made or that draw modulo the events left is below the repeats still owed. A repeat picks commentlint: allow(JUDGE)
-/// uniformly among the earlier events of its compartment, counted in event order, so a payload that already commentlint: allow(JUDGE)
-/// repeats is picked more often; any other event takes the next unused payload index. The subject, kind, commentlint: allow(JUDGE)
+/// payloads are made or that draw modulo the events left is below the repeats still owed. A repeat takes one commentlint: allow(JUDGE)
+/// plain draw modulo the count of its compartment's earlier events, counted in event order, and takes that commentlint: allow(JUDGE)
+/// event's payload, so a payload that already repeats is picked more often; any other event takes the next unused payload index. The subject, kind, commentlint: allow(JUDGE)
 /// correlation and delivery key come from the keyed stream of the event's index and move no plain draw. commentlint: allow(JUDGE)
 #[must_use]
 pub fn events(seed: u64) -> Vec<MixEvent> {

@@ -135,10 +135,23 @@ mod tests {
     }
 
     /// Each measured bench main is the one call of `tod::footprint::bench`: its text names neither `Footprint` commentlint: allow(JUDGE)
-    /// nor `measure_line` and holds no digit, so it builds no result value and holds no number. The test reads commentlint: allow(JUDGE)
-    /// the two files' text; a main that reached the same end through another public item would pass it. commentlint: allow(JUDGE)
+    /// nor `measure_line` and holds no digit, so it builds no result value and holds no number, and, whitespace commentlint: allow(JUDGE)
+    /// aside, it equals the one expected main, which returns the call with the target's own name and scratch commentlint: allow(JUDGE)
+    /// directory. The test reads the two files' text, which the manifest test binds to the two targets; the commentlint: allow(JUDGE)
+    /// read of the judged files before landing covers what lies beyond that text. commentlint: allow(JUDGE)
     #[test]
     fn each_measured_bench_main_is_one_call_of_the_bench() {
+        const MAIN: &str = r#"
+            use std::path::Path;
+            use std::process::ExitCode;
+
+            fn main() -> ExitCode {
+                tod::footprint::bench(
+                    env!("CARGO_CRATE_NAME"),
+                    Path::new(env!("CARGO_TARGET_TMPDIR")),
+                )
+            }
+        "#;
         let mains = [
             (
                 "bytes_per_event",
@@ -160,6 +173,8 @@ mod tests {
                 !source.chars().any(|c| c.is_ascii_digit()),
                 "{name}: holds a digit"
             );
+            let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(words(source), words(MAIN), "{name}: the one expected main");
         }
     }
 
@@ -196,26 +211,29 @@ mod tests {
             let name = name
                 .expect("each bench target has a name")
                 .trim_matches('"');
-            let required = table
-                .iter()
-                .filter(|line| line.starts_with("required-features"))
-                .count();
+            // Each table holds exactly its allowed lines, so a `path` key, a quoted key or any other key fails. commentlint: allow(JUDGE)
+            let named = format!(r#"name = "{name}""#);
+            let mut allowed = vec![named.as_str(), "harness = false"];
             if MEASURED.contains(&name) {
-                assert!(
-                    table.contains(&r#"required-features = ["store-sqlite", "blob-fs"]"#),
-                    "{name}: a measured bench target requires both store features"
-                );
-                assert_eq!(required, 1, "{name}: one required-features line");
-            } else {
-                assert_eq!(
-                    required, 0,
-                    "{name}: a budget bench target requires no feature"
-                );
+                allowed.push(r#"required-features = ["store-sqlite", "blob-fs"]"#);
             }
+            assert_eq!(
+                table, allowed,
+                "{name}: the bench table holds its allowed lines alone"
+            );
             benches.push(name);
         }
+        let features = lines
+            .iter()
+            .position(|line| *line == "[features]")
+            .expect("the manifest has a features table");
+        let features: Vec<&str> = lines[features + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| !line.starts_with('['))
+            .collect();
         assert!(
-            lines.contains(&r#"default = ["store-sqlite", "blob-fs"]"#),
+            features.contains(&r#"default = ["store-sqlite", "blob-fs"]"#),
             "both store features are on by default, so the default test run builds the on-disk cases"
         );
         let [burst, recovery, oldest, cost] = BUDGETS.map(|(name, _)| name);
