@@ -26,8 +26,8 @@ const DIR: &str = "TOD_ACCEPTANCE_DIR";
 /// same line.
 const TOKEN: &str = "@tod ";
 pub const REFUSED: &str = "refused the case directory";
-/// The parent uses the same 20-second timeout for every seed.
-pub const DEADLINE: Duration = Duration::from_secs(20);
+/// The same 60 seconds for every seed: on a shared busy disk a child once reached no line within 20.
+pub const DEADLINE: Duration = Duration::from_secs(60);
 
 pub fn seed() -> u64 {
     match std::env::var("TOD_SEED") {
