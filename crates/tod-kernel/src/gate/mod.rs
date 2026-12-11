@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::ports::record_store::{Record, Versioned};
-use tod_core::records::{CompartmentId, Key, Note, Scope, ScopeId, Task, TaskId};
-use tod_core::verbs::NOTE_CHAIN_DEPTH;
+use tod_core::records::{CompartmentId, CorrelationId, Key, Note, Scope, ScopeId, Task, TaskId};
+use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
 use crate::{DenialKind, Kernel, KernelError, Plan};
 
@@ -141,5 +141,20 @@ impl Kernel {
             chain.push((record, version));
         }
         Ok(Some(chain))
+    }
+}
+
+#[expect(
+    unused_variables,
+    reason = "propose_change stays NotBuilt through the reference kernel and reads no parameter"
+)]
+impl Kernel {
+    /// A run's one path to ask for a change to a scope or a judge record.
+    pub fn propose_change(
+        &self,
+        lease: &Lease,
+        request: ChangeRequest,
+    ) -> Result<CorrelationId, KernelError> {
+        Err(KernelError::NotBuilt)
     }
 }
