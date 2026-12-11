@@ -2421,14 +2421,14 @@ the token's cap no claim read or cancel is enabled. The check claims no deadlock
 
 The check ran on the checking host under Quint 0.35.0, Apalache 0.63.0 and Java 21 (`openjdk version "21.0.13.1"
 2026-11-17 LTS`), with TLC's 32 search threads (`32 workers` in its own line) on 32 cores and an 8192 MB heap.
-On the model of commit `807d27f47723` it exited with status 0 and found `<d>` = 5690695 distinct states. Its four
+On the model of commit `aff99a990834` it exited with status 0 and found `<d>` = 5690695 distinct states. Its four
 result lines, as the host printed them, all on standard output:
 
 ```text
 Model checking completed. No error has been found.
 28670429 states generated, 5690695 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 34.
-[ok] No violation found (16796ms).
+[ok] No violation found (16579ms).
 ```
 
 Earlier completed checks of the model's previous revisions found the same 5690695 distinct states at printed
@@ -2437,7 +2437,7 @@ runs, so the distinct-state count is the figure to pin. The states generated fel
 `mark`'s guard changed from a disjunction to a choice by the row's state: TLC enumerates each disjunct of an
 action as its own branch, so the old guard generated a successor twice where both disjuncts held, and the
 distinct states are the same. The checker's estimates of a missed state from a fingerprint collision at
-`807d27f47723`: `calculated (optimistic):  val = 7.1E-6` and `based on the actual fingerprints:  val = 1.6E-6`.
+`aff99a990834`: `calculated (optimistic):  val = 7.1E-6` and `based on the actual fingerprints:  val = 4.5E-6`.
 
 The result is `exhaustive-within-bounds` on this instance, under decision 8's assumption: a commit tests its
 guards and applies its puts as one step, and outside `claim` and `settle` a verb's read and its commit are one
@@ -2483,16 +2483,16 @@ conjunction of its conjuncts.
 | `opId` (salt from the worker) | `oneRow`; `i2` | `oneRow`: two rows, one under each worker's id |
 | `destinationKey` (key from the worker) | `oneWrite` | two held writes for the action |
 | `markSource` (admits `Unknown`) | `noMarkFromUnknown` | `hist.admits` holds `Unknown` |
-| `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write: a send again is refused, the other worker's first send lands, then the refused send's outcome commits |
-| `uncertainDeliveryTarget` (`Failed`) | `unknownIfUnestablished` | `hist.uncertain` holds `Failed` after a dropped request, with no held write |
+| `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write: a first send is refused, the other worker's send again lands, then the refused send's outcome commits |
+| `uncertainDeliveryTarget` (`Failed`) | `unknownIfUnestablished` | `hist.uncertain` holds `Failed` after a lost answer, beside the held write |
 | `settleEligible` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | `TimedOut` over a first `Completed`; a second applied settlement |
-| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | a stale pick over a first `Cancelled`; a second applied settlement of one pick, for `i3` and for `not(hist.appliedTwice)` |
+| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | the loser's pick over the first; a second applied settlement of one pick, for `i3` and for `not(hist.appliedTwice)` |
 | `fencePasses` (always `true`) | `fencedPuts`; `i6` | `hist.fenced` holds `(1, 2)` |
 | `grantToken` (the read token) | `grantsRise` | `hist.grants` holds `(0, 0)` |
 | `claimVersionOK` (always `true`) | `distinctGrants` | both workers hold token 1 |
 
 Each of the sixteen runs printed `Error: Invariant q_inv is violated.` and a line that starts `[violation] Found
-an issue`, with status 1, inside its limit. The clauses are those of the runs at commit `807d27f47723`; with
+an issue`, with status 1, inside its limit. The clauses are those of the runs at commit `aff99a990834`; with
 several search threads the checker can report another short trace to the same clause in another run. Under the
 `markSource` variant a mark from `Unknown` raises the operation's version without end, so no variant runs with all
 three invariants or to completion.
