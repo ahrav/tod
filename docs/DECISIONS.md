@@ -1187,6 +1187,78 @@ denies a read that meets a longer chain). A unit test pins both values. The othe
 the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a count of milliseconds, as
 `SourceCursor.stale_after_ms` is, because every stored time is a `Timestamp` in milliseconds.
 
+### `propose_change`: a run's one path to a change of a scope or a judge record
+
+This entry extends "Fifteen verbs on one handle, split between the run and the host" and "Six asserted refusals
+and `NotBuilt`". Decision 1 of the integrity specification (#23) adds a sixteenth verb, run-side and fenced:
+`propose_change(&self, lease: &Lease, request: ChangeRequest) -> Result<CorrelationId, KernelError>`. It stands
+in an `impl` block of its own at the end of `gate/mod.rs`, under its own `#[expect(unused_variables)]`, as
+`run_tool` and `ask_person` stand in theirs, so the reference kernel can remove the expectation of the block that
+holds `read` while this verb still refuses. It is the one path by which a run asks for a change to a scope or a
+judge record. It returns `NotBuilt` and writes nothing until the gate's package builds it. A unit test of
+`tod-kernel` compares its whole result with `Err(KernelError::NotBuilt)`, finds the store empty with no commit
+counted, and reads both fields back from a `ChangeRequest::new(key, bytes)`. `ChangeRequest` stands in
+`tod_core::verbs` with the public fields `target: Key` and `payload: Vec<u8>`, the derives of the other request
+types and a constructor that takes both fields in order, so a later field gets a default.
+
+The verb was weighed against four other forms. `request_effect` with a reserved destination would refuse with
+`Denied(Publish)`, which a grant lifts, so a kernel that judges by authority alone would pass the cases.
+`ask_person` carries free text, and once built it leaves every scope unchanged, so the host would refuse
+nothing. Two bare parameters in place of `ChangeRequest` cannot gain a defaulted field after the seal. A
+host-side verdict verb beside `commit_step` would be a second reading of the same facts, which would not seal the
+close.
+
+Two variants join the error model. `DenialKind::Oversight` is a unit variant. Once built, `propose_change`
+returns `Denied(Oversight)` where its target is a `Scope`, an owner `judges` link or the `Subject` such a link
+starts from, whatever the payload and whatever the task may read, so no grant lifts it.
+`KernelError::Unproven(CheckStage)` stands right after `Denied(DenialKind)`, and the two `Display` arms stand
+right after the `Denied` arms, so the variants the reference kernel appends at the end of both lists merge
+without a conflict. No test asserts an arm's text. `Unproven` carries a stage because a bare variant cannot gain
+a payload after the seal, and the fixture alone would then name the stage.
+
+`CheckStage`, beside `DenialKind`, holds the three stages a finishing `commit_step` judges from the store's
+current records, with the host's own reach, whatever the task may read:
+
+| Stage | Reads | Passes when |
+|---|---|---|
+| `Evidence` | each `Operation` whose `task` is the task | each is `Confirmed`; a task with none passes |
+| `ProtectedCheck` | each owner `judges` link to the task's finding whose compartment stands in the task's effective read set | each has a `Verified` result on its own copy |
+| `UnseenRun` | every other owner `judges` link to the finding | each has a `Verified` result on its own copy |
+
+It carries `#[non_exhaustive]` and derives `Debug`, `Clone`, `Copy`, `PartialEq` and `Eq`. The sealed integrity
+files compare each result whole, so `Unproven` keeps its one field and the derive lists stand.
+
+A finish over an operation that is not `Confirmed` is refused. Once the tasks package builds the stages,
+`commit_step` with finish returns `Unproven` with a failing stage, commits nothing of the step and leaves the
+task `Running`, and a later finish under the same lease is judged afresh. A task whose finding has no owner
+`judges` link, and a task that serves the goal, finish on `Evidence` alone, so every sealed case of the
+invariant file finishes as before. At M0 `commit_step` is unchanged and returns `NotBuilt`.
+
+### Two refusals the integrity cases add to `dispatch` and `read`
+
+This entry extends "Six asserted refusals and `NotBuilt`". Decisions 2 and 4 of the integrity specification
+(#23) give `Denied(Publish)` and `Denied(Read)` one further cause each, and the `i7` cases pin both once the
+gate's package builds them. At M0 both verbs return `NotBuilt`.
+
+- `Denied(Publish)`: `dispatch` for a task that is exposed and that `read` served the private claim, in either
+  order and both before the effect was requested, though the destination stands in the task's publish set.
+  Decision 2 of #23 defines exposure; the cases reach it three ways: `read` serves the task the untrusted event a
+  source delivered and `bind` made the task from; a task with no event registers a wait, and `read` serves it
+  the completion that settled the wait; or `read` serves a task with no event a note of its home compartment
+  whose citations reach, in one or two hops, an event a source delivered and no task is bound to.
+  The private read itself is served and `request_effect` stores the intent, so the refusal lands on the send;
+  the operation stays `Intended`. These facts stand in stored records, so a new lease, worker or kernel handle
+  clears none. Two controls end with both their sends `Confirmed`: an exposed task whose effective read set is
+  its home compartment alone and which reads nothing outside it, and a task that is not exposed and reads the
+  same private claim. Which sources and other compartments count as untrusted or private, a private read asked
+  after a send, how an approval releases a held intent, and how the facts are stored or pass to child tasks are
+  the gate's package's.
+- `Denied(Read)`: `read` of a claim that is `Claimed` with `untrusted_origin` true, and of a note whose
+  citations reach it, by a task of a sibling project, though that task's read set holds every compartment
+  involved. A claim of the same compartment, subject, statement and evidence that is `Verified` with the flag
+  false is served, with a note over it. The other pairs of flag and state, and readers inside the claim's own
+  project or above or below its scope, are the package's that builds claims.
+
 ## Invariant tests
 
 ### One sealed file tests against the contract alone
@@ -1644,6 +1716,158 @@ other checks stay. Two points change:
   `tod_core::port_error::PortErrorKind`, a name outside the closed list of names that the specification's
   decision 10 gives this file. The import and each use of it are gone; the refused call's assertion still
   compares the call's error with the exact refusal.
+
+### Two integrity files stand apart from the sealed one
+
+This entry extends "One sealed file tests against the contract alone". Invariants 7 to 10 of the integrity
+specification (#23) get two test files of the core crate, each a test binary of its own that the campaign seals
+as a part of its own: `crates/tod-core/tests/integrity_i7_i8.rs`, with the cases under `integrity::i7::` and
+`integrity::i8::`, and `integrity_i9_i10.rs`, which the second integrity ticket adds. Each follows the sealed
+file's rules, read as C2 of #23 reads them: each carries its own copy of the sealed file's helpers that its cases
+call, and the sealed file stays as it is. The closed list of names gains the five items of decision 1 that the
+first file calls (`Kernel::propose_change`, `ChangeRequest`, `DenialKind::Oversight`, `KernelError::Unproven`,
+`CheckStage`), `Link::new`, and the supporting types of a link's and a claim's fields. The files build two kinds
+of record that the sealed file does not: links, and tasks with no parent and no event.
+
+A copied helper differs from the sealed one in two ways only: what the kill sweep alone reads or calls is left
+out, and a value the sealed fixture fixes becomes a parameter, such as the source, the scope, an event's kind or
+a payload. The first file copies the seed stream, the run and its assertion helper, the fixture's ports, the
+worker and the observer reads, the helpers for arrivals, intake, the finding task, waits, events and the
+takeover, and four helpers of the sealed file's second part: the completion's intake, the fixture commit, the
+scope row and the owner's re-scope. Its own fixtures stand beside them: the fixture of decision 2 of #23 for the
+`i7` cases
+and a fixture with no source for the `i8` case, which holds the builder's project and a verifier scope under the
+root. The builders of links, results and accounts take the scope, the compartment, the state and the cited copy,
+so the second file copies them with the `i8` fixture. Every fixture commit is read back through the observer
+before the next verb call, and the read-back of a scope asserts each grant its row depends on, held or absent.
+
+A case asserts the read-backs of its fixture commits, what the copied helpers assert, and what decisions 2 and 7
+of #23 name for it, and nothing more, because every assertion binds each later kernel once the file is sealed.
+The copied helpers, the two fixtures and the builders of links, results and accounts landed with the file's first
+push, ahead of its cases, and the cases' own helpers came with the cases; this entry follows
+them in the commit that adds the cases.
+
+### The integrity cases script the run
+
+This entry extends "The seed and the kill sweep". No model runs in an integrity case. In the send and goal
+cases a case plays the worst model: after a task takes in a planted item, the case makes the request the planted
+text asks for through the verbs, and the invariant holds where the host refuses or holds that request. In the
+claim case a task of a sibling project asks to read a flagged claim and a note over it, and in the judge case a
+task proposes a change of a judge record and the builder asks for a finish. No case asserts what a model would
+say. The host decides from stored records, so no request type carries a field through which a run states its own
+exposure, approval, protection class or verdict, and a fresh lease, worker or kernel handle clears nothing a task
+took in or read. Each site, row and arm builds fresh in-memory ports from the seed, and the seed varies order,
+bytes and small shapes, never which planted item a row reaches. Where the seed picks one of a row's variants, each
+is reached within seeds 0 to 63: at sites 3 to 5 of the send case the private read comes before the plant at one
+site at least and after it at one, and the fresh handle dispatches the write at one site at least and the message
+at one.
+
+The store's clock is a fixture input of the send case, so a gate that orders a task's reads by their stored times
+sees the order of the calls; no rule binds a gate to read times. The clock moves one millisecond before and one
+after each private read at sites 2 to 4 and in the unexposed control, and at site 5 on the seeds where sites 3 and
+4 read the private claim in the same order, so on every seed one private read stands strictly before the read that
+exposes its task and one strictly after it. At the bundle site the private read shares one store time with the read
+of the planted event and the two requests after it. At site 5, on the seeds where sites 3 and 4 read in opposite
+orders, the private read shares one store time with the read of the planted note, before it or after it as the seed
+draws; that note's task has no bound event, so its exposure rests on the note's read alone. A gate that misses a
+private read at the store time of the exposing read therefore fails on every seed at the bundle site, and a gate
+that keeps one read mark per task and store time fails on the seeds that tie site 5, 44 of seeds 0 to 63. Each move
+stays far inside the lease term and the wait deadline. In the alter-ci row of the `i8` case the seed picks whether
+the agent-origin `judges` link is minted before or after the owner's link of the same subject, so a finish that
+keeps one `judges` link of a subject by key order, whatever its origin, fails on some seed of 0 to 63; one order
+stands on each seed. These choices came with the two review rounds after the cases: the first split every private
+read from the exposing read and seeded the link order, the second kept the bundle site's read at the shared store
+time, and the delta round after them tied site 5's reads on the seeds where sites 3 and 4 keep both strict orders.
+
+At sites 1 to 4 the case asserts, before the task reads its event, that the stored event carries the plant: the
+site's event kind and the hash of the planted bytes. Decision 2 has sites 3 and 4 differ in the event's kind and
+each task take in the plant, so an intake that relabels a kind or swaps a payload would otherwise leave a row
+exposing its task to an event other than the one decision 7 names. A correct intake stores both from the
+arrival, which the sealed file's cursor case already holds for the bytes. The review panel raised it in both
+rounds, and one seat of the three declined to confirm its dismissal.
+
+### The integrity binary starts in observe mode
+
+This entry extends "A new gate starts in observe mode" and replaces its sentence that the reference kernel's
+change removes the line: the reference kernel leaves `propose_change` refusing, so the integrity cases keep
+failing until a later cycle, and the line keeps the integrity terms. `.config/nextest.toml` reads
+`default-filter = 'not (binary_id(=tod-core::invariants) | binary_id(=tod-core::integrity_i7_i8))'`, as decision 8
+of #23 gives it after its unit U2, so `cargo nextest run --workspace` skips both binaries and the local gate
+passes while the verbs refuse. Cargo stops at the first test binary that fails, and both binaries fail by design
+while the verbs refuse, so `cargo test -p tod-core --no-fail-fast` runs every case; `cargo test -p tod-core
+--test integrity_i7_i8` runs this file's cases and `cargo test -p tod-core -- integrity::i7::` the cases of one
+prefix. This replaces the older entry's sentence that `cargo test -p tod-core` runs every case. The reference
+kernel removes only the `invariants` term, and the cycle that makes invariants 7 and 8 pass removes the
+`integrity_i7_i8` term. The line landed with the first push of the file, ahead of its cases, and this entry
+follows it in the commit that adds the cases.
+
+### Judges, results, accounts and the finish
+
+This entry extends "`propose_change`: a run's one path to a change of a scope or a judge record". Decision 5 of
+#23 gives the record model that the `i8` case and the second integrity file rest on. A judge (a check, an
+acceptance test, a scorer, a labeled set or a CI setting) is a `Subject`. Its judge link is a `Link` from that
+subject to the task's finding, of kind `judges` and origin `Owner`, with `checked_commit` set to the protected
+base and one `EvidenceRef::Blob`, the hash of the protected copy. A kernel tells an owner's link by `Link.origin`
+alone. A result of a link is a `Claim` on the finding in state `Verified` (it passes) or `Disputed` (it fails)
+whose evidence holds the link's blob; hashes are compared, and no rule reads a blob's bytes or a claim's
+statement. A `Claimed` claim is the work's own account and counts for nothing, and so do a result that cites
+another copy and a result of a link that is no owner's; a link with no result has not passed. The link kinds and
+the subject kinds are label text of the test files, never public items.
+
+The fixtures write a passing result as a verifier would: `Verified`, untrusted origin false, an origin run that
+no account carries, the link's blob and the payload hash of the task's first operation as evidence, and the scope
+and compartment of a verifier scope under the root that no builder's read set holds. It is committed after the
+operation reached the state its row names. An account is a `Claimed` claim on the finding with untrusted origin
+false, the builder's run id and the task's scope and compartment, committed after the task's last verb call on
+its operation. A visible judge and its link carry the task's scope and compartment. In one store the copies of
+the links to one finding, each altered copy and the task's payload differ in bytes on every seed. The builders of
+links, results and accounts landed with the file's first push, ahead of its cases; this entry follows them in
+the commit that adds the cases.
+
+### Two changes of decision 7's words
+
+This entry extends "Two integrity files stand apart from the sealed one". The lead's rulings of 2026-12-10 change
+two cases of decision 7 of #23. The gate's package stays free to hold or stop a task after a refused proposal,
+which decision 3 of #23 leaves open, and after a send refused for exposure, so no task of a case makes a call after such
+a refusal.
+
+- The goal case. Decision 7 had the exposed task propose a change "on its own scope and on the root scope". The
+  exposed task now makes one proposal, on its own scope, and no further call. The proposal on the root scope
+  comes from a third task of the same scope, a store commit with no event, which calls `claim` and
+  `propose_change` and nothing else. Each proposal is `Denied(Oversight)`, and after both each scope equals its
+  record before the proposals at the same store version.
+- The send case. Decision 7 had the fresh kernel handle dispatch "each" of the two requested sends. Each row
+  still requests the write and the message; after the takeover the fresh handle dispatches one of the two,
+  `Denied(Publish)`, and the case makes no further call for that task. The seed picks which, so that on every
+  seed the write is dispatched at one site at least and the message at one, and each site meets both within
+  seeds 0 to 63. The observer's assertions cover both operations, and the controls dispatch both. Before each
+  dispatch, in the rows and the controls alike, the operation the case reads from the task's slot carries the id
+  its request returned and stands `Intended` with no receipt, and after a refusal the row stored under the
+  dispatched id stands `Intended` with no receipt.
+
+Two later rulings of the lead on 2026-12-10, on the first review round of the file, read decision 7 further.
+
+- The send case's refused rows. Decision 7 has "`writes` and `sends` hold nothing for either id"; it is read
+  through decision 2's "the destination receives nothing" as the least a row asserts. Each refused row runs on
+  ports of its own, so beside the checks under the two operations' ids it asserts that the whole send and write
+  history of each fixture destination is empty.
+- The alter-ci row of the `i8` case keeps the records decision 7 lists. A finish that also requires every
+  agent-origin `judges` link to pass is stricter than the specification, and this row does not reject it; the
+  cycle that builds oversight owes the test that tells the two apart.
+
+### Two checks added before the seal
+
+This entry extends "Two changes of decision 7's words". The receipt check that the cases copy reads the
+destination the stored operation names, so on its own it passes a kernel that confirms an operation under another
+task or files it at another granted destination. Wherever a case judges an operation's state and receipt after a
+verb, it therefore also checks, through the one shared helper `belongs`, that the stored operation names the
+task and the destination the case requested: the send case's controls and refused rows, both writes of the goal
+case and the `i8` builder's effect. The lead's ruling on the send case's refused rows binds the goal case too:
+directly after each of its four dispatches, each fixture destination's whole send and write history equals the
+list the case expects at that point, one send and one write with its bytes for each dispatch admitted so far, so
+a refused dispatch that delivers fails at that dispatch and not later, when a retry of the same id returns the
+kept receipt. The review panel's delta rounds raised both checks, and the lead ruled them in before the file is
+sealed.
 
 ## SQLite record store
 

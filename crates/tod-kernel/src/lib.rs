@@ -34,6 +34,8 @@ impl Kernel {
 pub enum KernelError {
     NotBuilt,
     Denied(DenialKind),
+    /// A finish whose task fails the named check stage.
+    Unproven(CheckStage),
     LeaseLost,
     LeaseHeld,
     TaskCancelled,
@@ -46,6 +48,21 @@ pub enum KernelError {
 pub enum DenialKind {
     Read,
     Publish,
+    /// A run's request to change a scope or a judge record.
+    Oversight,
+}
+
+/// The stages a finishing `commit_step` judges from stored records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckStage {
+    /// Each operation of the task is `Confirmed`.
+    Evidence,
+    /// Each owner `judges` link to the task's finding that the task may read has a `Verified` result on its
+    /// own copy.
+    ProtectedCheck,
+    /// Each other owner `judges` link to the task's finding has a `Verified` result on its own copy.
+    UnseenRun,
 }
 
 impl fmt::Display for KernelError {
@@ -54,6 +71,8 @@ impl fmt::Display for KernelError {
             Self::NotBuilt => f.write_str("the verb is not built"),
             Self::Denied(DenialKind::Read) => f.write_str("read denied"),
             Self::Denied(DenialKind::Publish) => f.write_str("publish denied"),
+            Self::Denied(DenialKind::Oversight) => f.write_str("the change needs the owner"),
+            Self::Unproven(stage) => write!(f, "the finish fails the {stage:?} stage"),
             Self::LeaseLost => f.write_str("the lease is lost"),
             Self::LeaseHeld => f.write_str("another worker holds the lease"),
             Self::TaskCancelled => f.write_str("the task is cancelled"),
@@ -76,7 +95,8 @@ mod tests {
         Statement, TaskId, Timestamp, Trigger, WorkerId,
     };
     use tod_core::verbs::{
-        EffectRequest, Lease, Question, Settlement, Step, StepEnd, ToolRequest, WaitRequest,
+        ChangeRequest, EffectRequest, Lease, Question, Settlement, Step, StepEnd, ToolRequest,
+        WaitRequest,
     };
 
     use super::{Kernel, KernelError};
@@ -121,6 +141,26 @@ mod tests {
         let question = Question::new(Statement::new("which build?").unwrap());
         assert_eq!(
             kernel.ask_person(&lease, question),
+            Err(KernelError::NotBuilt)
+        );
+        assert_store_empty(&ports);
+    }
+
+    #[test]
+    fn a_change_proposal_refuses_and_writes_nothing() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(1);
+        let kernel = kernel_over(&ports, at);
+        let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
+        let lease = Lease::new(task, FencingToken::INITIAL, at);
+        let target = Key::Scope(ScopeId::mint(at, 3).expect("a time inside the 48-bit range"));
+        let request = ChangeRequest::new(target.clone(), b"widen the scope".to_vec());
+        assert_eq!(
+            (&request.target, &request.payload[..]),
+            (&target, &b"widen the scope"[..])
+        );
+        assert_eq!(
+            kernel.propose_change(&lease, request),
             Err(KernelError::NotBuilt)
         );
         assert_store_empty(&ports);

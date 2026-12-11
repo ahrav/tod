@@ -1,2 +1,2 @@
 [profile.default]
-default-filter = 'not binary_id(=tod-core::invariants)'
+default-filter = 'not (binary_id(=tod-core::invariants) | binary_id(=tod-core::integrity_i7_i8))'
