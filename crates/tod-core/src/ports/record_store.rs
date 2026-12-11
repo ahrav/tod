@@ -581,17 +581,7 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
                 .map(IndexEntry::ChildOf)
                 .into_iter()
                 .collect();
-            let claimable = match task.state {
-                TaskState::Pending | TaskState::Running => match task.lease_expires_at {
-                    None => Some(task.created_at),
-                    Some(expiry) => expiry
-                        .as_millis()
-                        .checked_add(1)
-                        .map(Timestamp::from_millis),
-                },
-                TaskState::Waiting | TaskState::Done | TaskState::Cancelled => None,
-            };
-            entries.extend(claimable.map(IndexEntry::ClaimableFrom));
+            entries.extend(claimable_from(task).map(IndexEntry::ClaimableFrom));
             entries
         }
         Record::Operation(operation) => vec![IndexEntry::OperationTask(operation.task)],
@@ -610,6 +600,20 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
         | Record::Subject(_)
         | Record::SourceCursor(_)
         | Record::Note(_) => Vec::new(),
+    }
+}
+
+/// The time from which a claim may take `task`, [`IndexEntry::ClaimableFrom`]'s value.
+fn claimable_from(task: &Task) -> Option<Timestamp> {
+    match task.state {
+        TaskState::Pending | TaskState::Running => match task.lease_expires_at {
+            None => Some(task.created_at),
+            Some(expiry) => expiry
+                .as_millis()
+                .checked_add(1)
+                .map(Timestamp::from_millis),
+        },
+        TaskState::Waiting | TaskState::Done | TaskState::Cancelled => None,
     }
 }
 
@@ -835,9 +839,8 @@ impl RecordStore for InMemoryRecordStore {
                 (at <= through && past).then_some((at, row))
             })
             .collect();
-        due.sort_by(|(left, one), (right, two)| {
-            (left, one.record().key()).cmp(&(right, two.record().key()))
-        });
+        // The rows arrive in key order, and the stable sort keeps it within one time.
+        due.sort_by_key(|(at, _)| *at);
         Ok(due
             .into_iter()
             .take(limit.get())
@@ -3081,7 +3084,11 @@ fn land_paged(
         match record {
             Record::Event(event) => event.created_at = at,
             Record::Wait(wait) => (wait.created_at, wait.deadline) = (at, at),
-            _ => {}
+            Record::Task(task) => task.created_at = at,
+            Record::Operation(operation) => operation.created_at = at,
+            Record::Link(link) => link.created_at = at,
+            Record::Claim(claim) => claim.created_at = at,
+            other => unreachable!("a paged read holds no {:?}", other.kind()),
         }
     }
     let (first, last) = (matching[0].key(), matching[PAGE_BOUND - 1].key());
@@ -4225,8 +4232,8 @@ fn left(entry: &IndexEntry, record: &Record) -> Record {
 }
 
 /// One equality entry of [`RecordStore::records_with`] with its fixture: the bound plus four records that hold
-/// `entry`, and records that miss it, each with the way it misses. Every miss of the entry's kind is minted
-/// between two candidates, and the misses of another selector of the same kind hold `foreign` among them.
+/// `entry`, and records that miss it, each with the way it misses. A miss of a minted kind is minted between two
+/// candidates; an operation's key is a digest, so its misses fall among the candidates by the digest's order.
 struct EqualRead {
     name: &'static str,
     entry: IndexEntry,
@@ -4246,17 +4253,11 @@ fn equal_reads(mint: &mut Mint) -> Vec<EqualRead> {
     ]
 }
 
-/// A task id that shares `task`'s draw at the other id time of [`two_times`], so its bytes differ from
-/// `task`'s in the time alone.
-fn twins(mint: &Mint, draw: u128) -> (TaskId, TaskId) {
+/// Two ids of one draw, at the later and the earlier time of [`two_times`], so their bytes differ in the time
+/// alone.
+fn same_draw<T>(mint: &Mint, draw: u128, id: fn(Timestamp, u128) -> Option<T>) -> (T, T) {
     let (earlier, later) = two_times(mint);
-    let id = |at| TaskId::mint(at, draw).expect("an id time inside the id range");
-    (id(later), id(earlier))
-}
-
-fn subject_twins(mint: &Mint, draw: u128) -> (SubjectId, SubjectId) {
-    let (earlier, later) = two_times(mint);
-    let id = |at| SubjectId::mint(at, draw).expect("an id time inside the id range");
+    let id = |at| id(at, draw).expect("an id time inside the id range");
     (id(later), id(earlier))
 }
 
@@ -4288,10 +4289,11 @@ fn operation_for(mint: &mut Mint, owner: TaskId, place: usize) -> Record {
 }
 
 /// The operations of one task in every state. The misses are operations of other tasks and of the task's twin,
-/// and a wait and a bound event of the task.
+/// and a wait and a bound event of the task. Operation ids are digests, so the 24 operations of other tasks fall
+/// among the candidates' keys by the digest's order.
 fn operations_of_a_task(mint: &mut Mint) -> EqualRead {
     let draw = mint.draw();
-    let (task, twin) = twins(mint, draw);
+    let (task, twin) = same_draw(mint, draw, TaskId::mint);
     let candidates = (0..PAGE_BOUND + 4)
         .map(|place| operation_for(mint, task, place))
         .collect();
@@ -4362,7 +4364,7 @@ fn link_of(mint: &mut Mint, to: SubjectId, origin: Origin, place: usize) -> Reco
 /// owner's link from it, an owner's link to another finding and one to the finding's twin.
 fn owner_links_to_a_finding(mint: &mut Mint) -> EqualRead {
     let draw = mint.draw();
-    let (finding, twin) = subject_twins(mint, draw);
+    let (finding, twin) = same_draw(mint, draw, SubjectId::mint);
     let away = |mint: &mut Mint| {
         let mut link = link_of(mint, finding, Origin::Owner, 0);
         if let Record::Link(link) = &mut link {
@@ -4409,7 +4411,7 @@ fn claim_of(mint: &mut Mint, subject: SubjectId, state: ClaimState) -> Record {
 /// about another finding and one about the finding's twin, and an owner's link to it.
 fn results_of_a_finding(mint: &mut Mint) -> EqualRead {
     let draw = mint.draw();
-    let (finding, twin) = subject_twins(mint, draw);
+    let (finding, twin) = same_draw(mint, draw, SubjectId::mint);
     let cycle: [Miss<'_>; 4] = [
         ("a verified claim about another finding", &|mint| {
             let other = mint.subject().id;
@@ -4468,7 +4470,7 @@ fn child_of(mint: &mut Mint, parent: Option<TaskId>, place: usize) -> Record {
 /// of the task's twin, the parent itself and an operation of the parent.
 fn children_of_a_task(mint: &mut Mint) -> EqualRead {
     let draw = mint.draw();
-    let (parent, twin) = twins(mint, draw);
+    let (parent, twin) = same_draw(mint, draw, TaskId::mint);
     let cycle: [Miss<'_>; 4] = [
         ("a child of another task", &|mint| {
             let other = mint.task().id;
@@ -4507,7 +4509,7 @@ fn event_for(mint: &mut Mint, task: Option<TaskId>, status: EventStatus) -> Reco
 /// the task.
 fn pending_events_of_a_task(mint: &mut Mint) -> EqualRead {
     let draw = mint.draw();
-    let (task, twin) = twins(mint, draw);
+    let (task, twin) = same_draw(mint, draw, TaskId::mint);
     let cycle: [Miss<'_>; 5] = [
         ("a pending event of another task", &|mint| {
             let other = mint.task().id;
@@ -4555,7 +4557,7 @@ const WAIT_STATES: [WaitState; 4] = [
 /// event of the task and an operation of the task.
 fn waits_of_a_task(mint: &mut Mint) -> EqualRead {
     let draw = mint.draw();
-    let (task, twin) = twins(mint, draw);
+    let (task, twin) = same_draw(mint, draw, TaskId::mint);
     let cycle: [Miss<'_>; 4] = [
         ("a wait of another task", &|mint| {
             let other = mint.task().id;
@@ -4637,6 +4639,17 @@ fn landed_reads_agree_with_records_with(store: &dyn RecordStore, landed: [&Paged
     );
     let rule = "records_with over a source entry returns as many events as the summary counts";
     assert_eq!(pending.len(), summary(store, source).count(), "{rule}");
+    let entries = [
+        IndexEntry::PendingSource(source.clone()),
+        IndexEntry::Delivery(event.delivery_id.clone()),
+    ];
+    for entry in entries {
+        let read = PagedRead::With(entry);
+        let rule =
+            "records_with over a source or a delivery entry equals a filter of scan in key order";
+        let walked = read_in_pages(store, &read, PageLimit::MAX, |_| {});
+        assert_eq!(walked, filtered_scan(store, &read), "{rule}");
+    }
 }
 
 /// A key of the earliest kind whose bytes are the greatest, and one of the latest kind whose bytes are the
@@ -4969,14 +4982,6 @@ fn due_read_holds_its_rules(
         .find(|record| time(record) == Timestamp::from_millis(u64::MAX));
     let largest = Versioned::new(largest.expect("a match at the largest time").clone(), 1);
     let rule = "a due read returns a record past the store's clock that `through` reaches";
-    let page = walk_due(
-        store,
-        index,
-        Timestamp::from_millis(u64::MAX),
-        None,
-        PageLimit::MAX,
-    );
-    assert!(page.contains(&largest), "{rule}");
     let every = walk_due(
         store,
         index,
@@ -4984,6 +4989,7 @@ fn due_read_holds_its_rules(
         None,
         PageLimit::MAX,
     );
+    assert!(every.contains(&largest), "{rule}");
     for (miss, how) in &misses {
         let rule = format!("{name}: {how} is left out");
         assert!(
@@ -4992,6 +4998,7 @@ fn due_read_holds_its_rules(
         );
     }
     due_cursors_are_exclusive(store, mint, index, name, &matches);
+    due_walk_crosses_a_commit(store, other, index, name, &matches);
     time_entry_reads_exactly_its_time(store, index, name, &matches, t);
     due_record_leaves_and_moves(store, other, index, name, &matches, t);
 }
@@ -5047,6 +5054,71 @@ fn due_cursors_are_exclusive(
     assert_eq!(get(store, &gap.1), None, "{rule}");
     let rule = format!("{name}: a page after a pair that was never stored starts at the next pair");
     assert_eq!(page_after(&gap), first_page(&gap), "{rule}");
+    let (earlier, later) = cursors_of_other_kinds();
+    for at in [DUE_AT, u64::MAX].map(Timestamp::from_millis) {
+        for key in [&earlier, &later] {
+            let pair = (at, key.clone());
+            let rule =
+                format!("{name}: a due cursor of another kind follows Key's order within its time");
+            assert_eq!(page_after(&pair), first_page(&pair), "{rule}");
+        }
+    }
+}
+
+/// A walk in pages of 2 through the largest time, during which `other` moves a match past the cursor one
+/// millisecond later after the first page. Every record whose time stays returns once, and the moved record
+/// returns at most twice; it then moves back.
+fn due_walk_crosses_a_commit(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    index: DueIndex,
+    name: &str,
+    matches: &[Record],
+) {
+    let through = Timestamp::from_millis(u64::MAX);
+    let record = matches
+        .iter()
+        .find(|record| index.time_of(record) == Some(Timestamp::from_millis(DUE_AT)))
+        .expect("a match at the fixture's time");
+    let key = record.key();
+    let version = get(store, &key).expect("the match is stored").version();
+    let before = filtered_due(store, index, through, None);
+    let two = PageLimit::new(2).expect("a limit of two");
+    let first = store
+        .records_due(index, through, None, two)
+        .expect("a due read answers");
+    let cursor = first.last().map(|row| due_pair(index, row));
+    let rule = format!("{name}: the moved match lies past the first page's cursor");
+    let pair = (Timestamp::from_millis(DUE_AT), key.clone());
+    assert!(
+        cursor.as_ref().is_some_and(|cursor| *cursor < pair),
+        "{rule}"
+    );
+    let moved = moved_to(index, record, Timestamp::from_millis(DUE_AT));
+    lands(
+        other,
+        put(&moved, Expect::Version(version)),
+        "a match's time moves between two pages",
+    );
+    let mut walked = first;
+    walked.extend(walk_due(store, index, through, cursor, two));
+    for row in &before {
+        let held = row.record().key();
+        let count = walked
+            .iter()
+            .filter(|seen| seen.record().key() == held)
+            .count();
+        let rule = if held == key {
+            format!("{name}: a record whose time moves during a walk returns at most twice")
+        } else {
+            format!(
+                "{name}: a record whose time stays returns once in a walk across another commit"
+            )
+        };
+        assert!(if held == key { count <= 2 } else { count == 1 }, "{rule}");
+    }
+    let back = put(record, Expect::Version(version + 1));
+    lands(other, back, "the match's time moves back after the walk");
 }
 
 fn time_entry_reads_exactly_its_time(
@@ -5062,6 +5134,10 @@ fn time_entry_reads_exactly_its_time(
         "{name}: records_with over a time entry returns the records at exactly that time, in key order"
     );
     assert_eq!(rows, filtered_scan(store, &read), "{rule}");
+    let one = PageLimit::new(1).expect("a limit of one");
+    let rule =
+        format!("{name}: records_with over a time entry in pages of 1 returns the same records");
+    assert_eq!(read_in_pages(store, &read, one, |_| {}), rows, "{rule}");
     for record in matches {
         let held = rows.iter().any(|row| row.record() == record);
         assert_eq!(held, index.time_of(record) == Some(at), "{rule}");
@@ -5748,6 +5824,7 @@ mod tests {
         WithReadsResultOfAClaimedClaim,
         WithReadsThroughATime,
         WithComparesKeyBytes,
+        WithReadsPastALaterKindCursor,
         WithDropsLandedEntries,
         WithKeepsAStaleEntry,
         DueOrdersByKey,
@@ -6309,12 +6386,16 @@ mod tests {
             match (self.fault, after) {
                 (Fault::StoppedLosesTheNewReads, _) => return Ok(Vec::new()),
                 (Fault::WithDropsLandedEntries, _) if landed => return Ok(Vec::new()),
-                (Fault::WithComparesKeyBytes, Some(after)) if after.kind() != entry.kind() => {
-                    // The suite's earlier-kind cursor holds the greatest bytes and its later-kind cursor the least.
-                    if after.kind() < entry.kind() {
-                        return Ok(Vec::new());
-                    }
+                (Fault::WithReadsPastALaterKindCursor, Some(after))
+                    if after.kind() > entry.kind() =>
+                {
                     return self.inner.records_with(entry, None, limit);
+                }
+                (Fault::WithComparesKeyBytes, Some(after)) if after.kind() != entry.kind() => {
+                    let rows = self.inner.scan(entry.kind())?.into_iter();
+                    let past = |row: &Versioned| row.record().key().to_bytes() > after.to_bytes();
+                    let held = |row: &Versioned| index_entries(row.record()).contains(entry);
+                    return Ok(rows.filter(past).filter(held).take(limit.get()).collect());
                 }
                 _ => {}
             }
@@ -6992,6 +7073,12 @@ mod tests {
     #[should_panic(expected = "a cursor of an earlier kind starts at the first match")]
     fn the_second_suite_catches_a_cursor_compared_by_key_bytes_across_kinds() {
         run_faulty(Fault::WithComparesKeyBytes);
+    }
+
+    #[test]
+    #[should_panic(expected = "a cursor of a later kind returns no record")]
+    fn the_second_suite_catches_a_page_past_a_cursor_of_a_later_kind() {
+        run_faulty(Fault::WithReadsPastALaterKindCursor);
     }
 
     #[test]
