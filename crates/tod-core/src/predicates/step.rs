@@ -418,6 +418,7 @@ mod tests {
                 before.task(2, TaskState::Running, 1);
                 before.operation(1, MAIL, earlier, None);
                 before.operation(2, TRACKER, Dispatched, None);
+                before.wait(7, 1, 5_000, WaitState::Open);
                 let answered = |state: &Fixture, task: u128, to: &str, later: OperationState| {
                     let mut after = state.clone();
                     after.edit_operation(task, to, |operation| {
@@ -450,7 +451,13 @@ mod tests {
                 one_event.event(1, ("alpha", "a1"), EventStatus::Handled, Some(1), None);
                 let mut other_task = before.clone();
                 other_task.edit_task(2, |_| {});
+                let mut settled = before.clone();
+                settled.edit_wait(7, |wait| wait.state = WaitState::Completed);
+                let mut requested = before.clone();
+                requested.operation(1, TRACKER, OperationState::Intended, None);
                 differences.extend([
+                    ("a settlement", settled, false),
+                    ("a new operation", requested, false),
                     ("an event", one_event, false),
                     ("another task", other_task, false),
                     ("a wait", one_wait, false),
