@@ -451,13 +451,14 @@ pub fn conformance_calls(model: &dyn ModelAccess, requests: [&ModelRequest<'_>; 
 mod tests {
     use super::{
         InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery,
-        ModelRequest, Sent, StopReason, Submitted, Usage, conformance_calls,
+        ModelRequest, Sent, StopReason, Submitted, Usage, conformance, conformance_calls,
     };
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{CorrelationId, Cost, InstructionVersion, ModelVersion, Timestamp};
     use std::collections::BTreeSet;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
 
     const HOLD: Cost = Cost::from_billionths(7);
     const ZERO: Cost = Cost::from_billionths(0);
@@ -482,6 +483,10 @@ mod tests {
                 (name, recovery, charge),
                 "{fault:?}"
             );
+            for hold in [ZERO, Cost::from_billionths(u64::MAX)] {
+                let whole = if charge == HOLD { hold } else { ZERO };
+                assert_eq!(fault.charge(hold), whole, "{fault:?} under {hold:?}");
+            }
             for other in &ModelFault::ALL[at + 1..] {
                 assert_ne!(fault, *other, "ALL holds seven distinct classes");
                 assert_ne!(fault.as_str(), other.as_str());
@@ -498,6 +503,8 @@ mod tests {
                 (fault, " provider said no ")
             );
         }
+        let full = "a".repeat(PortError::MAX_DETAIL_LEN);
+        assert_eq!(ModelError::new(ModelFault::Server, &full).detail(), full);
         let long = format!("{}b", "a".repeat(PortError::MAX_DETAIL_LEN));
         assert_eq!(long.len(), 1_025);
         let kept = ModelError::new(ModelFault::Server, &long);
@@ -629,10 +636,27 @@ mod tests {
             instructions: &instructions,
             max_output: 8,
         };
-        let [submitted, called] =
-            [1, 2].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
+        let [submitted, called, faulted] =
+            [1, 2, 3].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
         let stand_in = InMemoryModelAccess::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        stand_in.on_call(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        let scripted = ModelError::new(ModelFault::Overloaded, "armed before a submit");
+        stand_in.fail_next(scripted.clone());
         assert_eq!(stand_in.submit(submitted, b"request"), Ok(Submitted::New));
+        assert_eq!(
+            (stand_in.calls(), runs.load(Ordering::SeqCst)),
+            (Vec::new(), 0),
+            "a submit adds no log entry and runs no hook"
+        );
+        assert_eq!(
+            stand_in.call(faulted, &request),
+            Err(scripted),
+            "a submit leaves the scripted fault armed"
+        );
         assert!(stand_in.call(submitted, &request).is_ok());
         assert!(stand_in.call(called, &request).is_ok());
         assert_eq!(stand_in.submit(called, b"request"), Ok(Submitted::New));
@@ -642,6 +666,11 @@ mod tests {
         );
         let logged = stand_in.calls().len();
         assert_eq!(
+            (logged, runs.load(Ordering::SeqCst)),
+            (3, 3),
+            "the three sent calls are the log's entries and the hook's runs"
+        );
+        assert_eq!(
             stand_in
                 .call(called, &request)
                 .err()
@@ -649,6 +678,82 @@ mod tests {
             Some(ModelFault::Invalid)
         );
         assert_eq!(stand_in.calls().len(), logged);
+    }
+
+    #[test]
+    fn a_hook_finds_its_call_spent_and_arms_the_next_call() {
+        let model = ModelVersion::new("model-1").unwrap();
+        let instructions = InstructionVersion::new("instructions-1").unwrap();
+        let request = ModelRequest {
+            prompt: b"request",
+            breakpoints: &[],
+            model: &model,
+            instructions: &instructions,
+            max_output: 8,
+        };
+        let [one, two] =
+            [1, 2].map(|draw| CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap());
+        let stand_in = Arc::new(InMemoryModelAccess::default());
+        let scripted = ModelError::new(ModelFault::Throttled, "armed by the hook");
+        let repeats = Arc::new(Mutex::new(Vec::new()));
+        let (weak, armed, seen) = (Arc::downgrade(&stand_in), scripted.clone(), repeats.clone());
+        stand_in.on_call(Box::new(move || {
+            let adapter = weak.upgrade().unwrap();
+            let sent = adapter.calls().pop().unwrap();
+            let in_flight = ModelRequest {
+                prompt: &sent.prompt,
+                breakpoints: &sent.breakpoints,
+                model: &sent.model,
+                instructions: &sent.instructions,
+                max_output: sent.max_output,
+            };
+            let repeat = adapter.call(sent.correlation, &in_flight);
+            seen.lock()
+                .unwrap()
+                .push(repeat.err().map(|error| error.fault()));
+            adapter.fail_next(armed.clone());
+        }));
+        assert!(
+            stand_in.call(one, &request).is_ok(),
+            "a fault armed by the hook waits for the next sent call"
+        );
+        assert_eq!(stand_in.call(two, &request), Err(scripted));
+        assert_eq!(
+            *repeats.lock().unwrap(),
+            [Some(ModelFault::Invalid); 2],
+            "the id of the call in flight is spent when the hook runs"
+        );
+        assert_eq!(stand_in.calls().len(), 2);
+    }
+
+    struct ReadsOnDrop(Weak<InMemoryModelAccess>, Arc<AtomicUsize>);
+
+    impl Drop for ReadsOnDrop {
+        fn drop(&mut self) {
+            if let Some(adapter) = self.0.upgrade() {
+                self.1
+                    .fetch_add(1 + adapter.calls().len(), Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn a_replaced_hook_drops_with_the_lock_released() {
+        let stand_in = Arc::new(InMemoryModelAccess::default());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let reads = ReadsOnDrop(Arc::downgrade(&stand_in), dropped.clone());
+        stand_in.on_call(Box::new(move || {
+            let _ = &reads;
+        }));
+        stand_in.on_call(Box::new(|| {}));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn debug_names_the_type_alone() {
+        let stand_in = InMemoryModelAccess::new(0x5eed);
+        stand_in.on_call(Box::new(|| {}));
+        assert_eq!(format!("{stand_in:?}"), "InMemoryModelAccess { .. }");
     }
 
     #[test]
@@ -707,11 +812,15 @@ mod tests {
         RequestKeyed,
         ForgetsAfterInvalid,
         QuoteGrows,
+        QuoteAlternates,
+        SpentAnswersUnknown,
+        FirstCostAboveQuote,
     }
 
     struct Flawed {
         flaw: Flaw,
         seen: Mutex<(BTreeSet<CorrelationId>, BTreeSet<Vec<u8>>, u64)>,
+        quotes: AtomicU64,
     }
 
     impl ModelAccess for Flawed {
@@ -721,10 +830,11 @@ mod tests {
 
         fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
             let quote = InMemoryModelAccess::default().quote(model, prompt_len, max_output);
-            let grown = if self.flaw == Flaw::QuoteGrows {
-                self.seen.lock().unwrap().2
-            } else {
-                0
+            let quotes = self.quotes.fetch_add(1, Ordering::SeqCst);
+            let grown = match self.flaw {
+                Flaw::QuoteGrows => self.seen.lock().unwrap().2,
+                Flaw::QuoteAlternates => quotes & 1,
+                _ => 0,
             };
             Cost::from_billionths(quote.billionths() + grown)
         }
@@ -737,18 +847,31 @@ mod tests {
             let mut seen = self.seen.lock().unwrap();
             let (ids, prompts, sent) = &mut *seen;
             let spent = match self.flaw {
-                Flaw::Sound | Flaw::QuoteGrows => ids.contains(&correlation),
+                Flaw::Sound
+                | Flaw::QuoteGrows
+                | Flaw::QuoteAlternates
+                | Flaw::SpentAnswersUnknown
+                | Flaw::FirstCostAboveQuote => ids.contains(&correlation),
                 Flaw::HighestIdSpent => ids.last().is_some_and(|top| correlation <= *top),
                 Flaw::RequestKeyed => prompts.contains(request.prompt),
                 Flaw::ForgetsAfterInvalid => ids.remove(&correlation),
             };
             if spent {
-                return Err(ModelError::new(ModelFault::Invalid, "spent"));
+                let class = if self.flaw == Flaw::SpentAnswersUnknown {
+                    ModelFault::Unknown
+                } else {
+                    ModelFault::Invalid
+                };
+                return Err(ModelError::new(class, "spent"));
             }
             ids.insert(correlation);
             prompts.insert(request.prompt.to_vec());
             *sent += 1;
-            InMemoryModelAccess::default().call(correlation, request)
+            let mut answer = InMemoryModelAccess::default().call(correlation, request)?;
+            if self.flaw == Flaw::FirstCostAboveQuote && request.prompt == b"first" {
+                answer.cost = Cost::from_billionths(answer.cost.billionths() + 1);
+            }
+            Ok(answer)
         }
     }
 
@@ -770,21 +893,52 @@ mod tests {
         let flawed = |flaw| Flawed {
             flaw,
             seen: Mutex::default(),
+            quotes: AtomicU64::new(0),
+        };
+        let failure = |flaw, requests: [&ModelRequest<'_>; 2]| {
+            let adapter = flawed(flaw);
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                conformance_calls(&adapter, requests, 1);
+            }))
+            .expect_err("the suite fails a flawed adapter");
+            match payload.downcast::<String>() {
+                Ok(message) => *message,
+                Err(payload) => (*payload.downcast::<&str>().unwrap()).to_owned(),
+            }
         };
         conformance_calls(&flawed(Flaw::Sound), [&first, &second], 1);
+        conformance_calls(&flawed(Flaw::Sound), [&second, &first], 1);
+        // With the eight-byte limit the stand-in's cost equals the quote, so one billionth more exceeds it.
         for (flaw, rule) in [
             (Flaw::HighestIdSpent, "rule 2"),
             (Flaw::RequestKeyed, "rule 3"),
             (Flaw::ForgetsAfterInvalid, "rule 3"),
             (Flaw::QuoteGrows, "rule 1"),
+            (Flaw::QuoteAlternates, "rule 1"),
+            (Flaw::SpentAnswersUnknown, "rule 3"),
+            (Flaw::FirstCostAboveQuote, "rule 2"),
         ] {
-            let adapter = flawed(flaw);
-            let failure = catch_unwind(AssertUnwindSafe(|| {
-                conformance_calls(&adapter, [&first, &second], 1);
-            }))
-            .expect_err("the suite fails a flawed adapter");
-            let message = failure.downcast_ref::<String>().unwrap();
-            assert!(message.contains(rule), "{flaw:?}: {message}");
+            for requests in [[&first, &second], [&second, &first]] {
+                let message = failure(flaw, requests);
+                assert!(message.contains(rule), "{flaw:?}: {message}");
+            }
         }
+        let message = failure(Flaw::Sound, [&first, &first]);
+        assert!(message.contains("two distinct requests"), "{message}");
+    }
+
+    #[test]
+    fn the_submit_suite_fails_an_adapter_that_answers_new_to_a_repeat() {
+        let adapter = Flawed {
+            flaw: Flaw::Sound,
+            seen: Mutex::default(),
+            quotes: AtomicU64::new(0),
+        };
+        let failure = catch_unwind(AssertUnwindSafe(|| {
+            conformance(&adapter, [b"first", b"second"], 1);
+        }))
+        .expect_err("the suite fails a repeat answered New");
+        let message = failure.downcast_ref::<String>().unwrap();
+        assert!(message.contains("Duplicate"), "{message}");
     }
 }

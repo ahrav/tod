@@ -874,6 +874,11 @@ mod conformance {
                 CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap()
             };
             let spent = suite_id(3, 0x8000);
+            // The fresh stand-in supplies the expected answer for `first` when `model` repeats the call after
+            // scripted faults and spent calls.
+            let unused = InMemoryModelAccess::default()
+                .call(fresh_id(), &first)
+                .expect("a fresh call answers");
             for fault in ModelFault::ALL {
                 let scripted = ModelError::new(fault, &format!("scripted {}", fault.as_str()));
                 let superseded = if fault == ModelFault::Server {
@@ -900,7 +905,11 @@ mod conformance {
                 assert_eq!(repeat.fault(), ModelFault::Invalid);
                 assert_ne!(repeat, scripted);
                 assert_eq!(model.calls().len(), logged + 1);
-                assert!(model.call(fresh_id(), &first).is_ok());
+                assert_eq!(
+                    model.call(fresh_id(), &first),
+                    Ok(unused.clone()),
+                    "the answer reads no earlier call, scripted fault or spent call"
+                );
             }
 
             for seed in [0, 1, 63, u64::MAX] {
