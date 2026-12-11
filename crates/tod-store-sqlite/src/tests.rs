@@ -256,8 +256,6 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     remove(&dir);
 }
 
-/// A refused `open` relies on the `open_file` default of `synchronous=FULL` for its close checkpoint on a WAL
-/// store.
 #[test]
 fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
     let dir = fresh("default-synchronous");

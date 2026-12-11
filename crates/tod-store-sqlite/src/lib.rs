@@ -256,7 +256,6 @@ impl SqliteStore {
         let connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| validate(&connection, layout::STEPS, &path));
-        // The connection opens at the engine's default sync level, `FULL`, whether or not the statement took effect.
         Self::settle(connection, clock, false, true, Some(&path), checked)
     }
 
@@ -264,25 +263,19 @@ impl SqliteStore {
     /// owns the connection.
     /// `open` runs the path, mode and engine-file checks on the store directory.
     ///
-    /// `from_connection` preserves the connection's busy timeout, hooks, limits and cache size. It runs its checks commentlint: allow(JUDGE)
-    /// in this order. It first turns the connection's close checkpoint off, and the returned handle takes back the commentlint: allow(JUDGE)
-    /// caller's setting. Before the connection's first read of the file it refuses a connection inside a commentlint: allow(JUDGE)
-    /// transaction or with an active statement, a read-only connection, an attachment, a main file whose name is commentlint: allow(JUDGE)
-    /// no UTF-8 (`open` takes such a path), an entry at the main file's name that is no regular file, a symbolic commentlint: allow(JUDGE)
-    /// link among them, a main file of 0 or 1 bytes, a rollback journal beside the main file, a connection whose commentlint: allow(JUDGE)
-    /// file no longer stands at its name, exclusive main locking, and the schema repair setting commentlint: allow(JUDGE)
-    /// (`writable_schema`). A connection inside a transaction or with an active statement is refused after a commentlint: allow(JUDGE)
-    /// `ROLLBACK`; where that rollback leaves the connection idle, the refusal comes after the checks up to commentlint: allow(JUDGE)
-    /// `synchronous`, and where it leaves the connection in use, no further statement runs. It then drops the commentlint: allow(JUDGE)
-    /// connection's cached schema with `writable_schema = RESET`, which reads nothing of the file, and sets and commentlint: allow(JUDGE)
-    /// reads back `synchronous=FULL`, the first statement that reads the file. It then refuses a `query_only` commentlint: allow(JUDGE)
-    /// connection, sets and reads back `read_uncommitted=OFF` and `count_changes=OFF`, and rejects a connection commentlint: allow(JUDGE)
-    /// whose `temp` schema contains an object. In one read transaction it reads the schema table, checks the main commentlint: allow(JUDGE)
-    /// file's length against its page size and page count, and reads the header and the `meta` row, in that commentlint: allow(JUDGE)
-    /// order, and it then refuses a store that the engine marks read-only. Where the store's layout is older than commentlint: allow(JUDGE)
-    /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock, refuses a store commentlint: allow(JUDGE)
-    /// below layout 2 that holds a record with one `SELECT EXISTS` over the record table, and then runs the steps commentlint: allow(JUDGE)
-    /// still pending. The `PopulatedOlderLayout` refusal path is read-only. commentlint: allow(JUDGE)
+    /// `from_connection` preserves the caller's busy timeout, hooks, limits and cache size.
+    /// Validation disables the close checkpoint. Admission restores the caller's checkpoint setting.
+    /// Before the first file read, validation checks the transaction and statement state, access mode and attachments.
+    /// The main file must be a regular file at least two bytes long at its original UTF-8 path.
+    /// Validation rejects the file if a rollback journal exists. Exclusive locking and `writable_schema` each cause refusal.
+    /// An active transaction or statement causes refusal after rollback. If rollback leaves the connection idle,
+    /// validation continues through the `synchronous` check; a busy connection ends validation immediately.
+    /// `writable_schema = RESET` clears the schema cache before the first file read during `synchronous=FULL` verification.
+    /// Validation rejects `query_only`, sets and verifies `read_uncommitted=OFF` and `count_changes=OFF`, and requires an empty `temp` schema.
+    /// A read transaction checks the schema, file length against page size and count, header, and `meta` row in order.
+    /// Validation then rejects a store SQLite marks read-only.
+    /// Migration repeats validation under the write lock acquired by `BEGIN IMMEDIATE`.
+    /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
     /// An error from the migration's `COMMIT` can come after the new layout became durable, and the caller reopens
     /// the store to learn its layout.
     ///

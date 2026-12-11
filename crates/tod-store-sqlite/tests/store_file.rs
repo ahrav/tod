@@ -2204,6 +2204,62 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
     remove(&parent);
 }
 
+#[test]
+fn refusal_preserves_an_empty_wal_for_a_reader_or_a_retention_policy() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let parent = fresh("empty-wal-retention");
+    for (name, reader, keep, persist) in [
+        ("default", false, false, false),
+        ("reader", true, false, false),
+        ("checkpoint-disabled", false, true, false),
+        ("persistent-wal", false, false, true),
+    ] {
+        let dir = parent.join(name);
+        drop(SqliteStore::create(&dir, clock()).unwrap());
+        let path = dir.join(FILE_NAME);
+        let before = listing(&dir);
+        let bytes = fs::read(&path).unwrap();
+        let peer = reader.then(|| {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("BEGIN; SELECT clock_mark FROM meta")
+                .unwrap();
+            db
+        });
+        let db = Connection::open(&path).unwrap();
+        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep)
+            .unwrap();
+        if persist {
+            db.file_control(
+                Some(rusqlite::MAIN_DB),
+                rusqlite::FileControl::PersistWal(&mut 1),
+            )
+            .unwrap();
+        }
+        db.execute_batch("SELECT clock_mark FROM meta; PRAGMA query_only = ON")
+            .unwrap();
+        assert_eq!(
+            SqliteStore::from_connection(db, clock()).unwrap_err(),
+            failed("check that the connection writes")
+        );
+        if reader || keep || persist {
+            assert_held_empty_log(&dir, &bytes, name);
+        } else {
+            assert_eq!(listing(&dir), before);
+        }
+        if let Some(peer) = peer {
+            assert_eq!(
+                peer.query_row("SELECT clock_mark FROM meta", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            peer.execute_batch("COMMIT").unwrap();
+        }
+    }
+    remove(&parent);
+}
+
 /// When adoption fails before `FULL` verification, the empty log and its index remain beside the main file.
 /// After `open` fails, only the main file remains.
 #[test]
