@@ -490,6 +490,12 @@ mod acceptance {
                 Ok(late.clone()),
                 "{run}: past the expiry"
             );
+            let stored = rig.task(task).0.lease_expires_at;
+            assert_eq!(
+                stored,
+                Some(late.expires_at),
+                "{run}: the row moved past the expiry"
+            );
 
             store_at(
                 &rig,
@@ -793,7 +799,9 @@ mod acceptance {
             );
             let offers = (
                 ahead.kernel.settle_wait(first, Settlement::Timeout),
-                behind.kernel.settle_wait(first, Settlement::Timeout),
+                quiet(&rig, behind.records(), || {
+                    behind.kernel.settle_wait(first, Settlement::Timeout)
+                }),
             );
             let settled = (
                 Ok(SettleOutcome::Settled),
