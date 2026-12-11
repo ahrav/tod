@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 use rusqlite::hooks::{AuthContext, Authorization};
 use tod_core::port_error::PortErrorKind;
+use tod_core::ports::record_store::RecordKind;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
 
@@ -3121,5 +3122,36 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .expect("delete the record");
     drop(SqliteStore::open(&dir, clock()).expect("the empty store moves"));
     assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 1, 0)));
+    case.remove();
+}
+
+/// A store of layout 1 that holds one record is refused by `open` with its files as they were, for a record of
+/// each kind.
+#[test]
+fn a_store_of_layout_1_with_one_record_of_any_kind_is_refused() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-populated-kinds",
+    );
+    let refused = OpenError::PopulatedOlderLayout { found: 1, least: 2 };
+    for kind in RecordKind::ALL {
+        let dir = case.store(&format!("kind_{}", kind.code()));
+        fs::create_dir(&dir).expect("make the store directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
+        let path = dir.join(FILE_NAME);
+        layout_1(&path, "UTF-8");
+        Connection::open(&path)
+            .and_then(|connection| {
+                connection.execute(
+                    "INSERT INTO record (kind, key, version, body) VALUES (?1, x'01', 1, x'aa')",
+                    [kind.code()],
+                )
+            })
+            .expect("write a record at layout 1");
+        let before = store_and_log(&dir);
+        let opened = SqliteStore::open(&dir, clock());
+        let name = format!("a store that holds one {kind:?}");
+        assert_refusal_keeps_the_files(&dir, &before, opened, &refused, &name);
+    }
     case.remove();
 }

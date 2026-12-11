@@ -284,7 +284,9 @@ impl SqliteStore {
     /// order, and it then refuses a store that the engine marks read-only. Where the store's layout is older than commentlint: allow(JUDGE)
     /// this binary's, one `BEGIN IMMEDIATE` transaction runs the checks again under the write lock, refuses a store commentlint: allow(JUDGE)
     /// below layout 2 that holds a record with one `SELECT EXISTS` over the record table, and then runs the steps commentlint: allow(JUDGE)
-    /// still pending. The `PopulatedOlderLayout` refusal leaves the store file and its log with their bytes. commentlint: allow(JUDGE)
+    /// still pending. The `PopulatedOlderLayout` refusal runs no statement that writes; its close follows the rule commentlint: allow(JUDGE)
+    /// of the next paragraph, under which a close checkpoint folds into the main file the frames a peer commits commentlint: allow(JUDGE)
+    /// after the log reads empty. commentlint: allow(JUDGE)
     /// An error from the migration's `COMMIT` can come after the new layout became durable, and the caller reopens
     /// the store to learn its layout.
     ///
