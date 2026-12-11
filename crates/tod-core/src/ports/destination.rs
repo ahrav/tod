@@ -60,7 +60,8 @@ struct State {
 /// `InMemoryDestination` retains the first write for each `operation.id`, one write for an id across all
 /// destination ids. A `deliver` or `lookup` whose record names another destination than the one that holds the id's
 /// write panics, after `deliver` has recorded the send and consumed every armed shot: such a record breaks the
-/// caller's rule of [`Destination`].
+/// caller's rule of [`Destination`]. A `deliver` whose payload's [`ContentHash`] differs from the record's
+/// `payload_hash` panics at the same point, since it breaks the caller's other rule of [`Destination::deliver`].
 #[derive(Debug, Default)]
 pub struct InMemoryDestination {
     state: Mutex<State>,
@@ -130,6 +131,10 @@ impl Destination for InMemoryDestination {
             .push((operation.destination.clone(), operation.id));
         let lost = std::mem::take(&mut state.lose_next_response);
         let dropped = std::mem::take(&mut state.drop_next_request);
+        assert!(
+            ContentHash::of(payload) == operation.payload_hash,
+            "the payload differs from the bytes the operation's payload_hash names"
+        );
         let held = held(&state.writes, operation).map(|write| write.receipt.clone());
         if dropped {
             return Err(outcome_unknown());

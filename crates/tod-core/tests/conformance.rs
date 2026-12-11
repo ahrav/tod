@@ -107,6 +107,39 @@ mod conformance {
                 };
                 conformance(&destination, to, payloads, &observe, run);
             }
+            let receipt = |n: u8| Receipt::new(&format!("receipt-{n}")).expect("a valid receipt");
+            let held = |destination: &InMemoryDestination, to: &DestinationId| {
+                let writes = destination.writes(to);
+                let held = writes.iter().map(|write| {
+                    let payload = write.payload().to_vec();
+                    (write.operation_id(), payload, write.receipt().clone())
+                });
+                held.collect::<Vec<_>>()
+            };
+            // Receipts number the adapter's writes across destinations: the tracker run lands 1 and 2, the mail
+            // run 3 and 4.
+            for (to, receipts) in [(&tracker, [1, 2]), (&mail, [3, 4])] {
+                let sends = destination.sends(to);
+                assert_eq!(sends.len(), 3, "the suite sends three times to {to:?}");
+                let (first, second) = (sends[0], sends[2]);
+                assert_ne!(
+                    first, second,
+                    "the suite's third send to {to:?} takes a second id"
+                );
+                assert_eq!(
+                    sends,
+                    [first, first, second],
+                    "the suite sends its first id twice and its second once to {to:?}"
+                );
+                assert_eq!(
+                    held(&destination, to),
+                    [
+                        (first, payloads[0].to_vec(), receipt(receipts[0])),
+                        (second, payloads[0].to_vec(), receipt(receipts[1])),
+                    ],
+                    "the suite's two writes to {to:?} hold the first payload and the receipts in landing order"
+                );
+            }
 
             let at = Timestamp::from_millis(9);
             let scope = ScopeId::mint(at, 9).expect("a time inside the id range");
@@ -127,15 +160,6 @@ mod conformance {
                 let mut operation = operation.clone();
                 operation.payload_hash = ContentHash::of(payload);
                 operation
-            };
-            let receipt = |n: u8| Receipt::new(&format!("receipt-{n}")).expect("a valid receipt");
-            let held = |destination: &InMemoryDestination, to: &DestinationId| {
-                let writes = destination.writes(to);
-                let held = writes.iter().map(|write| {
-                    let payload = write.payload().to_vec();
-                    (write.operation_id(), payload, write.receipt().clone())
-                });
-                held.collect::<Vec<_>>()
             };
             let fresh = InMemoryDestination::new();
             let (lost, dropped, both) = (
@@ -322,6 +346,21 @@ mod conformance {
                 fresh.deliver(&reworded(&lost, b"later"), b"later"),
                 Ok(receipt(1)),
                 "the misfiled call consumed the drop, and a retry at the held write's own destination returns its receipt"
+            );
+            let named = operation(4, &tracker, b"named");
+            assert!(
+                stops(&|| drop(fresh.deliver(&named, b"other bytes"))),
+                "deliver stops at a payload other than the bytes the record's payload_hash names"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                tracker_writes,
+                "a payload that differs from its hash writes nothing"
+            );
+            assert_eq!(
+                fresh.deliver(&named, b"named"),
+                Ok(receipt(4)),
+                "the record's own bytes then write"
             );
         }
     }
@@ -1059,6 +1098,7 @@ mod conformance {
                 after_rows.sort_by_key(|row| row.record().key());
                 let rule = "a killed handle scans a later commit of another handle";
                 assert_eq!(worker.scan(RecordKind::Subject), Ok(after_rows), "{rule}");
+                let rule = "a killed handle's refused commit and another handle's commit leave the store clock at its origin";
                 assert_eq!(observer.now(), origin, "{rule}");
                 let moved = Timestamp::from_millis(later.as_millis() + 50);
                 observer.set(moved);
@@ -1348,6 +1388,29 @@ mod conformance {
             let task = TaskId::mint(at, 1).expect(mint);
             let correlation = CorrelationId::mint(at, 1).expect(mint);
             conformance(&router, &unbound, task, correlation);
+
+            let later = Timestamp::from_millis(6);
+            let other_scope = ScopeId::mint(later, 2).expect(mint);
+            let mut second = Event::new(
+                EventId::mint(later, 2).expect(mint),
+                DeliveryId::new(
+                    SourceId::new("conformance-second").expect("a valid source"),
+                    DeliveryKey::new("router-2").expect("a valid key"),
+                ),
+                EventKind::new("conformance").expect("a valid label"),
+                ContentHash::of(b"second router event"),
+                other_scope,
+                CompartmentId::of(other_scope),
+                later,
+            );
+            second.subjects.push(SubjectId::mint(later, 2).expect(mint));
+            assert_ne!(second.id, unbound.id, "the second event takes its own id");
+            assert_ne!(second.delivery_id, unbound.delivery_id);
+            assert_ne!(second.subjects, unbound.subjects);
+            let other_task = TaskId::mint(later, 2).expect(mint);
+            let other_correlation = CorrelationId::mint(later, 2).expect(mint);
+            assert_ne!((other_task, other_correlation), (task, correlation));
+            conformance(&router, &second, other_task, other_correlation);
         }
     }
 
