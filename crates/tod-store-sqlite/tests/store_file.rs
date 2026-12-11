@@ -2107,7 +2107,7 @@ fn kept_empty_log(dir: &Path, before: &[(std::ffi::OsString, Entry)]) {
 
 /// A peer's commit at `FULL` can reach the log after a refusal samples it and before the refused connection commentlint: allow(JUDGE)
 /// closes last. A connection refused before `FULL` is verified therefore closes with its checkpoint off, and the commentlint: allow(JUDGE)
-/// empty log and its index stay beside the file until a connection at `FULL` closes. commentlint: allow(JUDGE)
+/// empty log and its index stay beside the file for the next connection that closes last. commentlint: allow(JUDGE)
 #[test]
 fn a_warm_refusal_before_full_is_verified_keeps_the_empty_log_and_index() {
     use rusqlite::config::DbConfig::{

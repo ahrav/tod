@@ -1944,8 +1944,8 @@ caller's setting only past that mark and beside an absent or empty main log. A r
 check up to and including the `synchronous` statement among them, and a refusal inside a transaction or with an
 active statement, whatever its `ROLLBACK` did, close with the checkpoint off; the second restores the rule that
 "A refusal closes without the checkpoint from the first check" states for that case, which the merged code had
-lost. Such a close leaves the empty log and index that the connection's first read opened beside the file, until
-a connection at `FULL` closes. The attachment check comes before the mark, so the attachment test of the settle
+lost. Such a close leaves the empty log and index that the connection's first read opened beside the file; the
+next connection that closes last checkpoints the log at its own level and removes both. The attachment check comes before the mark, so the attachment test of the settle
 step is gone and an attached log still keeps every frame it holds. `open` and `create` run their own connection,
 which opens at the engine's compiled default of `FULL` (`SQLITE_DEFAULT_SYNCHRONOUS` 2 in the bundled build),
 so their refusals keep the cleanup of a cleanly closed store that `refuses_malformed` asserts.
@@ -1957,6 +1957,27 @@ log and index after the close; it failed before this change. The adopted arm of
 refusals of `from_connection_refuses_schema_repair_mode` now find the store file as it was beside the empty log
 and index, which a refusal by `open` then removes. The unit cases of `admit` read the mark: set on an admitted
 connection, unset on an active statement and on a rolled-back transaction.
+
+### Scratch teardown checks each recorded directory's device and birth time
+
+This entry adds to "The tests' scratch directories are new, and teardown removes what the case made by name" and
+"The scratch helper takes single names and checks each directory before it goes in". Teardown bound only the
+case's own directory to the device and inode that `Scratch::new` found, and entered any directory that stood at
+a recorded name, so a mount or a directory moved in at a store directory's name lost its store file and engine
+files to the unlinks (finding C5 of the record store's delta round). Teardown now enters a recorded directory
+only where it stands on the case directory's device and, where the filesystem reports birth times, was born no
+earlier than the case directory; any other directory at a recorded name fails the case with its path before any
+unlink inside it. That stops a mount of another filesystem and a directory whose reported birth time is earlier
+than the case directory's, moved or bind-mounted to the name. A directory on the same filesystem whose birth time
+equals or follows the case directory's, one born in the same clock tick among them, is still entered, and so is
+every same-device directory where the filesystem reports no birth time for the case directory: `std` offers no
+removal relative to a directory descriptor, and the case records no directory's identity after `create` makes
+it. A wall clock stepped back while a case runs can make teardown refuse a directory the case made, which leaves
+the case's files in place. The unit case `an_older_directory_at_a_recorded_name_stops_teardown_before_any_unlink`
+moves an older directory with a sentinel store file to a recorded store directory's name and to a recorded
+directory that holds one, and finds the teardown refused with the path and the sentinel's bytes standing; it
+failed before this change. The helpers `with_store` of `tests/admission.rs` and `fresh` and `remove` of
+`tests/store_file.rs` belong to the store file unit's cases and keep their recursive removal.
 
 ## Measures
 

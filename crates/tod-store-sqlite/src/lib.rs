@@ -283,8 +283,9 @@ impl SqliteStore {
     /// connection keeps the checkpoint off whatever its logs hold: one refused before that readback, an attachment commentlint: allow(JUDGE)
     /// among them, and one refused inside a transaction or with an active statement, whatever the `ROLLBACK` did. A commentlint: allow(JUDGE)
     /// peer's commit can reach the log after the refusal reads its length, and a close below `FULL` would fold it commentlint: allow(JUDGE)
-    /// without a sync. The empty log and index that such a connection's first read opened stay beside the file until commentlint: allow(JUDGE)
-    /// a connection at `FULL` closes, and an attached database's log keeps every frame it holds. commentlint: allow(JUDGE)
+    /// without a sync. Such a close leaves beside the file the empty log and index that the connection's first read commentlint: allow(JUDGE)
+    /// opened, and the next connection that closes last checkpoints the log at its own level and removes both; an commentlint: allow(JUDGE)
+    /// attached database's log keeps every frame it holds. commentlint: allow(JUDGE)
     ///
     /// `from_connection` is for a connection opened on the file that stands at the path. From the connection's
     /// open to the call's return, the caller keeps the store's directory and its entries as they are. Before the
@@ -342,9 +343,10 @@ impl SqliteStore {
 
     /// An admitted handle takes back `keep`, the close checkpoint setting that the connection had before the commentlint: allow(JUDGE)
     /// call. A refused connection closes with `keep` where the main file's log reads absent or empty as the refusal commentlint: allow(JUDGE)
-    /// returns, and without the checkpoint otherwise: that log holds no frame for the checkpoint to fold, and the commentlint: allow(JUDGE)
-    /// close removes the empty log and index that the connection opened. `with_steps` passes a `keep` that holds the commentlint: allow(JUDGE)
-    /// checkpoint off where `admit` left `full` unset, so only a pager at `FULL` closes with the checkpoint. The commentlint: allow(JUDGE)
+    /// returns, and without the checkpoint otherwise: that log held no frame when the length was read, and the close commentlint: allow(JUDGE)
+    /// removes the empty log and index that the connection opened. `with_steps` passes a `keep` that holds the commentlint: allow(JUDGE)
+    /// checkpoint off where `admit` left `full` unset, so a refused connection closes with the checkpoint only on a commentlint: allow(JUDGE)
+    /// pager at `FULL`, which syncs the frames a peer adds to the log after that read. The commentlint: allow(JUDGE)
     /// attachment check comes before that readback, and the main log's length says nothing of an attached commentlint: allow(JUDGE)
     /// database's log. commentlint: allow(JUDGE)
     fn settle(
