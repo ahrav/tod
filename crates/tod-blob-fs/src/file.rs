@@ -42,7 +42,9 @@ impl FsBlobStore {
     /// `adopt` runs the checks of a compartment's file on a connection the caller opened on commentlint: allow(JUDGE)
     /// `<root>/<compartment, 32 hex>.db`, and installs it as the compartment's connection. `adopt` turns off commentlint: allow(JUDGE)
     /// the connection's checkpoint on close first and restores the caller's setting only on success, so a commentlint: allow(JUDGE)
-    /// refused connection, which `adopt` drops, leaves the log it found as it was. A failed put that leaves the commentlint: allow(JUDGE)
+    /// refused connection, which `adopt` drops, leaves the log it found as it was and copies no frame into the commentlint: allow(JUDGE)
+    /// file; where `adopt` found no log, index or journal before its first read, the close removes an idle commentlint: allow(JUDGE)
+    /// log and index that read made, as `release` states. A failed put that leaves the commentlint: allow(JUDGE)
     /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and commentlint: allow(JUDGE)
     /// the next call on the compartment opens the file through the lazy open. commentlint: allow(JUDGE)
     ///
@@ -173,10 +175,9 @@ impl FsBlobStore {
     }
 
     /// `install` admits the connection, which holds its close checkpoint, and then restores `saved`, or the
-    /// engine's default for the lazy open. A connection of the lazy open that the checks refuse takes the
-    /// default back only where the log reads absent or empty as the refusal returns, so its close, where it
-    /// is the file's last, removes the empty log and index it opened; frames a peer commits between that read
-    /// and the close can be folded into the file. Any other refused connection closes with its log as it was.
+    /// engine's default for the lazy open. A refused connection closes with its close checkpoint held, so the
+    /// close copies no frame into the refused file. Where `admit` found no log, index or journal beside the file
+    /// before its first read (`made`), `release` lets the close remove the log and index that read made.
     fn install(
         &self,
         state: &mut State,
@@ -184,15 +185,10 @@ impl FsBlobStore {
         connection: Connection,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
-        let checked = self.admit(&connection, compartment, saved.is_some());
-        if checked.is_err() && saved.is_none() {
-            let log = fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"));
-            if log.map_or_else(
-                |error| error.kind() == ErrorKind::NotFound,
-                |log| log.len() == 0,
-            ) {
-                drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, false));
-            }
+        let mut made = false;
+        let checked = self.admit(&connection, compartment, saved.is_some(), &mut made);
+        if checked.is_err() && made {
+            release(&connection);
         }
         checked?;
         connection
@@ -213,6 +209,7 @@ impl FsBlobStore {
         connection: &Connection,
         compartment: CompartmentId,
         adopted: bool,
+        made: &mut bool,
     ) -> Result<(), OpenError> {
         if !connection.is_autocommit() || connection.is_busy() {
             return Err(OpenError::InTransaction);
@@ -227,6 +224,7 @@ impl FsBlobStore {
                     .len(),
             )?;
         }
+        *made = !orphaned(&self.path(compartment)).map_err(OpenError::io(METADATA))?;
         set(
             connection,
             "synchronous",
@@ -290,6 +288,16 @@ pub(crate) const fn length(len: u64) -> Result<(), OpenError> {
         return Err(OpenError::Length { found: len });
     }
     Ok(())
+}
+
+/// `release` interrupts a refused connection and gives its close checkpoint back. The interrupt stays set
+/// until a statement starts, and none runs before the close, so the close's checkpoint stops before it copies
+/// a frame's first page: where frames wait in the log, the close fails its checkpoint and keeps the log and
+/// index, and where none wait and the close is the file's last, which the engine learns from a lock on the
+/// file that no other connection holds, the engine removes both. The file's bytes stay as they were.
+pub(crate) fn release(connection: &Connection) {
+    connection.get_interrupt_handle().interrupt();
+    drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, false));
 }
 
 fn check(connection: &Connection, compartment: CompartmentId) -> Result<(), OpenError> {

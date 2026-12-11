@@ -1183,3 +1183,80 @@ fn the_length_check_refuses_a_file_the_engine_can_read_as_empty() {
         assert_eq!(length(len), Err(OpenError::Length { found: len }), "{len}");
     }
 }
+
+#[test]
+fn a_released_close_copies_no_frame_and_removes_only_an_idle_log() {
+    use rusqlite::config::DbConfig;
+
+    use crate::file::{release, sidecar};
+    let dir = fresh("released-close");
+    let path = dir.made_database(dir.join("file.db"));
+    rusqlite::Connection::open(&path)
+        .and_then(|made| {
+            made.execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+            )
+        })
+        .expect("make a file in the write-ahead log mode");
+    let [log, index] = ["-wal", "-shm"].map(|suffix| sidecar(&path, suffix));
+    let held = |connection: &rusqlite::Connection| {
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("hold the close checkpoint");
+        let _: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read the file");
+    };
+    let before = fs::read(&path).expect("read the file");
+    let refused = open_file(&path).expect("open the file");
+    held(&refused);
+    open_file(&path)
+        .and_then(|peer| {
+            peer.execute_batch("INSERT INTO t VALUES (2);")
+                .map_err(OpenError::engine("commit as a peer"))
+        })
+        .expect("a peer commits after the refused connection read the file");
+    let frames = fs::read(&log).expect("read the log");
+    assert!(!frames.is_empty(), "the peer's frames wait in the log");
+    release(&refused);
+    drop(refused);
+    assert!(
+        fs::read(&path).expect("read the file") == before,
+        "the close copies no frame"
+    );
+    assert!(
+        fs::read(&log).expect("read the log") == frames,
+        "the log keeps the frames"
+    );
+    assert!(
+        index.exists(),
+        "the index stays beside a log that holds frames"
+    );
+    let control = open_file(&path).expect("open the file");
+    let _: i64 = control
+        .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+        .expect("read the rows");
+    drop(control);
+    assert!(
+        fs::read(&path).expect("read the file") != before,
+        "the control: a close with its checkpoint copies the frames"
+    );
+    let before = fs::read(&path).expect("read the file");
+    let refused = open_file(&path).expect("open the file");
+    held(&refused);
+    assert!(
+        log.exists() && index.exists(),
+        "the open made a log and an index"
+    );
+    release(&refused);
+    drop(refused);
+    assert!(
+        fs::read(&path).expect("read the file") == before,
+        "the file's bytes stay"
+    );
+    assert!(
+        !log.exists() && !index.exists(),
+        "the last close with no frame waiting removes the log and index"
+    );
+    dir.finish();
+}

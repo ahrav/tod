@@ -1790,13 +1790,27 @@ mod acceptance {
                 assert_eq!(store.put(working, &payload), Ok(hash));
                 let path = file_of(&root, home);
                 let names = engine_files(&path);
+                let listing = || {
+                    let mut names: Vec<_> = fs::read_dir(&root)
+                        .expect("read the root")
+                        .map(|entry| entry.expect("a root entry").file_name())
+                        .collect();
+                    names.sort();
+                    names
+                };
                 for (what, bytes, reason) in fixtures {
                     owner_file(&path, &bytes);
                     let before = snapshot(&names);
+                    let listed = listing();
                     assert_eq!(
                         store.adopt(home, engine_open(&path)),
                         Err(reason.clone()),
                         "{what}: adopt gives the exact reason"
+                    );
+                    assert_eq!(
+                        listing(),
+                        listed,
+                        "{what}: a refused adopt lists what it found"
                     );
                     let refused = store
                         .get(home, &hash)
@@ -1805,6 +1819,11 @@ mod acceptance {
                     assert!(
                         refused.detail().contains(&format!("{reason:?}")),
                         "{what}: {refused}"
+                    );
+                    assert_eq!(
+                        listing(),
+                        listed,
+                        "{what}: a refused get lists what it found"
                     );
                     let case_name = dir
                         .file_name()
@@ -1826,6 +1845,7 @@ mod acceptance {
                         before,
                         "{what}: the file's bytes are unchanged"
                     );
+                    assert_eq!(listing(), listed, "{what}: the root lists what it listed");
                     let more = what.as_bytes();
                     assert_eq!(
                         store.put(working, more),
