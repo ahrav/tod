@@ -70,7 +70,8 @@ pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
         check.premise();
         let kept = after.operation(operation.id).is_some_and(|later| {
             let reset = later.state == Intended && operation.state != Intended;
-            (later.task == operation.task || handed_over(before, after, operation, later))
+            let same_owner = later.task == operation.task && owner_kept(before, after, later.task);
+            (same_owner || handed_over(before, after, operation, later))
                 && !reset
                 && later.destination == operation.destination
                 && later.compartment == operation.compartment
@@ -80,6 +81,14 @@ pub fn i2_a(before: &Snapshot, after: &Snapshot) -> Tally {
         }
     }
     check.tally
+}
+
+fn owner_kept(before: &Snapshot, after: &Snapshot, task: TaskId) -> bool {
+    let fields = |owner: &Task| (owner.serves, owner.compartment);
+    before
+        .task(task)
+        .zip(after.task(task))
+        .is_none_or(|(earlier, later)| fields(earlier) == fields(later))
 }
 
 fn handed_over(before: &Snapshot, after: &Snapshot, from: &Operation, to: &Operation) -> bool {
@@ -783,10 +792,8 @@ mod tests {
         let mut giver_rewritten = second.clone();
         giver_rewritten.edit_task(2, |task| task.serves = Serves::Goal);
         let tally = check_step(&before, &giver_rewritten.snapshot());
-        assert!(
-            tally.is_clean(),
-            "the giver qualifies in the earlier state: {tally:?}"
-        );
+        let kept = Concern::Key(Key::Operation(operation_id(2, TRACKER)));
+        assert_violation(&tally, "i2_a", "I2.a", &kept);
         for (giver, taker) in TASK_STATES.into_iter().flatten().flat_map(|giver| {
             let takers = TASK_STATES.into_iter().flatten();
             takers.map(move |taker| (giver, taker))
@@ -830,9 +837,12 @@ mod tests {
         let mut recompartmented = moved(&first);
         recompartmented.edit_task(3, |task| task.compartment = elsewhere);
         cases.push((first.clone(), recompartmented));
-        let mut giver_goal = first.clone();
+        let tracker = Key::Operation(operation_id(2, TRACKER));
+        let (mut giver_goal, mut giver_finding) = (first.clone(), moved(&first));
         giver_goal.edit_task(2, |task| task.serves = Serves::Goal);
-        cases.push((giver_goal, moved(&first)));
+        giver_goal.remove(&tracker);
+        giver_finding.remove(&tracker);
+        cases.push((giver_goal, giver_finding));
         let mut absent = first.clone();
         absent.remove(&Key::Task(task_id(3)));
         let mut created = moved(&first);
@@ -883,6 +893,25 @@ mod tests {
 
     fn audit_id() -> OperationId {
         operation_id(2, "audit")
+    }
+
+    #[test]
+    fn a_kept_operation_whose_owner_changes_its_finding_or_compartment_fails_i2_a() {
+        let first = history().swap_remove(0);
+        let subject = SubjectId::mint(at(1), 1).expect("a millisecond inside the id range");
+        let mut rewritten = first.clone();
+        rewritten.edit_task(1, |task| task.serves = Serves::Finding(subject));
+        let mut recompartmented = first.clone();
+        recompartmented.edit_task(1, |task| {
+            let scope = ScopeId::mint(at(1), 2).expect("a millisecond inside the id range");
+            task.compartment = CompartmentId::of(scope);
+        });
+        let concern = Concern::Key(Key::Operation(operation_id(1, MAIL)));
+        for later in [rewritten, recompartmented] {
+            let (before, after) = (first.snapshot(), later.snapshot());
+            assert_violation(&i2_a(&before, &after), "i2_a", "I2.a", &concern);
+            assert_only(&check_step(&before, &after), "I2.a");
+        }
     }
 
     #[test]

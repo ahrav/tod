@@ -2468,7 +2468,7 @@ later one's time, since a clock move takes no snapshot of its own.
 | `i3_d` | step | I3.d: a wait enters `TimedOut` only where the later time is at or past its deadline: the deadline the earlier snapshot stores for the `Open` wait, or the wait's own stored deadline where it is first stored as `TimedOut` | each wait `TimedOut` after and `Open` or absent before |
 | `i6_h` | step | I6.h: a task that enters `Cancelled` stores a higher fencing token than the earlier snapshot stores for it; a task first stored as `Cancelled` fails, since only a cancel of a stored task stores `Cancelled` | each such task |
 | `i6_c` | step, with the task and the token of the lease of the verb in flight | I6.c and I6.d as one id, `I6.c, I6.d`: the snapshot before the difference stores the lease's token for the lease's task; I6.h: that task is not `Cancelled`. A token mismatch reports `I6.c, I6.d` alone, and I6.h stands where the token matches | each difference that is not empty and not exempt |
-| `i2_a` | step | I2.a: an operation stored before the step stands after it under the same id with the same task, destination and compartment; an operation `Intended` in both snapshots may pass to another task that serves the same finding, both tasks in the operation's compartment in the earlier snapshot and the receiving one also in the later; a return to `Intended` fails | each operation stored before |
+| `i2_a` | step | I2.a: an operation stored before the step stands after it under the same id with the same task, destination and compartment, its task's `serves` and compartment unchanged where both store the task; an operation `Intended` in both snapshots may pass to another task that serves the same finding, both tasks in the operation's compartment in the earlier snapshot and the receiving one also in the later; a return to `Intended` fails | each operation stored before |
 
 `i6_c` reads no expiry and no time. The caller decides which differences belong to a fenced verb; the function
 judges the one it is given.
@@ -2572,8 +2572,10 @@ compartment. Both tasks qualify in the earlier snapshot, and the receiving task 
 one, so a commit that rewrites the receiving task's finding or compartment beside the transfer fails. A
 goal-serving task's operation id takes the task's id, so a goal-serving operation keeps its task, and from the
 dispatch mark on the task is fixed: a pair in which an operation returns to `Intended` from any other state
-fails I2.a. A task whose `serves` changes under a kept operation stays outside this rule: the oracle derives no
-id, and the kernel test of issue #61 compares the derived id with the stored one (`24-operation-id-limits`). An operation's id at one task, effect kind and destination never changes, and two
+fails I2.a. Where both snapshots store the task that keeps an operation, its `serves` and its compartment are
+equal in both, and a difference fails I2.a as a changed action under a kept id. The check compares those two
+stored fields and derives no id; the kernel test of issue #61 compares the derived id with the stored one
+(`24-operation-id-limits`). An operation's id at one task, effect kind and destination never changes, and two
 kinds at one task and destination are two ids. The operation record stores no effect kind, so the rule keys on
 the stored id, which the kind enters, and holds each id to its task and destination; a new id at a task and
 destination that already hold one may be another kind's, and `end_work`'s I2.c judges a row with two at the end.
