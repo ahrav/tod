@@ -572,14 +572,12 @@ mod mix {
                 .expect("the clock is past the epoch")
                 .as_millis() as u64
         };
-        // A handle whose store holds a clock mark of 0 reads the host's system clock, within ten minutes of the commentlint: allow(JUDGE)
-        // wall time around the read, so a step of the wall clock passes and a fixed or zero clock fails. commentlint: allow(JUDGE)
+        // With a stored clock mark of 0, `records.now()` returns the system time.
         let host_clock = |records: &SqliteStore| {
-            const SLACK: u64 = 600_000;
             let before = wall();
             let now = records.now().expect("the store's clock reads").as_millis();
             assert!(
-                before - SLACK <= now && now <= wall() + SLACK,
+                before <= now && now <= wall(),
                 "the store reads the system clock"
             );
         };
