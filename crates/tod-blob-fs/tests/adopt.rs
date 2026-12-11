@@ -431,4 +431,39 @@ mod adopt {
         assert_eq!(open(&root).get(at, &hash), Ok(Some(b"kept".to_vec())));
         dir.finish();
     }
+
+    fn cap_assignment(action: &AuthAction<'_>) -> bool {
+        matches!(
+            action,
+            AuthAction::Pragma {
+                pragma_name: "max_page_count",
+                pragma_value: Some(_)
+            }
+        )
+    }
+
+    /// An authorizer that ignores the assignment of `max_page_count` makes the statement answer no row, so
+    /// `adopt` refuses the connection at the page cap's step as `Unsupported` and installs it for no put; the
+    /// handle stays usable and its lazy open reads the stored payload.
+    #[test]
+    fn a_page_cap_the_engine_skips_is_refused() {
+        let at = compartment(9);
+        let (dir, root) = stored("a_page_cap_the_engine_skips", at, b"warm");
+        let store = open(&root);
+        let (connection, armed) = armed_connection(&file_of(&root, at), cap_assignment);
+        armed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            store.adopt(at, connection),
+            Err(OpenError::Unsupported {
+                check: "bound the file's pages"
+            })
+        );
+        assert_eq!(store.fault(), None, "a refused adopt quarantines nothing");
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"warm")),
+            Ok(Some(b"warm".to_vec()))
+        );
+        drop(store);
+        dir.finish();
+    }
 }

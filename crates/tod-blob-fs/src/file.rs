@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::types::{FromSql, ValueRef};
-use rusqlite::{Connection, FileControl, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    Connection, FileControl, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use tod_core::records::CompartmentId;
 
 use crate::root::OWNER_FILE;
@@ -36,7 +38,7 @@ const GUARD: &str = "turn off the checkpoint on close";
 const METADATA: &str = "read a compartment file's metadata";
 const ORPHANS: &str = "refuse engine files beside no file";
 const WRITES: &str = "check that the files write";
-pub(crate) const CAP: &str = "bound the file's pages";
+const CAP: &str = "bound the file's pages";
 const CHUNK: &str = "clear the chunk size";
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -52,9 +54,9 @@ impl FsBlobStore {
     ///
     /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint commentlint: allow(JUDGE)
     /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, commentlint: allow(JUDGE)
-    /// clears the main file's chunk size, and each put sets `max_page_count` inside its write transaction to commentlint: allow(JUDGE)
-    /// the page cap, or to the connection's own limit where that is lower, so a put past the cap fails as a commentlint: allow(JUDGE)
-    /// full file, as the crate's error section states. commentlint: allow(JUDGE)
+    /// clears the main file's chunk size, and sets `max_page_count` to the page cap, or keeps the connection's commentlint: allow(JUDGE)
+    /// own limit where that is lower, and reads the engine's answer, so a put past the cap fails as a full commentlint: allow(JUDGE)
+    /// file, as the crate's error section states. commentlint: allow(JUDGE)
     /// The caller opens the connection on a private cache and the engine's default file system, finalizes commentlint: allow(JUDGE)
     /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes, commentlint: allow(JUDGE)
     /// the file's length, the engine files and their link counts before the engine opens the file. A commentlint: allow(JUDGE)
@@ -102,7 +104,8 @@ impl FsBlobStore {
     /// whose read-back value differs from the value set, a read-only or `query_only` connection, an commentlint: allow(JUDGE)
     /// attached database, a locking mode other than normal, an object in the `temp` schema, and a check commentlint: allow(JUDGE)
     /// transaction that does not start or does not end; then the file checks, `ApplicationId` through commentlint: allow(JUDGE)
-    /// `Meta`. The file-name read loads no commentlint: allow(JUDGE)
+    /// `Meta`; then a page cap the engine answers below the cap set or with no row, as an authorizer that commentlint: allow(JUDGE)
+    /// ignores the assignment of `max_page_count` makes it answer. The file-name read loads no commentlint: allow(JUDGE)
     /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on commentlint: allow(JUDGE)
     /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise. commentlint: allow(JUDGE)
     pub fn adopt(
@@ -199,7 +202,7 @@ impl FsBlobStore {
         if checked.is_err() && made {
             release(&connection);
         }
-        let pages = checked?;
+        checked?;
         connection
             .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved.unwrap_or(false))
             .map_err(OpenError::engine(GUARD))?;
@@ -208,7 +211,6 @@ impl FsBlobStore {
             Compartment {
                 connection,
                 synced: false,
-                pages,
             },
         );
         Ok(())
@@ -220,7 +222,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         adopted: bool,
         made: &mut bool,
-    ) -> Result<i64, OpenError> {
+    ) -> Result<(), OpenError> {
         if !connection.is_autocommit() || connection.is_busy() {
             return Err(OpenError::InTransaction);
         }
@@ -285,25 +287,31 @@ impl FsBlobStore {
             .map_err(OpenError::engine(CHUNK))?;
         let page: i64 = scalar(connection, "PRAGMA main.page_size", CAP)?;
         let own: i64 = scalar(connection, "PRAGMA main.max_page_count", CAP)?;
-        Ok(self.bound.pages(page).min(own))
+        let cap = self.bound.pages(page).min(own);
+        let set: Option<i64> = connection
+            .query_row(&format!("PRAGMA main.max_page_count = {cap}"), [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(OpenError::engine(CAP))?;
+        if set.is_none_or(|set| set < cap) {
+            return Err(OpenError::unsupported(CAP));
+        }
+        Ok(())
     }
 }
 
-/// `Bound` pairs the longest compartment's file the checks pass with the slack the page cap leaves under it.
-/// A handle carries `BOUND`; a unit test gives a handle a smaller pair.
+/// `Bound` holds the longest compartment's file the checks pass. A handle carries `BOUND`; a unit test gives
+/// a handle a smaller bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Bound {
     /// The longest file the checks pass.
     pub(crate) longest: u64,
-    /// The most a checkpoint adds past the last page: the engine rounds the file up to a whole chunk of the
-    /// connection's chunk size, which is a C `int` and so lies below 2^31 bytes.
-    pub(crate) slack: u64,
 }
 
-/// 2^32 - 1 pages of 512 bytes, the smallest page the engine takes, and a chunk's 2^31 bytes.
+/// 2^32 - 1 pages of 512 bytes, the smallest page the engine takes.
 pub(crate) const BOUND: Bound = Bound {
     longest: 512 * 0xFFFF_FFFF,
-    slack: 1 << 31,
 };
 
 impl Bound {
@@ -321,11 +329,10 @@ impl Bound {
         Ok(())
     }
 
-    /// The page cap, the bound less the slack in pages of `page` bytes, keeps a checkpointed file at or under
-    /// `longest` for every chunk size up to `slack` bytes.
+    /// The page cap is the bound in whole pages of `page` bytes. A store connection rounds the file to no
+    /// chunk, so a file of at most that many pages is at most `longest` bytes long.
     pub(crate) fn pages(self, page: i64) -> i64 {
-        let room = self.longest.saturating_sub(self.slack);
-        i64::try_from(room).unwrap_or(i64::MAX) / page.max(512)
+        i64::try_from(self.longest).unwrap_or(i64::MAX) / page.max(512)
     }
 }
 

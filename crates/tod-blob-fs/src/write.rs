@@ -5,7 +5,7 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{Failure, Fault, settle, write_failure};
-use crate::file::{CAP, sidecar};
+use crate::file::sidecar;
 use crate::root::sync_dir;
 use crate::{Durability, FsBlobStore, State};
 
@@ -82,9 +82,6 @@ impl FsBlobStore {
         if connection.is_autocommit() {
             return Err(Fault::other(BEGIN).quarantine(PortErrorKind::Unavailable));
         }
-        connection
-            .execute_batch(&format!("PRAGMA main.max_page_count = {}", entry.pages))
-            .map_err(|error| write_failure(CAP, &error, false))?;
         guard
             .execute(UPSERT, params![key, bytes])
             .map_err(|error| write_failure("write the payload", &error, false))?;

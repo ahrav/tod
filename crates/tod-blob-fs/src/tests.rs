@@ -1454,10 +1454,10 @@ fn the_repair_of_a_mode_sets_0600_by_path_and_checks_the_file() {
     dir.finish();
 }
 
-/// Each put of a handle sets the engine's page limit at the length bound less the slack, in pages, and an
-/// adopted connection keeps a lower limit of its own. Under a lowered limit a put that would grow the file
-/// past it fails as a full file ahead of its commit, and a new handle opens the compartment and reads the
-/// earlier payloads.
+/// The lazy open and `adopt` set the engine's page limit at the length bound in pages, and an adopted
+/// connection keeps a lower limit of its own. Under a lowered limit a put that would grow the file past it
+/// fails as a full file ahead of its commit, and a new handle opens the compartment and reads the earlier
+/// payloads.
 #[test]
 fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
     use crate::ErrorClass;
@@ -1465,8 +1465,8 @@ fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
     let bound = BOUND.pages(1024);
     assert_eq!(
         bound,
-        (1 << 31) - (1 << 21) - 1,
-        "the length bound less the slack of 2^31 bytes, at 1,024-byte pages"
+        (1 << 31) - 1,
+        "the length bound in whole pages of 1,024 bytes"
     );
     let limit = |connection: &rusqlite::Connection| -> i64 {
         connection
@@ -1495,7 +1495,7 @@ fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
     assert_eq!(
         pragma(&store, home, "max_page_count"),
         bound,
-        "a put through an adopted connection lowers it"
+        "adopt lowers it"
     );
     drop(store);
     let store = open(&root);
@@ -1540,14 +1540,13 @@ fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
     dir.finish();
 }
 
-/// A small pair of the length bound and its slack, so that a case fills a compartment to the page cap: 256
-/// KiB less 512 bytes, the shape of the production bound, and a slack of 64 KiB.
+/// A small length bound, so that a case fills a compartment to the page cap: 256 KiB less 512 bytes, the shape
+/// of the production bound.
 const SMALL: crate::file::Bound = crate::file::Bound {
     longest: (256 << 10) - 512,
-    slack: 64 << 10,
 };
 
-/// `bounded` opens the store at `root` with the small pair.
+/// `bounded` opens the store at `root` with the small bound.
 fn bounded(root: &Path) -> FsBlobStore {
     let mut store = open(root);
     store.bound = SMALL;
@@ -1562,7 +1561,7 @@ fn numbered(n: usize, len: usize) -> Vec<u8> {
 }
 
 /// `filled` adopts a connection on the compartment's file at `path` whose chunk size is `chunk`, under the
-/// small pair, and puts payloads of 4,000 bytes until a put is refused at the page cap with the port's error
+/// small bound, and puts payloads of 4,000 bytes until a put is refused at the page cap with the port's error
 /// for a full store; it adds each acknowledged payload to `acknowledged`. The adopted connection then
 /// checkpoints and the handle is dropped; `filled` finds the file's length equal to its page count times its
 /// page size, since the store clears the chunk size, and at or under the bound.
@@ -1633,7 +1632,7 @@ fn acknowledged_home() -> CompartmentId {
 }
 
 /// `reads_all` opens the compartment through a new handle's lazy open and through a second handle's `adopt`,
-/// under the small pair, and each reads every acknowledged payload byte for byte.
+/// under the small bound, and each reads every acknowledged payload byte for byte.
 fn reads_all(root: &Path, path: &Path, acknowledged: &[Vec<u8>]) {
     let home = acknowledged_home();
     let lazy = bounded(root);
@@ -1652,10 +1651,10 @@ fn reads_all(root: &Path, path: &Path, acknowledged: &[Vec<u8>]) {
     }
 }
 
-/// An adopted connection whose chunk size is the slack puts payloads until a put is refused at the page cap,
+/// An adopted connection with a chunk size of 64 KiB puts payloads until a put is refused at the page cap,
 /// checkpoints, and is dropped; a new handle then opens the compartment lazily, and a second one adopts it,
-/// and each reads every acknowledged payload byte for byte. The cap leaves the slack under the bound, so the
-/// file the chunk rounds up stays at or under it.
+/// and each reads every acknowledged payload byte for byte. The store clears the chunk size, so the file at
+/// the cap is its pages alone and stays at or under the bound.
 #[test]
 fn a_file_filled_to_the_cap_through_a_chunked_connection_reopens() {
     let home = acknowledged_home();
@@ -1669,16 +1668,14 @@ fn a_file_filled_to_the_cap_through_a_chunked_connection_reopens() {
     let path = made.path(home);
     drop(made);
     let mut acknowledged = vec![first];
-    filled(&root, &path, SMALL.slack, &mut acknowledged);
+    filled(&root, &path, 64 << 10, &mut acknowledged);
     reads_all(&root, &path, &acknowledged);
     dir.finish();
 }
 
-/// The engine raises its page limit to the file's length in pages at each read that finds the log empty, so
-/// each put sets the cap again inside its write transaction. Connections whose chunk sizes differ then fill
-/// the compartment in turn, each past the length the one before rounded the file to, and the file stays at
-/// or under the bound: a limit set once at the open lets each connection fill the rounded tail and round it
-/// up again by its own chunk.
+/// Connections whose chunk sizes differ fill the compartment in turn to the page cap, each on a new handle.
+/// The store clears each connection's chunk size, so no checkpoint leaves a rounded tail for the next
+/// connection to fill or to round up again, and the file stays at or under the bound.
 #[test]
 fn chunked_connections_in_turn_keep_the_file_under_the_bound() {
     let home = acknowledged_home();
@@ -1692,8 +1689,7 @@ fn chunked_connections_in_turn_keep_the_file_under_the_bound() {
     let path = made.path(home);
     drop(made);
     let mut acknowledged = vec![first];
-    // A chunk of 40 KiB rounds the file at the cap up by 9 pages, which the next connection can fill.
-    for chunk in [40 << 10, SMALL.slack] {
+    for chunk in [40 << 10, 64 << 10] {
         filled(&root, &path, chunk, &mut acknowledged);
     }
     reads_all(&root, &path, &acknowledged);
@@ -1762,7 +1758,7 @@ fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound
 /// A put that would carry the file past the page cap gets the port's error for a full store, `Unavailable` of
 /// class full, and leaves the compartment's file and its log byte for byte as they were. The full error
 /// quarantines the handle, as the crate's error section states, so the handle refuses the next put; a new
-/// handle takes the next smaller put, which fits under the cap, and the file keeps the slack free.
+/// handle takes the next smaller put, which fits under the cap, and the file stays at or under the bound.
 #[test]
 fn a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits() {
     use crate::ErrorClass;
@@ -1831,8 +1827,8 @@ fn a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits() {
     let used = pragma(&next, home, "page_count") * pragma(&next, home, "page_size");
     let used = u64::try_from(used).expect("a page count is positive");
     assert!(
-        used + SMALL.slack <= SMALL.longest,
-        "the file leaves the slack under the bound: {used} bytes"
+        used <= SMALL.longest,
+        "the file stays at or under the bound: {used} bytes"
     );
     assert_eq!(
         next.get(home, &ContentHash::of(&smaller)),

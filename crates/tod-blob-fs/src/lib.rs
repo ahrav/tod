@@ -63,13 +63,12 @@
 //! refuse by its metadata, before any engine call, a compartment's file longer than 2^41 - 512 bytes, just commentlint: allow(JUDGE)
 //! under 2 TiB, as `Length`: the engine counts a file's pages in 32 bits, so at its smallest page of 512 commentlint: allow(JUDGE)
 //! bytes such a file can count 0 pages, and the engine deletes the log beside a file it reads as empty. commentlint: allow(JUDGE)
-//! Puts through the store's own connections keep the file at or under the same bound: the lazy open and commentlint: allow(JUDGE)
+//! Puts through the store's own connections keep the file at or under the same bound. The lazy open and commentlint: allow(JUDGE)
 //! `adopt` clear the main file's chunk size on each connection they install, so a checkpoint of the store's commentlint: allow(JUDGE)
-//! rounds the file to no chunk. commentlint: allow(JUDGE)
-//! Each put sets the engine's `max_page_count` inside its write transaction to the page cap, the bound commentlint: allow(JUDGE)
-//! less 2^31 bytes in pages of the file's page size, 2^31 - 2^21 - 1 at the store's 1,024-byte pages, and commentlint: allow(JUDGE)
-//! an adopted connection keeps a lower limit of its own; the engine raises its limit to the file's length commentlint: allow(JUDGE)
-//! in pages at each read that finds the log empty, so a limit set once would lapse. A put that would grow commentlint: allow(JUDGE)
+//! rounds the file to no chunk and the file's length is its page count times its page size. They then set commentlint: allow(JUDGE)
+//! the engine's `max_page_count` to the page cap, the bound in whole pages of the file's page size, commentlint: allow(JUDGE)
+//! 2^31 - 1 at the store's 1,024-byte pages, or to an adopted connection's own limit where that is lower, commentlint: allow(JUDGE)
+//! and read the engine's answer; an answer under the cap, or none, is `Unsupported`. A put that would grow commentlint: allow(JUDGE)
 //! the file past the cap fails at the step "write the payload", ahead of its commit, with the engine's commentlint: allow(JUDGE)
 //! full error: `Unavailable` of class full, which quarantines the handle. commentlint: allow(JUDGE)
 //! `Unavailable` names a busy probe or `BEGIN`, a failed engine or filesystem step, and every put of a commentlint: allow(JUDGE)
@@ -174,10 +173,6 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log, commentlint: allow(JUDGE)
     /// since it opened the compartment. commentlint: allow(JUDGE)
     synced: bool,
-    /// `pages` is the page cap each put sets inside its write transaction: the bound less the slack in pages
-    /// of the file's page size, or an adopted connection's lower limit. The engine raises its limit to the
-    /// file's length in pages at each read that finds the log empty, so a limit set once lapses.
-    pages: i64,
 }
 
 impl std::fmt::Debug for FsBlobStore {
