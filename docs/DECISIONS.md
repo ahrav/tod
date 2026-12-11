@@ -2349,3 +2349,72 @@ error a verb returns; the store's fence is the rule.
 Both factorings keep behavior: every existing test of the core and the record store's conformance suite pass
 unchanged. The findings policy accepts these two factorings ahead of the proofs; any other change of production
 code for a proof's sake is a request to the campaign's lead.
+
+### One table scopes the prover's bare command to the core
+
+The root manifest holds `[workspace.metadata.kani.flags]` with the one key `package = ["tod-core"]`. The pinned
+Kani reads that table of the manifest where a run starts and turns it into its package flag, and cargo ignores
+it, so each judge's command `cargo kani --harness <name>` at the workspace's root builds the core and its
+dependencies alone under the prover's toolchain. Without the table each call would build every member, and a
+member that fails there would fail all three harnesses. The text `kani` stands in the root manifest on that
+header line alone and in the core's manifest in its lint entry alone, since a further key can turn a failing run
+green.
+
+The compile probe decided the table over the fallback of no table. On the aarch64 worker, with Kani 0.68.0 and
+CBMC 6.11.0, a probe harness of three lines that calls `FencingToken::new` and `successor` ran twice. With the
+table, cargo's `Compiling` lines named the core and its dependencies alone (`serde`, `postcard`, `blake3` and
+their build and macro crates), the run ended with `VERIFICATION:- SUCCESSFUL` and
+`Complete - 1 successfully verified harnesses, 0 failures, 1 total.`, status 0, in 11.5 s of wall time. Without
+the table, the run also built `tod`, `tod-kernel` and `tod-sim`, each compiled under the prover's toolchain, and
+ended with the same two lines and status 0 in 4.3 s. The core with `serde` and `postcard` compiles under the
+prover's toolchain unchanged, so no line was reworded for the prover's build. The probe's harness was never
+committed.
+
+### The harness file holds three harnesses around the rows' fixed blocks
+
+All three harnesses stand in `crates/tod-core/src/proofs.rs`, declared by the two lines `#[cfg(kani)]` and
+`mod proofs;` at the end of the core's root module, so the ordinary build never compiles the file and
+`cfg(kani)` stands in source on that one declaration. The core's manifest holds the one lint entry
+`unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }`, so clippy accepts the `cfg`. No `kani` crate
+is declared and no production crate gains a dependency.
+
+- `kani_i3_wait_settles_once` holds the block of row `i3-wait-settles-once` and its 7 covers. It calls
+  `machines::wait` once with both states symbolic, so the rule holds for every pair of states, self-pairs
+  included; a refused move returns no new state, so the rule holds for every sequence of calls.
+- `kani_i2_operation_identity`, under `#[kani::unwind(75)]`, holds the blocks of rows `i2-operation-identity` and
+  `i2-operation-state`, 6 covers after the first and 2 after the second. The identity part compares two calls of
+  `OperationId::encode` against the harness's own statement of one action and never calls the hash.
+- `kani_i6_fencing` holds the block of row `i6-fencing` and its 6 covers: the successor of every 64-bit token,
+  and `FencingToken::passes` on every pair of tokens, present or absent, and on the old token presented after one
+  grant.
+
+Each harness maps a symbolic byte to a state itself and states its own predicates, so the prover adds no derive
+and no predicate to production code and the oracle stays apart from the code. A harness calls pure functions of
+the core and no port and no kernel verb. The file holds two `kani::assume` calls, both on the text lengths of the
+identity part, no stub and no should-panic attribute. The proof attribute stands on its own line, and no other
+function or module name holds one of the three harness names, since the prover's filter matches by substring.
+
+### The artifact map and the Kani subject list
+
+`verification/artifact-maps.json` is the campaign's default map with the statement ledger moved from `maps` to
+`records`, so `reach.py` selects no file for being the source of a quote the ledger cites at a fixed commit, this
+decision file among them. It adds three entries: `verification/conformance/*.json` under the kind of model
+links, a record entry for the digest record `verification/digests.json`, and a tool entry, `formal runner`, for
+`crates/xtask/**` and `.cargo/config.toml`. The map lands whole here, so no later ticket of the enrollment renames
+a kind.
+
+`verification/kani/subjects.json` names the harness file and, by harness, the files it proves from the
+repository's root: the state machines', the operation id's, the value types', and the files of the state enums,
+the ids and the references whose items the harnesses build. The list and the harness file's comments cite by
+path only those subjects and name every other file in words, so `reach.py` selects the subjects and no call
+site. A later change to a subject owes a rerun of the harnesses that prove it, at a head that holds both
+changes.
+
+### Tool pins and what a worker needs
+
+The Kani rows are pinned to Kani 0.68.0 with CBMC 6.11.0, the Kani toolchain `nightly-2026-08-21` and the
+workspace's Rust 1.100.1; the enrollment's other lanes pin Quint 0.35.0, Apalache 0.63.0 and the Quint Rust
+evaluator v0.8.0. The `tools` lines of `verification/project.yaml` hold the pins, and the sheets and the project
+file's trusted base name them too, so a changed pin is a change of contract files. A worker that runs the lanes
+holds these tools, the workspace's Rust and a C compiler, and no lane downloads a tool. The lanes run on a
+worker, outside the repository's hosted checks, and their lines stand in each pull request.
