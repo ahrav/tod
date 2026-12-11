@@ -3103,6 +3103,44 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         "the first read of the record table stands inside the migration's transaction: {actions:?}"
     );
 
+    Connection::open(&path)
+        .expect("open the populated store")
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .expect("empty the log");
+    let bytes = fs::read(&path).expect("read the checkpointed store");
+    let mut connection = Connection::open(&path).expect("open for adoption");
+    let committed = Arc::new(Mutex::new(None));
+    let saved = Arc::clone(&committed);
+    let wal = dir.join(format!("{FILE_NAME}-wal"));
+    let peer_path = path.clone();
+    connection
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_CLOSE,
+            Some(move |_: rusqlite::trace::TraceEvent<'_>| {
+                assert!(fs::read(&wal).expect("read the empty log").is_empty());
+                let peer = Connection::open(&peer_path).expect("open a peer at close");
+                peer.execute_batch("UPDATE record SET version = version + 1")
+                    .expect("commit at close");
+                drop(peer);
+                *saved.lock().unwrap() = Some(fs::read(&wal).expect("read the peer's log"));
+            }),
+        )
+        .expect("install the close hook");
+    let adopted = SqliteStore::from_connection(connection, clock());
+    let frames = committed
+        .lock()
+        .unwrap()
+        .take()
+        .expect("peer committed at close");
+    assert_eq!(commit_frames(&frames), 1);
+    assert_refusal_keeps_the_files(
+        &dir,
+        &(bytes, frames),
+        adopted,
+        &refused,
+        "peer commit during close",
+    );
+
     Connection::open(newer.join(FILE_NAME))
         .and_then(|connection| {
             connection.execute_batch(

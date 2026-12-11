@@ -3303,6 +3303,36 @@ fn a_duplicate_arrival_stores_no_event_and_puts_no_blob() {
 }
 
 #[test]
+fn a_failed_second_delivery_lookup_leaves_the_chunk_unstored() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let source = &rig.source;
+    let cursor = || {
+        rig.observer()
+            .get(&Key::SourceCursor(source.clone()))
+            .unwrap()
+    };
+    let before = cursor();
+    for key in ["first", "second"] {
+        rig.ports.intake().push(source, arrival(key));
+    }
+    let faults = store.clone();
+    store.after_read(move || faults.fail_next_read(PortErrorKind::Unavailable));
+
+    assert_eq!(rig.kernel.intake(source, 2), Err(KernelError::Unavailable));
+    assert_eq!((store.ran().after_read, store.ran().read_faults), (1, 1));
+    assert_eq!(cursor(), before);
+    assert_eq!(rig.ports.intake().acked(source), Position::START);
+    assert!(rig.observer().scan(RecordKind::Event).unwrap().is_empty());
+    let blobs = rig.ports.ports().blob_store;
+    for bytes in [&b"first"[..], b"second"] {
+        assert_eq!(
+            blobs.get(CompartmentId::of(rig.scope), &ContentHash::of(bytes)),
+            Ok(None)
+        );
+    }
+}
+
+#[test]
 fn a_failed_indexed_read_ends_each_verb_with_unavailable() {
     type Call = fn(&Rig, &Lease) -> Result<(), KernelError>;
     let cases: [(&str, Call); 5] = [
@@ -3376,6 +3406,53 @@ fn completion(rig: &Rig, key: &str, shared: CorrelationId, bound: Option<TaskId>
     (event.correlation_id, event.task) = (Some(shared), bound);
     rig.put(Record::Event(event));
     id
+}
+
+#[test]
+fn registration_selects_the_first_event_of_an_inter_page_peer_commit() {
+    for by_step in [false, true] {
+        let (rig, store) = Rig::over(Hooked::over);
+        let lease = rig.leased_task("goal");
+        let other = rig.leased_task("other");
+        let shared = rig.correlation();
+        let early = EventId::mint(rig.at(), rig.draw()).unwrap();
+        let first = completion(&rig, "theirs", shared, Some(other.task));
+        for n in 1..PageLimit::MAX.get() {
+            completion(&rig, &format!("theirs-{n}"), shared, Some(other.task));
+        }
+        let template = rig.event(first);
+        let late = EventId::mint(rig.at(), rig.draw()).unwrap();
+        let mut insert = Transaction::new();
+        for (id, key) in [(early, "early"), (late, "late")] {
+            let delivery_id = DeliveryId::new(rig.source.clone(), DeliveryKey::new(key).unwrap());
+            let event = Event {
+                id,
+                task: None,
+                delivery_id,
+                ..template.clone()
+            };
+            insert = insert.put(Record::Event(event), Expect::Absent);
+        }
+        let peer = rig.worker_store();
+        store.after_read(move || peer.commit(insert).unwrap());
+        let request = wait_on(shared, START + 50);
+        if by_step {
+            let step = Step::new(vec![], vec![request], vec![], StepEnd::Continue);
+            rig.kernel.commit_step(&lease, step).unwrap();
+        } else {
+            assert_eq!(
+                rig.kernel.register_wait(&lease, request),
+                Ok(WaitState::Completed)
+            );
+        }
+        assert_eq!(store.ran().after_read, 1);
+        assert_eq!(rig.wait(shared).state, WaitState::Completed);
+        assert_eq!(
+            (rig.event_status(early), rig.event_status(late)),
+            (EventStatus::Handled, EventStatus::Pending),
+            "by step: {by_step}"
+        );
+    }
 }
 
 #[test]

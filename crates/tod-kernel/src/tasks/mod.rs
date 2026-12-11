@@ -195,30 +195,45 @@ impl Kernel {
     /// to the wait's task, found within `reach` of that id's pending events. `wait` is stored or planned.
     /// A store that answers an event id at or before the id read before it, inside a page or on the next
     /// page, breaks its paging contract, and the read ends with `Unavailable`.
+    ///
+    /// Until a wait registers, correlated events keep their binding and stay pending: binding an unbound
+    /// completion or handling a pending one requires its wait. A walk with no match therefore witnesses
+    /// absence at its first read. Finding the same event and version on a second walk establishes that it
+    /// existed at that walk's first read. Any earlier match present then would have persisted until its
+    /// page. A competing registration conflicts with the new wait's `Absent` put.
     pub(crate) fn completion_of(
         &self,
         wait: &Wait,
         reach: Reach,
     ) -> Result<Option<(Event, u64)>, KernelError> {
         let store = &self.ports.record_store;
-        let mut after = None;
-        loop {
-            let page = store
-                .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
-                .map_err(unavailable)?;
-            let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
-            for row in page {
-                let (event, version) = unpack::<Event>(row)?;
-                advances(after.as_ref(), &event.id)?;
-                if event.task.is_none_or(|bound| bound == wait.task) {
-                    return Ok(Some((event, version)));
+        let mut candidate = None;
+        self.attempt(|| {
+            let mut after = None;
+            loop {
+                let first_page = after.is_none();
+                let page = store
+                    .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
+                    .map_err(unavailable)?;
+                let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
+                for row in page {
+                    let (event, version) = unpack::<Event>(row)?;
+                    advances(after.as_ref(), &event.id)?;
+                    if event.task.is_none_or(|bound| bound == wait.task) {
+                        let witness = Some((event.id, version));
+                        if first_page || candidate == witness {
+                            return Ok(Plan::Done(Some((event, version))));
+                        }
+                        candidate = witness;
+                        return Ok(Plan::Retry);
+                    }
+                    after = Some(event.id);
                 }
-                after = Some(event.id);
+                if last {
+                    return Ok(Plan::Done(None));
+                }
             }
-            if last {
-                return Ok(None);
-            }
-        }
+        })
     }
 
     /// The first `Open` wait of `task` in key order, with its store version.
