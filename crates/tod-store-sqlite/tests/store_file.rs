@@ -1975,8 +1975,11 @@ fn from_connection_refuses_a_symbolic_link_at_the_name_and_keeps_the_log() {
 fn from_connection_refuses_schema_repair_mode() {
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA;
 
-    let parent = fresh("repair-mode");
-    let dir = parent.join("store");
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-repair-mode",
+    );
+    let dir = case.store("store");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
     Connection::open(&path)
@@ -2031,7 +2034,7 @@ fn from_connection_refuses_schema_repair_mode() {
         OpenError::Damaged { code: 11 }
     );
     assert_held_empty_log(&dir, &bytes, "the warm refusal before FULL is verified");
-    remove(&parent);
+    case.remove();
 }
 
 #[test]
@@ -2083,10 +2086,14 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
 /// After `open` fails, only the main file remains.
 #[test]
 fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log() {
-    let parent = fresh("unverified-full");
-    let base = base_store(&parent);
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-unverified-full",
+    );
+    case.store("base");
+    let base = base_store(case.path());
     let bytes = &base[..1000];
-    let dir = parent.join("store");
+    let dir = case.store("store");
     owner_store(&dir, bytes);
     for adopt in [true, false] {
         assert_eq!(
@@ -2100,7 +2107,7 @@ fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_
             assert_eq!(listing(&dir), store_alone(bytes), "opened");
         }
     }
-    remove(&parent);
+    case.remove();
 }
 
 fn assert_held_empty_log(dir: &Path, bytes: &[u8], case: &str) {

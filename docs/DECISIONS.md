@@ -2025,8 +2025,14 @@ it. A wall clock stepped back while a case runs can make teardown refuse a direc
 the case's files in place. The unit case `an_older_directory_at_a_recorded_name_stops_teardown_before_any_unlink`
 moves an older directory with a sentinel store file to a recorded store directory's name and to a recorded
 directory that holds one, and finds the teardown refused with the path and the sentinel's bytes standing; it
-failed before this change. The helpers `with_store` of `tests/admission.rs` and `fresh` and `remove` of
-`tests/store_file.rs` belong to the store file unit's cases and keep their recursive removal.
+failed before this change. The attached-log case `an_attachment_refusal_keeps_the_attached_log_beside_an_empty_main_log`
+of `tests/admission.rs`, and `from_connection_refuses_schema_repair_mode` and
+`a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log` of `tests/store_file.rs`,
+which the fix of the delta round's C1 changed, make their directories through `Scratch` (finding C21 of the
+second delta round, by the lead's ruling): the attached database stands at the store file's name in a second
+recorded store directory, so teardown unlinks it, its log and its index by name. The other cases of those two
+files are the store file unit's and keep the helpers `with_store`, `fresh` and `remove` and their recursive
+removal; bringing them to this rule is an open item of the campaign's follow-ups.
 
 ## Measures
 
