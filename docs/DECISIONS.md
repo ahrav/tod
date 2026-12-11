@@ -2309,3 +2309,71 @@ new entry loosen a budget. A budget only tightens: a change may raise a higher-i
 lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
 each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
 measurement above a budget goes to the campaign's lead.
+
+## Formal evidence
+
+### The kernel's model is one Quint file
+
+`quint/tod_kernel.qnt` models the kernel's verbs on one task, one wait and one operation across two workers, a
+kill and a takeover (decision 6 of the first formal enrollment's specification, issue 75). `module tod_kernel`
+holds the fixed lines of the ledger rows `model-i2`, `model-i3` and `model-i6`, the written definitions and the
+witness predicates; `module main` holds `import tod_kernel.*` and the directed runs alone. One file gives the
+exhaustive check under TLC and, unchanged, traces that name the action and the picks of every step, which the
+model-to-code link of a later ticket reads; Quint's type checker and test runner judge the file before the
+checker starts. The fallback, weighed and set aside: a TLA+ module under the same TLC with an action variable
+kept by hand, which loses the type checker and the named picks.
+
+The model's header cites three core files by path from the repository's root (`crates/tod-core/src/machines.rs`,
+`crates/tod-core/src/records/operation.rs` and `crates/tod-core/src/records/values.rs`) and names everything
+else in words, since the selection program reads each tracked path in an artifact's text as a file the artifact
+names. The statements were written by the enrollment panel of the specification; the model around them was
+written by this ticket's implementer, who wrote no statement.
+
+### The model keeps the verbs' commit boundaries, and claim and settle read and then commit
+
+Each of the model's nineteen actions is a direct alternative of `step` with its own picks, and assigns the
+verdict. A commit tests its guards and applies its puts as one step; `claim` and `settle` are each a read step
+that saves what the verb saw in the worker's pending read and a commit step that applies only where the stored
+version is still the one read (decision 8).
+
+| Action (picks) | Kernel item it follows |
+|---|---|
+| `claimRead` (`w`), `claimCommit` (`w`) | `claim`: its reads, then its put under the version read; a conflict is the retry loop `attempt` |
+| `expire`, `kill` (`w`) | no verb: the store's clock passing the expiry; a crash at a commit boundary |
+| `renew` (`w`) | `renew` of decision 4 of issue 52; the base holds no such verb |
+| `staleCommit` (`w`) | a passed holder's fenced verb: `fenced` and the store's commit check |
+| `registerWait` (`w`, `early`) | `register_wait`; `early` is the pending completion of `plan_wait` |
+| `park` (`w`), `finish` (`w`) | `commit_step` with `StepEnd::Park` and `StepEnd::Finish` |
+| `settleRead` (`w`, `pick`), `settleCommit` (`w`) | `settle_wait`: its reads, then both rows under the versions read |
+| `cancelTask`, `cancelWaits` | `cancel_task`: its first commit, then `cancel_open_waits` |
+| `requestEffect` (`w`) | `request_effect` |
+| `mark` (`w`), `send` (`w`, `got`), `outcome` (`w`) | `dispatch`: the private `mark`, the `deliver` call read by `delivery_outcome`, the private `store_outcome` |
+| `reconcile` (`i`), `recordReceipt` (`i`) | `reconcile` and `record_receipt` |
+
+The picks stand as these names: `w` a worker, `early` a Boolean, `pick` the settlement's target (`Completed` or
+`TimedOut`), `got` the send's answer (`delivered`, `lost`, `dropped` or `refused`) and `i` an operation row's id,
+drawn from the two workers' ids. The verdict takes six words: `Init`, `Ok`, `ClaimConflict`, `SettleConflict`,
+`Fenced` and `Refused`. The link that a later ticket builds reads the action names, the picks and the verdict
+words by name.
+
+The guards and writes that no sheet fixes, each with the kernel item it follows:
+
+- `kill` sets the flight to `idle` (a crash loses the call in flight).
+- `renew`'s put clears `expired` and keeps the token (decision 4 of issue 52).
+- `registerWait` needs a `Running` task and an absent wait (`register_wait` on a running task's one wait), and an
+  early registration also tests `waitEdge("Open", "Completed")`.
+- `finish` passes `false` as the open-wait argument of `taskEdge` and tests no operation (`commit_step`).
+- `cancelTask` keeps `holder` and `expired`; `cancelWaits` needs a `Cancelled` task and
+  `waitEdge(wait, "Cancelled")` (`cancel_task`, then `cancel_open_waits`).
+- `reconcile` and `recordReceipt` are guarded by `opEdge(state, "Confirmed")`, since an edge guards every move.
+- `mark` takes the first-send path where `opEdge(state, "Dispatched")` accepts the row's state, and the
+  send-again path otherwise (the private `mark` matches `Intended` for a first send and `Dispatched` for a send
+  again); both need the row to exist.
+- `staleCommit` is enabled in every task state, since the store's fence refuses a stale token whatever the task's
+  state.
+- `reconcile` and `recordReceipt` draw `i` from the ids the two workers derive, so the pick set is never empty.
+
+Left out beside decision 8's list (time beyond an `expire` action, events beyond the one pick at registration,
+scopes, payloads, the destination's unavailable answer, a second task, wait, action or kill, a restart and
+overflow): the finish's own test of unsent operations, a guard of `commit_step` that issue 58 changes; and a
+renewal of a lease that has not expired, which the sheet of `model-i6` leaves out.
