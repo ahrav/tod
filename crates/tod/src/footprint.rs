@@ -117,6 +117,12 @@ impl From<TextError> for Error {
 /// name, after the take-in. Every failure writes its cause to standard error, prints nothing to standard output commentlint: allow(JUDGE)
 /// and returns `ExitCode::FAILURE`; where the removal leaves the run's directory, the cause names its path. commentlint: allow(JUDGE)
 pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
+    run(measure, tmp, mix::EVENTS)
+}
+
+/// The body of `bench`, over the first `count` events of the mix. For a `count` below `mix::EVENTS`, commentlint: allow(JUDGE)
+/// `measure_line` returns `None`, so the run removes its directory and fails. commentlint: allow(JUDGE)
+fn run(measure: &str, tmp: &Path, count: u64) -> ExitCode {
     let fail = |cause: &dyn fmt::Display| {
         eprintln!("the bench failed: {cause}");
         ExitCode::FAILURE
@@ -133,7 +139,7 @@ pub fn bench(measure: &str, tmp: &Path) -> ExitCode {
         Ok(claimed) => claimed,
         Err(cause) => return fail(&cause),
     };
-    let taken = take_in(&dir, mix::EVENTS);
+    let taken = take_in(&dir, count);
     if let Err(left) = remove_run(&dir, made) {
         if let Err(error) = &taken {
             eprintln!("the bench failed: {error}");
@@ -445,21 +451,28 @@ mod scratch;
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::io::ErrorKind;
-    use std::os::unix::fs::MetadataExt;
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitCode, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
 
     use tod_blob_fs::{Durability, FsBlobStore};
-    use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
-    use tod_core::records::{CompartmentId, ScopeId, SourceCursor, SourceId, Timestamp};
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::record_store::{
+        CommitError, Expect, Record, RecordKind, RecordStore, Transaction,
+    };
+    use tod_core::records::{
+        CompartmentId, ContentHash, ScopeId, SourceCursor, SourceId, Timestamp,
+    };
     use tod_store_sqlite::{FILE_NAME, SqliteStore, system_clock};
 
     use super::scratch::Scratch;
     use super::{
         BLOBS, Error, MARKER, RECORDS, START, TASK_MINTS, allocated, claim, compartment_file, mint,
-        minted, remove_run, settle, take, take_in,
+        minted, remove_run, run, settle, take, take_in,
     };
     use crate::Footprint;
 
@@ -518,6 +531,67 @@ mod tests {
             assert!(matches!(allocated(&dir), Err(Error::EngineFile)), "{name}");
             fs::remove_file(&log).expect("the log file is removed");
         }
+        dir.finish();
+    }
+
+    /// A file whose length lies past its written bytes counts its blocks, which are fewer than its length, and a commentlint: allow(JUDGE)
+    /// file whose name starts with a dot counts as any other. A link counts nothing, whatever it names, and a commentlint: allow(JUDGE)
+    /// directory's own blocks count nothing. A directory that is gone fails the walk. commentlint: allow(JUDGE)
+    #[test]
+    fn the_walk_counts_the_allocated_blocks_of_regular_files_alone() {
+        let dir = fresh("walk-blocks");
+        let walked = dir.owner_dir(dir.join("walked"));
+        let sparse = dir.made_file(walked.join("sparse.db"));
+        let mut file = File::create(&sparse).expect("a file is made");
+        file.write_all(&[7_u8; 5000]).expect("a file is written");
+        file.set_len(1 << 20)
+            .expect("the file's length is set past its bytes");
+        file.sync_all().expect("the file syncs");
+        drop(file);
+        let outside = dir.made_file(dir.join("outside"));
+        fs::write(&outside, [7_u8; 5000]).expect("a file is written");
+        File::open(&outside)
+            .and_then(|handle| handle.sync_all())
+            .expect("the file syncs");
+        std::os::unix::fs::symlink(&outside, dir.made_file(walked.join("link.db")))
+            .expect("the link is made");
+        let many = dir.owner_dir(walked.join("many"));
+        for n in 0..64 {
+            let name = format!("{n:02}-an-empty-file-with-a-long-name-in-a-directory");
+            File::create(dir.made_file(many.join(name))).expect("an empty file is made");
+        }
+        let blocks = |path: &Path| {
+            fs::symlink_metadata(path)
+                .expect("the entry's metadata reads")
+                .blocks()
+                * 512
+        };
+        let hidden = dir.made_file(walked.join(".hidden"));
+        fs::write(&hidden, [7_u8; 5000]).expect("a file is written");
+        File::open(&hidden)
+            .and_then(|handle| handle.sync_all())
+            .expect("the file syncs");
+        let held = blocks(&sparse);
+        assert!(
+            0 < held && held < 1 << 20,
+            "the sparse file holds blocks, fewer than its length: {held}"
+        );
+        assert!(blocks(&hidden) > 0, "the dot file holds blocks");
+        assert!(blocks(&outside) > 0, "the link's target holds blocks");
+        assert!(
+            blocks(&many) > 0,
+            "the directory holds blocks of its own, as a local filesystem with 4 KiB blocks charges it"
+        );
+        assert_eq!(
+            allocated(&walked).expect("the walk reads"),
+            held + blocks(&hidden),
+            "the blocks of the sparse file and the dot file alone"
+        );
+        let absent = allocated(&dir.join("absent"));
+        assert!(
+            matches!(absent, Err(Error::Walk(ErrorKind::NotFound))),
+            "a store directory that is gone fails the walk: {absent:?}"
+        );
         dir.finish();
     }
 
@@ -584,9 +658,85 @@ mod tests {
                 tallies.events, counted,
                 "the refused chunk's events count for nothing"
             );
+            // Each payload of the refused chunk went in before its commit, so each reads back, and the first commentlint: allow(JUDGE)
+            // new payload behind the refused chunk is absent. commentlint: allow(JUDGE)
+            let scopes = minted(ScopeId::mint, 0..TASK_MINTS).expect("the start has ids");
+            let stored = |event: &crate::mix::MixEvent| {
+                let bytes = crate::mix::payload(0, event.payload, event.len);
+                let at = CompartmentId::of(scopes[event.compartment as usize]);
+                let read = blobs.get(at, &ContentHash::of(&bytes));
+                (read.expect("the blob store reads"), bytes)
+            };
+            let put = &events[..counted as usize + 30];
+            let mut distinct = std::collections::BTreeSet::new();
+            for event in put {
+                let (read, bytes) = stored(event);
+                assert_eq!(read, Some(bytes), "payload {} is stored", event.payload);
+                distinct.insert(event.payload);
+            }
+            assert_eq!(
+                tallies.writing_puts,
+                distinct.len() as u64,
+                "the refused chunk's puts are counted"
+            );
+            let next = events[put.len()..]
+                .iter()
+                .find(|event| !distinct.contains(&event.payload))
+                .expect("a later event holds a new payload");
+            assert_eq!(stored(next).0, None, "the take ends at the refused chunk");
+            let committed = records.scan(RecordKind::Event).expect("the store scans");
+            assert_eq!(committed.len() as u64, counted);
             drop((records, blobs));
             dir.finish();
         }
+    }
+
+    /// A file that is no store file, at the name of the first event's compartment, makes the blob store refuse commentlint: allow(JUDGE)
+    /// the first put, which ends the take before any commit. commentlint: allow(JUDGE)
+    #[test]
+    fn a_refused_put_ends_the_take() {
+        let dir = fresh("refused-put");
+        made_stores(&dir, &dir);
+        let (records, blobs, at) = stepped_pair(&dir);
+        let scopes = minted(ScopeId::mint, 0..TASK_MINTS).expect("the start has ids");
+        let first = &crate::mix::events(0)[0];
+        let file = compartment_file(scopes[first.compartment as usize]);
+        fs::write(dir.join(BLOBS).join(file), b"no store file").expect("a file is planted");
+        let mut tallies = NONE;
+        let taken = take(&records, &blobs, &at, 90, &mut tallies);
+        assert!(matches!(taken, Err(Error::Put(_))), "{taken:?}");
+        assert_eq!(tallies, NONE, "the refused put counts for nothing");
+        let committed = records.scan(RecordKind::Event).expect("the store scans");
+        assert!(
+            committed.is_empty(),
+            "no event commits behind a refused put"
+        );
+        drop((records, blobs));
+        dir.finish();
+    }
+
+    /// The record store's clock reads its mark from the `meta` row. The test removes that row through its own commentlint: allow(JUDGE)
+    /// connection, so the first clock read fails and the take ends before any put. commentlint: allow(JUDGE)
+    #[test]
+    fn a_refused_clock_read_ends_the_take() {
+        let dir = fresh("refused-clock");
+        made_stores(&dir, &dir);
+        let (records, blobs, at) = stepped_pair(&dir);
+        let connection = rusqlite::Connection::open(dir.join(RECORDS).join(FILE_NAME))
+            .expect("the test's connection opens");
+        let removed = connection.execute("DELETE FROM meta", []);
+        assert_eq!(
+            removed.expect("the delete runs"),
+            1,
+            "the meta row is removed"
+        );
+        drop(connection);
+        let mut tallies = NONE;
+        let taken = take(&records, &blobs, &at, 90, &mut tallies);
+        assert!(matches!(taken, Err(Error::Clock(_))), "{taken:?}");
+        assert_eq!(tallies, NONE, "the take ends before its first put");
+        drop((records, blobs));
+        dir.finish();
     }
 
     /// A time past the ids' range, `2^48` milliseconds, is an error of the mint; the fixed mix never reaches it. commentlint: allow(JUDGE)
@@ -604,6 +754,10 @@ mod tests {
         let run = case.join("run");
         claim(&run).expect("the run's directory is new");
         case.made_dir(&run);
+        let mode = fs::symlink_metadata(&run)
+            .expect("the run's directory reads")
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "the run's directory is its owner's");
         let sentinel = case.made_file(run.join("sentinel"));
         fs::write(&sentinel, b"kept").expect("a sentinel is written");
         let clash = claim(&run).expect_err("a second claim of the name fails");
@@ -620,11 +774,43 @@ mod tests {
         let run = case.join("run");
         let made = claim(&run).expect("the run's directory is new");
         take_in(&run, 90).expect("the footprint takes the events in");
+        // A failed take-in can leave the engine's files beside a database file; the removal names each. commentlint: allow(JUDGE)
+        let scopes = minted(ScopeId::mint, 0..TASK_MINTS).expect("the start has ids");
+        let compartments = scopes
+            .into_iter()
+            .map(|scope| run.join(BLOBS).join(compartment_file(scope)));
+        for database in std::iter::once(run.join(RECORDS).join(FILE_NAME)).chain(compartments) {
+            assert!(database.is_file(), "the take-in made {database:?}");
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut name = database.clone().into_os_string();
+                name.push(suffix);
+                fs::write(&name, b"left").expect("an engine file's name is planted");
+            }
+        }
         remove_run(&run, made).expect("the run's entries are removed by name");
         assert!(
             fs::symlink_metadata(&run).is_err_and(|error| error.kind() == ErrorKind::NotFound),
             "the run's directory is removed"
         );
+        case.finish();
+    }
+
+    /// A run whose take-in failed before it made a store, or after it made the record store alone, is removed. commentlint: allow(JUDGE)
+    #[test]
+    fn remove_run_removes_a_run_that_made_no_store_or_the_record_store_alone() {
+        let case = fresh("remove-run-early");
+        for name in ["no-store", "records-alone"] {
+            let run = case.join(name);
+            let made = claim(&run).expect("the run's directory is new");
+            if name == "records-alone" {
+                fs::create_dir(run.join(RECORDS)).expect("an empty records directory is made");
+            }
+            remove_run(&run, made).expect("the run's directory is removed");
+            assert!(
+                fs::symlink_metadata(&run).is_err_and(|error| error.kind() == ErrorKind::NotFound),
+                "{name}: the run's directory is removed"
+            );
+        }
         case.finish();
     }
 
@@ -643,6 +829,15 @@ mod tests {
         assert!(left.contains(&blobs.display().to_string()), "{left}");
         assert_eq!(fs::read(&stray).expect("the stray file reads"), b"kept");
         assert!(!run.join(RECORDS).exists(), "the record store is removed");
+        // A stray entry beside the two stores keeps the run's own directory. commentlint: allow(JUDGE)
+        let bare = case.join("bare");
+        let made = claim(&bare).expect("the run's directory is new");
+        case.made_dir(&bare);
+        let stray = case.made_file(bare.join("stray"));
+        fs::write(&stray, b"kept").expect("a stray file is written");
+        let left = remove_run(&bare, made).expect_err("the removal stops at the run's directory");
+        assert!(left.contains(&bare.display().to_string()), "{left}");
+        assert_eq!(fs::read(&stray).expect("the stray file reads"), b"kept");
         case.finish();
     }
 
@@ -671,6 +866,144 @@ mod tests {
         let left = remove_run(&linked, made).expect_err("the linked store is refused");
         assert!(left.contains("no directory"), "{left}");
         assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
+        case.finish();
+    }
+
+    /// A parent case starts `RUN_CASE` again in a child process, where `RUN_CHILD` names the scratch parent. commentlint: allow(JUDGE)
+    const RUN_CHILD: &str = "TOD_FOOTPRINT_RUN_CHILD";
+    const RUN_CASE: &str =
+        "footprint::tests::a_short_run_fails_prints_no_line_and_removes_its_directory";
+    const SHORT: u64 = 600;
+
+    /// Starts `RUN_CASE` in a child process that runs `run` over `SHORT` events under `tmp`, under `umask` where commentlint: allow(JUDGE)
+    /// one is given. commentlint: allow(JUDGE)
+    fn short_run(tmp: &Path, umask: Option<&str>) -> Child {
+        let binary = std::env::current_exe().expect("the test binary's path");
+        let mut command = match umask {
+            None => Command::new(binary),
+            Some(umask) => {
+                let mut shell = Command::new("sh");
+                shell
+                    .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", umask])
+                    .arg(binary);
+                shell
+            }
+        };
+        command
+            .args(["--exact", RUN_CASE, "--nocapture", "--test-threads", "1"])
+            .env(RUN_CHILD, tmp)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the case starts in a child process")
+    }
+
+    /// Waits for the child, whose case passed, and returns its standard error. Its standard output holds the commentlint: allow(JUDGE)
+    /// test harness's lines alone: no `tod-measure` line and no cause of a failure. commentlint: allow(JUDGE)
+    fn ended(child: Child) -> String {
+        let child = child.wait_with_output().expect("the child ends");
+        let (out, err) = (
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        assert!(child.status.success(), "the run fails: {err}");
+        assert!(
+            out.contains("1 passed")
+                && !out.contains("tod-measure")
+                && !out.contains("the bench failed"),
+            "standard output holds the test harness's lines alone: {out}"
+        );
+        err.into_owned()
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("the directory reads")
+            .map(|entry| entry.expect("the entry reads").file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A run over `SHORT` events takes them in under a directory of its own, beside an entry at the measure's commentlint: allow(JUDGE)
+    /// bare name, and removes that directory. The line function refuses its footprint, so the run fails, names commentlint: allow(JUDGE)
+    /// the refusal on standard error and writes no line and no cause to standard output. commentlint: allow(JUDGE)
+    #[test]
+    fn a_short_run_fails_prints_no_line_and_removes_its_directory() {
+        if let Some(tmp) = std::env::var_os(RUN_CHILD) {
+            assert_eq!(run("hot_bytes", Path::new(&tmp), SHORT), ExitCode::FAILURE);
+            return;
+        }
+        let case = fresh("run-short");
+        let bare = case.owner_dir(case.join("hot_bytes"));
+        let sentinel = case.made_file(bare.join("sentinel"));
+        fs::write(&sentinel, b"kept").expect("a sentinel is written");
+        let err = ended(short_run(&case, None));
+        let refusal = format!(
+            "the bench failed: measure_line refused the footprint Footprint {{ events: {SHORT},"
+        );
+        assert!(err.contains(&refusal), "{err}");
+        assert_eq!(
+            entries(&case),
+            ["hot_bytes"],
+            "the run removed its directory"
+        );
+        assert_eq!(fs::read(&sentinel).expect("the sentinel reads"), b"kept");
+        case.finish();
+    }
+
+    /// Under a umask of 200 the run's directory lacks its owner's write bit, so the record store cannot be made. commentlint: allow(JUDGE)
+    /// The run fails with that cause after it removed its directory. commentlint: allow(JUDGE)
+    #[test]
+    fn a_run_whose_take_in_fails_removes_its_directory() {
+        let case = fresh("run-refused");
+        let probe = case.join("probe");
+        fs::create_dir(&probe).expect("a probe directory is made");
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o500)).expect("the mode is set");
+        let writes_past_mode_bits = fs::create_dir(probe.join("below")).is_ok();
+        if writes_past_mode_bits {
+            fs::remove_dir(probe.join("below")).expect("the probe's entry is removed");
+        }
+        fs::remove_dir(&probe).expect("the probe directory is removed");
+        if !writes_past_mode_bits {
+            let err = ended(short_run(&case, Some("200")));
+            assert!(err.contains("the bench failed: the record store:"), "{err}");
+            assert_eq!(
+                entries(&case),
+                Vec::<String>::new(),
+                "the run removed its directory"
+            );
+        }
+        case.finish();
+    }
+
+    /// The parent plants an entry in the run's directory while the child takes the events in. The removal then commentlint: allow(JUDGE)
+    /// leaves that directory with the entry alone, and the run fails with the directory's path as its cause. commentlint: allow(JUDGE)
+    #[test]
+    fn a_run_that_cannot_remove_its_directory_fails_and_names_it() {
+        let case = fresh("run-stray");
+        let child = short_run(&case, None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let run = loop {
+            if let Some(name) = entries(&case).first() {
+                break case.join(name);
+            }
+            assert!(Instant::now() < deadline, "the run's directory appears");
+            std::thread::yield_now();
+        };
+        let stray = run.join("stray");
+        fs::write(&stray, b"kept").expect("the entry is planted while the run's directory stands");
+        case.made_dir(&run);
+        case.made_file(&stray);
+        let err = ended(child);
+        let stays = format!(
+            "the bench failed: the run's directory {} stays",
+            run.display()
+        );
+        assert!(err.contains(&stays), "{err}");
+        assert_eq!(entries(&run), ["stray"], "the run removed both stores");
+        assert_eq!(fs::read(&stray).expect("the planted entry reads"), b"kept");
         case.finish();
     }
 }

@@ -178,6 +178,50 @@ mod tests {
         }
     }
 
+    /// Each of the four other bench mains is the one call that prints the budget row of its own target's name. commentlint: allow(JUDGE)
+    #[test]
+    fn each_budget_bench_main_prints_the_row_of_its_own_name() {
+        const MAIN: &str = r#"fn main() { tod::print_budget_line(env!("CARGO_CRATE_NAME")); }"#;
+        let mains = [
+            ("burst_intake", include_str!("../benches/burst_intake.rs")),
+            (
+                "recovery_throughput",
+                include_str!("../benches/recovery_throughput.rs"),
+            ),
+            (
+                "oldest_pending_age",
+                include_str!("../benches/oldest_pending_age.rs"),
+            ),
+            (
+                "cost_per_accepted_report",
+                include_str!("../benches/cost_per_accepted_report.rs"),
+            ),
+        ];
+        assert_eq!(mains.map(|(name, _)| name), BUDGETS.map(|(name, _)| name));
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (name, source) in mains {
+            assert_eq!(words(source), MAIN, "{name}: the one expected main");
+        }
+    }
+
+    /// `rusqlite` stands under `[dev-dependencies]` alone: no other dependency table of the manifest names it, commentlint: allow(JUDGE)
+    /// so the library's own code can run no statement on a store. commentlint: allow(JUDGE)
+    #[test]
+    fn the_engine_binding_is_a_dev_dependency_alone() {
+        let manifest = include_str!("../Cargo.toml");
+        let mut table = "";
+        let mut named = Vec::new();
+        for line in manifest.lines() {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            if line.starts_with('[') {
+                table = line;
+            } else if line.contains("rusqlite") {
+                named.push(table);
+            }
+        }
+        assert_eq!(named, ["[dev-dependencies]"]);
+    }
+
     /// The manifest's `[[bench]]` tables name exactly the six measures, each with `harness = false`, and
     /// `autobenches = false` makes those tables the whole set of bench targets.
     #[test]

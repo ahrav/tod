@@ -3039,3 +3039,64 @@ directory, its file or marker, each compartment's file and the engine's files be
 own fixtures and the directories it makes, and ends with `Scratch::finish`. A case that reopens a store keeps
 the same directory for both opens. This replaces, for those cases, the ticket's words "removed before use and
 after success".
+
+### The package `tod`'s cases hold what a planted defect would change
+
+This entry adds to "The event mix, version 1", "The footprint takes the mix in as intake will, and its counting
+rule", "The package `tod` wires the two stores behind two features" and "The package `tod`'s scratch
+directories are new and removed by name", and it replaces one sentence of the second: "no case observes
+standard output in a child process, and the path where a whole take-in meets a refusal of the line function
+runs on a host that breaks the counting rule's filesystem precondition alone". A probe planted 343 defects in
+the package's `src/`, its manifest and bench mains, the two adapters and the kernel's trace methods, one at a
+time, and ran `cargo nextest run -p tod` at seed 0 against each. The cases caught 290 at the head before this
+entry and catch 324 with it. The cases below are the ones a faulty build passed without.
+
+- **Digests of five more seeds.** `tests/mix.rs` pins the digest's input length and BLAKE3 hash for seeds 1, 2,
+  3, 4,294,967,296 and 18,446,744,073,709,551,615. A second generator, written from decision 10 apart from this
+  code, gave them; it gives the pinned digest of seed 0. At seed 0 `mix64(0)` is 0 and the last event makes a
+  distinct payload, so a plain stream that starts at `mix64(seed)` and a decision draw taken after all distinct
+  payloads are made both pass the digest of seed 0. Seeds 1 and 4,294,967,296 end with a repeat that takes no
+  decision draw, and the case asserts that they do.
+- **A refused put and a refused clock read end the take.** A unit case plants a file that is no store file at
+  the first event's compartment name, and another removes the record store's `meta` row through the test's own
+  connection; each asserts the error's variant and that nothing is counted. The refused-commit case now reads
+  back every payload of the refused chunk, which shows that each put precedes the commit that names its hash,
+  and finds the next new payload absent.
+- **The walk counts allocated blocks of regular files alone.** A unit case walks a directory that holds a
+  file whose length lies past its written bytes, a file whose name starts with a dot, a link to a file outside
+  and a directory large enough to hold blocks of its own, and compares the sum with the two files' block
+  counts; a directory that is gone fails the walk. On the hosts' filesystem a small directory holds no block and
+  a store file's length rounds up to its blocks, so the 2,000-event case alone passes a walk that counts
+  directories or rounded lengths. The case needs a filesystem under the workspace's `target/tmp` that charges a
+  directory its blocks.
+- **The bench's body runs in a child process.** `bench(measure, tmp)` is one call of the private
+  `run(measure, tmp, count)` with `mix::EVENTS`; this adds three production lines. A unit case starts itself
+  again in a child process that runs `run` over 600 events and reads the child's two streams: the line function
+  refuses the footprint, so the run fails, names the refusal on standard error and writes no `tod-measure` line
+  and no cause to standard output, and it removes its own directory beside an entry at the measure's bare
+  name. A second case runs the child under a umask of 200, where the record store cannot be made: the failed
+  take-in still removes the run's directory. A third plants an entry in the run's directory while the child
+  takes the events in: the run fails with the directory's path as its cause and leaves the entry.
+- **The removal.** The run directory's mode is 0700; the removal unlinks the `-wal`, `-shm` and `-journal` name
+  of each database file, removes a run that made no store or the record store alone, and leaves a run directory
+  that holds a stray entry beside the two stores.
+- **A refused bench name touches nothing.** The bench's refusal case compares the modification and change times
+  of the three directories a run could stand in. With the by-name removal a bench that lost its name guard
+  takes the mix in, fails at the line function and removes its directory, which the byte-for-byte snapshot
+  alone passes.
+- **The wiring.** `take_in` refuses an absent directory and makes none. `stores::create` makes an absent root
+  0700 under a umask of 177, in a child process.
+- **The manifest and the mains.** No dependency table other than `[dev-dependencies]` names `rusqlite`, and each
+  of the four budget mains is the one call of `print_budget_line` with its own target's name.
+- **The whole mix reads back** in the ignored `mix::footprint_split`: the reopened record store reads the last
+  event's time from its clock mark, holds 100,000 events, one at each millisecond from the start, and one
+  cursor for each source, whose versions sum to the count of commits.
+
+Limits that stand. The line a bench prints on success, its count of lines, its exit status and the count of
+events it passes to the take-in are judged by the bench commands alone, since no default case takes the whole
+mix in; the same holds for the four budget targets' standard output. The record values are judged on the first
+2,000 events: a defect that first shows behind them is judged by the bench commands and `footprint_split` where
+it stops a commit or moves the clock mark, the events' times or the cursors' versions, and is unjudged where it
+changes another field of a late event. No case observes whether a repeated payload is put again, or the order
+of the records inside one commit: the stores hold the same bytes either way. No case races a second caller with
+`create`, and no case observes a sync that `open` makes.

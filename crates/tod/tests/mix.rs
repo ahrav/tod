@@ -48,24 +48,82 @@ mod mix {
         );
     }
 
-    #[test]
-    fn events_0_and_its_first_payloads_hash_to_the_pinned_digest() {
-        let events = events(0);
+    /// The digest's input for `seed`: one line for each event, then the payloads with index 0 to 255, each at commentlint: allow(JUDGE)
+    /// its length. commentlint: allow(JUDGE)
+    fn digest_input(seed: u64, events: &[MixEvent]) -> Vec<u8> {
         let mut input = Vec::new();
         let mut lengths = BTreeMap::new();
-        for event in &events {
+        for event in events {
             input.extend_from_slice(digest_line(event).as_bytes());
             lengths.entry(event.payload).or_insert(event.len);
         }
+        for index in 0..256 {
+            input.extend_from_slice(&payload(seed, index, lengths[&index]));
+        }
+        input
+    }
+
+    #[test]
+    fn events_0_and_its_first_payloads_hash_to_the_pinned_digest() {
+        let events = events(0);
         assert_eq!(
             digest_line(&events[0]),
             "3 6 295 225 6 0 e6fd83e2-5250-13e7-8cbf-05879bc6d793 0 3770\n"
         );
-        for index in 0..256 {
-            input.extend_from_slice(&payload(0, index, lengths[&index]));
-        }
+        let input = digest_input(0, &events);
         assert_eq!(input.len(), DIGEST_INPUT_LEN);
         assert_eq!(hex(&ContentHash::of(&input)), DIGEST);
+    }
+
+    /// A second generator, written from decision 10 of issue #19 apart from this code, gave these lengths and commentlint: allow(JUDGE)
+    /// hashes of the digest's input at five more seeds; at seed 0 it gives `DIGEST`. Seeds 1 and 4,294,967,296 commentlint: allow(JUDGE)
+    /// make their last distinct payload one event before the end, so their last event repeats where no decision commentlint: allow(JUDGE)
+    /// draw is taken. commentlint: allow(JUDGE)
+    #[test]
+    fn the_events_of_five_more_seeds_hash_to_a_second_generators_digests() {
+        let pinned = [
+            (
+                1,
+                7_438_430,
+                "4779014d89aa6080d76a6fd1464ef1ed2b4313929cbf272d3d18ea28764042a0",
+            ),
+            (
+                2,
+                7_394_144,
+                "909a0a074173383604171643225d72afe2043a98e774e2c13a1c1be76883b45a",
+            ),
+            (
+                3,
+                7_333_132,
+                "3cf7321682d91a71b08212c604e13bbceaa8ff86376fe4d142d9e2f4d3a3e11f",
+            ),
+            (
+                4_294_967_296,
+                7_394_369,
+                "1556d94b967526c9a39f9f7567070654434247a684fba32b173a25dd08020cd8",
+            ),
+            (
+                u64::MAX,
+                7_624_399,
+                "a33b131e63de9e98f31473fbd9213c2bbc3d58248264957cfe7988a00b752e80",
+            ),
+        ];
+        for (seed, len, digest) in pinned {
+            let events = events(seed);
+            let input = digest_input(seed, &events);
+            assert_eq!(input.len(), len, "seed {seed}");
+            assert_eq!(hex(&ContentHash::of(&input)), digest, "seed {seed}");
+            let last_made = events
+                .iter()
+                .position(|event| event.payload == DISTINCT - 1)
+                .expect("every distinct payload is made");
+            let forced = matches!(seed, 1 | 4_294_967_296);
+            assert_eq!(
+                last_made == EVENTS as usize - 2,
+                forced,
+                "seed {seed} makes its last distinct payload at event {last_made}"
+            );
+        }
     }
 
     #[test]
@@ -477,6 +535,16 @@ mod mix {
             let mut draws = super::Stream::keyed(0, 0x6964, n);
             (u128::from(draws.draw()) << 64) | u128::from(draws.draw())
         }
+
+        /// The modification and change times of each directory, which move when an entry is made or removed in it. commentlint: allow(JUDGE)
+        pub fn stamps(dirs: &[&Path]) -> Vec<(i64, i64, i64, i64)> {
+            let stamp = |dir: &&Path| {
+                let found = fs::metadata(dir).expect("the directory's metadata reads");
+                let modified = (found.mtime(), found.mtime_nsec());
+                (modified.0, modified.1, found.ctime(), found.ctime_nsec())
+            };
+            dirs.iter().map(stamp).collect()
+        }
     }
 
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
@@ -569,6 +637,53 @@ mod mix {
                 "the refused create leaves the pair unchanged"
             );
         }
+        dir.finish();
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    const UMASK_CHILD: &str = "TOD_STORES_UMASK_CHILD";
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    const UMASK_CASE: &str =
+        "mix::stores_create_makes_an_absent_root_0700_under_a_umask_that_clears_an_owner_bit";
+
+    /// The parent runs this case again in a child process under a umask of 177, which leaves a new directory commentlint: allow(JUDGE)
+    /// without its owner's search bit; `UMASK_CHILD` names the child's directory. The control directory, made commentlint: allow(JUDGE)
+    /// with no mode request, shows the umask the child ran under. commentlint: allow(JUDGE)
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_create_makes_an_absent_root_0700_under_a_umask_that_clears_an_owner_bit() {
+        if let Some(parent) = std::env::var_os(UMASK_CHILD) {
+            let parent = PathBuf::from(parent);
+            fs::create_dir(parent.join("control")).expect("the control directory is made");
+            drop(stores::create(&parent.join("root")).expect("both stores are made"));
+            return;
+        }
+        let dir = scratch("mix-stores-umask");
+        let control = dir.made_dir(dir.join("control"));
+        let root = dir.made_dir(dir.join("root"));
+        made_records(&dir, &root);
+        made_blobs(&dir, &root, &[]);
+        let child = std::process::Command::new("sh")
+            .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", "177"])
+            .arg(std::env::current_exe().expect("the test binary's path"))
+            .args(["--exact", UMASK_CASE, "--test-threads", "1"])
+            .env(UMASK_CHILD, &*dir)
+            .stdout(std::process::Stdio::null())
+            .output()
+            .expect("the case runs under another umask");
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let mode = |path: &Path| {
+            let found = fs::symlink_metadata(path).expect("the entry's metadata reads");
+            found.permissions().mode() & 0o777
+        };
+        assert_eq!(mode(&control), 0o600, "the child ran under the umask");
+        assert_eq!(mode(&root), 0o700, "create makes the absent root 0700");
+        assert_eq!(names(&root), [BLOBS, RECORDS]);
+        drop(stores::open(&root).expect("both stores open again"));
         dir.finish();
     }
 
@@ -777,6 +892,17 @@ mod mix {
         }
         assert_eq!(names(&shared), Vec::<String>::new());
         assert_eq!(names(&target), Vec::<String>::new());
+        // `take_in` refuses an absent directory and makes none. commentlint: allow(JUDGE)
+        let absent = dir.join("absent");
+        let taken = take_in(&absent, 30);
+        assert!(
+            matches!(taken, Err(footprint::Error::NotPrivate)),
+            "{taken:?}"
+        );
+        assert!(
+            fs::symlink_metadata(&absent).is_err(),
+            "the absent directory stays absent"
+        );
         dir.finish();
     }
 
@@ -881,8 +1007,12 @@ mod mix {
         let absolute = dir.owner_dir(dir.join("absolute"));
         fs::write(dir.made_file(absolute.join("sentinel")), b"kept")
             .expect("a sentinel is written");
+        // A run directory of any of the names would stand in one of these three, whose times then move. commentlint: allow(JUDGE)
+        let held = [dir.to_path_buf(), parent.clone(), absolute.clone()];
+        let held: Vec<&Path> = held.iter().map(PathBuf::as_path).collect();
         let absolute = absolute.display().to_string();
         let before = snapshot(&dir);
+        let stamped = stamps(&held);
         for name in [
             "",
             ".",
@@ -901,6 +1031,11 @@ mod mix {
                 before,
                 "{name:?} leaves the parent unchanged"
             );
+            assert_eq!(
+                stamps(&held),
+                stamped,
+                "{name:?} makes and removes no entry"
+            );
         }
         let file = parent.join("sentinel");
         assert_eq!(
@@ -908,6 +1043,7 @@ mod mix {
             std::process::ExitCode::FAILURE
         );
         assert_eq!(snapshot(&dir), before, "a file as the parent stays a file");
+        assert_eq!(stamps(&held), stamped, "a file as the parent holds no run");
         dir.finish();
     }
 
@@ -1174,6 +1310,39 @@ mod mix {
             "records {records} blobs {blobs} distinct_bytes {} blobs_beyond_distinct {beyond} distinct_payloads {}",
             footprint.distinct_bytes, footprint.writing_puts
         );
+        // The reopened record store, under a host clock fixed at 0, reads the last event's time from its clock commentlint: allow(JUDGE)
+        // mark. It scans 100,000 events, one at each millisecond from the start, and one cursor for each source, commentlint: allow(JUDGE)
+        // whose versions sum to the count of commits. commentlint: allow(JUDGE)
+        let zero: tod_store_sqlite::HostClock = Arc::new(|| Timestamp::from_millis(0));
+        let stored = SqliteStore::open(&dir.join(RECORDS), zero).expect("the record store opens");
+        assert_eq!(
+            stored.now().expect("the store's clock reads"),
+            Timestamp::from_millis(START + EVENTS - 1)
+        );
+        let times: std::collections::BTreeSet<u64> = stored
+            .scan(RecordKind::Event)
+            .expect("the store scans")
+            .into_iter()
+            .map(|row| match row.into_record() {
+                Record::Event(event) => event.created_at.as_millis(),
+                other => panic!("a scan of events returns events: {other:?}"),
+            })
+            .collect();
+        assert!(
+            times.iter().copied().eq(START..START + EVENTS),
+            "each event stands at its own millisecond"
+        );
+        let cursors = stored
+            .scan(RecordKind::SourceCursor)
+            .expect("the store scans");
+        assert_eq!(cursors.len() as u64, mix::SOURCES);
+        let commits: u64 = cursors.iter().map(|row| row.version()).sum();
+        assert_eq!(
+            commits,
+            EVENTS.div_ceil(30),
+            "one cursor put for each commit"
+        );
+        drop(stored);
         dir.finish();
     }
 }
