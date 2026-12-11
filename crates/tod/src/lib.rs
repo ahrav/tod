@@ -1,14 +1,26 @@
-//! Each bench target reports a budget estimate for its measure.
+//! The bench targets of the six measures. Four print a budget from `BUDGETS`; `bytes_per_event` and
+//! `hot_bytes` print what `measure_line` returns for the stores that `footprint` fills with the event mix.
+//! `stores` wires the record store and the blob store under one root.
+
+pub mod mix;
+
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+pub mod footprint;
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+pub mod stores;
+
+use std::fmt::Display;
 
 /// Each bench target shares its measure's name.
-pub const BUDGETS: [(&str, f64); 6] = [
+pub const BUDGETS: [(&str, f64); 4] = [
     ("burst_intake", 32.0),
     ("recovery_throughput", 32.0),
     ("oldest_pending_age", 60.0),
-    ("bytes_per_event", 4096.0),
-    ("hot_bytes", 409_600_000.0),
     ("cost_per_accepted_report", 15.54),
 ];
+
+/// The bench targets that print a measurement through `measure_line`.
+pub const MEASURED: [&str; 2] = ["bytes_per_event", "hot_bytes"];
 
 /// Returns the grader's line `tod-measure {"measure": "<name>", "value": <budget>}` for the row of `BUDGETS`
 /// whose name equals `measure` exactly, and `None` for any other input. The line ends at its closing brace, and
@@ -16,9 +28,7 @@ pub const BUDGETS: [(&str, f64); 6] = [
 #[must_use]
 pub fn budget_line(measure: &str) -> Option<String> {
     let (name, budget) = BUDGETS.iter().find(|(name, _)| *name == measure)?;
-    Some(format!(
-        r#"tod-measure {{"measure": "{name}", "value": {budget}}}"#
-    ))
+    Some(line(name, budget))
 }
 
 /// Each bench target writes one `tod-measure` record to standard output.
@@ -33,9 +43,50 @@ pub fn print_budget_line(measure: &str) {
     println!("{line}");
 }
 
+/// The footprint routine's own tallies, and `bytes`, the allocated bytes of the two stores it filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Footprint {
+    /// The events committed.
+    pub events: u64,
+    /// The puts whose pair of compartment and returned hash the run had not returned before.
+    pub writing_puts: u64,
+    /// The summed length of the payloads of those puts.
+    pub distinct_bytes: u64,
+    pub bytes: u64,
+}
+
+/// The line of `bytes_per_event` or `hot_bytes` for a footprint that took the whole mix in: 100,000 events,
+/// 75,000 writing puts, at least 307,200,000 distinct bytes and `bytes` at least those. `hot_bytes` is
+/// `bytes`; `bytes_per_event` is `bytes` divided by 100,000, printed exactly. Any other input gives `None`.
+#[must_use]
+pub fn measure_line(measure: &str, footprint: &Footprint) -> Option<String> {
+    let whole = footprint.events == mix::EVENTS
+        && footprint.writing_puts == mix::DISTINCT
+        && footprint.distinct_bytes >= mix::DISTINCT_BYTES
+        && footprint.bytes >= footprint.distinct_bytes;
+    if !whole {
+        return None;
+    }
+    let (whole_part, fraction) = (footprint.bytes / mix::EVENTS, footprint.bytes % mix::EVENTS);
+    let value = match measure {
+        "hot_bytes" => footprint.bytes.to_string(),
+        "bytes_per_event" if fraction == 0 => whole_part.to_string(),
+        "bytes_per_event" => {
+            let digits = format!("{fraction:05}");
+            format!("{whole_part}.{}", digits.trim_end_matches('0'))
+        }
+        _ => return None,
+    };
+    Some(line(measure, value))
+}
+
+fn line(measure: &str, value: impl Display) -> String {
+    format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BUDGETS, budget_line};
+    use super::{BUDGETS, MEASURED, budget_line};
 
     #[test]
     fn budget_lines_match_decision_12() {
@@ -46,8 +97,6 @@ mod tests {
                 r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
                 r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
                 r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
-                r#"tod-measure {"measure": "bytes_per_event", "value": 4096}"#,
-                r#"tod-measure {"measure": "hot_bytes", "value": 409600000}"#,
                 r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
             ]
             .map(|line| Some(line.to_owned()))
@@ -59,6 +108,8 @@ mod tests {
             "burst_intakes",
             "Burst_Intake",
             "burst-intake",
+            "bytes_per_event",
+            "hot_bytes",
         ] {
             assert_eq!(budget_line(near_miss), None, "{near_miss:?} matched a row");
         }
@@ -99,10 +150,16 @@ mod tests {
                     .trim_matches('"'),
             );
         }
+        let mut expected: Vec<&str> = BUDGETS
+            .map(|(name, _)| name)
+            .into_iter()
+            .chain(MEASURED)
+            .collect();
+        expected.sort_unstable();
+        benches.sort_unstable();
         assert_eq!(
-            benches,
-            BUDGETS.map(|(name, _)| name),
-            "the bench targets differ from the budget table"
+            benches, expected,
+            "the bench targets differ from the budget table and the measured names"
         );
     }
 }

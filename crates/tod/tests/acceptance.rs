@@ -1230,6 +1230,84 @@ mod acceptance {
                 let ports = InMemoryPorts::new(seed);
                 scenario(seed, &mut || ports.ports());
             }
+
+            #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+            #[test]
+            fn on_disk() {
+                use tod::stores;
+                use tod_blob_fs::{Durability, FsBlobStore};
+                use tod_store_sqlite::SqliteStore;
+
+                let seed = seed();
+                let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+                    .join(format!("prompt-rebuilt-exactly-on-disk-{seed}"));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).expect("the case's directory is made");
+                let root = dir.join("stores");
+                let memory = InMemoryPorts::new(seed);
+                let mut held: Option<(Arc<SqliteStore>, Arc<FsBlobStore>)> = None;
+                scenario(seed, &mut || {
+                    let opened = match held.take() {
+                        None => stores::create(&root),
+                        Some((records, blobs)) => {
+                            assert_eq!(
+                                Arc::strong_count(&records),
+                                1,
+                                "a record store reference is alive"
+                            );
+                            assert_eq!(
+                                Arc::strong_count(&blobs),
+                                1,
+                                "a blob store reference is alive"
+                            );
+                            drop((records, blobs));
+                            stores::open(&root)
+                        }
+                    };
+                    let (records, blobs) = opened.expect("the stores open");
+                    let (records, blobs) = (Arc::new(records), Arc::new(blobs));
+                    held = Some((Arc::clone(&records), Arc::clone(&blobs)));
+                    Ports {
+                        record_store: records,
+                        blob_store: blobs,
+                        ..memory.ports()
+                    }
+                });
+
+                // Pairing the stored records with a new, empty blob store isolates `MissingManifest`. commentlint: allow(JUDGE)
+                let (records, _) = held.take().expect("the scenario opened the stores");
+                let empty = FsBlobStore::create(&dir.join("new-blobs"), Durability::Full)
+                    .expect("a new blob store is made");
+                let ports = Ports {
+                    record_store: records,
+                    blob_store: Arc::new(empty),
+                    ..memory.ports()
+                };
+                let requests: Vec<TraceId> = ports
+                    .record_store
+                    .scan(RecordKind::TraceEntry)
+                    .expect("the store scans")
+                    .into_iter()
+                    .filter_map(|row| match row.into_record() {
+                        Record::TraceEntry(entry)
+                            if entry.kind == TraceLabel::Request.kind()
+                                && matches!(entry.payload_ref, PayloadRef::Stored(_)) =>
+                        {
+                            Some(entry.id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(requests.len() >= 16, "the session's requests are stored");
+                for request in requests {
+                    assert_eq!(
+                        trace_error(kernel(ports.clone()).rebuild_prompt(request)),
+                        TraceError::MissingManifest
+                    );
+                }
+                drop(ports);
+                std::fs::remove_dir_all(&dir).expect("the case's directory is removed");
+            }
         }
     }
 }

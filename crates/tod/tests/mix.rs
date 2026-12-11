@@ -1,0 +1,603 @@
+mod mix {
+    use std::collections::BTreeMap;
+
+    use tod::mix::{
+        self, COMPARTMENTS, DISTINCT, EVENTS, MixEvent, REPEATS, SIZE_TABLE, Stream, events,
+        payload, word, zipf,
+    };
+    use tod::{Footprint, measure_line};
+    use tod_core::records::ContentHash;
+
+    /// The ticket pins this hash, which a reference generator written apart from this code gave. commentlint: allow(JUDGE)
+    const DIGEST: &str = "b258138eacbb252f146d29e8e2bd0747dd30f56cfb05605ccab2e587bc873bcd";
+    const DIGEST_INPUT_LEN: usize = 7_254_474;
+
+    fn hex(hash: &ContentHash) -> String {
+        hash.as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn digest_line(event: &MixEvent) -> String {
+        format!(
+            "{} {} {} {} {} {} {} {} {}\n",
+            event.compartment,
+            event.source,
+            event.task,
+            event.subject,
+            event.kind,
+            u8::from(event.correlated),
+            event.delivery_key,
+            event.payload,
+            event.len
+        )
+    }
+
+    #[test]
+    fn the_size_table_sums_to_1_024_000() {
+        assert_eq!(SIZE_TABLE.iter().sum::<u64>(), 1_024_000);
+        assert_eq!(
+            SIZE_TABLE.iter().sum::<u64>() * (DISTINCT / 250),
+            mix::DISTINCT_BYTES
+        );
+    }
+
+    #[test]
+    fn events_0_and_its_first_payloads_hash_to_the_pinned_digest() {
+        let events = events(0);
+        let mut input = Vec::new();
+        let mut lengths = BTreeMap::new();
+        for event in &events {
+            input.extend_from_slice(digest_line(event).as_bytes());
+            lengths.entry(event.payload).or_insert(event.len);
+        }
+        assert_eq!(
+            digest_line(&events[0]),
+            "3 6 295 225 6 0 e6fd83e2-5250-13e7-8cbf-05879bc6d793 0 3770\n"
+        );
+        for index in 0..256 {
+            input.extend_from_slice(&payload(0, index, lengths[&index]));
+        }
+        assert_eq!(input.len(), DIGEST_INPUT_LEN);
+        assert_eq!(hex(&ContentHash::of(&input)), DIGEST);
+    }
+
+    #[test]
+    fn the_stream_skew_and_word_vectors_hold() {
+        let mut draws = Stream::keyed(0, 0x70_6179_6C6F_6164, 0);
+        assert_eq!(
+            [draws.draw(), draws.draw(), draws.draw()],
+            [
+                0x8f42_2037_f527_2979,
+                0x6435_af4d_1f6e_189e,
+                0xa5cf_9645_3a17_9b25
+            ]
+        );
+        assert_eq!(
+            Stream::keyed(1, 0x776F_7264, 5).draw(),
+            0xe731_46da_3d4a_0dc5
+        );
+        assert_eq!(zipf(0xffff_0000_0000_1234, 12), 11);
+        assert_eq!(zipf(0, 12), 0);
+        assert_eq!(zipf(0x000b_0000_0000_ffff, 12), 4094);
+        let words = [
+            (0, "vj"),
+            (1, "ghed"),
+            (2, "uljllcx"),
+            (3, "udrbeimw"),
+            (4094, "sjkwshry"),
+        ];
+        for (rank, expected) in words {
+            assert_eq!(word(0, rank), expected.as_bytes(), "word(0, {rank})");
+        }
+    }
+
+    #[test]
+    fn the_payload_vectors_hold() {
+        let short = [
+            (0, 0, "00000000\ninindq 50629 epehti"),
+            (0, 1, "00000001\nbu sxdcazo fen vj v"),
+            (0, 74_999, "000124f7\nku eo eenqei uljllc"),
+            (1, 0, "00000000\nwinmn nt ml my yney"),
+        ];
+        for (seed, index, expected) in short {
+            assert_eq!(
+                String::from_utf8(payload(seed, index, 28)).expect("a payload is text"),
+                expected
+            );
+        }
+        let long = [
+            (
+                0,
+                42,
+                5000,
+                "0000002a\nclgbwnd tc 7317",
+                "e6811db1b8ac78db13d5f2057a00e3d74a080c8981b7e1279dfd06bb07be6697",
+            ),
+            (
+                0,
+                74_999,
+                88_383,
+                "000124f7\nku eo eenqei ul",
+                "f86cdea35d413477793336a95f124f3a5d4417d554a69d882ed2980dbdddf3ab",
+            ),
+            (
+                7,
+                123_456,
+                4096,
+                "0001e240\ntiqagla tijag i",
+                "42a2e42fc630adc4762b1dc13f7d08ed17bb8f3456344a4f4ade467a94366b6e",
+            ),
+        ];
+        for (seed, index, len, head, hash) in long {
+            let bytes = payload(seed, index, len);
+            assert_eq!(bytes.len(), len);
+            assert!(
+                bytes.starts_with(head.as_bytes()),
+                "payload({seed}, {index}, {len})"
+            );
+            assert_eq!(hex(&ContentHash::of(&bytes)), hash);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..2_000 {
+            assert!(
+                seen.insert(payload(0, index, 28)),
+                "payload {index} repeats another"
+            );
+        }
+    }
+
+    #[test]
+    fn the_event_vectors_of_seed_0_hold() {
+        let events = events(0);
+        assert_eq!(events.len() as u64, EVENTS);
+        let vectors = [
+            (0, (3, 6, 295, 0, 3770)),
+            (4, (0, 0, 424, 4, 413)),
+            (5, (0, 0, 208, 4, 413)),
+            (9, (3, 6, 359, 5, 9305)),
+        ];
+        for (at, expected) in vectors {
+            let event = &events[at];
+            let found = (
+                event.compartment,
+                event.source,
+                event.task,
+                event.payload,
+                event.len,
+            );
+            assert_eq!(found, expected, "event {at}");
+        }
+        let first = &events[0];
+        assert_eq!(
+            (first.subject, first.kind, first.correlated),
+            (225, 6, false)
+        );
+        assert_eq!(first.delivery_key, "e6fd83e2-5250-13e7-8cbf-05879bc6d793");
+    }
+
+    #[test]
+    fn seeds_0_to_3_each_repeat_25_000_payloads_of_their_own_compartment() {
+        for seed in 0..4 {
+            let events = events(seed);
+            let mut first: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut repeats = 0;
+            for event in &events {
+                assert!(
+                    event.source / 2 == event.compartment
+                        && event.task % COMPARTMENTS == event.compartment
+                );
+                match first.get(&event.payload) {
+                    Some(compartment) => {
+                        assert_eq!(
+                            *compartment, event.compartment,
+                            "seed {seed}: a repeat names its own compartment's payload"
+                        );
+                        repeats += 1;
+                    }
+                    None => {
+                        assert_eq!(
+                            event.payload,
+                            first.len() as u64,
+                            "seed {seed}: a new payload takes the next index"
+                        );
+                        first.insert(event.payload, event.compartment);
+                    }
+                }
+            }
+            assert_eq!(repeats, REPEATS, "seed {seed}");
+            assert_eq!(first.len() as u64, DISTINCT, "seed {seed}");
+            let summed: u64 = distinct_lengths(&events).values().sum();
+            assert_eq!(summed, mix::DISTINCT_BYTES, "seed {seed}");
+        }
+    }
+
+    fn distinct_lengths(events: &[MixEvent]) -> BTreeMap<u64, u64> {
+        events
+            .iter()
+            .map(|event| (event.payload, event.len as u64))
+            .collect()
+    }
+
+    #[test]
+    fn the_line_function_answers_only_for_the_whole_mix() {
+        let whole = Footprint {
+            events: 100_000,
+            writing_puts: 75_000,
+            distinct_bytes: 307_200_000,
+            bytes: 409_612_345,
+        };
+        assert_eq!(
+            measure_line("hot_bytes", &whole).as_deref(),
+            Some(r#"tod-measure {"measure": "hot_bytes", "value": 409612345}"#)
+        );
+        assert_eq!(
+            measure_line("bytes_per_event", &whole).as_deref(),
+            Some(r#"tod-measure {"measure": "bytes_per_event", "value": 4096.12345}"#)
+        );
+        for (bytes, value) in [
+            (409_600_000, "4096"),
+            (409_610_000, "4096.1"),
+            (307_200_001, "3072.00001"),
+        ] {
+            let footprint = Footprint { bytes, ..whole };
+            let line = format!(r#"tod-measure {{"measure": "bytes_per_event", "value": {value}}}"#);
+            assert_eq!(measure_line("bytes_per_event", &footprint), Some(line));
+        }
+        let short = [
+            Footprint {
+                events: 99_999,
+                ..whole
+            },
+            Footprint {
+                writing_puts: 74_999,
+                ..whole
+            },
+            Footprint {
+                distinct_bytes: 307_199_999,
+                bytes: 409_612_345,
+                ..whole
+            },
+            Footprint {
+                bytes: 307_199_999,
+                ..whole
+            },
+        ];
+        for footprint in short {
+            for measure in ["hot_bytes", "bytes_per_event"] {
+                assert_eq!(measure_line(measure, &footprint), None, "{footprint:?}");
+            }
+        }
+        for measure in ["burst_intake", "hot-bytes", ""] {
+            assert_eq!(measure_line(measure, &whole), None);
+        }
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    use disk::*;
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    mod disk {
+        pub use std::fs;
+        pub use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        pub use std::path::{Path, PathBuf};
+        pub use std::sync::Arc;
+
+        pub use rusqlite::{Connection, OpenFlags};
+        pub use tod::footprint::{self, START, take_in};
+        pub use tod::stores::{self, BLOBS, RECORDS};
+        pub use tod_blob_fs::{Durability, FsBlobStore};
+        pub use tod_core::ports::blob_store::BlobStore;
+        pub use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
+        pub use tod_core::records::{CompartmentId, EventStatus, Timestamp};
+        pub use tod_store_sqlite::{SqliteStore, system_clock};
+
+        pub fn scratch(name: &str) -> PathBuf {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("the scratch directory is made");
+            dir
+        }
+
+        /// `walk` gives the test an independent count of bytes allocated to regular files under `dir`.
+        pub fn walk(dir: &Path) -> u64 {
+            let mut sum = 0;
+            for entry in fs::read_dir(dir).expect("the directory reads") {
+                let path = entry.expect("the entry reads").path();
+                let found = fs::symlink_metadata(&path).expect("the entry's metadata reads");
+                if found.is_dir() {
+                    sum += walk(&path);
+                } else if found.is_file() {
+                    sum += found.blocks() * 512;
+                }
+            }
+            sum
+        }
+
+        pub fn names(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .expect("the directory reads")
+                .map(|entry| {
+                    entry
+                        .expect("the entry reads")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        }
+
+        pub fn file_name(compartment: CompartmentId) -> String {
+            let bytes = compartment.scope().to_bytes();
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                + ".db"
+        }
+
+        pub fn host() -> tod_store_sqlite::HostClock {
+            Arc::new(system_clock)
+        }
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_creates_both_stores_under_one_root_and_opens_them_again() {
+        let dir = scratch("mix-stores-create");
+        let root = dir.join("root");
+        let (records, blobs) = stores::create(&root).expect("both stores are made");
+        assert_eq!(blobs.durability(), Durability::Full);
+        drop((records, blobs));
+        let mode = fs::metadata(&root)
+            .expect("the root's metadata reads")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(names(&root), [BLOBS, RECORDS]);
+        let (records, blobs) = stores::open(&root).expect("both stores open again");
+        assert_eq!(blobs.durability(), Durability::Full);
+        assert!(
+            records
+                .scan(RecordKind::Event)
+                .expect("the store scans")
+                .is_empty()
+        );
+        drop((records, blobs));
+        assert!(matches!(
+            stores::create(&root),
+            Err(stores::Error::Records(_))
+        ));
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_open_creates_nothing() {
+        let dir = scratch("mix-stores-open-empty");
+        assert!(matches!(stores::open(&dir), Err(stores::Error::Records(_))));
+        assert_eq!(names(&dir), Vec::<String>::new());
+        let absent = dir.join("absent");
+        assert!(matches!(
+            stores::open(&absent),
+            Err(stores::Error::Records(_))
+        ));
+        assert!(!absent.exists());
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_refuses_a_root_with_one_store_of_the_two() {
+        let dir = scratch("mix-stores-one");
+        let records_only = dir.join("records-only");
+        fs::create_dir(&records_only).expect("the root is made");
+        drop(
+            SqliteStore::create(&records_only.join(RECORDS), host())
+                .expect("the record store is made"),
+        );
+        let blobs_only = dir.join("blobs-only");
+        fs::create_dir(&blobs_only).expect("the root is made");
+        drop(
+            FsBlobStore::create(&blobs_only.join(BLOBS), Durability::Full)
+                .expect("the blob store is made"),
+        );
+        for (root, held) in [(&records_only, RECORDS), (&blobs_only, BLOBS)] {
+            assert!(
+                matches!(stores::create(root), Err(stores::Error::OneStore)),
+                "create: {held}"
+            );
+            assert!(
+                matches!(stores::open(root), Err(stores::Error::OneStore)),
+                "open: {held}"
+            );
+            assert_eq!(names(root), [held], "the root keeps its one store alone");
+        }
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_open_refuses_a_blob_store_made_with_nosync() {
+        let dir = scratch("mix-stores-nosync");
+        drop(SqliteStore::create(&dir.join(RECORDS), host()).expect("the record store is made"));
+        drop(
+            FsBlobStore::create(&dir.join(BLOBS), Durability::NoSync)
+                .expect("the blob store is made"),
+        );
+        assert!(matches!(stores::open(&dir), Err(stores::Error::NotFull)));
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn the_footprint_of_2000_events_equals_a_walk_and_reads_back() {
+        const TAKEN: usize = 2_000;
+        let dir = scratch("mix-footprint-2000");
+        let footprint = take_in(&dir, TAKEN as u64).expect("the footprint takes the events in");
+        let events = &events(0)[..TAKEN];
+        let mut distinct: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+        for event in events {
+            distinct.insert((event.compartment, event.payload), event.len);
+        }
+        assert_eq!(footprint.events, TAKEN as u64);
+        assert_eq!(footprint.writing_puts, distinct.len() as u64);
+        assert_eq!(
+            footprint.distinct_bytes,
+            distinct.values().sum::<usize>() as u64
+        );
+        let (records_dir, blobs_dir) = (dir.join(RECORDS), dir.join(BLOBS));
+        assert_eq!(footprint.bytes, walk(&records_dir) + walk(&blobs_dir));
+
+        let records = SqliteStore::open(&records_dir, host()).expect("the record store opens");
+        let blobs = FsBlobStore::open(&blobs_dir).expect("the blob store opens");
+        let mut stored = BTreeMap::new();
+        for row in records.scan(RecordKind::Event).expect("the store scans") {
+            let Record::Event(event) = row.into_record() else {
+                panic!("a scan of events returns events");
+            };
+            stored.insert(event.delivery_id.key().as_str().to_owned(), event);
+        }
+        assert_eq!(stored.len(), TAKEN, "every event scans back once");
+        let mut compartments: BTreeMap<u64, CompartmentId> = BTreeMap::new();
+        for (at, event) in (0_u64..).zip(events) {
+            let found = &stored[&event.delivery_key];
+            let compartment = *compartments
+                .entry(event.compartment)
+                .or_insert(found.compartment);
+            let source = format!("mix-source-{}", event.source);
+            let bytes = payload(0, event.payload, event.len);
+            assert_eq!(found.compartment, compartment, "event {at}");
+            assert_eq!(found.delivery_id.source().as_str(), source, "event {at}");
+            assert_eq!(
+                found.kind.as_str(),
+                format!("mix.kind.{}", event.kind),
+                "event {at}"
+            );
+            assert_eq!(found.payload_hash, ContentHash::of(&bytes), "event {at}");
+            assert_eq!(
+                found.created_at,
+                Timestamp::from_millis(START + at),
+                "event {at}"
+            );
+            assert_eq!(found.status, EventStatus::Pending, "event {at}");
+            assert_eq!(
+                found.correlation_id.is_some(),
+                event.correlated,
+                "event {at}"
+            );
+            assert!(
+                found.task.is_some() && found.subjects.len() == 1,
+                "event {at}"
+            );
+        }
+        assert_eq!(compartments.len() as u64, COMPARTMENTS);
+        for ((compartment, index), len) in &distinct {
+            let bytes = payload(0, *index, *len);
+            let read = blobs.get(compartments[compartment], &ContentHash::of(&bytes));
+            assert_eq!(
+                read.expect("the blob store reads"),
+                Some(bytes),
+                "payload {index}"
+            );
+        }
+        drop((records, blobs));
+
+        for (index, compartment) in &compartments {
+            let file = blobs_dir.join(file_name(*compartment));
+            let connection = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("the compartment's file opens");
+            let rows: i64 = connection
+                .query_row("SELECT count(*) FROM blob", [], |row| row.get(0))
+                .expect("the row count reads");
+            let held = distinct.keys().filter(|(at, _)| at == index).count() as i64;
+            assert_eq!(
+                rows, held,
+                "compartment {index} holds one row for each distinct payload"
+            );
+        }
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    /// A reader holds the record store's file open while the footprint runs, so the engine keeps its log and
+    /// index when the footprint drops its handle.
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn the_footprint_fails_where_an_engine_log_remains() {
+        let dir = scratch("mix-footprint-log");
+        let log = dir.join(RECORDS).join("store.db-wal");
+        let (opened, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let reader = std::thread::spawn({
+            let file = dir.join(RECORDS).join("store.db");
+            move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !log.exists() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the store's log appears"
+                    );
+                    std::thread::yield_now();
+                }
+                let connection =
+                    Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .expect("the reader opens the store's file");
+                connection
+                    .busy_timeout(std::time::Duration::from_secs(5))
+                    .expect("the reader sets its timeout");
+                let _: i64 = connection
+                    .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+                    .expect("the reader reads");
+                opened.0.send(()).expect("the case waits");
+                release.1.recv().expect("the case releases the reader");
+            }
+        });
+        let taken = take_in(&dir, 2_000);
+        opened
+            .1
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the reader held the file open");
+        release.0.send(()).expect("the reader waits");
+        reader.join().expect("the reader ends");
+        assert!(
+            matches!(taken, Err(footprint::Error::EngineFile)),
+            "{taken:?}"
+        );
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    #[ignore = "takes the whole mix in; run by name for the split"]
+    fn footprint_split() {
+        let dir = scratch("mix-footprint-split");
+        let footprint = take_in(&dir, EVENTS).expect("the footprint takes the mix in");
+        let (records, blobs) = (walk(&dir.join(RECORDS)), walk(&dir.join(BLOBS)));
+        fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+        let sum = records + blobs;
+        assert_eq!(sum, footprint.bytes);
+        let line =
+            |measure, value| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#);
+        assert_eq!(
+            measure_line("hot_bytes", &footprint),
+            Some(line("hot_bytes", sum.to_string()))
+        );
+        let fraction = format!("{:05}", sum % 100_000);
+        let per_event = match fraction.trim_end_matches('0') {
+            "" => (sum / 100_000).to_string(),
+            digits => format!("{}.{digits}", sum / 100_000),
+        };
+        assert_eq!(
+            measure_line("bytes_per_event", &footprint),
+            Some(line("bytes_per_event", per_event))
+        );
+        println!(
+            "records {records} blobs {blobs} distinct_bytes {} blobs_beyond_distinct {} distinct_payloads {}",
+            footprint.distinct_bytes,
+            blobs - footprint.distinct_bytes,
+            footprint.writing_puts
+        );
+    }
+}

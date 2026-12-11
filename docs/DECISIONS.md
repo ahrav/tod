@@ -2833,3 +2833,119 @@ new entry loosen a budget. A budget only tightens: a change may raise a higher-i
 lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
 each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
 measurement above a budget goes to the campaign's lead.
+
+### The event mix, version 1
+
+The module `mix` of the library target of the package `tod` defines the fixed event mix once, in wrapping
+64-bit integer arithmetic, shifts, xor and remainder, so every host computes the same mix for a seed. It is the
+load that `bytes_per_event` and `hot_bytes` take in. Its parameters and the evidence for each:
+
+| Parameter | Value | Evidence |
+|---|---|---|
+| Events | 100,000, one payload each | Large enough that the stores' fixed costs (headers, the first pages of each file) fall below 1 percent of the reading |
+| Repeats | exactly 25,000, each of an earlier payload of its own compartment | An estimate of the repeat share, recorded as OQ3 of the specification; the first deployment's measurement replaces it |
+| Distinct payloads | 75,000, summing to 307,200,000 bytes for every seed | The build plan's budget of 4,096 bytes for each event; 250 sizes, each the length of 300 payloads, with a mean of 4,096 and a long tail to 88,383 |
+| Compartments, sources | 4 compartments, 8 sources (two for each) | The smallest set that exercises the compartment in the blob store's key and more than one source cursor per compartment |
+| Tasks, subjects, kinds | 500 tasks (task `t` in compartment `t % 4`), 2,000 subjects, 8 kind labels | Spread enough that no record field repeats in every row |
+| Correlation | one event in eight, by draw | Fills the correlation index column for a part of the pending events |
+| Payload text | an index line, then lines of one of 255 topics over 511 shapes and 4,095 words | Text with the skew of real reports; nothing is compressed in this increment, so no reading depends on the content |
+
+The streams, the event list, the attributes and the payload text follow decision 10 of the specification
+word for word. A test of `tests/mix.rs` pins a BLAKE3 digest of `events(0)` and its first 256 payloads, which a
+reference generator written apart from this code gave, beside the vectors of each layer. A change of the mix
+moves every later reading, so it is a new entry here that names this one, with the new digest.
+
+### The mix's record values
+
+The footprint turns each event of the mix into records with these values, fixed before any full reading
+existed:
+
+- The clock starts at 1,800,000,000,000 milliseconds and advances one millisecond for each event: event `i` is
+  built at the start plus `i`, which is also its `created_at`.
+- The `SourceId` of source `s` is `mix-source-<s>`; the kind label of kind `k` is `mix.kind.<k>`; the delivery
+  key is the 36-character key of the attribute stream.
+- The `n`th mint draws twice from `Stream(0, 0x6964, n)`, the first draw the high 64 bits. Mints 0 to 3 are the
+  four scopes, one bounding each compartment, whose `CompartmentId` is derived from it; 4 to 503 the tasks; 504
+  to 2,503 the subjects; all at the start time. Event `i` mints its `EventId` at `n = 2,504 + 2 i` and, where it
+  carries one, its `CorrelationId` at `n = 2,505 + 2 i`, at its own time. An id that cannot be minted is an
+  error of the footprint.
+- An event holds its compartment's scope and compartment, its one subject, its kind label, its delivery id
+  (the source's text and the key), the hash its put returned, the status `Pending`, `task` set to its task's id,
+  and its correlation id where it carries one.
+- Each source has one cursor, with its compartment's scope and compartment, the start position, a staleness
+  bound of 60,000 milliseconds, and as `created_at` the time of the first event of the chunk that first puts
+  it. The first chunk whose first event names a source puts its cursor under `Absent`; each later such chunk
+  puts the same cursor under its stored version.
+
+### The footprint takes the mix in as intake will, and its counting rule
+
+The module `footprint` makes its two stores itself, in `records` and `blobs` under the directory it is given:
+the record store through `SqliteStore::create` with a stepped host clock, and the blob store through
+`FsBlobStore::create` with `Durability::NoSync`. It takes the events in at seed 0 in mix order, in chunks of 30,
+the intake commit bound of issue #1: for each event one `put` of its payload, then one commit for each chunk
+that holds its events, each under `Expect::Absent`, and the cursor of the chunk's first event's source. A
+payload's put returns before the commit that names its hash. It writes events and source cursors alone and
+runs only the adapters' own statements, so no statement of its own rewrites or compacts a store; `rusqlite`
+stands under the package's `[dev-dependencies]` alone. One stepped clock drives the minted ids and the record
+store's host clock, and the draws are seeded, so two runs write the same rows. A refused put or commit is an
+error.
+
+The counts it returns are its own tallies: the events it committed; the puts whose pair of compartment and
+returned hash the run had not seen before; the summed length of those payloads. They show that the whole mix
+went in. That the store keeps a repeat once is shown by the blob store's acceptance case and by the row count
+of the 2,000-event case of `tests/mix.rs`.
+
+The counting rule: after the mix is taken in and both stores are dropped, the footprint is the sum, over every
+regular file under the two store directories, of the bytes the filesystem allocates to the file, its block
+count times 512. Directories are left out of the sum, and the routine fails where a name ending in `-wal` or
+`-shm` remains. `hot_bytes` is that sum; `bytes_per_event` is that sum divided by 100,000, printed exactly.
+Both are read on a local filesystem with 4 KiB blocks that stores bytes as written.
+
+One pure function of the library, `measure_line`, returns a measure's line from the routine's result. It
+returns the line only for 100,000 events, 75,000 writing puts, a distinct sum of at least 307,200,000 and a byte
+sum at least the distinct sum, and `None` for any other result, so a reading of a store that did not take the
+whole mix in is never printed. Each of the two bench mains is one call of `footprint::bench` with its own target
+name and the target's scratch directory, `CARGO_TARGET_TMPDIR`, which the compiler fills in: it removes its
+directory before and after, takes the mix in once, prints what the line function returns, and where that is
+`None` prints nothing to standard output and exits with a failure. A bench main holds no number and reads no
+environment variable.
+
+### The package `tod` wires the two stores behind two features
+
+This entry replaces, for the package `tod`, the role of "Four crates, each with its layer" and the start
+with no dependency that the entry states: the package's role is the `tod` binary, the wiring of the two stores,
+the event mix and the bench targets of the six measures. `tod-core` becomes a dependency of the library target. `tod-store-sqlite` and `tod-blob-fs` are
+optional dependencies behind the features `store-sqlite` and `blob-fs`, both on by default. The modules
+`stores` and `footprint`, the benches `bytes_per_event` and `hot_bytes` (by `required-features`) and the tests
+that use them compile only with both features on; the mix, the line function and the budget table need
+neither. The package's `src/` implements no port. No new crate enters the lock file: the three dependencies are
+workspace crates, and `rusqlite` under `[dev-dependencies]` takes the workspace's one declaration, so `cargo
+deny check` and `cargo machete` judge the same graph as before.
+
+`stores::create(root)` and `stores::open(root)` each return the two handles or the module's own error, which
+holds an adapter's error or the wiring's refusal. The record store stands in `records` and the blob store in
+`blobs` under the root; `create` makes the root with mode 0700 where it is absent, passes the record store the
+system clock of its crate and makes the blob store with `Full`. A root that holds exactly one of the two is
+refused by both functions with `OneStore`, and `open` refuses a blob store whose marker is not `Full` with
+`NotFull`, so the wiring never starts one store empty beside the other's data. `open` creates nothing. A record
+store handle whose rollback left its transaction open answers `Unavailable` to every call; the wiring then
+opens new handles through `open`, which hands `from_connection` a connection of its own with no authorizer.
+
+### `bytes_per_event` and `hot_bytes` are measured
+
+This entry replaces in part "Bench targets print budgets, and a budget only tightens" and "No entry loosens a
+budget". The budget table `BUDGETS` holds four rows: `burst_intake`, `recovery_throughput`,
+`oldest_pending_age` and `cost_per_accepted_report`, whose bench targets still print their budgets. The
+constant `MEASURED` names `bytes_per_event` and `hot_bytes`, whose bench targets print a measurement through
+the footprint and `measure_line`. The unit test over the manifest compares its bench targets with the four
+rows and the two measured names. Every other line of the two replaced entries stands: a budget only tightens,
+and a later reading is held against these.
+
+| Measure | Budget it replaces | First reading |
+|---|---|---|
+| `bytes_per_event` | 4,096 | 3740.75392 |
+| `hot_bytes` | 409,600,000 | 374,075,392 |
+
+The first readings come from `cargo bench -p tod --bench bytes_per_event` and `--bench hot_bytes` on the
+aarch64 host, each run twice with equal values. Both are at or under their budgets, and `bytes_per_event` is
+above 3,072, the floor below which a reading would show compression that this increment does not have.
