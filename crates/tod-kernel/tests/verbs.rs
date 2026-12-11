@@ -3773,6 +3773,22 @@ fn a_failed_read_at_each_place_ends_the_queue_the_context_and_the_tree_cancel() 
                 store.after_read(move || faults.fail_next_read(PortErrorKind::Unavailable));
                 (2..nth).for_each(|_| store.after_read(|| ()));
             }
+            let poll = || {
+                let before = snapshot(rig.observer());
+                let count = store.records().commits();
+                let result = call(&rig, lease.task);
+                assert_eq!(
+                    snapshot(rig.observer()),
+                    before,
+                    "{name}: poll changed records after read {nth}"
+                );
+                assert_eq!(
+                    store.records().commits(),
+                    count,
+                    "{name}: poll committed after read {nth}"
+                );
+                result
+            };
             if commits {
                 let first = call(&rig, lease.task);
                 if store.ran().read_faults == 0 {
@@ -3781,7 +3797,7 @@ fn a_failed_read_at_each_place_ends_the_queue_the_context_and_the_tree_cancel() 
                 }
                 assert_eq!(first, Err(KernelError::Unavailable), "{name}: read {nth}");
             } else if nth > reads {
-                assert_eq!(call(&rig, lease.task), Ok(()), "{name}: every read answers");
+                assert_eq!(poll(), Ok(()), "{name}: every read answers");
                 assert_eq!(store.ran().read_faults, 0, "{name}: {reads} indexed reads");
                 break;
             } else {
@@ -3795,7 +3811,11 @@ fn a_failed_read_at_each_place_ends_the_queue_the_context_and_the_tree_cancel() 
                 assert_eq!(store.ran().read_faults, 1, "{name}: read {nth} failed");
             }
             assert_eq!(
-                call(&rig, lease.task),
+                if commits {
+                    call(&rig, lease.task)
+                } else {
+                    poll()
+                },
                 Ok(()),
                 "{name}: the repeat after read {nth}"
             );

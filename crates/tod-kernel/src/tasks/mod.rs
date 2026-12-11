@@ -336,7 +336,7 @@ impl Kernel {
             }
             let children = self
                 .holding_as(&IndexEntry::ChildOf(node), |(child, _): (Task, u64)| {
-                    child.id
+                    Ok(child.id)
                 })?;
             nodes.extend(children.into_iter().map(|child| (child, false)));
         }

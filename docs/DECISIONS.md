@@ -3682,6 +3682,24 @@ answers a cancel that overtook it. The runs take `--test-tool=nextest` on the co
 holds no cargo-mutants configuration file and the baseline under `cargo test` is red in `tod-core`'s sealed
 binary.
 
+### Read grants for pending event IDs and replay of tree cancellation
+
+This entry extends the wake-context rule in "Lease renewal, the work queue, the wake context and a cancel that
+reaches the task tree". Intake stores the source cursor's compartment on each event. Its task binding identifies
+the recipient and conveys no read grant. The wake projection therefore requires every scope in the chain to grant
+read access to each pending event's compartment. It reuses the task's grant for events in that compartment. A
+denial ends the call with `Denied(Read)` and returns no partial list. Successful calls keep the same ordering and
+scope-version check. The check uses the event and scopes already loaded by the projection.
+
+The same entry's cancellation guarantee requires the caller to retain the root ID and replay the command after an
+interruption. `next_work` reports claimable tasks and due waits; it does not discover unfinished cancellation
+commands. A host that acknowledges durable cancellation requests must retain the command until `cancel_task`
+returns `Ok`. Resuming from the ordinary work queue alone does not provide that guarantee.
+
+The tree case supersedes the earlier fixture description: it finishes the task under its lease, then places the
+open wait directly in the store. The case checks how cancellation treats that stored state without requiring two
+overlapping calls under the same lease.
+
 ### Indexed intake, wait registration and refused opens
 
 This entry revises "Two general indexed reads and eight index entries". Intake completes every delivery lookup

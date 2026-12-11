@@ -9,9 +9,9 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CompartmentId, CorrelationId, EffectKind, EventId, EventStatus, FencingToken, GoalVersion, Key,
-    OperationId, OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState, Timestamp, Wait,
-    WaitState, WorkerId,
+    CancelRule, CompartmentId, CorrelationId, EffectKind, EventId, EventStatus, FencingToken,
+    GoalVersion, Key, OperationId, OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState,
+    Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     DueWait, EffectRequest, LEASE_TERM_MS, Lease, SettleOutcome, Settlement, Step, StepEnd,
@@ -178,7 +178,7 @@ fn scope_of(rig: &Rig, scope: ScopeId) -> Scope {
 const CANCEL: &str = "acceptance::p3::cancel_reaches_task_tree";
 
 /// `rows` records the subtree under `root` as stored before the cancel. `waits` pairs wait ids with their task
-/// ids. `unswept` identifies the wait registered during the finish commit of `done`.
+/// ids.
 struct Tree {
     rig: Rig,
     root: TaskId,
@@ -285,26 +285,21 @@ fn tree_of(seed: u64) -> Tree {
     let mut waits = Vec::new();
     live(&rig, &holder, root, Life::Running, &mut waits);
     let finishing = holder.kernel.claim(done).unwrap();
-    let far = store_now(&rig) + 100 * LEASE_TERM_MS;
-    let hooked = Hooked::over(rig.worker_store());
-    let finisher = kernel_of(
-        &rig,
-        hooked.clone(),
-        rig.destination.sharing("finisher", vec![]),
-    );
-    let unswept = rig.correlation();
-    let (registrar, same) = (Worker::new(&rig, START), finishing.clone());
-    hooked.before_commit(move || {
-        let registered = registrar.kernel.register_wait(&same, wait_on(unswept, far));
-        assert_eq!(registered, Ok(WaitState::Open));
-    });
     let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
-    assert_eq!(finisher.commit_step(&finishing, finish), Ok(()));
-    assert_eq!(
-        hooked.ran().before_commit,
-        1,
-        "the registration ran inside the finish"
+    assert_eq!(holder.kernel.commit_step(&finishing, finish), Ok(()));
+    assert_eq!(rig.task(done).0.state, TaskState::Done);
+    let unswept = rig.correlation();
+    let open = Wait::new(
+        unswept,
+        done,
+        Trigger::CompletionEvent,
+        at(store_now(&rig) + 100 * LEASE_TERM_MS),
+        CancelRule::WithTask,
+        rig.scope,
+        CompartmentId::of(rig.scope),
+        rig.at(),
     );
+    rig.put(Record::Wait(open));
     assert_eq!(rig.wait(unswept).state, WaitState::Open);
     live(
         &rig,
