@@ -3,11 +3,14 @@
 
 use std::fmt;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The kind of a port's failure, by what the adapter knows of the call's effect.
 ///
 /// The set is open, so the core can add a kind without breaking a match in another crate. A caller outside
 /// this crate that acts on a failed call must treat a kind it does not know as `OutcomeUnknown` on a call that
-/// writes, and as a failed read on a read.
+/// writes, and as a failed read on a read. The stored form holds a kind as its variant's number in declaration
+/// order, and a stored number past the last variant is refused at decode; `docs/DECISIONS.md` records the rule
+/// under "Stored form".
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PortErrorKind {
@@ -31,6 +34,8 @@ impl fmt::Display for PortErrorKind {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "stored::PortError")]
 /// A port's failure: its kind and a detail for a person to read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PortError {
@@ -67,6 +72,51 @@ impl PortError {
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+}
+
+/// Why a stored `PortError` was refused: its detail is longer than `PortError::MAX_DETAIL_LEN` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailTooLong;
+
+impl fmt::Display for DetailTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the detail is longer than its bound")
+    }
+}
+
+impl std::error::Error for DetailTooLong {}
+
+/// The checked conversion, the public form of the one a decode runs. It keeps a detail of up to `MAX_DETAIL_LEN`
+/// bytes as it is and refuses a longer one with `DetailTooLong`, where `new` cuts it, so a stored detail is read
+/// back whole or not at all.
+impl TryFrom<(PortErrorKind, String)> for PortError {
+    type Error = DetailTooLong;
+
+    fn try_from((kind, detail): (PortErrorKind, String)) -> Result<Self, Self::Error> {
+        if detail.len() <= Self::MAX_DETAIL_LEN {
+            Ok(Self { kind, detail })
+        } else {
+            Err(DetailTooLong)
+        }
+    }
+}
+
+impl TryFrom<stored::PortError> for PortError {
+    type Error = DetailTooLong;
+
+    fn try_from(stored: stored::PortError) -> Result<Self, Self::Error> {
+        Self::try_from((stored.kind, stored.detail))
+    }
+}
+
+/// The input a decode reads a `PortError` from: a struct of the same name, fields and field order as the one
+/// `PortError`'s `Serialize` writes, so both directions take one shape before the detail's bound is checked.
+mod stored {
+    #[derive(serde::Deserialize)]
+    pub struct PortError {
+        pub kind: super::PortErrorKind,
+        pub detail: String,
     }
 }
 
