@@ -47,7 +47,8 @@ impl TaskEngine for InMemoryTaskEngine {
 /// shared engine passes fresh tasks and a fresh `run` for each call. The engine keeps each grant live while the
 /// suite runs. The suite sees one grant per task, so it checks the first grant's token against the initial one
 /// and leaves the rise across holders to a case whose engine can end a hold. Each holder then claims its task
-/// again, after the other workers were refused, and gets its grant's token.
+/// again, after the other workers were refused, and gets its grant's token, and after each such repeat every
+/// task stays refused to the rival and to the worker last refused on it.
 pub fn conformance(engine: &dyn TaskEngine, tasks: [TaskId; 2], run: u64) {
     assert_ne!(tasks[0], tasks[1], "the caller passes two distinct tasks");
     let at = Timestamp::from_millis(0);
@@ -74,23 +75,31 @@ pub fn conformance(engine: &dyn TaskEngine, tasks: [TaskId; 2], run: u64) {
             "a second worker's claim on a held task gives none, and again after a refusal"
         );
     }
+    let last_refused = [(tasks[0], second), (tasks[1], first)];
     for (task, worker, granted) in grants {
         assert_eq!(
             engine.claim(task, worker),
             Ok(granted),
             "a repeat claim by the holder of a live grant reports that grant's token and is no new grant"
         );
-        assert_eq!(
-            engine.claim(task, rival),
-            Ok(None),
-            "a holder's repeat claim keeps its grant against another worker"
-        );
+        for (held, contender) in last_refused {
+            for other in [rival, contender] {
+                assert_eq!(
+                    engine.claim(held, other),
+                    Ok(None),
+                    "a holder's repeat claim keeps every live grant against another worker"
+                );
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InMemoryTaskEngine, TaskEngine, conformance};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use super::{FIRST_GRANT, InMemoryTaskEngine, TaskEngine, conformance};
     use crate::port_error::PortError;
     use crate::records::{FencingToken, TaskId, Timestamp, WorkerId};
 
@@ -121,5 +130,72 @@ mod tests {
     )]
     fn the_suite_refuses_a_new_grant_on_a_holders_repeat_claim() {
         conformance(&Regrants::default(), tasks(), 1);
+    }
+
+    /// What a holder's repeat claim does besides reporting the first grant's token.
+    #[derive(Clone, Copy)]
+    enum Repeat {
+        /// Hands the task to the worker last refused on it.
+        HandsOff,
+        /// Ends every other task's grant.
+        EndsTheOthers,
+    }
+
+    /// Grants each task's first claim under token 1 and refuses other workers, and on a holder's repeat claim
+    /// reports token 1 and does what `repeat` names.
+    struct Shifts {
+        repeat: Repeat,
+        holders: Mutex<BTreeMap<TaskId, WorkerId>>,
+        refused: Mutex<BTreeMap<TaskId, WorkerId>>,
+    }
+
+    impl Shifts {
+        fn new(repeat: Repeat) -> Self {
+            Self {
+                repeat,
+                holders: Mutex::default(),
+                refused: Mutex::default(),
+            }
+        }
+    }
+
+    impl TaskEngine for Shifts {
+        fn claim(&self, task: TaskId, worker: WorkerId) -> Result<Option<FencingToken>, PortError> {
+            let mut holders = self.holders.lock().expect("no panic holds the lock");
+            let mut refused = self.refused.lock().expect("no panic holds the lock");
+            let Some(&holder) = holders.get(&task) else {
+                holders.insert(task, worker);
+                return Ok(Some(FIRST_GRANT));
+            };
+            if holder != worker {
+                refused.insert(task, worker);
+                return Ok(None);
+            }
+            match self.repeat {
+                Repeat::HandsOff => {
+                    if let Some(&next) = refused.get(&task) {
+                        holders.insert(task, next);
+                    }
+                }
+                Repeat::EndsTheOthers => holders.retain(|held, _| *held == task),
+            }
+            Ok(Some(FIRST_GRANT))
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a holder's repeat claim keeps every live grant against another worker"
+    )]
+    fn the_suite_refuses_a_handoff_to_the_last_refused_worker_on_a_repeat_claim() {
+        conformance(&Shifts::new(Repeat::HandsOff), tasks(), 1);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a holder's repeat claim keeps every live grant against another worker"
+    )]
+    fn the_suite_refuses_a_repeat_claim_that_ends_another_grant() {
+        conformance(&Shifts::new(Repeat::EndsTheOthers), tasks(), 1);
     }
 }

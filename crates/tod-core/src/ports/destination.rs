@@ -125,6 +125,7 @@ fn held<'a>(writes: &'a [(DestinationId, Write)], operation: &Operation) -> Opti
 
 impl Destination for InMemoryDestination {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        let named = ContentHash::of(payload) == operation.payload_hash;
         let mut state = self.lock();
         state
             .sends
@@ -132,7 +133,7 @@ impl Destination for InMemoryDestination {
         let lost = std::mem::take(&mut state.lose_next_response);
         let dropped = std::mem::take(&mut state.drop_next_request);
         assert!(
-            ContentHash::of(payload) == operation.payload_hash,
+            named,
             "the payload differs from the bytes the operation's payload_hash names"
         );
         let held = held(&state.writes, operation).map(|write| write.receipt.clone());

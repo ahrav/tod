@@ -312,25 +312,30 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         (arrivals.to_vec(), last),
         "reads return every delivery in push order and reach the last"
     );
-    for _ in 0..2 {
-        let batch = read(&source, Position::START, n + 1);
+    let prefix = |max: usize, rule: &str| {
+        let batch = read(&source, Position::START, max);
         let taken = batch.arrivals().len();
-        assert!(taken > 0, "a read returns a delivery while one is pending");
+        assert!(
+            (1..=n).contains(&taken),
+            "a read returns a delivery while one is pending, and no more than are pending: {rule}"
+        );
         assert_eq!(
             (batch.arrivals(), batch.position()),
             (&arrivals[..taken], positions[taken - 1]),
+            "{rule}"
+        );
+    };
+    for _ in 0..2 {
+        prefix(
+            n + 1,
             "a read consumes nothing: each unacknowledged read returns its own prefix of the arrivals and \
-             reaches its own last position"
+             reaches its own last position",
         );
     }
     for max in 1..=n {
-        let batch = read(&source, Position::START, max);
-        let taken = batch.arrivals().len();
-        assert!(taken > 0, "a read returns a delivery while one is pending");
-        assert_eq!(
-            (batch.arrivals(), batch.position()),
-            (&arrivals[..taken], positions[taken - 1]),
-            "a bounded read returns the earliest deliveries and reaches the last it returns"
+        prefix(
+            max,
+            "a bounded read returns the earliest deliveries and reaches the last it returns",
         );
     }
     let next = read(&source, p2, 1);
@@ -359,6 +364,11 @@ pub fn conformance(intake: &dyn Intake, push: &dyn Fn(&SourceId, Arrival), run: 
         "each source holds its own deliveries"
     );
 
+    assert_eq!(
+        drain(Position::START, n + 1),
+        (arrivals.to_vec(), last),
+        "reads consume nothing: before any acknowledgement a drain from the start returns every delivery"
+    );
     intake.ack(&source, p3).expect("ack answers");
     assert_eq!(
         drain(Position::START, n),
@@ -443,4 +453,103 @@ fn suite_arrivals(run: u64) -> [Arrival; 6] {
             Arrival::new(key, kind.clone(), Vec::new(), payload)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::{Arrival, Batch, InMemoryIntake, Intake, conformance, position_of};
+    use crate::port_error::PortError;
+    use crate::records::{Position, SourceId};
+
+    /// What the wrapper does to a read of `max` from the start.
+    #[derive(Clone, Copy)]
+    enum Pages {
+        /// Caps every read at two and three deliveries in turn.
+        Short,
+        /// Swaps the first two deliveries of the third read of six from the start.
+        SwapsOnARepeat,
+    }
+
+    /// An intake over one log that pages its answers as `pages` names, and records the length of each read
+    /// of six from the start.
+    struct Paged {
+        inner: InMemoryIntake,
+        pages: Pages,
+        reads: Mutex<(usize, Vec<usize>)>,
+    }
+
+    impl Paged {
+        fn new(pages: Pages) -> Self {
+            Self {
+                inner: InMemoryIntake::new(),
+                pages,
+                reads: Mutex::default(),
+            }
+        }
+    }
+
+    impl Intake for Paged {
+        fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+            let mut reads = self.reads.lock().expect("no panic holds the lock");
+            let cap = if reads.0.is_multiple_of(2) { 2 } else { 3 };
+            reads.0 += 1;
+            let paged = match self.pages {
+                Pages::Short => max.min(cap),
+                Pages::SwapsOnARepeat => max,
+            };
+            let batch = self.inner.read(source, after, paged)?;
+            if after != Position::START || max != 6 {
+                return Ok(batch);
+            }
+            reads.1.push(batch.arrivals().len());
+            if matches!(self.pages, Pages::SwapsOnARepeat) && reads.1.len() == 3 {
+                let mut arrivals = batch.arrivals().to_vec();
+                arrivals.swap(0, 1);
+                // No acknowledgement has come yet, so the log's own positions number the batch from 1.
+                let entries = arrivals
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, arrival)| (position_of(index + 1), arrival))
+                    .collect();
+                return Ok(Batch::new(after, entries).expect("the positions still rise"));
+            }
+            Ok(batch)
+        }
+
+        fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+            self.inner.ack(source, through)
+        }
+    }
+
+    fn run(intake: &Paged) {
+        let push = |source: &SourceId, arrival: Arrival| {
+            intake.inner.push(source, arrival);
+        };
+        conformance(intake, &push, 1);
+    }
+
+    #[test]
+    fn the_suite_passes_pages_that_differ_on_repeated_reads() {
+        let intake = Paged::new(Pages::Short);
+        run(&intake);
+        let lengths = intake
+            .reads
+            .lock()
+            .expect("no panic holds the lock")
+            .1
+            .clone();
+        // The first read of six from the start is the drain's; the next two are the repeated reads.
+        assert!(
+            lengths.len() >= 3 && lengths[1] != lengths[2] && lengths[1] > 0 && lengths[2] > 0,
+            "the two repeated reads of six from the start return pages of different lengths: {lengths:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a read consumes nothing")]
+    fn the_suite_refuses_a_repeated_read_out_of_order() {
+        run(&Paged::new(Pages::SwapsOnARepeat));
+    }
 }

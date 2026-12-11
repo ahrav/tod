@@ -321,6 +321,23 @@ mod tests {
             "the draw past the bound would repeat the next worker's first draw"
         );
         let last = first.ports().entropy.next_u128();
+        assert_eq!(
+            first.entropy.draws.load(Ordering::Relaxed),
+            bound,
+            "the last draw inside the bound brings the count to 2^31, where the draw past it starts"
+        );
+        let at_last = InMemoryEntropy::new(
+            seed.wrapping_add(
+                (bound - 1)
+                    .wrapping_mul(2)
+                    .wrapping_mul(SPLIT_MIX_INCREMENT),
+            ),
+        );
+        assert_eq!(
+            last,
+            at_last.next_u128(),
+            "the last draw inside the bound is the stream's draw at 2^31 - 1"
+        );
         assert_ne!(
             last & KEPT_BITS,
             next_first_draw & KEPT_BITS,
@@ -345,6 +362,11 @@ mod tests {
         // The family has made all but one of its calls, so the next call has the last ordinal.
         first.workers.store(last_ordinal - 1, Ordering::Relaxed);
         let last = first.worker().ports().entropy.next_u128();
+        assert_eq!(
+            first.workers.load(Ordering::Relaxed),
+            4_294_967_295,
+            "the last worker() call inside the bound takes ordinal 4,294,967,295, where the call past it starts"
+        );
         let seeded = InMemoryEntropy::new(
             seed.wrapping_add(last_ordinal.wrapping_mul(super::WORKER_STREAM_STRIDE)),
         );

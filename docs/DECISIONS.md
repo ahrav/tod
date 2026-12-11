@@ -729,6 +729,19 @@ control, so the core's case asserts that it still holds the write, with the drop
 a shot on an id that already holds a write, a redelivery with other bytes, `lookup` with a shot armed, the held
 writes right after each faulted call, the numbered receipts, and the two lists.
 
+### The in-memory destination checks a payload's hash, and the first suite reads its scans back
+
+This entry replaces the clause "and the in-memory adapter reads no hash" of "The destination is keyed by the
+operation id"; the rest of that entry stands. `InMemoryDestination::deliver` hashes the payload it is given and
+panics when `ContentHash::of(payload)` differs from `operation.payload_hash`, at the same point as its check of
+the destination's name: after it records the send and consumes every armed shot, before it reads or files a
+write. A caller that breaks the rule of `Destination::deliver` stops at its cause, also where a shot is armed
+or the id already holds a write; the panic is the in-memory adapter's and binds no other `Destination`. The
+first suite of the record store reads each row a scan returns again through `get` and expects that same row,
+after the step's own rule on the rows, so a store that breaks that rule fails it by name. A row of another
+writer that changes between the scan and the `get` fails that read-back, so beside the keys it mints a caller
+keeps other writers from committing a row of a kind the suite scans while a call runs.
+
 ### Six ports are called at M0 and thirteen are provisional
 
 The core's ports number nineteen at M0, each in its own file of `crates/tod-core/src/ports/` named by its port

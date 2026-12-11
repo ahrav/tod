@@ -73,7 +73,7 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
     let root = Scope::new(
         id,
         Authority::empty(),
-        Budget::capped_at(Cost::from_billionths(0)),
+        Budget::capped_at(Cost::from_billionths(5)),
         compartment,
         created_at,
     );
@@ -84,7 +84,7 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
             parent: None,
             goal_version: GoalVersion::INITIAL,
             authority: Authority::empty(),
-            budget: Budget::capped_at(Cost::from_billionths(0)),
+            budget: Budget::capped_at(Cost::from_billionths(5)),
             scope: id,
             compartment,
             created_at,
@@ -236,6 +236,16 @@ fn task_check_refuses_half_a_lease() {
         TaskState::Done,
         TaskState::Cancelled,
     ];
+    // A state added to the record fails to build here until the list above names it.
+    for state in states {
+        match state {
+            TaskState::Pending
+            | TaskState::Running
+            | TaskState::Waiting
+            | TaskState::Done
+            | TaskState::Cancelled => {}
+        }
+    }
     let tokens = [FencingToken::INITIAL, FencingToken::new(7).unwrap()];
     for serves in [Serves::Goal, Serves::Finding(subject(3))] {
         for parent_task in [None, Some(TaskId::mint(at(3), 2).unwrap())] {
@@ -559,6 +569,19 @@ fn source_cursor_builds_empty_and_full() {
     assert_eq!(cursor.checked_at, Some(at(140)));
     assert_eq!(cursor.last_failure, Some(last_failure.clone()));
     assert_ne!(cursor, expected);
+    let checked_only = SourceCursor {
+        checked_at: Some(at(140)),
+        ..expected.clone()
+    };
+    assert_ne!(checked_only, expected, "a cursor with checked_at alone set");
+    let failed_only = SourceCursor {
+        last_failure: Some(last_failure.clone()),
+        ..expected.clone()
+    };
+    assert_ne!(
+        failed_only, expected,
+        "a cursor with last_failure alone set"
+    );
     assert_eq!(
         cursor,
         SourceCursor {
@@ -595,6 +618,16 @@ fn note_builds_empty_and_full() {
     assert_eq!(note.subjects, [subject(8)]);
     assert_eq!(note.sources, sources);
     assert_ne!(note, expected);
+    let subjects_only = Note {
+        subjects: vec![subject(8)],
+        ..expected.clone()
+    };
+    assert_ne!(subjects_only, expected, "a note with subjects alone set");
+    let sources_only = Note {
+        sources: sources.clone(),
+        ..expected.clone()
+    };
+    assert_ne!(sources_only, expected, "a note with sources alone set");
     assert_eq!(
         note,
         Note {

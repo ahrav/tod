@@ -159,11 +159,14 @@ mod tests {
                 );
             }
         }
-        for kept in ['\u{2027}', '\u{202f}', '\u{2065}', '\u{206a}'] {
+        for kept in [
+            '\u{2027}', '\u{202f}', '\u{2065}', '\u{206a}', '\u{061b}', '\u{061d}', '\u{200d}',
+            '\u{2010}',
+        ] {
             assert_eq!(
                 PortError::new(PortErrorKind::Refused, &format!("a{kept}b")).to_string(),
                 format!("refused: a{kept}b"),
-                "{kept:?} beside an escaped range is written as it is"
+                "{kept:?} beside an escaped character or range is written as it is"
             );
         }
         let line_feed = PortError::new(PortErrorKind::Refused, "a\nb").to_string();

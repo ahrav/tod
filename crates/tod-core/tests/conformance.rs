@@ -357,10 +357,43 @@ mod conformance {
                 tracker_writes,
                 "a payload that differs from its hash writes nothing"
             );
+            let sent = fresh.sends(&tracker).len();
+            fresh.lose_next_response();
+            fresh.drop_next_request();
+            assert!(
+                stops(&|| drop(fresh.deliver(&named, b"other bytes"))),
+                "deliver stops at a payload other than its hash names with both shots armed"
+            );
+            assert_eq!(
+                fresh.sends(&tracker)[sent..].to_vec(),
+                vec![named.id],
+                "a payload that differs from its hash is recorded as a send"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                tracker_writes,
+                "a payload that differs from its hash writes nothing with both shots armed"
+            );
             assert_eq!(
                 fresh.deliver(&named, b"named"),
                 Ok(receipt(4)),
-                "the record's own bytes then write"
+                "the stopped call consumed both shots, and the record's own bytes then write"
+            );
+            let named_write = (named.id, b"named".to_vec(), receipt(4));
+            let tracker_writes = [tracker_writes, vec![named_write]].concat();
+            assert_eq!(
+                held(&fresh, &tracker),
+                tracker_writes,
+                "the record's own bytes write once"
+            );
+            assert!(
+                stops(&|| drop(fresh.deliver(&lost, b"not lost"))),
+                "deliver stops at a payload other than its hash names at an id that holds a write"
+            );
+            assert_eq!(
+                held(&fresh, &tracker),
+                tracker_writes,
+                "a payload that differs from its hash keeps the held write"
             );
         }
     }
@@ -1409,7 +1442,11 @@ mod conformance {
             assert_ne!(second.subjects, unbound.subjects);
             let other_task = TaskId::mint(later, 2).expect(mint);
             let other_correlation = CorrelationId::mint(later, 2).expect(mint);
-            assert_ne!((other_task, other_correlation), (task, correlation));
+            assert_ne!(other_task, task, "the second call takes a task of its own");
+            assert_ne!(
+                other_correlation, correlation,
+                "the second call takes a correlation id of its own"
+            );
             conformance(&router, &second, other_task, other_correlation);
         }
     }

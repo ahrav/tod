@@ -26,11 +26,12 @@ pub const TRANSACTION_BOUND: usize = 64;
 /// once the whole commit survives a restart of that store.
 pub trait RecordStore: Send + Sync {
     /// The store clock returns nondecreasing timestamps. The kernel uses that clock for every timestamp it
-    /// stores. Two promises hold for every store: readings on one handle never go back, and after a commit
-    /// applied on any handle, every later `now` on any handle returns at least every reading that handle took
-    /// before the commit. The check of [`conformance`] that `now` never goes back across handles is a
-    /// requirement on the handles a caller passes to that suite: handles that share one clock, as the in-memory
-    /// store's handles do.
+    /// stores. Two promises follow from the trait's rule that readings which do not overlap never decrease:
+    /// readings on one handle never go back, and a `now` on any handle that starts after a commit has applied
+    /// returns at least every reading the committing handle took before that commit. The check of
+    /// [`conformance`] that `now` never goes back across handles is a requirement on the handles a caller passes
+    /// to that suite, which the trait's rule across handles meets: handles that share one clock, as the
+    /// in-memory store's handles do.
     fn now(&self) -> Result<Timestamp, PortError>;
 
     /// `get` returns the versioned record at `key`, or `None` if `key` is absent. An `Err` from a read says
@@ -523,16 +524,25 @@ fn judge(
 /// goes back at any point between two of them fails the suite. The comparisons between readings of the two
 /// handles are a requirement on the handles a caller passes, beside the two promises of [`RecordStore::now`]:
 /// `store` and `other` share one clock, as the in-memory store's handles do. Each row a scan returns is read
-/// again through `get`, which returns that same row. It runs on every store clock: past the last
+/// again through `get`, which returns that same row, so no other writer commits a row of a kind the suite
+/// scans while a call runs. It runs on every store clock: past the last
 /// millisecond an id holds, its ids carry that millisecond and its records keep the store's reading.
 pub fn conformance(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
     let mut mint = Mint::new(store.now().expect("now answers"), run);
     let mut last = mint.at;
-    let since = [
-        "now never goes back between the mint's reading and the suite's first pass",
-        "now never goes back between the suite's passes",
+    let passes = [
+        (
+            store,
+            other,
+            "now never goes back between the mint's reading and the suite's first pass",
+        ),
+        (
+            other,
+            store,
+            "now never goes back between the suite's passes",
+        ),
     ];
-    for (since, (store, other)) in since.into_iter().zip([(store, other), (other, store)]) {
+    for (store, other, since) in passes {
         let opening = (
             store.now().expect("now answers"),
             other.now().expect("now answers"),
@@ -1009,8 +1019,9 @@ fn get(store: &dyn RecordStore, key: &Key) -> Option<Versioned> {
     store.get(key).expect("get answers")
 }
 
+/// The rows of a scan of `kind`, checked for their kind and their key order.
 #[track_caller]
-fn scan(store: &dyn RecordStore, kind: RecordKind) -> Vec<Versioned> {
+fn scan_rows(store: &dyn RecordStore, kind: RecordKind) -> Vec<Versioned> {
     let rows = store.scan(kind).expect("scan answers");
     assert!(
         rows.iter().all(|row| row.record().kind() == kind),
@@ -1021,16 +1032,26 @@ fn scan(store: &dyn RecordStore, kind: RecordKind) -> Vec<Versioned> {
             .all(|pair| pair[0].record().key() < pair[1].record().key()),
         "a scan of {kind:?} returns each key once, in key order"
     );
-    for row in &rows {
+    rows
+}
+
+/// Reads each row of a scan of `kind` again through `get`. A caller that checks a rule of its own on the rows
+/// checks it first, so a store that breaks that rule fails it by name.
+#[track_caller]
+fn reads_back(store: &dyn RecordStore, kind: RecordKind, rows: &[Versioned]) {
+    for row in rows {
         assert_eq!(
-            store
-                .get(&row.record().key())
-                .expect("get answers")
-                .as_ref(),
+            get(store, &row.record().key()).as_ref(),
             Some(row),
             "get reads each row a scan of {kind:?} returns"
         );
     }
+}
+
+#[track_caller]
+fn scan(store: &dyn RecordStore, kind: RecordKind) -> Vec<Versioned> {
+    let rows = scan_rows(store, kind);
+    reads_back(store, kind, &rows);
     rows
 }
 
@@ -1048,14 +1069,17 @@ fn absent(store: &dyn RecordStore, record: &Record, rule: &str) {
 #[track_caller]
 fn scans(store: &dyn RecordStore, record: &Record, version: u64, rule: &str) {
     let row = Versioned::new(record.clone(), version);
-    assert!(scan(store, record.kind()).contains(&row), "{rule}");
+    let rows = scan_rows(store, record.kind());
+    assert!(rows.contains(&row), "{rule}");
+    reads_back(store, record.kind(), &rows);
 }
 
 #[track_caller]
 fn scans_none(store: &dyn RecordStore, record: &Record, rule: &str) {
     let key = record.key();
-    let rows = scan(store, record.kind());
+    let rows = scan_rows(store, record.kind());
     assert!(rows.iter().all(|row| row.record().key() != key), "{rule}");
+    reads_back(store, record.kind(), &rows);
 }
 
 #[track_caller]
@@ -1498,7 +1522,7 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
         "the later puts of every kind land together",
     );
     for (kind, higher, lower) in &pairs {
-        let rows = scan(store, *kind);
+        let rows = scan_rows(store, *kind);
         for record in [higher, lower] {
             assert_eq!(record.kind(), *kind, "a record reports its own kind");
             holds(store, record, 1, &format!("each {kind:?} landed"));
@@ -1506,6 +1530,7 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
             let rule = format!("one scan of {kind:?} returns the rows of both commits");
             assert!(rows.contains(&row), "{rule}");
         }
+        reads_back(store, *kind, &rows);
     }
     let records: Vec<&Record> = pairs
         .iter()
@@ -1662,19 +1687,30 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
 }
 
 fn cursors_keep_each_failure_kind(store: &dyn RecordStore, mint: &mut Mint) {
-    let kinds = [
+    // A kind added to the port's errors fails to build here until the list below names it.
+    let listed = |kind: PortErrorKind| match kind {
+        PortErrorKind::Unavailable | PortErrorKind::Refused | PortErrorKind::OutcomeUnknown => kind,
+    };
+    let failures = [
         PortErrorKind::Unavailable,
         PortErrorKind::Refused,
         PortErrorKind::OutcomeUnknown,
-    ];
-    for failed in kinds {
+    ]
+    .map(|kind| Mint::failure(listed(kind)));
+    let short = PortError::new(PortErrorKind::Refused, "conformance");
+    let short = IntakeFailure::new(Timestamp::from_millis(u64::MAX - 1), short);
+    for failure in failures.into_iter().chain([short]) {
         let mut record = mint.record(RecordKind::SourceCursor, true);
         let Record::SourceCursor(cursor) = &mut record else {
             unreachable!("the mint builds a cursor for the cursor kind");
         };
-        cursor.last_failure = Some(Mint::failure(failed));
+        let rule = format!(
+            "a cursor keeps a failure of {:?} with its whole detail of {} bytes",
+            failure.reason().kind(),
+            failure.reason().detail().len()
+        );
+        cursor.last_failure = Some(failure);
         put_new(store, &record);
-        let rule = format!("a cursor keeps a failure of {failed:?} with its whole detail");
         holds(store, &record, 1, &rule);
         scans(store, &record, 1, &rule);
     }
@@ -1970,7 +2006,7 @@ fn now_never_goes_back(
     let fourth = store.now().expect("now answers");
     assert!(
         opening.0 <= opening.1,
-        "now never goes back from a pass's opening reading to its peer's"
+        "now never goes back across handles: from a pass's opening reading to its peer's"
     );
     assert!(
         opening.1 <= first,
@@ -1982,11 +2018,11 @@ fn now_never_goes_back(
     );
     assert!(
         second <= third,
-        "now never goes back from a handle to its peer after the commits"
+        "now never goes back across handles: from a handle to its peer after the commits"
     );
     assert!(
         third <= fourth,
-        "now never goes back from the peer to the handle after the commits"
+        "now never goes back across handles: from the peer to the handle after the commits"
     );
     fourth
 }
@@ -2100,8 +2136,8 @@ mod tests {
         CommitError, Expect, InMemoryRecordStore, Key, Mint, Record, RecordKind, RecordStore,
         Transaction, Versioned, conformance, judge,
     };
-    use crate::port_error::PortError;
-    use crate::records::Timestamp;
+    use crate::port_error::{PortError, PortErrorKind};
+    use crate::records::{IntakeFailure, Timestamp};
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
     struct Scripted<'a> {
@@ -2205,6 +2241,77 @@ mod tests {
     }
 
     #[test]
+    fn the_last_draw_inside_the_counters_bound_answers() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 3);
+        mint.draws = u16::MAX - 1;
+        assert_eq!(
+            mint.draw(),
+            (3_u128 << 16) | 0xffff,
+            "the 65,535th draw holds the run above a full count"
+        );
+    }
+
+    /// Reads every cursor's failure of `Unavailable` back as one of `OutcomeUnknown`, through `get` and `scan`
+    /// alike, and keeps its time and its detail.
+    struct RecastsFailures<'a> {
+        inner: &'a InMemoryRecordStore,
+    }
+
+    impl RecastsFailures<'_> {
+        fn recast(row: Versioned) -> Versioned {
+            let Record::SourceCursor(mut cursor) = row.record().clone() else {
+                return row;
+            };
+            let Some(failure) = &cursor.last_failure else {
+                return row;
+            };
+            if failure.reason().kind() != PortErrorKind::Unavailable {
+                return row;
+            }
+            let reason = PortError::new(PortErrorKind::OutcomeUnknown, failure.reason().detail());
+            cursor.last_failure = Some(IntakeFailure::new(failure.at(), reason));
+            Versioned::new(Record::SourceCursor(cursor), row.version())
+        }
+    }
+
+    impl RecordStore for RecastsFailures<'_> {
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.inner.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            Ok(self.inner.get(key)?.map(Self::recast))
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            Ok(self
+                .inner
+                .scan(kind)?
+                .into_iter()
+                .map(Self::recast)
+                .collect())
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a cursor keeps a failure of Unavailable with its whole detail of 1024 bytes"
+    )]
+    fn the_suite_stores_a_cursor_for_each_failure_kind() {
+        let inner = InMemoryRecordStore::new();
+        let worker = inner.worker();
+        conformance(
+            &RecastsFailures { inner: &inner },
+            &RecastsFailures { inner: &worker },
+            1,
+        );
+    }
+
+    #[test]
     fn the_suite_passes_a_clock_that_holds_still() {
         run_scripted(usize::MAX);
     }
@@ -2221,6 +2328,42 @@ mod tests {
     #[should_panic(expected = "now never goes back between the suite's passes")]
     fn the_suite_compares_readings_across_its_passes() {
         run_scripted(7);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "now never goes back across handles: from a pass's opening reading to its peer's"
+    )]
+    fn the_suite_compares_a_passs_two_opening_readings() {
+        run_scripted(2);
+    }
+
+    #[test]
+    #[should_panic(expected = "now never goes back across the suite's commits")]
+    fn the_suite_compares_the_opening_with_the_reading_after_the_commits() {
+        run_scripted(3);
+    }
+
+    #[test]
+    #[should_panic(expected = "now never goes back between two readings on one handle")]
+    fn the_suite_compares_two_readings_on_one_handle() {
+        run_scripted(4);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "now never goes back across handles: from a handle to its peer after the commits"
+    )]
+    fn the_suite_compares_a_handle_with_its_peer_after_the_commits() {
+        run_scripted(5);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "now never goes back across handles: from the peer to the handle after the commits"
+    )]
+    fn the_suite_compares_the_peer_with_the_handle_after_the_commits() {
+        run_scripted(6);
     }
 
     #[test]
