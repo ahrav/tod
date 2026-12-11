@@ -2355,6 +2355,109 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
     assert_eq!(rig.row(&Key::Operation(operation)), confirmed);
 }
 
+/// `settled_comment` expects `state` to be `Unknown`, `Confirmed`, or `Failed`.
+fn settled_comment(rig: &Rig, state: OperationState) -> (Lease, OperationId) {
+    let lease = rig.leased_task("start");
+    let effect = EffectRequest::new(
+        EffectKind::new("comment").unwrap(),
+        tracker(),
+        b"x".to_vec(),
+    );
+    let operation = rig.kernel.request_effect(&lease, effect).unwrap();
+    if state == OperationState::Failed {
+        let refusing = kernel_with(rig, Scripted::over(rig, vec![PortErrorKind::Refused]));
+        assert_eq!(refusing.dispatch(&lease, operation), Ok(state));
+        return (lease, operation);
+    }
+    rig.ports.destination().lose_next_response();
+    assert_eq!(
+        rig.kernel.dispatch(&lease, operation),
+        Ok(OperationState::Unknown)
+    );
+    if state == OperationState::Confirmed {
+        assert_eq!(rig.kernel.reconcile(operation), Ok(state));
+    }
+    (lease, operation)
+}
+
+#[test]
+fn a_state_only_answer_reads_the_task_again_after_a_cancel_between_its_reads() {
+    // The peer acts between the second dispatch's task read and its operation read.
+    let cases = [
+        (OperationState::Unknown, OperationState::Unknown),
+        (OperationState::Unknown, OperationState::Confirmed),
+        (OperationState::Failed, OperationState::Failed),
+    ];
+    for (before, after) in cases {
+        let rig = Rig::new();
+        let (lease, operation) = settled_comment(&rig, before);
+        let store = Hooked::over(&rig);
+        let kernel = kernel_on(&rig, store.clone());
+        let peer = rig.other_worker();
+        let task = lease.task;
+        store.after_get(Key::Task(task), move || {
+            assert_eq!(peer.cancel_task(task), Ok(()));
+            if after == OperationState::Confirmed {
+                assert_eq!(peer.reconcile(operation), Ok(after));
+            }
+        });
+        let sends = rig.ports.destination().sends(&tracker());
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            Err(KernelError::TaskCancelled),
+            "{before:?} then {after:?}"
+        );
+        assert_eq!(rig.task(task).0.state, TaskState::Cancelled);
+        assert_eq!(rig.operation(operation).state, after);
+        assert_eq!(rig.ports.destination().sends(&tracker()), sends);
+    }
+}
+
+#[test]
+fn a_state_only_answer_with_its_task_unchanged_returns_the_state_and_writes_nothing() {
+    let states = [
+        OperationState::Unknown,
+        OperationState::Confirmed,
+        OperationState::Failed,
+    ];
+    for (state, touched) in states.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        let rig = Rig::new();
+        let (lease, operation) = settled_comment(&rig, state);
+        let store = Hooked::over(&rig);
+        let kernel = kernel_on(&rig, store.clone());
+        // With `touched`, a peer puts the stored task record again between the two reads, which raises its
+        // version and keeps its state.
+        if touched {
+            let (held, _) = rig.task(lease.task);
+            store.after_get(Key::Task(lease.task), peer_put(&rig, Record::Task(held)));
+        }
+        let rows = |rig: &Rig| {
+            (
+                rig.row(&Key::Task(lease.task)),
+                rig.row(&Key::Operation(operation)),
+            )
+        };
+        let before = rows(&rig);
+        store.before_commit(|| panic!("a state-only answer commits nothing"));
+        let sends = rig.ports.destination().sends(&tracker());
+        let want = match state {
+            OperationState::Unknown => Err(KernelError::OutcomeUnknown),
+            state => Ok(state),
+        };
+        assert_eq!(
+            kernel.dispatch(&lease, operation),
+            want,
+            "{state:?}, touched: {touched}"
+        );
+        let after = rows(&rig);
+        assert_eq!(after.1, before.1, "the operation's row and version stand");
+        if !touched {
+            assert_eq!(after.0, before.0, "the task's row and version stand");
+        }
+        assert_eq!(rig.ports.destination().sends(&tracker()), sends);
+    }
+}
+
 #[test]
 fn an_outcome_that_meets_a_stored_receipt_keeps_the_receipt_and_its_version() {
     let rig = Rig::new();
