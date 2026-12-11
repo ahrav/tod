@@ -14,7 +14,7 @@ use tod_core::records::{CorrelationId, DeliveryId, EventId, Key, SourceId, TaskI
 use super::rig::{Hook, locked};
 
 /// How many times each hook of a hooked store has run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 pub struct Ran {
     pub before_commit: usize,
     pub before_read: usize,
