@@ -89,7 +89,7 @@ mod tests {
     use super::super::check_state;
     use super::super::snapshot::fixture::{
         Fixture, STALE_AFTER_MS, assert_only, assert_violation, at, correlation, delivery,
-        event_id, source,
+        event_id, source, task_id,
     };
     use super::{Concern, IntakeHealth, Tally, i1_a, i1_b, i3_a, i5_e};
     use crate::records::{EventStatus, Key, Position, WaitState};
@@ -110,6 +110,7 @@ mod tests {
         fixture.cursor("beta", 900, Some(NOW), Some(NOW + 50));
         fixture.cursor("gamma", 900, Some(NOW), None);
         fixture.cursor("delta", NOW, None, Some(NOW + 50));
+        fixture.cursor("epsilon", NOW, None, None);
         fixture.event(4, ("beta", "b1"), EventStatus::Pending, Some(2), Some(2));
         fixture.wait(2, 2, 5_000, WaitState::Open);
         fixture.push("beta", &["b1"], 0, 0);
@@ -125,12 +126,15 @@ mod tests {
         )
     }
 
-    const PASSING_PROBES: [(&str, u64, HealthState); 5] = [
+    const PASSING_PROBES: [(&str, u64, HealthState); 8] = [
         ("alpha", BOUND, HealthState::Quiet),
         ("alpha", BOUND + 1, HealthState::Stale),
         ("beta", BOUND, HealthState::Unreadable),
         ("beta", BOUND + 1, HealthState::Stale),
         ("gamma", BOUND, HealthState::Busy),
+        ("delta", BOUND, HealthState::Unreadable),
+        ("epsilon", BOUND, HealthState::Quiet),
+        ("epsilon", BOUND + 1, HealthState::Stale),
     ];
 
     #[test]
@@ -178,6 +182,15 @@ mod tests {
     }
 
     #[test]
+    fn an_acknowledgement_behind_the_stored_position_passes_i1_b() {
+        let mut fixture = history();
+        fixture.push("alpha", &["a1", "a2", "a3"], 2, 1);
+        let tally = check_state(&fixture.snapshot());
+        assert!(tally.is_clean(), "{tally:?}");
+        assert_eq!(tally.premise_count("i1_b"), 2);
+    }
+
+    #[test]
     fn a_stored_position_past_the_last_push_fails_i1_a() {
         let mut fixture = history();
         fixture.push("gamma", &["g1"], 2, 2);
@@ -199,13 +212,14 @@ mod tests {
         let mut fixture = history();
         fixture.edit_wait(1, |wait| wait.state = WaitState::Open);
         fixture.remove(&Key::Event(event_id(2)));
+        fixture.push("gamma", &["g1"], 1, 2);
         let tally = check_state(&fixture.snapshot());
         let functions: Vec<_> = tally
             .violations
             .iter()
             .map(|found| found.function)
             .collect();
-        assert_eq!(functions, ["i1_a", "i3_a"], "{tally:?}");
+        assert_eq!(functions, ["i1_a", "i1_b", "i3_a"], "{tally:?}");
     }
 
     #[test]
@@ -234,6 +248,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unbound_or_foreign_handled_completion_beside_an_open_wait_fails_i3_a() {
+        for bound in [None, Some(task_id(2))] {
+            let mut fixture = history();
+            fixture.edit_wait(1, |wait| wait.state = WaitState::Open);
+            fixture.edit_event(1, |event| event.task = bound);
+            let event = Concern::Key(Key::Event(event_id(1)));
+            assert_violation(&i3_a(&fixture.snapshot()), "i3_a", "I3.a", &event);
+        }
+    }
+
+    #[test]
     fn an_answer_the_snapshot_forbids_fails_i5_e_or_i5_f() {
         for (name, millis, state, clause) in [
             ("alpha", BOUND + 1, HealthState::Quiet, "I5.e"),
@@ -253,6 +278,8 @@ mod tests {
             ("gamma", BOUND + 1, HealthState::Busy, "I5.e"),
             ("gamma", BOUND + 1, HealthState::Unreadable, "I5.e"),
             ("delta", NOW + 50, HealthState::Stale, "I5.f"),
+            ("epsilon", BOUND, HealthState::Stale, "I5.e"),
+            ("epsilon", BOUND + 1, HealthState::Quiet, "I5.e"),
         ] {
             let tally = probe(&history(), name, millis, state);
             let concern = Concern::Source(source(name));

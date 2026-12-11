@@ -149,3 +149,49 @@ pub fn check_end(last: &Snapshot, expected: &ExpectedWork) -> Tally {
     let tally = end_intake(last).join(end_operations(last, expected));
     tally.join(end_waits(last)).join(end_work(last, expected))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::snapshot::fixture::{Fixture, source, task_id, token};
+    use super::{ExpectedWork, Tally, check_end, check_state, check_step, i5_e, i6_c};
+    use crate::records::Position;
+    use crate::verbs::{HealthState, IntakeHealth};
+
+    #[test]
+    fn every_function_that_ran_holds_a_premise_entry_also_at_zero() {
+        let empty = Fixture::new(10).snapshot();
+        let names = |tally: Tally| -> Vec<_> { tally.premises.into_iter().collect() };
+        let zero = |functions: &[&'static str]| -> Vec<_> {
+            let mut entries: Vec<_> = functions.iter().map(|name| (*name, 0)).collect();
+            entries.sort_unstable();
+            entries
+        };
+        assert_eq!(names(check_state(&empty)), zero(&["i1_a", "i1_b", "i3_a"]));
+        let step = check_step(&empty, &empty);
+        assert_eq!(names(step), zero(&["i3_c", "i3_d", "i6_h", "i2_a"]));
+        let end = check_end(&empty, &ExpectedWork::default());
+        let ends = ["end_intake", "end_operations", "end_waits", "end_work"];
+        assert_eq!(names(end), zero(&ends));
+        let fenced = i6_c(&empty, &empty, task_id(1), token(1));
+        assert_eq!(names(fenced), zero(&["i6_c"]));
+        let answer = IntakeHealth::new(HealthState::Quiet, Position::START, 0);
+        let probe = i5_e(&empty, &source("alpha"), &answer);
+        assert_eq!(names(probe), [("i5_e", 1)]);
+    }
+
+    #[test]
+    fn a_joined_count_saturates() {
+        let counts = |by: u64| BTreeMap::from([("held", by)]);
+        let tally = |by: u64| Tally::new(Vec::new(), counts(by), counts(by));
+        let joined = tally(u64::MAX - 1).join(tally(3));
+        assert_eq!(joined.premise_count("held"), u64::MAX);
+        assert_eq!(joined.accepted_count("held"), u64::MAX);
+        let joined = tally(2).join(tally(3));
+        assert_eq!(
+            (joined.premise_count("held"), joined.accepted_count("held")),
+            (5, 5)
+        );
+    }
+}

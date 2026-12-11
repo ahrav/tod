@@ -512,12 +512,14 @@ pub(super) mod fixture {
     pub fn assert_clauses(tally: &Tally, clauses: &[&str]) {
         let found: Vec<_> = tally.violations.iter().map(|found| found.clause).collect();
         assert_eq!(found, clauses, "{tally:?}");
+        assert_eq!(tally.is_clean(), clauses.is_empty(), "{tally:?}");
     }
 
     pub fn assert_violation(tally: &Tally, function: &str, clause: &str, concern: &Concern) {
         let [found] = tally.violations.as_slice() else {
             panic!("one violation expected: {tally:?}");
         };
+        assert!(!tally.is_clean(), "{tally:?}");
         assert_eq!(
             (found.function, found.clause, &found.concern),
             (function, clause, concern)
@@ -559,6 +561,21 @@ mod tests {
         assert_eq!(snapshot.records()[&wait].version(), 1);
         assert_eq!(snapshot.sources()[&source("alpha")].pushed, [key("second")]);
         assert!(snapshot.destinations()[&destination(MAIL)].sends.is_empty());
+    }
+
+    #[test]
+    fn a_stamped_copy_changes_the_time_alone() {
+        let mut fixture = Fixture::new(10);
+        fixture.wait(1, 1, 50, WaitState::Open);
+        fixture.push("alpha", &["first"], 1, 1);
+        fixture.send(1, MAIL);
+        let snapshot = fixture.snapshot();
+        let later = snapshot.stamped(at(20));
+        assert_eq!(later.at(), at(20));
+        assert_eq!(later.records(), snapshot.records());
+        assert_eq!(later.sources(), snapshot.sources());
+        assert_eq!(later.destinations(), snapshot.destinations());
+        assert_eq!(later.stamped(at(10)), snapshot);
     }
 
     #[test]
