@@ -281,11 +281,9 @@ impl IntakeSpool {
         let started = std::time::Instant::now();
         let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
         loop {
-            // Exclusive: no live handle. Shared: beside a holder of the shared lock, a live handle, whose
-            // connection the check below tells from another client's.
+            // Exclusive: no live handle. Shared: other holders, which the check below tells apart.
             let exclusive = match live.try_lock() {
                 Ok(()) => Some(true),
-                Err(TryLockError::WouldBlock) if !shared(&live) => None,
                 Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
                     Ok(()) => Some(false),
                     Err(TryLockError::WouldBlock) => None,
@@ -964,25 +962,6 @@ fn share(live: &File, started: std::time::Instant) -> Result<(), OpenError> {
             Err(error) => return Err(OpenError::io(LIVE)(error.into())),
         }
     }
-}
-
-/// `shared` reads the kernel's table of file locks, `/proc/locks`, and answers whether an open file holds the
-/// shared advisory lock on the inode of `live`, the spool directory, which the caller holds no lock on; it
-/// answers `true` where the table or the directory's metadata reads with an error. A process takes that lock
-/// after its check of the file passed, or where this answer showed another holder, so a holder found here is a
-/// handle of a checked file.
-fn shared(live: &File) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (Ok(found), Ok(table)) = (live.metadata(), fs::read_to_string("/proc/locks")) else {
-        return true;
-    };
-    // Each line reads `<n>: FLOCK ADVISORY READ <pid> <major>:<minor>:<inode> 0 EOF`; a waiter's has `->`.
-    let inode = format!(":{}", found.ino());
-    table.lines().any(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        fields.get(1..4) == Some(&["FLOCK", "ADVISORY", "READ"][..])
-            && fields.get(5).is_some_and(|id| id.ends_with(&inode))
-    })
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
