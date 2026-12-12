@@ -257,7 +257,9 @@ returns the detail as kept, unescaped. The escaping covers `Display` alone and c
 
 `crates/tod-core/src/lib.rs` carries `#![forbid(unsafe_code)]`. The core holds pure value types and functions,
 so no part of it needs `unsafe`, and the attribute keeps it that way. It covers the code compiled as part of
-`tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks. `tod-kernel`, the other
+`tod-core` alone: `blake3` and its native build keep their own `unsafe` code and checks, and the integration test
+`crates/tod-core/tests/rebuild_reservation.rs`, a crate of its own, holds a test allocator with `unsafe` code,
+recorded in the trace entry's "The reservation test binary holds unsafe code of its own". `tod-kernel`, the other
 crate of the core layer, takes the same attribute with its first code.
 
 ### The nine records keep one plain form, frozen at the seal
@@ -1174,6 +1176,79 @@ ordinals are counted on the shared family, so one seed and one order of `worker(
 same stream of draws; the same ids also need the same clock reading at each mint and the same order of draws,
 so a driver that replays ids makes its `worker()` calls from one thread in one order.
 
+### The model access port quotes and calls, with seven fault classes
+
+This entry adds to "Six ports are called at M0 and thirteen are provisional", whose table gives `ModelAccess`
+one submit method.
+
+1. `ModelAccess` gains `quote(model, prompt_len, max_output) -> Cost` and a synchronous
+   `call(correlation, &ModelRequest) -> Result<ModelAnswer, ModelError>`, additions that the provisional ports'
+   rule allows (a method added later is free). `submit` keeps its repeat rule and has no caller. The module's
+   sentence on the wait that an answer settles is true of `submit` alone. `quote` reads the model and the two
+   sizes and needs no prompt byte, so a caller prices a request before it holds or sends one. It is a local
+   calculation that sends no request and leaves the adapter's state as it was, and its result bounds the cost
+   of every answer to such a request without being tight. It returns a bare `Cost`: a quote is the greatest
+   possible cost, and the stand-in prices every model. A request that an adapter cannot price is the first
+   real adapter's question, and a changed return type then takes its own entry.
+2. `call` returns its answer, where the M0 contract has work that outlasts a call complete as an intake event.
+   One model turn is one send, reserved before it and settled after it inside one kernel call, and a call that
+   returns its answer needs no stored state for a request in flight. Its correlation id pairs one reservation
+   with one attempt; it settles no wait, and no completion event follows it. The first `call` under an id
+   makes one synchronous attempt and returns the answer or a fault that the adapter classifies, which can come
+   with no reply from the provider; every later `call` under the id, overlapping the first or after it, sends
+   nothing and answers `Invalid`. The spent ids are one adapter value's history, apart from `submit`'s, and no
+   rule crosses the two: an `Invalid` for a spent id shows only that this call sent nothing, and a caller that
+   lost the history keeps one send per reservation through its own records. The prompt's bytes before the
+   first breakpoint are the host's instruction text, and the adapter gives every later byte no instruction
+   role; with no breakpoint, or with offsets that do not rise inside the prompt, it gives no byte that role.
+3. `call` returns an error type of its own, `ModelError`, as the record store's commit returns `CommitError`.
+   This adds an exception to "One port error, in its own module" and to "Port traits are synchronous and
+   object-safe", which say that every fallible port method but the commit returns `PortError`. The other way
+   was seven kinds added to the `PortErrorKind` that every port shares, where six of them mean nothing to any
+   other port and a caller would need a wildcard arm for the kinds of other ports. `ModelError::new` keeps its
+   detail as `PortError::new` keeps one, so the bound of 1,024 bytes and its cut rule have one home. It has no
+   `Display` and no `std::error::Error`; its detail is for a person at the adapter's side and enters no record
+   and no reply. A later unit stores the class's fixed name with the charge in a fault entry, and the relay
+   acts on the recovery.
+4. The classes (`ModelFault`), the recoveries (`ModelRecovery`) and the stop reasons (`StopReason`) are closed
+   enums with no `#[non_exhaustive]`, so a class added later fails the build at every match over the classes,
+   in the core and outside it; `#[non_exhaustive]` binds only crates outside `tod-core`, where each match
+   would carry a wildcard arm that picks a recovery or a charge for a class it has not seen. Each class has
+   one recovery, one charge and one fixed name, each a total function of the core with no wildcard arm, which
+   `#[deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants)]` keeps so; a unit
+   table pins the seven rows. `charge(hold)` is the hold for `Server` and `Unknown` and zero for the rest, so
+   a later unit passes its result to the settle. A refused answer is no class: it is an answer with
+   `StopReason::Refused`, and it charges its cost as every answer does. An adapter that cannot show that a
+   failed request went unbilled reports `Server` or `Unknown`. `Overloaded` covers a capacity refusal and a
+   request that the adapter shows never left; a timeout after a possible send is `Unknown`. `BackOff`,
+   `Compact` and `Retry` permit a new call under a fresh id and a fresh reservation, paced by the caller, and
+   `Stop` ends the current run.
+5. `InMemoryModelAccess` is a seeded stand-in and stays the port's one in-memory adapter. `new(seed)` beside
+   `Default`, which is `new(0)`, departs from the rule of the provisional ports (#8) that an in-memory adapter
+   derives `Default` and has no `new`: the seed is what a later unit passes from `InMemoryPorts::new(seed)`,
+   and the stand-in holds it as a number and reads no entropy port, so no id that a seed mints moves. Its
+   answer is a function of the seed and of the request's prompt, model and output limit: up to 32 bytes of a
+   BLAKE3 digest framed as the operation id frames its fields. Its controls are one scripted fault
+   (`fail_next`), a standing hook (`on_call`) and the log of every sent call (`calls`). A sent call logs
+   itself and takes the scripted fault under the lock, then runs the hook with the lock released, so a hook
+   can call `calls`, `quote` and `call`. A spent call is not sent: it adds no log entry, leaves the scripted
+   fault armed and runs no hook. Its prices, `PRICE_IN` of 1,000 and `PRICE_OUT` of 4,000 billionths of a
+   dollar a byte, are working values with no measurement behind them, and its quote reads lengths alone. The
+   stand-in's answer costs at most its quote by construction; a real adapter owes that premise and measures
+   it (OQ4 of the specification in #72).
+
+The suite of the two methods, `conformance_calls(model, requests, run)`, stands beside `conformance`, which
+keeps its parameters. It mints three correlation ids at time 0 from `run` with the draws `0x8000`, `0x8001`
+and `0x8002`, apart from the submit helper's draws, and checks three rules through the trait: equal quotes for
+equal arguments, before and after the calls; an answer under a fresh id that costs at most its quote; and
+`Invalid` for each later call under a spent id. It sends the ids in the submit helper's order, the second, the
+first and the third: it probes the second id with the request not yet sent, sends the first id, fresh below a
+spent one, then the third, fresh above both, and probes each spent id twice, with both requests. An adapter
+that keys spent calls by request, treats every id up to the highest or from the lowest as spent, or forgets an
+id after one `Invalid` thus fails a single run, and a unit test runs the suite over such flawed adapters. The
+ticket named two ids a run; the third id follows the lead's ruling on this ticket, since an adapter that
+treats every id from the lowest spent one as spent passed one run with two ids.
+
 ## Kernel verbs
 
 ### Fifteen verbs on one handle, split between the run and the host
@@ -1219,6 +1294,162 @@ readable. The reference kernel edits or retires the second as its bodies land. T
 own, so the expectation of each other block lapses once the reference kernel's bodies read its parameters. An
 `expect` warns once its lint no longer fires, so the reference kernel removes each one as it lapses.
 `tod-kernel` depends on `tod-core` alone, and no file under `crates/tod-core/src/` names `tod_kernel` (C2).
+
+### A model request is a trace entry whose payload is a manifest blob
+
+Decision 8 of the package 1 specification. A model request is a `TraceEntry` of kind `request` whose
+`payload_ref` is `PayloadRef::Stored` with the hash of a manifest blob in the entry's compartment. No record field
+changes: the nine sealed records already hold what a request needs (the task, the run, the kind label, the
+versions, the payload reference, the cost and the place), and a manifest is a payload like any other. The core
+names no provider. `crates/tod-core/src/trace.rs` holds the manifest, `TraceContext` (the values every entry
+takes from its caller, with a constructor that leaves both versions unset), `TracePayload` (bytes or a pointer),
+`Prompt`, `TraceError` and `TraceLabel` with the three labels this unit names, `request`, `output` and
+`checkpoint`. Breakpoints are counts of parts; the adapter that speaks to a provider maps a count to that
+provider's own marker.
+
+- **The manifest's fields**, in this order: `parts`, the `EvidenceRef` of each part of the whole prompt in order;
+  `breakpoints`, each a count of parts after which a cached prefix ends, strictly rising from at least 1 to at
+  most the count of parts; `total_len`, the prompt's length in bytes; `prompt_hash`, the BLAKE3 hash of the whole
+  prompt. Its bytes are the varint of its own format number, `MANIFEST_FORMAT` (1), then the `postcard` encoding of
+  the four fields. The format number is the manifest's own, apart from the records' form level: a later format
+  reads every earlier one, and a format above the binary's is refused as `ManifestError::NewerFormat`, carried by
+  the malformed-manifest refusal. The number covers the bytes and the accepted values of the four fields and of
+  the types they embed (`EvidenceRef`, the minted ids, `ContentHash`): a change to any of them raises it in the
+  same commit, and the reader keeps a decoder for each earlier format, which it selects by the format number. A
+  format of 0, bytes with no readable format number, a cut or trailing byte and a field that breaks the wire format
+  are `Malformed`; a well-formed body then goes through the constructor, whose `BreakpointsNotRising` and
+  `BreakpointPastParts` a decode returns unchanged.
+- **The manifest's size.** With at most four breakpoints, `Manifest::to_bytes` writes at most 160 bytes plus 34
+  for each part: an event or trace part is 17 bytes and a blob part 33. That is a property of the writer:
+  `from_bytes` also reads longer, non-canonical varints of the same fields, each list's count as `postcard` reads a
+  `usize`, so up to ten bytes on the 64-bit targets the workspace builds. Both stop at `MAX_MANIFEST_LEN`, 1 MiB
+  with the format number, room for about 30,000 parts and the figure of a record body's `MAX_BODY_LEN`: `to_bytes` and so
+  `record_model_request` refuse a longer manifest before any read or write, the writer stopping at the first byte
+  past the bound through the record codec's bounded output, and `from_bytes` refuses longer bytes after the format
+  checks and before it decodes a field, as `ManifestError::TooLong`. The bound limits the decoder's input bytes,
+  and so the members one decode builds, at most one per input byte: an estimate of the heap that takes is 8 MiB
+  for a list of one-byte breakpoints and 2 MiB for a list of event parts, and the code enforces no heap ceiling.
+  It bounds neither the blob read before the decode nor the rebuilt prompt. It never falls, so every manifest
+  written under it stays readable. A raise changes the manifests a format accepts, so it raises `MANIFEST_FORMAT`
+  in the same commit, and a reader of the earlier format refuses the new manifests as `NewerFormat` before it
+  weighs their length.
+- **A session's cost.** Recording reads, and the manifests list, the sum of each request's part count. Where each
+  request lists a retained prefix that grows by a bounded number of parts a turn, that sum grows with the square
+  of the session's requests, within the manifest's bound; a request over a window of fixed size costs the same
+  each turn, and equal manifests are one blob. A manifest that names an earlier one as its prefix is the later
+  remedy, and a measured session on the on-disk adapters is what would bring it in.
+- **What `record_model_request` takes.** A `TraceContext` and a `Manifest` built by `Manifest::new`, so
+  breakpoints that do not rise or pass the parts are refused as `ManifestError` before the method runs, and the
+  method checks the content: the length against the parts at recording, the whole hash at each rebuild. The
+  manifest's counts and `total_len` are `u64` under "The rules that keep stored bytes stable"; a part's index in
+  `TraceError` is `usize`, since an error value is never stored.
+- **The prompt is its parts' bytes in order.** A part's bytes are the payload of what its reference names: an
+  event's `payload_hash` blob, a trace entry's `payload_ref` blob (for a request entry, its manifest bytes), or
+  the blob itself. Bytes between parts, such as role markers or separators, are blob parts. Recording a model
+  request writes its manifest and no concatenated prompt, and a rebuild writes nothing. The same bytes can still
+  stand in a store as a part, or as an unrelated payload that `record_trace` was given; a prompt of one non-empty
+  part is that part's blob.
+- **A trace entry is written once.** `record_trace` commits the entry under `Expect::Absent` and no method
+  changes it later.
+- **Recording is a host-side write with no fence**, blob first and record second: `record_trace` puts the bytes in
+  the blob store of the entry's compartment, or keeps a pointer as `PayloadRef::Fetchable` with its locator and
+  hash as given, then mints the id from the `Clock` and `Entropy` ports, takes `created_at` from
+  `RecordStore::now` and commits the entry. A kill between the two leaves an unreferenced blob, never an entry
+  that names a missing blob. `record_trace` reads no task record: the caller is the host, which knows the task's
+  scope and compartment and supplies them together. An id that cannot be minted is `TraceError::IdUnavailable`. A
+  refused commit is `TraceError::Port`: `Conflict`, `Fenced` and `Invalid` leave every record unchanged and are a
+  `PortError` of kind `Refused` whose detail names the result; `Unavailable`, and any result the record store adds
+  later, is kind `OutcomeUnknown`, since the store documents it as possibly a lost answer to a commit that
+  applied, and `PortErrorKind::Unavailable` promises a call that took no effect. That mapping replaces the
+  ticket's `Unavailable` by the lead's ruling on the decision panel's `ask:trace-commit-kind`. Every other port
+  failure (a read, the blob put, the store clock) is `TraceError::Port` with the adapter's error unchanged, so an
+  `OutcomeUnknown` from a recording method can come from a failed read or put that submitted no entry; the kind
+  alone does not say that a commit was tried.
+- **What recording checks.** `record_model_request` encodes the manifest within its bound and reads every part
+  before it writes anything: the part's record exists in the entry's compartment, its blob is there and its bytes
+  equal their hash; a part that names a pointer entry is refused; the parts' summed length must equal
+  `total_len`, summed so that no overflow can make it equal. Then it records the manifest's bytes with the label
+  `request`. It trusts the stated `prompt_hash`, which every rebuild proves, so a wrong hash is recorded and its
+  rebuild is refused. A request refused by these checks puts no blob and commits no record. A request refused
+  after them (an id that cannot be minted, the store's clock, the commit) can leave its manifest blob, as
+  `record_trace` can leave its payload, and a commit refused as `OutcomeUnknown` may have applied its entry.
+- **A rebuild reads one compartment.** `rebuild_prompt` reads, in order: the trace entry (absent is
+  `UnknownTrace`; another kind or a pointer payload is `NotARequest`); the manifest blob in the entry's compartment
+  (absent is `MissingManifest`; bytes unequal to their hash, longer than the bound or that do not decode are
+  `MalformedManifest`); each part in order, its record (absent is `MissingPart`, a record of another compartment
+  `ForeignPart`, a pointer entry `PointerPart`) and then its blob (absent is `MissingPart`, unequal to its hash
+  `PartMismatch`), each with the part's index from 0 in the whole prompt; last the length and the whole hash
+  (`LengthMismatch`, `PromptHashMismatch`). Past `total_len` it reads and sums the remaining parts, so a later
+  part's refusal still comes first and the length refusal states the whole sum, and it holds no more of their
+  bytes. It hashes each part as it joins them within `total_len`, so the whole hash is judged whether or not the
+  bytes are held. It reserves nothing before the first read. It keeps the reader's buffer of the first nonempty
+  part as the prompt's and then reserves, fallibly, room for every breakpoint's offset, writing offset zero for
+  each breakpoint ahead of that part, and then room beside the part for exactly the rest of `total_len`, so the
+  offsets are live while the buffer grows and a growth that cannot fit beside them is refused; where every part is
+  empty it reserves the offsets' room after the last read. So no request for the prompt's bytes or its offsets
+  comes before that part's read, the reader's copy of that part needs room for itself alone, and a prompt that
+  one part fills needs one copy of it, not two; an append within that room grows nothing, so a prompt of a size
+  the allocator grants is never refused by a doubling of the room past it. The reader's own copy of each part
+  stays infallible. A reservation that fails releases the bytes in the same way, and a
+  rebuild whose parts, length and whole hash all pass then refuses as `TraceError::PromptTooLarge`, an appended
+  variant; a wrong hash is `PromptHashMismatch` whether or not the bytes could be held. Recording holds one part
+  at a time and applies no such limit, so a small manifest that repeats a large blob records and its rebuild can
+  be refused so; the refusal replaces an abort of the process and detects only a failed reservation. The
+  rebuild refuses a failed reservation where it asks for one, and it promises no such refusal for any other
+  allocation, the reader's copy of a part among them, which can still abort the process. The bound on a
+  prompt's bytes, and with it that promise, belongs to the runner's package. No bound on
+  a prompt's bytes stands in this increment: the bound is set from the runner's measurements of real requests,
+  in the runner's package, and decision 8 of the specification stays as published until then. The rebuild
+  returns the bytes and the byte offset of each breakpoint only when every check passed. Recording and
+  rebuilding share one read of a part, so both see only the entry's compartment. The checks prove the references
+  consistent inside that compartment and authorize no reader: the host decides who reads a prompt, and the
+  gate's read check in front of a rebuild is a later unit's.
+- **The reservation test binary holds unsafe code of its own.** `crates/tod-core/tests/rebuild_reservation.rs`
+  installs a global allocator, an `unsafe impl GlobalAlloc` that forwards to the system allocator and returns
+  null, the refusal its contract allows, for a request above a ceiling while a test arms it, or past a per-thread
+  byte budget. An integration test compiles as a crate of its own, so it stands outside the library's
+  `#![forbid(unsafe_code)]`, which still covers every line of `tod-core` itself; no other file of the workspace
+  holds `unsafe`. The allocator is how a test makes a reservation fail without exhausting the host's memory. The
+  binary pins the refusal after every part read and the hash's precedence over it; that the offsets' reservation
+  alone refuses; that reads after the release keep each part's index and reference and end at a part's error; the
+  exact reservation; under the byte budget, that a prompt one part fills rebuilds in room for one copy of it;
+  and that the offsets' room is reserved after the reader's copy of the first nonempty part, so a budget that
+  holds that copy and too little room beside it for the offsets refuses as `PromptTooLarge`; and that the offsets
+  are reserved before the buffer grows, so where two parts fill the prompt and the budget holds the growth but not
+  the offsets beside it, the growth is refused, the reader's copy of the second part fits in the room the release
+  frees, and the rebuild refuses as `PromptTooLarge`.
+  Each manifest refused as `PromptTooLarge` has a twin, the same manifest unarmed or less one part and its
+  breakpoint, that rebuilds, so the binary shows the refusal comes from the failed reservation and from no fixed size. It shows no
+  bound on a prompt's bytes, and none stands until the runner's package measures real requests and sets it.
+- **What the checks prove.** `PartMismatch` and `MalformedManifest(NotItsHash)` judge the bytes the blob port
+  returns. A blob adapter that checks a blob's hash itself and refuses the read gives `TraceError::Port` with no
+  part index; matching that refusal to the trace's own refusals belongs to the unit that wires the on-disk
+  adapters. The length and the whole hash prove the prompt's bytes and not the boundaries between its parts, so a
+  breakpoint's offset rests on an event's `payload_hash` and compartment, and a trace entry's `payload_ref` and
+  compartment, staying as they were committed, and a rebuild trusts its own request entry the same way. No kernel
+  verb rewrites them; the record store's contract still lets a versioned put replace a record of any kind, so a
+  rule that makes trace entries, and an event's payload and place, written once at the store is a later port
+  change. `rebuild_prompt`'s rustdoc states the precondition.
+- **`record_trace` writes any kind label.** The host records outputs, checkpoints of its own and other labels
+  through it; a `request` entry written that way skips the recording checks, and its rebuild still checks every
+  part, the length and the whole hash, so no unchecked prompt is returned. `record_model_request` is the one
+  method that checks a request before it is recorded.
+- **A retry after `OutcomeUnknown` reads first.** A host that records again mints a new id, so a retry after a
+  commit that applied leaves a second entry of the same payload and the same cost; each entry is still whole and
+  written once. A caller that retries after `OutcomeUnknown` reads the record store first, and the read settles
+  nothing: the refusal carries no id, so the only read is a scan matched by content; a match names no attempt,
+  since equal entries can legitimately repeat within a run, and a miss does not prove the commit never lands.
+  Whether a trace entry's id should be a function of its content, or held by the caller, so a retry lands on the
+  same key, is left open for a later ticket.
+- **Kernel shape.** The three methods stand in `crates/tod-kernel/src/trace/mod.rs`, beside the fifteen verbs and
+  outside the verb modules. `KernelError` gains one appended variant, `Trace(TraceError)`. The step's checkpoint is
+  no trace method: it is one more put of the fenced step commit.
+- **The acceptance case's dependencies.** The package `tod` gains `tod-core` and `tod-kernel` as
+  dev-dependencies, for `crates/tod/tests/acceptance.rs` alone: the case needs the core's records and manifest
+  and the kernel's three methods. Both are path crates of this workspace, so no external package enters the lock
+  file, and no build of the `tod` binary outside its tests compiles them. The case's schedule forces the
+  separator blob onto two turns before the last, so on every seed it stands twice with a part before it and a
+  part after it, and the case asserts both occurrences so.
 
 ### Six asserted refusals and `NotBuilt`
 
@@ -1311,217 +1542,6 @@ denies a read that meets a longer chain). A unit test pins both values. The othe
 the record store's file and `COMMIT_BOUND` in the intake's. The lease term is a count of milliseconds, as
 `SourceCursor.stale_after_ms` is, because every stored time is a `Timestamp` in milliseconds.
 
-### The state machines' edges are pure functions of the core
-
-Decision 9 of the specification gives the edges of the wait, operation and task state machines, and the
-reference kernel moves every record through them, so `crates/tod-core/src/machines.rs` holds one pure function
-for each machine, which the bounded proofs of the next milestone take as their subject. Each takes the stored
-state and the state a verb moves the record to, and returns the new state or `Refused { from, to }`:
-
-- `machines::wait(from, to)`: `Open` to `Completed`, `TimedOut` or `Cancelled`. A settled wait refuses every
-  settlement, so the first settlement stands.
-- `machines::operation(from, to)`: `Intended` to `Dispatched`; `Dispatched` to `Confirmed`, `Failed` or
-  `Unknown`; `Unknown` to `Confirmed` or `Failed`. `Confirmed` and `Failed` are final, and `Unknown` refuses
-  dispatch, so an unknown outcome is never sent again.
-- `machines::task(from, to, open_wait)`: a claim enters `Running` from `Pending`, `Running` and `Waiting`; a step
-  continues in `Running`, parks from `Running` into `Waiting` only when `open_wait` says the task holds an open
-  wait once the move lands, or finishes from `Running` as `Done`; a settlement returns `Waiting` to `Pending`; a
-  cancel enters `Cancelled` from `Pending`, `Running` and `Waiting`. `Done` and `Cancelled` are final.
-
-The claim edge from `Waiting` is this kernel's reading of "claim enters `Running`": a successor takes a parked
-task over by a claim, as the takeover of the sealed file does, and the parked task's wait stays open and
-settles as before. A write that keeps a state, such as a new payload of an `Intended` operation or a step that
-continues a running task, calls the function with equal states only where the edge list holds that pair
-(`Running` to `Running`). The unit tests judge every pair of states of each machine against the written list of
-legal edges, both values of `open_wait` for the task. Each function matches the source state exhaustively, so a
-new state fails the build at that match, and `Refused` implements `Display` and `Error`.
-
-### The reference kernel's verb bodies
-
-Thirteen verbs have bodies; `run_tool` and `ask_person` keep returning `NotBuilt`. For those thirteen this entry
-replaces the paragraph "At M0 every body returns `KernelError::NotBuilt`" of "Fifteen verbs on one handle": the
-lint expectations of the built bodies are gone, and the unit test that called them retires. The kernel's own
-tests in `crates/tod-kernel/tests/verbs.rs` call the bodies, and the sealed file calls them once the two test
-tickets' changes stand on this branch.
-
-Each verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
-`intake` commits once for each chunk and once for a failed read, `cancel_task` commits the task and then its
-waits in batches, and `dispatch` commits its mark before the destination call and its outcome after it; an error
-in one phase keeps the commits of the phases before it. A commit that returns `Conflict` means another handle
-wrote first, so the verb plans that transaction again from fresh reads; a plan whose reads disagree with each
-other, as `read`, `intake_health` and the dispatch mark check, starts over the same way. Each transaction gets up
-to eight plans, and then the verb returns `Contended`. A failure the verb cannot store as an outcome ends it with
-an error and no panic. `dispatch` stores a destination's refusal or unknown outcome and returns the stored state,
-which can be an outcome another handle stored first; `intake` stores a failed read unless the cursor holds newer
-evidence and returns `SourceUnreadable`; an error of that storing commit, `Contended` or `Unavailable` among them,
-takes the place of the answer. A row of another record variant under a key of a loaded type breaks the store's
-contract and ends the verb with `Unavailable`. `Unavailable` from a commit says nothing on whether the commit
-applied: the verb acknowledges nothing and sends nothing on it, and the next call reads the store before it
-acts. A `Park` or `Finish` step whose commit applied and reported `Unavailable` is refused when it runs again:
-with `IllegalTransition` where the task stands `Waiting`, `Pending` after a wake, or `Done`, and with
-`LeaseLost` after a cancel or another claim. The task's state alone then may not tell whether the step applied;
-its handled events and new waits show it. The kernel
-reads time through `RecordStore::now` and the worker's `Clock` (for the time prefix of a minted id only),
-randomness through `Entropy`, keeps no state between calls and iterates ordered collections only.
-
-`KernelError` gains the variants for failures outside the six asserted ones: `Unavailable` (a port or the store
-failed the call), `NotFound(Key)` (a record the call names is absent), `NotDue` (a timeout before the deadline by
-the store's clock), `IllegalTransition` (the state machine refuses the move, a step or a new wait or intent names
-a task that is not `Running`, or a finish would leave an operation unsent), `WrongTask` (an event a step marks handled that is not bound to the lease's task, an operation of
-another task, or a completion bound to another task than the wait's), `NotCorrelated` (a completion event that
-lacks the wait's correlation id), `PayloadMissing` (the blob store lacks an operation's payload), `TooLarge` (a
-commit past the transaction bound), `Contended`, `OutOfRange` (a clock past an id's time range, a fencing token at
-its largest value, or a lease expiry with no later store time) and `NotLeased` (a lease whose token matches a
-task that no claim has granted). Minting returns `OutOfRange` on `None` and never unwraps.
-
-- **Leases.** A lease is live while the store's clock stands at or before `lease_expires_at`; another worker's
-  claim returns `LeaseHeld` then and is granted once the clock passes it. The holder's own claim is granted
-  again with a new token. Each grant raises the token and sets the expiry to the store's time plus
-  `LEASE_TERM_MS`; a grant whose expiry would leave no later store time is refused with `OutOfRange`, so every
-  lease can pass. A fenced verb reads the task first; where the stored token differs from the lease's, it
-  commits the bare fence, so `LeaseLost` comes from the store's `Fenced` result and a stale holder's call writes
-  nothing. A matching token on a task with no lease holder, or with one of its two lease fields set alone, is
-  refused with `NotLeased`. `commit_step` acts on a
-  `Running` task only, after the token check. `register_wait` and `request_effect` answer a registered
-  correlation id or an operation past `Intended` from the store under any current lease, as decision 8's repeat
-  rule says, and need a `Running` task for a new wait or a new or replaced intent. Such an answer reads the task
-  again after the record and returns only where the task's version stands, so the lease and the answer held
-  together; a moved task starts the plan over, where a stale token gives `LeaseLost`. `dispatch` refuses a
-  `Cancelled` task with `TaskCancelled` and acts on a task in any other state whose stored token is the lease's,
-  a `Pending` task that a settlement woke among them, so an intent of a park step is still sent. The commits of
-  `register_wait` and `dispatch`'s mark check the task's store version before the fence, and `request_effect`
-  puts the task unchanged under its version, so a cancel, a takeover, a finish or a change of the task's scope
-  between the read and the commit makes the verb read the task again; `commit_step` puts the task under its
-  version. A step, a park and a finish leave the lease fields as
-  they are, so after a wake another worker's claim waits for the stored expiry, up to `LEASE_TERM_MS` after the
-  last claim, while the holder's own claim is granted at once. Package 3 owns lease release and that wake
-  latency.
-- **`commit_step`** refuses a task that is not `Running` before any plan or blob put, so a parked or woken task
-  runs again by a claim, the holder's own included, and a step on it before that claim is `IllegalTransition`.
-  It then plans the step's waits, as `register_wait` does, then the handled events, then the effects, keeping
-  the last request of each operation id, as `request_effect` does, then the task's move through
-  `machines::task`. A handled event that is not bound to the lease's task refuses the step with `WrongTask`, and
-  every other listed event is marked, by the lead's ruling on request `11-review-spec-readings`: an event bound
-  to the task and carrying a correlation id is the run's to handle, and invariant 1 is an atomicity rule, so a
-  `Continue` step with no wait and no intent marks its events in the commit of the task's own record. Whether a
-  step may handle such a completion before its wait registers is the tasks, leases and waits package's. A
-  park that rests on an open wait stored before the step checks that wait's version in its commit, so a
-  settlement that lands first makes the park read again and find no open wait; a witness the step itself puts
-  under `Absent` takes no check, since that put conflicts and the plan runs again. The move is judged before any
-  payload is stored. A `Finish` step is refused with `IllegalTransition` while the task would keep an operation
-  that is `Intended` or `Dispatched`, its own new intents included, because no claim grants a `Done` task a lease
-  to send it; `request_effect`'s task put makes a finish that read the task before a new intent read it again. A
-  `Finish` step may carry new waits; they settle as any wait does, and a settlement wakes only a `Waiting` task.
-- **`register_wait`** takes as the early completion the first pending event, in key order, that carries the
-  correlation id and is unbound or bound to the task; the registering commit marks it handled and binds it to
-  the task.
-- **`settle_wait`** refuses a completion event that lacks the wait's correlation id with `NotCorrelated` and
-  one bound to another task than the wait's with `WrongTask`, binds an unbound completion event to the wait's
-  task, and returns a `Waiting` task to `Pending` in the same commit. A settlement that reads the task in another
-  state checks the task's version, so a park that lands first makes the settlement read again and wake it.
-- **`cancel_task`** raises the token in its first commit, then cancels the open waits, at most
-  `TRANSACTION_BOUND` in each further commit. A cancel of a cancelled task commits only the waits a crash left
-  open; a cancel of a `Done` task is `IllegalTransition`.
-- **`intake`** dedupes against the source's stored events, read by one scan for each chunk, and stores each new
-  payload in the blob store before the chunk's commit. It reads chunks until a chunk consumes no delivery or the
-  call has consumed `max`, so a source that returns short pages is read to its end. It acknowledges through the
-  stored position after every good check, an empty one included, so an acknowledgement lost to a crash between a
-  commit and its `ack` is made again by the next check. A chunk's check carries a store reading taken when the
-  read returned, and its events one taken after their payloads were stored, before the commit; a failed read
-  carries a store reading taken after the read returned, with the cursor version read after it. A failed read is
-  stored on the cursor by a commit of its own, retried on a conflict without a second read, unless the cursor
-  already holds a good check or a failure later than it, or as old while the cursor's version has moved past the
-  one read after the failure; an error of that commit, `Contended` or `Unavailable`, returns in place of
-  `SourceUnreadable`. A read that returns nothing scans no event. Each other scan reads every stored event, so the
-  time of a chunk grows with the stored history; a measure of intake states the stored event count beside its
-  figure.
-- **`intake_health`** reads the cursor, the store's clock, the source's pending events and the clock again, then
-  the cursor's version again; a staleness verdict that differs between the two clock readings, or a changed
-  version, starts the reads over, up to eight times, and then the call returns `Contended`, so one answer
-  describes one cursor at the instant of the scan.
-- **`request_effect`** derives the operation id from the compartment and the `serves` value of the task's
-  stored record, never from the request. The lead's ruling on the operation id of a goal action
-  (`ask:goal-operation-id`) adds the task's id as a fifth input of `OperationId::derive`, and `operation_id` in
-  `ledger/` passes the stored task's id.
-
-- **`dispatch`** refuses an operation whose store version leaves no room for the mark and the outcome commit
-  with `OutOfRange`. It checks the publish set of the task's effective authority before any destination call: on
-  `Dispatched` it looks the write up only after that check, so a revoked grant calls the destination neither
-  for a lookup nor for a send. Before a denial and before a lookup, it reads the task, the operation and each
-  scope of the chain again and starts the plan over where a version changed, so both rest on rows that held
-  together at one instant; a grant changed after that instant is not undone. It commits the dispatch mark with a check on the task's version, the fence, a
-  check on the version of each scope it read for the publish set, and the operation's put. On `Dispatched` with
-  no held write it commits the same guards with a put of the operation unchanged, which raises its version, then
-  delivers again under the same id. A destination error of kind `Unavailable` took no effect, so the operation
-  stays `Dispatched` and the call returns `Unavailable`; `OutcomeUnknown` and every other kind store `Unknown`.
-  `Refused` stores `Failed` only for a first send whose mark still holds the operation's version: a send again,
-  or a first send after which another send was admitted, stores `Unknown`, since that other send can still land
-  and `Failed` is final. The outcome commit carries no fence, as a receipt does, because a receipt is a fact of
-  the destination; where it meets `Conflict`, the verb reads the operation again and keeps the stored state
-  wherever `machines::operation` refuses the move from it. The fence is judged at the mark, and the send follows
-  that commit. So "at most one write" rests on the `Destination` contract of one held write for each operation
-  id. `deliver` is called again for an id after an `Unavailable` answer, after a mark whose send never ran, and,
-  where a holder pauses between its mark and its send, in overlap with a successor whose lookup found no write.
-  The kernel cannot tell an `Unavailable` send that took no effect from one still in flight, so a refusal of the
-  send again stores `Unknown`; with no write held and no receipt, `reconcile` leaves that `Unknown` as it stands,
-  and package 4 owns its settlement. The sealed cases reach no commit inside another running verb, and the
-  simulation rig of the next increment does.
-- **`record_receipt`** returns `Confirmed` unchanged for a repeated receipt and refuses a receipt for an
-  `Intended` or `Failed` operation with `IllegalTransition`. **`reconcile`** looks up `Dispatched` and `Unknown`
-  operations only.
-- **`read`** denies a key that holds no record, a scope chain that returns to a scope it holds or holds an
-  ill-formed scope (its `scope` other than its `id`), and a missing cited record, all as `Denied(Read)`. It follows citations through notes only; another cited record is a leaf
-  whose compartment it checks. A source admitted at some depth is skipped when it is reached again at that depth
-  or nearer and checked again when it is reached deeper, so a chain longer than `NOTE_CHAIN_DEPTH` denies in
-  every order of the sources, and the citation walk of one pass makes at most one store read for each cited key
-  and depth. After a pass that admits or denies, `read` reads the version of every row the pass used again, one
-  read each: the actor's task, each scope, the record and each cited source, an absent key as absent. Equal
-  versions show that the rows held their values together at one instant; a changed version starts a fresh pass,
-  up to eight, and then the read returns `Contended`. A pass that fails on a port error returns that error.
-
-### Three behaviors of the reference kernel's own choice
-
-These three are no contract; the sealed file observes none of them, and the later package named with each fixes
-it.
-
-- The `dispatch` call that first meets an outcome it cannot establish stores `Unknown` and returns `Ok` with the
-  state `Unknown`; a later call returns `OutcomeUnknown`. Package 4 fixes what the first call returns.
-- A failed intake attempt counts as a sign of life beside a good check: `intake_health` judges staleness from the
-  later of `checked_at` and the last failure's time, so a long outage of a source reads `Unreadable` while failed
-  reads keep arriving within `stale_after_ms` of each other, and `Stale` once the newest attempt, good or failed,
-  is older than that bound. Package 8 fixes it.
-- The order of `dispatch`'s refusals beyond the contract pair (a cancelled task is refused with `TaskCancelled`
-  before the fence is consulted): then `LeaseLost` from the fence, `NotLeased`, `NotFound` for the operation,
-  `WrongTask`, the operation's state (`OutcomeUnknown` on `Unknown`), `Denied(Publish)`, and `PayloadMissing`.
-  Package 4 fixes it.
-
-### `commit_step` refuses two steps, by the decision panel's ruling
-
-This entry replaces the two readings of decision 8 that the bullet on `commit_step` in "The reference kernel's
-verb bodies" keeps on the lead's ruling on request `11-review-spec-readings`: that a step may mark handled an
-event bound to its task that carries a correlation id, and that a `Continue` step with no wait and no intent
-marks its events in the commit of the task's own record. The campaign's decision panel ruled against that
-reading, and `commit_step` refuses both steps with `KernelError::IllegalTransition`, before any blob put or
-commit, as commit `3683f89` had it.
-
-- **A completion before its wait (invariant 3, three seats of three).** A pending event that carries a
-  correlation id is a completion, and it is consumed only by settling a wait. `commit_step` refuses to mark such
-  an event handled while no wait for its correlation id is stored or stands among the step's own waits. A
-  completion that arrives before its wait registers stays observable as a pending event; a step that marked it
-  handled first would let a later `register_wait` open a wait that times out, and a successor with the
-  transcript discarded could not find the completion. A step that holds the wait plans it as `register_wait`
-  does, so the event completes that wait in the step's commit.
-- **A handled mark with nothing that continues it (invariant 1, two seats of three).** A handled mark needs, in
-  the same commit, what continues the event: a wait, an operation intent, or the task's end, a finish as `Done`
-  or a park into `Waiting`. `commit_step` refuses a `Continue` step that marks an event handled and holds no wait
-  and no intent, so what comes next never lives in a transcript alone. The dissenting seat would have kept the
-  lead's reading: a wait or an intent that its own verb stored before the step is a safe order, and this refusal
-  refuses it too.
-
-Open for the tasks, leases and waits package: whether such a completion stays pending for good when no wait for
-its correlation id ever registers, and whether a step may cite a wait or an intent stored before it as what
-continues its events.
-
 ### `propose_change`: a run's one path to a change of a scope or a judge record
 
 This entry extends "Fifteen verbs on one handle, split between the run and the host" and "Six asserted refusals
@@ -1594,6 +1614,219 @@ gate's package builds them. At M0 both verbs return `NotBuilt`.
   false is served, with a note over it. The other pairs of flag and state, and readers inside the claim's own
   project or above or below its scope, are the package's that builds claims.
 
+### The state machines' edges are pure functions of the core
+
+Decision 9 of the specification gives the edges of the wait, operation and task state machines, and the
+reference kernel moves every record through them, so `crates/tod-core/src/machines.rs` holds one pure function
+for each machine, which the bounded proofs of the next milestone take as their subject. Each takes the stored
+state and the state a verb moves the record to, and returns the new state or `Refused { from, to }`:
+
+- `machines::wait(from, to)`: `Open` to `Completed`, `TimedOut` or `Cancelled`. A settled wait refuses every
+  settlement, so the first settlement stands.
+- `machines::operation(from, to)`: `Intended` to `Dispatched`; `Dispatched` to `Confirmed`, `Failed` or
+  `Unknown`; `Unknown` to `Confirmed` or `Failed`. `Confirmed` and `Failed` are final, and `Unknown` refuses
+  dispatch, so an unknown outcome is never sent again.
+- `machines::task(from, to, open_wait)`: a claim enters `Running` from `Pending`, `Running` and `Waiting`; a step
+  continues in `Running`, parks from `Running` into `Waiting` only when `open_wait` says the task holds an open
+  wait once the move lands, or finishes from `Running` as `Done`; a settlement returns `Waiting` to `Pending`; a
+  cancel enters `Cancelled` from `Pending`, `Running` and `Waiting`. `Done` and `Cancelled` are final.
+
+The claim edge from `Waiting` is this kernel's reading of "claim enters `Running`": a successor takes a parked
+task over by a claim, as the takeover of the sealed file does, and the parked task's wait stays open and
+settles as before. A write that keeps a state, such as a new payload of an `Intended` operation or a step that
+continues a running task, calls the function with equal states only where the edge list holds that pair
+(`Running` to `Running`). The unit tests judge every pair of states of each machine against the written list of
+legal edges, both values of `open_wait` for the task. Each function matches the source state exhaustively, so a
+new state fails the build at that match, and `Refused` implements `Display` and `Error`.
+
+### The reference kernel's verb bodies
+
+Thirteen verbs have bodies; `run_tool` and `ask_person` keep returning `NotBuilt`. For those thirteen this entry
+replaces the paragraph "At M0 every body returns `KernelError::NotBuilt`" of "Fifteen verbs on one handle": the
+lint expectations of the built bodies are gone, and the unit test that called them retires. The kernel's own
+tests in `crates/tod-kernel/tests/verbs.rs` call the bodies, and the sealed file calls them once the two test
+tickets' changes stand on this branch.
+
+Each verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
+`intake` commits once for each chunk and once for a failed read, `cancel_task` commits the task and then its
+waits in batches, and `dispatch` commits its mark before the destination call and its outcome after it; an error
+in one phase keeps the commits of the phases before it. A commit that returns `Conflict` means another handle
+wrote first, so the verb plans that transaction again from fresh reads; a plan whose reads disagree with each
+other, as `read`, `intake_health` and the dispatch mark check, starts over the same way. Each transaction gets up
+to eight plans, and then the verb returns `Contended`. A failure the verb cannot store as an outcome ends it with
+an error and no panic. `dispatch` stores a destination's refusal or unknown outcome and returns the stored state,
+which can be an outcome another handle stored first; `intake` stores a failed read unless the cursor holds newer
+evidence and returns `SourceUnreadable`; an error of that storing commit, `Contended` or `Unavailable` among them,
+takes the place of the answer. A row of another record variant under a key of a loaded type breaks the store's
+contract and ends the verb with `Unavailable`. `Unavailable` from a commit says nothing on whether the commit
+applied: the verb acknowledges nothing and sends nothing on it, and the next call reads the store before it
+acts. A `Park` or `Finish` step whose commit applied and reported `Unavailable` is refused when it runs again:
+with `IllegalTransition` where the task stands `Waiting`, `Pending` after a wake, or `Done`, and with
+`LeaseLost` after a cancel or another claim. The task's state alone then may not tell whether the step applied;
+its handled events and new waits show it. The kernel
+reads time through `RecordStore::now` and the worker's `Clock` (for the time prefix of a minted id only),
+randomness through `Entropy`, keeps no state between calls and iterates ordered collections only.
+
+`KernelError` gains the variants for failures outside the six asserted ones: `Unavailable` (a port or the store
+failed the call), `NotFound(Key)` (a record the call names is absent), `NotDue` (a timeout before the deadline by
+the store's clock), `IllegalTransition` (the state machine refuses the move, a step or a new wait or intent names
+a task that is not `Running`, a finish would leave an operation unsent, a step marks handled a pending completion
+whose correlation id has no wait stored or among the step's waits, or a `Continue` step marks events handled with
+no wait and no intent to continue them), `WrongTask` (an event a step marks handled that is not bound to the lease's task, an operation of
+another task, or a completion bound to another task than the wait's), `NotCorrelated` (a completion event that
+lacks the wait's correlation id), `PayloadMissing` (the blob store lacks an operation's payload), `TooLarge` (a
+commit past the transaction bound), `Contended`, `OutOfRange` (a clock past an id's time range, a fencing token at
+its largest value, a lease expiry with no later store time, or an operation's store version with too few versions
+left for `dispatch`'s commits, by "A send mark takes three store versions of its operation") and `NotLeased` (a lease whose token matches a
+task that no claim has granted). Minting returns `OutOfRange` on `None` and never unwraps.
+
+- **Leases.** A lease is live while the store's clock stands at or before `lease_expires_at`; another worker's
+  claim returns `LeaseHeld` then and is granted once the clock passes it. The holder's own claim is granted
+  again with a new token. Each grant raises the token and sets the expiry to the store's time plus
+  `LEASE_TERM_MS`; a grant whose expiry would leave no later store time is refused with `OutOfRange`, so every
+  lease can pass. A fenced verb reads the task first; where the stored token differs from the lease's, it
+  commits the bare fence, so `LeaseLost` comes from the store's `Fenced` result and a stale holder's call writes
+  nothing. A matching token on a task with no lease holder, or with one of its two lease fields set alone, is
+  refused with `NotLeased`. `commit_step` acts on a
+  `Running` task only, after the token check. `register_wait` and `request_effect` answer a registered
+  correlation id or an operation past `Intended` from the store under any current lease, as decision 8's repeat
+  rule says, and need a `Running` task for a new wait or a new or replaced intent. Such an answer reads the task
+  again after the record and returns only where the task's version stands, so the lease and the answer held
+  together; a moved task starts the plan over, where a stale token gives `LeaseLost`. `dispatch` refuses a
+  `Cancelled` task with `TaskCancelled` and acts on a task in any other state whose stored token is the lease's,
+  a `Pending` task that a settlement woke among them, so an intent of a park step is still sent. The commits of
+  `register_wait` and `dispatch`'s mark check the task's store version before the fence, and `request_effect`
+  puts the task unchanged under its version, so a cancel, a takeover, a finish or a change of the task's scope
+  between the read and the commit makes the verb read the task again; `commit_step` puts the task under its
+  version. A step, a park and a finish leave the lease fields as
+  they are, so after a wake another worker's claim waits for the stored expiry, up to `LEASE_TERM_MS` after the
+  last claim, while the holder's own claim is granted at once. Package 3 owns lease release and that wake
+  latency.
+- **`commit_step`** refuses a task that is not `Running` before any plan or blob put, so a parked or woken task
+  runs again by a claim, the holder's own included, and a step on it before that claim is `IllegalTransition`.
+  It then plans the step's waits, as `register_wait` does, then the handled events, then the effects, keeping
+  the last request of each operation id, as `request_effect` does, then the task's move through
+  `machines::task`. A handled event that is not bound to the lease's task refuses the step with `WrongTask`, and
+  every other listed event is marked, by the lead's ruling on request `11-review-spec-readings`: an event bound
+  to the task and carrying a correlation id is the run's to handle, and invariant 1 is an atomicity rule, so a
+  `Continue` step with no wait and no intent marks its events in the commit of the task's own record. Whether a
+  step may handle such a completion before its wait registers is the tasks, leases and waits package's. A
+  park that rests on an open wait stored before the step checks that wait's version in its commit, so a
+  settlement that lands first makes the park read again and find no open wait; a witness the step itself puts
+  under `Absent` takes no check, since that put conflicts and the plan runs again. The move is judged before any
+  payload is stored. A `Finish` step is refused with `IllegalTransition` while the task would keep an operation
+  that is `Intended` or `Dispatched`, its own new intents included, because no claim grants a `Done` task a lease
+  to send it; `request_effect`'s task put makes a finish that read the task before a new intent read it again. A
+  `Finish` step may carry new waits; they settle as any wait does, and a settlement wakes only a `Waiting` task.
+- **`register_wait`** takes as the early completion the first pending event, in key order, that carries the
+  correlation id and is unbound or bound to the task; the registering commit marks it handled and binds it to
+  the task.
+- **`settle_wait`** refuses a completion event that lacks the wait's correlation id with `NotCorrelated` and
+  one bound to another task than the wait's with `WrongTask`, binds an unbound completion event to the wait's
+  task, and returns a `Waiting` task to `Pending` in the same commit. A settlement that reads the task in another
+  state checks the task's version, so a park that lands first makes the settlement read again and wake it.
+- **`cancel_task`** raises the token in its first commit, then cancels the open waits, at most
+  `TRANSACTION_BOUND` in each further commit. A cancel of a cancelled task commits only the waits a crash left
+  open; a cancel of a `Done` task is `IllegalTransition`.
+- **`intake`** dedupes against the source's stored events, read by one scan for each chunk, and stores each new
+  payload in the blob store before the chunk's commit. It reads chunks until a chunk consumes no delivery or the
+  call has consumed `max`, so a source that returns short pages is read to its end. It acknowledges through the
+  stored position after every good check, an empty one included, so an acknowledgement lost to a crash between a
+  commit and its `ack` is made again by the next check. A chunk's check carries a store reading taken when the
+  read returned, and its events one taken after their payloads were stored, before the commit; a failed read
+  carries a store reading taken after the read returned, with the cursor version read after it. A failed read is
+  stored on the cursor by a commit of its own, retried on a conflict without a second read, unless the cursor
+  already holds a good check or a failure later than it, or as old while the cursor's version has moved past the
+  one read after the failure; an error of that commit, `Contended` or `Unavailable`, returns in place of
+  `SourceUnreadable`. A read that returns nothing scans no event. Each other scan reads every stored event, so the
+  time of a chunk grows with the stored history; a measure of intake states the stored event count beside its
+  figure.
+- **`intake_health`** reads the cursor, the store's clock, the source's pending events and the clock again, then
+  the cursor's version again; a staleness verdict that differs between the two clock readings, or a changed
+  version, starts the reads over, up to eight times, and then the call returns `Contended`, so one answer
+  describes one cursor at the instant of the scan.
+- **`request_effect`** derives the operation id from the compartment and the `serves` value of the task's
+  stored record, never from the request. The lead's ruling on the operation id of a goal action
+  (`ask:goal-operation-id`) adds the task's id as a fifth input of `OperationId::derive`, and `operation_id` in
+  `ledger/` passes the stored task's id.
+
+- **`dispatch`** refuses with `OutOfRange` an operation whose store version leaves too few versions for its
+  commits, by the budget of "A send mark takes three store versions of its operation". It checks the publish
+  set of the task's effective authority before any destination call: on `Dispatched` it looks the write up only after that check, so a revoked grant calls the destination neither
+  for a lookup nor for a send. Before a denial and before a lookup, it reads the task, the operation and each
+  scope of the chain again and starts the plan over where a version changed, so both rest on rows that held
+  together at one instant; a grant changed after that instant is not undone. It commits the dispatch mark with a check on the task's version, the fence, a
+  check on the version of each scope it read for the publish set, and the operation's put. On `Dispatched` with
+  no held write it commits the same guards with a put of the operation unchanged, which raises its version, then
+  delivers again under the same id. A destination error of kind `Unavailable` took no effect, so the operation
+  stays `Dispatched` and the call returns `Unavailable`; `OutcomeUnknown` and every other kind store `Unknown`.
+  `Refused` stores `Failed` only for a first send whose mark still holds the operation's version: a send again,
+  or a first send after which another send was admitted, stores `Unknown`, since that other send can still land
+  and `Failed` is final. The outcome commit carries no fence, as a receipt does, because a receipt is a fact of
+  the destination; where it meets `Conflict`, the verb reads the operation again and keeps the stored state
+  wherever `machines::operation` refuses the move from it. The fence is judged at the mark, and the send follows
+  that commit. So "at most one write" rests on the `Destination` contract of one held write for each operation
+  id. `deliver` is called again for an id after an `Unavailable` answer, after a mark whose send never ran, and,
+  where a holder pauses between its mark and its send, in overlap with a successor whose lookup found no write.
+  The kernel cannot tell an `Unavailable` send that took no effect from one still in flight, so a refusal of the
+  send again stores `Unknown`; with no write held and no receipt, `reconcile` leaves that `Unknown` as it stands,
+  and package 4 owns its settlement. The sealed cases reach no commit inside another running verb, and the
+  simulation rig of the next increment does.
+- **`record_receipt`** returns `Confirmed` unchanged for a repeated receipt and refuses a receipt for an
+  `Intended` or `Failed` operation with `IllegalTransition`. **`reconcile`** looks up `Dispatched` and `Unknown`
+  operations only.
+- **`read`** denies a key that holds no record, a scope chain that returns to a scope it holds or holds an
+  ill-formed scope (its `scope` other than its `id`), and a missing cited record, all as `Denied(Read)`. It follows citations through notes only; another cited record is a leaf
+  whose compartment it checks. A source admitted at some depth is skipped when it is reached again at that depth
+  or nearer and checked again when it is reached deeper, so a chain longer than `NOTE_CHAIN_DEPTH` denies in
+  every order of the sources, and the citation walk of one pass makes at most one store read for each cited key
+  and depth. After a pass that admits or denies, `read` reads the version of every row the pass used again, one
+  read each: the actor's task, each scope, the record and each cited source, an absent key as absent. Equal
+  versions show that the rows held their values together at one instant; a changed version starts a fresh pass,
+  up to eight, and then the read returns `Contended`. A pass that fails on a port error returns that error.
+
+### Three behaviors of the reference kernel's own choice
+
+These three are no contract; the sealed file observes none of them, and the later package named with each fixes
+it.
+
+- The `dispatch` call that first meets an outcome it cannot establish stores `Unknown` and returns `Ok` with the
+  state `Unknown`; a later call returns `OutcomeUnknown`. Package 4 fixes what the first call returns.
+- A failed intake attempt counts as a sign of life beside a good check: `intake_health` judges staleness from the
+  later of `checked_at` and the last failure's time, so a long outage of a source reads `Unreadable` while failed
+  reads keep arriving within `stale_after_ms` of each other, and `Stale` once the newest attempt, good or failed,
+  is older than that bound. Package 8 fixes it.
+- The order of `dispatch`'s refusals beyond the contract pair (a cancelled task is refused with `TaskCancelled`
+  before the fence is consulted) stands in "A send mark takes three store versions of its operation", which
+  places `OutOfRange` in it. Package 4 fixes it.
+
+### `commit_step` refuses two steps, by the decision panel's ruling
+
+This entry replaces the two readings of decision 8 that the bullet on `commit_step` in "The reference kernel's
+verb bodies" keeps on the lead's ruling on request `11-review-spec-readings`: that a step may mark handled an
+event bound to its task that carries a correlation id, and that a `Continue` step with no wait and no intent
+marks its events in the commit of the task's own record. The campaign's decision panel ruled against that
+reading, and `commit_step` refuses both steps with `KernelError::IllegalTransition`, before any blob put or
+commit, as commit `3683f89` had it.
+
+- **A completion before its wait (invariant 3, three seats of three).** A pending event that carries a
+  correlation id is a completion, and it is consumed only by settling a wait. `commit_step` refuses to mark such
+  an event handled while no wait for its correlation id is stored or stands among the step's own waits. A
+  completion that arrives before its wait registers stays observable as a pending event; a step that marked it
+  handled first would let a later `register_wait` open a wait that times out, and a successor with the
+  transcript discarded could not find the completion. A step that holds the wait plans it as `register_wait`
+  does, so the event completes that wait in the step's commit.
+- **A handled mark with nothing that continues it (invariant 1, two seats of three).** A handled mark needs, in
+  the same commit, what continues the event: a wait, an operation intent, or the task's end, a finish as `Done`
+  or a park into `Waiting`. `commit_step` refuses a `Continue` step that marks an event handled and holds no wait
+  and no intent, so what comes next never lives in a transcript alone. The dissenting seat would have kept the
+  lead's reading: a wait or an intent that its own verb stored before the step is a safe order, and this refusal
+  refuses it too.
+
+Open for the tasks, leases and waits package: whether such a completion stays pending for good when no wait for
+its correlation id ever registers, and whether a step may cite a wait or an intent stored before it as what
+continues its events.
+
 ### `dispatch` answers from an operation's state only while its task stands unchanged
 
 This entry extends the bullet on `dispatch` in "The reference kernel's verb bodies". `dispatch` reads the task,
@@ -1607,6 +1840,51 @@ operation that held together at one instant, and the call commits nothing. This 
 `request_effect` uses before it returns the id of an operation past `Intended`. Without the second read, a cancel
 and a `reconcile` between the two reads let `dispatch` answer `Confirmed` although the caller never held a
 current lease while the operation stood confirmed.
+
+### A send mark takes three store versions of its operation
+
+This entry extends the bullet on `dispatch` in "The reference kernel's verb bodies" and replaces its first
+sentence, which refused every operation with fewer than two store versions left, ahead of the state match. The
+decision panel held a review finding on that budget: an outcome of `Unknown` takes the second version, and the
+receipt or the lookup that settles it needs a third, so at the version ceiling an accepted write stayed `Unknown`
+for good, against invariant 2's sentence that a late receipt settles the operation. The same check refused a
+replay of `Confirmed` or `Failed`, an `OutcomeUnknown` answer and a held write's confirmation near the ceiling,
+though none of them sends.
+
+`dispatch` budgets the versions where its commits take them:
+
+- A send mark, a first send's and a send again's alike, needs three versions left on the operation's row: one
+  for the mark, one for the outcome, and one for the receipt or the lookup that settles an `Unknown` outcome.
+  With fewer, `dispatch` returns `OutOfRange` before the mark and the send, so nothing is sent or written. At
+  three below the largest version a send is admitted; at two below it is refused.
+- The confirmation of a held write that the lookup of a send again finds takes one version; at the largest
+  version it is refused with `OutOfRange`, and nothing is sent or written.
+- A state-only answer writes nothing and takes none: `Confirmed` and `Failed` return the state and `Unknown`
+  returns `OutcomeUnknown` at every version.
+
+A replacement of an `Intended` operation's payload, through `request_effect` or a continuing `commit_step`, takes
+one version ahead of the three its send needs. Where the row's version leaves no room for the four, the verb
+returns `OutOfRange` before it stores the new payload, and the row keeps its payload: at four below the largest
+version a replacement is accepted and sent; at three below it is refused, and a later `dispatch` sends the bytes
+the row held. `plan_effect` and the mark read the three from one constant. Each send attempt takes one version, so
+a send again after an `Unavailable` destination spends one of the row's remaining versions; a row near the
+ceiling can end `Dispatched` with fewer than three left and need a cancel of its task.
+
+The budget reserves the versions of the call's own commits. The three-version check keeps every other send of
+the kernel's verbs off a row whose pending send holds those versions, so only a commit made outside the kernel's
+verbs takes one of them between the mark and the settlement; a settlement put under the largest version then
+meets `Conflict` on each attempt and the call ends in `Contended`, as the store's contract has every put under
+`Version(u64::MAX)` conflict.
+
+The order of `dispatch`'s refusals as the reference kernel has it replaces the one in "Three behaviors of the
+reference kernel's own choice": `NotFound` for the task; `TaskCancelled`, before the fence is consulted;
+`LeaseLost` from the fence, or `NotLeased` for a matching token on a task no claim granted; `NotFound` for the
+operation; `WrongTask`; on `Unknown`, `Confirmed` or `Failed` the state-only answer (`OutcomeUnknown` on
+`Unknown`), once the task's version stands across its two reads; `Denied(Publish)`; on `Dispatched` the lookup,
+whose held write is confirmed or, at the largest version, refused with `OutOfRange`; `OutOfRange` for a send with
+fewer than three versions left; and `PayloadMissing`. A takeover between the plan and the mark fails the mark's
+check on the task's version, and the next plan's fence returns `LeaseLost`; the commits return `Contended` after
+eight plans.
 
 ## Invariant tests
 
@@ -2755,6 +3033,41 @@ log at the name. A test puts such a link beside a committed log and finds the re
 as it was and the moved file still empty. The moved-file check still compares inodes at the moment of the
 check, so a replacement after it reaches the engine and the precondition stays the caller's.
 
+### `open` refuses a main file without the owner's write bit for every process
+
+This entry changes "`create` apart from `open`; the check order; one reason for a damaged file", "`open` states its
+precondition on writable files" of "Four rules from the second delta round on the store file" and the C7 item of
+"The third closing round's declines", by the delta step on pull request 45 (its finding C7).
+
+`open` refuses a main file without the owner's write bit as `Failed` at "open the store file", at the step
+where it refuses an engine file without that bit: after the mode bits, the 0 or 1 byte length and the rollback
+journal, and before the engine opens the file. The refusal holds for a privileged process too. Such a process
+writes a mode 0400 file, so the engine opened the store read-write, and the `unix` VFS gives a log and an index
+that it creates the main file's mode (`findCreateFileMode` and `unixOpenSharedMemory` in the bundled
+`sqlite3.c`). A second `open` beside the live handle, or after a kill, then met a 0400 log and was refused. The
+C7 decline rested on the checks running as an unprivileged user; a test that asserted admission for a
+privileged process made the defect the rule. `open_refuses_a_write_protected_store_file` and the
+`read_only_store_file` row of the refusal table now expect the refusal under any privilege, and both failed when
+run as root before this change. `from_connection` still judges the access of the connection it is handed: the
+row's adoption half hands over a connection opened with the read-only flag and expects the refusal at "check
+that the connection writes".
+
+### The store files' modes stay the caller's for the span of `open`
+
+This entry extends "`open` refuses a main file without the owner's write bit for every process", by the delta
+step on pull request 45 (finding C13 of the review round that read that change), and adds to the caller duty of
+"One host, and the compiled-in engine alone on a live store".
+
+For the span of the call the caller keeps the modes as they stand: the mode of the store directory itself, of
+the main file and of each engine file present. A mode that changes inside the call to one that `open` refuses
+can be missed by that call; the next `open` refuses such a mode where it is still present when that `open`
+reads it, since a clean last close removes the log and the index and the engine can reset the mode of an empty
+log or index. `open` reads each mode once, by name, before the engine's open, so a mode that changes after that
+read reaches the engine unchecked, in two windows. For a privileged process the engine opens a main file made
+0400 writable in that one call, and where the engine creates the log and the index or finds them empty, they
+take the main file's mode, 0400. A process that holds the main file read-write when its mode changes keeps
+writing through that open file.
+
 ### One contract transaction is one SQL transaction
 
 `SqliteStore` implements `RecordStore`, and `commit(transaction)` runs these steps in order. Step 1 takes no
@@ -3409,6 +3722,71 @@ review rounds). The case `acceptance::children::refuse_a_case_directory_outside_
 child and the commit child with a directory beside the root, a link beneath the root to it, and the root, and
 requires the refusal, the test harness's failure status and an empty directory beside the root.
 
+The step child also checks its pass entry and its store's files before it opens the store (finding C8 of the
+closing round, taken by the lead after the decision panel's ruling on its decline, and findings C5, C2, C1 and C3
+of the delta round over the merge of the base, taken by the lead's answer to request `37-delta6-open-findings`).
+It reads the pass entry `site-N` with `symlink_metadata`: it creates the store where the entry is absent, by
+`SqliteStore::create`, whose directory and file creates fail where the name exists, accepts a real directory, and
+refuses any other kind. It then reads `store.db`, and the log `store.db-wal` and the index `store.db-shm` where
+they exist, the same way, and accepts a regular file with one link alone: a symbolic link of any target, one that
+names itself or names a missing file among them, a file with a second hard link and any other kind are refused.
+The commit child makes the same check of its store's three names, behind `child_dir` and ahead of
+`SqliteStore::open` (finding C1 of the delta round over the commit `31afa47`, taken by the lead's answer to request
+`37-delta7-commit-child-links`); both children call one test function, `harness::plain_store_files`, and the
+production `SqliteStore::open` keeps its own checks as they stand. The commit child runs while the parent holds
+the store open, so it accepts a log and an index that exist as regular files with one link. The step child opens
+`store.db` read-write with the no-mutex and no-follow flags and without the create flag, and refuses a file the
+engine finds to be a link. A refusal reports the same line and panics. The reason: a symbolic link or a hard link
+planted beneath an ordinary case directory would otherwise send either child's writes to a store outside it, and a
+link the engine cannot resolve would end the child without the refusal line. The limit that stays, for both
+children: the checks and the open are separate calls by name, so they hold for a tree that no other writer changes
+while a child runs. The cases `acceptance::children::refuse_a_link_at_the_pass_entry` and
+`acceptance::children::refuse_a_link_at_the_store_file` plant a symbolic link at `site-1` to a closed, valid
+store outside the case directory and at `site-1/store.db` to that store's file,
+`acceptance::children::refuse_a_hard_link_at_the_store_file` plants a hard link at `site-1/store.db` to such a
+file, and `acceptance::children::refuse_a_store_file_that_links_to_itself` plants a
+`store.db` that links to itself. `acceptance::children::refuse_a_dangling_link_at_the_store_file` plants a
+`site-1/store.db` that links to a missing name outside the case directory and requires that name absent and its
+directory empty after the child ends, and `acceptance::children::refuse_a_hard_link_at_the_commit_child_store_file`
+starts the commit child with the role `commit hook 0` and `hook/store.db` hard-linked to the file of a closed store
+outside the case directory, and removes the link by name before teardown. Each requires the refusal and the failure
+status, and the link cases with a closed outside store require its file names and bytes unchanged.
+
+## Measures
+
+### Bench targets print budgets, and a budget only tightens
+
+The package `tod` holds one bench target for each of the six measures, named by the measure and declared with
+`harness = false`, and sets `autobenches = false`, so the six `[[bench]]` tables are its whole set of bench
+targets. Each target's `main` passes its own target name to `print_budget_line` of the package's library target,
+which looks it up in the budget table `BUDGETS` and prints one line,
+`tod-measure {"measure": "<name>", "value": <number>}`, with that budget as the value. Keying the lookup on the
+target's own name makes each target print its own measure's budget, and a unit test ties every row of the table
+to a `[[bench]]` table of its name. A bench target cannot reach a module of the binary, so the table stands in
+the library.
+
+| Measure | Unit, better | Budget |
+|---|---|---|
+| `burst_intake` | events/s, higher | 32 |
+| `recovery_throughput` | items/s, higher | 32 |
+| `oldest_pending_age` | s, lower | 60 |
+| `bytes_per_event` | bytes, lower | 4096 |
+| `hot_bytes` | bytes, lower | 409,600,000 |
+| `cost_per_accepted_report` | usd, lower | decision 12 of the specification; `BUDGETS` in `crates/tod/src/lib.rs` holds it |
+
+A budget is an estimate from the build plan, so every reading of these targets is a budget and is reported as
+one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
+than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would
+loosen one is a new entry here that names this one.
+
+### No entry loosens a budget
+
+This entry replaces the last sentence of "Bench targets print budgets, and a budget only tightens", which let a
+new entry loosen a budget. A budget only tightens: a change may raise a higher-is-better budget or lower a
+lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
+each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
+measurement above a budget goes to the campaign's lead.
+
 ## Tasks, ledger and gate
 
 ### Two general indexed reads and eight index entries
@@ -3629,38 +4007,3 @@ compartment or `serves`. The kernel's cases check the rule on every stored opera
 handle they build, with each expected id derived in the test from the fixture's own values. A refusal inside
 `plan_effect` was weighed and left out: both of its callers load the row by the id they derive, so no other id
 reaches it.
-
-## Measures
-
-### Bench targets print budgets, and a budget only tightens
-
-The package `tod` holds one bench target for each of the six measures, named by the measure and declared with
-`harness = false`, and sets `autobenches = false`, so the six `[[bench]]` tables are its whole set of bench
-targets. Each target's `main` passes its own target name to `print_budget_line` of the package's library target,
-which looks it up in the budget table `BUDGETS` and prints one line,
-`tod-measure {"measure": "<name>", "value": <number>}`, with that budget as the value. Keying the lookup on the
-target's own name makes each target print its own measure's budget, and a unit test ties every row of the table
-to a `[[bench]]` table of its name. A bench target cannot reach a module of the binary, so the table stands in
-the library.
-
-| Measure | Unit, better | Budget |
-|---|---|---|
-| `burst_intake` | events/s, higher | 32 |
-| `recovery_throughput` | items/s, higher | 32 |
-| `oldest_pending_age` | s, lower | 60 |
-| `bytes_per_event` | bytes, lower | 4096 |
-| `hot_bytes` | bytes, lower | 409,600,000 |
-| `cost_per_accepted_report` | usd, lower | decision 12 of the specification; `BUDGETS` in `crates/tod/src/lib.rs` holds it |
-
-A budget is an estimate from the build plan, so every reading of these targets is a budget and is reported as
-one. The ticket that builds a measure's path replaces that measure's budget with a measurement that is no worse
-than the budget, and makes that measurement an acceptance line. A budget only tightens: a change that would
-loosen one is a new entry here that names this one.
-
-### No entry loosens a budget
-
-This entry replaces the last sentence of "Bench targets print budgets, and a budget only tightens", which let a
-new entry loosen a budget. A budget only tightens: a change may raise a higher-is-better budget or lower a
-lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
-each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
-measurement above a budget goes to the campaign's lead.
