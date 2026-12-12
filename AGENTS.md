@@ -16,6 +16,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 - `cargo fmt --all --check`
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - `cargo nextest run --workspace`
+- `cargo test --doc --workspace`
 - the deterministic simulation's seed runs
 
 The local gate also runs three checks whose rules stand in the campaign's kit, outside this repository: a layer
@@ -33,10 +34,13 @@ failing check, and the pull request names the seed so a reader can replay it.
 ## Decisions
 
 Each design decision is one file under `docs/decisions/`, written with its reason in the commit that makes it.
-`docs/decisions/README.md` gives the file's name, its first two lines and the areas, and the test `decisions` of
+`docs/decisions/README.md` gives the file's name, its first three lines and the areas, and the test `decisions` of
 the package `tod` fails a file out of that form. A later change to a recorded decision adds a new file that names
 the file it replaces and says why. `DECISIONS.md` in the section "Ownership and autonomy" means the directory
 `docs/decisions/`.
+The tree test `decision_files_keep_their_form` judges `docs/decisions/` on Linux with glibc on aarch64, arm,
+x86_64, x86 and riscv64; on every other target it shows as ignored and the tests of the rules still run, so the
+tree's verdict comes from a run on Linux with glibc on one of those five.
 
 The run's flag figure of `owner/OWNER-CONTACT.md` stands above the bracketed spend figure under "Hard limits".
 
