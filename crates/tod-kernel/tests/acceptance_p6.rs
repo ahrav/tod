@@ -1074,8 +1074,15 @@ mod acceptance {
                 rig.destination.clone(),
             );
             let key = private.clone();
-            rig.destination
-                .on_deliver(move || assert!(reader.read(task, &key).is_ok()));
+            let mut marked = rig.operation(id);
+            marked.state = OperationState::Dispatched;
+            let watch = rig.worker_store();
+            rig.destination.on_deliver(move || {
+                let stored = watch.get(&Key::Operation(id)).unwrap().unwrap();
+                let rule = "the mark is stored before the delivery";
+                assert_eq!(stored.into_record(), Record::Operation(marked), "{rule}");
+                assert!(reader.read(task, &key).is_ok());
+            });
             assert_eq!(facts(&rig, task), (true, false), "{run}: before the call");
             let sent = rig.kernel.dispatch(&lease, id);
             assert_eq!(
@@ -1145,12 +1152,24 @@ mod acceptance {
             for step in order {
                 match step {
                     "blocked" => {
+                        let log = scripted.log();
                         let lifted = rig.kernel.dispatch(&clean, clean_id);
                         assert_eq!(
                             lifted,
                             Ok(OperationState::Confirmed),
                             "{run}: the block lifts"
                         );
+                        let delivery = Call {
+                            handle: "rig",
+                            verb: "deliver",
+                            operation: clean_id,
+                            payload: body.clone(),
+                        };
+                        let sent = [log, vec![delivery]].concat();
+                        assert_eq!(scripted.log(), sent, "{run}: the lifted block sends once");
+                        let stored = rig.operation(clean_id);
+                        assert_eq!(stored.state, OperationState::Confirmed, "{run}");
+                        assert!(stored.receipt.is_some(), "{run}: the receipt is stored");
                     }
                     "held" => {
                         let call = || rig.kernel.dispatch(&held, held_id);
