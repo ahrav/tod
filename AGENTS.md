@@ -32,8 +32,11 @@ failing check, and the pull request names the seed so a reader can replay it.
 
 ## Decisions
 
-Each design decision goes into `docs/DECISIONS.md` with its reason, in the commit that makes it. A later
-change to a recorded decision adds a new entry that names the one it replaces and says why.
+Each design decision is one file under `docs/decisions/`, written with its reason in the commit that makes it.
+`docs/decisions/README.md` gives the file's name, its first two lines and the areas, and the test `decisions` of
+the package `tod` fails a file out of that form. A later change to a recorded decision adds a new file that names
+the file it replaces and says why. `DECISIONS.md` in the section "Ownership and autonomy" means the directory
+`docs/decisions/`.
 
 The run's flag figure of `owner/OWNER-CONTACT.md` stands above the bracketed spend figure under "Hard limits".
 

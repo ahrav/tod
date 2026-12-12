@@ -1,5 +1,5 @@
 //! The fixed event mix, version 1. Every value is a function of the seed, computed with wrapping 64-bit adds commentlint: allow(JUDGE)
-//! and multiplies, shifts, xor and remainder. `docs/DECISIONS.md`, "The event mix, version 1", gives the commentlint: allow(JUDGE)
+//! and multiplies, shifts, xor and remainder. `docs/decisions/`, "The event mix, version 1", gives the commentlint: allow(JUDGE)
 //! parameters and their evidence. commentlint: allow(JUDGE)
 
 /// The events of a seed, one payload each. commentlint: allow(JUDGE)
