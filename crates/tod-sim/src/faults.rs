@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::records::{FencingToken, TaskId, Timestamp};
-use tod_core::verbs::Lease;
+use tod_core::verbs::{LEASE_TERM_MS, Lease};
 
 use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb};
 use crate::report::Word;
@@ -584,9 +584,14 @@ impl FaultPlan {
                     && verb.holds(ctx.verb)
                     && (verb != FencedVerb::Dispatch || ctx.from_intended);
                 let writes = !matches!(&ctx.call.keys, Keys::Puts(puts) if puts.is_empty());
-                let after = holder.stored_expiry.as_millis().checked_add(1).is_some();
-                let next = after && holder.lease.token.successor().is_some();
-                if !met || !writes || !next || !self.may_nest(ctx, other) {
+                const LAST_CLAIM_MS: u64 = u64::MAX - LEASE_TERM_MS - 1;
+                if !met
+                    || !writes
+                    || !self.may_nest(ctx, other)
+                    || holder.lease.token.get() >= u64::MAX - 1
+                    || holder.stored_expiry.as_millis() >= LAST_CLAIM_MS
+                    || ctx.now.as_millis() > LAST_CLAIM_MS
+                {
                     return None;
                 }
                 self.quiet = Some(other);
@@ -1479,26 +1484,48 @@ mod tests {
 
     #[test]
     fn episode_2_waits_for_a_writing_commit_and_a_successor_lease() {
-        let writing = Keys::Puts(vec![Key::Task(task())]);
-        for cohort in 1..8 {
-            let mut built = plan(seed(cohort, 2, 0), 2, &EPISODES);
-            let mut guard = Site::new(0, Method::Commit, Some(register())).leased(1);
-            guard.call.keys = Keys::Puts(Vec::new());
-            let mut last = Site::new(0, Method::Commit, Some(register())).leased(1);
-            last.stored_expiry = at(u64::MAX);
-            last.now = at(u64::MAX);
-            let mut spent = Site::new(0, Method::Commit, Some(register()));
-            spent.lease = Some(Lease::new(task(), token(u64::MAX), at(EXPIRY)));
-            spent.stored_token = Some(token(u64::MAX));
-            let mut trigger = Site::new(0, Method::Commit, Some(register())).leased(1);
-            trigger.call.keys = writing.clone();
-            let answer = fires_last(&mut built, &[guard, last, spent, trigger]);
-            let answer = answer.expect("the writing commit fires");
-            assert_eq!(
-                answer.order,
-                Some(Order::Claim(SlotId(1), task())),
-                "cohort {cohort}"
-            );
+        let max = u64::MAX;
+        let last_claim = max - LEASE_TERM_MS - 1;
+        let wait = CorrelationId::mint(at(1), 9).expect("a valid correlation id");
+        for (digit, verb, puts) in [
+            (2, Verb::RegisterWait(wait), vec![Key::Wait(wait)]),
+            (
+                3,
+                request(),
+                vec![Key::Task(task()), Key::Operation(operation())],
+            ),
+            (4, dispatch(), vec![Key::Operation(operation())]),
+        ] {
+            let site = |now, expiry, held| {
+                let mut site = Site::new(0, Method::Commit, Some(verb.clone()));
+                site.call.keys = Keys::Puts(puts.clone());
+                site.lease = Some(Lease::new(task(), token(held), at(expiry)));
+                site.stored_expiry = at(expiry);
+                site.stored_token = Some(token(held));
+                site.now = at(now);
+                site.from_intended = digit == 4;
+                site
+            };
+            for cohort in 1..8 {
+                let mut built = plan(seed(cohort, digit, 0), 2, &EPISODES);
+                let mut empty = site(NOW, EXPIRY, 1);
+                empty.call.keys = Keys::Puts(Vec::new());
+                for decoy in [
+                    empty,
+                    site(NOW, EXPIRY, max),
+                    site(NOW, EXPIRY, max - 1),
+                    site(NOW, max, 1),
+                    site(NOW, max - 1, 1),
+                    site(NOW, last_claim, 1),
+                    site(last_claim + 1, EXPIRY, 1),
+                ] {
+                    assert_eq!(fires_last(&mut built, &[decoy]), None, "digit {digit}");
+                }
+                let answer = fires_last(&mut built, &[site(NOW, last_claim - 1, max - 2)])
+                    .expect("the last usable takeover fires");
+                assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
+                assert_eq!(answer.clock, Some(at(last_claim)));
+            }
         }
     }
 
