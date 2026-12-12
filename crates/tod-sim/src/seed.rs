@@ -37,7 +37,9 @@ pub fn below(stream: &InMemoryEntropy, bound: u64) -> u64 {
 ///
 /// The text of `u64`'s parse error where `value` is present and does not parse.
 pub fn parse_seed(value: Option<&str>) -> Result<u64, String> {
-    value.map_or(Ok(0), |text| text.parse().map_err(|error| format!("{error}")))
+    value.map_or(Ok(0), |text| {
+        text.parse().map_err(|error| format!("{error}"))
+    })
 }
 
 /// The one read of the seed variable. The graded test files pass its result to `report::run_case`.
@@ -242,11 +244,18 @@ mod tests {
             for (stream, expected) in STREAMS.into_iter().zip(vector) {
                 let found = sub_seed(CASE, seed, stream);
                 assert_eq!(found, expected, "seed {seed}, stream {stream:?}");
-                assert!(seen.insert(found), "seed {seed}, stream {stream:?} repeats a sub-seed");
+                assert!(
+                    seen.insert(found),
+                    "seed {seed}, stream {stream:?} repeats a sub-seed"
+                );
             }
         }
         assert_eq!(seen.len(), 28);
-        let other = sub_seed("sim::i6::two_workers_crash_one_other_finishes", 0, Stream::Fault);
+        let other = sub_seed(
+            "sim::i6::two_workers_crash_one_other_finishes",
+            0,
+            Stream::Fault,
+        );
         assert!(!seen.contains(&other), "the case name enters the sub-seed");
     }
 
@@ -293,7 +302,10 @@ mod tests {
         for _ in 0..16 {
             assert_eq!(plain.schedule.next_u128(), moved.schedule.next_u128());
             assert_eq!(plain.clock.next_u128(), moved.clock.next_u128());
-            assert_eq!(plain.workloads[1].next_u128(), moved.workloads[1].next_u128());
+            assert_eq!(
+                plain.workloads[1].next_u128(),
+                moved.workloads[1].next_u128()
+            );
         }
         assert_ne!(plain.fault.next_u128(), moved.fault.next_u128());
     }
