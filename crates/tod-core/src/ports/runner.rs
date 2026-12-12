@@ -446,11 +446,13 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// 3 carry the digests of the first replies, and while request 2 is outstanding a repeated `submit` answers
 /// `Duplicate` and a repeat of answer 1 is `Ok`, each leaving request 2 outstanding and equal; after the last
 /// reply the run ends as `Exited` for good, refuses answers, takes `stop` and answers a repeated `submit` with
-/// `Duplicate`; an `AskThenHang` run polls `Idle` after its answer and `Ended(Stopped)` after `stop`, a run
-/// stopped with request 1 outstanding refuses its answer, and a repeated `submit` of a stopped run answers
-/// `Duplicate` and keeps `Stopped`; under an id with no accepted work, `poll`, `answer` and `stop` are `Refused`,
-/// and a later `submit` answers `New` and its run hands over request 1. On a normal return every run the suite
-/// accepted has ended.
+/// `Duplicate`; an `AskThenHang` run polls `Idle` after its answer and `Ended(Stopped)` after `stop`. A second
+/// `AskThenHang` run starts while the first run lives. The first run still polls `Idle` while the second run has
+/// request 1 outstanding, and that request stays outstanding through the first run's stop, its refused answer
+/// under an answered number and its second stop, which keeps `Stopped`. The second run, stopped with request 1
+/// outstanding, refuses its answer, and a repeated `submit` of a stopped run answers `Duplicate` and keeps
+/// `Stopped`; under an id with no accepted work, `poll`, `answer` and `stop` are `Refused`, and a later `submit`
+/// answers `New` and its run hands over request 1. On a normal return every run the suite accepted has ended.
 pub fn conformance_polls(
     runner: &dyn Runner,
     arm: &dyn Fn(SuiteScript),
@@ -607,6 +609,15 @@ pub fn conformance_polls(
             "a live run that asks nothing new polls Idle"
         );
     }
+    // The second run starts while the first run is live and keeps request 1 outstanding across the first
+    // run's `stop`, refused `answer` and repeated `stop`.
+    start(SuiteScript::AskThenHang, stopped);
+    assert_eq!(wait_for(stopped), first, "the first request is number 1");
+    assert_eq!(
+        runner.poll(hang),
+        Ok(RunPoll::Idle),
+        "another run's request leaves a live run Idle"
+    );
     assert_eq!(runner.stop(hang), Ok(()), "stop on a live run is Ok");
     for _ in 0..2 {
         assert_eq!(
@@ -615,8 +626,26 @@ pub fn conformance_polls(
             "a stopped run stays stopped"
         );
     }
-    start(SuiteScript::AskThenHang, stopped);
-    assert_eq!(wait_for(stopped), first, "the first request is number 1");
+    assert_eq!(
+        runner.poll(stopped),
+        Ok(first.clone()),
+        "a stop of another run leaves this run's request outstanding"
+    );
+    assert_refused(
+        runner.answer(hang, 1, reply(other)),
+        "an answer under an answered number after a stop",
+    );
+    assert_eq!(runner.stop(hang), Ok(()), "a second stop is Ok");
+    assert_eq!(
+        runner.poll(hang),
+        Ok(stopped_end.clone()),
+        "a second stop keeps the first cause"
+    );
+    assert_eq!(
+        runner.poll(stopped),
+        Ok(first.clone()),
+        "the calls under an ended run's id leave another run's request outstanding"
+    );
     assert_eq!(
         runner.stop(stopped),
         Ok(()),
@@ -703,8 +732,8 @@ fn awaited(runner: &dyn Runner, run: CorrelationId, pace: &dyn Fn(), idle_bound:
 /// fails. It then makes two rounds of repeats over the four ids, each repeat after other ids were accepted: in the
 /// first round the ids repeat with the other request and the same one in turn, and in the second round with the
 /// requests swapped. Every repeat is `Duplicate`, so an adapter that forgets an id once it answers `Duplicate`
-/// fails too. Last, eight threads submit one fresh id at once, the draw 4 at time 0, through
-/// `submits_overlapping`. That id is the draw 0 at time 0, which lies below every id the helper accepted before
+/// fails too. Eight threads call `submit` with the same fresh id through `submits_overlapping`. That id is the
+/// draw 0 at time 0, which lies below every id the helper accepted before
 /// it, so on a fresh adapter value an adapter that answers `Duplicate` below its lowest accepted id fails; a
 /// last repeat of it answers `Duplicate`. The rules hold within one adapter value; the case's call on a second
 /// value checks that reach.

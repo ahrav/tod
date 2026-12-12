@@ -122,7 +122,7 @@ mod record_form {
 
 #[cfg(test)]
 mod tests {
-    use super::{RunRefusal, RunReply, RunRequest, kind_of};
+    use super::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest, kind_of};
     use crate::ports::record_store::{Record, RecordKind};
     use crate::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
@@ -397,6 +397,21 @@ mod tests {
             postcard::to_allocvec(&RunReply::Record(Record::Task(later))),
             Err(postcard::Error::SerdeSerCustom),
             "a record that records::encode refuses fails the reply's serialization"
+        );
+    }
+
+    #[test]
+    fn the_frame_bound_is_the_stored_body_bound() {
+        assert_eq!(
+            MAX_FRAME_BODY_LEN,
+            crate::records::MAX_BODY_LEN,
+            "a frame's body and a stored body share one bound"
+        );
+        let longest = vec![0; MAX_FRAME_BODY_LEN - 5];
+        assert_eq!(
+            record_reply_bytes(RecordKind::Task.code(), &longest).len(),
+            MAX_FRAME_BODY_LEN,
+            "a record reply takes five bytes beside a stored body of this length"
         );
     }
 

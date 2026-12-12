@@ -1898,20 +1898,34 @@ mod conformance {
             conformance(&runner, tasks, 2);
             let fresh = InMemoryRunner::default();
             conformance(&fresh, tasks, 1);
-
-            conformance_polls(
-                &runner,
-                &|script| arm(&runner, script),
-                &|| {},
-                1,
-                tasks[0],
-                3,
+            assert_eq!(
+                runner.runs().len(),
+                10,
+                "each call of the submit suite accepts five runs"
             );
+            assert_eq!(
+                fresh.runs().len(),
+                5,
+                "the second value accepts its own five runs"
+            );
+
+            for run in [3, 4] {
+                conformance_polls(
+                    &runner,
+                    &|script| arm(&runner, script),
+                    &|| {},
+                    1,
+                    tasks[0],
+                    run,
+                );
+            }
 
             submit_dropped_accepts_nothing();
             submit_applied_accepts_the_run_once();
             a_failed_answer_leaves_the_request_outstanding();
             an_armed_answer_waits_for_the_outstanding_request();
+            each_armed_failure_has_its_own_slot();
+            a_stopped_run_refuses_every_answer();
             an_exit_logs_one_end_and_runs_keep_their_order();
             a_panicking_factory_or_peer_leaves_its_run_idle();
 
@@ -2223,6 +2237,100 @@ mod conformance {
                 );
             }
 
+            fn each_armed_failure_has_its_own_slot() {
+                let (runner, replies) = recording(1);
+                let (run, next) = (run_id(21), run_id(23));
+                let reply = RunReply::Correlation(run_id(22));
+                fn kind<T>(
+                    result: Result<T, tod_core::port_error::PortError>,
+                ) -> Result<T, PortErrorKind> {
+                    result.map_err(|error| error.kind())
+                }
+                runner.fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::New),
+                    "an armed Answer leaves a submission alone"
+                );
+                assert_eq!(runner.poll(run), Ok(first_request()), "the peer asks");
+                runner.fail_next(FailedCall::SubmitDropped, PortErrorKind::Refused);
+                runner.fail_next(FailedCall::SubmitApplied, PortErrorKind::OutcomeUnknown);
+                assert_eq!(
+                    kind(runner.answer(run, 1, reply.clone())),
+                    Err(PortErrorKind::Unavailable),
+                    "the armed Answer stands beside both armed submit failures"
+                );
+                assert_eq!(
+                    runner.answer(run, 1, reply.clone()),
+                    Ok(()),
+                    "the armed submit failures leave an answer alone"
+                );
+                assert_eq!(received(&replies), vec![reply], "one delivery");
+                assert_eq!(
+                    kind(runner.submit(next, task(1))),
+                    Err(PortErrorKind::Refused),
+                    "the armed drop fails the next submission"
+                );
+                assert_eq!(runner.runs(), vec![run], "the drop accepted nothing");
+                assert_eq!(
+                    kind(runner.submit(next, task(1))),
+                    Err(PortErrorKind::OutcomeUnknown),
+                    "the armed applied failure stood through the drop"
+                );
+                assert_eq!(
+                    runner.runs(),
+                    vec![run, next],
+                    "the applied submission accepted its run"
+                );
+            }
+
+            fn a_stopped_run_refuses_every_answer() {
+                let (runner, replies) = recording(2);
+                let run = run_id(24);
+                let (first, late) = (
+                    RunReply::Correlation(run_id(25)),
+                    RunReply::Correlation(run_id(26)),
+                );
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::New),
+                    "a fresh id"
+                );
+                assert_eq!(runner.poll(run), Ok(first_request()), "the peer asks");
+                assert_eq!(runner.answer(run, 1, first.clone()), Ok(()), "answer 1");
+                let second = RunPoll::Asked {
+                    seq: 2,
+                    request: recorded_request(2),
+                };
+                assert_eq!(runner.poll(run), Ok(second), "the peer asks request 2");
+                assert_eq!(runner.stop(run), Ok(()), "stop with request 2 outstanding");
+                for seq in [1, 2, 3] {
+                    assert_eq!(
+                        runner
+                            .answer(run, seq, late.clone())
+                            .map_err(|error| error.kind()),
+                        Err(PortErrorKind::Refused),
+                        "a stopped run refuses number {seq}: 1 was answered, 2 was dropped and 3 was never asked"
+                    );
+                }
+                assert_eq!(
+                    received(&replies),
+                    vec![first.clone()],
+                    "the peer received the one reply accepted before the stop"
+                );
+                assert_eq!(
+                    runner.log(run),
+                    vec![
+                        RunEvent::Asked(1),
+                        RunEvent::Answered(1, first),
+                        RunEvent::Asked(2),
+                        RunEvent::Stopped,
+                        RunEvent::Ended(RunEnd::Stopped),
+                    ],
+                    "two hand-overs, one delivery, one stop and one end"
+                );
+            }
+
             fn an_exit_logs_one_end_and_runs_keep_their_order() {
                 let runner = InMemoryRunner::default();
                 arm(&runner, SuiteScript::Echo { asks: 1 });
@@ -2261,6 +2369,12 @@ mod conformance {
                     vec![run, lower],
                     "the accepted ids stand in the order of their acceptance"
                 );
+                assert_eq!(
+                    runner.log(lower),
+                    Vec::new(),
+                    "a run that no poll reached has an empty log"
+                );
+                assert_eq!(runner.log(run), log, "each id reads its own run's log");
             }
 
             /// Asks request 1 and panics on its reply.

@@ -6,14 +6,14 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Barrier, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, Weak};
 
 use super::{
     FIRST_RULE, InMemoryRunner, OVERLAP_RULE, PeerMove, RunEnd, RunEvent, RunPoll, Runner,
-    ScriptedPeer, Submitted, conformance_polls, submits_once, submits_overlapping,
+    ScriptedPeer, Submitted, SuiteScript, conformance_polls, submits_once, submits_overlapping,
 };
-use crate::port_error::PortError;
-use crate::records::{CorrelationId, TaskId, Timestamp};
+use crate::port_error::{PortError, PortErrorKind};
+use crate::records::{ContentHash, CorrelationId, TaskId, Timestamp};
 use crate::run::{RunReply, RunRequest};
 
 /// Checks an id under its lock, waits at a barrier of eight and inserts under the lock again, so all eight
@@ -441,5 +441,274 @@ fn the_poll_suite_panics_at_its_idle_bound() {
         paces.get(),
         2,
         "the suite paces after each idle poll below the bound"
+    );
+}
+
+/// Plays the script that `conformance_polls` arms a run with.
+struct Script {
+    script: SuiteScript,
+    replies: u32,
+}
+
+impl ScriptedPeer for Script {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let Some(reply) = reply else {
+            return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
+        };
+        self.replies += 1;
+        match (self.script, reply) {
+            (SuiteScript::Echo { asks }, RunReply::Correlation(id)) if self.replies < asks => {
+                let digest = ContentHash::of(&id.to_bytes());
+                PeerMove::Ask(RunRequest::ModelCall(digest.as_bytes().to_vec()))
+            }
+            (SuiteScript::Echo { .. }, _) => PeerMove::Exit,
+            (SuiteScript::AskThenHang, _) => PeerMove::Hang,
+        }
+    }
+}
+
+/// One broken poll rule of a `Wrong` runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// A hand-over counts as an answer, so the next poll hands over request 2 before answer 1.
+    HandOverAnswers,
+    /// A repeated `submit` starts a fresh peer under the id and answers `Duplicate`.
+    DuplicateRestarts,
+    /// A poll under an accepted id reads the run accepted last.
+    PollsTheLatestRun,
+    /// A `stop` ends every accepted run.
+    StopsEveryRun,
+    /// After a `stop`, an answer under an answered number returns `Ok`.
+    AnswersAfterAStop,
+    /// After a second `stop`, a stopped run polls `Ended(Exited)`.
+    SecondStopExits,
+    /// An answer under number 0 returns `Ok`.
+    AnswersNumberZero,
+    /// A call under an id with no accepted work fails with `Unavailable`.
+    NoRunIsUnavailable,
+}
+
+/// The in-memory runner with the rule `fault` broken; with `None` it passes every call through.
+struct Wrong {
+    inner: InMemoryRunner,
+    fault: Option<Fault>,
+    seen: Mutex<Seen>,
+}
+
+/// The calls a `Wrong` runner saw.
+#[derive(Default)]
+struct Seen {
+    /// Each submitted id with the inner id that runs it, in the order of submission.
+    runs: Vec<(CorrelationId, CorrelationId)>,
+    restarts: u128,
+    stops: Vec<CorrelationId>,
+    answered: Vec<(CorrelationId, u64)>,
+}
+
+impl Wrong {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The inner id that runs `run`: its latest submission, or `run` itself where no submission named it. A
+    /// poll under `PollsTheLatestRun` reads the latest submission of any id.
+    fn target(&self, run: CorrelationId, polling: bool) -> CorrelationId {
+        let seen = self.seen();
+        let own = seen.runs.iter().rev().find(|(outer, _)| *outer == run);
+        match (own, seen.runs.last()) {
+            (Some(_), Some((_, latest)))
+                if polling && self.fault == Some(Fault::PollsTheLatestRun) =>
+            {
+                *latest
+            }
+            (Some((_, inner)), _) => *inner,
+            _ => run,
+        }
+    }
+
+    /// Under `NoRunIsUnavailable`, the error of a call under an id that no submission named.
+    fn no_run(&self, run: CorrelationId) -> Result<(), PortError> {
+        let known = self.seen().runs.iter().any(|(outer, _)| *outer == run);
+        if self.fault == Some(Fault::NoRunIsUnavailable) && !known {
+            return Err(PortError::new(PortErrorKind::Unavailable, "no run"));
+        }
+        Ok(())
+    }
+}
+
+impl Runner for Wrong {
+    fn submit(&self, correlation: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
+        let mut seen = self.seen();
+        let known = seen.runs.iter().any(|(outer, _)| *outer == correlation);
+        let restarts = known && self.fault == Some(Fault::DuplicateRestarts);
+        let inner = if restarts {
+            seen.restarts += 1;
+            id(7, seen.restarts)
+        } else {
+            correlation
+        };
+        if restarts || !known {
+            seen.runs.push((correlation, inner));
+        }
+        drop(seen);
+        let answer = self.inner.submit(inner, task)?;
+        Ok(if known { Submitted::Duplicate } else { answer })
+    }
+
+    fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
+        self.no_run(run)?;
+        let target = self.target(run, true);
+        let polled = self.inner.poll(target)?;
+        match (self.fault, &polled) {
+            (Some(Fault::HandOverAnswers), RunPoll::Asked { seq, .. }) => {
+                let _ = self.inner.answer(target, *seq, RunReply::Correlation(run));
+            }
+            (Some(Fault::SecondStopExits), RunPoll::Ended(RunEnd::Stopped)) => {
+                let stops = self.seen().stops.iter().filter(|id| **id == run).count();
+                if stops > 1 {
+                    return Ok(RunPoll::Ended(RunEnd::Exited));
+                }
+            }
+            _ => {}
+        }
+        Ok(polled)
+    }
+
+    fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
+        self.no_run(run)?;
+        if self.fault == Some(Fault::AnswersNumberZero) && seq == 0 {
+            return Ok(());
+        }
+        let result = self.inner.answer(self.target(run, false), seq, reply);
+        let mut seen = self.seen();
+        let answered = seen.answered.contains(&(run, seq));
+        if result.is_ok() && !answered {
+            seen.answered.push((run, seq));
+        }
+        if self.fault == Some(Fault::AnswersAfterAStop) && answered && seen.stops.contains(&run) {
+            return Ok(());
+        }
+        result
+    }
+
+    fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
+        self.no_run(run)?;
+        let inner_ids: Vec<_> = {
+            let mut seen = self.seen();
+            seen.stops.push(run);
+            seen.runs.iter().map(|(_, inner)| *inner).collect()
+        };
+        if self.fault == Some(Fault::StopsEveryRun) {
+            for inner in inner_ids {
+                let _ = self.inner.stop(inner);
+            }
+        }
+        self.inner.stop(self.target(run, false))
+    }
+}
+
+/// Runs `conformance_polls` over a `Wrong` runner with `fault`, with each run's peer playing its script.
+fn polls_over(fault: Option<Fault>) {
+    let wrong = Wrong {
+        inner: InMemoryRunner::default(),
+        fault,
+        seen: Mutex::default(),
+    };
+    let arm = |script| {
+        wrong
+            .inner
+            .on_submit(Box::new(move |_| Box::new(Script { script, replies: 0 })));
+    };
+    conformance_polls(&wrong, &arm, &|| {}, 1, task(), 1);
+}
+
+/// Checks that the poll suite panics over a runner with `fault`, at the assertion whose message is `rule`.
+fn the_poll_suite_fails(fault: Fault, rule: &str) {
+    let message = panic_message(|| polls_over(Some(fault)));
+    assert!(
+        message.contains(rule),
+        "{fault:?} fails the suite at its rule: {message}"
+    );
+}
+
+#[test]
+fn the_poll_suite_passes_over_a_runner_that_breaks_no_rule() {
+    polls_over(None);
+}
+
+#[test]
+fn the_poll_suite_fails_the_two_falsifiers_of_its_property() {
+    the_poll_suite_fails(
+        Fault::HandOverAnswers,
+        "every poll returns the outstanding request again, equal",
+    );
+    the_poll_suite_fails(
+        Fault::DuplicateRestarts,
+        "the repeated submit restarts nothing: request 2 stays outstanding",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_call_that_reaches_another_run() {
+    the_poll_suite_fails(
+        Fault::PollsTheLatestRun,
+        "another run's request leaves a live run Idle",
+    );
+    the_poll_suite_fails(
+        Fault::StopsEveryRun,
+        "a stop of another run leaves this run's request outstanding",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_stopped_run_that_answers_or_changes_its_cause() {
+    the_poll_suite_fails(
+        Fault::AnswersAfterAStop,
+        "an answer under an answered number after a stop is Refused: Ok(())",
+    );
+    the_poll_suite_fails(
+        Fault::SecondStopExits,
+        "a second stop keeps the first cause",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_an_answer_or_an_error_kind_out_of_rule() {
+    the_poll_suite_fails(
+        Fault::AnswersNumberZero,
+        "an answer under a number that no poll handed over is Refused: Ok(())",
+    );
+    the_poll_suite_fails(
+        Fault::NoRunIsUnavailable,
+        "a poll under an id with no run is Refused: Err(",
+    );
+}
+
+/// Forgets an id once it answered `Duplicate` for it, so the id's next submission answers `New`.
+#[derive(Default)]
+struct Forgets(Mutex<BTreeSet<CorrelationId>>);
+
+impl Forgets {
+    fn submit(&self, correlation: CorrelationId) -> Result<Submitted, PortError> {
+        let mut ids = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if ids.insert(correlation) {
+            return Ok(Submitted::New);
+        }
+        ids.remove(&correlation);
+        Ok(Submitted::Duplicate)
+    }
+}
+
+#[test]
+fn the_submit_suite_repeats_an_id_that_answered_duplicate() {
+    let forgets = Forgets::default();
+    let message = panic_message(|| {
+        submits_once(&|correlation, _: u8| forgets.submit(correlation), [1, 2], 1);
+    });
+    assert!(
+        message.contains(
+            "a repeat under one correlation id answers Duplicate, with another request or the same one"
+        ),
+        "the second round of repeats: {message}"
     );
 }
