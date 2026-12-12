@@ -278,6 +278,10 @@ mod tests {
         expected.extend_from_slice(&[10, 0, 0, 0]);
         expected.extend_from_slice(b"workload-3");
         assert_eq!(encoding("c", 0x0201, Stream::Workload(SlotId(3))), expected);
+        let wide = encoding("\u{e9}", 0, Stream::Params);
+        assert_eq!(wide[22..28], [2, 0, 0, 0, 0xc3, 0xa9], "a byte length");
+        let last = Stream::Workload(SlotId(u16::MAX)).label();
+        assert_eq!(last, "workload-65535", "a slot's number in decimal");
         let labels: Vec<String> = STREAMS.iter().map(|s| s.label()).collect();
         let written = [
             "params",
