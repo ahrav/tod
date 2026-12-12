@@ -1147,20 +1147,32 @@ mod tests {
             Some(Record::Task(first.clone())),
             Some(Record::Task(second.clone())),
         ];
-        let (watched, tasks, expected_rows) = (
+        let invoked = Arc::new(Mutex::new(Vec::new()));
+        let (watched, tasks, expected_rows, calls) = (
             Arc::clone(&rig.adapters),
             [first.clone(), second.clone()],
             rows.clone(),
+            Arc::clone(&invoked),
         );
-        rig.engine.watch(move |_, _, _| {
+        rig.engine.watch(move |slot, call, outcome| {
+            hold(&calls, "invoked").push((slot, call.clone(), outcome.clone()));
             let seen = tasks.each_ref().map(|task| stored(&watched, task));
             assert_eq!(seen, expected_rows, "`after` sees both applied rows");
         });
+        let call = Call {
+            method: Method::Commit,
+            keys: Keys::Puts(vec![Key::Task(first.id), Key::Task(second.id)]),
+        };
         rig.engine.grant(A, 0, Grant::ApplyAndFail);
         rig.engine.grant(A, 1, Grant::ApplyAndFail);
         assert_eq!(
             rig.a.record_store.commit(both()),
             Err(CommitError::Unavailable)
+        );
+        assert_eq!(
+            *hold(&invoked, "invoked"),
+            [(A, call.clone(), Outcome::Done)],
+            "the watcher ran once after the applied commit"
         );
         assert_eq!(
             [first.clone(), second.clone()].map(|task| stored(&rig.adapters, &task)),
@@ -1173,10 +1185,14 @@ mod tests {
             Err(conflict.clone()),
             "a refused commit returns its true result"
         );
-        let call = Call {
-            method: Method::Commit,
-            keys: Keys::Puts(vec![Key::Task(first.id), Key::Task(second.id)]),
-        };
+        assert_eq!(
+            *hold(&invoked, "invoked"),
+            [
+                (A, call.clone(), Outcome::Done),
+                (A, call.clone(), Outcome::Refused(conflict.clone())),
+            ],
+            "the watcher ran once after the refused commit"
+        );
         let expected = [
             before_after(A, &call, Outcome::Done),
             before_after(A, &call, Outcome::Refused(conflict)),
@@ -1199,8 +1215,14 @@ mod tests {
         for (grant, writes) in [(Grant::FailBefore, 0), (Grant::ApplyAndFail, 1)] {
             let rig = rig();
             let operation = operation(3, b"body");
-            let (watched, theirs) = (Arc::clone(&rig.adapters), operation.clone());
-            rig.engine.watch(move |_, _, _| {
+            let invoked = Arc::new(Mutex::new(Vec::new()));
+            let (watched, theirs, calls) = (
+                Arc::clone(&rig.adapters),
+                operation.clone(),
+                Arc::clone(&invoked),
+            );
+            rig.engine.watch(move |slot, call, outcome| {
+                hold(&calls, "invoked").push((slot, call.clone(), outcome.clone()));
                 assert_eq!(sent(&watched), [theirs.id], "{grant:?}: inside `after`");
                 assert_eq!(
                     held(&watched, &theirs).len(),
@@ -1217,6 +1239,11 @@ mod tests {
             assert_eq!(sent(&rig.adapters), [operation.id], "{grant:?}");
             let call = operation_call(Method::Deliver, &operation);
             let outcome = Outcome::Failed(PortErrorKind::OutcomeUnknown);
+            assert_eq!(
+                *hold(&invoked, "invoked"),
+                [(A, call.clone(), outcome.clone())],
+                "{grant:?}: the watcher ran once after the granted delivery"
+            );
             assert_eq!(
                 rig.engine.seen(),
                 before_after(A, &call, outcome),
