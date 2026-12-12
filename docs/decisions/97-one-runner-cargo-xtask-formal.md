@@ -42,8 +42,9 @@ command: (1) a manifest breaks the scoping table's text rule, `UNRUN kani table:
 `UNRUN kani table: <path> unreadable`. In the root manifest a line that holds `kani` is the header
 `[workspace.metadata.kani.flags]`, followed by `package = ["tod-core"]` and then by blank lines alone up to a
 table header or the file's end, since TOML keeps a key behind a blank line in the same table; in the core's
-manifest such a line starts with the key `unexpected_cfgs`; a line of either manifest with a Unicode escape
-(`\u` or `\U`) breaks the rule, since an escaped key spells `kani` without the text; (2) a pinned tool has no pin line, `UNRUN no pin for <tool>`; (3) the
+manifest such a line starts with the key `unexpected_cfgs`; a line of either manifest that holds a backslash
+breaks the rule, since an escape in a quoted key (`\u`, `\U` or TOML 1.1's `\x`) spells `kani` without the
+text; (2) a pinned tool has no pin line, `UNRUN no pin for <tool>`; (3) the
 probe cannot start, ends nonzero or prints no version line of the tool, `UNRUN <tool> absent`; (4) the version
 line holds no whole token of the pinned version, `UNRUN <tool> <the line>, pinned <version>`. After it, a pure
 function of the pinned count, the exit status and the two streams: (5) a line that starts `CBMC appears to
@@ -63,9 +64,13 @@ The reader's lines were read on the aarch64 worker with the pinned tools: the su
 the cover line and the `Failed Checks: "<message>"` line of the red run stand in the forms above. The pinned
 Kani prints a check's description with its literal's quotes doubled, `- Description: ""<message>""`, so a
 rule 10 detail holds the message inside two pairs of quotes, and the stored case of rule 10 holds that form.
-Two rules are stricter than the ticket's table, each toward `UNRUN`: the blank-line and escape clauses of rule
-1, and the clause of rule 6 for a failure with no failed check listed, which the pinned Kani prints where the
-solver ended without a result (`CBMC failed with status <n>`).
+Three clauses are stricter than the ticket's table, each toward `UNRUN`, by the decision panel's ruling
+`ask:c9-runner-stricter-rules` of 2026-12-12 (two seats of three; the campaign's lead ruled on the third): the
+blank-line clause of rule 1; the backslash clause of rule 1, which the panel widened from `\u` and `\U` after a
+seat measured that `[workspace.metadata."k\x61ni".flags]` holds neither, and that `cargo metadata` and the
+TOML parser the pinned Kani locks both read keys under it into the prover's table; and the clause of rule 6
+for a failure with no failed check listed, which the pinned Kani prints where the solver ended without a
+result (`CBMC failed with status <n>`).
 
 A `FAIL` says that the run completed and its result differs from a pass. It decides the row's property only
 where its detail holds the row's assertion message, as the red run's does; another detail, such as an

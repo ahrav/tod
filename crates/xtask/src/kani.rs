@@ -41,11 +41,11 @@ pub fn table(root: &Path) -> Option<String> {
 /// In the root manifest a line that holds `kani` is the header `[workspace.metadata.kani.flags]`, followed by
 /// `package = ["tod-core"]` and then by blank lines alone up to a table header or the file's end, since TOML
 /// keeps a key behind a blank line in the same table. In the core's manifest such a line starts with the key
-/// `unexpected_cfgs`. A line of either manifest that holds a Unicode escape (`\u` or `\U`) breaks the rule too,
-/// since an escaped key can spell `kani` without the text.
+/// `unexpected_cfgs`. A line of either manifest that holds a backslash breaks the rule too, since an escape
+/// (`\u`, `\U` or `\x`) in a quoted key can spell `kani` without the text.
 pub fn table_cause(root: &str, core: &str) -> Option<String> {
     let cause = |path: &str, index: usize| Some(format!("kani table: {path} line {}", index + 1));
-    let escape = |line: &str| line.contains("\\u") || line.contains("\\U");
+    let escape = |line: &str| line.contains('\\');
     let (mut package_next, mut in_table) = (None, false);
     for (i, line) in root.lines().enumerate() {
         if package_next.take().is_some() {
@@ -410,14 +410,20 @@ mod tests {
         );
         let next_table = format!("{ROOT}\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n");
         assert_eq!(table_cause(&next_table, CORE), None);
-        let escaped = ROOT.replace(
-            "[workspace.metadata.kani.flags]",
-            "[workspace.metadata.\"k\\u0061ni\".flags]",
+        for escape in ["\\u0061", "\\U00000061", "\\x61"] {
+            let header = format!("[workspace.metadata.\"k{escape}ni\".flags]");
+            let escaped = ROOT.replace("[workspace.metadata.kani.flags]", &header);
+            assert_eq!(
+                table_cause(&escaped, CORE),
+                cause("Cargo.toml", header_line),
+                "{escape}"
+            );
+        }
+        let core_escape = CORE.replace(
+            "[dependencies]\n",
+            "[dependencies]\n\"k\\x61ni\" = \"0.68\"\n",
         );
-        assert_eq!(
-            table_cause(&escaped, CORE),
-            cause("Cargo.toml", header_line)
-        );
+        assert!(table_cause(ROOT, &core_escape).is_some());
         let header_last = ROOT.replace(package, "");
         assert_eq!(
             table_cause(&header_last, CORE),
