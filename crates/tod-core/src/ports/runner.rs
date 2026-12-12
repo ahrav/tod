@@ -188,7 +188,8 @@ enum Phase {
 }
 
 impl Run {
-    /// The highest number with an accepted answer: every request but the waiting one has its answer.
+    /// While the run lives, the highest number with an accepted answer: every request but the waiting one has
+    /// its answer.
     fn answered(&self) -> u64 {
         match self.phase {
             Phase::Asked { .. } => self.asked - 1,
@@ -664,12 +665,12 @@ pub(crate) fn submits_once<R: Copy + PartialEq + Debug + Send + Sync>(
         .expect("times 0 and 1 ms lie inside the id range")
     };
     let ids = [mint(0, 1), mint(0, 3), mint(0, 2), mint(1, 1)];
-    for correlation in ids {
+    for (place, correlation) in (1..).zip(ids) {
         assert_eq!(
             submit(correlation, request),
             Ok(Submitted::New),
             "the first submission under a correlation id is new, and ids that differ in the time part alone \
-             are distinct"
+             are distinct: first submission {place} of 4"
         );
     }
     for pair in [[other, request], [request, other]] {
@@ -860,17 +861,28 @@ mod tests {
 
     #[test]
     fn the_order_and_time_rules_fail_a_watermark_and_a_key_of_low_bits() {
-        let rule = "the first submission under a correlation id is new";
+        let rule = |place| {
+            format!(
+                "the first submission under a correlation id is new, and ids that differ in the time part \
+                 alone are distinct: first submission {place} of 4"
+            )
+        };
         let high = HighWater::default();
         let message = panic_message(|| {
             submits_once(&|correlation, _: u8| high.submit(correlation), [1, 2], 1);
         });
-        assert!(message.contains(rule), "{message}");
+        assert!(
+            message.contains(&rule(3)),
+            "the middle draw after the high one: {message}"
+        );
         let low = LowBits::default();
         let message = panic_message(|| {
             submits_once(&|correlation, _: u8| low.submit(correlation), [1, 2], 1);
         });
-        assert!(message.contains(rule), "{message}");
+        assert!(
+            message.contains(&rule(4)),
+            "the id of another time part: {message}"
+        );
     }
 
     /// Calls back into its runner inside each move: it checks that the move runs with the lock released and
