@@ -59,6 +59,7 @@ const PARENT_SYNC: &str = "sync the spool directory's parent";
 const HOLD_STEP: &str = "hold the close checkpoint";
 const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
+const HEADER: &str = "read the log's header";
 /// The pinned engine's `walFramePage` computes `(frame + 33) / 4096` in 32 bits, so a log of 2^32 - 33 frames commentlint: allow(JUDGE)
 /// or more recovers one hash page; the bound stays 4,096 frames below that count. commentlint: allow(JUDGE)
 const MAX_FRAMES: u64 = u32::MAX as u64 - 4_096;
@@ -798,7 +799,7 @@ fn kept(
 ) -> Result<Connection, OpenError> {
     let connection = connect(path)?;
     let (length, log) = sound(path)?;
-    fits(&connection, length, log)?;
+    fits(&connection, path, length, log)?;
     Ok(connection)
 }
 
@@ -817,7 +818,7 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
         connection
             .busy_timeout(Duration::ZERO)
             .map_err(OpenError::engine("set the busy timeout"))?;
-        fits(&connection, length, log)?;
+        fits(&connection, path, length, log)?;
         if connection
             .is_readonly(rusqlite::MAIN_DB)
             .map_err(OpenError::engine(CHECK))?
@@ -847,7 +848,7 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
         let flags =
             CONNECTION_FLAGS | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
         let connection = configure(Connection::open_with_flags(uri, flags))?;
-        fits(&connection, length, log)?;
+        fits(&connection, path, length, log)?;
         connection
     };
     check(&connection)
@@ -855,16 +856,24 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
 
 /// `fits` enforces the size limits before the connection's first read. It returns `Failed` at `CHECK` with
 /// code 0 when the main file of `length` bytes exceeds `MAX_PAGES` pages of `PRAGMA page_size` bytes, or when
-/// the log of `log` bytes holds more than `MAX_FRAMES` whole frames after its 32-byte header, counted at the
-/// engine's smallest frame, a 512-byte page and its 24-byte header, so the count is never below the engine's.
-fn fits(connection: &Connection, length: u64, log: u64) -> Result<(), OpenError> {
+/// the log of `log` bytes holds more than `MAX_FRAMES` whole frames after its 32-byte header. It counts frames
+/// at the engine's smallest frame, a 512-byte page and its 24-byte header, and only for a log past that count
+/// reads the log's header: where `header_page` returns the main file's page size, a frame is that page and its
+/// 24-byte header, the frame the engine reads. So the count is never below the engine's.
+fn fits(connection: &Connection, path: &Path, length: u64, log: u64) -> Result<(), OpenError> {
     let page: i64 = connection
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .map_err(OpenError::engine(CHECK))?;
     let page = u64::try_from(page).unwrap_or(0);
+    let over = |size: u64| log.saturating_sub(32) / (size + 24) > MAX_FRAMES;
     if page == 0
         || length.div_ceil(page) > MAX_PAGES
-        || log.saturating_sub(32) / (512 + 24) > MAX_FRAMES
+        || over(512)
+            && over(if header_page(path, log)? == Some(page) {
+                page
+            } else {
+                512
+            })
     {
         return Err(OpenError::Failed {
             step: CHECK,
@@ -872,6 +881,37 @@ fn fits(connection: &Connection, length: u64, log: u64) -> Result<(), OpenError>
         });
     }
     Ok(())
+}
+
+/// `header_page` reads the 32-byte header of the log beside `path`, which `sound` found a regular file of `log`
+/// bytes, and returns the page size it names where the engine accepts it: the open file still holds `log` bytes,
+/// and the header holds the log's magic, the format version 3007000 and the checksum of its first 24 bytes. A
+/// failed open or read answers `Failed` at its own step with the system's code, 0 for a short header.
+fn header_page(path: &Path, log: u64) -> Result<Option<u64>, OpenError> {
+    let mut file = File::open(sidecar(path, "-wal")).map_err(OpenError::io(HEADER))?;
+    let found = file.metadata().map_err(OpenError::io(HEADER))?;
+    let mut header = [0; 32];
+    std::io::Read::read_exact(&mut file, &mut header).map_err(OpenError::io(HEADER))?;
+    let word = |at: usize, big: bool| {
+        let bytes = [header[at], header[at + 1], header[at + 2], header[at + 3]];
+        if big {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
+    };
+    // The magic's low bit names the byte order of the checksum's words; the sums are stored big-endian.
+    let big = word(0, true) & 1 == 1;
+    let (mut first, mut second) = (0_u32, 0_u32);
+    for at in (0..24).step_by(8) {
+        first = first.wrapping_add(word(at, big)).wrapping_add(second);
+        second = second.wrapping_add(word(at + 4, big)).wrapping_add(first);
+    }
+    let accepted = found.len() == log
+        && word(0, true) & !1 == 0x377F_0682
+        && word(4, true) == 3_007_000
+        && (first, second) == (word(24, true), word(28, true));
+    Ok(accepted.then(|| u64::from(word(8, true))))
 }
 
 fn sync_dir(dir: &Path, step: &'static str) -> Result<(), OpenError> {

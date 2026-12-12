@@ -2717,11 +2717,16 @@ fn an_acked_counter_over_a_surviving_delivery_is_damage_in_every_call() {
 
 /// A spool laid with 512-byte pages and one delivery of `producer` at B + 1, its handle left open.
 fn small_pages(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
+    paged(case, 512)
+}
+
+/// A laid spool whose main file has pages of `page` bytes.
+fn paged(case: &mut Scratch, page: u32) -> (PathBuf, IntakeSpool) {
     let dir = unlaid(case);
     let connection = connect(&dir.join(FILE_NAME)).expect("connect");
     connection
-        .execute_batch("PRAGMA page_size = 512")
-        .expect("set 512-byte pages");
+        .execute_batch(&format!("PRAGMA page_size = {page}"))
+        .expect("set the page size");
     let base = i64::try_from(BASE).expect("fits");
     let handle = IntakeSpool::lay(connection, &dir, base, super::sync_dir, None).expect("lay");
     (dir, handle)
@@ -3055,10 +3060,10 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
     case.remove();
 }
 
-/// `small_pages` with the layout folded into `spool.db`, the handle's automatic and close checkpoints off,
-/// and `arrivals` appended into the log; returns the directory and the log's path.
-fn logged(case: &mut Scratch, arrivals: &[Arrival]) -> (PathBuf, PathBuf) {
-    let (dir, handle) = small_pages(case);
+/// `paged` with the layout folded into `spool.db`, the handle's automatic and close checkpoints off, and
+/// `arrivals` appended into the log; returns the directory and the log's path.
+fn logged(case: &mut Scratch, page: u32, arrivals: &[Arrival]) -> (PathBuf, PathBuf) {
+    let (dir, handle) = paged(case, page);
     {
         let kept = handle.lock();
         let connection = kept.as_ref().expect("a live connection");
@@ -3104,7 +3109,7 @@ fn open_refuses_a_log_whose_frame_count_wraps_the_engines_hash_pages() {
         Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN])
     };
     let arrivals = [large("a"), large("b"), arrival("later")];
-    let (dir, log) = logged(&mut case, &arrivals);
+    let (dir, log) = logged(&mut case, 512, &arrivals);
     let frames = std::fs::read(&log).expect("read the log");
     assert!(
         (frames.len() - 32) / 536 > 4_100,
@@ -3152,12 +3157,13 @@ fn open_refuses_a_log_whose_frame_count_wraps_the_engines_hash_pages() {
     case.remove();
 }
 
-/// The frame guard counts each frame at the engine's smallest, 536 bytes, whatever page size the log's header
-/// names: a word the engine refuses, one past its range, or one larger than the database's pages.
+/// The frame guard counts each frame at the engine's smallest, 536 bytes, where the log's header names a page
+/// size other than the main file's: a word the engine refuses, one past its range, or one larger than the
+/// database's pages.
 #[test]
-fn the_frame_guard_counts_at_the_smallest_frame_whatever_the_header_names() {
+fn the_frame_guard_counts_at_the_smallest_frame_where_the_header_names_another_page_size() {
     let mut case = case("frame-header-word");
-    let (dir, log) = logged(&mut case, &[arrival("a")]);
+    let (dir, log) = logged(&mut case, 512, &[arrival("a")]);
     let frames = std::fs::read(&log).expect("read the log");
     let length = u64::try_from(frames.len()).expect("fits");
     let index = || std::fs::read(super::sidecar(&dir.join(FILE_NAME), "-shm")).ok();
@@ -3199,6 +3205,144 @@ fn the_frame_guard_counts_at_the_smallest_frame_whatever_the_header_names() {
         "the log's delivery is read"
     );
     drop(handle);
+    case.remove();
+}
+
+/// `header` with the checksum the engine computes over its first 24 bytes, as 32-bit words in the byte order
+/// that the magic's low bit names, stored big-endian.
+fn sealed(mut header: [u8; 32]) -> [u8; 32] {
+    let big = header[3] & 1 == 1;
+    let word = |bytes: &[u8]| {
+        let bytes: [u8; 4] = bytes.try_into().expect("four bytes");
+        if big {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
+    };
+    let (mut first, mut second) = (0_u32, 0_u32);
+    for pair in header[..24].as_chunks::<8>().0 {
+        first = first.wrapping_add(word(&pair[..4])).wrapping_add(second);
+        second = second.wrapping_add(word(&pair[4..])).wrapping_add(first);
+    }
+    header[24..28].copy_from_slice(&first.to_be_bytes());
+    header[28..].copy_from_slice(&second.to_be_bytes());
+    header
+}
+
+/// A log past the count that 536-byte frames give is counted by its header's page size where the engine
+/// accepts the header and it names the main file's page size, so a healthy log of larger pages opens until its
+/// frames pass `MAX_FRAMES`. The case makes its log without writing its bytes: the engine writes the header and
+/// the delivery's frames of a 1,024-byte-page file, and `set_len` extends the log with a hole that reads as
+/// zeros, where the engine's recovery stops at the first frame whose checksum fails. The pages are 1,024 bytes
+/// so the longest log, about 4.5 TB, stays under the 16 TiB file limit of ext4 with 4 KiB blocks.
+#[test]
+fn a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_file() {
+    let mut case = case("frame-header-page");
+    let (dir, log) = logged(&mut case, 1_024, &[arrival("a")]);
+    let frames = std::fs::read(&log).expect("read the log");
+    let genuine: [u8; 32] = frames[..32].try_into().expect("a header");
+    assert_eq!(
+        sealed(genuine),
+        genuine,
+        "the case's checksum is the engine's"
+    );
+    let frame = 1_024 + 24;
+    let admitted = 32 + super::MAX_FRAMES * frame + frame - 1;
+    assert!(
+        (admitted - 32) / 536 > super::MAX_FRAMES,
+        "the log passes the bound of 536-byte frames"
+    );
+    let index = || std::fs::read(super::sidecar(&dir.join(FILE_NAME), "-shm")).ok();
+    let mut cases = vec![
+        (genuine, admitted + 1, "a frame past the bound"),
+        (genuine, 32 + (1 << 32) * frame, "2^32 frames"),
+    ];
+    for (at, what) in [(3, "magic"), (7, "format version"), (11, "page size")] {
+        let mut header = genuine;
+        header[at] ^= 0x40;
+        cases.push((sealed(header), admitted, what));
+    }
+    let mut header = genuine;
+    header[8..12].copy_from_slice(&512_u32.to_be_bytes());
+    cases.push((sealed(header), admitted, "512-byte pages"));
+    let mut header = genuine;
+    header[31] ^= 1;
+    cases.push((header, admitted, "checksum"));
+    for (header, length, what) in cases {
+        let mut bytes = frames.clone();
+        bytes[..32].copy_from_slice(&header);
+        std::fs::write(&log, &bytes).expect("write the log's header");
+        set_len(&log, length);
+        let before = (entries(&dir), index());
+        assert_eq!(
+            IntakeSpool::open(&dir).map(drop),
+            Err(OpenError::Failed {
+                step: super::CHECK,
+                code: 0
+            }),
+            "a log with another {what} is refused"
+        );
+        assert_eq!(
+            (entries(&dir), index()),
+            before,
+            "the refusal keeps every name, length and index byte"
+        );
+        assert_eq!(
+            prefix(&log, frames.len()),
+            bytes,
+            "the refusal keeps the log's bytes"
+        );
+    }
+    std::fs::write(&log, &frames).expect("restore the log");
+    set_len(&log, admitted);
+    let handle = IntakeSpool::open(&dir).expect("a log within the bound of its own frames opens");
+    let batch = handle
+        .read(&source("producer"), Position::START, 4)
+        .expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("a")],
+        "the log's delivery is read"
+    );
+    drop(handle);
+    case.remove();
+}
+
+/// `header_page` reads the page size of a header in either byte order, refuses a log whose length changed
+/// since `sound` read it, and answers a short or missing log at its own step.
+#[test]
+fn the_header_read_checks_the_logs_length_and_answers_at_its_own_step() {
+    let mut case = case("frame-header-read");
+    let (dir, log) = logged(&mut case, 1_024, &[arrival("a")]);
+    let frames = std::fs::read(&log).expect("read the log");
+    let genuine: [u8; 32] = frames[..32].try_into().expect("a header");
+    let mut header = genuine;
+    header[3] ^= 1;
+    std::fs::write(&log, sealed(header)).expect("write a big-endian header");
+    let path = dir.join(FILE_NAME);
+    assert_eq!(
+        super::header_page(&path, 32),
+        Ok(Some(1_024)),
+        "the other byte order"
+    );
+    assert_eq!(
+        super::header_page(&path, 33),
+        Ok(None),
+        "a length that is not the log's"
+    );
+    std::fs::write(&log, &frames[..31]).expect("write a short header");
+    let short = Err(OpenError::Failed {
+        step: super::HEADER,
+        code: 0,
+    });
+    assert_eq!(super::header_page(&path, 31), short, "a short header");
+    std::fs::remove_file(&log).expect("remove the log");
+    let missing = Err(OpenError::Failed {
+        step: super::HEADER,
+        code: 2,
+    });
+    assert_eq!(super::header_page(&path, 32), missing, "a log that is gone");
     case.remove();
 }
 
@@ -3308,7 +3452,7 @@ fn commit_size(log: &mut [u8], pages: u32) {
 #[test]
 fn open_refuses_a_log_that_commits_a_page_count_past_the_engines_range() {
     let mut case = case("commit-size");
-    let (dir, log) = logged(&mut case, &[arrival("a")]);
+    let (dir, log) = logged(&mut case, 512, &[arrival("a")]);
     let healthy = std::fs::read(&log).expect("read the log");
     let page = 512 + 24;
     let last = healthy.len() - page;
