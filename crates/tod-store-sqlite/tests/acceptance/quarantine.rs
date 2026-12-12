@@ -229,20 +229,19 @@ fn after_fault(
             "the failed commit leaves the file lengths unchanged"
         );
     }
-    for _ in 0..refusals {
+    let refuse = |model: &mut Model, rule: &str| {
         probe.operations.store(0, Ordering::Relaxed);
         let later = model.fresh(2);
         let refused = store.commit(put_all(&later, Expect::Absent));
-        assert_eq!(
-            refused,
-            Err(CommitError::Unavailable),
-            "a quarantined handle refuses every commit"
-        );
+        assert_eq!(refused, Err(CommitError::Unavailable), "{rule}");
         assert_eq!(
             probe.operations.load(Ordering::Relaxed),
             0,
-            "a refused commit runs no engine operation"
+            "a refused commit runs no engine operation: {rule}"
         );
+    };
+    for _ in 0..refusals {
+        refuse(model, "a quarantined handle refuses every commit");
     }
     assert_eq!(
         lengths(&model.dir),
@@ -308,6 +307,7 @@ fn after_fault(
             "nothing of the failed transaction is visible"
         );
     }
+    refuse(model, "the handle refuses a commit behind its reads");
 }
 
 /// A child commits the subject the parent names by its number, through a handle of its own.

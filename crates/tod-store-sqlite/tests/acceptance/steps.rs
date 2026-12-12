@@ -545,7 +545,10 @@ fn child(role: &str, seed: u64) -> ! {
     let plan = Plan::draw(seed);
     let dir = pass_dir(&harness::child_dir(), site);
     let start = WRITER_CLOCK + 10_000 * u64::try_from(planned).expect("a small step");
-    let clock = harness::stepped(start);
+    let next = Arc::new(AtomicU64::new(start));
+    let ticks = Arc::clone(&next);
+    let clock: HostClock =
+        Arc::new(move || Timestamp::from_millis(ticks.fetch_add(1, Ordering::SeqCst)));
     let mut connection = open_pass(&dir, &clock);
     let (armed, fired) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicU64::new(0)));
     let (hook_armed, hook_fired) = (Arc::clone(&armed), Arc::clone(&fired));
@@ -586,7 +589,15 @@ fn child(role: &str, seed: u64) -> ! {
         ));
     }
     for step in applied.map_or(0, |applied| applied + 1)..=planned {
+        let before = next.load(Ordering::SeqCst);
         let reading = store.now().expect("a reading").as_millis();
+        let after = next.load(Ordering::SeqCst);
+        assert!(after > before, "step {step}: now calls the host clock");
+        assert_eq!(
+            reading,
+            after - 1,
+            "step {step}: now is the host clock's last value"
+        );
         harness::report(&format!("reading {step} {reading}"));
         if step == planned {
             armed.store(site, Ordering::SeqCst);

@@ -710,7 +710,11 @@ mod acceptance {
                         .iter()
                         .map(|&compartment| {
                             let log = &engine_files(&file_of(&root, compartment))[1];
-                            fs::metadata(log).map_or(0, |found| found.len())
+                            match fs::metadata(log) {
+                                Ok(found) => found.len(),
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                                Err(error) => panic!("measure the log {log:?}: {error}"),
+                            }
                         })
                         .sum()
                 };
@@ -1977,6 +1981,9 @@ mod acceptance {
                     .open(&path)
                     .and_then(|file| file.set_len(sparse));
                 if let Err(error) = grown {
+                    eprintln!(
+                        "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: a compartment file of 2^41 bytes is refused with its length: the host refuses a file of that length"
+                    );
                     assert_eq!(
                         error.kind(),
                         std::io::ErrorKind::FileTooLarge,
@@ -2159,7 +2166,7 @@ mod acceptance {
                 fs::set_permissions(&path, Permissions::from_mode(0o200)).expect("set 0200");
                 if fs::File::open(&path).is_ok() {
                     eprintln!(
-                        "refused_compartment_files: the process reads a file without its read bit, so the case skips the failed engine open"
+                        "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: the engine's failed open of a file without its read bit: the process reads a file without its read bit"
                     );
                 } else {
                     for failed in [
@@ -2901,7 +2908,7 @@ mod acceptance {
                 fs::set_permissions(&probe, Permissions::from_mode(0o300)).expect("set 0300");
                 if fs::File::open(&probe).is_ok() {
                     eprintln!(
-                        "a_failed_sync_is_reported: the process opens a directory without its read bit, so the case skips the parent sync and the building handle's root sync; the moved-root check ran"
+                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_sync_is_reported: the parent sync and the building handle's root sync: the process opens a directory without its read bit"
                     );
                     fs::set_permissions(&probe, Permissions::from_mode(0o700)).expect("set 0700");
                     dir.finish();
@@ -3002,7 +3009,7 @@ mod acceptance {
                 mode(&probe, 0o700);
                 if unbound {
                     eprintln!(
-                        "{CASE}: the process creates an entry in a directory without its write bit, so the case has no filesystem error to plant"
+                        "passed over: acceptance::p1::repeated_payload_stored_once::a_filesystem_error_is_unavailable_and_the_handle_stays_usable: every filesystem error the case plants: the process creates an entry in a directory without its write bit"
                     );
                     dir.finish();
                     return;
@@ -3165,7 +3172,7 @@ mod acceptance {
                     Running::start_in_shell(CASE, &dir, "limited", "trap '' XFSZ; ulimit -f 16")
                 else {
                     eprintln!(
-                        "{CASE}: no shell starts the child, so the case plants no failed building"
+                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: no shell starts the child"
                     );
                     dir.finish();
                     return;
@@ -3182,7 +3189,7 @@ mod acceptance {
                 }
                 if matches!(status.code(), Some(UNBOUND | FIT)) {
                     eprintln!(
-                        "{CASE}: the child's file size limit fails no building, so the case plants none"
+                        "passed over: acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files: the failed building and its cleanup: the child's file size limit fails no building"
                     );
                     dir.finish();
                     return;
