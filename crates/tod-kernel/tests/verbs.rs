@@ -21,6 +21,7 @@ use tod_core::records::{
     SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState,
     Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
+use tod_core::trace::TraceError;
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
     Step, StepEnd,
@@ -3086,6 +3087,10 @@ fn each_kernel_error_states_its_refusal_in_its_text() {
         (
             KernelError::NotLeased,
             "no claim granted the lease".to_owned(),
+        ),
+        (
+            KernelError::Trace(TraceError::UnknownTrace),
+            "the trace refused: no trace entry has that id".to_owned(),
         ),
     ];
     for (error, text) in texts {
