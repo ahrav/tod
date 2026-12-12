@@ -427,7 +427,10 @@ fn the_poll_suite_panics_at_its_idle_bound() {
         conformance_polls(
             &runner,
             &|_| {},
-            &|| paces.set(paces.get() + 1),
+            &|| {
+                paces.set(paces.get() + 1);
+                assert!(paces.get() < 3, "the suite paces below its idle bound");
+            },
             3,
             task(),
             1,
