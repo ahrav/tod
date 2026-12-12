@@ -27,9 +27,10 @@ fn only_blob(evidence: &[EvidenceRef]) -> Option<ContentHash> {
 impl Kernel {
     /// Judges `Evidence` and then `ProtectedCheck` for `task`, whose step names the operations `requested`, and
     /// returns the keys and store versions the finishing commit checks: each scope of the chain, each counted
-    /// link and the result it counted, or `None` where a second walk of the links or of a result history longer
-    /// than one page yields a different sequence of (id, store version) pairs, so the step plans again. A stage
-    /// that fails returns `Unproven` with its name.
+    /// link and the result it counted, or `None` where a second walk yields a different sequence of (id, store
+    /// version) pairs, so the step plans again. The links are walked again where a link counts or where the
+    /// links fill one page or more, and the results where they fill one page or more. A stage that fails
+    /// returns `Unproven` with its name.
     pub(super) fn judge_finish<'a>(
         &self,
         task: &Task,
@@ -79,52 +80,77 @@ impl Kernel {
             .iter()
             .map(|(scope, version)| (Key::Scope(scope.id), *version))
             .collect();
-        let links = self.records_holding::<Link>(&IndexEntry::OwnerLinkTo(finding))?;
-        let mut counted = Vec::new();
-        for (link, version) in &links {
+        let (owner_links, result_of) = (
+            IndexEntry::OwnerLinkTo(finding),
+            IndexEntry::ResultOf(finding),
+        );
+        let (mut walked, mut counted, mut malformed) = (Vec::new(), Vec::new(), false);
+        self.visit_holding(&owner_links, |link: Link, version| {
+            walked.push((link.id, version));
             // `OwnerLinkTo` supplies candidates; each counted link must carry `Origin::Owner`.
             if link.origin == Origin::Owner
                 && link.kind.as_str() == JUDGES
                 && chain_reads(&chain, link.compartment)
             {
-                let copy = only_blob(&link.evidence).ok_or_else(unproven)?;
-                counted.push((link.id, *version, copy));
+                match only_blob(&link.evidence) {
+                    Some(copy) => counted.push((link.id, version, copy)),
+                    None => malformed = true,
+                }
             }
-        }
-        if counted.is_empty() {
-            return Ok(Some(guards));
-        }
-        let results = self.records_holding::<Claim>(&IndexEntry::ResultOf(finding))?;
-        for &(link, version, copy) in &counted {
-            let holds = |claim: &Claim| claim.evidence.first() == Some(&EvidenceRef::Blob(copy));
-            let on_copy = || results.iter().filter(|(claim, _)| holds(claim));
-            if on_copy().any(|(claim, _)| claim.state == ClaimState::Disputed) {
-                return Err(unproven());
-            }
-            let (result, result_version) = on_copy()
-                .find(|(claim, _)| claim.state == ClaimState::Verified)
-                .ok_or_else(unproven)?;
-            guards.push((Key::Link(link), version));
-            guards.push((Key::Claim(result.id), *result_version));
+        })?;
+        if malformed {
+            return Err(unproven());
         }
         let link_id = |link: &Link| link.id;
+        if counted.is_empty() {
+            // A walk shorter than one page is one read of one committed state.
+            let coherent = walked.len() < PageLimit::MAX.get()
+                || self.unmoved(&owner_links, &walked, link_id)?;
+            return Ok(coherent.then_some(guards));
+        }
+        // `results` keeps every claim's (id, store version) for the second walk, and `cited` the claims whose
+        // first evidence entry is a counted link's blob, in key order.
+        let (mut results, mut cited) = (Vec::new(), Vec::new());
+        self.visit_holding(&result_of, |claim: Claim, version| {
+            results.push((claim.id, version));
+            if let Some(EvidenceRef::Blob(first)) = claim.evidence.first()
+                && counted.iter().any(|&(_, _, copy)| copy == *first)
+            {
+                cited.push((*first, claim.state, claim.id, version));
+            }
+        })?;
+        for &(link, version, copy) in &counted {
+            let on_copy = || cited.iter().filter(|&&(first, ..)| first == copy);
+            if on_copy().any(|&(_, state, ..)| state == ClaimState::Disputed) {
+                return Err(unproven());
+            }
+            let &(_, _, result, result_version) = on_copy()
+                .find(|&&(_, state, ..)| state == ClaimState::Verified)
+                .ok_or_else(unproven)?;
+            guards.push((Key::Link(link), version));
+            guards.push((Key::Claim(result), result_version));
+        }
         let claim_id = |claim: &Claim| claim.id;
-        let coherent = self.unmoved(&IndexEntry::OwnerLinkTo(finding), &links, link_id)?
+        let coherent = self.unmoved(&owner_links, &walked, link_id)?
             && (results.len() < PageLimit::MAX.get()
-                || self.unmoved(&IndexEntry::ResultOf(finding), &results, claim_id)?);
+                || self.unmoved(&result_of, &results, claim_id)?);
         Ok(coherent.then_some(guards))
     }
 
-    /// `unmoved` returns `Ok(true)` exactly when a second walk of `entry` yields the same sequence of (id,
-    /// store version) pairs as `first`.
+    /// `unmoved` returns `Ok(true)` exactly when a second walk of `entry` yields the sequence of (id, store
+    /// version) pairs `first`. It compares each record as its page is read.
     fn unmoved<T: Stored, K: PartialEq>(
         &self,
         entry: &IndexEntry,
-        first: &[(T, u64)],
+        first: &[(K, u64)],
         id: impl Fn(&T) -> K,
     ) -> Result<bool, KernelError> {
-        let again = self.records_holding::<T>(entry)?;
-        let same = |(a, x): (&(T, u64), &(T, u64))| id(&a.0) == id(&x.0) && a.1 == x.1;
-        Ok(first.len() == again.len() && first.iter().zip(&again).all(same))
+        let (mut expected, mut same) = (first.iter(), true);
+        self.visit_holding(entry, |record: T, version| {
+            same &= expected
+                .next()
+                .is_some_and(|(key, at)| *key == id(&record) && *at == version);
+        })?;
+        Ok(same && expected.next().is_none())
     }
 }

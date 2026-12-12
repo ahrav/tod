@@ -270,8 +270,20 @@ impl Kernel {
         &self,
         entry: &IndexEntry,
     ) -> Result<Vec<(T, u64)>, KernelError> {
+        let mut rows = Vec::new();
+        self.visit_holding(entry, |record: T, version| rows.push((record, version)))?;
+        Ok(rows)
+    }
+
+    /// `visit_holding` reads the records of `records_holding` by the same pages and hands each to `visit` in key
+    /// order with its store version, as the page that holds it is read.
+    pub(crate) fn visit_holding<T: Stored>(
+        &self,
+        entry: &IndexEntry,
+        mut visit: impl FnMut(T, u64),
+    ) -> Result<(), KernelError> {
         debug_assert_eq!(entry.kind(), T::KIND, "an entry names records of its type");
-        let (mut rows, mut after) = (Vec::new(), None::<Key>);
+        let mut after = None::<Key>;
         loop {
             let page = self
                 .ports
@@ -283,10 +295,11 @@ impl Kernel {
                 let key = row.record().key();
                 advances(after.as_ref(), &key)?;
                 after = Some(key);
-                rows.push(unpack(row)?);
+                let (record, version) = unpack(row)?;
+                visit(record, version);
             }
             if last {
-                return Ok(rows);
+                return Ok(());
             }
         }
     }

@@ -4119,8 +4119,10 @@ stays `Running` and a later finish is judged afresh.
   task under the version read first, which guards the set of the task's operations, and checks each scope of the
   chain and each counted link with its counted claim. A moved guard starts a fresh judgment, so a result that turns
   `Disputed` under the finish gives `Unproven(ProtectedCheck)`. Before a passing verdict stands, the finish walks
-  `OwnerLinkTo` again, and `ResultOf` again where the results filled a page or more; where either walk returns
-  other ids or versions, the step plans again. This catches a change to a link or a result that was read, and a
+  `OwnerLinkTo` again where a link counts or where the links filled a page or more, and `ResultOf` again where the
+  results filled a page or more; where either walk returns other ids or versions, the step plans again. A walk
+  shorter than one page is one read of one committed state. The second walk compares (id, store version) pairs as
+  each page is read and keeps no second copy of the records. This catches a change to a link or a result that was read, and a
   row that entered the entry between the two walks; a row that enters and leaves between them escapes it, and only
   a revision of the finding that every link and result writer advances closes that case. A verdict over more links
   than the transaction bound holds, about thirty under a chain of two, is refused `TooLarge`.
@@ -4175,11 +4177,13 @@ wait does not count, which the reference kernel admitted. Both refusals are `Ill
 an open wait of the task after its commit, and a finishing step with a bare mark stays legal.
 
 What waits: a registration that overlaps a finish under one lease is not seen by that finish, since a
-registration puts no task row. An owner link first committed after a finish read the finding's links, and a
-result first committed after it read the finding's results, are ordered after that finish. The finish's reads
-span two entries and their pages with no shared snapshot; its commit checks each scope of the chain, each counted
-link and its counted claim, so a change to one of those rows stops that attempt, and a change to any other row
-after its read stands outside the verdict.
+registration puts no task row. The finish's reads span two entries and their pages with no shared snapshot. Its
+commit checks each scope of the chain, each counted link and its counted claim, so a change to one of those rows
+stops that attempt. The second walks above make the step plan again on a change, between the first read and the
+second walk, to a row the first walk returned, and on a row that entered the entry in that span. A change after the
+second walk to a row the commit does not check, a row that enters and leaves between the walks, a link first
+committed after a single-read walk of links of which none counts, and a result first committed after a
+single-read walk of results are ordered after that finish.
 
 **What the mutation runs added.** cargo-mutants over `tod-kernel` and `crates/tod-core/src/machines.rs` left ten
 mutants alive. Five get rows in the three graded cases of `crates/tod-kernel/tests/acceptance_p3_finish.rs`.

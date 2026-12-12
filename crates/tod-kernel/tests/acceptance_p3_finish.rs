@@ -1036,6 +1036,95 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
         }
 
+        /// The first `OwnerLinkTo` page holds `PageLimit::MAX` owner `cites` links and the second page holds
+        /// one owner `judges` link. Before the finish reads the second page, one peer commit makes the first
+        /// link a `judges` link that lacks a `Verified` result and makes the second-page link a `cites` link.
+        /// Each committed state fails `ProtectedCheck`, and the finish fails it too.
+        fn links_swap_across_page(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let blob = |label: String| vec![EvidenceRef::Blob(ContentHash::of(&fx.bytes(&label)))];
+            for index in 0..PageLimit::MAX.get() {
+                let evidence = blob(format!("a cited copy {index}"));
+                fx.link_of(finding, Origin::Owner, "cites", evidence, fx.home());
+            }
+            fx.link(
+                finding,
+                Origin::Owner,
+                &fx.bytes("an unjudged copy"),
+                fx.home(),
+            );
+            let entry = IndexEntry::OwnerLinkTo(finding);
+            let page = fx.holding(entry.clone());
+            assert_eq!(page.len(), PageLimit::MAX.get(), "the first page is full");
+            let cursor = page.last().map(|row| row.record().key());
+            let past = fx
+                .observer()
+                .records_with(&entry, cursor.as_ref(), PageLimit::MAX);
+            let past = past.unwrap();
+            assert_eq!(past.len(), 1, "one link stands past the first page");
+            let link_at = |row: &Versioned| match row.record() {
+                Record::Link(link) => link.clone(),
+                other => panic!("OwnerLinkTo holds links, found {other:?}"),
+            };
+            let (mut first, mut last) = (link_at(&page[0]), link_at(&past[0]));
+            assert_eq!(
+                last.kind.as_str(),
+                "judges",
+                "the judge sorts past the first page"
+            );
+            first.kind = LinkKind::new("judges").unwrap();
+            last.kind = LinkKind::new("cites").unwrap();
+            let (kernel, probe, hooked) = fx.probed(false);
+            let (handoff, store) = (Handoff::new(), fx.rig.worker_store());
+            let observer = fx.rig.worker_store();
+            let swap = Arc::new(Mutex::new(Some((
+                first,
+                last,
+                handoff.clone(),
+                observer,
+                store,
+            ))));
+            let fired = Arc::new(Mutex::new(false));
+            for _ in 0..8 {
+                let (swap, fired) = (swap.clone(), fired.clone());
+                let (probe, entry) = (probe.clone(), entry.clone());
+                hooked.before_read(move || {
+                    // The probe logs a read before this hook runs, so 2 names the second page.
+                    if probe.reads_of(&entry) != 2 {
+                        return;
+                    }
+                    let taken = swap.lock().unwrap().take();
+                    let Some((first, last, handed, observer, store)) = taken else {
+                        return;
+                    };
+                    let version = |key: &Key| store.get(key).unwrap().unwrap().version();
+                    let (a, b) = (Key::Link(first.id), Key::Link(last.id));
+                    let both = Transaction::new()
+                        .put(Record::Link(first), Expect::Version(version(&a)))
+                        .put(Record::Link(last), Expect::Version(version(&b)));
+                    assert_eq!(store.commit(both), Ok(()));
+                    handed.hand(&observer);
+                    *fired.lock().unwrap() = true;
+                });
+            }
+            let records = hooked.records();
+            let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
+            let destination = &fx.rig.destination;
+            assert_refused_after_hook(
+                fx.observer(),
+                records,
+                destination,
+                &handoff,
+                UNPROVEN,
+                commit,
+            );
+            assert!(*fired.lock().unwrap(), "the peer's commit ran");
+            assert_eq!(probe.reads_of(&IndexEntry::ResultOf(finding)), 1);
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+        }
+
         /// A peer moves a dispute across a page cursor of `ResultOf` in one commit; the finish fails
         /// `ProtectedCheck`.
         fn dispute_across_page(n: u64) {
@@ -1197,6 +1286,7 @@ mod acceptance {
             results_unread(n);
             link_turns_judge(n);
             link_arrives(n);
+            links_swap_across_page(n);
             dispute_across_page(n);
             moved_result(n);
             // A chain of one scope spends 3 of the bound of 64 and each link 2, so 31 links pass it.
