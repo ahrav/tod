@@ -1054,11 +1054,21 @@ mod acceptance {
             );
             store_at(&rig, moved + 1);
             let want = only(vec![renewed]);
+            let returned = polls(64);
             assert_eq!(
-                polls(64),
+                returned,
                 (want.clone(), want),
                 "{run}: past the renewed expiry"
             );
+            let token = leases[1].token.successor().unwrap();
+            let taken = Lease::new(renewed, token, at(moved + 1 + LEASE_TERM_MS));
+            for &id in &returned.1.claimable {
+                assert_eq!(
+                    poller.kernel.claim(id),
+                    Ok(taken.clone()),
+                    "{run}: the polling worker takes the renewed {id:?}"
+                );
+            }
         }
 
         const DUE: &str = "acceptance::p3::due_wait_times_out_once";
