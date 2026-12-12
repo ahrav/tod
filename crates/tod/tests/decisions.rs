@@ -3,16 +3,20 @@
 //! if `docs` lists an entry named `DECISIONS.md`. It finds `decisions` and `DECISIONS.md` among the names that
 //! `docs` lists, compared byte for byte, so a volume that folds case counts neither name under another case. Every
 //! directory and file it reads is `docs`, `docs/decisions` or an entry of `docs/decisions`. The tests that walk the
-//! tree compile on Linux on aarch64, arm, x86_64, x86 and riscv64, the targets whose `O_PATH` and `O_NOFOLLOW`
-//! values the test knows. There the walk holds each directory and file by an `O_PATH` handle and reads it through
-//! the handle's `/proc/self/fd` name, and each tree test fails with one line where that pin cannot be had, such as
-//! on a host with no procfs at `/proc`. The tests of the rules run in memory and compile on every host.
+//! tree compile on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64, the targets whose `O_PATH` and
+//! `O_NOFOLLOW` values the test knows and whose standard library passes those flags through to `open`. There the
+//! walk holds each directory and file by an `O_PATH` handle and reads it through the handle's `/proc/self/fd` name,
+//! and each tree test fails with one line where that pin cannot be had, such as on a host with no procfs at
+//! `/proc`. On every other target `decision_files_keep_their_form` stands ignored with the reason that names those
+//! targets, and fails with that reason in a run that includes ignored tests. The tests of the rules run in memory
+//! and compile on every host.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead};
 
 #[cfg(all(
     target_os = "linux",
+    target_env = "gnu",
     any(
         target_arch = "aarch64",
         target_arch = "arm",
@@ -230,6 +234,23 @@ mod tree {
         .unwrap()
         .unwrap();
     }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64"
+    )
+)))]
+#[test]
+#[ignore = "the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64"]
+fn decision_files_keep_their_form() {
+    panic!("the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64");
 }
 
 /// Reports whether the names hold `decisions` and whether they hold `DECISIONS.md`, each compared byte for byte.
