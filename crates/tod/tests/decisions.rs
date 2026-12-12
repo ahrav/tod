@@ -1,21 +1,40 @@
 //! The test checks each decision file's name against the `<ticket>-<slug>.md` pattern and its first two lines
 //! against `docs/decisions/README.md`. It requires regular files throughout `docs/decisions/` and reports a fault
-//! if `docs/DECISIONS.md` exists. Every path it reads lies inside the workspace's `docs` directory.
+//! if `docs/DECISIONS.md` exists. Every directory and file it reads is `docs`, `docs/decisions` or an entry of
+//! `docs/decisions`. On Linux on aarch64, arm, x86_64, x86 and riscv64, with procfs mounted at `/proc`, the walk
+//! holds each of them by an `O_PATH` handle and reads it through the handle's `/proc/self/fd` name. On every other
+//! Unix host it reads each by its path after a no-follow lookup, and a file it opens must keep that lookup's device
+//! and inode; there a link swapped in at a directory's name after the lookup redirects the walk, and a FIFO
+//! swapped in at a file's name blocks its open.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 #[test]
 fn decision_files_keep_their_form() {
+    let report = walk(pin_flags()).join("\n");
+    assert!(
+        report.is_empty(),
+        "docs/decisions out of form, by the rules of docs/decisions/README.md:\n{report}"
+    );
+}
+
+/// The walk by paths runs on every host here, so a host without the pin still has a checked gate.
+#[test]
+fn the_walk_by_paths_reports_what_the_pinned_walk_reports() {
+    assert_eq!(walk(None), walk(pin_flags()));
+}
+
+fn walk(flags: Option<i32>) -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .unwrap();
     let mut faults = Vec::new();
-    let visited = in_directory(&root.join("docs"), |docs| {
+    let visited = in_directory(flags, &root.join("docs"), |docs| {
         match fs::symlink_metadata(docs.join("DECISIONS.md")) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => faults.push(format!("docs/DECISIONS.md: cannot be inspected: {error}")),
@@ -23,7 +42,8 @@ fn decision_files_keep_their_form() {
                 "docs/DECISIONS.md: a decision file stands outside docs/decisions/".to_owned(),
             ),
         }
-        if in_directory(&docs.join("decisions"), |dir| check_dir(dir, &mut faults)).is_err() {
+        let decisions = docs.join("decisions");
+        if in_directory(flags, &decisions, |dir| check_dir(flags, dir, &mut faults)).is_err() {
             faults.push("docs/decisions: missing or no directory".to_owned());
         }
     });
@@ -31,24 +51,89 @@ fn decision_files_keep_their_form() {
         faults.push("docs: no directory".to_owned());
     }
     faults.sort();
-    let report = faults.join("\n");
-    assert!(
-        report.is_empty(),
-        "docs/decisions out of form, by the rules of docs/decisions/README.md:\n{report}"
-    );
+    faults
 }
 
-fn in_directory<T>(path: &Path, visit: impl FnOnce(&Path) -> T) -> io::Result<T> {
-    let handle = pin(path)?;
-    if handle.metadata()?.is_dir() {
-        Ok(visit(&fd_path(&handle)))
+/// `O_PATH | O_NOFOLLOW` on the Linux targets whose flag values the test knows, where `/proc/self/fd` names a held
+/// handle's own inode. Every other host walks by paths.
+fn pin_flags() -> Option<i32> {
+    let flags = if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "arm")
+    )) {
+        0o10000000 | 0o100000
+    } else if cfg!(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64"
+        )
+    )) {
+        0o10000000 | 0o400000
+    } else {
+        return None;
+    };
+    let probe = pin(flags, Path::new(env!("CARGO_MANIFEST_DIR"))).ok()?;
+    let seen = fs::metadata(fd_path(&probe)).ok()?;
+    same_inode(&probe.metadata().ok()?, &seen).then_some(flags)
+}
+
+fn pin(flags: i32, path: &Path) -> io::Result<File> {
+    File::options().read(true).custom_flags(flags).open(path)
+}
+
+/// Procfs resolves this name to the held inode even if its directory entry changes.
+fn fd_path(handle: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+}
+
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// A no-follow lookup's metadata and the path that reaches the object it found: the held handle's procfs name
+/// with the pin, or the looked-up path without it.
+struct Found {
+    meta: fs::Metadata,
+    path: PathBuf,
+    handle: Option<File>,
+}
+
+fn find(flags: Option<i32>, path: &Path) -> io::Result<Found> {
+    match flags {
+        Some(flags) => {
+            let handle = pin(flags, path)?;
+            let (meta, path) = (handle.metadata()?, fd_path(&handle));
+            Ok(Found {
+                meta,
+                path,
+                handle: Some(handle),
+            })
+        }
+        None => Ok(Found {
+            meta: fs::symlink_metadata(path)?,
+            path: path.to_owned(),
+            handle: None,
+        }),
+    }
+}
+
+fn in_directory<T>(
+    flags: Option<i32>,
+    path: &Path,
+    visit: impl FnOnce(&Path) -> T,
+) -> io::Result<T> {
+    let found = find(flags, path)?;
+    if found.meta.is_dir() {
+        Ok(visit(&found.path))
     } else {
         Err(io::Error::other("no directory"))
     }
 }
 
-fn check_dir(dir: &Path, faults: &mut Vec<String>) {
-    let readme = open_regular(&dir.join("README.md"));
+fn check_dir(flags: Option<i32>, dir: &Path, faults: &mut Vec<String>) {
+    let readme = open_regular(flags, &dir.join("README.md"));
     let areas =
         match readme.and_then(|file| file.map(|file| areas(BufReader::new(file))).transpose()) {
             Ok(Some(areas)) => areas,
@@ -79,7 +164,7 @@ fn check_dir(dir: &Path, faults: &mut Vec<String>) {
         }
         // Escaping keeps each fault on one line and prints distinct names apart.
         let shown = name.as_encoded_bytes().escape_ascii().to_string();
-        let file = open_regular(&entry.path());
+        let file = open_regular(flags, &entry.path());
         if let Ok(None) = file {
             faults.push(format!("{shown}: no regular file"));
             continue;
@@ -102,46 +187,38 @@ fn check_dir(dir: &Path, faults: &mut Vec<String>) {
     }
 }
 
-/// Reopening through the pinned handle reads the same inode that passed the regular-file check.
-fn open_regular(path: &Path) -> io::Result<Option<File>> {
-    match pin(path) {
-        Ok(handle) if handle.metadata()?.is_file() => File::open(fd_path(&handle)).map(Some),
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+/// Opens the object that the no-follow lookup found to be a regular file, and refuses an opened file of another
+/// device or inode.
+fn open_regular(flags: Option<i32>, path: &Path) -> io::Result<Option<File>> {
+    let found = match find(flags, path) {
+        Ok(found) if found.meta.is_file() => found,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let file = File::open(&found.path)?;
+    if same_inode(&file.metadata()?, &found.meta) {
+        Ok(Some(file))
+    } else {
+        Err(io::Error::other("the file changed after its lookup"))
     }
-}
-
-fn pin(path: &Path) -> io::Result<File> {
-    // Linux O_PATH acquires the inode for inspection; O_NOFOLLOW pins a final symlink itself.
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    const FLAGS: i32 = 0o10000000 | 0o100000;
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-    ))]
-    const FLAGS: i32 = 0o10000000 | 0o400000;
-    File::options().read(true).custom_flags(FLAGS).open(path)
-}
-
-/// Procfs resolves this name to the held inode even if its directory entry changes.
-fn fd_path(handle: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()))
 }
 
 #[test]
 fn acquiring_file_identity_does_not_open_data() {
     use std::io::Read;
 
+    // A host without the pin holds no handle; it reads each file by its path.
+    let Some(flags) = pin_flags() else { return };
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .unwrap();
-    in_directory(&root.join("docs"), |docs| {
-        in_directory(&docs.join("decisions"), |dir| {
-            let mut handle = pin(&dir.join("README.md")).unwrap();
-            assert!(handle.metadata().unwrap().is_file());
-            assert!(handle.read(&mut [0]).is_err());
+    in_directory(Some(flags), &root.join("docs"), |docs| {
+        in_directory(Some(flags), &docs.join("decisions"), |dir| {
+            let found = find(Some(flags), &dir.join("README.md")).unwrap();
+            assert!(found.meta.is_file());
+            assert!(found.handle.unwrap().read(&mut [0]).is_err());
         })
     })
     .unwrap()
