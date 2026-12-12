@@ -7,9 +7,9 @@ mod lanes;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Option<Vec<String>> = std::env::args_os()
+    let args: Vec<String> = std::env::args_os()
         .skip(1)
-        .map(|a| a.into_string().ok())
+        .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    ExitCode::from(formal::main(args.as_deref()))
+    ExitCode::from(formal::main(&args))
 }

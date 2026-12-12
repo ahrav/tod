@@ -1,6 +1,8 @@
 //! What belongs to the tool `kani`: its command and probe, its version lines, the scoping table's text rule
 //! and the reader that turns one captured run into a verdict.
 
+use std::path::Path;
+
 use crate::formal::Verdict;
 
 /// The probe of a Kani lane's tools, run as `cargo kani --version` at the root.
@@ -20,39 +22,59 @@ pub fn version_line_start(tool: &str) -> Option<&'static str> {
     }
 }
 
-/// The root manifest's path and the core's, from the root.
-pub const ROOT_MANIFEST: &str = "Cargo.toml";
-pub const CORE_MANIFEST: &str = "crates/tod-core/Cargo.toml";
+const ROOT_MANIFEST: &str = "Cargo.toml";
+const CORE_MANIFEST: &str = "crates/tod-core/Cargo.toml";
+
+/// Rule 1 over the two manifests under `root`: the text rule's cause, or the cause of a manifest that cannot
+/// be read.
+pub fn table(root: &Path) -> Option<String> {
+    let read = |path: &str| std::fs::read_to_string(root.join(path));
+    match (read(ROOT_MANIFEST), read(CORE_MANIFEST)) {
+        (Ok(root_text), Ok(core_text)) => table_cause(&root_text, &core_text),
+        (Err(_), _) => Some(format!("kani table: {ROOT_MANIFEST} unreadable")),
+        (_, Err(_)) => Some(format!("kani table: {CORE_MANIFEST} unreadable")),
+    }
+}
 
 /// Decision 2's text rule over the two manifests: the cause of rule 1 at the first line that breaks it.
 ///
 /// In the root manifest a line that holds `kani` is the header `[workspace.metadata.kani.flags]`, followed by
-/// `package = ["tod-core"]` and then by a blank line, a table header or the file's end; in the core's manifest
-/// such a line starts with the key `unexpected_cfgs`.
+/// `package = ["tod-core"]` and then by blank lines alone up to a table header or the file's end, since TOML
+/// keeps a key behind a blank line in the same table. In the core's manifest such a line starts with the key
+/// `unexpected_cfgs`. A line of either manifest that holds a Unicode escape (`\u` or `\U`) breaks the rule too,
+/// since an escaped key can spell `kani` without the text.
 pub fn table_cause(root: &str, core: &str) -> Option<String> {
     let cause = |path: &str, index: usize| Some(format!("kani table: {path} line {}", index + 1));
-    let lines: Vec<&str> = root.lines().collect();
-    for (i, line) in lines.iter().enumerate() {
-        if !line.contains("kani") {
+    let escape = |line: &str| line.contains("\\u") || line.contains("\\U");
+    let (mut package_next, mut in_table) = (None, false);
+    for (i, line) in root.lines().enumerate() {
+        if package_next.take().is_some() {
+            if line != "package = [\"tod-core\"]" {
+                return cause(ROOT_MANIFEST, i);
+            }
+            in_table = true;
             continue;
         }
-        if *line != "[workspace.metadata.kani.flags]" {
+        in_table &= !line.starts_with('[');
+        if escape(line) || (in_table && !line.trim().is_empty()) {
             return cause(ROOT_MANIFEST, i);
         }
-        if lines.get(i + 1) != Some(&"package = [\"tod-core\"]") {
-            return cause(ROOT_MANIFEST, i + 1);
-        }
-        if let Some(next) = lines.get(i + 2)
-            && !(next.trim().is_empty() || next.starts_with('['))
-        {
-            return cause(ROOT_MANIFEST, i + 2);
+        if line.contains("kani") {
+            if line != "[workspace.metadata.kani.flags]" {
+                return cause(ROOT_MANIFEST, i);
+            }
+            package_next = Some(i);
         }
     }
+    if package_next.is_some() {
+        return cause(ROOT_MANIFEST, root.lines().count());
+    }
+    let core_breaks = |line: &str| {
+        let lint = line.starts_with("unexpected_cfgs ") || line.starts_with("unexpected_cfgs=");
+        escape(line) || (line.contains("kani") && !lint)
+    };
     core.lines()
-        .position(|line| {
-            line.contains("kani")
-                && !(line.starts_with("unexpected_cfgs ") || line.starts_with("unexpected_cfgs="))
-        })
+        .position(core_breaks)
         .and_then(|i| cause(CORE_MANIFEST, i))
 }
 
@@ -60,36 +82,40 @@ pub fn table_cause(root: &str, core: &str) -> Option<String> {
 /// where the command did not start or a signal ended it) and the two streams give the verdict.
 pub fn verdict(covers: u32, exit: Option<i32>, out: &str, err: &str) -> Verdict {
     let lines: Vec<&str> = out.lines().collect();
-    if let Some(line) = lines
-        .iter()
-        .find(|l| l.starts_with("CBMC appears to have run out of memory"))
-    {
-        let upto = line.split('.').next().unwrap_or(line);
-        return Verdict::Unrun(upto.to_string());
+    let oom = "CBMC appears to have run out of memory";
+    if let Some(line) = lines.iter().find(|l| l.starts_with(oom)) {
+        return Verdict::Unrun(line.split('.').next().unwrap_or(line).to_string());
     }
     let incomplete = || {
         let n = exit.map_or_else(|| "none".to_string(), |n| n.to_string());
         Verdict::Unrun(format!("no complete run, exit {n}"))
     };
-    let summaries: Vec<&&str> = lines
+    let summaries: Vec<&str> = lines
         .iter()
+        .copied()
         .filter(|l| l.starts_with("Complete - "))
         .collect();
-    let Some((v, f, t)) = (match summaries.as_slice() {
-        [one] => summary(one),
-        _ => None,
-    }) else {
+    let [one] = summaries[..] else {
         return incomplete();
     };
+    let Some((v, f, t)) = summary(one) else {
+        return incomplete();
+    };
+    let failed: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("Failed Checks: "))
+        .collect();
+    let exit_disagrees = match exit {
+        Some(0) => f > 0,
+        _ => f == 0,
+    };
     let succeeded = lines.contains(&"VERIFICATION:- SUCCESSFUL");
-    if v.checked_add(f) != Some(t) || (exit == Some(0)) != (f == 0) || (f == 0 && !succeeded) {
+    // A failure with no failed check listed is a solver that gave no result, which decides nothing.
+    let unlisted = f > 0 && failed.is_empty();
+    if v.checked_add(f) != Some(t) || exit_disagrees || (f == 0 && !succeeded) || unlisted {
         return incomplete();
     }
     if f > 0 {
-        let failed: Vec<&str> = lines
-            .iter()
-            .filter_map(|l| l.strip_prefix("Failed Checks: "))
-            .collect();
         return Verdict::Fail(failed.join("; "));
     }
     if t != 1 {
@@ -104,18 +130,14 @@ pub fn verdict(covers: u32, exit: Option<i32>, out: &str, err: &str) -> Verdict 
     if cover_lines != [pinned.as_str()] {
         return Verdict::Fail(match cover_lines.first() {
             Some(line) => {
-                let counts = line[4..]
-                    .split(" cover properties satisfied")
-                    .next()
-                    .unwrap_or("");
-                format!("covers {counts}, pinned {covers}")
+                let counts = line[4..].split(" cover properties satisfied").next();
+                format!("covers {}, pinned {covers}", counts.unwrap_or(""))
             }
             None => format!("no cover line, pinned {covers}"),
         });
     }
     if let Some(description) = unreachable_in_harness(&lines) {
-        let detail = format!("unreachable assertion {description}");
-        return Verdict::Fail(detail.trim_end().to_string());
+        return Verdict::Fail(format!("unreachable assertion {description}"));
     }
     let unwinding = |l: &str| l.starts_with("**** WARNING: Use --unwinding-assertions");
     if out.lines().chain(err.lines()).any(unwinding) {
@@ -178,13 +200,14 @@ mod tests {
     const OTHER_COVERS: &str = " ** 6 of 7 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n\
         Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
 
-    /// Written from the tool's documents: the pass text and one unreachable assertion of the harness file.
+    /// Written from the tool's documents, in the worker's form: the pinned Kani doubles an assertion's quotes.
     const UNREACHABLE: &str = "Check 1: proofs::kani_i3_wait_settles_once.assertion.1\n\t - Status: UNREACHABLE\n\
-        \t - Description: \"stored\"\n\
+        \t - Description: \"\"stored\"\"\n\
         \t - Location: crates/tod-core/src/proofs.rs:24:9 in function proofs::kani_i3_wait_settles_once\n\n";
 
     /// Written from the tool's documents.
-    const UNWINDING: &str = "**** WARNING: Use --unwinding-assertions to check that the unwinding bounds are sufficient\n";
+    const UNWINDING: &str =
+        "**** WARNING: Use --unwinding-assertions to obtain sound verification results\n";
 
     fn fail(detail: &str) -> Verdict {
         Verdict::Fail(detail.to_string())
@@ -227,7 +250,7 @@ mod tests {
                 format!("{UNREACHABLE}{PASS}"),
                 "",
                 0,
-                fail("unreachable assertion \"stored\""),
+                fail("unreachable assertion \"\"stored\"\""),
             ),
             (
                 "an unwinding warning",
@@ -272,9 +295,10 @@ mod tests {
 
     #[test]
     fn a_solver_out_of_memory_is_unrun_up_to_the_first_full_stop() {
-        let out = format!("CBMC appears to have run out of memory. You may want to rerun.\n{PASS}");
+        let out = "CBMC appears to have run out of memory. You may want to rerun.\n";
         let expected = Verdict::Unrun("CBMC appears to have run out of memory".to_string());
-        assert_eq!(verdict(7, Some(0), &out, ""), expected);
+        assert_eq!(verdict(7, Some(1), out, ""), expected);
+        assert_eq!(verdict(7, Some(0), &format!("{out}{PASS}"), ""), expected);
     }
 
     #[test]
@@ -298,6 +322,50 @@ mod tests {
             ),
             fail("no cover line, pinned 7")
         );
+    }
+
+    #[test]
+    fn a_failure_with_no_failed_check_listed_is_no_complete_run() {
+        let crashed = "CBMC failed with status 6\nVERIFICATION:- FAILED\n\
+            Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n";
+        let unrun = Verdict::Unrun("no complete run, exit 1".to_string());
+        assert_eq!(verdict(7, Some(1), crashed, ""), unrun);
+        let signalled = Verdict::Unrun("no complete run, exit none".to_string());
+        assert_eq!(verdict(7, None, PASS, ""), signalled);
+        assert_eq!(
+            verdict(7, None, FAILED_CHECK, ""),
+            fail("\"i3: settled wait refuses every move\"")
+        );
+    }
+
+    #[test]
+    fn the_rules_hold_in_order_and_read_every_line_they_name() {
+        let two = "Failed Checks: \"a\"\nFailed Checks: \"b\"\nVERIFICATION:- FAILED\n\
+            Complete - 0 successfully verified harnesses, 2 failures, 2 total.\n";
+        assert_eq!(verdict(7, Some(1), two, ""), fail("\"a\"; \"b\""));
+        let both = format!("{UNREACHABLE}{OTHER_COVERS}");
+        assert_eq!(
+            verdict(7, Some(0), &both, ""),
+            fail("covers 6 of 7, pinned 7")
+        );
+        let extra = PASS.replace(
+            "satisfied\n",
+            "satisfied\n ** 6 of 7 cover properties satisfied\n",
+        );
+        assert_eq!(
+            verdict(7, Some(0), &extra, ""),
+            fail("covers 7 of 7, pinned 7")
+        );
+        assert_eq!(
+            verdict(8, Some(0), PASS, ""),
+            fail("covers 7 of 7, pinned 8")
+        );
+        let library = UNREACHABLE.replace("in function proofs::", "in function core::ptr::");
+        let harness_success = UNREACHABLE
+            .replace("UNREACHABLE", "SUCCESS")
+            .replace("stored", "kept");
+        let sound = format!("{library}{harness_success}{PASS}");
+        assert_eq!(verdict(7, Some(0), &sound, ""), Verdict::Pass);
     }
 
     const ROOT: &str = include_str!("../../../Cargo.toml");
@@ -334,6 +402,27 @@ mod tests {
             1,
         );
         assert_eq!(table_cause(&inline, CORE), cause("Cargo.toml", 2));
+        let behind_blank =
+            ROOT.replace(package, &format!("{package}\nno-unwinding-checks = true\n"));
+        assert_eq!(
+            table_cause(&behind_blank, CORE),
+            cause("Cargo.toml", header_line + 3)
+        );
+        let next_table = format!("{ROOT}\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n");
+        assert_eq!(table_cause(&next_table, CORE), None);
+        let escaped = ROOT.replace(
+            "[workspace.metadata.kani.flags]",
+            "[workspace.metadata.\"k\\u0061ni\".flags]",
+        );
+        assert_eq!(
+            table_cause(&escaped, CORE),
+            cause("Cargo.toml", header_line)
+        );
+        let header_last = ROOT.replace(package, "");
+        assert_eq!(
+            table_cause(&header_last, CORE),
+            cause("Cargo.toml", header_line + 1)
+        );
         let dependency_line = CORE.lines().position(|l| l == "[dependencies]").unwrap() + 2;
         let dependency = CORE.replace("[dependencies]\n", "[dependencies]\nkani = \"0.68\"\n");
         assert_eq!(

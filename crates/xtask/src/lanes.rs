@@ -20,14 +20,6 @@ pub enum Tool {
     },
 }
 
-impl Tool {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Tool::Kani { .. } => "kani",
-        }
-    }
-}
-
 /// The lanes, in the order of the specification's decision 10.
 pub const LANES: &[Lane] = &[
     Lane {
