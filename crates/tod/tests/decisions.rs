@@ -28,7 +28,7 @@ use std::io::{self, BufRead};
     )
 ))]
 mod tree {
-    use super::{Long, areas, entry_faults, name_in_form, reserved_names};
+    use super::{entry_faults, name_in_form, readme_areas, reserved_names};
     use std::fs::{self, File};
     use std::io::{self, BufReader, ErrorKind};
     use std::os::fd::AsRawFd;
@@ -84,7 +84,7 @@ mod tree {
         fs::create_dir(&docs).unwrap();
         fs::create_dir(&dir).unwrap();
         File::create(&legacy).unwrap();
-        fs::write(&readme, "- Records\n").unwrap();
+        fs::write(&readme, format!("# {title}\n- Records\n")).unwrap();
         fs::write(&entry, "# T\nArea: Records\nX\n").unwrap();
         fs::write(&second, "# T\nArea: X\n\nText.").unwrap();
         fs::write(&long, format!("# {title}\nArea: Records\n\nText.\n")).unwrap();
@@ -106,6 +106,7 @@ mod tree {
                 "13-B.md: the text does not end with one line end",
                 "14-c.md: line 1 is longer than 4096 bytes",
                 "docs/DECISIONS.md: a decision file stands outside docs/decisions/",
+                "docs/decisions/README.md: line 1 is longer than 4096 bytes",
             ]
         );
     }
@@ -227,16 +228,23 @@ mod tree {
 
     fn check_dir(flags: i32, dir: &Path, faults: &mut Vec<String>) {
         let readme = open_regular(flags, &dir.join("README.md"));
-        let areas = match readme
-            .and_then(|file| file.map(|file| areas(BufReader::new(file))).transpose())
-        {
-            Ok(Some(areas)) => areas,
+        let areas = match readme.and_then(|file| {
+            file.map(|file| readme_areas(BufReader::new(file)))
+                .transpose()
+        }) {
+            Ok(Some((areas, long))) => {
+                faults.extend(
+                    long.into_iter()
+                        .map(|fault| format!("docs/decisions/README.md: {fault}")),
+                );
+                areas
+            }
             Ok(None) => {
                 faults.push("docs/decisions/README.md: missing or no regular file".to_owned());
                 Vec::new()
             }
             Err(error) => {
-                faults.push(unread("docs/decisions/README.md", &error));
+                faults.push(format!("docs/decisions/README.md: cannot be read: {error}"));
                 Vec::new()
             }
         };
@@ -276,17 +284,8 @@ mod tree {
                         .flatten()
                         .map(|fault| format!("{shown}: {fault}")),
                 ),
-                Err(error) => faults.push(unread(&shown, &error)),
+                Err(error) => faults.push(format!("{shown}: cannot be read: {error}")),
             }
-        }
-    }
-
-    /// `bounded_line` supplies the fault text for a line over the bound.
-    fn unread(name: &str, error: &io::Error) -> String {
-        if error.get_ref().is_some_and(|inner| inner.is::<Long>()) {
-            format!("{name}: {error}")
-        } else {
-            format!("{name}: cannot be read: {error}")
         }
     }
 
@@ -354,7 +353,6 @@ fn reserved_names(names: &[OsString]) -> (bool, bool) {
 const LINE_MAX: usize = 4096;
 
 /// `Long` holds the number of a line that exceeds `LINE_MAX`.
-#[derive(Debug)]
 struct Long(u64);
 
 impl std::fmt::Display for Long {
@@ -363,12 +361,14 @@ impl std::fmt::Display for Long {
     }
 }
 
-impl std::error::Error for Long {}
-
 /// `bounded_line` replaces `line` with the next line, including its line end when present, and returns its byte
 /// length. A zero return indicates the end of the text. `line` holds at most `LINE_MAX` bytes. For a longer line,
-/// `bounded_line` returns an `io::Error` wrapping `Long(number)`.
-fn bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>, number: u64) -> io::Result<usize> {
+/// `bounded_line` returns `Long(number)` before it consumes the fill that passes the bound.
+fn bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    number: u64,
+) -> io::Result<Result<usize, Long>> {
     line.clear();
     loop {
         let buffer = match reader.fill_buf() {
@@ -378,29 +378,44 @@ fn bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>, number: u64) -> i
         let end = buffer.iter().position(|&byte| byte == b'\n');
         let taken = end.map_or(buffer.len(), |end| end + 1);
         if line.len() + taken > LINE_MAX {
-            return Err(io::Error::other(Long(number)));
+            return Ok(Err(Long(number)));
         }
         line.extend_from_slice(&buffer[..taken]);
         reader.consume(taken);
         if taken == 0 || end.is_some() {
-            return Ok(line.len());
+            return Ok(Ok(line.len()));
         }
     }
 }
 
+/// Returns the area list from `readme_areas`.
+fn areas(reader: impl BufRead) -> io::Result<Vec<String>> {
+    readme_areas(reader).map(|(areas, _)| areas)
+}
+
 /// Each nonblank README bullet defines a valid `Area:` value. Matching preserves whitespace after the `- ` prefix.
-fn areas(mut reader: impl BufRead) -> io::Result<Vec<String>> {
-    let (mut areas, mut line) = (Vec::new(), Vec::new());
+/// `readme_areas` returns the areas and one fault for each line over the bound. After such a line,
+/// `skip_until` reads through that line's end, and area parsing resumes with the next line.
+fn readme_areas(mut reader: impl BufRead) -> io::Result<(Vec<String>, Vec<String>)> {
+    let (mut areas, mut faults, mut line) = (Vec::new(), Vec::new(), Vec::new());
     let mut number: u64 = 1;
-    while bounded_line(&mut reader, &mut line, number)? > 0 {
-        if let Some(area) = text(&line).and_then(|line| line.strip_prefix("- "))
-            && !area.trim().is_empty()
-        {
-            areas.push(area.to_owned());
+    loop {
+        match bounded_line(&mut reader, &mut line, number)? {
+            Ok(0) => return Ok((areas, faults)),
+            Ok(_) => {
+                if let Some(area) = text(&line).and_then(|line| line.strip_prefix("- "))
+                    && !area.trim().is_empty()
+                {
+                    areas.push(area.to_owned());
+                }
+            }
+            Err(long) => {
+                faults.push(long.to_string());
+                reader.skip_until(b'\n')?;
+            }
         }
         number += 1;
     }
-    Ok(areas)
 }
 
 /// Returns the faults of lines 1 and 2 of a decision file, reading up to the second line end.
@@ -436,35 +451,58 @@ fn head_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<&'s
 }
 
 /// `bounded_line` reads lines 1 and 2 into memory, so `head_faults` reads at most twice `LINE_MAX` bytes.
-fn entry_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<&'static str>> {
+/// `entry_faults` stops reading the file when a line exceeds `LINE_MAX`.
+fn entry_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<String>> {
     let (mut head, mut line) = (Vec::new(), Vec::new());
+    let (mut absent, mut long) = (2, None);
     for number in 1..=2 {
-        bounded_line(&mut reader, &mut line, number)?;
-        head.extend_from_slice(&line);
+        match bounded_line(&mut reader, &mut line, number)? {
+            Ok(_) => head.extend_from_slice(&line),
+            Err(found) => {
+                long = Some(found);
+                break;
+            }
+        }
+        absent -= 1;
     }
-    let mut faults = head_faults(&head[..], areas)?;
-    faults.extend(tail_faults(reader)?);
+    let mut faults: Vec<_> = head_faults(&head[..], areas)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    match long {
+        Some(long) => {
+            // `absent` counts the missing lines in `head`.
+            faults.truncate(faults.len() - absent);
+            faults.push(long.to_string());
+        }
+        None => faults.extend(tail_faults(reader)?),
+    }
     Ok(faults)
 }
 
 /// Returns the faults of the text behind line 2: line 3 is present and empty, and the last line ends with one line
 /// end and holds a byte besides it. A line end is LF or CRLF. An empty tail has the line 3 fault alone.
 /// `tail_faults` retains one line at a time. `open` marks an empty or unterminated last line.
-fn tail_faults(mut reader: impl BufRead) -> io::Result<Vec<&'static str>> {
+fn tail_faults(mut reader: impl BufRead) -> io::Result<Vec<String>> {
     let empty = |line: &[u8]| matches!(line, b"\n" | b"\r\n");
     let (mut line, mut number, mut open) = (Vec::new(), 3u64, false);
-    bounded_line(&mut reader, &mut line, number)?;
     let mut faults = Vec::new();
-    if !empty(&line) {
-        faults.push("line 3 is not empty");
-    }
-    while !line.is_empty() {
+    loop {
+        if let Err(long) = bounded_line(&mut reader, &mut line, number)? {
+            faults.push(long.to_string());
+            return Ok(faults);
+        }
+        if number == 3 && !empty(&line) {
+            faults.push("line 3 is not empty".to_owned());
+        }
+        if line.is_empty() {
+            break;
+        }
         open = !line.ends_with(b"\n") || empty(&line);
         number += 1;
-        bounded_line(&mut reader, &mut line, number)?;
     }
     if open {
-        faults.push("the text does not end with one line end");
+        faults.push("the text does not end with one line end".to_owned());
     }
     Ok(faults)
 }
@@ -594,19 +632,38 @@ fn each_rule_refuses_its_broken_case() {
     }
     let (fits, over) = ("a".repeat(4095) + "\n", "a".repeat(4096) + "\n");
     let chunks = |text: String| io::BufReader::with_capacity(7, io::Cursor::new(text));
-    let readme = areas(chunks(format!("- Records\n{over}"))).map(|_| Vec::new());
+    let long = |number: u64| format!("line {number} is longer than 4096 bytes");
+    let behind = readme_areas(chunks(format!("- Records\n{over}"))).unwrap();
+    assert_eq!(behind, (vec!["Records".to_owned()], vec![long(2)]));
+    let readme = format!(
+        "# Decisions\n{}- Stray\n- Records\n- Ports\n",
+        over.trim_end()
+    );
+    // `- Stray` starts at byte 4097 of line 2; treating that suffix as a new line would add `Stray` to `ahead`.
+    let bytes = io::BufReader::with_capacity(1, io::Cursor::new(readme));
+    let (ahead, faults) = readme_areas(bytes).unwrap();
+    assert_eq!(ahead, ["Records", "Ports"]);
+    assert_eq!(faults, [long(2)]);
+    let under = entry_faults(&b"# T\nArea: Ports\n\nText.\n"[..], &ahead);
     let head = entry_faults(chunks(format!("# T\n{over}")), &listed);
+    let title = entry_faults(chunks(format!("## T\n{over}")), &listed);
+    let kept = entry_faults(chunks(format!("# T\nArea: Ports\nX\n{over}")), &listed);
     let tail = tail_faults(chunks(format!("\nText.\n{over}")));
     let entry = format!("# {}Area: Records\n\n{fits}", &fits[2..]);
     let fitting = entry_faults(chunks(entry), &listed);
     let bounds = [
-        ("README", readme, Err("line 2 is longer than 4096 bytes")),
-        ("head", head, Err("line 2 is longer than 4096 bytes")),
-        ("tail", tail, Err("line 5 is longer than 4096 bytes")),
-        ("fitting", fitting, Ok(Vec::new())),
+        ("under", under, vec![]),
+        ("head", head, vec![long(2)]),
+        ("title", title, vec![line_1.to_owned(), long(2)]),
+        (
+            "kept",
+            kept,
+            vec![line_2.to_owned(), line_3.to_owned(), long(4)],
+        ),
+        ("tail", tail, vec![long(5)]),
+        ("fitting", fitting, vec![]),
     ];
-    for (reader, read, outcome) in bounds {
-        let read = read.map_err(|error| error.to_string());
-        assert_eq!(read, outcome.map_err(str::to_owned), "{reader}");
+    for (reader, read, faults) in bounds {
+        assert_eq!(read.unwrap(), faults, "{reader}");
     }
 }
