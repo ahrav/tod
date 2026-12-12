@@ -17,6 +17,7 @@ with one line end. Each line of this file that opens with `- ` is an area:
 - Stored form
 - Ports
 - Kernel verbs
+- Tasks, ledger and gate
 - Invariant tests
 - Local blob store
 - SQLite record store
