@@ -10,7 +10,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child as Process, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
@@ -80,9 +80,57 @@ pub fn role() -> Option<String> {
     Some(role)
 }
 
-/// The directory the parent gave this child.
+/// `dir` returns the parent-supplied path. If `case_dir` rejects the path, `dir` panics with the path in its
+/// message.
 pub fn dir() -> PathBuf {
-    PathBuf::from(std::env::var_os(DIR).expect("the parent names the child's directory"))
+    let dir = PathBuf::from(std::env::var_os(DIR).expect("the parent names the child's directory"));
+    assert!(
+        case_dir(&dir),
+        "the child refuses the directory {}: it resolves to no case directory of its parent under {}",
+        dir.display(),
+        env!("CARGO_TARGET_TMPDIR")
+    );
+    dir
+}
+
+/// `case_dir` tries to canonicalize `dir`. On `NotFound`, if `dir` has a parent and a final name, `case_dir`
+/// tries to canonicalize the parent and append the final name. It requires the resulting path to lie strictly
+/// beneath the canonical `CARGO_TARGET_TMPDIR`, with a first relative component of the form
+/// `<name>-<process id>-<nanoseconds>-<count>`, whose process id is this process's parent, and at most one plain
+/// component after it.
+fn case_dir(dir: &Path) -> bool {
+    let resolved = std::fs::canonicalize(dir).or_else(|error| {
+        match (error.kind(), dir.parent(), dir.file_name()) {
+            (std::io::ErrorKind::NotFound, Some(parent), Some(name)) => {
+                std::fs::canonicalize(parent).map(|found| found.join(name))
+            }
+            _ => Err(error),
+        }
+    });
+    let (Ok(resolved), Ok(root)) = (resolved, std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")))
+    else {
+        return false;
+    };
+    let Ok(rest) = resolved.strip_prefix(&root) else {
+        return false;
+    };
+    let mut parts = rest.components();
+    let Some(Component::Normal(case)) = parts.next() else {
+        return false;
+    };
+    let parent = std::os::unix::process::parent_id().to_string();
+    let digits = |field: Option<&str>| {
+        field.is_some_and(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut fields = case.to_str().unwrap_or("").rsplitn(4, '-');
+    let (count, nanos, process, name) =
+        (fields.next(), fields.next(), fields.next(), fields.next());
+    digits(count)
+        && digits(nanos)
+        && process == Some(parent.as_str())
+        && name.is_some_and(|name| !name.is_empty())
+        && parts.all(|part| matches!(part, Component::Normal(_)))
+        && rest.components().count() <= 2
 }
 
 /// `report` writes one protocol line to the parent's pipe.
