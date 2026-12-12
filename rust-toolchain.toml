@@ -1,5 +1,5 @@
 # The toolchain of Tod's workspace: the stable release that the build host's toolchain image carries, as
-# `rustc -vV` reads it. docs/DECISIONS.md records the pin under "Workspace".
+# `rustc -vV` reads it. docs/decisions/ records the pin under "Workspace".
 [toolchain]
 channel = "1.100.1"
 components = ["clippy", "rustfmt"]

@@ -7,7 +7,7 @@
 //! build, the seed, the invariant and the artifacts, in that order, with no framing between them. The key stays
 //! outside the bytes: it is the producer's delivery key, so `encode` gives one bundle under two keys the same
 //! bytes, and the blob store, which keys bytes by compartment and hash, holds them as one blob in a compartment.
-//! `docs/DECISIONS.md` records the form under "Ports".
+//! `docs/decisions/` records the form under "Ports".
 
 use std::collections::BTreeMap;
 use std::fmt;

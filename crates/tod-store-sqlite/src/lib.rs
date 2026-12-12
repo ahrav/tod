@@ -13,7 +13,7 @@
 //! `Unavailable`; a caller reads through another handle. A read of a row above this binary's form level commentlint: allow(JUDGE)
 //! returns `Refused` and quarantines nothing. `put` refuses a body above `MAX_BODY_LEN`, and a stored cell above commentlint: allow(JUDGE)
 //! it, which only a writer outside the adapter can make, is loaded by the engine up to the engine's own bound commentlint: allow(JUDGE)
-//! before the adapter refuses it. `docs/DECISIONS.md` records the rules under "SQLite record store". commentlint: allow(JUDGE)
+//! before the adapter refuses it. `docs/decisions/` records the rules under "SQLite record store". commentlint: allow(JUDGE)
 #![forbid(unsafe_code)]
 
 mod error;
