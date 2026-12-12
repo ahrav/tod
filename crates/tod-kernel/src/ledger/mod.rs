@@ -72,7 +72,7 @@ impl Kernel {
         self.attempt(|| {
             let (task, version) = self.leased(lease)?;
             let id = operation_id(&task, &request);
-            let current = self.stored_operation(id)?;
+            let current = self.stored_operation(&task, id)?;
             let open =
                 |(operation, _): &(Operation, Expect)| operation.state == OperationState::Intended;
             if current.as_ref().is_some_and(|stored| !open(stored)) {
@@ -95,12 +95,20 @@ impl Kernel {
         })
     }
 
-    /// The stored operation `id` with the expectation a put on it carries.
+    /// A put to `Key::Operation(id)` uses the returned `Expect::Version` to detect a conflicting write.
+    /// `stored_operation` returns `WrongTask` when `operation.compartment != task.compartment`, whatever the
+    /// operation's state.
     pub(crate) fn stored_operation(
         &self,
+        task: &Task,
         id: OperationId,
     ) -> Result<Option<(Operation, Expect)>, KernelError> {
         let stored = self.load::<Operation>(&Key::Operation(id))?;
+        if let Some((operation, _)) = &stored
+            && operation.compartment != task.compartment
+        {
+            return Err(KernelError::WrongTask);
+        }
         Ok(stored.map(|(operation, version)| (operation, Expect::Version(version))))
     }
 
@@ -119,12 +127,6 @@ impl Kernel {
             .is_some_and(|(operation, _)| operation.state != OperationState::Intended)
         {
             return Ok(None);
-        }
-        if current
-            .as_ref()
-            .is_some_and(|(operation, _)| operation.compartment != task.compartment)
-        {
-            return Err(KernelError::WrongTask);
         }
         if let Some((_, Expect::Version(version))) = &current
             && version.checked_add(1 + SEND_VERSIONS).is_none()

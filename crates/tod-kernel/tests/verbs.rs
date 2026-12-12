@@ -1981,6 +1981,55 @@ fn a_replacement_of_an_intent_of_another_compartment_is_refused_before_its_paylo
     assert_eq!(blobs.get(home, &hash), Ok(Some(body.clone())));
 }
 
+const FOREIGN_STATES: [(OperationState, &str); 5] = [
+    (OperationState::Intended, "intended"),
+    (OperationState::Dispatched, "dispatched"),
+    (OperationState::Unknown, "unknown"),
+    (OperationState::Confirmed, "confirmed"),
+    (OperationState::Failed, "failed"),
+];
+
+fn plant_foreign_operation(
+    rig: &Rig,
+    lease: &Lease,
+    kind: &EffectKind,
+    state: OperationState,
+) -> OperationId {
+    let owner = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let home = CompartmentId::of(rig.scope);
+    let id = OperationId::derive(home, lease.task, Serves::Goal, kind, &tracker());
+    let hash = ContentHash::of(b"bytes of another compartment");
+    let foreign = CompartmentId::of(elsewhere);
+    let mut planted = Operation::new(id, owner, hash, tracker(), elsewhere, foreign, rig.at());
+    planted.state = state;
+    rig.put(Record::Operation(planted));
+    id
+}
+
+/// If the caller's request derives the id of an operation outside the caller's compartment, `request_effect`, a
+/// continuing step and a finish return `WrongTask` for each of the five states of that operation and write
+/// nothing.
+#[test]
+fn an_operation_of_another_compartment_at_the_derived_id_is_refused_in_every_state() {
+    let (rig, store) = Rig::over(NoScan::over);
+    let (observer, caller, scripted) = (rig.observer(), store.records(), &*rig.destination);
+    let lease = rig.leased_task("start");
+    for (state, label) in FOREIGN_STATES {
+        let kind = EffectKind::new(label).unwrap();
+        plant_foreign_operation(&rig, &lease, &kind, state);
+        let request = || EffectRequest::new(kind.clone(), tracker(), b"a request".to_vec());
+        let effect = || rig.kernel.request_effect(&lease, request());
+        assert_refused(observer, caller, scripted, KernelError::WrongTask, effect);
+        for then in [StepEnd::Continue, StepEnd::Finish] {
+            let step = Step::new(vec![], vec![], vec![request()], then);
+            let step = || rig.kernel.commit_step(&lease, step);
+            assert_refused(observer, caller, scripted, KernelError::WrongTask, step);
+        }
+    }
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+}
+
 #[test]
 fn a_finish_between_the_read_and_the_commit_refuses_a_new_wait_and_a_new_intent() {
     for intent in [false, true] {

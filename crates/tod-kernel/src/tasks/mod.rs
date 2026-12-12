@@ -87,7 +87,8 @@ impl Kernel {
             }
             let mut requests = BTreeMap::new();
             for request in &step.effects {
-                requests.insert(operation_id(&task, request), request);
+                let id = operation_id(&task, request);
+                requests.insert(id, (request, self.stored_operation(&task, id)?));
             }
             let to = match step.then {
                 StepEnd::Continue => TaskState::Running,
@@ -115,8 +116,7 @@ impl Kernel {
             if to == TaskState::Done && self.leaves_unsent(task.id, requests.keys())? {
                 return Err(KernelError::IllegalTransition);
             }
-            for (id, request) in requests {
-                let current = self.stored_operation(id)?;
+            for (request, current) in requests.into_values() {
                 if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
                     transaction = transaction.put(Record::Operation(operation), expect);
                 }
