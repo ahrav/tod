@@ -1068,7 +1068,10 @@ mod acceptance {
                 EffectRequest::new(kind.clone(), tracker(), payload.clone())
             });
             let step = Step::new(vec![], vec![], effects.to_vec(), StepEnd::Continue);
+            let commits = holder.store.records().commits();
             assert_eq!(holder.kernel.commit_step(&lease, step), Ok(()));
+            let rule = "the step stores both intents in one commit";
+            assert_eq!(holder.store.records().commits(), commits + 1, "{rule}");
             for (made, payload) in [(id, &stepped), (labelled, &labelled_payload)] {
                 let stored = world.rig.operation(made);
                 let intent = (stored.task, stored.state, stored.payload_hash);
