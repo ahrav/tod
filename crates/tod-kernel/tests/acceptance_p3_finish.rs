@@ -1686,39 +1686,31 @@ mod acceptance {
             ahead_of_refused(&Fx::new(n), past);
         }
 
-        /// Binding the second arrival would make its event body one byte larger than `MAX_BODY_LEN`. `intake`
-        /// stores the first, acknowledges the source through it and returns `KernelError::TooLarge`; the second
-        /// and third stay unstored and unacknowledged through a second call.
+        /// Binding the second of three arrivals would make its event body `past + 1` bytes larger than
+        /// `MAX_BODY_LEN`. Because `intake` reads all three arrivals in one chunk, the oversized second arrival
+        /// causes `intake` to reject the entire chunk. Two calls each return `KernelError::TooLarge` with the
+        /// records and the acknowledged position unchanged.
         fn ahead_of_refused(fx: &Fx, past: usize) {
             let (source, intake) = (&fx.rig.source, fx.rig.ports.intake());
+            let (before, acked) = (snapshot(fx.observer()), intake.acked(source));
             let keys = ["ahead", "behind"].map(|label| format!("{label}-{}", fx.n));
-            let first = intake.push(source, arrival(&keys[0]));
+            intake.push(source, arrival(&keys[0]));
             intake.push(source, near_limit(fx, "refused", None, past + 1));
             let last = intake.push(source, arrival(&keys[1]));
-            let stored = |key: &DeliveryKey| {
-                let delivery = DeliveryId::new(source.clone(), key.clone());
-                fx.observer()
-                    .event_by_delivery(&delivery)
-                    .unwrap()
-                    .is_some()
-            };
             let delivered = intake.delivered_through(source, last);
-            let [ahead, refused, behind] = &delivered[..] else {
-                panic!("the source holds {} deliveries", delivered.len())
-            };
+            assert_eq!(delivered.len(), 3, "the source holds three deliveries");
             for _ in 0..2 {
                 let got = fx.kernel().intake(source, 8);
                 assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
-                assert!(
-                    stored(ahead),
-                    "the arrival ahead of the refused one is stored"
+                assert_eq!(
+                    snapshot(fx.observer()),
+                    before,
+                    "the chunk with the refused arrival writes no record"
                 );
-                assert!(!stored(refused), "the refused arrival is unstored");
-                assert!(!stored(behind), "the arrival behind it is unstored");
                 assert_eq!(
                     intake.acked(source),
-                    first,
-                    "the source is acknowledged through the first"
+                    acked,
+                    "the source is acknowledged no further"
                 );
             }
         }
