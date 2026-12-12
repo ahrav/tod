@@ -3,7 +3,10 @@
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
 //! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
 //! batches, and `dispatch` commits its mark before the destination call and the outcome after it; an error in
-//! one phase keeps the commits of the phases before it. On `Conflict`, or where the rows a verb read changed
+//! one phase keeps the commits of the phases before it. `commit_step` and `register_wait` recheck each wait
+//! their first commit stored as `Open`. If the recheck read or settling commit fails, the call answers from
+//! what its first commit stored, and the host's poll settles the wait. On `Conflict`, or where the rows a verb
+//! read changed
 //! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
 //! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
 //! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
@@ -23,7 +26,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Event, Key, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
+    Claim, Event, Key, Link, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
 
@@ -72,18 +75,19 @@ pub enum KernelError {
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
     /// The record's state machine rejects the requested transition, a step or a new wait or intent names a task
-    /// that is not `Running`, a finish would leave an operation unsent, a step marks handled a pending
-    /// completion whose correlation id has no wait stored or among the step's waits, or a `Continue` step marks
-    /// events handled with no wait and no intent to continue them.
+    /// that is not `Running`, a finish meets an open wait of its task, a step marks a completion handled while
+    /// its wait is absent or `Open`, a `Continue` step marks an event handled and names no wait of its task
+    /// and no effect, or a park names a new wait whose stored completion the step leaves unlisted.
     IllegalTransition,
-    /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
-    /// a completion and its wait belong to different tasks.
+    /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, a
+    /// completion and its wait belong to different tasks, or a registration names another task's wait.
     WrongTask,
     /// A completion event lacks the wait's correlation id.
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
-    /// The call's commit holds more guards and puts than the transaction bound.
+    /// The call's commit holds more guards and puts than the transaction bound or a body past `MAX_BODY_LEN`,
+    /// or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is bound to it.
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
@@ -111,12 +115,14 @@ pub enum DenialKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CheckStage {
-    /// Each operation of the task is `Confirmed`.
+    /// Each operation of the task, and the stored operation of each effect the finishing step names, loaded by
+    /// its derived id, is `Confirmed`.
     Evidence,
-    /// Each owner `judges` link to the task's finding that the task may read has a `Verified` result on its
-    /// own copy.
+    /// A task that serves the goal passes. For a task that serves a finding, the scope chain resolves, and each
+    /// owner `judges` link to the finding whose compartment every scope of the chain can read holds exactly one
+    /// blob.
     ProtectedCheck,
-    /// Each other owner `judges` link to the task's finding has a `Verified` result on its own copy.
+    /// `UnseenRun` denotes the reserved stage for owner `judges` links outside the task's read set.
     UnseenRun,
 }
 
@@ -210,7 +216,16 @@ macro_rules! stored {
     )+};
 }
 
-stored!(Scope, Event, Task, Wait, Operation, SourceCursor);
+stored!(
+    Scope,
+    Event,
+    Task,
+    Wait,
+    Operation,
+    SourceCursor,
+    Link,
+    Claim
+);
 
 /// A row of another variant under a key of `T::KIND` breaks the store's contract and ends the verb with
 /// `Unavailable`.
@@ -251,26 +266,63 @@ impl Kernel {
         Ok(true)
     }
 
-    /// Every record that holds `entry`, in key order with its store version, read page by page through
-    /// `records_with` until a page comes back shorter than `PageLimit::MAX`. `entry` holds records of `T::KIND`.
-    /// Each page reflects the store's committed state at the time of its own read. A record that enters `entry`
-    /// at or behind the cursor falls outside later pages, and a record that leaves `entry` after its page was
-    /// read stays in the result. `records_holding` returns `Unavailable` if a key sorts at or before the
-    /// preceding key.
-    pub(crate) fn records_holding<T: Stored>(
+    /// `visit_holding` hands every record that holds `entry` to `visit` in key order with its store version, as
+    /// the page that holds it is read through `records_with`, until a page comes back shorter than
+    /// `PageLimit::MAX`. `entry` holds records of `T::KIND`. Each page reflects the store's committed state at the
+    /// time of its own read. A record that enters `entry` at or behind the cursor falls outside later pages, and a
+    /// record that leaves `entry` after its page was read is still visited. `visit_holding` returns `Unavailable`
+    /// if a key sorts at or before the preceding key.
+    pub(crate) fn visit_holding<T: Stored>(
         &self,
         entry: &IndexEntry,
-    ) -> Result<Vec<(T, u64)>, KernelError> {
-        self.holding_as(entry, |row| row)
+        mut visit: impl FnMut(T, u64),
+    ) -> Result<(), KernelError> {
+        debug_assert_eq!(entry.kind(), T::KIND, "an entry names records of its type");
+        self.visit_rows(entry, |row| {
+            let (record, version) = unpack(row)?;
+            visit(record, version);
+            Ok(())
+        })
     }
 
+    /// `project` of each record that `visit_holding` visits under `entry`, in the order of the visit.
     pub(crate) fn holding_as<T: Stored, U>(
         &self,
         entry: &IndexEntry,
         mut project: impl FnMut((T, u64)) -> U,
     ) -> Result<Vec<U>, KernelError> {
-        debug_assert_eq!(entry.kind(), T::KIND, "an entry names records of its type");
-        let (mut rows, mut after) = (Vec::new(), None::<Key>);
+        let mut rows = Vec::new();
+        self.visit_holding(entry, |record, version| {
+            rows.push(project((record, version)))
+        })?;
+        Ok(rows)
+    }
+
+    /// Each value that `select` keeps from the rows under `entry`, in key order. `select_indexed` pages through
+    /// `visit_rows`, the loop under `visit_holding`, and the first error of `select` ends the read.
+    fn select_indexed<T>(
+        &self,
+        entry: &IndexEntry,
+        mut select: impl FnMut(Versioned) -> Result<Option<T>, KernelError>,
+    ) -> Result<Vec<T>, KernelError> {
+        let mut rows = Vec::new();
+        self.visit_rows(entry, |row| {
+            rows.extend(select(row)?);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// The kernel's one paging loop over an index entry: hands each row under `entry` to `visit` in key order, as
+    /// the page that holds it is read through `records_with`, until a page comes back shorter than
+    /// `PageLimit::MAX`. The first error of `visit` ends the loop. `visit_rows` returns `Unavailable` if a key
+    /// sorts at or before the preceding key.
+    fn visit_rows(
+        &self,
+        entry: &IndexEntry,
+        mut visit: impl FnMut(Versioned) -> Result<(), KernelError>,
+    ) -> Result<(), KernelError> {
+        let mut after = None::<Key>;
         loop {
             let page = self
                 .ports
@@ -278,15 +330,14 @@ impl Kernel {
                 .records_with(entry, after.as_ref(), PageLimit::MAX)
                 .map_err(unavailable)?;
             let last = page.len() < PageLimit::MAX.get();
-            rows.reserve(page.len());
             for row in page {
                 let key = row.record().key();
                 advances(after.as_ref(), &key)?;
                 after = Some(key);
-                rows.push(project(unpack(row)?));
+                visit(row)?;
             }
             if last {
-                return Ok(rows);
+                return Ok(());
             }
         }
     }

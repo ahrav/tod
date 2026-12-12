@@ -4,7 +4,7 @@ use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
     DeliveryId, DeliveryKey, Event, EventId, IntakeFailure, Key, Position, SourceCursor, SourceId,
-    Timestamp,
+    TaskId, Timestamp,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
 
@@ -45,7 +45,8 @@ impl Kernel {
     /// One read of at most `chunk` arrivals and the commit that stores them, with what the chunk stored. The
     /// check carries a store reading taken when the read returned, and the new events one taken after their
     /// payloads were stored. A failed read plans no commit and gives the failure, with the store's time after
-    /// the read returned and the cursor version read after it.
+    /// the read returned and the cursor version read after it. An unbound arrival whose event would pass
+    /// `MAX_BODY_LEN` once a task is bound to it ends the call with `TooLarge` before the commit.
     #[expect(
         clippy::type_complexity,
         reason = "a chunk's plan holds its outcome or its failure, and is matched at once"
@@ -106,6 +107,9 @@ impl Kernel {
             event.subjects = arrival.subjects().to_vec();
             event.task = arrival.task();
             event.correlation_id = arrival.correlation_id();
+            if event.task.is_none() {
+                bindable(&event)?;
+            }
             transaction = transaction.put(Record::Event(event), Expect::Absent);
             stored.push(id);
         }
@@ -196,4 +200,17 @@ impl Kernel {
             Ok(Plan::Done(health))
         })
     }
+}
+
+/// An unbound event leaves room for the task that `register_wait`, a step's new wait, `settle_wait` or `bind`
+/// sets on it: with a task bound, its body still fits `MAX_BODY_LEN`, so every binder's put of it is valid. An
+/// event without that room gives `TooLarge`, the answer of a chunk whose commit holds a body past the limit.
+fn bindable(event: &Event) -> Result<(), KernelError> {
+    let mut bound = event.clone();
+    // Every task id encodes in 16 bytes, so this one stands for the task any binder sets.
+    let any = TaskId::mint(Timestamp::from_millis(0), 0).ok_or(KernelError::OutOfRange)?;
+    bound.task = Some(any);
+    Record::Event(bound)
+        .validate_body()
+        .map_err(|_| KernelError::TooLarge)
 }
