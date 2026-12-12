@@ -71,7 +71,8 @@ pub fn table_cause(root: &str, core: &str) -> Option<String> {
     }
     let mut lints = false;
     for (i, line) in core.lines().enumerate() {
-        lints = line == "[lints.rust]" || (lints && !line.starts_with('['));
+        let header = line.trim_start_matches([' ', '\t']);
+        lints = header == "[lints.rust]" || (lints && !header.starts_with('['));
         let key = line.split_once('=').map_or("", |(key, _)| key.trim());
         if escape(line) || (line.contains("kani") && !(lints && key == "unexpected_cfgs")) {
             return cause(CORE_MANIFEST, i);
@@ -519,6 +520,26 @@ mod tests {
                 table_cause(ROOT, &moved),
                 cause("crates/tod-core/Cargo.toml", line),
                 "{table}"
+            );
+        }
+        for (table, key) in [
+            (
+                "  [dependencies]",
+                "unexpected_cfgs = { package = \"kani\", version = \"0.1\" }",
+            ),
+            ("\t[package.metadata.other]", "unexpected_cfgs = \"kani\""),
+        ] {
+            let lint = CORE
+                .lines()
+                .find(|l| l.starts_with("unexpected_cfgs"))
+                .unwrap();
+            let at = CORE.lines().position(|l| l == lint).unwrap();
+            let indented = CORE.replacen(lint, &format!("{lint}\n{table}\n{key}"), 1);
+            let line = at + 3;
+            assert_eq!(
+                table_cause(ROOT, &indented),
+                cause("crates/tod-core/Cargo.toml", line),
+                "{table:?}"
             );
         }
         let dependency_line = CORE.lines().position(|l| l == "[dependencies]").unwrap() + 2;

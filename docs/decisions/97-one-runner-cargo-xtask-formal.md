@@ -88,7 +88,9 @@ and each with the lead's request `97-review-stricter-rules`: rule 1 requires the
 the core's exception to the key `unexpected_cfgs` of `[lints.rust]` alone; rule 4 counts `-` and `+` beside
 the pin, so `0.68.0-rc.1`, `0.68.0-dirty` and `6.11.0+local` are off their pins; rule 6 reads the summary's
 counts only in their canonical decimal form; and the refusal of a binary another checkout built. Rule 1 reads
-an indented table header as a table header, as TOML does. A row id that holds a line break is printed with
+a table header after leading spaces or tabs as a table header in both manifests, as TOML does, so an indented
+header ends the core's `[lints.rust]` too (the second round of the panel's ruling
+`ask:c9-runner-stricter-rules`, which held the five clauses with every seat). A row id that holds a line break is printed with
 its control characters escaped, so the refusal stays one line.
 
 A `FAIL` says that the run completed and its result differs from a pass. It decides the row's property only
