@@ -1,6 +1,8 @@
 //! Controls of the port suites. Each module holds a wrong adapter, which is the port's in-memory adapter with
 //! one rule broken, and one case that runs the port's suite over it and passes where the suite panics with that
 //! rule's message. The cases stand under `conformance::<port>::`, the filter by which the ports are graded.
+//! Each case is a plain test that catches the suite's panic in `refuses`, because the grader counts a case by
+//! its `ok` result line.
 
 mod conformance {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -378,7 +380,11 @@ mod conformance {
         use tod_core::ports::task_engine::{InMemoryTaskEngine, TaskEngine, conformance};
         use tod_core::records::{FencingToken, TaskId, Timestamp, WorkerId};
 
-        struct GrantsHeld(InMemoryTaskEngine);
+        #[derive(Default)]
+        struct GrantsHeld {
+            holders: InMemoryTaskEngine,
+            rivals: InMemoryTaskEngine,
+        }
 
         impl TaskEngine for GrantsHeld {
             fn claim(
@@ -386,8 +392,13 @@ mod conformance {
                 task: TaskId,
                 worker: WorkerId,
             ) -> Result<Option<FencingToken>, PortError> {
-                let granted = self.0.claim(task, worker)?;
-                Ok(granted.or(FencingToken::INITIAL.successor()))
+                match self.holders.claim(task, worker)? {
+                    Some(token) => Ok(Some(token)),
+                    None => Ok(self
+                        .rivals
+                        .claim(task, worker)?
+                        .and_then(FencingToken::successor)),
+                }
             }
         }
 
@@ -395,7 +406,7 @@ mod conformance {
         fn suite_refuses_a_grant_on_a_held_task() {
             let at = Timestamp::from_millis(5);
             let tasks = [1, 2].map(|n| TaskId::mint(at, n).expect("a time inside the id range"));
-            let engine = GrantsHeld(InMemoryTaskEngine::default());
+            let engine = GrantsHeld::default();
             let rule =
                 "a second worker's claim on a held task gives none, and again after a refusal";
             refuses(rule, || conformance(&engine, tasks, 1));

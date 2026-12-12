@@ -16,9 +16,15 @@ adapter or case of `crates/tod-core/tests/conformance.rs` changes.
    read back without their last artifact, comment or review, the fault each trait's text names; an intake whose
    `ack` keeps nothing; a memory whose `recall` gives the first matching claim alone; a router that reads the
    correlation id ahead of the task the event names; a runner that answers `New` to a repeat; a search whose
-   query passes its limit; and a task engine that grants a second worker's claim on a held task. Where a suite's
-   first rule passes for almost any adapter (a fresh compartment holds nothing, a first grant's token), the
-   control breaks a later rule, so the case shows the suite reaching and judging it.
+   query passes its limit; and a task engine that grants a second worker's claim on a held task, with a token
+   above the holder's so that the one broken rule is one holder at a time. The entropy control repeats a draw
+   because the trait's one rule is a new draw on each call, and the suite checks it for every adapter, seeded
+   or not. The memory control gives part of the matching claims because the trait asks an adapter that cannot
+   give the whole set to refuse, so a partial answer is the fault the trait names. The search control drops the
+   limit because a backend that passes its own default size is the likeliest fault, and the suite checks the
+   limit under a message of its own. Where a suite's first rule passes for almost any adapter (a fresh
+   compartment holds nothing, a first grant's token), the control breaks a later rule, so the case shows the
+   suite reaching and judging it.
 2. One rule a suite is enough here: the control shows that the suite function runs and judges, so the mutant
    that empties its body fails the case. A control for each further rule of a suite is later work.
 3. Each case is a plain `#[test]` that catches the suite's panic with `std::panic::catch_unwind` in one helper,
