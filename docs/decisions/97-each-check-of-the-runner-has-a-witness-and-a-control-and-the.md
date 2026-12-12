@@ -12,5 +12,18 @@ in `crates/tod-core/src/proofs.rs` with its lane and ledger rows. They check its
 and number of assumptions, and require each row's assertion message and fixed statement block to occur once
 in that function. The launcher test checks that each row selects the same lane as the table.
 
-These checks bind the lane to the recorded statement within its bounds and assumptions. Counting covers does
-not compare their conditions; changing a condition while keeping it satisfiable can preserve the count.
+A harness's attributes are the unbroken run of lines that start with `#[` directly above its `fn` line. The
+test requires exactly one proof attribute in that run and only `#[kani::unwind(` lines beside it, reads the
+unwind setting from the same run, and requires the harness's name to occur exactly once in
+`crates/tod-core/src/proofs.rs`. The lane runs the bare `cargo kani --harness <name>`, which runs every
+harness that matches the filter, and the reader fails a run of more than one harness (rule 8 of decision 10).
+With the name once in the file, the filter matches one function of the file, and the run makes that function
+a harness, so a pass verifies the enrolled function. Three in-memory controls keep the enrolled body and must
+be refused: the attribute moved to a shadow appended to the file, a shadow that carries the attribute directly
+above the enrolled function, and the attribute inside a block comment above it. The rule is a unit test over
+`crates/tod-core/src/proofs.rs`. The runner makes no such check at run time, and the test reads no other file:
+a proof function elsewhere in the crate whose name contains the harness's name stands outside it, and the
+filter selects that function too.
+
+These checks bind the lane to the recorded statement within its bounds and assumptions. Counting covers does not compare their
+conditions; changing a condition while keeping it satisfiable can preserve the count.

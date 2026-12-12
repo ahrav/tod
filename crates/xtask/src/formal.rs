@@ -526,10 +526,11 @@ mod tests {
         }
     }
 
-    /// Each lane records its harness's unwind setting and assumption count in `lane.bounds` and its cover
-    /// count in `Tool::Kani::covers`. The test accepts the proof attribute and attributes starting with
-    /// `#[kani::unwind(`. Each row's assertion message and contiguous statement block must each occur exactly
-    /// once in the harness body.
+    /// `cargo kani --harness <name>` runs all harnesses that match the filter, and only `--exact` limits the
+    /// match to the exact fully qualified name (`cargo kani --help`). A harness-count failure leaves the row's
+    /// property undecided. `enrolled_harness` returns `Err` unless `run` holds one line equal to `proof` and
+    /// `proofs` holds the harness name once. Within `crates/tod-core/src/proofs.rs` the filter then matches the
+    /// enrolled function alone, and that function is a harness.
     #[test]
     fn each_lanes_harness_holds_its_rows_assertions_and_the_bounds_its_line_names() {
         let proofs = include_str!("../../tod-core/src/proofs.rs");
