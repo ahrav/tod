@@ -25,14 +25,18 @@ pub fn version_line_start(tool: &str) -> Option<&'static str> {
 const ROOT_MANIFEST: &str = "Cargo.toml";
 const CORE_MANIFEST: &str = "crates/tod-core/Cargo.toml";
 
-/// Rule 1 over the two manifests under `root`: the text rule's cause, or the cause of a manifest that cannot
-/// be read.
+/// Rule 1 requires both manifests to be readable UTF-8 regular files reached by symlink-free paths below
+/// canonical `root`.
 pub fn table(root: &Path) -> Option<String> {
-    let read = |path: &str| std::fs::read_to_string(root.join(path));
+    let read = |path: &str| {
+        let file = root.canonicalize().ok()?.join(path);
+        let plain = file.canonicalize().ok()? == file && file.metadata().ok()?.is_file();
+        plain.then(|| std::fs::read_to_string(&file).ok()).flatten()
+    };
     match (read(ROOT_MANIFEST), read(CORE_MANIFEST)) {
-        (Ok(root_text), Ok(core_text)) => table_cause(&root_text, &core_text),
-        (Err(_), _) => Some(format!("kani table: {ROOT_MANIFEST} unreadable")),
-        (_, Err(_)) => Some(format!("kani table: {CORE_MANIFEST} unreadable")),
+        (Some(root_text), Some(core_text)) => table_cause(&root_text, &core_text),
+        (None, _) => Some(format!("kani table: {ROOT_MANIFEST} unreadable")),
+        (_, None) => Some(format!("kani table: {CORE_MANIFEST} unreadable")),
     }
 }
 
@@ -448,6 +452,65 @@ mod tests {
     #[test]
     fn the_two_manifests_keep_the_text_rule() {
         assert_eq!(table_cause(ROOT, CORE), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_behind_a_link_is_unreadable_and_the_real_tree_reads_as_before() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(table(&real), None);
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("kani-table-{}-{nanos}", std::process::id()));
+        let (crates, other) = (dir.join("crates"), dir.join("other"));
+        for new in [&dir, &crates, &crates.join("tod-core"), &other] {
+            fs::create_dir(new).unwrap();
+        }
+        fs::write(dir.join(CORE_MANIFEST), CORE).unwrap();
+        fs::write(dir.join(ROOT_MANIFEST), ROOT).unwrap();
+        fs::write(other.join(ROOT_MANIFEST), ROOT).unwrap();
+        symlink(&crates, other.join("crates")).unwrap();
+        symlink(&dir, dir.join("root-link")).unwrap();
+        let unreadable = |path: &str| Some(format!("kani table: {path} unreadable"));
+        assert_eq!(table(&dir), None, "a plain copy");
+        assert_eq!(table(&dir.join("root-link")), None, "a link above the root");
+        assert_eq!(
+            table(&other),
+            unreadable(CORE_MANIFEST),
+            "a linked directory"
+        );
+        fs::remove_file(dir.join(ROOT_MANIFEST)).unwrap();
+        symlink(real.join(ROOT_MANIFEST), dir.join(ROOT_MANIFEST)).unwrap();
+        assert_eq!(
+            table(&dir),
+            unreadable(ROOT_MANIFEST),
+            "a linked root manifest"
+        );
+        fs::remove_file(dir.join(ROOT_MANIFEST)).unwrap();
+        fs::create_dir(dir.join(ROOT_MANIFEST)).unwrap();
+        assert_eq!(table(&dir), unreadable(ROOT_MANIFEST), "a directory");
+        fs::remove_dir(dir.join(ROOT_MANIFEST)).unwrap();
+        fs::write(dir.join(ROOT_MANIFEST), ROOT).unwrap();
+        fs::remove_file(dir.join(CORE_MANIFEST)).unwrap();
+        symlink(real.join(CORE_MANIFEST), dir.join(CORE_MANIFEST)).unwrap();
+        assert_eq!(
+            table(&dir),
+            unreadable(CORE_MANIFEST),
+            "a linked core manifest"
+        );
+        for file in [
+            ROOT_MANIFEST,
+            CORE_MANIFEST,
+            "root-link",
+            "other/Cargo.toml",
+            "other/crates",
+        ] {
+            fs::remove_file(dir.join(file)).unwrap();
+        }
+        for empty in [&crates.join("tod-core"), &crates, &other, &dir] {
+            fs::remove_dir(empty).unwrap();
+        }
     }
 
     #[test]

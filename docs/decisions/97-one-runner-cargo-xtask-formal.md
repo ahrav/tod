@@ -51,7 +51,9 @@ captured standard output and then its standard error follow the lane's line on s
 
 **The verdict.** The first rule that holds decides; a line is a whole line of standard output. Before the
 command: (1) a manifest breaks the scoping table's text rule, `UNRUN kani table: <path> line <n>`, or
-`UNRUN kani table: <path> unreadable`. The root manifest holds the header `[workspace.metadata.kani.flags]`,
+`UNRUN kani table: <path> unreadable`, which is also the cause where the manifest is no regular file or a
+link stands on its path below the root (the root canonicalized and joined with the path differs from the
+joined path canonicalized), so the text that rule 1 reads is the text that the prover reads. The root manifest holds the header `[workspace.metadata.kani.flags]`,
 and a line of it that holds `kani` is that header, followed by `package = ["tod-core"]` and then by blank
 lines alone up to a table header (a line whose first character other than a space or a tab is `[`) or the
 file's end, since TOML keeps a key behind a blank line in the same table; a root manifest without the header
