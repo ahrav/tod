@@ -81,7 +81,8 @@ pub enum KernelError {
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
-    /// The call's commit holds more guards and puts than the transaction bound.
+    /// The call's commit holds more guards and puts than the transaction bound or a body past `MAX_BODY_LEN`,
+    /// or intake met an unbound arrival whose event would pass `MAX_BODY_LEN` once a task is bound to it.
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,

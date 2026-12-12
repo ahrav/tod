@@ -8,15 +8,17 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
     PendingSummary, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
     Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-    EffectKind, EventId, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind, OperationId,
-    OperationState, Origin, RunId, ScopeId, Serves, SourceId, Statement, Subject, SubjectId,
-    SubjectKind, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind,
+    MAX_BODY_LEN, OperationId, OperationState, Origin, RunId, ScopeId, Serves, SourceId, Statement,
+    Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    encode,
 };
 use tod_core::verbs::{
     EffectRequest, HealthState, Lease, SettleOutcome, Settlement, Step, StepEnd,
@@ -1369,6 +1371,154 @@ mod acceptance {
             assert_eq!((left.status, left.task), (EventStatus::Pending, None));
         }
 
+        /// An unbound arrival of `label` whose event, with a task bound, has a body `past` bytes longer than
+        /// `MAX_BODY_LEN`. Subjects fill all but about 200 bytes of the body, and the length of
+        /// the delivery key sets the rest; the event is measured as intake builds it at the store's clock.
+        fn near_limit(
+            fx: &Fx,
+            label: &str,
+            correlation: Option<CorrelationId>,
+            past: usize,
+        ) -> Arrival {
+            const KEY: usize = 200;
+            let at = fx.rig.at();
+            let key = |len: usize| {
+                let head = format!("{label}-{}-", fx.n);
+                format!("{head}{}", "k".repeat(len - head.len()))
+            };
+            let bound_len = |subjects: &[SubjectId], key: &str| {
+                let delivery =
+                    DeliveryId::new(fx.rig.source.clone(), DeliveryKey::new(key).unwrap());
+                let id = EventId::mint(at, 0).unwrap();
+                let kind = EventKind::new("build").unwrap();
+                let payload = ContentHash::of(key.as_bytes());
+                let mut event =
+                    Event::new(id, delivery, kind, payload, fx.rig.scope, fx.home(), at);
+                event.subjects = subjects.to_vec();
+                event.correlation_id = correlation;
+                event.task = Some(TaskId::mint(at, 0).unwrap());
+                encode(&Record::Event(event)).unwrap().len()
+            };
+            // The subject count's varint takes two bytes more than the empty list's.
+            let count = (MAX_BODY_LEN - bound_len(&[], &key(KEY)) - 2) / 16;
+            let draws = 0..u128::try_from(count).unwrap();
+            let subjects: Vec<_> = draws
+                .map(|draw| SubjectId::mint(at, draw).unwrap())
+                .collect();
+            let rest = bound_len(&subjects, &key(KEY)) - KEY;
+            let fitting = key(MAX_BODY_LEN - rest);
+            assert_eq!(
+                bound_len(&subjects, &fitting),
+                MAX_BODY_LEN,
+                "the arrival fills the body"
+            );
+            let taken = key(MAX_BODY_LEN - rest + past);
+            let kind = EventKind::new("build").unwrap();
+            let arrival = Arrival::new(
+                DeliveryKey::new(&taken).unwrap(),
+                kind,
+                subjects,
+                taken.into(),
+            );
+            match correlation {
+                Some(correlation) => arrival.with_correlation_id(correlation),
+                None => arrival,
+            }
+        }
+
+        /// How many bytes past `MAX_BODY_LEN` the bound event of the largest unbound arrival that intake admits
+        /// reaches: the length before the first that intake refuses, probed on a fresh rig for each length from
+        /// the limit up to 17 bytes past it.
+        fn largest_admitted(n: u64) -> usize {
+            let admits = |past: usize| {
+                let fx = Fx::new(n);
+                let arrival = near_limit(&fx, "probe", Some(fx.rig.correlation()), past);
+                fx.rig.ports.intake().push(&fx.rig.source, arrival);
+                fx.kernel().intake(&fx.rig.source, 8).is_ok()
+            };
+            assert!(
+                admits(0),
+                "intake admits an arrival whose bound event fills the body"
+            );
+            let refused = (1..=17).find(|&past| !admits(past));
+            refused.expect("intake refuses an arrival that passes the body even unbound") - 1
+        }
+
+        /// The largest unbound arrival that intake admits is stored, and `register_wait`, a step's new wait,
+        /// `settle_wait` and `bind` each bind it, its bound body exactly `MAX_BODY_LEN` bytes long. An arrival one
+        /// byte longer is refused at intake with `TooLarge`: it writes no record, and the source's acknowledged
+        /// position stays where it was.
+        fn bound_at_the_limit(n: u64) {
+            let past = largest_admitted(n);
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let at_limit = |id: EventId, task: TaskId| {
+                let event = fx.rig.event(id);
+                assert_eq!(
+                    event.task,
+                    Some(task),
+                    "the binder binds the event to its task"
+                );
+                let body = encode(&Record::Event(event)).map(|body| body.len());
+                assert_eq!(body, Ok(MAX_BODY_LEN), "the bound event fills the body");
+            };
+            let registered = fx.rig.correlation();
+            let id = fx
+                .rig
+                .take_in(near_limit(&fx, "registered", Some(registered), past));
+            let got = fx
+                .kernel()
+                .register_wait(&lease, wait_on(registered, DEADLINE));
+            assert_eq!(got, Ok(WaitState::Completed));
+            completed_by(&fx, id, registered, lease.task);
+            at_limit(id, lease.task);
+            let stepped = fx.rig.correlation();
+            let id = fx
+                .rig
+                .take_in(near_limit(&fx, "stepped", Some(stepped), past));
+            let waits = vec![wait_on(stepped, DEADLINE)];
+            let step = Step::new(vec![id], waits, vec![], StepEnd::Continue);
+            assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
+            completed_by(&fx, id, stepped, lease.task);
+            at_limit(id, lease.task);
+            let settled = fx.rig.correlation();
+            let got = fx
+                .kernel()
+                .register_wait(&lease, wait_on(settled, DEADLINE));
+            assert_eq!(got, Ok(WaitState::Open));
+            let id = fx
+                .rig
+                .take_in(near_limit(&fx, "settled", Some(settled), past));
+            let got = fx.kernel().settle_wait(settled, Settlement::Completion(id));
+            assert_eq!(got, Ok(SettleOutcome::Settled));
+            completed_by(&fx, id, settled, lease.task);
+            at_limit(id, lease.task);
+            let id = fx.rig.take_in(near_limit(&fx, "routed", None, past));
+            let routed = fx.kernel().bind(id);
+            let Ok(Some(task)) = routed else {
+                panic!("the router binds the event to a new task, got {routed:?}");
+            };
+            at_limit(id, task);
+            let intake = fx.rig.ports.intake();
+            let (before, acked) = (snapshot(fx.observer()), intake.acked(&fx.rig.source));
+            intake.push(
+                &fx.rig.source,
+                near_limit(&fx, "over", Some(fx.rig.correlation()), past + 1),
+            );
+            let got = fx.kernel().intake(&fx.rig.source, 8);
+            assert_eq!(got, Err(KernelError::TooLarge));
+            assert_eq!(
+                snapshot(fx.observer()),
+                before,
+                "a refused arrival writes no record"
+            );
+            assert_eq!(
+                intake.acked(&fx.rig.source),
+                acked,
+                "the source is acknowledged no further"
+            );
+        }
+
         /// A completion with no wait is refused in a `Continue` and in a `Finish` step, each beside an intent so
         /// that the completion rule alone refuses it; then a completion beside its `Open` wait is refused in a
         /// `Continue` or `Park` step regardless of whether the step names the `Open` wait, and in a `Finish`
@@ -2195,6 +2345,7 @@ mod acceptance {
             refused_beside_no_settled_wait(&mut stream, n);
             completion_beside_planned_wait(n);
             born_completed(n);
+            bound_at_the_limit(n);
             for cancel in [false, true] {
                 finish_beside_other_tasks_wait(n, cancel);
             }
