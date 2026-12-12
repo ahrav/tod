@@ -1981,13 +1981,13 @@ mod acceptance {
                     .open(&path)
                     .and_then(|file| file.set_len(sparse));
                 if let Err(error) = grown {
-                    eprintln!(
-                        "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: a compartment file of 2^41 bytes is refused with its length: the host refuses a file of that length"
-                    );
                     assert_eq!(
                         error.kind(),
                         std::io::ErrorKind::FileTooLarge,
                         "the file system refuses a sparse file of 2^41 bytes, so the case asserts that refusal alone: {error}"
+                    );
+                    eprintln!(
+                        "passed over: acceptance::p1::repeated_payload_stored_once::refused_compartment_files: a compartment file of 2^41 bytes is refused with its length: the host refuses a file of that length"
                     );
                 } else {
                     let long = OpenError::Length { found: sparse };

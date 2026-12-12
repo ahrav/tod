@@ -24,7 +24,7 @@ the case runs on the host of the run; on the pinned toolchain a running test has
 (rust-lang/rust#68007). A static `#[ignore]` would stop the arm on every host, since neither the grader's
 command nor the local gate passes `--include-ignored`, and an arm that fails without its condition would turn
 the cases red on hosts where they pass today. The line names the arm on the host of the run and leaves every
-case line as it is. The six places write literals and share no helper, so each line goes out in one write.
+case line as it is.
 
 A run has two readings. The campaign's grader reads the case lines of standard output and keeps no standard
 error, so a case that passes over an arm still ends with `test <name> ... ok` and counts as passed. A reader on
