@@ -29,7 +29,8 @@ pub trait Role: Send {
 }
 
 /// `Refused` holds the refusals the contract names: `Denied`, `LeaseLost`, `LeaseHeld`, `TaskCancelled`,
-/// `OutcomeUnknown` and `SourceUnreadable`.
+/// `OutcomeUnknown` and `SourceUnreadable`. `Contended` is a correct kernel's answer where every plan of one
+/// transaction met another slot's commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Refused,
@@ -38,6 +39,7 @@ pub enum Class {
     NotDue,
     OutOfRange,
     Moved,
+    Contended,
 }
 
 /// The one classification of a verb's error. `moved` says that the caller found the record the verb needed in
@@ -57,6 +59,7 @@ pub fn classify(error: &KernelError, moved: bool) -> Result<Class, Failure> {
         E::NotDue => Class::NotDue,
         E::OutOfRange => Class::OutOfRange,
         E::IllegalTransition if moved => Class::Moved,
+        E::Contended => Class::Contended,
         other => {
             let detail = format!("{other:?}");
             return Err(Failure {
@@ -127,8 +130,9 @@ pub fn rows(snapshot: &Snapshot, task: &Task, planned: &PlannedTask) -> Vec<RowS
     planned.rows.iter().map(row_state).collect()
 }
 
-/// Runs `act` unless the memory holds `attempt` on the current state, and holds `attempt` there where `act`
-/// changed nothing.
+/// Runs `act`, which returns the class of its verb's error, unless the memory holds `attempt` on the current
+/// state. The memory holds `attempt` where `act` changed nothing, and after `Contended` with the state the
+/// attempt ended on, so the attempt runs again only behind another slot's change.
 ///
 /// # Errors
 ///
@@ -136,17 +140,17 @@ pub fn rows(snapshot: &Snapshot, task: &Task, planned: &PlannedTask) -> Vec<RowS
 pub fn attempt(
     ctx: &mut SlotContext,
     attempt: Attempt,
-    act: impl FnOnce(&mut SlotContext) -> Result<Did, Failure>,
+    act: impl FnOnce(&mut SlotContext) -> Result<Option<Class>, Failure>,
 ) -> Result<Did, Failure> {
     if ctx.tried(attempt) {
         return Ok(Did::Idle);
     }
     let before = ctx.stamp();
-    let did = act(ctx)?;
-    if ctx.stamp() == before {
-        ctx.remember(attempt, before);
+    let class = act(ctx)?;
+    if class == Some(Class::Contended) || ctx.stamp() == before {
+        ctx.remember(attempt, ctx.stamp());
     }
-    Ok(did)
+    Ok(Did::Acted)
 }
 
 /// Calls a fenced verb under the slot's lease value, `None` where the slot holds none. `LeaseLost` and
@@ -220,16 +224,17 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
         return Ok(Did::Idle);
     };
     attempt(ctx, key, |ctx| {
-        match ctx.call(Verb::Claim(task), None, |kernel| kernel.claim(task)) {
-            Ok(lease) => ctx.keep_lease(lease),
-            Err(error) => {
-                let now = ctx.world().snapshot();
-                let state = now.task(task).map(|held| held.state);
-                let moved = !matches!(state, Some(TaskState::Pending | TaskState::Running));
-                classify(&error, moved)?;
+        let error = match ctx.call(Verb::Claim(task), None, |kernel| kernel.claim(task)) {
+            Ok(lease) => {
+                ctx.keep_lease(lease);
+                return Ok(None);
             }
-        }
-        Ok(Did::Acted)
+            Err(error) => error,
+        };
+        let now = ctx.world().snapshot();
+        let state = now.task(task).map(|held| held.state);
+        let moved = !matches!(state, Some(TaskState::Pending | TaskState::Running));
+        classify(&error, moved).map(Some)
     })
 }
 
@@ -265,18 +270,16 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
     let step = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Finish);
     attempt(ctx, Attempt("finish", ordinal, 0), |ctx| {
         let verb = step_verb(&step);
-        match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
-            Some(Ok(())) => ctx.drop_lease(),
-            Some(Err(error)) => {
-                let now = ctx.world().snapshot();
-                let moved = now
-                    .task(task)
-                    .is_some_and(|held| held.state != TaskState::Running);
-                classify(&error, moved)?;
-            }
-            None => {}
-        }
-        Ok(Did::Acted)
+        let Some(Err(error)) = fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step))
+        else {
+            ctx.drop_lease();
+            return Ok(None);
+        };
+        let now = ctx.world().snapshot();
+        let moved = now
+            .task(task)
+            .is_some_and(|held| held.state != TaskState::Running);
+        classify(&error, moved).map(Some)
     })
 }
 
@@ -504,7 +507,7 @@ mod tests {
         let mut runs = 0;
         let mut act = |_: &mut SlotContext| {
             runs += 1;
-            Ok(Did::Acted)
+            Ok(None)
         };
         assert_eq!(attempt(&mut slot, key, &mut act), Ok(Did::Acted));
         assert_eq!(attempt(&mut slot, key, &mut act), Ok(Did::Idle));
@@ -537,6 +540,7 @@ mod tests {
             (KernelError::NotFound(key), Class::Absent),
             (KernelError::NotDue, Class::NotDue),
             (KernelError::OutOfRange, Class::OutOfRange),
+            (KernelError::Contended, Class::Contended),
         ];
         for (error, class) in classes {
             assert_eq!(classify(&error, false), Ok(class));
@@ -689,14 +693,26 @@ mod tests {
         let world = std::sync::Arc::clone(&rig.shared.world);
         let pushing = |_: &mut SlotContext| {
             world.push(0, arrival("k1"));
-            Ok(Did::Acted)
+            Ok(None)
         };
         assert_eq!(attempt(&mut slot, key, pushing), Ok(Did::Acted));
         assert!(!slot.tried(key), "an attempt that pushed is not held");
-        assert_eq!(attempt(&mut slot, key, |_| Ok(Did::Acted)), Ok(Did::Acted));
+        assert_eq!(attempt(&mut slot, key, |_| Ok(None)), Ok(Did::Acted));
         assert!(slot.tried(key));
         slot.set_phase(Phase::Liveness);
         assert!(!slot.tried(key), "the liveness phase is another state");
+        let world = std::sync::Arc::clone(&rig.shared.world);
+        let contended = |_: &mut SlotContext| {
+            world.push(0, arrival("k2"));
+            Ok(Some(Class::Contended))
+        };
+        assert_eq!(attempt(&mut slot, key, contended), Ok(Did::Acted));
+        assert!(
+            slot.tried(key),
+            "after Contended the attempt waits for another change"
+        );
+        rig.shared.world.push(0, arrival("k3"));
+        assert!(!slot.tried(key));
     }
 
     #[test]
@@ -708,7 +724,6 @@ mod tests {
             KernelError::NotCorrelated,
             KernelError::PayloadMissing,
             KernelError::TooLarge,
-            KernelError::Contended,
             KernelError::NotLeased,
         ];
         for error in others {

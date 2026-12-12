@@ -41,10 +41,8 @@ impl Role for Pump {
         let max = low + extra;
         attempt(ctx, key, |ctx| {
             let verb = Verb::Intake(source.clone());
-            if let Err(error) = ctx.call(verb, None, |kernel| kernel.intake(&source, max)) {
-                classify(&error, false)?;
-            }
-            Ok(Did::Acted)
+            let taken = ctx.call(verb, None, |kernel| kernel.intake(&source, max));
+            taken.err().map(|error| classify(&error, false)).transpose()
         })
     }
 }
