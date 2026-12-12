@@ -231,6 +231,31 @@ mod acceptance {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
         }
 
+        /// A refused call must preserve the base row and every source and delivery row.
+        fn tables(dir: &Path) -> Vec<(&'static str, Vec<Vec<rusqlite::types::Value>>)> {
+            let connection = shared::connection(dir);
+            [
+                ("base", "SELECT * FROM base ORDER BY id"),
+                ("source", "SELECT * FROM source ORDER BY name"),
+                (
+                    "delivery",
+                    "SELECT * FROM delivery ORDER BY source, position",
+                ),
+            ]
+            .into_iter()
+            .map(|(table, sql)| {
+                let mut statement = connection.prepare(sql).expect("prepare a table's read");
+                let width = statement.column_count();
+                let rows = statement
+                    .query_map([], |row| (0..width).map(|at| row.get(at)).collect())
+                    .expect("read a table")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("read a table's rows");
+                (table, rows)
+            })
+            .collect()
+        }
+
         fn log_len(dir: &Path) -> u64 {
             fs::metadata(dir.join(format!("{FILE_NAME}-wal"))).map_or(0, |found| found.len())
         }
@@ -932,6 +957,7 @@ mod acceptance {
                 (idle.clone(), Book::new(base(now))),
             ]);
             compare(&spool, &dir, &model, "the accepted bounds");
+            let stored = tables(&dir);
             let past = at(book.last() + 1);
             let idle_past = at(base(now) + 1);
             let refusals: [(&str, &Call<'_>); 11] = [
@@ -977,6 +1003,13 @@ mod acceptance {
                     )
                     .expect("count the idle source's rows");
                 assert_eq!(idle_rows, 0, "{what} writes no source row");
+                for ((table, before), (_, after)) in stored.iter().zip(tables(&dir)) {
+                    assert_eq!(after.len(), before.len(), "{what}: the {table} row count");
+                    assert!(
+                        after == *before,
+                        "{what} leaves every {table} row as it was"
+                    );
+                }
                 compare(&spool, &dir, &model, what);
             }
             drop(spool);
