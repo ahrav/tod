@@ -495,8 +495,16 @@ enum Fault {
     SecondStopExits,
     /// An answer under number 0 returns `Ok`.
     AnswersNumberZero,
-    /// A call under an id with no accepted work fails with `Unavailable`.
-    NoRunIsUnavailable,
+    /// The call under an id that no submission named fails with `Unavailable`.
+    FreeIdIsUnavailable(Call),
+    /// If a submission exists, the call under a free id calls `stop` on the most recently submitted run.
+    FreeIdCallStopsTheLatestRun(Call),
+    /// After an answer under a free id and a later submission of that id, an answer with the same number fails
+    /// with `Refused`.
+    RefusedAnswerClosesItsNumber,
+    /// After an answer under a free id and a later submission of that id, an answer with the same number
+    /// returns `Ok` before the reply reaches the peer, so the request stays outstanding.
+    RefusedAnswerCountsAsAnswered,
     ThirdReplyIsAnotherId,
     ThirdReplyIsStepped,
     /// When the named run has request `seq` outstanding, the last such run in `Seen::runs` receives the reply.
@@ -505,6 +513,13 @@ enum Fault {
     AnswersEveryAsker,
     /// A repeated `stop` of one id returns `Ok` and keeps the run's state.
     RepeatedStopKeepsTheRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Poll,
+    Answer,
+    Stop,
 }
 
 /// The in-memory runner with the rule `fault` broken; with `None` it passes every call through.
@@ -522,6 +537,9 @@ struct Seen {
     restarts: u128,
     stops: Vec<CorrelationId>,
     answered: Vec<(CorrelationId, u64)>,
+    /// `free_answers` retains the `(run, seq)` pairs of answers under a free id, so a fault matches a later
+    /// answer to an earlier one.
+    free_answers: Vec<(CorrelationId, u64)>,
 }
 
 impl Wrong {
@@ -545,13 +563,25 @@ impl Wrong {
         }
     }
 
-    /// Under `NoRunIsUnavailable`, the error of a call under an id that no submission named.
-    fn no_run(&self, run: CorrelationId) -> Result<(), PortError> {
-        let known = self.seen().runs.iter().any(|(outer, _)| *outer == run);
-        if self.fault == Some(Fault::NoRunIsUnavailable) && !known {
-            return Err(PortError::new(PortErrorKind::Unavailable, "no run"));
+    fn named(&self, run: CorrelationId) -> bool {
+        self.seen().runs.iter().any(|(outer, _)| *outer == run)
+    }
+
+    fn free_id(&self, call: Call, run: CorrelationId) -> Result<(), PortError> {
+        if self.named(run) {
+            return Ok(());
         }
-        Ok(())
+        let latest = self.seen().runs.last().map(|(_, inner)| *inner);
+        match (self.fault, latest) {
+            (Some(Fault::FreeIdIsUnavailable(failed)), _) if failed == call => {
+                Err(PortError::new(PortErrorKind::Unavailable, "no run"))
+            }
+            (Some(Fault::FreeIdCallStopsTheLatestRun(leaks)), Some(latest)) if leaks == call => {
+                let _ = self.inner.stop(latest);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Under `AnswersTheLatestAsker` and `AnswersEveryAsker`, when the inner run `own` has request `seq`
@@ -591,7 +621,7 @@ impl Runner for Wrong {
     }
 
     fn poll(&self, run: CorrelationId) -> Result<RunPoll, PortError> {
-        self.no_run(run)?;
+        self.free_id(Call::Poll, run)?;
         let target = self.target(run, true);
         let polled = self.inner.poll(target)?;
         match (self.fault, &polled) {
@@ -610,7 +640,17 @@ impl Runner for Wrong {
     }
 
     fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError> {
-        self.no_run(run)?;
+        self.free_id(Call::Answer, run)?;
+        let named = self.named(run);
+        let refused_before = self.seen().free_answers.contains(&(run, seq));
+        match self.fault {
+            Some(Fault::RefusedAnswerClosesItsNumber) if named && refused_before => {
+                return Err(PortError::new(PortErrorKind::Refused, "a closed number"));
+            }
+            Some(Fault::RefusedAnswerCountsAsAnswered) if named && refused_before => return Ok(()),
+            _ if !named => self.seen().free_answers.push((run, seq)),
+            _ => {}
+        }
         if self.fault == Some(Fault::AnswersNumberZero) && seq == 0 {
             return Ok(());
         }
@@ -643,7 +683,7 @@ impl Runner for Wrong {
     }
 
     fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
-        self.no_run(run)?;
+        self.free_id(Call::Stop, run)?;
         let (repeated, inner_ids): (bool, Vec<_>) = {
             let mut seen = self.seen();
             let repeated = seen.stops.contains(&run);
@@ -744,14 +784,52 @@ fn the_poll_suite_fails_a_stopped_run_that_answers_or_changes_its_cause() {
 }
 
 #[test]
-fn the_poll_suite_fails_an_answer_or_an_error_kind_out_of_rule() {
+fn the_poll_suite_fails_an_answer_under_number_zero() {
     the_poll_suite_fails(
         Fault::AnswersNumberZero,
         "an answer under a number that no poll handed over is Refused: Ok(())",
     );
+}
+
+fn the_poll_suite_fails_under_a_free_id(call: Call, refusal: &str, name: &str) {
     the_poll_suite_fails(
-        Fault::NoRunIsUnavailable,
-        "a poll under an id with no run is Refused: Err(",
+        Fault::FreeIdIsUnavailable(call),
+        &format!("{refusal} under an id with no run is Refused: Err("),
+    );
+    the_poll_suite_fails(
+        Fault::FreeIdCallStopsTheLatestRun(call),
+        &format!("a refused {name} under a free id leaves another run's request outstanding"),
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_poll_under_a_free_id_out_of_rule() {
+    the_poll_suite_fails_under_a_free_id(Call::Poll, "a poll", "poll");
+}
+
+#[test]
+fn the_poll_suite_fails_an_answer_under_a_free_id_out_of_rule() {
+    the_poll_suite_fails_under_a_free_id(Call::Answer, "an answer", "answer");
+}
+
+#[test]
+fn the_poll_suite_fails_a_stop_under_a_free_id_out_of_rule() {
+    the_poll_suite_fails_under_a_free_id(Call::Stop, "a stop", "stop");
+}
+
+#[test]
+fn the_poll_suite_fails_a_refused_answer_that_closes_its_number() {
+    the_poll_suite_fails(
+        Fault::RefusedAnswerClosesItsNumber,
+        "the refused answer under the free id left number 1 open: answer 1 is accepted",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_refused_answer_that_counts_as_answered() {
+    the_poll_suite_fails(
+        Fault::RefusedAnswerCountsAsAnswered,
+        "after its accepted answer the run polls Idle",
     );
 }
 
