@@ -11,13 +11,19 @@ consumed the writeback error.
 
 On both arms of the join, the check that passed and the check that met another connection's lock, the private
 `joined` now reads the log's identity, its device, inode and birth time, before the kept connection opens. Where
-no log stands it answers `None`, and the opener releases its lock and tries again, so the cold open runs under the
-exclusive lock. Otherwise it holds the kept connection's close checkpoint, runs the connection's first read and
-reads the identity again; where another log stands, it answers `None` the same way, and the dropped connection
-leaves the empty log it made for the exclusive opener's checked sync. A `spool.db` other than the one at the start
-answers `Failed` at the check with code 0, as a base other than the checked one does. A log removed and made again
-in that window with the same device, inode and birth time is taken as the same log; on a file system that keeps no
-birth time, the same device and inode suffice.
+no log stands it answers `None`, and the opener releases its lock and tries again, so a cold open with no live
+handle runs under the exclusive lock. Otherwise it holds the kept connection's close checkpoint, runs the
+connection's first read and reads the identity again; where another log stands, it answers `None` the same way. A
+`spool.db` other than the one at the start answers `Failed` at the check with code 0, as a base other than the
+checked one does. A log removed and made again in that window with the same device, inode and birth time is taken
+as the same log; on a file system that keeps no birth time, the same device and inode suffice.
+
+This narrows the window and leaves a limit. The dropped connection holds its close checkpoint, so the empty log
+that its first read made stays at the name from that read until the maker's retry. In that window a second opener
+under the shared lock can join that log, pass its own sync and take an append; where the second opener's sync
+fails instead, the maker's retry then passes its sync on that same log, though the failed sync covered the log's
+name. The closure is a lock of the spool's own that validated handles hold, listed for the defect ticket over the
+three stores.
 
 The case `a_joiner_whose_live_handle_leaves_before_its_first_read_syncs_under_the_exclusive_lock` drops the last
 live handle inside the joiner's `connect` and opens a second handle inside the joiner's failing sync. On the

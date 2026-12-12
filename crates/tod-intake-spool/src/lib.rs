@@ -300,11 +300,17 @@ impl IntakeSpool {
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
-    /// The kept connection's first read in WAL mode creates the log if absent, so the subsequent directory sync
-    /// covers the log's name. An open beside live handles joins the log that they keep; where no log stands, or
-    /// the kept connection's first read finds another log at the name, it waits for the exclusive lock, so the
-    /// opener that makes a log holds that lock through its checked sync. A log removed and made again with the
-    /// same device, inode and birth time in that window is taken as the same log.
+    /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
+    /// read. The directory sync after that read makes the log's name durable.
+    /// A join under the shared lock keeps only a log that stood before its connection opened and after its read.
+    /// A failed shared-lock join releases the lock, allowing the retry to acquire the exclusive lock.
+    /// `joined` identifies a log by `dev`, `ino` and `created`, so a remade log with equal values joins as the old
+    /// log.
+    ///
+    /// Limit: if the first read recreates the log with a different identity, `joined` drops the connection with
+    /// `HOLD` set. The drop leaves the recreated log at `spool.db-wal`, where another shared-lock opener can join
+    /// it before the retry.
+    /// Where the second opener's sync fails, the maker's retry can join that log and adopt it on its own sync.
     ///
     /// # Errors
     ///
@@ -938,10 +944,10 @@ fn kept(
 /// `joined` opens the kept connection of an open under the shared lock beside the log that a live handle keeps,
 /// holds its close checkpoint and runs its first read. It answers `None` where no log stands at the name before
 /// the connection opens, or another log stands there after its first read, which a connection makes once the
-/// last handle's close has removed the log: the caller then waits for the exclusive lock, under which the log's
-/// maker syncs the directory before another opener can take a handle. A log is its device, its inode and its
-/// birth time where the file system keeps one. A `spool.db` other than the one at the start answers `Failed` at
-/// `CHECK` with code 0.
+/// last handle's close has removed the log. The caller then retries, and the dropped connection's `HOLD` leaves
+/// the log that its read made at `spool.db-wal`, where another shared-lock opener can join it before the retry.
+/// A log's identity is its device, its inode and, where the file system keeps one, its birth time.
+/// If `spool.db` differs from the file at the start, `joined` returns `Failed` at `CHECK` with code 0.
 fn joined(
     connect: &impl Fn(&Path) -> Result<Connection, OpenError>,
     path: &Path,
