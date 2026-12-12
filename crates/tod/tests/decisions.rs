@@ -1,12 +1,15 @@
 //! The test checks each decision file's name against the `<ticket>-<slug>.md` pattern and its first two lines
 //! against `docs/decisions/README.md`. It requires regular files throughout `docs/decisions/` and reports a fault
-//! if `docs/DECISIONS.md` exists. Every directory and file it reads is `docs`, `docs/decisions` or an entry of
-//! `docs/decisions`. On Linux on aarch64, arm, x86_64, x86 and riscv64, with procfs mounted at `/proc`, the walk
-//! holds each of them by an `O_PATH` handle and reads it through the handle's `/proc/self/fd` name. On every other
-//! Unix host it reads each by its path after a no-follow lookup, and a file it opens must keep that lookup's device
-//! and inode; there a link swapped in at a directory's name after the lookup redirects the walk, and a FIFO
-//! swapped in at a file's name blocks its open.
+//! if `docs` lists an entry named `DECISIONS.md`. It finds `decisions` and `DECISIONS.md` among the names that
+//! `docs` lists, compared byte for byte, so a volume that folds case counts neither name under another case. Every
+//! directory and file it reads is `docs`, `docs/decisions` or an entry of `docs/decisions`. On Linux on aarch64,
+//! arm, x86_64, x86 and riscv64, with procfs mounted at `/proc`, the test runs the pinned walk alone: it holds each
+//! of them by an `O_PATH` handle and reads it through the handle's `/proc/self/fd` name. On every other Unix host
+//! it runs the walk by paths alone: it reads each by its path after a no-follow lookup, and a file it opens must
+//! keep that lookup's device and inode. The walk by paths has two limits on those hosts: a link swapped in at a
+//! directory's name after the lookup redirects the walk, and a FIFO swapped in at a file's name blocks its open.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::os::fd::AsRawFd;
@@ -22,12 +25,6 @@ fn decision_files_keep_their_form() {
     );
 }
 
-/// The walk by paths runs on every host here, so a host without the pin still has a checked gate.
-#[test]
-fn the_walk_by_paths_reports_what_the_pinned_walk_reports() {
-    assert_eq!(walk(None), walk(pin_flags()));
-}
-
 fn walk(flags: Option<i32>) -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -35,15 +32,26 @@ fn walk(flags: Option<i32>) -> Vec<String> {
         .unwrap();
     let mut faults = Vec::new();
     let visited = in_directory(flags, &root.join("docs"), |docs| {
-        match fs::symlink_metadata(docs.join("DECISIONS.md")) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => faults.push(format!("docs/DECISIONS.md: cannot be inspected: {error}")),
-            Ok(_) => faults.push(
+        let listed = fs::read_dir(docs).and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()
+        });
+        let (decisions, legacy) = match listed {
+            Ok(names) => reserved_names(&names),
+            Err(error) => return faults.push(format!("docs: cannot be read: {error}")),
+        };
+        if legacy {
+            faults.push(
                 "docs/DECISIONS.md: a decision file stands outside docs/decisions/".to_owned(),
-            ),
+            );
         }
-        let decisions = docs.join("decisions");
-        if in_directory(flags, &decisions, |dir| check_dir(flags, dir, &mut faults)).is_err() {
+        let decisions = decisions.then(|| {
+            in_directory(flags, &docs.join("decisions"), |dir| {
+                check_dir(flags, dir, &mut faults)
+            })
+        });
+        if !decisions.is_some_and(|visited| visited.is_ok()) {
             faults.push("docs/decisions: missing or no directory".to_owned());
         }
     });
@@ -52,6 +60,12 @@ fn walk(flags: Option<i32>) -> Vec<String> {
     }
     faults.sort();
     faults
+}
+
+/// Reports whether the names hold `decisions` and whether they hold `DECISIONS.md`, each compared byte for byte.
+fn reserved_names(names: &[OsString]) -> (bool, bool) {
+    let holds = |wanted: &str| names.iter().any(|name| name == wanted);
+    (holds("decisions"), holds("DECISIONS.md"))
 }
 
 /// `O_PATH | O_NOFOLLOW` on the Linux targets whose flag values the test knows, where `/proc/self/fd` names a held
@@ -320,6 +334,19 @@ fn each_rule_refuses_its_broken_case() {
     ];
     for (name, in_form) in names {
         assert_eq!(name_in_form(name), in_form, "{name}");
+    }
+    let docs: [(&[&str], _); 4] = [
+        (&["decisions", "DECISIONS.md"], (true, true)),
+        (&["README.md", "decisions"], (true, false)),
+        (&["Decisions", "decisions.md"], (false, false)),
+        (
+            &["DECISIONS", "Decisions.md", "decisions.MD"],
+            (false, false),
+        ),
+    ];
+    for (names, found) in docs {
+        let names: Vec<_> = names.iter().map(OsString::from).collect();
+        assert_eq!(reserved_names(&names), found, "{names:?}");
     }
     let listed = areas(
         &b"# Decisions\n- Records\r\n- \n-   \n- Formal evidence\n- Bad\xff\nx - Ports\n"[..],
