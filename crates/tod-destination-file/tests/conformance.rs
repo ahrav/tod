@@ -60,9 +60,13 @@ fn unhex(text: &str) -> Vec<u8> {
     digits.collect()
 }
 
+/// The five field names of a line, in the order a line holds them.
+const FIELDS: [&str; 5] = ["key", "destination", "payload", "payload_hash", "receipt"];
+
 /// Each line of the file, parsed with `serde_json` and checked against the line's form: its five fields as
-/// text, in order, with the hex decoded. The tuple holds the key, the destination, the payload and the receipt.
-fn lines(path: &Path) -> Vec<(String, Vec<u8>, Vec<u8>, String)> {
+/// text in their order, the payload's hash and the line's ordinal. The tuple holds the key, the decoded
+/// destination and the decoded payload.
+fn lines(path: &Path) -> Vec<(String, Vec<u8>, Vec<u8>)> {
     let text = fs::read_to_string(path).expect("read the destination file");
     assert!(
         text.is_empty() || text.ends_with('\n'),
@@ -81,10 +85,16 @@ fn lines(path: &Path) -> Vec<(String, Vec<u8>, Vec<u8>, String)> {
                 .unwrap_or_else(|| panic!("{name} is text"))
                 .to_owned()
         };
-        let names: Vec<&str> = object.keys().map(String::as_str).collect();
-        let mut sorted = ["destination", "key", "payload", "payload_hash", "receipt"];
-        sorted.sort_unstable();
-        assert_eq!(names, sorted, "the five fields");
+        let mut names: Vec<&str> = object.keys().map(String::as_str).collect();
+        let mut want = FIELDS;
+        names.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(names, want, "the five fields");
+        let at = FIELDS.map(|name| line.find(&format!(r#""{name}":"#)));
+        assert!(
+            at.is_sorted() && at[0] == Some(1),
+            "the fields in their order: {line}"
+        );
         let key = field("key");
         assert_eq!(unhex(&key).len(), 32, "the key is 64 hex digits");
         let payload = unhex(&field("payload"));
@@ -93,7 +103,7 @@ fn lines(path: &Path) -> Vec<(String, Vec<u8>, Vec<u8>, String)> {
         assert_eq!(hash, want.as_bytes(), "the payload hash names the payload");
         let receipt = field("receipt");
         assert_eq!(receipt, format!("line-{}", n + 1), "the line's ordinal");
-        (key, unhex(&field("destination")), payload, receipt)
+        (key, unhex(&field("destination")), payload)
     });
     let lines: Vec<_> = parsed.collect();
     let mut keys: Vec<&String> = lines.iter().map(|line| &line.0).collect();
@@ -112,7 +122,10 @@ fn held(path: &Path, id: OperationId) -> Vec<Vec<u8>> {
 
 mod conformance {
     mod destination {
-        use std::fs;
+        use std::fs::{self, OpenOptions};
+        use std::io::Write;
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
 
         use tod_core::ports::destination::{Destination, conformance, conformance_shared};
         use tod_core::records::{
@@ -188,6 +201,18 @@ mod conformance {
                 fs::read_to_string(&scratch.file).expect("read the file"),
                 pinned
             );
+            let [(key, destination, payload)] = &lines(&scratch.file)[..] else {
+                panic!("one line");
+            };
+            assert_eq!(
+                *key,
+                crate::hex(operation.id.as_bytes()),
+                "the key is the operation id"
+            );
+            assert_eq!(
+                (&destination[..], &payload[..]),
+                (&b"file"[..], &b"pin"[..])
+            );
             scratch.finish();
         }
 
@@ -198,6 +223,14 @@ mod conformance {
             let error =
                 FileDestination::open(&absent).expect_err("an absent path opens no destination");
             assert!(error.to_string().contains("could not be opened"), "{error}");
+            let cause = std::error::Error::source(&error)
+                .and_then(|cause| cause.downcast_ref::<std::io::Error>());
+            let kind = cause.map(std::io::Error::kind);
+            assert_eq!(
+                kind,
+                Some(std::io::ErrorKind::NotFound),
+                "the cause is the absent path"
+            );
             assert!(fs::symlink_metadata(&absent).is_err(), "open makes no file");
             scratch.finish();
         }
@@ -254,6 +287,96 @@ mod conformance {
                 [PAYLOADS[0]],
                 "the first line stands"
             );
+            scratch.finish();
+        }
+
+        /// Runs `call` on a thread of its own and returns the channel its answer arrives on.
+        fn on_thread<T: Send + 'static>(
+            call: impl FnOnce() -> T + Send + 'static,
+        ) -> mpsc::Receiver<T> {
+            let (answer, answered) = mpsc::channel();
+            std::thread::spawn(move || answer.send(call()));
+            answered
+        }
+
+        /// A third open of the file takes its lock as another process would: under a shared lock a `lookup`
+        /// answers and a `deliver` waits, and under an exclusive one a `deliver` waits and then reads the line
+        /// appended under that lock, so it keeps that line and appends none of its own.
+        #[test]
+        fn the_file_lock_orders_the_check_and_the_append() {
+            let scratch = Scratch::new("lock");
+            let destination = Arc::new(open(&scratch));
+            let other = OpenOptions::new()
+                .append(true)
+                .open(&scratch.file)
+                .expect("a third open of the file");
+            let (first, second) = (
+                operation("shared", PAYLOADS[0]),
+                operation("exclusive", PAYLOADS[0]),
+            );
+            let call = |record: &Operation, deliver: bool| {
+                let (destination, record) = (destination.clone(), record.clone());
+                on_thread(move || {
+                    if deliver {
+                        destination.deliver(&record, PAYLOADS[0]).map(Some)
+                    } else {
+                        destination.lookup(&record)
+                    }
+                })
+            };
+            let (wait, answer) = (Duration::from_millis(300), Duration::from_secs(30));
+            let waiting = Err(mpsc::RecvTimeoutError::Timeout);
+
+            other.lock_shared().expect("a shared lock");
+            let looked = call(&first, false).recv_timeout(answer);
+            assert_eq!(looked, Ok(Ok(None)), "a lookup shares the lock");
+            let delivered = call(&first, true);
+            assert_eq!(
+                delivered.recv_timeout(wait),
+                waiting,
+                "a deliver waits for a shared holder"
+            );
+            other.unlock().expect("the release");
+            let line_1 = Receipt::new("line-1").expect("a receipt");
+            assert_eq!(delivered.recv_timeout(answer), Ok(Ok(Some(line_1))));
+
+            other.lock().expect("an exclusive lock");
+            let delivered = call(&second, true);
+            assert_eq!(
+                delivered.recv_timeout(wait),
+                waiting,
+                "a deliver waits for an exclusive holder"
+            );
+            let looked = call(&second, false);
+            assert_eq!(
+                looked.recv_timeout(wait),
+                waiting,
+                "a lookup waits for an exclusive holder"
+            );
+            let line = format!(
+                r#"{{"key":"{}","destination":"{}","payload":"{}","payload_hash":"{}","receipt":"line-2"}}"#,
+                crate::hex(second.id.as_bytes()),
+                crate::hex(b"file"),
+                crate::hex(PAYLOADS[0]),
+                crate::hex(second.payload_hash.as_bytes()),
+            );
+            (&other)
+                .write_all(format!("{line}\n").as_bytes())
+                .expect("the line by hand");
+            other.unlock().expect("the release");
+            let line_2 = Receipt::new("line-2").expect("a receipt");
+            assert_eq!(
+                delivered.recv_timeout(answer),
+                Ok(Ok(Some(line_2.clone()))),
+                "the line appended under the lock"
+            );
+            assert_eq!(looked.recv_timeout(answer), Ok(Ok(Some(line_2))));
+            assert_eq!(
+                held(&scratch.file, second.id),
+                [PAYLOADS[0]],
+                "one line under the key"
+            );
+            assert_eq!(lines(&scratch.file).len(), 2, "two lines in all");
             scratch.finish();
         }
     }

@@ -30,9 +30,14 @@ use tod_core::records::{Operation, Receipt};
 /// under a held key returns the first line's receipt and appends nothing, whatever bytes it carries. The
 /// handle keeps no key of its own. A `deliver` that appends syncs the file's data before its receipt returns.
 ///
+/// The receipt of a line is `line-<n>`, its ordinal. A call that finds its key's line syncs the file before the
+/// receipt returns, so every receipt names a line on stable storage.
+///
 /// A failure before any byte is appended is `Unavailable`, and a failure of the append or of its sync is
-/// `OutcomeUnknown`; the adapter never answers `Refused`. A failed `lookup` is `Unavailable`. A file whose last
-/// byte is no line end, or that holds a line of another form, is outside this contract.
+/// `OutcomeUnknown`; once a line is appended and synced, its receipt returns whatever the lock's release
+/// answers. The adapter never answers `Refused`. A failed `lookup` is `Unavailable`. A file whose last byte is
+/// no line end, or that holds a line of another form, is outside this contract: a `deliver` that finds a
+/// partial last line and no line of its key answers `Unavailable` and appends nothing.
 #[derive(Debug)]
 pub struct FileDestination {
     file: Mutex<File>,
@@ -97,67 +102,71 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The receipt of the first line whose key is `operation`'s id, and the count of lines the file holds.
-fn find(mut file: &File, operation: &Operation) -> Result<(Option<Receipt>, usize), PortError> {
+/// The text every line of `operation`'s key opens with.
+fn key_prefix(operation: &Operation) -> String {
+    format!(r#"{{"key":"{}","#, hex(operation.id.as_bytes()))
+}
+
+/// The receipt of the line with ordinal `n`, counted from 1.
+fn receipt(n: usize) -> Receipt {
+    Receipt::new(&format!("line-{n}")).expect("line-<n> stays within the receipt bound")
+}
+
+/// What a read of the whole file found for one key.
+struct Found {
+    /// The receipt of the first line under the key.
+    held: Option<Receipt>,
+    /// The count of line ends.
+    lines: usize,
+    /// The file is empty or its last byte is a line end.
+    whole: bool,
+}
+
+/// Reads the whole file. A line found under `operation`'s key is synced before its receipt returns, so a
+/// receipt names a line on stable storage also where the call that appended it failed its own sync.
+fn find(mut file: &File, operation: &Operation) -> Result<Found, PortError> {
     let mut text = Vec::new();
     file.seek(SeekFrom::Start(0))
         .and_then(|_| file.read_to_end(&mut text))
         .map_err(|error| failed(PortErrorKind::Unavailable, "read", &error))?;
-    let count = text.iter().filter(|&&byte| byte == b'\n').count();
-    let key = format!(r#"{{"key":"{}","#, hex(operation.id.as_bytes()));
+    let key = key_prefix(operation);
     let mut lines = text.split(|&byte| byte == b'\n');
-    let Some(line) = lines.find(|line| line.starts_with(key.as_bytes())) else {
-        return Ok((None, count));
-    };
-    let field = br#","receipt":""#;
-    let start = line
-        .windows(field.len())
-        .rposition(|window| window == field);
-    let receipt = start
-        .and_then(|start| line.get(start + field.len()..)?.strip_suffix(br#""}"#))
-        .and_then(|receipt| Receipt::new(std::str::from_utf8(receipt).ok()?).ok());
-    let detail = "the line held under the key carries no receipt";
-    let receipt = receipt.ok_or_else(|| PortError::new(PortErrorKind::Unavailable, detail))?;
-    Ok((Some(receipt), count))
-}
-
-/// Runs `call` under the file's lock, exclusive or shared, and returns its answer with the result of the
-/// lock's release.
-fn locked<T>(
-    file: &File,
-    exclusive: bool,
-    call: impl FnOnce(&File) -> T,
-) -> Result<(T, io::Result<()>), PortError> {
-    let taken = if exclusive {
-        file.lock()
-    } else {
-        file.lock_shared()
-    };
-    taken.map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-    let answer = call(file);
-    Ok((answer, file.unlock()))
+    let held = lines.position(|line| line.starts_with(key.as_bytes()));
+    if held.is_some() {
+        file.sync_data()
+            .map_err(|error| failed(PortErrorKind::Unavailable, "sync", &error))?;
+    }
+    Ok(Found {
+        held: held.map(|n| receipt(n + 1)),
+        lines: text.iter().filter(|&&byte| byte == b'\n').count(),
+        whole: text.last().is_none_or(|&byte| byte == b'\n'),
+    })
 }
 
 /// The receipt of the write held under `operation`'s id, with `false`, or the receipt of the line this call
-/// appends and syncs, with `true`.
+/// appends and syncs, with `true`. A file whose last line is partial takes no further line.
 fn append_once(
     mut file: &File,
     operation: &Operation,
     payload: &[u8],
 ) -> Result<(Receipt, bool), PortError> {
-    let (held, count) = find(file, operation)?;
-    if let Some(receipt) = held {
+    let found = find(file, operation)?;
+    if let Some(receipt) = found.held {
         return Ok((receipt, false));
     }
-    let receipt = format!("line-{}", count + 1);
+    if !found.whole {
+        let detail = "the destination file ends in a partial line";
+        return Err(PortError::new(PortErrorKind::Unavailable, detail));
+    }
+    let receipt = receipt(found.lines + 1);
     let line = format!(
-        r#"{{"key":"{}","destination":"{}","payload":"{}","payload_hash":"{}","receipt":"{receipt}"}}"#,
-        hex(operation.id.as_bytes()),
+        r#"{}"destination":"{}","payload":"{}","payload_hash":"{}","receipt":"{}"}}"#,
+        key_prefix(operation),
         hex(operation.destination.as_str().as_bytes()),
         hex(payload),
         hex(operation.payload_hash.as_bytes()),
+        receipt.as_str(),
     );
-    let receipt = Receipt::new(&receipt).expect("line-<n> stays within the receipt bound");
     file.write_all(format!("{line}\n").as_bytes())
         .and_then(|()| file.sync_data())
         .map_err(|error| failed(PortErrorKind::OutcomeUnknown, "append", &error))?;
@@ -167,22 +176,25 @@ fn append_once(
 impl Destination for FileDestination {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
         let file = self.handle();
-        let (answer, unlocked) = locked(&file, true, |file| append_once(file, operation, payload))?;
-        let (receipt, appended) = answer?;
-        let kind = if appended {
-            PortErrorKind::OutcomeUnknown
-        } else {
-            PortErrorKind::Unavailable
-        };
-        unlocked.map_err(|error| failed(kind, "unlock", &error))?;
-        Ok(receipt)
+        file.lock()
+            .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
+        let delivered = append_once(&file, operation, payload);
+        let released = file.unlock();
+        // A line this call appended and synced stands whatever the release answers.
+        match (delivered?, released) {
+            ((receipt, true), _) | ((receipt, false), Ok(())) => Ok(receipt),
+            ((_, false), Err(error)) => Err(failed(PortErrorKind::Unavailable, "unlock", &error)),
+        }
     }
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
         let file = self.handle();
-        let (answer, unlocked) = locked(&file, false, |file| find(file, operation))?;
-        let (held, _) = answer?;
-        unlocked.map_err(|error| failed(PortErrorKind::Unavailable, "unlock", &error))?;
+        file.lock_shared()
+            .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
+        let found = find(&file, operation);
+        let released = file.unlock();
+        let held = found?.held;
+        released.map_err(|error| failed(PortErrorKind::Unavailable, "unlock", &error))?;
         Ok(held)
     }
 }

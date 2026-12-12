@@ -16,20 +16,28 @@ line by hand and links no JSON crate.
 `deliver` takes the handle's mutex and, inside it, the file's exclusive lock. Under the lock it reads the whole
 file and matches on `key` alone: a held key returns the first line's receipt and appends nothing, whatever task
 or bytes the call carries. An absent key appends its line and syncs the file's data before the receipt
-returns. `lookup` takes the mutex and then the shared lock. The handle keeps no key of its own, so a line that
+returns. A line's receipt is its ordinal, so a found line's receipt comes from its place in the file. A call
+that finds its key's line syncs the file before the receipt returns, so a receipt never names a line that a
+failed sync of another call left off stable storage. `lookup` takes the mutex and then the shared lock. The handle keeps no key of its own, so a line that
 another handle or another process appended is found. The mutex comes first because the file lock gives no
 exclusion among the users of one open file, and the standard library leaves a second lock on a file that already
 holds one unspecified.
 
-A failure before any byte is appended (the lock, the read, a held line that carries no receipt, the release
-after a found line) is `Unavailable`; a failure of the append, of its sync, or of the release after an append is
-`OutcomeUnknown`. The adapter never answers `Refused`, and a failed `lookup` is `Unavailable`. A file whose last
-byte is no line end, or that holds a line of another form, is outside the contract: a torn-tail repair and the
-refusal of a foreign line wait for the first process kill at a destination.
+A failure before any byte is appended (the lock, the read, the sync of a found line, the release after a found
+line) is `Unavailable`; a failure of the append or of its sync is `OutcomeUnknown`. Once a line is appended and
+synced, its receipt returns whatever the lock's release answers. The adapter never answers `Refused`, and a
+failed `lookup` is `Unavailable`. A file whose last byte is no line end, or that holds a line of another form,
+is outside the contract. A `deliver` that finds a partial last line and no line of its key answers
+`Unavailable` and appends nothing, so an append that failed part way leaves no second line for any key; a
+torn-tail repair and the refusal of a foreign line wait for the first process kill at a destination.
 
 The crate's own cases stand under `conformance::destination::`. They run `conformance` and `conformance_shared`
 over two handles from two `open` calls, on a fresh file and again after both are dropped and the file is opened
 anew, with an `observe` that parses each line with `serde_json`, checks its five fields, its ordinal and its
 payload hash, and decodes its hex. Further cases pin the bytes of one line, show `open` failing on an absent path
-with no file made, and show that the lines of a file stand across `open` and that a held key appends nothing.
+with no file made, and show that the lines of a file stand across `open` and that a held key appends nothing. One
+case holds the lock through a third open of the file, as another process would: under a shared lock a `lookup`
+answers and a `deliver` waits, and under an exclusive lock a `deliver` waits, then finds the line appended by
+hand under that lock and appends none of its own. That case fails an adapter with no file lock on every run,
+where the racing rounds of `conformance_shared` fail it by chance.
 Each case makes its file in a new directory under the target's temporary directory and removes both by name.

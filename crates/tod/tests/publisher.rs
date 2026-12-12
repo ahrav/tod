@@ -5,6 +5,7 @@
 //! The wrapper below implements the destination port under the package's `tests/`; the package's `src/`
 //! implements no port.
 
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -12,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::destination::Destination;
+use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
     Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
@@ -29,6 +31,10 @@ use tod_kernel::{Kernel, KernelError};
 /// The store clock's reading when the fixture is made.
 const START: u64 = 1_000_000;
 
+/// The fixture's own ids take the draws up to this one, the scope 1 and the placeholder task 2; each worker id
+/// takes the next draw.
+const FIXTURE_DRAWS: u128 = 2;
+
 /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset; any other text fails the case.
 fn tod_seed() -> u64 {
     let Some(text) = std::env::var_os("TOD_SEED") else {
@@ -40,20 +46,12 @@ fn tod_seed() -> u64 {
     seed.unwrap_or_else(|| panic!("TOD_SEED={text:?} is not a decimal unsigned 64-bit value"))
 }
 
-/// One SplitMix64 step over `state`, which the case seeds with the seed and its own label folded in by FNV-1a.
-fn draw(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut mixed = *state;
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    mixed ^ (mixed >> 31)
-}
-
-fn stream(seed: u64, label: &str) -> u64 {
+/// The case's stream of choices: SplitMix64 over the seed with the case's label folded in by FNV-1a.
+fn stream(seed: u64, label: &str) -> InMemoryEntropy {
     let folded = label.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
-    seed ^ folded
+    InMemoryEntropy::new(seed ^ folded)
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -216,7 +214,7 @@ impl Handle {
     fn fired(&self) {
         assert!(
             locked(&self.destination.fault).is_none(),
-            "the armed fault of {} ran",
+            "{} took its armed fault",
             self.label
         );
     }
@@ -237,7 +235,8 @@ struct World {
     task: TaskId,
     kind: EffectKind,
     log: Log,
-    draws: Mutex<u128>,
+    /// The last draw a worker id took.
+    draws: Cell<u128>,
 }
 
 impl World {
@@ -261,10 +260,11 @@ impl World {
             ports,
             target: Target::new(seed),
             scope,
+            // A placeholder until `bind` below makes the task.
             task: TaskId::mint(at, 2).expect("a time inside the id range"),
             kind: EffectKind::new("comment").expect("a valid label"),
             log: Arc::default(),
-            draws: Mutex::new(3),
+            draws: Cell::new(FIXTURE_DRAWS),
         };
         world.put(Record::Scope(Scope::new(
             scope,
@@ -321,11 +321,8 @@ impl World {
         let mut ports = self.ports.worker().ports();
         ports.record_store = store.clone();
         ports.destination = destination.clone();
-        let draw = {
-            let mut draws = locked(&self.draws);
-            *draws += 1;
-            *draws
-        };
+        let draw = self.draws.get() + 1;
+        self.draws.set(draw);
         let worker = WorkerId::mint(Timestamp::from_millis(START), draw)
             .expect("a time inside the id range");
         Handle {
@@ -606,13 +603,14 @@ fn unknown_outcomes(world: &World, prior: &Lease) -> OperationId {
 }
 
 mod publisher {
-    use super::{Cut, World, draw, hex, kill_cut, stream, tod_seed, unknown_outcomes};
+    use tod_core::ports::entropy::Entropy;
+
+    use super::{Cut, World, hex, kill_cut, stream, tod_seed, unknown_outcomes};
 
     #[test]
     fn uncertain_write() {
         let seed = tod_seed();
-        let mut state = stream(seed, "publisher::uncertain_write");
-        let order = if draw(&mut state) >> 63 == 1 {
+        let order = if stream(seed, "publisher::uncertain_write").next_u128() >> 127 == 1 {
             [Cut::Reconcile, Cut::Dispatch]
         } else {
             [Cut::Dispatch, Cut::Reconcile]
