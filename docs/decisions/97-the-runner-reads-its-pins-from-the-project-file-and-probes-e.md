@@ -20,11 +20,13 @@ version line as `<tool> absent`, else the first tool off its pin with the line i
 version; a cause not named says nothing on the other tool. On the aarch64 worker the probe's first two lines are
 `Kani Rust Verifier 0.68.0 (cargo plugin)` and `CBMC 6.11.0`.
 
-The lane's run is read the same way after its verdict: the pinned Kani prints the probe's two lines first in
+The lane's run is read the same way after its verdict: by the pinned tool's source, Kani prints the probe's two lines first in
 the standard output of every `cargo kani` run without `--quiet` (measured on the aarch64 worker for each bare
 command), and a `pass` or `FAIL` stands only where that output passes the probe's rules too; else the lane's
 line names the run's cause, `UNRUN <tool> absent` or `UNRUN <tool> <the line>, pinned <version>`, and status
-2. This clause is stricter than issue 97's rules, toward `UNRUN` alone, from round 1's C42 of the review, and
+2. On the aarch64 worker, where `cargo-kani` is a wrapper that runs the tool in a container, the two lines
+stand first in every call's output, the probe's and each lane's run alike. A host with the tool installed
+natively was not measured; on such a host a run that prints no version line reads `UNRUN <tool> absent`. This clause is stricter than issue 97's rules, toward `UNRUN` alone, from round 1's C42 of the review, and
 it is with the decision panel as the fourth round of `ask:c9-runner-stricter-rules`. Both lines of the run
 are Kani's own report: its `CBMC` line names the solver that Kani runs, and the solver's own banner later in
 the run (`CBMC version 6.11.0 (cbmc-6.11.0) 64-bit arm64 linux` on the worker) stands outside what rules 3
