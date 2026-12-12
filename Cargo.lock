@@ -274,7 +274,9 @@ dependencies = [
 name = "tod"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tod-core",
+ "tod-destination-file",
  "tod-kernel",
 ]
 

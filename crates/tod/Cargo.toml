@@ -9,6 +9,14 @@ description = "Tod's binary, which wires adapters to ports once they exist, and 
 [package.metadata.tod]
 layer = "bin"
 
+[features]
+default = ["destination-file"]
+# The file destination, which the wired test `publisher::uncertain_write` runs the kernel over.
+destination-file = ["dep:tod-destination-file"]
+
+[dependencies]
+tod-destination-file = { path = "../tod-destination-file", optional = true }
+
 [[bench]]
 name = "burst_intake"
 harness = false
@@ -33,6 +41,16 @@ harness = false
 name = "cost_per_accepted_report"
 harness = false
 
+[[test]]
+name = "publisher"
+required-features = ["destination-file"]
+
 [dev-dependencies]
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 tod-core = { path = "../tod-core" }
 tod-kernel = { path = "../tod-kernel" }
+
+[lints.cargo]
+# The optional `tod-destination-file` is named only by the wired test under `tests/`, which the feature
+# `destination-file` builds; no target of `src/` names it.
+unused_dependencies = "allow"
