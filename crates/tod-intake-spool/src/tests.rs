@@ -2379,16 +2379,30 @@ fn open_refuses_a_main_file_whose_page_count_wraps_and_keeps_its_log() {
     case.remove();
 }
 
+/// The cases start `mkfifo` by the first listed absolute path that resolves to a regular file.
+const MKFIFO: [&str; 2] = ["/usr/bin/mkfifo", "/bin/mkfifo"];
+
+/// `mkfifo` makes a FIFO at `path` through the first path in `MKFIFO` that resolves to a regular file, and
+/// panics where none does or the program fails.
+fn mkfifo(path: &Path) {
+    let program = MKFIFO
+        .into_iter()
+        .map(Path::new)
+        .find(|program| program.is_file())
+        .expect("mkfifo stands at a fixed system path");
+    let made = std::process::Command::new(program)
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo makes the FIFO");
+}
+
 #[test]
 fn create_under_a_fifo_parent_fails_without_blocking() {
     let mut case = case("fifo-parent");
     let named = case.path().join("fifo");
     let fifo = case.file(named);
-    let made = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .expect("run mkfifo");
-    assert!(made.success(), "mkfifo makes the parent");
+    mkfifo(&fifo);
     let dir = fifo.join("spool");
     let (send, answers) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -3356,11 +3370,7 @@ fn open_refuses_a_log_that_is_no_regular_file_at_once() {
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
     assert!(super::absent(&log), "the close removed the log");
     let fifo = case.file(case.path().join("fifo"));
-    let made = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .expect("run mkfifo");
-    assert!(made.success(), "mkfifo makes the FIFO");
+    mkfifo(&fifo);
     let memory = PathBuf::from("/proc/self/./././././././././././mem");
     for (what, target) in [("a FIFO", &fifo), ("the process's memory", &memory)] {
         std::os::unix::fs::symlink(target, &log).expect("link the log's name");

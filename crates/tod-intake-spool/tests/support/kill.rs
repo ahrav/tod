@@ -22,6 +22,7 @@ const DIR: &str = "TOD_KILL_DIR";
 const PARENT: &str = "TOD_KILL_PARENT";
 /// Every protocol line opens with this token, since the test harness prints other text on the same pipe.
 const TOKEN: &str = "@tod-kill ";
+const SH: [&str; 2] = ["/bin/sh", "/usr/bin/sh"];
 /// Each wait of the parent ends by this deadline, for every seed.
 pub const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -165,10 +166,16 @@ impl Child {
         Self::start(command, role, seed, dir)
     }
 
-    /// `spawn_under_umask` runs the child as `spawn` does, through `sh`, which sets the umask `mask` first.
+    /// `spawn_under_umask` runs the child as `spawn` does, through the first path in `SH` that resolves to a
+    /// regular file, which sets the umask `mask` first.
     pub fn spawn_under_umask(test: &str, role: &str, seed: u64, dir: &Path, mask: u32) -> Self {
         let exe = std::env::current_exe().expect("the test binary's path");
-        let mut command = Command::new("sh");
+        let shell = SH
+            .into_iter()
+            .map(Path::new)
+            .find(|shell| shell.is_file())
+            .expect("a shell stands at a fixed system path");
+        let mut command = Command::new(shell);
         command
             .arg("-c")
             // `exec` keeps the shell's process id, so the child's parent stays this process.
