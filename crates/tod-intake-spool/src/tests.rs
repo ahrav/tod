@@ -2692,3 +2692,140 @@ fn an_acked_counter_over_a_surviving_delivery_is_damage_in_every_call() {
     );
     case.remove();
 }
+
+/// A spool laid with 512-byte pages and one delivery of `producer` at B + 1, its handle left open.
+fn small_pages(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
+    let dir = unlaid(case);
+    let connection = connect(&dir.join(FILE_NAME)).expect("connect");
+    connection
+        .execute_batch("PRAGMA page_size = 512")
+        .expect("set 512-byte pages");
+    let base = i64::try_from(BASE).expect("fits");
+    let handle = IntakeSpool::lay(connection, &dir, base, super::sync_dir, None).expect("lay");
+    (dir, handle)
+}
+
+/// The names in `dir` with their lengths, read without reading a file.
+fn entries(dir: &Path) -> Vec<(std::ffi::OsString, u64)> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .expect("list the directory")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            let length = entry.metadata().expect("metadata").len();
+            (entry.file_name(), length)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn set_len(path: &Path, length: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_len(length))
+        .expect("set the file's length");
+}
+
+#[test]
+fn open_refuses_a_main_file_whose_page_count_wraps_beside_an_absent_or_empty_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut case = case("page-wrap-cold");
+    let (dir, handle) = small_pages(&mut case);
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    drop(handle);
+    let path = dir.join(FILE_NAME);
+    let log = super::sidecar(&path, "-wal");
+    assert!(super::absent(&log), "the close removed the log");
+    let length = std::fs::metadata(&path).expect("metadata").len();
+    set_len(&path, (1 << 32) * 512 + length);
+    for log_state in ["absent", "empty"] {
+        if log_state == "empty" {
+            std::fs::write(&log, []).expect("make an empty log");
+            std::fs::set_permissions(&log, PermissionsExt::from_mode(0o600)).expect("set 0600");
+        }
+        let before = entries(&dir);
+        let refused = IntakeSpool::open(&dir).map(drop);
+        assert_eq!(
+            refused,
+            Err(OpenError::Failed {
+                step: super::CHECK,
+                code: 0
+            }),
+            "a page count past the engine's range is refused beside an {log_state} log"
+        );
+        assert_eq!(
+            entries(&dir),
+            before,
+            "the refusal keeps every name and length"
+        );
+    }
+    set_len(&path, length);
+    let handle = IntakeSpool::open(&dir).expect("the narrowed file opens");
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(batch.arrivals(), [arrival("a")], "the delivery stands");
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn open_refuses_a_log_whose_frame_count_wraps_and_keeps_it() {
+    let mut case = case("frame-wrap");
+    let (dir, handle) = small_pages(&mut case);
+    {
+        let kept = handle.lock();
+        let connection = kept.as_ref().expect("a live connection");
+        connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("fold the layout into the main file");
+        connection
+            .set_db_config(super::HOLD, true)
+            .expect("keep the log at close");
+    }
+    let name = source("producer");
+    handle
+        .append(&name, &arrival("a"))
+        .expect("append into the log");
+    drop(handle);
+    let path = dir.join(FILE_NAME);
+    let log = super::sidecar(&path, "-wal");
+    let frames = std::fs::read(&log).expect("read the log");
+    assert!(frames.len() > 32, "the log holds the delivery's frames");
+    set_len(&log, 32 + (1 << 32) * (512 + 24));
+    let prefix = || {
+        let mut bytes = vec![0; frames.len()];
+        std::io::Read::read_exact(&mut std::fs::File::open(&log).expect("open"), &mut bytes)
+            .expect("read the log's prefix");
+        bytes
+    };
+    let index = || std::fs::read(super::sidecar(&path, "-shm")).ok();
+    let before = (entries(&dir), index());
+    let refused = IntakeSpool::open(&dir).map(drop);
+    assert_eq!(
+        refused,
+        Err(OpenError::Failed {
+            step: super::CHECK,
+            code: 0
+        }),
+        "a frame count past the engine's 32-bit range is refused"
+    );
+    assert_eq!(
+        (entries(&dir), index()),
+        before,
+        "the refusal keeps every name, length and index byte"
+    );
+    assert_eq!(prefix(), frames, "the refusal keeps the log's frames");
+    set_len(&log, u64::try_from(frames.len()).expect("fits"));
+    let handle = IntakeSpool::open(&dir).expect("the narrowed log opens");
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("a")],
+        "the log's delivery is read"
+    );
+    drop(handle);
+    case.remove();
+}

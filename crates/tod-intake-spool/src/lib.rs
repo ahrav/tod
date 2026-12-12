@@ -731,7 +731,8 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
     use std::os::unix::ffi::OsStrExt;
 
     let wal = optional_metadata(&sidecar(path, "-wal"))?;
-    let connection = if wal.is_some_and(|wal| wal.len() != 0) {
+    let log = wal.map_or(0, |wal| wal.len());
+    let connection = if log != 0 {
         // The exclusive locking mode, set before the first read, makes the pager take the file's exclusive lock
         // through the process's shared lock records and rebuild the log's index in heap memory.
         let flags = CONNECTION_FLAGS | OpenFlags::SQLITE_OPEN_READ_WRITE;
@@ -739,19 +740,7 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
         connection
             .busy_timeout(Duration::ZERO)
             .map_err(OpenError::engine("set the busy timeout"))?;
-        // The engine read the page size from the header at open; a page count past its 32-bit range would make
-        // the first read take the file for empty and delete the log.
-        let page: i64 = connection
-            .query_row("PRAGMA page_size", [], |row| row.get(0))
-            .map_err(OpenError::engine(CHECK))?;
-        let length = entry(path, fs::Metadata::is_file)?.len();
-        let page = u64::try_from(page).unwrap_or(0);
-        if page == 0 || length.div_ceil(page) > 0xFFFF_FFFE {
-            return Err(OpenError::Failed {
-                step: CHECK,
-                code: 0,
-            });
-        }
+        fits(&connection, path, log)?;
         if connection
             .is_readonly(rusqlite::MAIN_DB)
             .map_err(OpenError::engine(CHECK))?
@@ -780,9 +769,40 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
         uri.push_str("?immutable=1");
         let flags =
             CONNECTION_FLAGS | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
-        configure(Connection::open_with_flags(uri, flags))?
+        let connection = configure(Connection::open_with_flags(uri, flags))?;
+        fits(&connection, path, log)?;
+        connection
     };
     check(&connection)
+}
+
+/// `fits` enforces the size limits before `check` runs. It returns `Failed` at `CHECK` with code 0 when the
+/// main file exceeds `0xFFFF_FFFE` pages of `PRAGMA page_size` bytes, or when the complete frames after the
+/// log's 32-byte header, at `max(header page size, 512) + 24` bytes each, exceed `u32::MAX`.
+fn fits(connection: &Connection, path: &Path, log: u64) -> Result<(), OpenError> {
+    let page: i64 = connection
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .map_err(OpenError::engine(CHECK))?;
+    let length = entry(path, fs::Metadata::is_file)?.len();
+    let mut header = [0; 12];
+    if log > 32 {
+        File::open(sidecar(path, "-wal"))
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
+            .map_err(OpenError::io(CHECK))?;
+    }
+    let frame =
+        u64::from(u32::from_be_bytes([header[8], header[9], header[10], header[11]]).max(512)) + 24;
+    let page = u64::try_from(page).unwrap_or(0);
+    if page == 0
+        || length.div_ceil(page) > 0xFFFF_FFFE
+        || log.saturating_sub(32) / frame > u64::from(u32::MAX)
+    {
+        return Err(OpenError::Failed {
+            step: CHECK,
+            code: 0,
+        });
+    }
+    Ok(())
 }
 
 fn sync_dir(dir: &Path, step: &'static str) -> Result<(), OpenError> {
