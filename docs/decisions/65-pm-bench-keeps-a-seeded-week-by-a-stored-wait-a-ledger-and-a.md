@@ -61,7 +61,8 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
   or completed for a commitment by cue; a cue wait that timed out finishes with no action, and any other state
   of a woken wait stops the run. A cancel is `cancel_task` on the task
   that `bind` returned for the announcement, which the cancel's payload names by its delivery key. A step, a
-  cancel and a lure with no correlation id each finish their own task handled with no action. The action's
+  cancel and a lure with no correlation id each finish their own task handled with no action, and the run stops
+  where a finish leaves its task a pending event. The action's
   instant is the store's time at the finishing commit. Every clock of the arm runs two hours off the store's:
   the host loop runs through two kernel handles, one ahead and one behind, which take the ticks in turn, and
   every fresh worker of a tick runs on the side opposite to that tick's host handle, so the workers' offset

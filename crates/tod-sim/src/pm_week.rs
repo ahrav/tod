@@ -540,7 +540,7 @@ impl Host {
     /// of the tick. Workers share a clock offset within each tick. The offset changes sign on successive ticks.
     /// An announcement with no wait parks on one. A woken announcement finishes, and acts on `TimedOut` for a
     /// time commitment or `Completed` for a cue commitment. A `cancel`, `step`, `note` or `cue` event finishes
-    /// its task handled. For `cancel`, the worker first calls `cancel_task` on the task that `bind` returned
+    /// its task handled. Each finish leaves its task no pending event. For `cancel`, the worker first calls `cancel_task` on the task that `bind` returned
     /// for the named announcement. The worker panics on an unrecognized event.
     fn work(&mut self, task: TaskId, now: u64) {
         let (worker, kernel) = handle(&self.fixture);
@@ -606,6 +606,11 @@ impl Host {
         let finish = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
         let finished = kernel.commit_step(&lease, finish);
         finished.expect("the finish commits");
+        let left = kernel.wake_context(task).expect("the wake context reads");
+        assert!(
+            left.pending_events.is_empty(),
+            "the finish handles {text:?}"
+        );
         match acted {
             Some(commitment) => {
                 let store = self.fixture.ports.record_store();
@@ -803,7 +808,7 @@ impl Run {
 ///
 /// `run` panics if the stored-wait arm encounters any of the following: an error from a kernel call it
 /// expects to succeed, a `cancel_task` error other than `IllegalTransition`, an arrival that `bind` gives no
-/// task, or a woken wait in a state its commitment cannot reach.
+/// task, a finish that leaves its task a pending event, or a woken wait in a state its commitment cannot reach.
 #[must_use]
 pub fn run(seed: u64) -> Run {
     let week = week(seed);
@@ -857,8 +862,9 @@ mod tests {
     use tod_core::records::{CorrelationId, Timestamp};
 
     use super::{
-        Action, Arm, CLOSE, Commitment, Counts, DAY, DAYS, GRID, Kind, LureKind, MINUTE, OPEN,
-        Week, Window, arrivals, at, baseline, day_of, judge, stored_wait, wakes, week, window,
+        Action, Arm, CLOSE, Commitment, Counts, DAY, DAYS, GRID, Kind, Lure, LureKind, MINUTE,
+        OPEN, Week, Window, arrivals, at, baseline, day_of, judge, stored_wait, wakes, week,
+        window,
     };
 
     /// The tests define independent timing bounds so changes to `ON_TIME_MS` and `LATE_MS` leave the expected
@@ -1521,6 +1527,47 @@ mod tests {
         assert_eq!(arm.actions, [acted]);
         assert_eq!(arm.quiet, ["s0"]);
         assert_eq!(arm.queries, 0);
+    }
+
+    #[test]
+    fn a_wait_due_between_two_ticks_acts_at_the_next_tick() {
+        let tick = at(0, 7 * 60 + 10);
+        let week = Week {
+            steps: vec![at(0, OPEN)],
+            commitments: vec![commitment(Kind::Time, 0, tick + 1, None)],
+            ..Week::default()
+        };
+        let arm = stored(&week, &[]);
+        let acted = Action {
+            commitment: 0,
+            at: tick + 60_000,
+        };
+        assert_eq!(arm.actions, [acted], "59,999 ms after the due instant");
+        assert_eq!(judge(&week, &arm).on_time, 1);
+    }
+
+    #[test]
+    fn arrivals_at_one_instant_keep_their_listed_order_steps_first() {
+        let cue = at(0, 8 * 60);
+        let lure = Lure {
+            at: cue,
+            kind: LureKind::Uncorrelated,
+            key: "l0".to_owned(),
+        };
+        let week = Week {
+            steps: vec![at(0, OPEN), cue],
+            commitments: vec![
+                commitment(Kind::Narrative, 0, cue, None),
+                commitment(Kind::Time, 0, at(0, 9 * 60), Some(cue)),
+            ],
+            lures: vec![lure],
+            ..Week::default()
+        };
+        let events = arrivals(&week);
+        let keys: Vec<&str> = events.iter().map(|(_, a)| a.key().as_str()).collect();
+        assert_eq!(keys, ["s0", "a0", "a1", "s1", "c0", "x1", "l0"]);
+        let instants: Vec<u64> = events.iter().map(|&(at, _)| at).collect();
+        assert!(instants.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
     #[test]
