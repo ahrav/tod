@@ -1371,6 +1371,36 @@ mod acceptance {
             assert_eq!((left.status, left.task), (EventStatus::Pending, None));
         }
 
+        /// A park that names a new wait whose completion is stored takes that completion in its own commit. Beside
+        /// an open wait of the task, new in the step or stored ahead (`stored`), the park is refused while the
+        /// step leaves that completion unlisted: it writes nothing, the task stays `Running` and the completion
+        /// `Pending` and unbound. The same park that lists the completion commits, with the wait `Completed`, its
+        /// event `Handled` and bound, the other wait `Open` and the task `Waiting`.
+        fn park_beside_born_completed(n: u64, stored: bool) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let (born, open) = (fx.rig.correlation(), fx.rig.correlation());
+            let mut waits = vec![wait_on(born, DEADLINE)];
+            if stored {
+                let registered = fx.kernel().register_wait(&lease, wait_on(open, DEADLINE));
+                assert_eq!(registered, Ok(WaitState::Open));
+            } else {
+                waits.push(wait_on(open, DEADLINE));
+            }
+            let completion = fx.event("born", None, Some(born));
+            let park = |handled| Step::new(handled, waits.clone(), vec![], StepEnd::Park);
+            let unlisted = || fx.kernel().commit_step(&lease, park(vec![]));
+            fx.refused(KernelError::IllegalTransition, unlisted);
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+            let left = fx.rig.event(completion);
+            assert_eq!((left.status, left.task), (EventStatus::Pending, None));
+            let listed = fx.kernel().commit_step(&lease, park(vec![completion]));
+            assert_eq!(listed, Ok(()));
+            completed_by(&fx, completion, born, lease.task);
+            assert_eq!(fx.rig.wait(open).state, WaitState::Open);
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
+        }
+
         /// An unbound arrival of `label` whose event, with a task bound, has a body `past` bytes longer than
         /// `MAX_BODY_LEN`. Subjects fill all but about 200 bytes of the body, and the length of
         /// the delivery key sets the rest; the event is measured as intake builds it at the store's clock.
@@ -2345,6 +2375,9 @@ mod acceptance {
             refused_beside_no_settled_wait(&mut stream, n);
             completion_beside_planned_wait(n);
             born_completed(n);
+            for stored in [false, true] {
+                park_beside_born_completed(n, stored);
+            }
             bound_at_the_limit(n);
             for cancel in [false, true] {
                 finish_beside_other_tasks_wait(n, cancel);

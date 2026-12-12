@@ -74,8 +74,9 @@ impl Kernel {
     /// One fenced commit of the handled events, the step's waits and effect intents, and the task's next
     /// state, so an event is marked handled together with what continues it. After the fence and the task's
     /// state, the step judges its waits, its handled events, the continuation of a `Continue` mark, and then
-    /// the park's witness or the finish's wait check and stages, all before any payload is stored. A wait this
-    /// commit stores `Open` takes one further look for its completion after the commit.
+    /// the park's witness or the finish's wait check and stages, all before any payload is stored. A park whose
+    /// new wait is born `Completed` lists that completion as handled. A wait this commit stores `Open` takes one
+    /// further look for its completion after the commit.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         let planned = self.attempt(|| self.plan_step(lease, &step));
         let opened = self.size_under(lease, planned)?;
@@ -140,6 +141,9 @@ impl Kernel {
         let mut transaction = Transaction::new().fence(lease.task, lease.token);
         // The task and state of each wait the step names, and whether this commit puts it.
         let (mut named, mut opened) = (BTreeMap::new(), Vec::new());
+        // `unlisted` holds the correlation id of a new wait that starts `Completed` with a completion id missing
+        // from `step.handled`.
+        let mut unlisted = None;
         for request in &step.waits {
             if named.contains_key(&request.correlation_id) {
                 continue;
@@ -151,6 +155,9 @@ impl Kernel {
                 }
                 WaitPlan::New(wait, completion) => {
                     if let Some((completed, event_version)) = completion {
+                        if !step.handled.contains(&completed.id) {
+                            unlisted = Some(correlation);
+                        }
                         events.insert(completed.id, (completed, event_version));
                     }
                     named.insert(correlation, (wait.task, wait.state, true));
@@ -200,6 +207,17 @@ impl Kernel {
             && !own_wait
             && step.effects.is_empty()
         {
+            return Err(KernelError::IllegalTransition);
+        }
+        // If `step.handled` omits the completion id of a new wait that starts `Completed`, the kernel rechecks
+        // the wait key before rejecting the park. A stored wait triggers `Plan::Retry`; continued absence
+        // triggers `KernelError::IllegalTransition`.
+        if to == TaskState::Waiting
+            && let Some(correlation) = unlisted
+        {
+            if !self.unchanged(&[(Key::Wait(correlation), None)])? {
+                return Ok(Plan::Retry);
+            }
             return Err(KernelError::IllegalTransition);
         }
         let mut open_wait = !opened.is_empty();

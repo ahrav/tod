@@ -71,8 +71,8 @@ pub enum KernelError {
     NotDue,
     /// The record's state machine rejects the requested transition, a step or a new wait or intent names a task
     /// that is not `Running`, a finish meets an open wait of its task, a step marks a completion handled while
-    /// its wait is absent or `Open`, or a `Continue` step marks an event handled and names no wait of its task
-    /// and no effect.
+    /// its wait is absent or `Open`, a `Continue` step marks an event handled and names no wait of its task
+    /// and no effect, or a park names a new wait whose stored completion the step leaves unlisted.
     IllegalTransition,
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, a
     /// completion and its wait belong to different tasks, or a registration names another task's wait.
