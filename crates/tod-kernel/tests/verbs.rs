@@ -3946,6 +3946,44 @@ fn a_failed_indexed_read_ends_each_verb_with_unavailable() {
         assert_eq!(store.ran().read_faults, 1, "{name}: the failure answered");
         assert_eq!(call(&rig, &lease), Ok(()), "{name}: the read answers");
     }
+    // Settling the wait lets `StepEnd::Finish` pass the open-wait check and reach the fault on
+    // `IndexEntry::OperationTask(lease.task)`.
+    let (rig, store, lease, correlation) = fixture();
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    let settled = rig.kernel.settle_wait(correlation, Settlement::Timeout);
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    let operations = IndexEntry::OperationTask(lease.task);
+    store.fail_read_of(operations.clone(), PortErrorKind::Unavailable);
+    let finish = || {
+        let step = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+        rig.kernel.commit_step(&lease, step)
+    };
+    let waits_read = store.wait_limits().len();
+    assert_refused(
+        rig.observer(),
+        store.records(),
+        &rig.destination,
+        KernelError::Unavailable,
+        finish,
+    );
+    let fault = vec![(operations, PortErrorKind::Unavailable)];
+    assert_eq!(
+        store.faults_at(),
+        fault,
+        "the operation page took the fault"
+    );
+    assert_eq!(
+        store.wait_limits().len(),
+        waits_read + 1,
+        "the wait check read the task's open waits"
+    );
+    assert_eq!(store.ran().read_faults, 1, "one read failed");
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+    assert_eq!(finish(), Ok(()), "the retry's operation page answers");
+    assert_eq!(store.faults_at(), fault, "the retry took no fault");
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
     let (rig, store, lease, _) = fixture();
     let open = || {
         rig.observer()
