@@ -14,10 +14,11 @@ stay inside the host. `RunRequest`, `RunReply` and `RunRefusal`, in the new modu
 and form the frame's body in `postcard`; the wire form writes a variant as its number in declaration order, so
 a later variant is added at the end of its enum. A record crosses as the pair of its kind's code and its stored
 body, the bytes `records::encode` writes, and the reader maps the code to its kind through `RecordKind::ALL` and
-calls `records::decode`; an unknown code and a refused body are decode errors. `MAX_FRAME_BODY_LEN`, equal to
-`records::MAX_BODY_LEN`, is the one home of the frame's bound. The verbs' request types and `WakeContext` derive
-`serde` too, and their bounded texts decode through their checked conversions, so a peer's text is checked
-where its frame is decoded.
+calls `records::decode`; an unknown code and a refused body are decode errors. `MAX_FRAME_BODY_LEN` is the one
+home of the frame's bound: `records::MAX_BODY_LEN` plus the five bytes of a record reply's envelope, as "The
+frame's body bound is the largest stored body plus a record reply's envelope" decides. The verbs' request types
+and `WakeContext` derive `serde` too, and their bounded texts decode through their checked conversions, so a
+peer's text is checked where its frame is decoded.
 
 The in-memory runner drives a scripted peer. The core holds the peer's interface, `ScriptedPeer` and
 `PeerMove`, and each script stands under `tests/`: the conformance case's peers in `tests/conformance.rs`,

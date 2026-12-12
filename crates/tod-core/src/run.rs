@@ -11,11 +11,19 @@ use crate::ports::record_store::{Record, RecordKind};
 use crate::records::{self, CorrelationId, Key, OperationId, OperationState, WaitState};
 use crate::verbs::{EffectRequest, Question, Step, ToolRequest, WaitRequest, WakeContext};
 
-/// `MAX_FRAME_BODY_LEN` limits the byte length of one complete `postcard`-encoded value. A `RunReply::Record`
-/// whose stored body holds 16 KiB or more takes five bytes beside the body: the variant's number, the kind code
-/// and a three-byte length. So such a reply fits one frame for a stored body of at most
-/// `MAX_FRAME_BODY_LEN - 5` bytes, and a framing adapter's `answer` refuses a longer one.
-pub const MAX_FRAME_BODY_LEN: usize = records::MAX_BODY_LEN;
+/// `RECORD_REPLY_ENVELOPE_LEN` bounds the bytes that `postcard` writes beside the stored body of a
+/// `RunReply::Record`:
+///
+/// - `postcard` encodes the variant's number in one byte because every reply variant's number is below 128.
+/// - The record's kind code is a `u8`, one byte.
+/// - `postcard` uses at most three bytes for the body's length because `records::MAX_BODY_LEN` fits in 21 bits.
+///
+/// Increase `RECORD_REPLY_ENVELOPE_LEN` to six if the `RunReply::Record` variant number reaches 128.
+pub const RECORD_REPLY_ENVELOPE_LEN: usize = 5;
+
+/// `MAX_FRAME_BODY_LEN` limits the byte length of one complete `postcard`-encoded value. Every record the
+/// store admits fits in one frame as a `RunReply::Record`.
+pub const MAX_FRAME_BODY_LEN: usize = records::MAX_BODY_LEN + RECORD_REPLY_ENVELOPE_LEN;
 
 /// The host returns the reply specified for the request's variant, or `RunReply::Refused`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,12 +130,15 @@ mod record_form {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FRAME_BODY_LEN, RunRefusal, RunReply, RunRequest, kind_of};
+    use super::{
+        MAX_FRAME_BODY_LEN, RECORD_REPLY_ENVELOPE_LEN, RunRefusal, RunReply, RunRequest, kind_of,
+    };
     use crate::ports::record_store::{Record, RecordKind};
     use crate::records::{
         CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
-        GoalVersion, Key, Operation, OperationId, OperationState, SchemaVersion, ScopeId, Serves,
-        Statement, Task, TaskId, Timestamp, Trigger, Wait, WaitState, encode,
+        FormError, GoalVersion, Key, MAX_BODY_LEN, Note, NoteId, Operation, OperationId,
+        OperationState, SchemaVersion, ScopeId, Serves, SourceId, Statement, SubjectId, Task,
+        TaskId, Timestamp, Trigger, Wait, WaitState, encode,
     };
     use crate::verbs::{
         EffectRequest, Question, Step, StepEnd, ToolRequest, WaitRequest, WakeContext,
@@ -400,18 +411,125 @@ mod tests {
         );
     }
 
+    fn fits_a_frame(bytes: &[u8]) -> bool {
+        bytes.len() <= MAX_FRAME_BODY_LEN
+    }
+
+    fn stored_len(note: &Note) -> usize {
+        encode(&Record::Note(note.clone()))
+            .expect("a note within the bound encodes")
+            .len()
+    }
+
+    /// The note's stored body reaches the inclusive limit of `MAX_BODY_LEN` bytes.
+    fn longest_note() -> Note {
+        let task = task();
+        let id = NoteId::mint(at(10), 10).expect("a time inside the id range");
+        let subject = SubjectId::mint(at(11), 11).expect("a time inside the id range");
+        let body = ContentHash::of(b"frame");
+        let mut note = Note::new(id, body, task.scope, task.compartment, at(12));
+        let empty = stored_len(&note);
+        note.subjects.push(subject);
+        let each = stored_len(&note) - empty;
+        note.subjects
+            .resize((MAX_BODY_LEN - 200 - empty) / each, subject);
+        while stored_len(&note) + each <= MAX_BODY_LEN - 140 {
+            note.subjects.push(subject);
+        }
+        let rest = MAX_BODY_LEN - stored_len(&note);
+        let fill = SourceId::new(&"c".repeat(rest - 3)).expect("a text within its bound");
+        note.sources.push(Key::SourceCursor(fill));
+        assert_eq!(stored_len(&note), MAX_BODY_LEN, "the note fills the bound");
+        note
+    }
+
     #[test]
-    fn the_frame_bound_is_the_stored_body_bound() {
+    fn a_record_at_the_stored_bound_fills_one_frame() {
+        let record = Record::Note(longest_note());
+        let body = encode(&record).expect("the record encodes");
+        assert_eq!(body.len(), MAX_BODY_LEN);
+        let bytes = postcard::to_allocvec(&RunReply::Record(record.clone())).expect("encodes");
         assert_eq!(
+            bytes.len(),
             MAX_FRAME_BODY_LEN,
-            crate::records::MAX_BODY_LEN,
-            "a frame's body and a stored body share one bound"
+            "the longest stored body and its envelope fill the frame's bound"
         );
-        let longest = vec![0; MAX_FRAME_BODY_LEN - 5];
+        assert!(fits_a_frame(&bytes), "the reply passes the frame's check");
+        assert_eq!(bytes, record_reply_bytes(RecordKind::Note.code(), &body));
         assert_eq!(
-            record_reply_bytes(RecordKind::Task.code(), &longest).len(),
-            MAX_FRAME_BODY_LEN,
-            "a record reply takes five bytes beside a stored body of this length"
+            postcard::from_bytes::<RunReply>(&bytes),
+            Ok(RunReply::Record(record)),
+            "the reader decodes the full frame"
+        );
+    }
+
+    #[test]
+    fn a_record_a_byte_past_the_stored_bound_reaches_no_frame() {
+        let mut note = longest_note();
+        let Some(Key::SourceCursor(text)) = note.sources.pop() else {
+            panic!("the longest note ends with a cursor key");
+        };
+        let longer = format!("{}c", text.as_str());
+        assert!(
+            text.as_str().len() >= 1 << 7 && longer.len() < 1 << 14,
+            "the text's length varint keeps two bytes, so the body grows by one byte"
+        );
+        let longer = SourceId::new(&longer).expect("a text within its bound");
+        note.sources.push(Key::SourceCursor(longer));
+        let record = Record::Note(note);
+        assert_eq!(
+            encode(&record),
+            Err(FormError::TooLarge),
+            "the record's own bound refuses the body"
+        );
+        assert_eq!(
+            postcard::to_allocvec(&RunReply::Record(record)),
+            Err(postcard::Error::SerdeSerCustom),
+            "the reply's serialization fails before a frame holds a byte"
+        );
+
+        let forged = record_reply_bytes(RecordKind::Note.code(), &vec![0; MAX_BODY_LEN + 1]);
+        assert_eq!(forged.len(), MAX_FRAME_BODY_LEN + 1);
+        assert!(!fits_a_frame(&forged), "the frame's check refuses it");
+        assert_eq!(
+            postcard::from_bytes::<RunReply>(&forged),
+            Err(postcard::Error::SerdeDeCustom),
+            "the reader's decode refuses it"
+        );
+    }
+
+    fn varint_len(number: usize) -> usize {
+        postcard::to_allocvec(&number)
+            .expect("a number encodes")
+            .len()
+    }
+
+    /// Given only a `RunReply` variant number, the decoder succeeds or reports an unexpected end for a known
+    /// variant. The first unknown number gives the variant count.
+    fn reply_variant_count() -> usize {
+        (0..=usize::from(u8::MAX))
+            .find(|number| {
+                let bytes = postcard::to_allocvec(number).expect("a number encodes");
+                postcard::from_bytes::<RunReply>(&bytes) == Err(postcard::Error::SerdeDeCustom)
+            })
+            .expect("a number up to 255 names no variant")
+    }
+
+    #[test]
+    fn the_envelope_counts_the_longest_number_of_a_reply_variant() {
+        let mut replies = replies();
+        replies.push(RunReply::Refused(RunRefusal::Invalid));
+        let highest = replies.iter().map(reply_tag).max().expect("a reply");
+        let count = reply_variant_count();
+        assert_eq!(
+            usize::from(highest) + 1,
+            count,
+            "the listed replies reach the decoder's last variant"
+        );
+        assert_eq!(
+            varint_len(count - 1) + size_of::<u8>() + varint_len(MAX_BODY_LEN),
+            RECORD_REPLY_ENVELOPE_LEN,
+            "a variant number, a kind code and the longest body's length fill the envelope"
         );
     }
 
