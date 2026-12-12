@@ -1,0 +1,526 @@
+//! Controls of the port suites. Each module holds a wrong adapter, which is the port's in-memory adapter with
+//! one rule broken, and one case that runs the port's suite over it and passes where the suite panics with that
+//! rule's message. The cases stand under `conformance::<port>::`, the filter by which the ports are graded.
+
+mod conformance {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// `refuses` runs `suite`, which runs a port's suite over a wrong adapter, and returns where the suite
+    /// panics with a message that holds `rule` whole. It fails at one line where the suite returns, and at
+    /// another where the suite panics with another message.
+    fn refuses(rule: &str, suite: impl FnOnce()) {
+        let payload = match catch_unwind(AssertUnwindSafe(suite)) {
+            Ok(()) => panic!("the suite returned without a panic; the control expects: {rule}"),
+            Err(payload) => payload,
+        };
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains(rule),
+            "the suite panicked with another message: {message:?}; the control expects: {rule}"
+        );
+    }
+
+    mod blob_store {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore, conformance};
+        use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+        /// `OneCompartment` exposes blobs across compartments to test the suite's isolation check.
+        struct OneCompartment {
+            inner: InMemoryBlobStore,
+            compartment: CompartmentId,
+        }
+
+        impl BlobStore for OneCompartment {
+            fn put(&self, _: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+                self.inner.put(self.compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                _: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                self.inner.get(self.compartment, hash)
+            }
+        }
+
+        #[test]
+        fn suite_refuses_one_compartment_for_every_blob() {
+            let scope =
+                ScopeId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+            let store = OneCompartment {
+                inner: InMemoryBlobStore::new(),
+                compartment: CompartmentId::of(scope),
+            };
+            let rule = "a hash put in one compartment is absent from another";
+            refuses(rule, || conformance(&store, 1));
+        }
+    }
+
+    mod clock {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::refuses;
+        use tod_core::ports::clock::{Clock, InMemoryClock, conformance};
+        use tod_core::records::Timestamp;
+
+        /// `GoesBack` gives readings that fall one millisecond each to test the suite's monotonic check.
+        struct GoesBack {
+            inner: InMemoryClock,
+            readings: AtomicU64,
+        }
+
+        impl Clock for GoesBack {
+            fn now(&self) -> Timestamp {
+                let back = self.readings.fetch_add(1, Ordering::Relaxed);
+                Timestamp::from_millis(self.inner.now().as_millis() - back)
+            }
+        }
+
+        #[test]
+        fn suite_refuses_readings_that_go_back() {
+            let clock = GoesBack {
+                inner: InMemoryClock::new(Timestamp::from_millis(1_000)),
+                readings: AtomicU64::new(0),
+            };
+            refuses("two readings do not go back", || conformance(&clock));
+        }
+    }
+
+    mod entropy {
+        use std::sync::{Mutex, PoisonError};
+
+        use super::refuses;
+        use tod_core::ports::entropy::{Entropy, InMemoryEntropy, conformance};
+
+        /// `Twice` gives each draw on two calls in a row to test the suite's distinct-draws check.
+        struct Twice {
+            inner: InMemoryEntropy,
+            held: Mutex<Option<u128>>,
+        }
+
+        impl Entropy for Twice {
+            fn next_u128(&self) -> u128 {
+                let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(draw) = held.take() {
+                    return draw;
+                }
+                let draw = self.inner.next_u128();
+                *held = Some(draw);
+                draw
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_draw_given_twice() {
+            let entropy = Twice {
+                inner: InMemoryEntropy::new(7),
+                held: Mutex::new(None),
+            };
+            let rule = "the draws of one sequence differ";
+            refuses(rule, || conformance(&entropy, None));
+        }
+    }
+
+    mod failure_bundles {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::failure_bundles::{
+            BundleKey, FailureBundle, FailureBundles, InMemoryFailureBundles, conformance,
+        };
+        use tod_core::records::Locator;
+
+        /// `ShortBundle` answers a held key with `short` to test the suite's whole-bundle check.
+        struct ShortBundle {
+            inner: InMemoryFailureBundles,
+            short: FailureBundle,
+        }
+
+        impl FailureBundles for ShortBundle {
+            fn bundle(&self, key: &BundleKey) -> Result<Option<FailureBundle>, PortError> {
+                Ok(self.inner.bundle(key)?.map(|_| self.short.clone()))
+            }
+        }
+
+        /// `whole` and `short` differ only in their artifact lists, so the case isolates a lost last artifact.
+        #[test]
+        fn suite_refuses_a_bundle_without_its_last_artifact() {
+            let artifacts = ["artifacts/run-7/trace", "artifacts/run-7/log"]
+                .map(|path| Locator::new(path).expect("a valid locator"));
+            let bundle = |artifacts: &[Locator]| {
+                let (build, invariant) = ("build-7".to_owned(), "i2".to_owned());
+                let key = BundleKey::new("bundle-1");
+                FailureBundle::new(key, build, 63, invariant, artifacts.to_vec())
+            };
+            let (whole, short) = (bundle(&artifacts), bundle(&artifacts[..1]));
+            let inner = InMemoryFailureBundles::default();
+            inner.prepare(whole.clone());
+            let bundles = ShortBundle { inner, short };
+            let unknown = BundleKey::new("bundle-2");
+            let rule = "a prepared bundle reads back whole";
+            refuses(rule, || conformance(&bundles, &whole, &unknown));
+        }
+    }
+
+    mod intake {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::intake::{Arrival, Batch, InMemoryIntake, Intake, conformance};
+        use tod_core::records::{Position, SourceId};
+
+        /// `KeepsNoAck` leaves acknowledged deliveries eligible for redelivery.
+        struct KeepsNoAck(InMemoryIntake);
+
+        impl Intake for KeepsNoAck {
+            fn read(
+                &self,
+                source: &SourceId,
+                after: Position,
+                max: usize,
+            ) -> Result<Batch, PortError> {
+                self.0.read(source, after, max)
+            }
+
+            fn ack(&self, _: &SourceId, _: Position) -> Result<(), PortError> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn suite_refuses_an_ack_that_keeps_nothing() {
+            let intake = KeepsNoAck(InMemoryIntake::new());
+            let push = |source: &SourceId, arrival: Arrival| {
+                intake.0.push(source, arrival);
+            };
+            let rule = "an acknowledged delivery is not returned again";
+            refuses(rule, || conformance(&intake, &push, 1));
+        }
+    }
+
+    mod memory {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::memory::{InMemoryMemory, Memory, conformance};
+        use tod_core::records::{Claim, CompartmentId, SubjectId};
+
+        struct RecallsOne(InMemoryMemory);
+
+        impl Memory for RecallsOne {
+            fn remember(&self, claim: &Claim) -> Result<(), PortError> {
+                self.0.remember(claim)
+            }
+
+            fn recall(
+                &self,
+                compartment: CompartmentId,
+                subject: SubjectId,
+            ) -> Result<Vec<Claim>, PortError> {
+                let mut claims = self.0.recall(compartment, subject)?;
+                claims.truncate(1);
+                Ok(claims)
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_recall_of_one_claim() {
+            let memory = RecallsOne(InMemoryMemory::default());
+            let rule = "the remembered claims are recalled for their subject in their compartment";
+            refuses(rule, || conformance(&memory, 1));
+        }
+    }
+
+    mod router {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::router::{InMemoryRouter, Route, Router, conformance};
+        use tod_core::records::{
+            CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId,
+            EventKind, ScopeId, SourceId, TaskId, Timestamp,
+        };
+
+        struct CorrelationFirst(InMemoryRouter);
+
+        impl Router for CorrelationFirst {
+            fn route(&self, event: &Event) -> Result<Route, PortError> {
+                if event.correlation_id.is_some() {
+                    return Ok(Route::New);
+                }
+                self.0.route(event)
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_correlation_id_ahead_of_the_named_task() {
+            let at = Timestamp::from_millis(5);
+            let mint = "a time inside the id range";
+            let scope = ScopeId::mint(at, 1).expect(mint);
+            let delivery = DeliveryId::new(
+                SourceId::new("conformance").expect("a valid source"),
+                DeliveryKey::new("router-1").expect("a valid key"),
+            );
+            let unbound = Event::new(
+                EventId::mint(at, 1).expect(mint),
+                delivery,
+                EventKind::new("conformance").expect("a valid label"),
+                ContentHash::of(b"router event"),
+                scope,
+                CompartmentId::of(scope),
+                at,
+            );
+            let task = TaskId::mint(at, 1).expect(mint);
+            let correlation = CorrelationId::mint(at, 1).expect(mint);
+            let router = CorrelationFirst(InMemoryRouter);
+            let rule = "the task an event names wins over its correlation id";
+            refuses(rule, || conformance(&router, &unbound, task, correlation));
+        }
+    }
+
+    mod runner {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::runner::{InMemoryRunner, Runner, Submitted, conformance};
+        use tod_core::records::{CorrelationId, TaskId, Timestamp};
+
+        struct AlwaysNew(InMemoryRunner);
+
+        impl Runner for AlwaysNew {
+            fn submit(
+                &self,
+                correlation: CorrelationId,
+                task: TaskId,
+            ) -> Result<Submitted, PortError> {
+                self.0.submit(correlation, task).map(|_| Submitted::New)
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_repeat_answered_new() {
+            let tasks = [1, 2].map(|n| {
+                TaskId::mint(Timestamp::from_millis(5), n).expect("a time inside the id range")
+            });
+            let runner = AlwaysNew(InMemoryRunner::default());
+            let rule = "a repeat under one correlation id answers Duplicate, with another request or the same one";
+            refuses(rule, || conformance(&runner, tasks, 1));
+        }
+    }
+
+    mod search {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::search::{InMemorySearch, Search, conformance};
+        use tod_core::records::{CompartmentId, Key};
+
+        struct NoLimit(InMemorySearch);
+
+        impl Search for NoLimit {
+            fn index(
+                &self,
+                compartment: CompartmentId,
+                key: Key,
+                text: &str,
+            ) -> Result<(), PortError> {
+                self.0.index(compartment, key, text)
+            }
+
+            fn query(
+                &self,
+                compartment: CompartmentId,
+                text: &str,
+                _: usize,
+            ) -> Result<Vec<Key>, PortError> {
+                self.0.query(compartment, text, usize::MAX)
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_query_past_its_limit() {
+            let search = NoLimit(InMemorySearch::default());
+            let rule = "a query gives at most limit keys";
+            refuses(rule, || conformance(&search, 1));
+        }
+    }
+
+    mod secrets {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::secrets::{InMemorySecrets, Secret, Secrets, conformance};
+        use tod_core::records::{ScopeId, Timestamp};
+
+        struct OneScope {
+            inner: InMemorySecrets,
+            scope: ScopeId,
+        }
+
+        impl Secrets for OneScope {
+            fn get(&self, _: ScopeId, name: &str) -> Result<Option<Secret>, PortError> {
+                self.inner.get(self.scope, name)
+            }
+        }
+
+        #[test]
+        fn suite_refuses_one_scope_for_every_name() {
+            let at = Timestamp::from_millis(5);
+            let [scope, other] =
+                [1, 2].map(|n| ScopeId::mint(at, n).expect("a time inside the id range"));
+            let secret = Secret::new(b"s3cret\0".to_vec());
+            let inner = InMemorySecrets::default();
+            inner.set(scope, "token", secret.clone());
+            let secrets = OneScope { inner, scope };
+            let names = ["token", "other-token"];
+            let rule = "a name set in one scope is absent in another";
+            refuses(rule, || conformance(&secrets, scope, names, &secret, other));
+        }
+    }
+
+    mod task_engine {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::task_engine::{InMemoryTaskEngine, TaskEngine, conformance};
+        use tod_core::records::{FencingToken, TaskId, Timestamp, WorkerId};
+
+        struct GrantsHeld(InMemoryTaskEngine);
+
+        impl TaskEngine for GrantsHeld {
+            fn claim(
+                &self,
+                task: TaskId,
+                worker: WorkerId,
+            ) -> Result<Option<FencingToken>, PortError> {
+                let granted = self.0.claim(task, worker)?;
+                Ok(granted.or(FencingToken::INITIAL.successor()))
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_grant_on_a_held_task() {
+            let at = Timestamp::from_millis(5);
+            let tasks = [1, 2].map(|n| TaskId::mint(at, n).expect("a time inside the id range"));
+            let engine = GrantsHeld(InMemoryTaskEngine::default());
+            let rule =
+                "a second worker's claim on a held task gives none, and again after a refusal";
+            refuses(rule, || conformance(&engine, tasks, 1));
+        }
+    }
+
+    mod tracker {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::tracker::{InMemoryTracker, Item, ItemKey, Tracker, conformance};
+
+        struct ShortItem {
+            inner: InMemoryTracker,
+            short: Item,
+        }
+
+        impl Tracker for ShortItem {
+            fn item(&self, key: &ItemKey) -> Result<Option<Item>, PortError> {
+                Ok(self.inner.item(key)?.map(|_| self.short.clone()))
+            }
+        }
+
+        #[test]
+        fn suite_refuses_an_item_without_its_last_comment() {
+            let comments = ["please retest", "fixed in review"].map(str::to_owned);
+            let item = |comments: &[String]| {
+                let labels = vec!["triaged".to_owned(), "bug".to_owned()];
+                let key = ItemKey::new("item-1");
+                Item::new(key, "open".to_owned(), labels, comments.to_vec())
+            };
+            let (whole, short) = (item(&comments), item(&comments[..1]));
+            let inner = InMemoryTracker::default();
+            inner.prepare(whole.clone());
+            let tracker = ShortItem { inner, short };
+            let unknown = ItemKey::new("item-2");
+            let rule = "a prepared item reads back whole";
+            refuses(rule, || conformance(&tracker, &whole, &unknown));
+        }
+    }
+
+    mod version_control {
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::version_control::{
+            Change, ChangeKey, InMemoryVersionControl, VersionControl, conformance,
+        };
+        use tod_core::records::CommitId;
+
+        struct ShortChange {
+            inner: InMemoryVersionControl,
+            short: Change,
+        }
+
+        impl VersionControl for ShortChange {
+            fn change(&self, key: &ChangeKey) -> Result<Option<Change>, PortError> {
+                Ok(self.inner.change(key)?.map(|_| self.short.clone()))
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_change_without_its_last_review() {
+            let reviews = ["request changes", "approve"].map(str::to_owned);
+            let change = |reviews: &[String]| {
+                let commit = CommitId::new("decade").expect("a valid commit");
+                let key = ChangeKey::new("change-1");
+                Change::new(key, "kernel".to_owned(), commit, reviews.to_vec())
+            };
+            let (whole, short) = (change(&reviews), change(&reviews[..1]));
+            let inner = InMemoryVersionControl::default();
+            inner.prepare(whole.clone());
+            let version_control = ShortChange { inner, short };
+            let unknown = ChangeKey::new("change-2");
+            let rule = "a prepared change reads back whole";
+            refuses(rule, || conformance(&version_control, &whole, &unknown));
+        }
+    }
+
+    mod work_queue {
+        use std::sync::{Mutex, PoisonError};
+
+        use super::refuses;
+        use tod_core::port_error::PortError;
+        use tod_core::ports::work_queue::{InMemoryWorkQueue, WorkQueue, conformance};
+        use tod_core::records::{TaskId, Timestamp};
+
+        struct GivesTwice {
+            inner: InMemoryWorkQueue,
+            held: Mutex<Option<TaskId>>,
+        }
+
+        impl WorkQueue for GivesTwice {
+            fn next(&self) -> Result<Option<TaskId>, PortError> {
+                let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(task) = held.take() {
+                    return Ok(Some(task));
+                }
+                let task = self.inner.next()?;
+                *held = task;
+                Ok(task)
+            }
+        }
+
+        /// Two queued tasks expose the repeat on the second `next` call, before the suite checks for an empty
+        /// queue.
+        #[test]
+        fn suite_refuses_a_task_given_twice() {
+            let tasks = [9, 3].map(|n| {
+                TaskId::mint(Timestamp::from_millis(n), 0).expect("a time inside the id range")
+            });
+            let inner = InMemoryWorkQueue::default();
+            for task in tasks {
+                inner.push(task);
+            }
+            let queue = GivesTwice {
+                inner,
+                held: Mutex::new(None),
+            };
+            let rule = "each pushed task comes out once";
+            refuses(rule, || conformance(&queue, &tasks));
+        }
+    }
+}
