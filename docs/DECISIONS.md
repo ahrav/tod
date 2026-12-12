@@ -3765,6 +3765,28 @@ span two entries and their pages with no shared snapshot; its commit checks each
 link and its counted claim, so a change to one of those rows stops that attempt, and a change to any other row
 after its read stands outside the verdict.
 
+**What the mutation runs added.** cargo-mutants over `tod-kernel` and `crates/tod-core/src/machines.rs` left ten
+mutants alive. Five get rows in the three graded cases of `crates/tod-kernel/tests/acceptance_p3_finish.rs`.
+
+- `is_refusal` read as `true`, in its body and in the guard of `plan_step`: a step whose read of a named wait
+  fails answers `Unavailable` after one read of the task row, also where a peer cancels the task during that
+  read. `is_refusal` lists the answers that are judged again under the task's version, and a port failure
+  stands outside the list, so the step returns it at once.
+- `||` read as `&&` in the completion rule: the rule takes the state of a wait the step plans, or read settled,
+  from the plan, and loads again only a stored wait the step read `Open`. The rows count one read of the wait's
+  key for a planned wait and for a wait read `Completed`.
+- An emptied `Display for KernelError`: the text of `IllegalTransition` and of each `Unproven` refusal, which
+  names its stage.
+- `!=` read as `==` in `plan_effect`: a marking step that names an effect stored ahead replaces the payload
+  while the operation is `Intended`, and leaves the row of a sent operation and the blob store as they were.
+
+One mutant is equivalent on this base: the arm `CommitError::Conflict(_)` deleted in `commit_error`. `attempt`
+takes every `Conflict` before it calls `commit_error`, and `fenced`, the one other caller, commits a transaction
+that holds a fence alone; the record store's contract gives `Conflict` to a check or a put. The four others
+stand in `trace/mod.rs`, which this change leaves as it was, and went to the lead. The runs take
+`--test-tool=nextest` on the command line, because this branch holds no cargo-mutants configuration file and the
+baseline under `cargo test` is red in `tod-core`'s sealed binary.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

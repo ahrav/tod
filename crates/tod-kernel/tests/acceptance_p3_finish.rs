@@ -233,10 +233,13 @@ impl Fx {
 /// `Probe` logs each `records_with` entry, the store version each `get` returned, and counts every
 /// `pending_events_by_correlation` call, including calls that return the injected fault. With `fault` set, a
 /// correlation read after the wrapped handle's first commit since construction returns
-/// `PortErrorKind::Unavailable`.
+/// `PortErrorKind::Unavailable`. After `fail_get` names a key, the next `get` of that key returns the same
+/// fault once the wrapped store has run the read and its hook.
 struct Probe {
     inner: Arc<Hooked>,
     fault: bool,
+    /// `failing` holds the key whose next `get` returns the injected fault.
+    failing: Mutex<Option<Key>>,
     /// The wrapped handle's commit count at construction.
     base: u64,
     log: Mutex<ProbeLog>,
@@ -258,9 +261,21 @@ impl Probe {
         Arc::new(Self {
             inner,
             fault,
+            failing: Mutex::new(None),
             base,
             log,
         })
+    }
+
+    /// `fail_get` makes the next `get` of `key` return `PortErrorKind::Unavailable`.
+    fn fail_get(&self, key: Key) {
+        *self.failing.lock().unwrap() = Some(key);
+    }
+
+    /// `gets_of` counts reads of `key`, including reads that return the injected fault.
+    fn gets_of(&self, key: &Key) -> usize {
+        let log = self.log();
+        log.gets.iter().filter(|(got, _)| got == key).count()
     }
 
     fn log(&self) -> std::sync::MutexGuard<'_, ProbeLog> {
@@ -292,7 +307,17 @@ impl RecordStore for Probe {
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
         let row = self.inner.get(key)?;
         let version = row.as_ref().map(Versioned::version);
-        self.log().gets.push((key.clone(), version));
+        let mut log = self.log();
+        log.gets.push((key.clone(), version));
+        let mut failing = self.failing.lock().unwrap();
+        if failing.as_ref() == Some(key) {
+            *failing = None;
+            log.faults += 1;
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "a placed read fault",
+            ));
+        }
         Ok(row)
     }
 
@@ -422,6 +447,17 @@ mod acceptance {
             assert_eq!(commit(), Ok(()));
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
             assert_eq!(fx.rig.event_status(event), EventStatus::Handled);
+            let texts = [
+                (
+                    KernelError::IllegalTransition,
+                    "the record's state refuses the move",
+                ),
+                (UNEVIDENCED, "the finish fails the Evidence stage"),
+                (UNPROVEN, "the finish fails the ProtectedCheck stage"),
+            ];
+            for (refusal, text) in texts {
+                assert_eq!(refusal.to_string(), text, "the refusal's text");
+            }
         }
 
         /// A task whose one operation rests in `state`, reached through the verbs, finishes at `Evidence`.
@@ -1162,7 +1198,7 @@ mod acceptance {
             late.delivery_id = DeliveryId::new(fx.rig.source.clone(), key);
             late.correlation_id = Some(correlation);
             let completion = late.id;
-            let (kernel, hooked) = fx.hooked();
+            let (kernel, probe, hooked) = fx.probed(false);
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
             let put = peer_put(&fx.rig, Record::Event(late));
             let handed = handoff.clone();
@@ -1185,6 +1221,11 @@ mod acceptance {
                 commit,
             );
             assert_eq!(hooked.ran().after_get, 1, "the peer's commit ran");
+            let reads = probe.gets_of(&Key::Wait(correlation));
+            assert_eq!(
+                reads, 1,
+                "the completion rule takes the planned wait unread"
+            );
             assert_eq!(fx.rig.event_status(completion), EventStatus::Pending);
             let wait = fx.observer().get(&Key::Wait(correlation));
             assert_eq!(wait, Ok(None), "the refused step stores no wait");
@@ -1841,7 +1882,10 @@ mod acceptance {
             let wait = fx.rig.row(&Key::Wait(stored));
             let second = fx.event("second", Some(lease.task), Some(stored));
             let step = Step::new(vec![second], vec![request], vec![], StepEnd::Continue);
-            assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
+            let (kernel, probe, _) = fx.probed(false);
+            assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+            let reads = probe.gets_of(&Key::Wait(stored));
+            assert_eq!(reads, 1, "a wait the step read settled is read once");
             assert_eq!(fx.rig.event_status(second), EventStatus::Handled);
             assert_eq!(
                 fx.rig.row(&Key::Wait(stored)),
@@ -2286,6 +2330,86 @@ mod acceptance {
             }
         }
 
+        /// If a wait read fails, `commit_step` returns `Unavailable` after one task-row read and writes nothing.
+        /// If a peer cancels the task in the `after_get` hook, `commit_step` still returns `Unavailable`.
+        fn failed_wait_read(n: u64) {
+            for cancel in [false, true] {
+                let fx = Fx::new(n);
+                let lease = fx.task(Serves::Goal);
+                let correlation = fx.rig.correlation();
+                let event = fx.event("failed", Some(lease.task), None);
+                let (kernel, probe, hooked) = fx.probed(false);
+                let (peer, _) = fx.worker();
+                let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
+                let (handed, task) = (handoff.clone(), lease.task);
+                let wait = Key::Wait(correlation);
+                probe.fail_get(wait.clone());
+                hooked.after_get(wait.clone(), move || {
+                    if cancel {
+                        assert_eq!(peer.cancel_task(task), Ok(()));
+                    }
+                    handed.hand(&observer);
+                });
+                let waits = vec![wait_on(correlation, DEADLINE)];
+                let step = Step::new(vec![event], waits, vec![], StepEnd::Continue);
+                let call = || kernel.commit_step(&lease, step);
+                let failed = KernelError::Unavailable;
+                let destination = &fx.rig.destination;
+                assert_refused_after_hook(
+                    fx.observer(),
+                    hooked.records(),
+                    destination,
+                    &handoff,
+                    failed,
+                    call,
+                );
+                assert_eq!(hooked.ran().after_get, 1, "cancel {cancel}: the hook ran");
+                assert_eq!(probe.log().faults, 1, "cancel {cancel}: the fault fired");
+                assert_eq!(probe.gets_of(&wait), 1, "cancel {cancel}: one wait read");
+                let reads = probe.gets_of(&Key::Task(task));
+                assert_eq!(reads, 1, "cancel {cancel}: one read of the task row");
+            }
+        }
+
+        /// `commit_step` replaces an `Intended` operation's payload with the matching step effect's payload.
+        /// For a sent operation, `commit_step` commits the step's mark and leaves the operation row and the
+        /// blob store unchanged.
+        fn reworded_ahead(n: u64) {
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let operation = fx.operation_id(lease.task, Serves::Goal, "comment");
+            let ahead = fx.effect("comment", "the wording stored ahead");
+            let hash = |effect: &EffectRequest| ContentHash::of(&effect.payload);
+            let requested = fx.kernel().request_effect(&lease, ahead.clone());
+            assert_eq!(requested, Ok(operation));
+            assert_eq!(fx.rig.operation(operation).payload_hash, hash(&ahead));
+            let first = fx.event("first", Some(lease.task), None);
+            let reworded = fx.effect("comment", "the step's wording");
+            let step = proceed(vec![first], vec![reworded.clone()]);
+            assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
+            let intended = fx.rig.operation(operation);
+            assert_eq!(intended.state, OperationState::Intended);
+            let rule = "the step's wording replaces the intent's payload";
+            assert_eq!(intended.payload_hash, hash(&reworded), "{rule}");
+            assert_eq!(fx.rig.event_status(first), EventStatus::Handled);
+            let sent = fx.kernel().dispatch(&lease, operation);
+            assert_eq!(sent, Ok(OperationState::Confirmed));
+            let confirmed = fx.rig.row(&Key::Operation(operation));
+            let second = fx.event("second", Some(lease.task), None);
+            let later = fx.effect("comment", "a wording after the send");
+            let step = proceed(vec![second], vec![later.clone()]);
+            assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
+            assert_eq!(fx.rig.event_status(second), EventStatus::Handled);
+            assert_eq!(
+                fx.rig.row(&Key::Operation(operation)),
+                confirmed,
+                "a sent operation keeps its row"
+            );
+            let blobs = fx.rig.ports.ports().blob_store;
+            let stored = blobs.get(fx.home(), &hash(&later));
+            assert_eq!(stored, Ok(None), "a sent operation takes no new payload");
+        }
+
         /// For a parked task and a fresh correlation id, `register_wait` returns `IllegalTransition` before the
         /// pending-completion lookup.
         fn parked_registration(n: u64) {
@@ -2326,7 +2450,9 @@ mod acceptance {
                 named_ahead(n, ahead);
             }
             another_tasks_wait(n);
+            reworded_ahead(n);
             lost_lease(n);
+            failed_wait_read(n);
             takeover_and_same_token(n);
             parked_registration(n);
             for ahead in aheads {
