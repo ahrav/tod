@@ -267,7 +267,8 @@ mod conformance {
                 });
                 held.collect::<Vec<_>>()
             };
-            for (to, landed) in [(&tracker, [1, 2]), (&mail, [3, 4])] {
+
+            for (to, [early, late]) in [(&tracker, [1, 2]), (&mail, [3, 4])] {
                 let sends = destination.sends(to);
                 let first = *sends.first().expect("the suite sends to each destination");
                 let second = *sends.last().expect("the suite sends to each destination");
@@ -277,16 +278,16 @@ mod conformance {
                     "sends holds the suite's first id twice and its second once, in call order"
                 );
                 assert_ne!(first, second, "the suite sends two operation ids");
-                let wording = payloads[0].to_vec();
                 assert_eq!(
                     held(&destination, to),
                     [
-                        (first, wording.clone(), receipt(landed[0])),
-                        (second, wording, receipt(landed[1])),
+                        (first, payloads[0].to_vec(), receipt(early)),
+                        (second, payloads[0].to_vec(), receipt(late)),
                     ],
                     "writes holds one write for each id the suite sent, with the first payload and a receipt counted across destinations"
                 );
             }
+
             let fresh = InMemoryDestination::new();
             let (lost, dropped, both) = (
                 operation(1, &tracker, b"lost"),
