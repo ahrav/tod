@@ -4018,12 +4018,12 @@ fn a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails() 
     case.remove();
 }
 
-/// Three or more openers of a refused file with no live handle each refuse it, and `spool.db` keeps its bytes,
-/// whatever order their locks and checks take. One opener's operational connection can create or rebuild the
-/// log's index, the race that the entry "The spool directory's own lock admits a handle" of `docs/decisions/`
-/// names, so the case reads the main file's bytes alone.
+/// Three or more openers of a refused file with no live handle each refuse it, and `spool.db` and its log keep
+/// their bytes, whatever order their locks and checks take. One opener's operational connection can create or
+/// rebuild the log's index, the race that the entry "The spool directory's own lock admits a handle" of
+/// `docs/decisions/` names, so the case reads the main file and the log and leaves the index out.
 #[test]
-fn openers_of_a_refused_file_leave_its_names_and_bytes() {
+fn openers_of_a_refused_file_leave_its_file_and_log_bytes() {
     let mut case = case("refused-openers");
     let (dir, created) = spool(&mut case);
     created
@@ -4043,10 +4043,10 @@ fn openers_of_a_refused_file_leave_its_names_and_bytes() {
     drop((editor, created));
     let path = dir.join(FILE_NAME);
     std::fs::remove_file(super::sidecar(&path, "-shm")).expect("remove the index");
-    let main = || std::fs::read(&path).expect("read the file");
-    let before = main();
+    let files = || ["", "-wal"].map(|suffix| std::fs::read(super::sidecar(&path, suffix)).ok());
+    let before = files();
     assert!(
-        std::fs::read(super::sidecar(&path, "-wal")).is_ok_and(|log| log.len() > 32),
+        before[1].as_ref().is_some_and(|log| log.len() > 32),
         "the log holds frames"
     );
     let end = std::time::Instant::now() + Duration::from_secs(6);
@@ -4055,11 +4055,13 @@ fn openers_of_a_refused_file_leave_its_names_and_bytes() {
             let dir = dir.clone();
             std::thread::spawn(move || {
                 let mut answers = 0;
-                while std::time::Instant::now() < end {
+                loop {
                     assert!(IntakeSpool::open(&dir).is_err(), "open refuses the file");
                     answers += 1;
+                    if std::time::Instant::now() >= end {
+                        return answers;
+                    }
                 }
-                answers
             })
         })
         .collect();
@@ -4068,9 +4070,9 @@ fn openers_of_a_refused_file_leave_its_names_and_bytes() {
         .map(|opener| opener.join().expect("an opener ends"))
         .sum();
     assert_eq!(
-        main(),
+        files(),
         before,
-        "no opener changes the file ({answers} answers)"
+        "no opener changes the file or its log ({answers} answers)"
     );
     case.remove();
 }
