@@ -282,10 +282,14 @@ impl IntakeSpool {
                         return Self::admitted(connect(&path)?, base, Some(live));
                     }
                     // An engine connection holds the file: beside live handles it is theirs.
-                    Err(OpenError::Failed { step: CHECK, code }) if code & 0xff == 5 => {
-                        if !exclusive {
-                            return Self::adopt(connect(&path)?, Some(live));
-                        }
+                    Err(OpenError::Failed { step: CHECK, code })
+                        if !exclusive && code & 0xff == 5 =>
+                    {
+                        return Self::adopt(connect(&path)?, Some(live));
+                    }
+                    Err(OpenError::Failed { step: CHECK, code })
+                        if !exclusive || code & 0xff == 5 =>
+                    {
                         answer = OpenError::Failed { step: CHECK, code };
                         live.unlock().map_err(OpenError::io(LIVE))?;
                     }

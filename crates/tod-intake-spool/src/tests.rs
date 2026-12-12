@@ -2829,3 +2829,45 @@ fn open_refuses_a_log_whose_frame_count_wraps_and_keeps_it() {
     drop(handle);
     case.remove();
 }
+
+/// Beside a shared holder of the spool directory's lock, the lock-free read of `spool.db` can meet a live
+/// handle's checkpoint; a torn page that a later write mends stands in for it.
+#[test]
+fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
+    let mut case = case("shared-retry");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let path = dir.join(FILE_NAME);
+    let healthy = std::fs::read(&path).expect("read the file");
+    let page = usize::from(u16::from_be_bytes([healthy[16], healthy[17]]));
+    let mut torn = healthy.clone();
+    torn[page..2 * page].fill(0);
+    std::fs::write(&path, &torn).expect("tear the base's page");
+    let held = std::fs::File::open(&dir).expect("open the spool directory");
+    held.lock_shared()
+        .expect("hold the lock that live handles hold");
+    let started = std::time::Instant::now();
+    let refused = IntakeSpool::open(&dir).map(drop);
+    let took = started.elapsed();
+    assert_eq!(
+        refused,
+        Err(OpenError::Failed {
+            step: super::CHECK,
+            code: 11
+        }),
+        "a torn page that stays is refused"
+    );
+    assert!(
+        took >= super::BUSY_TIMEOUT && took < Duration::from_secs(10),
+        "the check reads again until the busy timeout: {took:?}"
+    );
+    let mend = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(&path, &healthy).expect("mend the page");
+    });
+    let handle = IntakeSpool::open(&dir).expect("a later read meets the mended page");
+    mend.join().expect("the mending thread ends");
+    assert_eq!(handle.last(&source("idle")), Ok(at(BASE)));
+    drop((handle, held));
+    case.remove();
+}
