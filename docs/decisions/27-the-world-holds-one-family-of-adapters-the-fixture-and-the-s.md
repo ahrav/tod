@@ -11,7 +11,9 @@ heading of the world and slot unit.
   entropy at the slot's clock reading, so a fill draws nothing from the stream of the worker it builds.
 - **The host handle.** No wrapper interposes on it. The rig writes the fixture through it and reads the store,
   the intake, the destination and the store clock through it; the specification calls its reading side the
-  observer handle.
+  observer handle. `World::host` hands it out for these reads and for a test's setup; a push goes through
+  `World::push`, which also writes the world's log of pushes, the store clock moves through `World::move_store`
+  and a slot fills through `World::fill`.
 - **The fixture.** A value: the sources with their staleness bounds, the destinations and the count of finding
   subjects. The world writes, at the store clock's start that its caller passes, a root scope, one scope
   delegated from the root with its own compartment for each source, each source's cursor in its scope, and the
@@ -22,7 +24,9 @@ heading of the world and slot unit.
 - **A fill.** A fresh `worker()` value, a fresh worker id, the slot's `Ports` value from `slot_ports` and a
   fresh `Kernel`. The slot's clock is set to the store clock plus the offset the caller passes, which may be
   negative; the engine sets the store clock's start above the largest offset, so a clock behind the store's is a
-  valid timestamp.
+  valid timestamp. An offset that takes the slot's clock outside the timestamp range panics with that cause,
+  at the fill or at the move of the store clock that takes it there, so a slot never runs at another offset than
+  its caller gave.
 - **Clock moves.** `World::move_store` moves the store clock forward only, through the store's own `set`, and
   then sets each filled slot's clock to the store clock plus its offset, so a slot keeps its offset through
   every move.
@@ -33,7 +37,8 @@ heading of the world and slot unit.
   length is the ordinal of the cursor's position and the acknowledged length the ordinal of `acked`. A position
   past the last push keeps its ordinal, as the core's `SourceLog` states, so I1.a and I1.b see a cursor or an
   acknowledgement that runs past the pushes; a count of `delivered_through` would cap both at the pushes and hide
-  that.
+  that. The rig builds only where `usize` holds every `u64`, so each ordinal converts exactly; a compile-time
+  assertion in `world.rs` states it.
 - **Shared by reference.** Every method of the world takes `&self`, and the world guards its log of pushes and
   its slots' clocks with locks that `ports::hold` takes and releases inside one method, so the engine and each
   role step on the stack share one `Arc<World>`.

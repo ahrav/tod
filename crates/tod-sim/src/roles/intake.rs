@@ -7,8 +7,12 @@ use crate::report::Failure;
 use crate::roles::{Did, Role, attempt, classify};
 use crate::slot::{Attempt, SlotContext};
 
-/// `intake` on a source that is unread, unacknowledged or failed, for a batch size drawn from `batch`, at least 1
-/// and at least the range's start. The step rests while `hold` holds.
+pub const PUMP: u16 = 0x0201;
+pub const BATCH: u16 = 0x0202;
+
+/// `intake` on a source that is unread, unacknowledged or failed, for a batch size drawn from `batch`: at least
+/// 1 and at most the range's end, or 1 where the end is 0, and an inverted range takes its end. The pick of the
+/// source is recorded under `PUMP` and the drawn size under `BATCH`. The step rests while `hold` holds.
 pub struct Pump {
     pub batch: RangeInclusive<usize>,
     pub hold: Box<dyn Fn(&SlotContext) -> bool + Send>,
@@ -28,17 +32,18 @@ impl Role for Pump {
             let failed = cursor.is_some_and(|cursor| cursor.last_failure.is_some());
             let enabled = log.pushed.len() > log.stored || log.acked < log.stored || failed;
             if enabled && !ctx.tried(key) {
-                candidates.push((key, plan.source.clone()));
+                candidates.push((ordinal, (key, plan.source.clone())));
             }
         }
-        let Some((key, source)) = ctx.pick(candidates) else {
+        let Some((key, source)) = ctx.pick(PUMP, candidates) else {
             return Ok(Did::Idle);
         };
-        let low = (*self.batch.start()).max(1);
-        let span =
-            u64::try_from(self.batch.end().saturating_sub(low)).expect("a batch fits in u64");
+        let high = (*self.batch.end()).max(1);
+        let low = (*self.batch.start()).clamp(1, high);
+        let span = u64::try_from(high - low).expect("a batch fits in u64");
         let extra = usize::try_from(ctx.draw(span + 1)).expect("a draw inside the range fits");
         let max = low + extra;
+        ctx.decide(BATCH, u64::try_from(max).expect("a batch fits in u64"));
         attempt(ctx, key, |ctx| {
             let verb = Verb::Intake(source.clone());
             let taken = ctx.call(verb, None, |kernel| kernel.intake(&source, max));
@@ -160,5 +165,37 @@ mod tests {
         );
         assert_eq!((log(&rig).stored, log(&rig).acked), (1, 1));
         assert_eq!(pump.step(&mut slot), Ok(Did::Idle));
+    }
+
+    fn stored_after_one_step(batch: std::ops::RangeInclusive<usize>) -> (usize, Vec<u64>) {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        for key in ["k1", "k2", "k3", "k4", "k5"] {
+            rig.shared.world.push(0, arrival(key));
+        }
+        let mut pump = Pump {
+            batch,
+            hold: Box::new(|_| false),
+        };
+        assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
+        let stored = rig.shared.world.snapshot().sources()[&source(0)].stored;
+        let values = rig.decisions().iter().map(|&(_, _, value)| value).collect();
+        assert_eq!(
+            rig.decisions()
+                .iter()
+                .map(|&(at, kind, _)| (at, kind))
+                .collect::<Vec<_>>(),
+            [(A, super::PUMP), (A, super::BATCH)]
+        );
+        (stored, values)
+    }
+
+    #[test]
+    fn the_batch_is_at_least_one_and_at_most_the_range_end() {
+        assert_eq!(stored_after_one_step(0..=0), (1, vec![1 << 32, 1]));
+        assert_eq!(stored_after_one_step(3..=3), (3, vec![1 << 32, 3]));
+        let (stored, values) = stored_after_one_step(std::ops::RangeInclusive::new(4, 2));
+        assert_eq!(stored, 2, "an inverted range takes its end");
+        assert_eq!(values, [1 << 32, 2]);
     }
 }

@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
-use tod_core::records::{
-    CorrelationId, EventStatus, Key, SourceId, Timestamp, WaitState, WorkerId,
-};
+use tod_core::records::{EventStatus, Key, SourceId, Timestamp, WaitState, WorkerId};
 use tod_core::verbs::{IntakeHealth, Lease};
 use tod_kernel::{Kernel, KernelError};
 
@@ -41,6 +39,7 @@ pub struct Shared {
     pub engine: Arc<dyn Engine>,
     pub applied: Arc<AtomicU64>,
     pub words: BTreeSet<Word>,
+    pub decide: Arc<dyn Fn(SlotId, u16, u64) + Send + Sync>,
 }
 
 pub struct SlotContext {
@@ -97,7 +96,13 @@ impl SlotContext {
     }
 
     /// Marks the start of `verb` with `lease`, hands the kernel to `run` and marks the verb's end. The engine
-    /// records the verb and the lease at the start mark; the context keeps no copy of either.
+    /// records the verb and the lease at the start mark; the context keeps no copy of either. `run` makes the
+    /// one kernel call that `verb` names, under `lease` where the verb is fenced; a panic inside `run` unwinds
+    /// past the end mark to the engine.
+    ///
+    /// # Panics
+    ///
+    /// On `Verb::IntakeHealth`, whose form is `probe`.
     pub fn call<T>(
         &mut self,
         verb: Verb,
@@ -129,14 +134,24 @@ impl SlotContext {
         result.map(|answer| (answer, judged))
     }
 
-    /// Takes one of `candidates` by a draw from the slot's stream, and draws nothing where none stands.
-    pub fn pick<T>(&self, mut candidates: Vec<T>) -> Option<T> {
+    /// Takes one of `candidates`, each with its plan ordinal, by a draw from the slot's stream, and records the
+    /// choice under `kind`. When the count and the ordinal each fit in 32 bits, the high 32 bits of the value
+    /// encode the candidate count and the low 32 bits the chosen plan ordinal. With no candidate it returns
+    /// `None` before any draw or record.
+    pub fn pick<T>(&self, kind: u16, mut candidates: Vec<(usize, T)>) -> Option<T> {
         let count = u64::try_from(candidates.len()).ok()?;
         if count == 0 {
             return None;
         }
         let at = usize::try_from(self.draw(count)).expect("a draw below the count fits");
-        Some(candidates.swap_remove(at))
+        let (ordinal, chosen) = candidates.swap_remove(at);
+        let ordinal = u64::try_from(ordinal).expect("a plan ordinal fits in u64");
+        self.decide(kind, (count << 32) | ordinal);
+        Some(chosen)
+    }
+
+    pub fn decide(&self, kind: u16, value: u64) {
+        (self.shared.decide)(self.slot, kind, value);
     }
 
     /// Draws below `bound` from the slot's workload stream.
@@ -189,7 +204,8 @@ impl SlotContext {
         }
     }
 
-    /// `true` where the memory holds `attempt` as having changed nothing on the current state.
+    /// `true` where the memory holds `attempt` with the current stamp, so a move of any part of the stamp, by
+    /// any slot, releases the attempt.
     pub fn tried(&self, attempt: Attempt) -> bool {
         self.memory.get(&attempt) == Some(&self.stamp())
     }
@@ -235,10 +251,9 @@ fn fail(tally: &mut Tally, function: &'static str, clause: &'static str, key: Ke
     tally.violations.push(violation);
 }
 
-/// I1.f and I6.g over `after`, the snapshot after the first commit that the marked slot's own port call
-/// applies inside a `commit_step`: each handled event is `Handled` (I1.f), each wait is stored, and each intent
-/// is stored as an operation of the lease's task at its destination (I6.g). A mark of another verb or without a
-/// lease is not judged.
+/// I1.f requires each event named in `handled` to exist in `after` with status `Handled` and a task matching
+/// the mark's optional lease task. I6.g requires each named wait to be stored under its key and each named
+/// destination to hold an operation of the lease's task. Only `CommitStep` marks count toward the premise.
 pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     const NAME: &str = "commit_step";
     let mut tally = rule(NAME);
@@ -250,12 +265,11 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     else {
         return tally;
     };
-    let Some(lease) = &mark.lease else {
-        return tally;
-    };
+    let task = mark.lease.as_ref().map(|lease| lease.task);
     judged(&mut tally, NAME);
     for &id in handled {
-        if after.event(id).map(|event| event.status) != Some(EventStatus::Handled) {
+        let event = after.event(id);
+        if !event.is_some_and(|event| event.status == EventStatus::Handled && event.task == task) {
             fail(&mut tally, NAME, "I1.f", Key::Event(id));
         }
     }
@@ -264,28 +278,34 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
             fail(&mut tally, NAME, "I6.g", Key::Wait(id));
         }
     }
+    let Some(task) = task else {
+        return tally;
+    };
     for to in destinations {
         let mut ours = after.operations();
-        if !ours.any(|held| held.task == lease.task && held.destination == *to) {
-            fail(&mut tally, NAME, "I6.g", Key::Task(lease.task));
+        if !ours.any(|held| held.task == task && held.destination == *to) {
+            fail(&mut tally, NAME, "I6.g", Key::Task(task));
         }
     }
     tally
 }
 
-/// I3.b: a `register_wait` whose own commit adds the wait under `correlation`, where `start`, the last snapshot
-/// before the slot's start mark, held a `Pending` completion of it, unbound or bound to the wait's task, does
-/// not leave the wait `Open` in `after`, the snapshot after that commit.
-pub fn registration(correlation: CorrelationId, start: &Snapshot, after: &Snapshot) -> Tally {
+/// I3.b for a `register_wait` mark with a lease: where `start` holds no wait under the mark's correlation id and
+/// holds a `Pending` completion of it, unbound or bound to the lease's task, the wait that `after` holds under
+/// that id is not `Open`. Each such call counts one premise.
+pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
     const NAME: &str = "registration";
     let mut tally = rule(NAME);
+    let (&Verb::RegisterWait(correlation), Some(lease)) = (&mark.verb, &mark.lease) else {
+        return tally;
+    };
     let Some(wait) = after.wait(correlation) else {
         return tally;
     };
     let completion = start.events().any(|event| {
         event.correlation_id == Some(correlation)
             && event.status == EventStatus::Pending
-            && event.task.is_none_or(|task| task == wait.task)
+            && event.task.is_none_or(|task| task == lease.task)
     });
     if start.wait(correlation).is_some() || !completion {
         return tally;
@@ -547,14 +567,6 @@ mod tests {
             Snapshot::new(START, held, Vec::new(), Vec::new())
         }
 
-        fn clauses(tally: &Tally) -> Vec<&'static str> {
-            tally
-                .violations
-                .iter()
-                .map(|violation| violation.clause)
-                .collect()
-        }
-
         fn step_mark(handled: &[EventId]) -> Mark {
             let verb = Verb::CommitStep {
                 handled: handled.to_vec(),
@@ -632,9 +644,24 @@ mod tests {
                 lease: None,
                 ..mark.clone()
             };
+            let blind = commit_step(&unleased, &snapshot(whole()));
+            assert_eq!(blind.premise_count("commit_step"), 1);
             assert_eq!(
-                commit_step(&unleased, &snapshot(Vec::new())).premise_count("commit_step"),
-                0
+                concerns(&blind),
+                [
+                    ("I1.f", Concern::Key(Key::Event(first.id))),
+                    ("I1.f", Concern::Key(Key::Event(second.id)))
+                ],
+                "a mark with no lease fails each event it names"
+            );
+            let mut foreign = second.clone();
+            foreign.task = Some(TaskId::mint(START, 7).expect("a time inside the id range"));
+            let mut rebound = whole();
+            rebound[1] = Record::Event(foreign);
+            assert_eq!(
+                concerns(&commit_step(&mark, &snapshot(rebound))),
+                [("I1.f", Concern::Key(Key::Event(second.id)))],
+                "a handled event of another task is I1.f"
             );
             let other = Mark {
                 verb: Verb::Claim(task()),
@@ -645,29 +672,67 @@ mod tests {
             assert_eq!(unjudged.premise_count("commit_step"), 0);
         }
 
+        fn wait_mark() -> Mark {
+            let lease = Lease::new(task(), FencingToken::INITIAL, START);
+            Mark {
+                slot: SlotId(0),
+                verb: Verb::RegisterWait(correlation()),
+                lease: Some(lease),
+            }
+        }
+
         #[test]
         fn registration_rejects_an_open_wait_beside_its_pending_completion() {
+            let mark = wait_mark();
             let mut completion = event(5, "c1");
             completion.task = None;
             completion.correlation_id = Some(correlation());
             let start = snapshot(vec![Record::Event(completion.clone())]);
             let mut handled = completion.clone();
             handled.status = EventStatus::Handled;
+            handled.task = Some(task());
             let after = |state| {
                 snapshot(vec![
                     Record::Event(handled.clone()),
                     Record::Wait(wait(state)),
                 ])
             };
-            let passing = registration(correlation(), &start, &after(WaitState::Completed));
+            let passing = registration(&mark, &start, &after(WaitState::Completed));
             assert!(passing.is_clean());
             assert_eq!(passing.premise_count("registration"), 1);
-            let failing = registration(correlation(), &start, &after(WaitState::Open));
-            assert_eq!(clauses(&failing), ["I3.b"]);
+            let i3_b = [("I3.b", Concern::Key(Key::Wait(correlation())))];
+            let failing = registration(&mark, &start, &after(WaitState::Open));
+            assert_eq!(concerns(&failing), i3_b);
             assert_eq!(failing.premise_count("registration"), 1);
+            let mut bound = completion.clone();
+            bound.task = Some(task());
+            for early in [completion.clone(), bound] {
+                let start = snapshot(vec![Record::Event(early.clone())]);
+                let missed = snapshot(vec![
+                    Record::Event(early),
+                    Record::Wait(wait(WaitState::Open)),
+                ]);
+                assert!(
+                    tod_core::predicates::i3_a(&missed).is_clean(),
+                    "the missed lookup leaves every state predicate clean"
+                );
+                let failing = registration(&mark, &start, &missed);
+                assert_eq!(concerns(&failing), i3_b, "a completion left pending");
+                assert_eq!(failing.premise_count("registration"), 1);
+                let late = registration(&mark, &snapshot(Vec::new()), &missed);
+                assert_eq!(late.premise_count("registration"), 0, "a late arrival");
+            }
+            let mut theirs = wait(WaitState::Open);
+            theirs.task = TaskId::mint(START, 7).expect("an id");
+            let owner = snapshot(vec![Record::Event(handled.clone()), Record::Wait(theirs)]);
+            assert_eq!(
+                concerns(&registration(&mark, &start, &owner)),
+                i3_b,
+                "the lease's task, not the stored wait's, names the completion"
+            );
             let open = after(WaitState::Open);
             let unjudged = |start: Vec<Record>| {
-                let tally = registration(correlation(), &snapshot(start), &open);
+                let tally = registration(&mark, &snapshot(start), &open);
                 assert!(tally.is_clean());
                 assert_eq!(tally.premise_count("registration"), 0);
             };
@@ -685,6 +750,20 @@ mod tests {
             let mut settled = completion;
             settled.status = EventStatus::Handled;
             unjudged(vec![Record::Event(settled)]);
+            for verb in [Verb::Claim(task()), Verb::RegisterWait(correlation())] {
+                let lease = if matches!(verb, Verb::Claim(_)) {
+                    mark.lease.clone()
+                } else {
+                    None
+                };
+                let other = Mark {
+                    slot: SlotId(0),
+                    verb,
+                    lease,
+                };
+                let tally = registration(&other, &start, &open);
+                assert_eq!(tally.premise_count("registration"), 0);
+            }
         }
     }
 }

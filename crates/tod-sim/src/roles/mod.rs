@@ -9,18 +9,24 @@ use tod_core::records::{
     Event, EventStatus, Operation, OperationState, Task, TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::{DenialKind, Kernel, KernelError};
 
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext};
 
+pub const CLAIM: u16 = 0x0200;
+
+/// `Acted`: the step took an action, whatever its verb answered. `Idle`: nothing was enabled, or the only
+/// enabled attempt is held on unchanged state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Did {
     Acted,
     Idle,
 }
 
+/// One role's step over a slot context: it does one enabled thing and says whether it did, and it reports a
+/// failure of the case by its return value.
 pub trait Role: Send {
     /// # Errors
     ///
@@ -44,7 +50,8 @@ pub enum Class {
 
 /// The one classification of a verb's error. `moved` says that the caller found the record the verb needed in
 /// another state after the call, so `IllegalTransition` names a state that moved under the call: a claim whose
-/// task left `Pending` and `Running`, a park whose wait a nested settlement closed.
+/// task is `Done` or `Cancelled`, a finish whose task is no longer `Running`, a park whose wait a nested
+/// settlement closed.
 ///
 /// # Errors
 ///
@@ -52,7 +59,8 @@ pub enum Class {
 pub fn classify(error: &KernelError, moved: bool) -> Result<Class, Failure> {
     use KernelError as E;
     Ok(match error {
-        E::Denied(_) | E::LeaseLost | E::LeaseHeld | E::TaskCancelled => Class::Refused,
+        E::Denied(DenialKind::Read | DenialKind::Publish) => Class::Refused,
+        E::LeaseLost | E::LeaseHeld | E::TaskCancelled => Class::Refused,
         E::OutcomeUnknown | E::SourceUnreadable => Class::Refused,
         E::Unavailable => Class::Unavailable,
         E::NotFound(_) => Class::Absent,
@@ -132,7 +140,7 @@ pub fn rows(snapshot: &Snapshot, task: &Task, planned: &PlannedTask) -> Vec<RowS
 
 /// Runs `act`, which returns the class of its verb's error, unless the memory holds `attempt` on the current
 /// state. The memory holds `attempt` where `act` changed nothing, and after `Contended` with the state the
-/// attempt ended on, so the attempt runs again only behind another slot's change.
+/// attempt ended on. A state change by any slot makes `attempt` eligible to run again.
 ///
 /// # Errors
 ///
@@ -155,6 +163,7 @@ pub fn attempt(
 
 /// Calls a fenced verb under the slot's lease value, `None` where the slot holds none. `LeaseLost` and
 /// `TaskCancelled` drop the lease value; the slot never tests the token or the expiry itself.
+#[must_use = "a fenced verb's error is classified by the caller"]
 pub fn fenced<T>(
     ctx: &mut SlotContext,
     verb: Verb,
@@ -217,10 +226,10 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
         if let Some(task) = task.filter(|task| claimable(ctx, &snapshot, task, planned))
             && !ctx.tried(key)
         {
-            candidates.push((key, task.id));
+            candidates.push((ordinal, (key, task.id)));
         }
     }
-    let Some((key, task)) = ctx.pick(candidates) else {
+    let Some((key, task)) = ctx.pick(CLAIM, candidates) else {
         return Ok(Did::Idle);
     };
     attempt(ctx, key, |ctx| {
@@ -233,13 +242,14 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
         };
         let now = ctx.world().snapshot();
         let state = now.task(task).map(|held| held.state);
-        let moved = !matches!(state, Some(TaskState::Pending | TaskState::Running));
+        let moved = matches!(state, Some(TaskState::Done | TaskState::Cancelled));
         classify(&error, moved).map(Some)
     })
 }
 
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
-/// dropped when the finish applies, or when the stored task is already `Done` or `Cancelled`.
+/// dropped when the finish answers `Ok`. Where the stored task is `Done` or `Cancelled`, or no row is open and
+/// one is passed, the step sets the value aside and returns `Did::Acted`.
 ///
 /// # Errors
 ///
@@ -257,13 +267,13 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
     let Some((ordinal, held, planned)) = planned else {
         return Ok(Did::Idle);
     };
-    if matches!(held.state, TaskState::Done | TaskState::Cancelled) {
+    let rows = rows(&snapshot, held, planned);
+    let blocked = !rows.contains(&RowState::Open) && rows.contains(&RowState::Passed);
+    if blocked || matches!(held.state, TaskState::Done | TaskState::Cancelled) {
         ctx.drop_lease();
-        return Ok(Did::Idle);
+        return Ok(Did::Acted);
     }
-    let closed = rows(&snapshot, held, planned)
-        .iter()
-        .all(|&row| row == RowState::Closed);
+    let closed = rows.iter().all(|&row| row == RowState::Closed);
     if !closed || held.state != TaskState::Running {
         return Ok(Did::Idle);
     }
@@ -433,6 +443,7 @@ mod tests {
         let (work, _) = planned(&rig, &mut slot);
         claim(&mut slot, &work).expect("a claim");
         let task = slot.lease().expect("a lease").task;
+        let expiry = slot.lease().expect("a lease").expires_at;
         rig.shared.world.host().destination().drop_next_request();
         assert_eq!(
             step_and_dispatch(&rig, &mut slot, task),
@@ -440,16 +451,61 @@ mod tests {
         );
         assert_eq!(
             finish(&mut slot, &work),
-            Ok(Did::Idle),
-            "the passed row bars the finish"
+            Ok(Did::Acted),
+            "the passed row bars the finish, and the slot sets the blocked task aside"
         );
+        assert!(slot.lease().is_none());
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Idle));
+        assert_eq!(claim(&mut slot, &work), Ok(Did::Idle), "no candidate");
         let mut other = rig.slot(B, 0);
-        let expiry = slot.lease().expect("a lease").expires_at;
-        rig.shared
-            .world
-            .move_store(Timestamp::from_millis(expiry.as_millis() + 1));
+        rig.shared.world.move_store(past(expiry));
         assert_eq!(claim(&mut other, &work), Ok(Did::Idle));
-        assert_eq!(starts(&rig, B, claims), 0);
+        assert_eq!(claim(&mut slot, &work), Ok(Did::Idle));
+        assert_eq!(starts(&rig, B, claims) + starts(&rig, A, claims), 1);
+        let snapshot = rig.shared.world.snapshot();
+        let held = snapshot.task(task).expect("the task");
+        assert_eq!(
+            held.state,
+            TaskState::Running,
+            "the blocked task stays unfinished"
+        );
+        let finishes =
+            |verb: &Verb| matches!(verb, Verb::CommitStep { handled, .. } if handled.is_empty());
+        assert_eq!(starts(&rig, A, finishes), 0);
+    }
+
+    #[test]
+    fn a_slot_that_set_a_blocked_task_aside_claims_other_work() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (first, blocked) = planned(&rig, &mut slot);
+        rig.shared.world.push(0, arrival("k2"));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let event = taken.expect("an intake").stored[0];
+        let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+        let ready = bound.expect("a bind").expect("a new task");
+        let delivery = DeliveryId::new(source(0), DeliveryKey::new("k2").expect("a valid key"));
+        let second = PlannedTask::new(vec![Row::new(delivery, RowKind::Effect(to(1)))], false);
+        let work = ExpectedWork::new(vec![first.tasks[0].clone(), second]);
+        assert_eq!(claim(&mut slot, &first), Ok(Did::Acted));
+        assert_eq!(slot.lease().map(|lease| lease.task), Some(blocked));
+        assert_eq!(rig.decisions(), [(A, super::CLAIM, 1 << 32)]);
+        rig.shared.world.host().destination().drop_next_request();
+        assert_eq!(
+            step_and_dispatch(&rig, &mut slot, blocked),
+            OperationState::Unknown
+        );
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
+        assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
+        assert_eq!(slot.lease().map(|lease| lease.task), Some(ready));
+        let last = rig.decisions().last().copied();
+        assert_eq!(
+            last,
+            Some((A, super::CLAIM, (1 << 32) | 1)),
+            "one candidate, plan ordinal 1"
+        );
     }
 
     #[test]
@@ -531,6 +587,7 @@ mod tests {
         let key = Key::Task(TaskId::mint(Timestamp::from_millis(1), 1).expect("an id"));
         let classes = [
             (KernelError::Denied(DenialKind::Publish), Class::Refused),
+            (KernelError::Denied(DenialKind::Read), Class::Refused),
             (KernelError::LeaseLost, Class::Refused),
             (KernelError::LeaseHeld, Class::Refused),
             (KernelError::TaskCancelled, Class::Refused),
@@ -715,6 +772,88 @@ mod tests {
         assert!(!slot.tried(key));
     }
 
+    fn host_kernel(world: &crate::world::World) -> tod_kernel::Kernel {
+        let worker = tod_core::records::WorkerId::mint(START, 99).expect("an id");
+        tod_kernel::Kernel::new(world.host().ports(), worker)
+    }
+
+    fn before_calls(rig: &Rig, slot: crate::ports::SlotId) -> u32 {
+        let seen = rig.engine.seen();
+        let count = seen
+            .iter()
+            .filter(|entry| matches!(entry, Seen::Before(at, _) if *at == slot));
+        u32::try_from(count.count()).expect("a small count")
+    }
+
+    #[test]
+    fn a_claim_whose_task_a_nested_cancel_ended_is_a_moved_outcome() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (work, task) = planned(&rig, &mut slot);
+        let world = std::sync::Arc::clone(&rig.shared.world);
+        rig.engine.nest(A, before_calls(&rig, A), move || {
+            host_kernel(&world).cancel_task(task).expect("a cancel");
+        });
+        assert_eq!(
+            claim(&mut slot, &work),
+            Ok(Did::Acted),
+            "Moved, not a failure"
+        );
+        assert!(slot.lease().is_none());
+        let state = rig
+            .shared
+            .world
+            .snapshot()
+            .task(task)
+            .map(|held| held.state);
+        assert_eq!(state, Some(TaskState::Cancelled));
+        assert!(rig.engine.unused().is_empty(), "the nested cancel ran");
+        rig.engine.release();
+    }
+
+    #[test]
+    fn finish_sets_aside_a_done_or_cancelled_task_as_an_action() {
+        for cancel in [false, true] {
+            let rig = rig();
+            let (mut first, mut second) = (rig.slot(A, 0), rig.slot(B, 0));
+            let (work, task) = planned(&rig, &mut first);
+            claim(&mut first, &work).expect("a claim");
+            let expiry = first.lease().expect("a lease").expires_at;
+            if cancel {
+                host_kernel(&rig.shared.world)
+                    .cancel_task(task)
+                    .expect("a cancel");
+            } else {
+                rig.shared.world.move_store(past(expiry));
+                claim(&mut second, &work).expect("a claim past the expiry");
+                step_and_dispatch(&rig, &mut second, task);
+                assert_eq!(finish(&mut second, &work), Ok(Did::Acted));
+            }
+            let state = rig
+                .shared
+                .world
+                .snapshot()
+                .task(task)
+                .map(|held| held.state);
+            let terminal = if cancel {
+                TaskState::Cancelled
+            } else {
+                TaskState::Done
+            };
+            assert_eq!(state, Some(terminal));
+            assert_eq!(first.lease().map(|lease| lease.task), Some(task));
+            assert_eq!(
+                finish(&mut first, &work),
+                Ok(Did::Acted),
+                "cancel: {cancel}"
+            );
+            assert!(first.lease().is_none());
+            assert_eq!(finish(&mut first, &work), Ok(Did::Idle));
+            let finishes = |verb: &Verb| matches!(verb, Verb::CommitStep { handled, .. } if handled.is_empty());
+            assert_eq!(starts(&rig, A, finishes), 0);
+        }
+    }
+
     #[test]
     fn every_other_error_takes_the_wildcard_arm() {
         let others = [
@@ -725,6 +864,8 @@ mod tests {
             KernelError::PayloadMissing,
             KernelError::TooLarge,
             KernelError::NotLeased,
+            KernelError::Denied(DenialKind::Oversight),
+            KernelError::Trace(tod_core::trace::TraceError::UnknownTrace),
         ];
         for error in others {
             for moved in [false, true] {

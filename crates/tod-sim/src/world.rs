@@ -50,8 +50,14 @@ pub struct World {
 }
 
 const fn shifted(at: Timestamp, offset: i64) -> Timestamp {
-    Timestamp::from_millis(at.as_millis().saturating_add_signed(offset))
+    let shifted = at.as_millis().checked_add_signed(offset);
+    Timestamp::from_millis(shifted.expect("a slot clock at its offset is a valid timestamp"))
 }
+
+const _: () = assert!(
+    usize::BITS >= u64::BITS,
+    "the rig reads each push ordinal as a usize"
+);
 
 fn checked<T>(minted: Option<T>) -> T {
     minted.expect("the store clock lies inside the time range of an id")
@@ -104,7 +110,7 @@ impl World {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
             let committed = host.record_store().commit(setup);
-            committed.expect("a fresh store takes the fixture's records");
+            committed.expect("a fresh store takes the fixture's records, each source named once");
         }
         Self {
             host,
@@ -115,6 +121,8 @@ impl World {
         }
     }
 
+    /// The unwrapped host handle, for the observer's reads and a test's setup. Arrivals go through `push`, which
+    /// keeps the world's log of pushes, and clock moves through `move_store`.
     pub const fn host(&self) -> &InMemoryPorts {
         &self.host
     }
@@ -151,7 +159,8 @@ impl World {
 
     /// # Panics
     ///
-    /// Where the slot's clock lies outside the time range of an id.
+    /// Where the slot's clock lies outside the time range of an id, and where adding `offset` to the store
+    /// clock overflows or underflows.
     pub fn fill(&self, slot: SlotId, offset: i64, engine: Arc<dyn Engine>) -> Filled {
         let adapters = Arc::new(self.host.worker());
         let at = shifted(self.store_time(), offset);
@@ -210,10 +219,10 @@ impl World {
                 Some(Record::SourceCursor(cursor)) => cursor.position,
                 _ => Position::START,
             };
-            let stored = length(position);
+            let stored_length = length(position);
             let acked = length(intake.acked(source));
             let pushed = pushes.get(source).cloned().unwrap_or_default();
-            SourceLog::new(source.clone(), pushed, stored, acked)
+            SourceLog::new(source.clone(), pushed, stored_length, acked)
         });
         let destinations = self.fixture.destinations.iter().map(|destination| {
             let writes = to
@@ -232,8 +241,8 @@ impl World {
 #[cfg(test)]
 pub(crate) mod testing {
     use std::collections::BTreeSet;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::intake::Arrival;
@@ -241,7 +250,7 @@ pub(crate) mod testing {
 
     use super::{Fixture, FixtureSource, World};
     use crate::ports::scripted::Scripted;
-    use crate::ports::{Method, Outcome, SlotId};
+    use crate::ports::{Method, Outcome, SlotId, hold};
     use crate::slot::{Shared, SlotContext};
 
     pub(crate) const START: Timestamp = Timestamp::from_millis(1_000_000);
@@ -277,6 +286,7 @@ pub(crate) mod testing {
     pub(crate) struct Rig {
         pub(crate) engine: Arc<Scripted>,
         pub(crate) shared: Shared,
+        pub(crate) decisions: Arc<Mutex<Vec<(SlotId, u16, u64)>>>,
     }
 
     pub(crate) fn rig() -> Rig {
@@ -288,16 +298,29 @@ pub(crate) mod testing {
                 raised.fetch_add(1, Ordering::Relaxed);
             }
         });
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&decisions);
         let shared = Shared {
             world: Arc::new(World::new(5, START, fixture())),
             engine: engine.clone(),
             applied,
             words: BTreeSet::new(),
+            decide: Arc::new(move |slot, kind, value| {
+                hold(&sink, "decisions").push((slot, kind, value));
+            }),
         };
-        Rig { engine, shared }
+        Rig {
+            engine,
+            shared,
+            decisions,
+        }
     }
 
     impl Rig {
+        pub(crate) fn decisions(&self) -> Vec<(SlotId, u16, u64)> {
+            hold(&self.decisions, "decisions").clone()
+        }
+
         pub(crate) fn slot(&self, slot: SlotId, offset: i64) -> SlotContext {
             let stream = InMemoryEntropy::new(u64::from(slot.0));
             SlotContext::new(slot, self.shared.clone(), stream, offset)
@@ -435,6 +458,14 @@ mod tests {
         world.move_store(at(1));
         assert_eq!(world.store_time(), at(10_000));
         drop((ahead, behind));
+    }
+
+    #[test]
+    #[should_panic(expected = "a slot clock at its offset is a valid timestamp")]
+    fn a_fill_whose_offset_leaves_the_timestamp_range_panics() {
+        let world = World::new(5, Timestamp::from_millis(10), fixture());
+        let engine = Arc::new(Scripted::default());
+        let _ = world.fill(A, -20, engine);
     }
 
     #[test]
