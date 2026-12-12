@@ -10,8 +10,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     CancelRule, CompartmentId, CorrelationId, EffectKind, EventId, EventStatus, FencingToken,
-    GoalVersion, Key, OperationId, OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState,
-    Timestamp, Trigger, Wait, WaitState, WorkerId,
+    GoalVersion, Key, OperationId, OperationState, Scope, ScopeId, Serves, SourceCursor, SourceId,
+    Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     DueWait, EffectRequest, LEASE_TERM_MS, Lease, SettleOutcome, Settlement, Step, StepEnd,
@@ -1422,6 +1422,39 @@ mod acceptance {
             );
             assert_eq!(rig.operation(other).task, bystander, "{run}");
 
+            let foreign = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let unreadable = CompartmentId::of(foreign);
+            let elsewhere = SourceId::new("elsewhere").unwrap();
+            let cursor = SourceCursor::new(
+                elsewhere.clone(),
+                STALE_AFTER_MS,
+                foreign,
+                unreadable,
+                rig.at(),
+            );
+            rig.put(Record::SourceCursor(cursor));
+            rig.ports
+                .intake()
+                .push(&elsewhere, arrival("foreign").with_task(task));
+            let [unread] = earlier.kernel.intake(&elsewhere, 8).unwrap().stored[..] else {
+                panic!("{run}: one stored event of the foreign source")
+            };
+            let event = rig.event(unread);
+            assert_eq!(
+                (event.compartment, event.task, event.status),
+                (unreadable, Some(task), EventStatus::Pending),
+                "{run}: bound to the task in a compartment of its own"
+            );
+            for scope in [child, rig.scope] {
+                assert!(
+                    !scope_of(&rig, scope).authority.can_read(unreadable),
+                    "{run}: {scope:?} grants no read of the foreign compartment"
+                );
+            }
+            let mut pending = rows.pending.to_vec();
+            pending.push(unread);
+            pending.sort();
+
             let expect = |waits: [CorrelationId; 4]| {
                 WakeContext::new(
                     rig.task(task).0,
@@ -1431,7 +1464,7 @@ mod acceptance {
                     ],
                     operations.iter().map(|&id| rig.operation(id)).collect(),
                     waits.iter().map(|&id| rig.wait(id)).collect(),
-                    rows.pending.to_vec(),
+                    pending.clone(),
                 )
             };
             let judge = |served: &WakeContext, waits: [CorrelationId; 4], what: &str| {
@@ -1454,8 +1487,8 @@ mod acceptance {
                     "{run}: {what}: the waits in state and id order"
                 );
                 assert_eq!(
-                    served.pending_events, rows.pending,
-                    "{run}: {what}: the pending ids in key order"
+                    served.pending_events, pending,
+                    "{run}: {what}: every bound pending id in key order"
                 );
             };
             let [open_low, open_high] = rows.open;
