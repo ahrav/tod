@@ -24,13 +24,13 @@ mod records {
 
         #[test]
         fn every_split_of_the_text_gets_its_own_id() {
-            let text = "abcdefghijklmnopqrstuvwxyz0123456789_-.".repeat(4)[..128].to_owned();
+            let text = &"abcdefghijklmnopqrstuvwxyz0123456789_-.".repeat(4)[..128];
             let mut kept: HashMap<OperationId, (usize, usize)> = HashMap::new();
             for n in 2..=128 {
                 for k in 1..=64.min(n - 1) {
                     let id = derive(&text[..k], &text[k..n]);
                     if let Some(first) = kept.insert(id, (n, k)) {
-                        panic!("{first:?} and {:?} share one id", (n, k));
+                        panic!("(n, k) = {first:?} and {:?} share one id", (n, k));
                     }
                 }
             }
