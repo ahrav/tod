@@ -2005,10 +2005,12 @@ mod conformance {
                 let other_kind = std::panic::catch_unwind(|| {
                     InMemoryRunner::default()
                         .fail_next(FailedCall::SubmitApplied, PortErrorKind::Refused);
-                });
-                assert!(
-                    other_kind.is_err(),
-                    "an applied submission fails with OutcomeUnknown alone"
+                })
+                .expect_err("an applied submission fails with OutcomeUnknown alone");
+                assert_eq!(
+                    other_kind.downcast_ref::<&str>(),
+                    Some(&"an applied submission fails with OutcomeUnknown alone"),
+                    "the control names its rule"
                 );
             }
 

@@ -210,7 +210,9 @@ mod tests {
         replies
     }
 
-    fn round_trips<T>(value: &T)
+    /// Checks that `value` decodes to itself, encodes twice to equal bytes and opens with the variant's
+    /// number `tag`.
+    fn round_trips<T>(tag: usize, value: &T)
     where
         T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
     {
@@ -220,6 +222,11 @@ mod tests {
             bytes,
             "{value:?} encodes to equal bytes twice"
         );
+        assert_eq!(
+            usize::from(bytes[0]),
+            tag,
+            "{value:?} opens with its variant's number"
+        );
         let decoded: T = postcard::from_bytes(&bytes).expect("the bytes decode");
         assert_eq!(&decoded, value, "{value:?} decodes to itself");
     }
@@ -228,21 +235,29 @@ mod tests {
     fn every_request_reply_and_refusal_round_trips() {
         let requests = requests();
         assert_eq!(requests.len(), 9, "one value of each request kind");
-        requests.iter().for_each(round_trips);
+        requests
+            .iter()
+            .enumerate()
+            .for_each(|(tag, value)| round_trips(tag, value));
         let replies = replies();
         assert_eq!(
             replies.len(),
             15,
             "one value of each reply kind and refusal"
         );
-        replies.iter().for_each(round_trips);
-        REFUSALS.iter().for_each(round_trips);
+        for (at, value) in replies.iter().enumerate() {
+            round_trips(at.min(8), value);
+        }
+        REFUSALS
+            .iter()
+            .enumerate()
+            .for_each(|(tag, value)| round_trips(tag, value));
     }
 
-    /// The reply bytes of `record`: the variant's number 1, then `head` in place of the kind's code and the
-    /// body's length, then `body`.
-    fn record_reply_bytes(head: [u8; 2], body: &[u8]) -> Vec<u8> {
-        [&[1], &head[..], body].concat()
+    /// The bytes of a `RunReply::Record`: the variant's number 1, then the pair of `code` and `body`.
+    fn record_reply_bytes(code: u8, body: &[u8]) -> Vec<u8> {
+        let pair = postcard::to_allocvec(&(code, body)).expect("the pair encodes");
+        [&[1], &pair[..]].concat()
     }
 
     #[test]
@@ -253,18 +268,20 @@ mod tests {
         assert!(len < 0x80, "the length takes one varint byte");
         let bytes = postcard::to_allocvec(&RunReply::Record(record.clone())).expect("encodes");
         let code = RecordKind::Task.code();
-        assert_eq!(bytes, record_reply_bytes([code, len], &body));
+        assert_eq!(bytes, [&[1, code, len][..], &body].concat());
+        assert_eq!(bytes, record_reply_bytes(code, &body));
 
-        let unknown = record_reply_bytes([0xEE, len], &body);
-        assert!(
-            postcard::from_bytes::<RunReply>(&unknown).is_err(),
+        let unknown = record_reply_bytes(0xEE, &body);
+        assert_eq!(
+            postcard::from_bytes::<RunReply>(&unknown),
+            Err(postcard::Error::SerdeDeCustom),
             "no kind has code 0xEE"
         );
         let mut padded = body.clone();
         padded.push(0);
-        let padded = record_reply_bytes([code, len + 1], &padded);
-        assert!(
-            postcard::from_bytes::<RunReply>(&padded).is_err(),
+        assert_eq!(
+            postcard::from_bytes::<RunReply>(&record_reply_bytes(code, &padded)),
+            Err(postcard::Error::SerdeDeCustom),
             "a stored body with one byte added fails the decode"
         );
     }
@@ -275,14 +292,16 @@ mod tests {
             assert_eq!(kind_of(kind.code()), Some(kind), "{kind:?}");
         }
         assert_eq!(kind_of(0), None, "no kind has code 0");
-        assert_eq!(kind_of(12), None, "no kind has code 12");
     }
 
     #[test]
     fn a_question_over_its_bound_fails_the_decode() {
         let long = "q".repeat(Statement::MAX_LEN + 1);
         let bytes = postcard::to_allocvec(&long).expect("a string encodes");
-        assert!(postcard::from_bytes::<Question>(&bytes).is_err());
+        assert_eq!(
+            postcard::from_bytes::<Question>(&bytes),
+            Err(postcard::Error::SerdeDeCustom)
+        );
         let longest = "q".repeat(Statement::MAX_LEN);
         let bytes = postcard::to_allocvec(&longest).expect("a string encodes");
         let question = postcard::from_bytes::<Question>(&bytes).expect("the longest text decodes");

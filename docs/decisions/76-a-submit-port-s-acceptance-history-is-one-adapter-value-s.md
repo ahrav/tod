@@ -23,6 +23,9 @@ The helper holds four rules that the submit suite owes every adapter, beside its
    since through the trait alone a wrong adapter fails it by chance.
 4. Reach: one adapter value, as above.
 
+Unit cases also run rules 1 and 2 over an adapter that keeps a high watermark and one that keys an id by its
+draw alone, and each fails the helper.
+
 The helper's bounds become `submit: &(dyn Fn(CorrelationId, R) -> Result<Submitted, PortError> + Sync)` and
 `R: Send + Sync`, so the eight threads share the closure, and the three public `conformance` functions keep
 their parameters.
