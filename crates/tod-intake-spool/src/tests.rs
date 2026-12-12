@@ -3436,8 +3436,8 @@ fn a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_
 
 /// The spool's own writes keep the log within what `open` admits. Under an open handle, a log of `MAX_FRAMES`
 /// whole frames, and one a single frame short of room for the file's pages and `GROWTH` more, refuses an append
-/// and an advancing acknowledgement with `LOG_FULL` and keeps its length; a log one write's growth under the
-/// bound takes both. The log is made as in
+/// and an advancing acknowledgement with `LOG_FULL` and keeps its length, and one a single frame short of room
+/// for the pages and twice `GROWTH` refuses an append; a log at each write's room takes it. The log is made as in
 /// `a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_file`, with no bytes written.
 #[test]
 fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes() {
@@ -3470,19 +3470,22 @@ fn log_room(dir: &Path, log: &Path) {
     let length = |frames: u64| 32 + frames * frame + frame - 1;
     set_len(log, length(super::MAX_FRAMES));
     let handle = IntakeSpool::open(dir).expect("a log at the bound opens");
-    let room = |handle: &IntakeSpool| {
+    let room = |handle: &IntakeSpool, growth: u64| {
         let kept = handle.lock();
         let connection = kept.as_ref().expect("a live connection");
         let pages: i64 = connection
             .query_row("PRAGMA page_count", [], |row| row.get(0))
             .expect("read the page count");
-        super::MAX_FRAMES - u64::try_from(pages).expect("a count") - super::GROWTH
+        super::MAX_FRAMES - u64::try_from(pages).expect("a count") - growth
     };
     let name = source("producer");
     let full = tod_core::port_error::PortError::new(PortErrorKind::Refused, super::LOG_FULL);
     for (frames, what) in [
         (super::MAX_FRAMES, "at the bound"),
-        (room(&handle) + 1, "one frame short of room"),
+        (
+            room(&handle, super::GROWTH) + 1,
+            "one frame short of an ack's room",
+        ),
     ] {
         set_len(log, length(frames));
         assert_eq!(
@@ -3512,11 +3515,18 @@ fn log_room(dir: &Path, log: &Path) {
             "no acknowledgement {what}"
         );
     }
-    set_len(log, length(room(&handle)));
+    set_len(log, length(room(&handle, 2 * super::GROWTH) + 1));
+    assert_eq!(
+        handle.append(&name, &arrival("b")),
+        Err(full.clone()),
+        "append one frame short of its room"
+    );
+    assert_eq!(handle.last(&name), Ok(at(BASE + 1)), "no position issued");
+    set_len(log, length(room(&handle, super::GROWTH)));
     handle
         .ack(&name, at(BASE + 1))
         .expect("an ack one write under the bound");
-    set_len(log, length(room(&handle)));
+    set_len(log, length(room(&handle, 2 * super::GROWTH)));
     let taken = handle
         .append(&name, &arrival("b"))
         .expect("an append one write under the bound");
@@ -3528,6 +3538,85 @@ fn log_room(dir: &Path, log: &Path) {
         "the taken writes are read"
     );
     drop(handle);
+}
+
+/// An append that the frame bound admits leaves room to acknowledge it. With the handle's bound lowered to the
+/// file's pages and twice `GROWTH` beside an empty log, an append of a full payload takes a position and the next
+/// append answers `LOG_FULL`; after the last close, a new handle under the same bound acknowledges the delivery
+/// and releases it.
+#[test]
+fn an_append_at_the_bound_leaves_room_to_acknowledge_it() {
+    let mut case = case("drain-room");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let lowered = |bound: Option<u64>| {
+        let mut handle = IntakeSpool::open(&dir).expect("open");
+        let pages: i64 = handle
+            .lock()
+            .as_ref()
+            .expect("a live connection")
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("read the page count");
+        let bound = bound.unwrap_or(u64::try_from(pages).expect("a count") + 2 * super::GROWTH);
+        handle.frames = bound;
+        (handle, bound)
+    };
+    let (handle, bound) = lowered(None);
+    let name = source("producer");
+    let key = DeliveryKey::new("full").expect("a valid key");
+    let kind = EventKind::new("failure-bundle").expect("a valid kind");
+    let full = Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN]);
+    assert_eq!(
+        handle.append(&name, &full),
+        Ok(at(BASE + 1)),
+        "the append at the bound"
+    );
+    assert_eq!(
+        handle.append(&name, &arrival("b")),
+        Err(tod_core::port_error::PortError::new(
+            PortErrorKind::Refused,
+            super::LOG_FULL
+        )),
+        "the next append crosses the bound"
+    );
+    drop(handle);
+    let (handle, _) = lowered(Some(bound));
+    assert_eq!(
+        handle.ack(&name, at(BASE + 1)),
+        Ok(()),
+        "the acknowledgement fits"
+    );
+    assert_eq!(
+        handle.acked(&name),
+        Ok(at(BASE + 1)),
+        "the position is acknowledged"
+    );
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(batch.arrivals(), [], "the delivery is released");
+    drop(handle);
+    case.remove();
+}
+
+/// A reserve above the bound answers no room before the header's read, so an absent or empty log answers it.
+#[test]
+fn a_reserve_above_the_bound_answers_before_the_header_is_read() {
+    let mut case = case("reserve-only");
+    let dir = case.dir(case.path().join("empty"));
+    std::fs::create_dir(&dir).expect("make the directory");
+    let path = dir.join(FILE_NAME);
+    let log = case.file(super::sidecar(&path, "-wal"));
+    for (made, what) in [(false, "absent"), (true, "empty")] {
+        if made {
+            std::fs::write(&log, []).expect("make an empty log");
+        }
+        let max = super::MAX_FRAMES;
+        assert_eq!(
+            [max, max + 1].map(|more| super::within(&path, 4_096, 0, more, max)),
+            [Ok(true), Ok(false)],
+            "a reserve at the bound fits and one past it does not, with the log {what}"
+        );
+    }
+    case.remove();
 }
 
 /// `header_page` reads the page size of a header in either byte order, refuses a log whose length changed

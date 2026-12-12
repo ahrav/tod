@@ -80,6 +80,8 @@ pub struct IntakeSpool {
     base: i64,
     // The native path of `spool.db`, through which `room` finds the log.
     path: PathBuf,
+    // The count of frames that the spool's writes keep the log within: `MAX_FRAMES`, lowered by unit tests.
+    frames: u64,
 }
 
 struct LiveConnection {
@@ -445,6 +447,7 @@ impl IntakeSpool {
             base,
             connection: Mutex::new(Some(connection)),
             path: path.to_owned(),
+            frames: MAX_FRAMES,
         })
     }
 
@@ -482,7 +485,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            room(&write, &self.path)?;
+            self.room(&write, 2 * GROWTH)?;
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -557,6 +560,25 @@ impl IntakeSpool {
         self.connection
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `room` checks, under the write lock and before the write's first statement, that the log beside
+    /// `spool.db` stays within the bound with the file's page count and `growth` frames more. An append
+    /// reserves twice `GROWTH`, so that after any append the bound admits, an acknowledgement's `GROWTH` fits
+    /// beside an empty log.
+    fn room(&self, write: &Connection, growth: u64) -> Result<(), Fault> {
+        let number = |sql| {
+            let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
+            Ok(u64::try_from(found.map_err(Fault::engine("check the log's room"))?).unwrap_or(0))
+        };
+        let (page, pages) = (number("PRAGMA page_size")?, number("PRAGMA page_count")?);
+        let log = optional_metadata(&sidecar(&self.path, "-wal")).map_err(Fault::Open)?;
+        let log = log.map_or(0, |log| log.len());
+        let more = pages.saturating_add(growth);
+        if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
+            return Ok(());
+        }
+        Err(Fault::Refused(LOG_FULL))
     }
 
     /// The source's `(last, acked)`, `(B, B)` for a source with no row. A stored row keeps
@@ -679,7 +701,7 @@ impl Intake for IntakeSpool {
                 return Ok(());
             }
             let name = source.as_str().as_bytes();
-            room(&write, &self.path)?;
+            self.room(&write, GROWTH)?;
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
@@ -977,7 +999,7 @@ fn fits(connection: &Connection, path: &Path, length: u64, log: u64) -> Result<(
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .map_err(OpenError::engine(CHECK))?;
     let page = u64::try_from(page).unwrap_or(0);
-    if page == 0 || length.div_ceil(page) > MAX_PAGES || !within(path, page, log, 0)? {
+    if page == 0 || length.div_ceil(page) > MAX_PAGES || !within(path, page, log, 0, MAX_FRAMES)? {
         return Err(OpenError::Failed {
             step: CHECK,
             code: 0,
@@ -986,30 +1008,17 @@ fn fits(connection: &Connection, path: &Path, length: u64, log: u64) -> Result<(
     Ok(())
 }
 
-fn within(path: &Path, page: u64, log: u64, more: u64) -> Result<bool, OpenError> {
-    let over = |size: u64| (log.saturating_sub(32) / (size + 24)).saturating_add(more) > MAX_FRAMES;
-    Ok(!over(512)
-        || !over(if header_page(path, log)? == Some(page) {
-            page
-        } else {
-            512
-        }))
-}
-
-/// `room` checks that a write on `write` leaves the log beside `path`, the native path of `spool.db`, within
-/// the bound.
-fn room(write: &Connection, path: &Path) -> Result<(), Fault> {
-    let number = |sql| {
-        let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
-        Ok(u64::try_from(found.map_err(Fault::engine("check the log's room"))?).unwrap_or(0))
-    };
-    let (page, pages) = (number("PRAGMA page_size")?, number("PRAGMA page_count")?);
-    let log = optional_metadata(&sidecar(path, "-wal")).map_err(Fault::Open)?;
-    let log = log.map_or(0, |log| log.len());
-    if within(path, page, log, pages.saturating_add(GROWTH)).map_err(Fault::Open)? {
-        return Ok(());
+/// `within` answers whether the log of `log` bytes beside `path`, with `more` frames reserved, stays within
+/// `max` frames, counted as `fits` describes. A reserve above `max` answers `false` before the header's read.
+fn within(path: &Path, page: u64, log: u64, more: u64, max: u64) -> Result<bool, OpenError> {
+    let over = |size: u64| (log.saturating_sub(32) / (size + 24)).saturating_add(more) > max;
+    if !over(512) {
+        return Ok(true);
     }
-    Err(Fault::Refused(LOG_FULL))
+    if more > max {
+        return Ok(false);
+    }
+    Ok(header_page(path, log)? == Some(page) && !over(page))
 }
 
 /// `header_page` reads the 32-byte header of the log beside `path`, which `sound` found a regular file of `log`
