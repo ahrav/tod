@@ -13,8 +13,8 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryKey, DestinationId, EventKind, Scope, ScopeId,
-    SourceCursor, SourceId, TaskId, Timestamp, WorkerId,
+    Authority, Budget, CompartmentId, Cost, DeliveryKey, DestinationId, EventId, EventKind, Scope,
+    ScopeId, SourceCursor, SourceId, TaskId, Timestamp, WorkerId,
 };
 use tod_kernel::Kernel;
 
@@ -159,6 +159,14 @@ impl Fixture {
         let kind = EventKind::new("request").expect("a valid label");
         let delivery = DeliveryKey::new(key).expect("a valid delivery key");
         let arrival = Arrival::new(delivery, kind, Vec::new(), key.as_bytes().to_vec());
+        let bound = kernel
+            .bind(self.arrive(kernel, arrival))
+            .expect("bind answers");
+        bound.expect("an event with no correlation id binds to a new task")
+    }
+
+    /// The event that `kernel` stores for `arrival` from the fixture's source, unbound.
+    pub(crate) fn arrive(&self, kernel: &Kernel, arrival: Arrival) -> EventId {
         self.ports.intake().push(&self.source, arrival);
         let taken = kernel
             .intake(&self.source, 1)
@@ -166,8 +174,7 @@ impl Fixture {
         let [event] = taken.stored[..] else {
             panic!("one arrival stores one event");
         };
-        let bound = kernel.bind(event).expect("bind answers");
-        bound.expect("an event with no correlation id binds to a new task")
+        event
     }
 }
 
