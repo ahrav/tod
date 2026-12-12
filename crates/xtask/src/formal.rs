@@ -579,6 +579,26 @@ mod tests {
         }
     }
 
+    fn holds_proof_attribute(text: &str) -> bool {
+        text.contains(concat!("#[kani", "::proof"))
+            || text
+                .split("#[cfg_attr(kani,")
+                .skip(1)
+                .any(|rest| rest.trim_start_matches(' ').starts_with("kani::proof"))
+    }
+
+    #[test]
+    fn only_conditional_proof_attributes_match_the_artifact_map() {
+        assert!(!holds_proof_attribute(
+            "#[cfg_attr(kani, allow(dead_code))]"
+        ));
+        for spaces in ["", " ", "   "] {
+            let proof = format!("#[cfg_attr(kani,{spaces}kani::proof)]");
+            assert!(holds_proof_attribute(&proof), "{proof}");
+        }
+        assert!(holds_proof_attribute(concat!("#[kani", "::proof]")));
+    }
+
     #[test]
     fn no_file_of_the_runner_or_under_verification_holds_the_proof_attributes_text() {
         fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
@@ -600,12 +620,7 @@ mod tests {
         for path in &found {
             let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
             let shown = path.display();
-            for attribute in [
-                concat!("#[kani", "::proof"),
-                concat!("#[cfg_attr", "(kani,"),
-            ] {
-                assert!(!text.contains(attribute), "{shown}");
-            }
+            assert!(!holds_proof_attribute(&text), "{shown}");
             if path.starts_with(crate_dir) && path.extension().is_some_and(|e| e == "rs") {
                 assert!(!text.contains(concat!("cfg(", "kani)")), "{shown}");
                 sources += 1;
