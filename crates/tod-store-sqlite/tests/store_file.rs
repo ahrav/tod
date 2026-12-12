@@ -1020,9 +1020,10 @@ fn pinned_schema() -> Vec<(String, String, String, String)> {
 /// A hand-built empty store of layout 1 opens and moves to layout 2, in either UTF-16 encoding.
 #[test]
 fn a_store_in_utf16_opens() {
-    let parent = fresh("utf16");
+    let mut case =
+        scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-utf16");
     for encoding in ["UTF-16le", "UTF-16be"] {
-        let dir = parent.join(encoding);
+        let dir = case.store(encoding);
         fs::create_dir(&dir).expect("make the store directory");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
         let path = dir.join(FILE_NAME);
@@ -1036,7 +1037,7 @@ fn a_store_in_utf16_opens() {
             "{encoding}: the empty store moves to layout 2"
         );
     }
-    remove(&parent);
+    case.remove();
 }
 
 fn edit_meta_text(path: &Path, sql: &str) {
@@ -2201,14 +2202,17 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
 fn refusal_preserves_an_empty_wal_for_a_reader_or_a_retention_policy() {
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
-    let parent = fresh("empty-wal-retention");
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-empty-wal-retention",
+    );
     for (name, reader, keep, persist) in [
         ("default", false, false, false),
         ("reader", true, false, false),
         ("checkpoint-disabled", false, true, false),
         ("persistent-wal", false, false, true),
     ] {
-        let dir = parent.join(name);
+        let dir = case.store(name);
         drop(SqliteStore::create(&dir, clock()).unwrap());
         let path = dir.join(FILE_NAME);
         let before = listing(&dir);
@@ -2250,7 +2254,7 @@ fn refusal_preserves_an_empty_wal_for_a_reader_or_a_retention_policy() {
             peer.execute_batch("COMMIT").unwrap();
         }
     }
-    remove(&parent);
+    case.remove();
 }
 
 /// When adoption fails before `FULL` verification, the empty log and its index remain beside the main file.
