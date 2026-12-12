@@ -36,4 +36,6 @@ and 4 read.
 A host that runs the Kani lanes holds the completed Kani 0.68.0 setup with CBMC 6.11.0 and its toolchain
 `nightly-2026-08-21`, the workspace's Rust and a C compiler, with `cargo kani` found by cargo as a subcommand
 from the workspace's root; "Tool pins and what a worker needs" holds the rest. A host without the prover gets
-`UNRUN kani absent` on each lane and status 2.
+`UNRUN kani absent` on each lane and status 2. The probe `cargo kani --version` can start the tool's own setup on a host that
+lacks a completed one; the pinned setup is the host's precondition, and rules 3 and 4 judge the version that
+then answers.

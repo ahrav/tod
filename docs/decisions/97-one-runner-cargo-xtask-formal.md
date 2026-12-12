@@ -53,7 +53,7 @@ captured standard output and then its standard error follow the lane's line on s
 command: (1) a manifest breaks the scoping table's text rule, `UNRUN kani table: <path> line <n>`, or
 `UNRUN kani table: <path> unreadable`, which is also the cause where the manifest is no regular file or a
 link stands on its path below the root (the root canonicalized and joined with the path differs from the
-joined path canonicalized), so the text that rule 1 reads is the text that the prover reads. The root manifest holds the header `[workspace.metadata.kani.flags]`,
+joined path canonicalized), so on a checkout that no one writes during the run the text that rule 1 reads is the text that the prover reads. The root manifest holds the header `[workspace.metadata.kani.flags]`,
 and a line of it that holds `kani` is that header, followed by `package = ["tod-core"]` and then by blank
 lines alone up to a table header (a line whose first character other than a space or a tab is `[`) or the
 file's end, since TOML keeps a key behind a blank line in the same table; a root manifest without the header
@@ -145,6 +145,11 @@ its process group. **One run at a target directory at a time.** Two runs that re
 directory share the prover's build and model files under it: two calls of the launcher for the two `i2` rows
 at one root, or two checkouts under one `CARGO_TARGET_DIR` or `build.target-dir`, and a bare `cargo kani` in
 either. A caller starts one run at a target directory at a time, and keeps the prover's outputs of one
-checkout apart from another's; the runner takes no lock. The results keep the labels, bounds, assumptions and limits of "Results of the four Kani
+checkout apart from another's; the runner takes no lock.
+**A still checkout.** Rule 1 reads the two manifests once for each lane, before the probe; cargo and the
+prover open them, the harness file and the core's sources by path afterwards, and the runner neither locks
+them nor reads them again. A caller keeps the checkout unwritten while a lane runs; a change between rule 1
+and the prover's read is outside what a lane's line says, and the records ticket of this increment adds each
+lane's file set with the digest record. The results keep the labels, bounds, assumptions and limits of "Results of the four Kani
 rows": every lane's pass is `exhaustive-within-bounds` within its row's bounds and under its row's assumptions,
 and none is a proof of the property in general.
