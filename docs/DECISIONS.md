@@ -4118,10 +4118,14 @@ stays `Running` and a later finish is judged afresh.
 - The finish reads through indexed entries with the host's own reach, never through `read`. Its commit puts the
   task under the version read first, which guards the set of the task's operations, and checks each scope of the
   chain and each counted link with its counted claim. A moved guard starts a fresh judgment, so a result that turns
-  `Disputed` under the finish gives `Unproven(ProtectedCheck)`. Before a passing verdict stands, the finish walks
-  `OwnerLinkTo` again where a link counts or where the links filled a page or more, and `ResultOf` again where the
-  results filled a page or more; where either walk returns other ids or versions, the step plans again. A walk
-  shorter than one page is one read of one committed state. The second walk compares (id, store version) pairs as
+  `Disputed` under the finish gives `Unproven(ProtectedCheck)`. Before a passing verdict stands, and before a
+  refusal over the results stands, the finish walks `OwnerLinkTo` again where a link counts or where the links
+  filled a page or more, and `ResultOf` again where the results filled a page or more; where either walk returns
+  other ids or versions, the step plans again, within the bound on attempts that every plan has. So a peer's
+  commit between the read of the links and the read of the results makes the step plan again, and a finish that
+  each committed state passes commits; a state that fails in both readings is still refused. A counted link whose
+  evidence holds other than one blob is refused from the page that holds it, one read of one committed state. A
+  walk shorter than one page is one read of one committed state. The second walk compares (id, store version) pairs as
   each page is read and keeps no second copy of the records. This catches a change to a link or a result that was read, and a
   row that entered the entry between the two walks; a row that enters and leaves between them escapes it, and only
   a revision of the finding that every link and result writer advances closes that case. A verdict over more links
@@ -4183,7 +4187,12 @@ stops that attempt. The second walks above make the step plan again on a change,
 second walk, to a row the first walk returned, and on a row that entered the entry in that span. A change after the
 second walk to a row the commit does not check, a row that enters and leaves between the walks, a link first
 committed after a single-read walk of links of which none counts, and a result first committed after a
-single-read walk of results are ordered after that finish.
+single-read walk of results escape these walks. Two walks can also return equal sequences of a paged entry while
+its rows moved between their pages: a judging row that enters behind both walks' cursors and stays through the
+commit escapes the two equal walks, so `Done` can commit where no committed state passed `ProtectedCheck`. The
+closure is a revision for each finding that every link and result writer advances in its own commit, read ahead
+of both walks and guarded by the finishing commit. The kernel has no writer of links or results yet, and the first
+ticket that adds one owes that revision.
 
 **What the mutation runs added.** cargo-mutants over `tod-kernel` and `crates/tod-core/src/machines.rs` left ten
 mutants alive. Five get rows in the three graded cases of `crates/tod-kernel/tests/acceptance_p3_finish.rs`.
