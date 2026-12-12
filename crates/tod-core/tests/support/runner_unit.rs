@@ -497,6 +497,10 @@ enum Fault {
     NoRunIsUnavailable,
     ThirdReplyIsAnotherId,
     ThirdReplyIsStepped,
+    /// When the named run has request `seq` outstanding, the last such run in `Seen::runs` receives the reply.
+    AnswersTheLatestAsker,
+    /// When the named run has request `seq` outstanding, every such run in `Seen::runs` receives the reply.
+    AnswersEveryAsker,
 }
 
 /// The in-memory runner with the rule `fault` broken; with `None` it passes every call through.
@@ -544,6 +548,22 @@ impl Wrong {
             return Err(PortError::new(PortErrorKind::Unavailable, "no run"));
         }
         Ok(())
+    }
+
+    /// Under `AnswersTheLatestAsker` and `AnswersEveryAsker`, when the inner run `own` has request `seq`
+    /// outstanding, `askers` returns the inner ids that have it outstanding, in `Seen::runs` order.
+    fn askers(&self, own: CorrelationId, seq: u64) -> Vec<CorrelationId> {
+        let asks =
+            |inner: CorrelationId| self.inner.log(inner).last() == Some(&RunEvent::Asked(seq));
+        let strays = matches!(
+            self.fault,
+            Some(Fault::AnswersTheLatestAsker | Fault::AnswersEveryAsker)
+        );
+        if !strays || !asks(own) {
+            return Vec::new();
+        }
+        let inner_ids: Vec<_> = self.seen().runs.iter().map(|(_, inner)| *inner).collect();
+        inner_ids.into_iter().filter(|inner| asks(*inner)).collect()
     }
 }
 
@@ -595,7 +615,18 @@ impl Runner for Wrong {
             Some(Fault::ThirdReplyIsStepped) if seq == 3 => RunReply::Stepped,
             _ => reply,
         };
-        let result = self.inner.answer(self.target(run, false), seq, reply);
+        let own = self.target(run, false);
+        let askers = self.askers(own, seq);
+        if self.fault == Some(Fault::AnswersEveryAsker) {
+            for other in askers.iter().filter(|asker| **asker != own) {
+                let _ = self.inner.answer(*other, seq, reply.clone());
+            }
+        }
+        let target = match (self.fault, askers.last()) {
+            (Some(Fault::AnswersTheLatestAsker), Some(latest)) => *latest,
+            _ => own,
+        };
+        let result = self.inner.answer(target, seq, reply);
         let mut seen = self.seen();
         let answered = seen.answered.contains(&(run, seq));
         if result.is_ok() && !answered {
@@ -730,6 +761,22 @@ fn the_poll_suite_fails_a_last_reply_that_reaches_the_peer_as_another_variant() 
     the_poll_suite_fails(
         Fault::ThirdReplyIsStepped,
         "1 idle polls passed while the suite waited for a request or an end",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_an_answer_that_reaches_another_asking_run() {
+    the_poll_suite_fails(
+        Fault::AnswersTheLatestAsker,
+        "another run's request leaves a live run Idle",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_an_answer_that_reaches_every_asking_run() {
+    the_poll_suite_fails(
+        Fault::AnswersEveryAsker,
+        "an answer to one run leaves another run's request outstanding",
     );
 }
 
