@@ -699,4 +699,136 @@ mod tests {
             cause("crates/tod-core/Cargo.toml", dependency_line)
         );
     }
+
+    #[test]
+    fn only_the_key_unexpected_cfgs_of_lints_rust_holds_the_text_at_any_spacing() {
+        let cause = |n: usize| Some(format!("kani table: {CORE_MANIFEST} line {n}"));
+        let lint = CORE
+            .lines()
+            .find(|l| l.starts_with("unexpected_cfgs"))
+            .unwrap();
+        let lint_line = CORE.lines().position(|l| l == lint).unwrap() + 1;
+        assert_eq!(CORE.lines().nth(lint_line - 2), Some("[lints.rust]"));
+        let renamed = lint.replacen("unexpected_cfgs", "unused", 1);
+        for impostor in [
+            "unexpected_cfgs_kani = \"warn\"",
+            "kani = \"warn\"",
+            &renamed,
+        ] {
+            let added = CORE.replacen(lint, &format!("{lint}\n{impostor}"), 1);
+            assert_eq!(
+                table_cause(ROOT, &added),
+                cause(lint_line + 1),
+                "{impostor}"
+            );
+            let ahead = CORE.replacen(lint, &format!("{impostor}\n{lint}"), 1);
+            assert_eq!(table_cause(ROOT, &ahead), cause(lint_line), "{impostor}");
+        }
+        let (key, value) = lint.split_once(" = ").unwrap();
+        for spaced in [
+            format!("{key}={value}"),
+            format!("  {key} = {value}"),
+            format!("\t{key}\t=  {value}"),
+            format!("{key}   = {value}"),
+        ] {
+            let respaced = CORE.replacen(lint, &spaced, 1);
+            assert_eq!(table_cause(ROOT, &respaced), None, "{spaced:?}");
+        }
+    }
+
+    #[test]
+    fn a_plain_backslash_breaks_the_text_rule_on_a_line_the_rule_admits_without_it() {
+        let cause = |path: &str, n: usize| Some(format!("kani table: {path} line {n}"));
+        let workspace_line = ROOT.lines().position(|l| l == "[workspace]").unwrap() + 1;
+        let package_line = CORE.lines().position(|l| l == "[package]").unwrap() + 1;
+        for line in [
+            "# one \\ backslash",
+            "note = \"a \\\\ b\"",
+            "note = 'C:\\tod'",
+        ] {
+            let admitted = line.replace('\\', "/");
+            let plain = ROOT.replacen("[workspace]\n", &format!("[workspace]\n{admitted}\n"), 1);
+            assert_eq!(table_cause(&plain, CORE), None, "{admitted}");
+            let root = ROOT.replacen("[workspace]\n", &format!("[workspace]\n{line}\n"), 1);
+            assert_eq!(
+                table_cause(&root, CORE),
+                cause(ROOT_MANIFEST, workspace_line + 1),
+                "{line}"
+            );
+            let plain = CORE.replacen("[package]\n", &format!("[package]\n{admitted}\n"), 1);
+            assert_eq!(table_cause(ROOT, &plain), None, "{admitted}");
+            let core = CORE.replacen("[package]\n", &format!("[package]\n{line}\n"), 1);
+            assert_eq!(
+                table_cause(ROOT, &core),
+                cause(CORE_MANIFEST, package_line + 1),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_counts_at_the_start_of_a_line_of_its_own_stream_alone() {
+        let unrun = |cause: &str| Verdict::Unrun(cause.to_string());
+        for decoy in [
+            "note: CBMC appears to have run out of memory. Rerun.\n",
+            " CBMC appears to have run out of memory. Rerun.\n",
+            "note: **** WARNING: Use --unwinding-assertions to obtain sound verification results\n",
+            " **** WARNING: Use --unwinding-assertions to obtain sound verification results\n",
+            "x ** 6 of 7 cover properties satisfied\n",
+            "  ** 6 of 7 cover properties satisfied\n",
+            "** 6 of 7 cover properties satisfied\n",
+            "note: Failed Checks: \"i3: settled wait refuses every move\"\n",
+        ] {
+            let ahead = format!("{decoy}{PASS}");
+            assert_eq!(verdict(7, Some(0), &ahead, ""), Verdict::Pass, "{decoy:?}");
+            let behind = format!("{PASS}{decoy}");
+            assert_eq!(verdict(7, Some(0), &behind, ""), Verdict::Pass, "{decoy:?}");
+            assert_eq!(verdict(7, Some(0), PASS, decoy), Verdict::Pass, "{decoy:?}");
+        }
+        let listed = "Failed Checks: \"i3: settled wait refuses every move\"\n";
+        let unlisted = FAILED_CHECK.replace(listed, "");
+        let incomplete = unrun("no complete run, exit 1");
+        assert_eq!(verdict(7, Some(1), &unlisted, listed), incomplete);
+        let decoyed = format!("note: {listed}{unlisted}");
+        assert_eq!(verdict(7, Some(1), &decoyed, ""), incomplete);
+        assert_eq!(
+            verdict(7, Some(1), &format!("{listed}{unlisted}"), ""),
+            fail("\"i3: settled wait refuses every move\"")
+        );
+    }
+
+    #[test]
+    fn a_check_block_ends_at_a_blank_line_and_at_the_next_check_and_names_its_place_on_its_location_line()
+     {
+        let library = UNREACHABLE.replace("in function proofs::", "in function core::ptr::");
+        let harness_success = UNREACHABLE
+            .replace("UNREACHABLE", "SUCCESS")
+            .replace("stored", "kept");
+        let unreachable = fail("unreachable assertion \"\"stored\"\"");
+        let joined = format!("{}\n{harness_success}{PASS}", library.trim_end());
+        assert_eq!(verdict(7, Some(0), &joined, ""), Verdict::Pass, "{joined}");
+        let harness_joined = format!("{}\n{UNREACHABLE}{PASS}", harness_success.trim_end());
+        assert_eq!(verdict(7, Some(0), &harness_joined, ""), unreachable);
+        let location = UNREACHABLE
+            .lines()
+            .find(|l| l.contains("- Location: "))
+            .unwrap();
+        let after_blank = format!("{library}{location}\n{PASS}");
+        assert_eq!(
+            verdict(7, Some(0), &after_blank, ""),
+            Verdict::Pass,
+            "{after_blank}"
+        );
+        let trace =
+            "\t - Trace: called in function proofs::kani_i3_wait_settles_once\n\t - Location:";
+        let decoy = library.replace("\t - Location:", trace);
+        assert_eq!(
+            verdict(7, Some(0), &format!("{decoy}{PASS}"), ""),
+            Verdict::Pass,
+            "{decoy}"
+        );
+        let harness_trace = UNREACHABLE.replace("\t - Location:", trace);
+        let failed = format!("{harness_trace}{PASS}");
+        assert_eq!(verdict(7, Some(0), &failed, ""), unreachable);
+    }
 }
