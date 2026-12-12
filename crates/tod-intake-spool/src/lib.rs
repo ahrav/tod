@@ -38,6 +38,8 @@ pub const MAX_SUBJECTS: usize = 65_280;
 /// The detail of the `Refused` that `append` answers for a source whose position range is full. It is a state
 /// of the spool, not of the arrival: the producer keeps the arrival and appends it to the replacement spool.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
+/// `room` returns `Refused` with detail `LOG_FULL` when the write exceeds the log's remaining capacity.
+pub const LOG_FULL: &str = "the spool's log has no room for another write";
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// The engine loads no row longer than `ROW_LIMIT` bytes on a connection the crate opens. A row that `append`
@@ -65,6 +67,7 @@ const HEADER: &str = "read the log's header";
 const MAX_FRAMES: u64 = u32::MAX as u64 - 4_096;
 /// The engine numbers pages in 32 bits and keeps the largest number free.
 const MAX_PAGES: u64 = 0xFFFF_FFFE;
+const GROWTH: u64 = 8_192;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -108,6 +111,7 @@ enum Fault {
     Refused(&'static str),
     Engine(&'static str, rusqlite::Error),
     Commit(rusqlite::Error),
+    Open(OpenError),
     Damage,
 }
 
@@ -125,6 +129,7 @@ impl Fault {
             }
             Self::Engine(step, error) => port(PortErrorKind::Unavailable, step, code(&error)),
             Self::Commit(error) => port(PortErrorKind::OutcomeUnknown, COMMIT, code(&error)),
+            Self::Open(error) => PortError::new(PortErrorKind::Unavailable, &error.to_string()),
             Self::Damage => PortError::new(
                 PortErrorKind::Unavailable,
                 "the source's stored deliveries are damaged",
@@ -395,6 +400,7 @@ impl IntakeSpool {
     /// `append` returns `Refused` if the payload exceeds 1,048,576 bytes, the arrival names more than 65,280
     /// subjects, or the source has reached its last position, the lesser of B + 2^20 and 2^63 - 1; that last
     /// refusal carries the detail [`EXHAUSTED`], and the producer keeps the arrival for the replacement spool.
+    /// `room` returns `Refused` with detail [`LOG_FULL`] when the write exceeds the log's remaining capacity.
     /// The bound leaves every later millisecond's delivery positions free; a stored row above it is damage.
     /// Refusal leaves storage unchanged.
     /// `Unavailable` for a write lock that stays held past the busy timeout, which leaves the handle usable,
@@ -420,6 +426,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
+            room(&write)?;
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -593,7 +600,8 @@ impl Intake for IntakeSpool {
     /// `ack` reads the acknowledged position without a transaction and returns at once where `through` stands
     /// at or below it, so a repeat takes no write lock. Otherwise one write transaction reads the positions
     /// again, refuses a `through` past the last position, and sets the acknowledged position and deletes the
-    /// deliveries at or below it.
+    /// deliveries at or below it. `room` returns `Refused` with detail [`LOG_FULL`] when the write exceeds the
+    /// log's remaining capacity.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";
@@ -615,6 +623,7 @@ impl Intake for IntakeSpool {
                 return Ok(());
             }
             let name = source.as_str().as_bytes();
+            room(&write)?;
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
@@ -871,22 +880,38 @@ fn fits(connection: &Connection, path: &Path, length: u64, log: u64) -> Result<(
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .map_err(OpenError::engine(CHECK))?;
     let page = u64::try_from(page).unwrap_or(0);
-    let over = |size: u64| log.saturating_sub(32) / (size + 24) > MAX_FRAMES;
-    if page == 0
-        || length.div_ceil(page) > MAX_PAGES
-        || over(512)
-            && over(if header_page(path, log)? == Some(page) {
-                page
-            } else {
-                512
-            })
-    {
+    if page == 0 || length.div_ceil(page) > MAX_PAGES || !within(path, page, log, 0)? {
         return Err(OpenError::Failed {
             step: CHECK,
             code: 0,
         });
     }
     Ok(())
+}
+
+fn within(path: &Path, page: u64, log: u64, more: u64) -> Result<bool, OpenError> {
+    let over = |size: u64| (log.saturating_sub(32) / (size + 24)).saturating_add(more) > MAX_FRAMES;
+    Ok(!over(512)
+        || !over(if header_page(path, log)? == Some(page) {
+            page
+        } else {
+            512
+        }))
+}
+
+fn room(write: &Connection) -> Result<(), Fault> {
+    let number = |sql| {
+        let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
+        Ok(u64::try_from(found.map_err(Fault::engine("check the log's room"))?).unwrap_or(0))
+    };
+    let (page, pages) = (number("PRAGMA page_size")?, number("PRAGMA page_count")?);
+    let path = Path::new(write.path().unwrap_or_default());
+    let log = optional_metadata(&sidecar(path, "-wal")).map_err(Fault::Open)?;
+    let log = log.map_or(0, |log| log.len());
+    if within(path, page, log, pages.saturating_add(GROWTH)).map_err(Fault::Open)? {
+        return Ok(());
+    }
+    Err(Fault::Refused(LOG_FULL))
 }
 
 /// `header_page` reads the 32-byte header of the log beside `path`, which `sound` found a regular file of `log`

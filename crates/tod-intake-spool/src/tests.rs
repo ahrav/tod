@@ -3323,6 +3323,80 @@ fn a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_
     case.remove();
 }
 
+/// The spool's own writes keep the log within what `open` admits. Under an open handle, a log of `MAX_FRAMES`
+/// whole frames, and one a single frame short of room for the file's pages and `GROWTH` more, refuses an append
+/// and an advancing acknowledgement with `LOG_FULL` and keeps its length; a log one write's growth under the
+/// bound takes both. The log is made as in
+/// `a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_file`, with no bytes written.
+#[test]
+fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes() {
+    let mut case = case("log-room");
+    let (dir, log) = logged(&mut case, 1_024, &[arrival("a")]);
+    let frame = 1_024 + 24;
+    let length = |frames: u64| 32 + frames * frame + frame - 1;
+    set_len(&log, length(super::MAX_FRAMES));
+    let handle = IntakeSpool::open(&dir).expect("a log at the bound opens");
+    let room = |handle: &IntakeSpool| {
+        let kept = handle.lock();
+        let connection = kept.as_ref().expect("a live connection");
+        let pages: i64 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("read the page count");
+        super::MAX_FRAMES - u64::try_from(pages).expect("a count") - super::GROWTH
+    };
+    let name = source("producer");
+    let full = tod_core::port_error::PortError::new(PortErrorKind::Refused, super::LOG_FULL);
+    for (frames, what) in [
+        (super::MAX_FRAMES, "at the bound"),
+        (room(&handle) + 1, "one frame short of room"),
+    ] {
+        set_len(&log, length(frames));
+        assert_eq!(
+            handle.append(&name, &arrival("b")),
+            Err(full.clone()),
+            "append {what}"
+        );
+        assert_eq!(
+            handle.ack(&name, at(BASE + 1)),
+            Err(full.clone()),
+            "ack {what}"
+        );
+        let kept = std::fs::metadata(&log).expect("metadata").len();
+        assert_eq!(
+            kept,
+            length(frames),
+            "the refusals keep the log's length {what}"
+        );
+        assert_eq!(
+            handle.last(&name),
+            Ok(at(BASE + 1)),
+            "no position issued {what}"
+        );
+        assert_eq!(
+            handle.acked(&name),
+            Ok(at(BASE)),
+            "no acknowledgement {what}"
+        );
+    }
+    set_len(&log, length(room(&handle)));
+    handle
+        .ack(&name, at(BASE + 1))
+        .expect("an ack one write under the bound");
+    set_len(&log, length(room(&handle)));
+    let taken = handle
+        .append(&name, &arrival("b"))
+        .expect("an append one write under the bound");
+    assert_eq!(taken, at(BASE + 2));
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("b")],
+        "the taken writes are read"
+    );
+    drop(handle);
+    case.remove();
+}
+
 /// `header_page` reads the page size of a header in either byte order, refuses a log whose length changed
 /// since `sound` read it, and answers a short or missing log at its own step.
 #[test]
