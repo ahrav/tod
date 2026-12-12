@@ -2070,6 +2070,75 @@ fn a_lease_lost_before_the_read_of_an_operation_of_another_compartment_answers_l
 }
 
 #[test]
+fn a_park_pages_past_an_open_wait_of_another_compartment() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let (observer, caller, scripted) = (rig.observer(), store.records(), &*rig.destination);
+    let lease = rig.leased_task("goal");
+    let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let mut ids = [rig.correlation(), rig.correlation()];
+    ids.sort_unstable();
+    let [first, second] = ids;
+    let deadline = Timestamp::from_millis(START + 50);
+    let (trigger, rule, foreign) = (
+        Trigger::CompletionEvent,
+        CancelRule::WithTask,
+        CompartmentId::of(elsewhere),
+    );
+    let planted = Wait::new(
+        first,
+        lease.task,
+        trigger,
+        deadline,
+        rule,
+        elsewhere,
+        foreign,
+        rig.at(),
+    );
+    rig.put(Record::Wait(planted));
+    let park = || Step::new(vec![], vec![], vec![], StepEnd::Park);
+    let refused = || rig.kernel.commit_step(&lease, park());
+    assert_refused(
+        observer,
+        caller,
+        scripted,
+        KernelError::IllegalTransition,
+        refused,
+    );
+
+    let registered = rig
+        .kernel
+        .register_wait(&lease, wait_on(second, START + 50));
+    assert_eq!(registered, Ok(WaitState::Open));
+    let committed = Arc::new(Mutex::new(Vec::new()));
+    let record = committed.clone();
+    store.record_commits(move |transaction| locked(&record).push(transaction.clone()));
+    assert_eq!(rig.kernel.commit_step(&lease, park()), Ok(()));
+    let committed = locked(&committed);
+    let [parked] = &committed[..] else {
+        panic!("the park is one commit, got {}", committed.len());
+    };
+    let checked: Vec<&Key> = parked
+        .guards()
+        .iter()
+        .filter_map(|guard| match guard {
+            Guard::Check(key, _) => Some(key),
+            Guard::Fence(..) => None,
+        })
+        .collect();
+    assert_eq!(
+        checked,
+        vec![&Key::Wait(second)],
+        "the home wait is the witness"
+    );
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Waiting);
+    assert_eq!(
+        rig.wait(first).state,
+        WaitState::Open,
+        "the foreign wait stays as planted"
+    );
+}
+
+#[test]
 fn a_finish_between_the_read_and_the_commit_refuses_a_new_wait_and_a_new_intent() {
     for intent in [false, true] {
         let rig = Rig::new();

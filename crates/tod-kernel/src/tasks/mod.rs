@@ -103,7 +103,7 @@ impl Kernel {
             let mut open_wait = opened;
             if to == TaskState::Waiting
                 && !opened
-                && let Some((correlation, wait_version)) = self.open_wait_of(task.id)?
+                && let Some((correlation, wait_version)) = self.open_wait_of(&task)?
             {
                 // A witness this step also puts conflicts on its `Absent` put, so the plan runs again.
                 if !planned.contains(&correlation) {
@@ -244,15 +244,25 @@ impl Kernel {
         })
     }
 
-    /// The first `Open` wait of `task` in key order, with its store version.
-    fn open_wait_of(&self, task: TaskId) -> Result<Option<(CorrelationId, u64)>, KernelError> {
-        let open = self
-            .ports
-            .record_store
-            .open_waits_of_task(task, None, ONE)
-            .map_err(unavailable)?;
-        let first = open.into_iter().next().map(unpack::<Wait>).transpose()?;
-        Ok(first.map(|(wait, version)| (wait.correlation_id, version)))
+    /// Among `Open` waits matching both `task.id` and `task.compartment`, `open_wait_of` returns the correlation
+    /// ID and store version of the first in key order.
+    fn open_wait_of(&self, task: &Task) -> Result<Option<(CorrelationId, u64)>, KernelError> {
+        let mut after = None;
+        loop {
+            let open = self
+                .ports
+                .record_store
+                .open_waits_of_task(task.id, after, ONE)
+                .map_err(unavailable)?;
+            let first = open.into_iter().next().map(unpack::<Wait>).transpose()?;
+            match first {
+                Some((wait, _)) if wait.compartment != task.compartment => {
+                    advances(after.as_ref(), &wait.correlation_id)?;
+                    after = Some(wait.correlation_id);
+                }
+                first => return Ok(first.map(|(wait, version)| (wait.correlation_id, version))),
+            }
+        }
     }
 
     /// `true` when `task` holds an `Intended` or `Dispatched` operation, or one of `requested` names an
