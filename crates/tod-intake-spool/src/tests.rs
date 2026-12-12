@@ -761,24 +761,14 @@ fn a_row_past_last_is_damage() {
     )
     .expect("delete the source row");
     drop(edit);
-    let handle = IntakeSpool::open(&dir).expect("open");
-    let window = handle
-        .read(&lowered, Position::START, 1)
-        .expect("a window short of the row");
-    assert_eq!(
-        window.position(),
-        at(BASE + 1),
-        "a window that max cuts short reads"
-    );
-    for name in [&lowered, &unlisted] {
+    for (name, max) in [(&lowered, 1), (&lowered, 8), (&unlisted, 8)] {
         let handle = IntakeSpool::open(&dir).expect("open");
         assert!(
-            unavailable(handle.read(name, Position::START, 8)),
-            "a row past last is damage"
+            unavailable(handle.read(name, Position::START, max)),
+            "a row past last is damage, whatever the window"
         );
         assert!(handle.lock().is_none(), "damage closes the handle");
     }
-    drop(handle);
     case.remove();
 }
 
@@ -871,6 +861,7 @@ fn a_refusal_whose_rollback_fails_closes_the_handle() {
     let (dir, created) = spool(&mut case);
     let name = source("producer");
     created.append(&name, &arrival("a")).expect("append");
+    created.ack(&name, at(BASE + 1)).expect("drain");
     drop(created);
     let ceiling = i64::try_from(BASE + (1 << 20)).expect("fits");
     other(&dir, Duration::from_secs(5))
@@ -2637,5 +2628,67 @@ fn a_peers_first_append_during_a_lookup_of_a_new_source_is_no_damage() {
     assert!(handle.lock().is_some(), "the handle stays live");
     assert_eq!(handle.last(&name), Ok(at(BASE + 1)));
     drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_counter_below_a_surviving_delivery_is_damage_in_every_call() {
+    let mut case = case("row-below-delivery");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    for key in ["a", "b", "c"] {
+        created.append(&name, &arrival(key)).expect("append");
+    }
+    created
+        .ack(&name, at(BASE + 2))
+        .expect("prune the first two");
+    drop(created);
+    let low = i64::try_from(BASE + 1).expect("fits");
+    other(&dir, Duration::from_secs(5))
+        .execute("UPDATE source SET last = ?1, acked = ?1", [low])
+        .expect("lower both counters below the delivery at B + 3");
+    let before = stored_rows(&dir);
+    assert_eq!(
+        before,
+        (vec![(b"producer".to_vec(), low, low)], vec![low + 2])
+    );
+    damage_in_every_call(&dir, &name);
+    assert_eq!(
+        stored_rows(&dir),
+        before,
+        "no call issued B + 2 again or pruned B + 3"
+    );
+    case.remove();
+}
+
+#[test]
+fn an_acked_counter_over_a_surviving_delivery_is_damage_in_every_call() {
+    let mut case = case("acked-over-delivery");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        created.append(&name, &arrival(key)).expect("append");
+    }
+    drop(created);
+    let first = i64::try_from(BASE + 1).expect("fits");
+    other(&dir, Duration::from_secs(5))
+        .execute("UPDATE source SET acked = ?1", [first])
+        .expect("raise acked over the delivery at B + 1");
+    let before = stored_rows(&dir);
+    let rows = vec![(b"producer".to_vec(), first + 1, first)];
+    assert_eq!(before, (rows, vec![first, first + 1]));
+    damage_in_every_call(&dir, &name);
+    let handle = IntakeSpool::open(&dir).expect("open");
+    assert!(
+        unavailable(handle.ack(&name, at(BASE + 2))),
+        "an ack past the raised counter answers damage"
+    );
+    assert!(handle.lock().is_none(), "the ack closes the handle");
+    drop(handle);
+    assert_eq!(
+        stored_rows(&dir),
+        before,
+        "no call skipped or pruned the delivery at B + 1"
+    );
     case.remove();
 }

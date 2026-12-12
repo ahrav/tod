@@ -371,28 +371,20 @@ impl IntakeSpool {
             let subjects: Vec<u8> = arrival.subjects().iter().flat_map(|id| id.to_bytes()).collect();
             let write = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
                 .map_err(Fault::engine(WRITE))?;
-            let name = source.as_str().as_bytes();
-            let ceiling = self.base.saturating_add(1 << BASE_SHIFT);
-            let Some(last) = write
-                .query_row(
-                    "INSERT INTO source (name, last, acked) VALUES (?1, ?2 + 1, ?2)
-                     ON CONFLICT (name) DO UPDATE SET last = last + 1
-                     WHERE typeof(last) = 'integer' AND typeof(acked) = 'integer'
-                       AND last > ?2 AND last < ?3 AND acked BETWEEN ?2 AND last RETURNING last",
-                    params![name, self.base, ceiling],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(Fault::engine(RAISE))?
-            else {
-                // Only a skipped update needs a second lookup to distinguish damage from exhaustion.
-                self.range(&write, source)?;
+            // Under the write lock, `range` checks the source row and tests for a conflicting delivery in one
+            // snapshot, so the position after `last` holds no delivery when the row passes.
+            let (last, acked) = self.range(&write, source)?;
+            if last == self.base.saturating_add(1 << BASE_SHIFT) {
                 return Err(Fault::Refused(EXHAUSTED));
-            };
-            // A new row starts the source at B + 1, so a stored delivery of the source shows a lost row.
-            if last == self.base + 1 && self.orphaned(&write, source)? {
-                return Err(Fault::Damage);
             }
+            let (name, last) = (source.as_str().as_bytes(), last + 1);
+            write
+                .execute(
+                    "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (name) DO UPDATE SET last = ?2",
+                    params![name, last, acked],
+                )
+                .map_err(Fault::engine(RAISE))?;
             write
                 .execute(
                     "INSERT INTO delivery (source, position, key, kind, subjects, payload, correlation, task)
@@ -463,22 +455,29 @@ impl IntakeSpool {
     }
 
     /// The source's `(last, acked)`, `(B, B)` for a source with no row. A stored row keeps
-    /// `B <= acked <= last` and `B < last <= min(B + 2^20, 2^63 - 1)`.
+    /// `B <= acked <= last` and `B < last <= min(B + 2^20, 2^63 - 1)`, and each delivery of the source stands
+    /// in `(acked, last]`; a source with no row has no delivery.
     fn range(&self, connection: &Connection, source: &SourceId) -> Result<(i64, i64), Fault> {
-        // One statement reads the row and, for a source with no row, a stored delivery, in one snapshot.
+        // One SQL statement checks the source row and its deliveries against the same snapshot.
         let stored = connection
             .query_row(
-                "SELECT last, acked FROM source WHERE name = ?1
-                 UNION ALL SELECT NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM source WHERE name = ?1)
+                "SELECT s.last, s.acked,
+                   EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position <= s.acked)
+                   OR EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position > s.last)
+                 FROM source AS s WHERE s.name = ?1
+                 UNION ALL SELECT NULL, NULL, 1 WHERE NOT EXISTS (SELECT 1 FROM source WHERE name = ?1)
                    AND EXISTS (SELECT 1 FROM delivery WHERE source = ?1)",
                 [source.as_str().as_bytes()],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+                |row| {
+                    let last = row.get::<_, Option<i64>>(0)?;
+                    Ok((last, row.get::<_, Option<i64>>(1)?, row.get::<_, bool>(2)?))
+                },
             )
             .optional()
             .map_err(Fault::engine(RANGE))?;
         match stored {
             None => Ok((self.base, self.base)),
-            Some((Some(last), Some(acked)))
+            Some((Some(last), Some(acked), false))
                 if acked >= self.base
                     && acked <= last
                     && last > self.base
@@ -488,17 +487,6 @@ impl IntakeSpool {
             }
             Some(_) => Err(Fault::Damage),
         }
-    }
-
-    /// A stored delivery of a source with no row shows a lost row.
-    fn orphaned(&self, connection: &Connection, source: &SourceId) -> Result<bool, Fault> {
-        connection
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM delivery WHERE source = ?1)",
-                [source.as_str().as_bytes()],
-                |row| row.get(0),
-            )
-            .map_err(Fault::engine(RANGE))
     }
 }
 
@@ -523,8 +511,6 @@ impl Intake for IntakeSpool {
             }
             let start = after.max(acked);
             let count = max.min(last - start);
-            // When `max > count`, the query checks for a row beyond `last`. Such a row indicates corruption.
-            let limit = if max > count { count + 1 } else { count };
             let budget = i64::from(read.limit(Limit::SQLITE_LIMIT_LENGTH).map_err(Fault::engine(ROWS))?) - 8 - source.as_str().len() as i64;
             let mut statement = read
                 .prepare(
@@ -536,7 +522,7 @@ impl Intake for IntakeSpool {
                 )
                 .map_err(Fault::engine(ROWS))?;
             let rows = statement
-                .query_map(params![source.as_str().as_bytes(), start, limit, budget], stored)
+                .query_map(params![source.as_str().as_bytes(), start, count, budget], stored)
                 .map_err(Fault::engine(ROWS))?;
             let mut entries = Vec::new();
             for (offset, row) in (1..).zip(rows) {
