@@ -112,6 +112,42 @@ fn a_teardown_refuses_a_recorded_directory_that_a_link_or_another_directory_repl
 }
 
 #[test]
+fn a_teardown_refuses_a_directory_recorded_while_absent_that_another_directory_replaced() {
+    for recorded_again in [false, true] {
+        let dir = Scratch::new(base(), "teardown-recorded-absent", None);
+        let sub = dir.made_dir(dir.join("sub"));
+        let database = dir.made_database(sub.join("store.db"));
+        fs::create_dir(&sub).expect("make the recorded directory");
+        if recorded_again {
+            dir.made_dir(&sub);
+        }
+        fs::write(&database, b"inside").expect("write the recorded file");
+        let moved = dir.join("moved");
+        fs::rename(&sub, &moved).expect("move the made directory aside");
+        let swapped = dir.join("swapped");
+        fs::create_dir(&swapped).expect("make another directory");
+        fs::write(swapped.join("store.db"), b"other").expect("write its store file");
+        fs::rename(&swapped, &sub).expect("put another directory at the name");
+        let case = dir.to_path_buf();
+        refused(dir, &sub);
+        assert_eq!(
+            fs::read(sub.join("store.db")).expect("read the other directory's store file"),
+            b"other"
+        );
+        assert_eq!(
+            fs::read(moved.join("store.db")).expect("read the moved file"),
+            b"inside"
+        );
+        for file in [sub.join("store.db"), moved.join("store.db")] {
+            fs::remove_file(file).expect("remove a store file");
+        }
+        for made in [&sub, &moved, &case] {
+            fs::remove_dir(made).expect("remove a directory of the case");
+        }
+    }
+}
+
+#[test]
 fn a_teardown_refuses_a_store_root_recorded_before_create_made_it_and_then_replaced() {
     let dir = Scratch::new(base(), "teardown-reserved", None);
     let root = dir.made_dir(dir.join("root"));
@@ -122,6 +158,7 @@ fn a_teardown_refuses_a_store_root_recorded_before_create_made_it_and_then_repla
     let kept = dir.made_file(sibling.join("kept"));
     fs::write(&kept, b"sibling").expect("write the sibling's file");
     let moved = dir.join("moved");
+    let marker = fs::read(root.join("LAYOUT")).expect("read the store's marker");
     let original = fs::symlink_metadata(&root).expect("read the store root");
     fs::rename(&root, &moved).expect("move the store root aside");
     fs::create_dir(&root).expect("put another directory at the root's name");
@@ -136,9 +173,10 @@ fn a_teardown_refuses_a_store_root_recorded_before_create_made_it_and_then_repla
         fs::read(&kept).expect("read the sibling's file"),
         b"sibling"
     );
-    assert!(
-        moved.join("LAYOUT").is_file(),
-        "the moved root keeps its marker"
+    assert_eq!(
+        fs::read(moved.join("LAYOUT")).expect("read the moved root's marker"),
+        marker,
+        "the moved root keeps its marker's bytes"
     );
     fs::remove_file(root.join("LAYOUT")).expect("remove the replacement's file");
     fs::remove_dir(&root).expect("remove the replacement");
