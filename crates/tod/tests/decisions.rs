@@ -4,18 +4,18 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind};
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 #[test]
 fn decision_files_keep_their_form() {
-    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
-    let dir = docs.join("decisions");
-    let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
     let mut faults = Vec::new();
-    if !is_dir(&docs) {
-        faults.push("docs: no directory".to_owned());
-    } else {
+    let visited = in_directory(&root.join("docs"), |docs| {
         match fs::symlink_metadata(docs.join("DECISIONS.md")) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => faults.push(format!("docs/DECISIONS.md: cannot be inspected: {error}")),
@@ -23,11 +23,12 @@ fn decision_files_keep_their_form() {
                 "docs/DECISIONS.md: a decision file stands outside docs/decisions/".to_owned(),
             ),
         }
-        if is_dir(&dir) {
-            check_dir(&dir, &mut faults);
-        } else {
+        if in_directory(&docs.join("decisions"), |dir| check_dir(dir, &mut faults)).is_err() {
             faults.push("docs/decisions: missing or no directory".to_owned());
         }
+    });
+    if visited.is_err() {
+        faults.push("docs: no directory".to_owned());
     }
     faults.sort();
     let report = faults.join("\n");
@@ -35,6 +36,15 @@ fn decision_files_keep_their_form() {
         report.is_empty(),
         "docs/decisions out of form, by the rules of docs/decisions/README.md:\n{report}"
     );
+}
+
+fn in_directory<T>(path: &Path, visit: impl FnOnce(&Path) -> T) -> io::Result<T> {
+    let handle = pin(path)?;
+    if handle.metadata()?.is_dir() {
+        Ok(visit(&fd_path(&handle)))
+    } else {
+        Err(io::Error::other("no directory"))
+    }
 }
 
 fn check_dir(dir: &Path, faults: &mut Vec<String>) {
@@ -92,21 +102,50 @@ fn check_dir(dir: &Path, faults: &mut Vec<String>) {
     }
 }
 
-/// Opens the regular file at `path` and checks that the handle is the file the path named before the open, so a
-/// link or special file put in its place is never read. Returns `None` where the path names no regular file.
+/// Reopening through the pinned handle reads the same inode that passed the regular-file check.
 fn open_regular(path: &Path) -> io::Result<Option<File>> {
-    match fs::symlink_metadata(path) {
-        Ok(named) if named.is_file() => {
-            let file = File::open(path)?;
-            let opened = file.metadata()?;
-            let same =
-                opened.is_file() && (opened.dev(), opened.ino()) == (named.dev(), named.ino());
-            Ok(same.then_some(file))
-        }
+    match pin(path) {
+        Ok(handle) if handle.metadata()?.is_file() => File::open(fd_path(&handle)).map(Some),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn pin(path: &Path) -> io::Result<File> {
+    // Linux O_PATH acquires the inode for inspection; O_NOFOLLOW pins a final symlink itself.
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const FLAGS: i32 = 0o10000000 | 0o100000;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    const FLAGS: i32 = 0o10000000 | 0o400000;
+    File::options().read(true).custom_flags(FLAGS).open(path)
+}
+
+/// Procfs resolves this name to the held inode even if its directory entry changes.
+fn fd_path(handle: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+}
+
+#[test]
+fn acquiring_file_identity_does_not_open_data() {
+    use std::io::Read;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    in_directory(&root.join("docs"), |docs| {
+        in_directory(&docs.join("decisions"), |dir| {
+            let mut handle = pin(&dir.join("README.md")).unwrap();
+            assert!(handle.metadata().unwrap().is_file());
+            assert!(handle.read(&mut [0]).is_err());
+        })
+    })
+    .unwrap()
+    .unwrap();
 }
 
 /// Each nonblank README bullet defines a valid `Area:` value. Matching preserves whitespace after the `- ` prefix.
@@ -127,11 +166,17 @@ fn areas(mut reader: impl BufRead) -> io::Result<Vec<String>> {
 fn head_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<&'static str>> {
     let mut line = Vec::new();
     reader.read_until(b'\n', &mut line)?;
-    // A visible character is no white space, no control character and none of the common zero-width characters.
+    // Unicode 17.0: Cf and Default_Ignorable_Code_Point include format controls and glyph fillers.
     let visible = |c: char| {
-        !c.is_whitespace()
-            && !c.is_control()
-            && !matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        c.is_ascii_graphic()
+            || (!c.is_whitespace()
+                && !c.is_control()
+                && !matches!(c as u32,
+            0xad | 0x34f | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 |
+            0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x200b..=0x200f |
+            0x202a..=0x202e | 0x2060..=0x206f | 0x3164 | 0xfe00..=0xfe0f | 0xfeff | 0xffa0 |
+            0xfff0..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 |
+            0x1d173..=0x1d17a | 0xe0000..=0xe0fff))
     };
     let title = text(&line).and_then(|line| line.strip_prefix("# "));
     let title = title.is_some_and(|title| title.chars().any(visible));
@@ -208,13 +253,16 @@ fn each_rule_refuses_its_broken_case() {
         "line 1 is not `# ` and a title",
         "line 2 is not `Area: ` and a listed area",
     );
-    let heads: [(&[u8], &[&str]); 11] = [
+    let heads: [(&[u8], &[&str]); 14] = [
         (b"# T\nArea: Records\n\nText.\n", &[]),
         (b"# T\r\nArea: Records\r\n\r\n", &[]),
         (b"# T\nArea: Formal evidence\n\n\xff\n", &[]),
         (b"## T\nArea: Records\n", &[line_1]),
         (b"# \t\nArea: Records\n", &[line_1]),
         (b"# \xe2\x80\x8b\nArea: Records\n", &[line_1]),
+        ("# \u{2066}\nArea: Records\n".as_bytes(), &[line_1]),
+        ("# \u{3164}\nArea: Records\n".as_bytes(), &[line_1]),
+        ("# \u{301}\nArea: Records\n".as_bytes(), &[]),
         (b"# \xff\nArea: Records\n", &[line_1]),
         (b"# T\nArea: Ports\n", &[line_2]),
         (b"# T\nArea: Records\rX\n", &[line_2]),
