@@ -1009,7 +1009,15 @@ mod acceptance {
             // `skipped` settled. The second peer confirms `conflicted` after the successor plans that row's
             // confirmation and before the successor commits it, so the successor's commit loses to the peer's.
             let (early, skipped_row) = settle(early_peer, skipped);
-            let (late, conflicted_row) = settle(peer, conflicted);
+            let (settle_late, conflicted_row) = settle(peer, conflicted);
+            // The late peer reads the `killed` and `lost` rows as it runs, before its own confirmation.
+            let (ports, seen) = (world.rig.ports.worker(), Arc::new(Mutex::new(None)));
+            let seeing = seen.clone();
+            let late = move || {
+                let rows = (world_row(&ports, killed), world_row(&ports, lost));
+                *locked(&seeing) = Some(rows);
+                settle_late();
+            };
             successor.store.after_get(Key::Operation(resting), early);
             world.expire(&lease);
             claimed(&successor.kernel, task);
@@ -1023,6 +1031,7 @@ mod acceptance {
                     store.before_commit(late);
                 });
             let killed_version = world.rig.row(&Key::Operation(killed)).version();
+            let lost_row = world.rig.row(&Key::Operation(lost));
             let (commits, attempts) = (
                 successor.store.records().commits(),
                 successor.store.commit_attempts().len(),
@@ -1041,6 +1050,15 @@ mod acceptance {
             let conflict = Err(CommitError::Conflict(Key::Operation(conflicted)));
             let walked = successor.store.commit_attempts().split_off(attempts);
             assert_eq!(walked, [Ok(()), conflict, Ok(())], "{rule}");
+            let rule =
+                "the late peer runs after the walk commits `killed` and before it commits `lost`";
+            let (killed_seen, lost_seen) = locked(&seen).take().expect("the late peer ran");
+            let Record::Operation(seen_operation) = killed_seen.record() else {
+                panic!("{rule}: the `killed` key holds an operation");
+            };
+            assert_eq!(seen_operation.state, OperationState::Confirmed, "{rule}");
+            assert_eq!(killed_seen.version(), killed_version + 1, "{rule}");
+            assert_eq!(lost_seen, lost_row, "{rule}");
             assert_eq!(successor.store.records().commits(), commits + 2, "{rule}");
             let rule = "the successor's own commit confirms the Dispatched row";
             let killed_row = world.rig.row(&Key::Operation(killed));
