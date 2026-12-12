@@ -1555,8 +1555,8 @@ mod acceptance {
 
         /// The largest unbound arrival that intake admits is stored, and `register_wait`, a step's new wait,
         /// `settle_wait` and `bind` each bind it, its bound body exactly `MAX_BODY_LEN` bytes long. An arrival one
-        /// byte longer is refused at intake with `TooLarge`: it writes no record, and the source's acknowledged
-        /// position stays where it was.
+        /// byte longer, with a correlation id or with none, is refused at intake with `TooLarge`: it writes no
+        /// record, and the source's acknowledged position stays where it was.
         fn bound_at_the_limit(n: u64) {
             let past = largest_admitted(n);
             let fx = Fx::new(n);
@@ -1608,24 +1608,29 @@ mod acceptance {
                 panic!("the router binds the event to a new task, got {routed:?}");
             };
             at_limit(id, task);
-            let intake = fx.rig.ports.intake();
-            let (before, acked) = (snapshot(fx.observer()), intake.acked(&fx.rig.source));
-            intake.push(
-                &fx.rig.source,
-                near_limit(&fx, "over", Some(fx.rig.correlation()), past + 1),
-            );
-            let got = fx.kernel().intake(&fx.rig.source, 8);
-            assert_eq!(got, Err(KernelError::TooLarge));
-            assert_eq!(
-                snapshot(fx.observer()),
-                before,
-                "a refused arrival writes no record"
-            );
-            assert_eq!(
-                intake.acked(&fx.rig.source),
-                acked,
-                "the source is acknowledged no further"
-            );
+            let over = |fx: &Fx, correlation: Option<CorrelationId>| {
+                let intake = fx.rig.ports.intake();
+                let (before, acked) = (snapshot(fx.observer()), intake.acked(&fx.rig.source));
+                intake.push(
+                    &fx.rig.source,
+                    near_limit(fx, "over", correlation, past + 1),
+                );
+                let got = fx.kernel().intake(&fx.rig.source, 8);
+                assert_eq!(got, Err(KernelError::TooLarge), "{correlation:?}");
+                assert_eq!(
+                    snapshot(fx.observer()),
+                    before,
+                    "a refused arrival writes no record"
+                );
+                assert_eq!(
+                    intake.acked(&fx.rig.source),
+                    acked,
+                    "the source is acknowledged no further"
+                );
+            };
+            over(&fx, Some(fx.rig.correlation()));
+            // The arrival the router binds carries no correlation id; its row runs on a rig and a source of its own.
+            over(&Fx::new(n), None);
         }
 
         /// A completion with no wait is refused in a `Continue` and in a `Finish` step, each beside an intent so
