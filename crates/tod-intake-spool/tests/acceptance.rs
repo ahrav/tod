@@ -750,6 +750,16 @@ mod acceptance {
             spool.ack(&name, last).expect("ack everything");
             drop(spool);
             let spool = IntakeSpool::open(&dir).expect("reopen");
+            assert_eq!(
+                spool.acked(&name),
+                Ok(last),
+                "the reopened ack stands at last"
+            );
+            assert_eq!(
+                shared::rows(&dir, &name),
+                0,
+                "the ack removed every delivery row of the source"
+            );
             let empty = spool
                 .read(&name, last, 8)
                 .expect("read after the last position");
