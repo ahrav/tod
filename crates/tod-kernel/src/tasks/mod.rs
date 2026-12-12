@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use tod_core::machines;
-use tod_core::ports::record_store::{Expect, PageLimit, Record, Transaction};
+use tod_core::ports::record_store::{Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::records::{
     CorrelationId, Event, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
 };
