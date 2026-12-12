@@ -7,7 +7,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, TransactionState};
 
 use super::{
-    ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, SqliteStore, admit, check,
+    ErrorClass, FILE_NAME, HostClock, OpenError, PENDING_STEPS, Phase, SqliteStore, admit, check,
     check_length, hold, layout, migrate, open_file, system_clock, transaction,
 };
 
@@ -35,28 +35,49 @@ INSERT INTO child SELECT kind FROM record;";
 
 const MARK: i64 = 777;
 
+#[path = "../tests/scratch/mod.rs"]
+mod scratch;
+
+/// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned. commentlint: allow(JUDGE)
+static CASES: std::sync::Mutex<Vec<(PathBuf, scratch::Scratch)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Each case's own directory holds one store directory, `store`, which `remove` takes. commentlint: allow(JUDGE)
 fn fresh(name: &str) -> PathBuf {
-    let dir = PathBuf::from(concat!(
+    let parent = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/tod-store-sqlite-unit"
-    ))
-    .join(format!("{name}-{}-{}", std::process::id(), nanos()));
-    fs::create_dir_all(dir.parent().expect("the unit tests' directory"))
-        .expect("make the unit tests' directory");
-    fs::create_dir(&dir).expect("make the test's own directory");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
-    dir.join("store")
+    ));
+    fs::create_dir_all(&parent).expect("make the unit tests' directory");
+    let mut case = scratch::Scratch::new(&parent, name);
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    let store = case.store("store");
+    cases().push((store.clone(), case));
+    store
 }
 
-fn remove(dir: &std::path::Path) {
-    fs::remove_dir_all(dir).expect("remove the test's directory");
+fn cases() -> std::sync::MutexGuard<'static, Vec<(PathBuf, scratch::Scratch)>> {
+    CASES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("a time after the epoch")
-        .as_nanos()
+/// Ends the case that `fresh` started for `store`: its teardown unlinks the store's files by name and removes commentlint: allow(JUDGE)
+/// `store` and the case's directory, each empty. commentlint: allow(JUDGE)
+fn remove(store: &std::path::Path) {
+    let case = {
+        let mut cases = cases();
+        let at = cases
+            .iter()
+            .position(|(started, _)| started == store)
+            .expect("a case that fresh started");
+        cases.swap_remove(at).1
+    };
+    case.remove();
+}
+
+fn live(inner: &super::Inner) -> &Connection {
+    inner.connection.as_ref().expect("a live connection")
 }
 
 fn clock() -> HostClock {
@@ -105,15 +126,14 @@ fn store_with_rows(name: &str) -> (PathBuf, Vec<Row>) {
     let dir = fresh(name);
     let store = SqliteStore::create(&dir, clock()).expect("create");
     let inner = store.inner.lock().expect("lock");
-    inner
-        .connection
+    live(&inner)
         .execute_batch(
             "INSERT INTO record (kind, key, version, body) VALUES
                (1, x'01', 1, x'aa'), (2, x'0203', 4, x'bbcc'), (11, x'ff', 9, x'');
-             UPDATE meta SET clock_mark = 777, form_level = 9;",
+             UPDATE meta SET clock_mark = 777;",
         )
         .expect("insert rows");
-    let held = rows(&inner.connection);
+    let held = rows(live(&inner));
     drop(inner);
     drop(store);
     (dir, held)
@@ -125,9 +145,9 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let steps = [layout::STEPS[0], SECOND_STEP];
     let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 2");
     let inner = store.inner.lock().expect("lock");
-    assert_eq!(rows(&inner.connection), held, "bodies and versions stay");
-    let (schema, user_version, meta) = state(&inner.connection);
-    assert_eq!((user_version, meta), (2, (1, 2, 9, MARK)));
+    assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
+    let (schema, user_version, meta) = state(live(&inner));
+    assert_eq!((user_version, meta), (2, (1, 2, 1, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -138,7 +158,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
         SqliteStore::open(&dir, clock()).expect_err("the shorter step list"),
         OpenError::NewerLayout { found: 2, known: 1 }
     );
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -156,11 +176,11 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 1, 9, MARK));
+    assert_eq!(before.2, (1, 1, 1, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 1");
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -174,15 +194,14 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     let store = SqliteStore::from_connection(connection, clock()).expect("from_connection");
     let inner = store.inner.lock().expect("lock");
     let read = |pragma: &str| -> i64 {
-        inner
-            .connection
+        live(&inner)
             .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
             .expect("read the setting")
     };
     assert_eq!((read("synchronous"), read("read_uncommitted")), (2, 0));
     drop(inner);
     drop(store);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 /// A refused `open` relies on the `open_file` default of `synchronous=FULL` for its close checkpoint on a WAL
@@ -207,8 +226,74 @@ fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
         2,
         "the setting after the journal mode reads wal"
     );
+    // The read of a store table loads the schema and opens the log, where the engine applies its default for a commentlint: allow(JUDGE)
+    // write-ahead-log pager (`SQLITE_DEFAULT_WAL_SYNCHRONOUS`). commentlint: allow(JUDGE)
+    let mark: i64 = connection
+        .query_row("SELECT clock_mark FROM main.meta", [], |row| row.get(0))
+        .expect("read the meta row");
+    assert_eq!(mark, 0);
+    assert!(
+        dir.join(format!("{FILE_NAME}-wal"))
+            .try_exists()
+            .expect("check for the log"),
+        "the read opened the log"
+    );
+    assert_eq!(
+        synchronous(),
+        2,
+        "the setting after the schema loads on the write-ahead-log store"
+    );
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
+}
+
+/// The bundled engine compiles `FULL` (2) as two defaults: the ordinary default, which a rollback-journal commentlint: allow(JUDGE)
+/// pager runs at, and the write-ahead-log default, which the engine applies when it opens a store's log. commentlint: allow(JUDGE)
+#[test]
+fn the_engine_compiles_full_as_the_ordinary_and_the_write_ahead_log_default() {
+    let options: Vec<String> = Connection::open_in_memory()
+        .and_then(|connection| {
+            let mut statement = connection.prepare("PRAGMA compile_options")?;
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+        .expect("read the compile options");
+    for define in ["DEFAULT_SYNCHRONOUS=2", "DEFAULT_WAL_SYNCHRONOUS=2"] {
+        assert!(
+            options.iter().any(|option| option == define),
+            "{define} in {options:?}"
+        );
+    }
+    assert!(
+        !options.iter().any(|option| option == "NO_SYNC"),
+        "the linked engine compiles its syncs in: NO_SYNC absent from {options:?}"
+    );
+    let dir = fresh("ordinary-synchronous");
+    fs::create_dir(&dir).expect("make the store directory");
+    let path = dir.join(FILE_NAME);
+    Connection::open(&path)
+        .and_then(|maker| {
+            maker.execute_batch("CREATE TABLE one (id INTEGER PRIMARY KEY)")?;
+            maker.close().map_err(|(_, error)| error)
+        })
+        .expect("make a rollback-journal file");
+    let connection = open_file(&path).expect("reopen the file");
+    let read = |sql: &str| -> String {
+        connection
+            .query_row(sql, [], |row| row.get::<_, rusqlite::types::Value>(0))
+            .map(|value| format!("{value:?}"))
+            .expect("read a setting")
+    };
+    assert_eq!(read("SELECT count(*) FROM sqlite_schema"), "Integer(1)");
+    assert_eq!(read("PRAGMA journal_mode"), "Text(\"delete\")");
+    assert_eq!(
+        read("PRAGMA synchronous"),
+        "Integer(2)",
+        "a rollback-journal pager with no statement that sets the level"
+    );
+    drop(connection);
+    remove(&dir);
 }
 
 #[test]
@@ -224,8 +309,7 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
             "wal_autocheckpoint",
         ]
         .map(|pragma| {
-            inner
-                .connection
+            live(&inner)
                 .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
                 .expect("read the setting")
         })
@@ -248,7 +332,7 @@ fn open_sets_the_busy_timeout_and_from_connection_keeps_it() {
     let handed = SqliteStore::from_connection(connection, clock()).expect("from_connection");
     assert_eq!(settings(&handed), [30, -1234, 54321, 77]);
     drop((opened, handed));
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -339,7 +423,7 @@ fn a_refused_meta_write_leaves_the_store_as_it_was() {
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -374,7 +458,7 @@ fn a_refused_store_with_a_pending_step_stays_unmoved() {
             "{change}: the checks under the write lock refuse the store before a step runs"
         );
         assert_unchanged();
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
     }
 }
 
@@ -408,14 +492,20 @@ fn migrate_judges_the_store_under_the_write_lock() {
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (3, (1, 3, 9, MARK)));
+    assert_eq!((moved.1, moved.2), (3, (1, 3, 1, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .expect("read the data version")
     };
     let unchanged = data_version();
-    assert_eq!(migrate(&stale, &three, &dir.join(FILE_NAME)), Ok(()));
+    let found =
+        migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
+    assert_eq!(
+        found,
+        Ok((3, 1)),
+        "the store already at layout 3 needs no step"
+    );
     assert_eq!(
         data_version(),
         unchanged,
@@ -431,7 +521,28 @@ fn migrate_judges_the_store_under_the_write_lock() {
         "the data version follows another connection's commit"
     );
     drop((stale, writer));
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
+}
+
+/// The schema check reads one row past the layout's count: a view sorts after every object of the layout, so it commentlint: allow(JUDGE)
+/// is the first row past that count, and the store is refused as `Schema`. commentlint: allow(JUDGE)
+#[test]
+fn the_schema_check_sees_one_object_past_the_layout() {
+    let dir = fresh("one-object-past");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let expected = layout::scratch_rows(layout::STEPS).expect("the layout's rows");
+    let connection = connect(&dir);
+    assert_eq!(layout::holds(&connection, &expected), Ok(true));
+    connection
+        .execute_batch("CREATE VIEW zz_last AS SELECT 1")
+        .expect("add a view");
+    assert_eq!(layout::holds(&connection, &expected), Ok(false));
+    drop(connection);
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).map(drop),
+        Err(OpenError::Schema)
+    );
+    remove(&dir);
 }
 
 #[test]
@@ -455,7 +566,7 @@ fn a_failed_check_ends_its_read_transaction() {
         Ok(TransactionState::None)
     ));
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 /// A store file's name of 252 bytes stays within the filesystem's bound of 255, and its log's name exceeds it.
@@ -479,7 +590,8 @@ fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
         })
     );
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    fs::remove_file(&main).expect("remove the long name");
+    remove(&dir);
 }
 
 #[test]
@@ -526,7 +638,7 @@ fn admit_refuses_a_connection_with_an_active_statement() {
     }
     assert!(admit(&connection, &mut false).is_ok());
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -553,7 +665,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
         "the staged write is gone"
     );
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -580,7 +692,7 @@ fn from_connection_refuses_a_connection_with_a_temp_object() {
         assert_eq!(state(&connection), before);
         assert_eq!(rows(&connection), held);
     }
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -596,7 +708,7 @@ fn a_step_whose_marker_write_takes_no_effect_rolls_back() {
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -622,7 +734,7 @@ fn a_refused_commit_leaves_the_store_as_it_was() {
     assert_eq!(state(&connection), before);
     assert_eq!(rows(&connection), held);
     drop(connection);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -636,7 +748,1556 @@ fn open_file_creates_no_file() {
         "{refusal:?}"
     );
     assert!(!path.exists());
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
+}
+
+fn subject(draw: u128) -> tod_core::ports::record_store::Record {
+    use tod_core::records::{CompartmentId, ScopeId, Subject, SubjectId, SubjectKind, Timestamp};
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+    let id = SubjectId::mint(at, draw).expect("an id time inside the id range");
+    let kind = SubjectKind::new("finding").expect("a valid label");
+    tod_core::ports::record_store::Record::Subject(Subject::new(
+        id,
+        kind,
+        scope,
+        CompartmentId::of(scope),
+        at,
+    ))
+}
+
+/// With any result, `commit` leaves the handle's connection with no transaction open and no active statement.
+#[test]
+fn every_commit_result_leaves_no_transaction_open() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    use tod_core::records::{FencingToken, TaskId, Timestamp};
+    let dir = fresh("no-open-transaction");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let held = subject(1);
+    let missing =
+        TaskId::mint(Timestamp::from_millis(1), 1).expect("an id time inside the id range");
+    let cases = [
+        (Transaction::new().put(held.clone(), Expect::Absent), Ok(())),
+        (
+            Transaction::new().put(held.clone(), Expect::Absent),
+            Err(CommitError::Conflict(held.key())),
+        ),
+        (
+            Transaction::new().check(held.key(), Expect::Version(7)),
+            Err(CommitError::Conflict(held.key())),
+        ),
+        (
+            Transaction::new().fence(missing, FencingToken::INITIAL),
+            Err(CommitError::Fenced(missing)),
+        ),
+        (
+            Transaction::new()
+                .put(held.clone(), Expect::Absent)
+                .put(held.clone(), Expect::Absent),
+            Err(CommitError::Invalid),
+        ),
+        (
+            Transaction::new()
+                .put(subject(2), Expect::Absent)
+                .put(held.clone(), Expect::Version(u64::MAX)),
+            Err(CommitError::Conflict(held.key())),
+        ),
+    ];
+    for (transaction, expected) in cases {
+        assert_eq!(store.commit(transaction), expected);
+        let inner = store.raw();
+        assert!(
+            live(&inner).is_autocommit() && !live(&inner).is_busy(),
+            "{expected:?}"
+        );
+        assert_eq!(inner.fault, None, "{expected:?} quarantines nothing");
+    }
+    assert_eq!(
+        store.get(&subject(2).key()),
+        Ok(None),
+        "a refused transaction applies nothing"
+    );
+    drop(store);
+    remove(&dir);
+}
+
+/// A last clock reading above `i64::MAX` makes a commit `Unavailable` before `BEGIN`, and the handle stays
+/// unquarantined.
+#[test]
+fn a_reading_past_the_engine_integer_begins_nothing() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    use tod_core::records::Timestamp;
+    let dir = fresh("reading-past-i64");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let store =
+        SqliteStore::open(&dir, Arc::new(|| Timestamp::from_millis(u64::MAX))).expect("open");
+    assert_eq!(store.now(), Ok(Timestamp::from_millis(u64::MAX)));
+    let transaction = Transaction::new().put(subject(1), Expect::Absent);
+    assert_eq!(store.commit(transaction), Err(CommitError::Unavailable));
+    assert_eq!(store.fault(), None);
+    assert_eq!(store.get(&subject(1).key()), Ok(None));
+    let twice = Transaction::new()
+        .put(subject(1), Expect::Absent)
+        .put(subject(1), Expect::Absent);
+    assert_eq!(
+        store.commit(twice),
+        Err(CommitError::Invalid),
+        "an invalid transaction is Invalid ahead of the reading that fits no engine integer"
+    );
+    let inner = store.raw();
+    assert!(live(&inner).is_autocommit());
+    drop(inner);
+    drop(store);
+    remove(&dir);
+}
+
+/// The summary reads `pending_since` as an unsigned time across the signed boundary: 0, `i64::MAX`, 2^63 and
+/// `u64::MAX`, each the least of the source's pending times in turn.
+#[test]
+fn the_summary_takes_the_least_unsigned_time() {
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{
+        CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind, ScopeId,
+        SourceId, Timestamp,
+    };
+    let dir = fresh("unsigned-summary");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let at = Timestamp::from_millis(1_700_000_000_000);
+    let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+    let source = SourceId::new("boundary").expect("a valid source");
+    let event = |draw: u128, millis: u64| {
+        let id = EventId::mint(at, draw).expect("an id time inside the id range");
+        let key = DeliveryKey::new(&format!("key-{draw}")).expect("a valid key");
+        let kind = EventKind::new("report").expect("a valid label");
+        let delivery = DeliveryId::new(source.clone(), key);
+        let created = Timestamp::from_millis(millis);
+        Record::Event(Event::new(
+            id,
+            delivery,
+            kind,
+            ContentHash::of(b"p"),
+            scope,
+            CompartmentId::of(scope),
+            created,
+        ))
+    };
+    let times = [u64::MAX, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0];
+    for (draw, millis) in (1..).zip(times) {
+        let transaction = Transaction::new().put(event(draw, millis), Expect::Absent);
+        store.commit(transaction).expect("a pending event lands");
+        let summary = store
+            .pending_event_summary(&source)
+            .expect("the summary answers");
+        let count = usize::try_from(draw).expect("a small count");
+        assert_eq!(
+            (summary.count(), summary.oldest()),
+            (count, Some(Timestamp::from_millis(millis)))
+        );
+    }
+    drop(store);
+    remove(&dir);
+}
+
+fn fixed(millis: u64) -> HostClock {
+    Arc::new(move || tod_core::records::Timestamp::from_millis(millis))
+}
+
+fn mark(dir: &std::path::Path) -> i64 {
+    connect(dir)
+        .query_row("SELECT clock_mark FROM meta WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read the clock mark")
+}
+
+/// A commit only raises the clock mark: a handle whose last reading is below the stored mark leaves it as it
+/// stands.
+#[test]
+fn a_commit_with_an_older_reading_keeps_the_mark() {
+    use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+    use tod_core::records::Timestamp;
+    let dir = fresh("older-reading");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let behind = SqliteStore::open(&dir, fixed(5_000)).expect("a handle behind");
+    let ahead = SqliteStore::open(&dir, fixed(10_000)).expect("a handle ahead");
+    assert_eq!(behind.now(), Ok(Timestamp::from_millis(5_000)));
+    assert_eq!(ahead.now(), Ok(Timestamp::from_millis(10_000)));
+    let put = |draw| Transaction::new().put(subject(draw), Expect::Absent);
+    ahead.commit(put(1)).expect("the handle ahead commits");
+    assert_eq!(mark(&dir), 10_000);
+    behind.commit(put(2)).expect("the handle behind commits");
+    assert_eq!(mark(&dir), 10_000, "the older reading leaves the mark");
+    let reader = SqliteStore::open(&dir, fixed(1)).expect("a reader");
+    assert_eq!(reader.now(), Ok(Timestamp::from_millis(10_000)));
+    drop((behind, ahead, reader));
+    remove(&dir);
+}
+
+/// A handle open across a removal of the `meta` row, or a change of its layout or its form level to a higher or a
+/// lower number, is quarantined at its next commit with the phase `Meta`, and the commit applies nothing.
+#[test]
+fn a_moved_meta_row_quarantines_an_open_handle() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    let edits = [
+        "DELETE FROM meta",
+        "UPDATE meta SET layout = 2",
+        "UPDATE meta SET form_level = 2",
+        "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
+        "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
+    ];
+    for (draw, edit) in (1..).zip(edits) {
+        let dir = fresh("moved-meta");
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        let store = SqliteStore::open(&dir, clock()).expect("open");
+        connect(&dir)
+            .execute_batch(edit)
+            .expect("edit the meta row");
+        let transaction = Transaction::new().put(subject(draw), Expect::Absent);
+        assert_eq!(
+            store.commit(transaction),
+            Err(CommitError::Unavailable),
+            "{edit}"
+        );
+        let fault = store.fault().expect("the moved row quarantines the handle");
+        assert_eq!(
+            (fault.phase(), fault.class(), fault.code()),
+            (Phase::Meta, ErrorClass::Other, 0),
+            "{edit}"
+        );
+        assert_eq!(
+            store.get(&subject(draw).key()),
+            Ok(None),
+            "{edit}: the commit applies nothing"
+        );
+        drop(store);
+        remove(&dir);
+    }
+}
+
+/// An engine error at `BEGIN IMMEDIATE` of a class other than busy quarantines the handle with the phase
+/// `Begin`: a connection set to `query_only` refuses to start a write transaction.
+#[test]
+fn a_refused_begin_quarantines_the_handle() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    let dir = fresh("refused-begin");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    live(&store.raw())
+        .execute_batch("PRAGMA query_only = 1")
+        .expect("set query_only");
+    let transaction = Transaction::new().put(subject(1), Expect::Absent);
+    assert_eq!(store.commit(transaction), Err(CommitError::Unavailable));
+    let fault = store
+        .fault()
+        .expect("the refused begin quarantines the handle");
+    assert_eq!(fault.phase(), Phase::Begin, "{fault}");
+    assert!(live(&store.raw()).is_autocommit());
+    drop(store);
+    remove(&dir);
+}
+
+/// A transaction left open on the handle's connection, as a panic between `BEGIN` and its end leaves it, is
+/// rolled back at the handle's next call, which quarantines the handle and frees the write lock.
+#[test]
+fn a_transaction_left_open_is_rolled_back_at_the_next_call() {
+    use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
+    let dir = fresh("left-open");
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    {
+        let inner = store.inner.lock().expect("lock");
+        live(&inner)
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("begin");
+        live(&inner)
+            .execute_batch("UPDATE meta SET clock_mark = 99")
+            .expect("write");
+    }
+    assert_eq!(store.get(&subject(1).key()), Ok(None), "the read answers");
+    let fault = store
+        .fault()
+        .expect("the open transaction quarantines the handle");
+    assert_eq!(
+        (fault.phase(), fault.class(), fault.code()),
+        (Phase::Rollback, ErrorClass::Other, 0)
+    );
+    assert_eq!(mark(&dir), 0, "the open transaction rolled back");
+    let other = SqliteStore::open(&dir, clock()).expect("a second handle");
+    let transaction = Transaction::new().put(subject(1), Expect::Absent);
+    assert_eq!(
+        other.commit(transaction.clone()),
+        Ok(()),
+        "the write lock is free"
+    );
+    assert_eq!(store.commit(transaction), Err(CommitError::Unavailable));
+    drop((store, other));
+    remove(&dir);
+}
+
+mod adapter {
+    use std::path::Path;
+
+    use rusqlite::Connection;
+    use tod_core::port_error::PortErrorKind;
+    use tod_core::ports::record_store::{
+        CommitError, Expect, Record, RecordKind, RecordStore, Transaction,
+    };
+    use tod_core::records::{
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
+        EventId, EventKind, EventStatus, FencingToken, ScopeId, Serves, SourceId, Task, TaskId,
+        Timestamp, Trigger, Wait, WaitState,
+    };
+
+    use super::{clock, connect, fresh, remove, subject};
+    use crate::{ErrorClass, FILE_NAME, Phase, SqliteStore};
+
+    const AT: u64 = 1_700_000_000_000;
+
+    fn at() -> Timestamp {
+        Timestamp::from_millis(AT)
+    }
+
+    fn scope() -> ScopeId {
+        ScopeId::mint(at(), 1).expect("an id time inside the id range")
+    }
+
+    fn event(draw: u128, key: &str) -> Event {
+        let id = EventId::mint(at(), draw).expect("an id time inside the id range");
+        let source = SourceId::new("round-one").expect("a valid source");
+        let delivery = DeliveryId::new(source, DeliveryKey::new(key).expect("a valid key"));
+        let kind = EventKind::new("report").expect("a valid label");
+        let (scope, hash) = (scope(), ContentHash::of(key.as_bytes()));
+        Event::new(
+            id,
+            delivery,
+            kind,
+            hash,
+            scope,
+            CompartmentId::of(scope),
+            at(),
+        )
+    }
+
+    fn task(draw: u128) -> Task {
+        let id = TaskId::mint(at(), draw).expect("an id time inside the id range");
+        Task::new(id, Serves::Goal, scope(), CompartmentId::of(scope()), at())
+    }
+
+    fn put(record: Record) -> Transaction {
+        Transaction::new().put(record, Expect::Absent)
+    }
+
+    fn store_with(name: &str, held: Record) -> (std::path::PathBuf, SqliteStore) {
+        let dir = fresh(name);
+        let store = SqliteStore::create(&dir, clock()).expect("create");
+        store.commit(put(held)).expect("the held record lands");
+        (dir, store)
+    }
+
+    fn sql(dir: &Path, text: &str) {
+        connect(dir).execute_batch(text).expect(text);
+    }
+
+    /// Rewrites `table`'s stored text with `from` replaced by `to`, runs `edit` without the table's `STRICT` commentlint: allow(JUDGE)
+    /// typing, and restores the text, so a cell keeps another storage class. commentlint: allow(JUDGE)
+    fn unstrict(dir: &Path, table: &str, from: &str, to: &str, edit: &str) {
+        let path = dir.join(FILE_NAME);
+        let rewrite = |from: &str, to: &str| {
+            let connection = Connection::open(&path).expect("open the store file");
+            let text = format!(
+                "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, '{from}', '{to}') \
+                 WHERE name = '{table}';"
+            );
+            connection
+                .execute_batch(&text)
+                .expect("rewrite the table's text");
+            connection
+                .close()
+                .map_err(|(_, error)| error)
+                .expect("close");
+        };
+        rewrite(from, to);
+        sql(dir, edit);
+        rewrite(to, from);
+    }
+
+    type Plant<'a> = &'a dyn Fn(&Path);
+
+    fn fault_of(store: &SqliteStore) -> Option<(Phase, ErrorClass, i32)> {
+        store
+            .fault()
+            .map(|fault| (fault.phase(), fault.class(), fault.code()))
+    }
+
+    /// A connection in exclusive locking mode is refused; a connection in normal mode lets a second handle commentlint: allow(JUDGE)
+    /// commit while it stays open. commentlint: allow(JUDGE)
+    #[test]
+    fn an_exclusive_connection_is_refused() {
+        let (dir, store) = store_with("exclusive", subject(1));
+        drop(store);
+        let exclusive = connect(&dir);
+        exclusive
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE")
+            .expect("set exclusive mode");
+        let refused = SqliteStore::from_connection(exclusive, clock()).expect_err("exclusive");
+        let step = "check the main locking mode";
+        assert_eq!(
+            refused,
+            crate::OpenError::Failed {
+                step,
+                class: ErrorClass::Other,
+                code: 0
+            }
+        );
+        let normal = SqliteStore::from_connection(connect(&dir), clock()).expect("normal mode");
+        let peer = SqliteStore::open(&dir, clock()).expect("a peer");
+        assert_eq!(peer.commit(put(subject(2))), Ok(()));
+        assert_eq!(
+            normal.get(&subject(2).key()).map(|row| row.is_some()),
+            Ok(true)
+        );
+        drop((normal, peer));
+        remove(&dir);
+    }
+
+    /// A connection adopted with `count_changes` on commits an insert, a versioned update and a clock-only commentlint: allow(JUDGE)
+    /// commit, and a put that changes no row still conflicts without a fault. commentlint: allow(JUDGE)
+    #[test]
+    fn count_changes_on_an_adopted_connection_changes_no_result() {
+        let (dir, store) = store_with("count-changes", subject(1));
+        drop(store);
+        let counting = connect(&dir);
+        counting
+            .execute_batch("PRAGMA count_changes = ON")
+            .expect("turn on change counts");
+        let store = SqliteStore::from_connection(counting, clock()).expect("adopt");
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        let update = Transaction::new().put(subject(1), Expect::Version(1));
+        assert_eq!(store.commit(update), Ok(()));
+        assert_eq!(
+            store.commit(Transaction::new()),
+            Ok(()),
+            "a commit that raises no mark"
+        );
+        let reading = store.now().expect("a reading").as_millis();
+        assert_eq!(
+            store.commit(Transaction::new()),
+            Ok(()),
+            "a commit that raises the mark"
+        );
+        let mark = u64::try_from(super::mark(&dir)).expect("a mark");
+        assert_eq!(mark, reading, "the clock-only commit raised the mark");
+        let behind = SqliteStore::open(&dir, super::fixed(1)).expect("a peer behind");
+        assert_eq!(behind.now().map(|now| now.as_millis()), Ok(reading));
+        drop(behind);
+        let stale = Transaction::new().put(subject(1), Expect::Version(1));
+        assert_eq!(
+            store.commit(stale),
+            Err(CommitError::Conflict(subject(1).key()))
+        );
+        assert_eq!(store.fault(), None);
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A stored version of 0 or below, planted past the layout's check, is damage: a check on it quarantines commentlint: allow(JUDGE)
+    /// the handle at the guard and applies no put, a read of it quarantines at the read, and a put under commentlint: allow(JUDGE)
+    /// `Version(0)` conflicts and leaves the row as it stands. commentlint: allow(JUDGE)
+    #[test]
+    fn a_stored_version_below_one_is_damage() {
+        for planted in [0, -1] {
+            let (dir, store) = store_with("version-below-one", subject(1));
+            drop(store);
+            sql(
+                &dir,
+                &format!(
+                    "PRAGMA ignore_check_constraints = ON; UPDATE record SET version = {planted}"
+                ),
+            );
+            let guard = SqliteStore::open(&dir, clock()).expect("open");
+            let checked = Transaction::new()
+                .check(subject(1).key(), Expect::Version(1))
+                .put(subject(2), Expect::Absent);
+            assert_eq!(
+                guard.commit(checked),
+                Err(CommitError::Unavailable),
+                "{planted}"
+            );
+            assert_eq!(
+                fault_of(&guard),
+                Some((Phase::Guard, ErrorClass::Corrupt, 0))
+            );
+            let reader = SqliteStore::open(&dir, clock()).expect("open");
+            let read = reader
+                .get(&subject(1).key())
+                .expect_err("a damaged version");
+            assert_eq!(read.kind(), PortErrorKind::Unavailable);
+            assert_eq!(
+                fault_of(&reader),
+                Some((Phase::Read, ErrorClass::Corrupt, 0))
+            );
+            let writer = SqliteStore::open(&dir, clock()).expect("open");
+            let zero = Transaction::new().put(subject(1), Expect::Version(0));
+            assert_eq!(
+                writer.commit(zero),
+                Err(CommitError::Conflict(subject(1).key()))
+            );
+            assert_eq!(
+                writer.get(&subject(2).key()),
+                Ok(None),
+                "{planted}: no put landed"
+            );
+            let version: i64 = connect(&dir)
+                .query_row("SELECT version FROM record", [], |row| row.get(0))
+                .expect("the planted row");
+            assert_eq!(version, planted, "the planted row stands");
+            drop((guard, reader, writer));
+            remove(&dir);
+        }
+    }
+
+    /// A schema change by another connection after the handle's checks, here a trigger that undoes every insert commentlint: allow(JUDGE)
+    /// with the `meta` row unchanged, quarantines the handle at its next commit, which changes nothing. commentlint: allow(JUDGE)
+    #[test]
+    fn a_schema_change_after_open_quarantines_the_next_commit() {
+        let edits = [
+            "CREATE TRIGGER noted AFTER INSERT ON record BEGIN SELECT 1; END;",
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' \
+             WHERE name = 'record_delivery';",
+        ];
+        for edit in edits {
+            let (dir, store) = store_with("schema-change", subject(1));
+            let reading = store
+                .now()
+                .expect("a reading above the stored mark")
+                .as_millis();
+            let mark = super::mark(&dir);
+            assert!(
+                reading > u64::try_from(mark).expect("a mark"),
+                "an applied commit would raise the mark"
+            );
+            sql(&dir, edit);
+            let transaction = put(subject(2)).put(subject(1), Expect::Version(1));
+            assert_eq!(
+                store.commit(transaction),
+                Err(CommitError::Unavailable),
+                "{edit}"
+            );
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Meta, ErrorClass::Other, 0)),
+                "{edit}"
+            );
+            let held = super::rows(&connect(&dir));
+            assert_eq!(held.len(), 1, "{edit}: the put is absent");
+            assert_eq!(held[0].2, 1, "{edit}: the update is absent");
+            assert_eq!(super::mark(&dir), mark, "{edit}: the mark stands");
+            drop(store);
+            remove(&dir);
+        }
+    }
+
+    /// A peer `VACUUM` raises the schema version and leaves the schema's rows, so an open handle commits.
+    #[test]
+    fn a_vacuum_by_a_peer_leaves_the_handle_usable() {
+        let (dir, store) = store_with("vacuum", subject(1));
+        let cookie = |dir: &Path| -> i64 {
+            connect(dir)
+                .query_row("PRAGMA schema_version", [], |row| row.get(0))
+                .expect("the schema version")
+        };
+        let before = cookie(&dir);
+        sql(&dir, "VACUUM");
+        assert_ne!(cookie(&dir), before, "the vacuum raised the schema version");
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        assert_eq!(store.fault(), None);
+        drop(store);
+        remove(&dir);
+    }
+
+    /// Only a busy start that began nothing leaves the handle usable: a lost race on the log's index, code 15,
+    /// quarantines as any other code does.
+    #[test]
+    fn only_a_busy_start_leaves_the_handle_usable() {
+        let fault = |code: i32| {
+            let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+            crate::Fault::engine(Phase::Begin, &error)
+        };
+        for (code, idle, usable) in [
+            (5, true, true),
+            (6, true, true),
+            (261, true, true),
+            (517, true, true),
+            (5, false, false),
+            (15, true, false),
+            (8, true, false),
+            (10, true, false),
+        ] {
+            assert_eq!(
+                crate::store::busy_start(fault(code), idle),
+                usable,
+                "code {code}, idle {idle}"
+            );
+        }
+    }
+
+    /// A clock mark that is negative or text is damage: a commit quarantines at the `meta` row and applies commentlint: allow(JUDGE)
+    /// nothing, and `now` quarantines at the read and leaves the last reading. commentlint: allow(JUDGE)
+    #[test]
+    fn a_damaged_clock_mark_quarantines() {
+        let negative = |dir: &Path| {
+            sql(
+                dir,
+                "PRAGMA ignore_check_constraints = ON; UPDATE meta SET clock_mark = -5",
+            );
+        };
+        let text = |dir: &Path| {
+            unstrict(
+                dir,
+                "meta",
+                ")) STRICT",
+                "))",
+                "UPDATE meta SET clock_mark = 'late'",
+            );
+        };
+        let plants: [(&str, Plant<'_>); 2] = [("negative", &negative), ("text", &text)];
+        for (name, plant) in plants {
+            let (dir, store) = store_with("damaged-mark", subject(1));
+            drop(store);
+            // `open` refuses such a mark as `Meta`, so both handles open before the plant.
+            let writer = SqliteStore::open(&dir, clock()).expect("open");
+            let reader = SqliteStore::open(&dir, clock()).expect("open");
+            plant(&dir);
+            assert_eq!(
+                SqliteStore::open(&dir, clock()).map(drop),
+                Err(crate::OpenError::Meta),
+                "{name}"
+            );
+            assert_eq!(
+                writer.commit(put(subject(2))),
+                Err(CommitError::Unavailable),
+                "{name}"
+            );
+            assert_eq!(
+                fault_of(&writer),
+                Some((Phase::Meta, ErrorClass::Corrupt, 0)),
+                "{name}"
+            );
+            let read = reader.now().expect_err("a damaged mark");
+            assert_eq!(read.kind(), PortErrorKind::Unavailable, "{name}");
+            assert_eq!(
+                fault_of(&reader),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{name}"
+            );
+            assert_eq!(
+                reader.commit(put(subject(3))),
+                Err(CommitError::Unavailable)
+            );
+            assert_eq!(reader.raw().last, 0, "{name}: the last reading stays");
+            assert_eq!(
+                reader.get(&subject(2).key()),
+                Ok(None),
+                "{name}: no put landed"
+            );
+            drop((writer, reader));
+            remove(&dir);
+        }
+    }
+
+    /// A `meta` row that another connection removed is damage to `now` on a handle with no fault; once the row
+    /// stands again, the handle still refuses a valid commit.
+    #[test]
+    fn a_missing_meta_row_quarantines_the_clock_read() {
+        let (dir, store) = store_with("missing-meta", subject(1));
+        assert_eq!(store.fault(), None);
+        let row: (i64, i64, i64) = connect(&dir)
+            .query_row(
+                "SELECT layout, form_level, clock_mark FROM meta",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("the meta row");
+        sql(&dir, "DELETE FROM meta");
+        let read = store.now().expect_err("a missing mark");
+        assert_eq!(read.kind(), PortErrorKind::Unavailable);
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::Read, ErrorClass::Corrupt, 0))
+        );
+        let restore = format!(
+            "INSERT INTO meta VALUES (1, {}, {}, {})",
+            row.0, row.1, row.2
+        );
+        sql(&dir, &restore);
+        assert_eq!(store.commit(put(subject(2))), Err(CommitError::Unavailable));
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::Read, ErrorClass::Corrupt, 0))
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A task row whose version is damaged makes a fence quarantine at the guard, and a held row whose version
+    /// is no integer makes a versioned put damage at the put; neither applies a companion put nor repairs the
+    /// row. A matching check at `i64::MAX` passes, and a put there conflicts, as the port's top version does.
+    #[test]
+    fn stored_versions_at_the_edges() {
+        let owner = task(1);
+        let planted = [
+            (
+                "0",
+                "PRAGMA ignore_check_constraints = ON; UPDATE record SET version = 0 WHERE kind = 3",
+            ),
+            (
+                "-1",
+                "PRAGMA ignore_check_constraints = ON; UPDATE record SET version = -1 WHERE kind = 3",
+            ),
+            ("text", "UPDATE record SET version = 'one' WHERE kind = 3"),
+        ];
+        for (name, edit) in planted {
+            let (dir, store) = store_with("damaged-version", Record::Task(owner.clone()));
+            drop(store);
+            if name == "text" {
+                unstrict(
+                    &dir,
+                    "record",
+                    ") STRICT, WITHOUT ROWID",
+                    ") WITHOUT ROWID",
+                    edit,
+                );
+            } else {
+                sql(&dir, edit);
+            }
+            let fencer = SqliteStore::open(&dir, clock()).expect("open");
+            let fenced = put(subject(2)).fence(owner.id, FencingToken::INITIAL);
+            assert_eq!(
+                fencer.commit(fenced),
+                Err(CommitError::Unavailable),
+                "{name}"
+            );
+            assert_eq!(
+                fault_of(&fencer),
+                Some((Phase::Guard, ErrorClass::Corrupt, 0)),
+                "{name}"
+            );
+            let writer = SqliteStore::open(&dir, clock()).expect("open");
+            let update = put(subject(3)).put(Record::Task(owner.clone()), Expect::Version(1));
+            assert_eq!(
+                writer.commit(update),
+                Err(CommitError::Unavailable),
+                "{name}"
+            );
+            assert_eq!(
+                fault_of(&writer),
+                Some((Phase::Put, ErrorClass::Corrupt, 0)),
+                "{name}"
+            );
+            let held: (i64, String) = connect(&dir)
+                .query_row(
+                    "SELECT count(*), max(typeof(version)) FROM record",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("count the rows");
+            let kind = if name == "text" { "text" } else { "integer" };
+            assert_eq!(
+                held,
+                (1, kind.to_owned()),
+                "{name}: no companion put landed, no repair"
+            );
+            drop((fencer, writer));
+            remove(&dir);
+        }
+        let (dir, store) = store_with("top-version", subject(1));
+        sql(&dir, &format!("UPDATE record SET version = {}", i64::MAX));
+        let top = u64::try_from(i64::MAX).expect("a positive version");
+        let check = Transaction::new().check(subject(1).key(), Expect::Version(top));
+        assert_eq!(
+            store.commit(check),
+            Ok(()),
+            "a matching check at the top passes"
+        );
+        let at_top = put(subject(2)).put(subject(1), Expect::Version(top));
+        assert_eq!(
+            store.commit(at_top),
+            Err(CommitError::Conflict(subject(1).key()))
+        );
+        assert_eq!(store.fault(), None);
+        assert_eq!(
+            store.get(&subject(2).key()),
+            Ok(None),
+            "the earlier put rolled back"
+        );
+        let held = store
+            .get(&subject(1).key())
+            .expect("a read")
+            .expect("the row");
+        assert_eq!((held.version(), held.record()), (top, &subject(1)));
+        assert_eq!(
+            store.commit(put(subject(3))),
+            Ok(()),
+            "the writer still commits"
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A settled wait leaves the open-wait index: its column holds the task's 16 bytes while it is open and SQL
+    /// null once a versioned put settles it.
+    #[test]
+    fn a_settled_wait_leaves_the_open_wait_index() {
+        let owner = task(1);
+        let correlation = CorrelationId::mint(at(), 5).expect("an id time inside the id range");
+        let open = Wait::new(
+            correlation,
+            owner.id,
+            Trigger::CompletionEvent,
+            at(),
+            CancelRule::WithTask,
+            scope(),
+            CompartmentId::of(scope()),
+            at(),
+        );
+        let (dir, store) = store_with("settled-wait", Record::Wait(open.clone()));
+        let column = || -> (i64, Vec<u8>, Option<Vec<u8>>) {
+            connect(&dir)
+                .query_row(
+                    "SELECT version, body, open_wait_task FROM record",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("the wait's row")
+        };
+        let body = tod_core::records::encode(&Record::Wait(open.clone())).expect("a body");
+        assert_eq!(column(), (1, body, Some(owner.id.to_bytes().to_vec())));
+        let mut settled = open;
+        settled.state = WaitState::Completed;
+        let update = Transaction::new().put(Record::Wait(settled.clone()), Expect::Version(1));
+        store.commit(update).expect("the settled wait lands");
+        let body = tod_core::records::encode(&Record::Wait(settled)).expect("a body");
+        assert_eq!(column(), (2, body, None));
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A stored body one byte past `MAX_BODY_LEN`, or twice that bound, is damage to a read, and a scan stops at commentlint: allow(JUDGE)
+    /// the first row it refuses. The engine loads either cell, within its own bound, and the adapter refuses it commentlint: allow(JUDGE)
+    /// with the code 0 of a check of its own. commentlint: allow(JUDGE)
+    #[test]
+    fn an_oversized_stored_body_is_damage() {
+        use tod_core::records::{FormError, decode};
+        let bound = tod_core::records::MAX_BODY_LEN;
+        for len in [bound + 1, 2 * bound] {
+            let (dir, store) = store_with("oversized-body", subject(1));
+            store
+                .commit(put(subject(2)))
+                .expect("a second subject lands");
+            drop(store);
+            let key = subject(1).key().to_bytes();
+            connect(&dir)
+                .execute(
+                    "UPDATE record SET body = CAST(body || zeroblob(?1 - length(body)) AS BLOB) WHERE key = ?2",
+                    rusqlite::params![i64::try_from(len).expect("a SQLite integer"), key],
+                )
+                .expect("pad the encoded subject past the body bound");
+            let body: Vec<u8> = connect(&dir)
+                .query_row("SELECT body FROM record WHERE key = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .expect("read the stored subject body");
+            assert_eq!(body.len(), len);
+            assert_eq!(decode(RecordKind::Subject, &body), Err(FormError::TooLarge));
+            let reader = SqliteStore::open(&dir, clock()).expect("open");
+            let read = reader
+                .get(&subject(1).key())
+                .expect_err("an oversized body");
+            assert_eq!(read.kind(), PortErrorKind::Unavailable, "{len}");
+            assert_eq!(
+                fault_of(&reader),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{len}"
+            );
+            let scanner = SqliteStore::open(&dir, clock()).expect("open");
+            let scan = scanner.scan(tod_core::ports::record_store::RecordKind::Subject);
+            assert_eq!(
+                scan.map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable),
+                "{len}"
+            );
+            drop((reader, scanner));
+            remove(&dir);
+        }
+    }
+
+    /// A paged read whose selector column names another valid id than its active body does is damage, and the
+    /// whole page fails although a genuine match sorts first.
+    #[test]
+    fn a_selector_that_names_another_id_is_damage() {
+        use tod_core::ports::record_store::PageLimit;
+        let page = PageLimit::new(8).expect("a page limit");
+        let (first, second) = (
+            CorrelationId::mint(at(), 6).expect("an id time inside the id range"),
+            CorrelationId::mint(at(), 7).expect("an id time inside the id range"),
+        );
+        let mut genuine = event(1, "genuine");
+        genuine.correlation_id = Some(second);
+        let mut other = event(2, "other");
+        other.correlation_id = Some(first);
+        let (owner, stranger) = (task(3), task(4));
+        let wait = |correlation, task: &Task| {
+            Wait::new(
+                correlation,
+                task.id,
+                Trigger::CompletionEvent,
+                at(),
+                CancelRule::WithTask,
+                scope(),
+                CompartmentId::of(scope()),
+                at(),
+            )
+        };
+        let (mine, theirs) = (wait(first, &owner), wait(second, &stranger));
+        let key = |record: Record| hex(&record.key().to_bytes());
+        let cases = [
+            (
+                format!(
+                    "UPDATE record SET pending_correlation = x'{}' WHERE key = x'{}'",
+                    hex(&second.to_bytes()),
+                    key(Record::Event(other.clone()))
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "UPDATE record SET open_wait_task = x'{}' WHERE key = x'{}'",
+                    hex(&owner.id.to_bytes()),
+                    key(Record::Wait(theirs.clone()))
+                ),
+                false,
+            ),
+        ];
+        for (edit, by_correlation) in cases {
+            let dir = fresh("selector-damage");
+            let store = SqliteStore::create(&dir, clock()).expect("create");
+            let records = [
+                Record::Event(genuine.clone()),
+                Record::Event(other.clone()),
+                Record::Task(owner.clone()),
+                Record::Task(stranger.clone()),
+                Record::Wait(mine.clone()),
+                Record::Wait(theirs.clone()),
+            ];
+            let all = records.into_iter().fold(Transaction::new(), |all, record| {
+                all.put(record, Expect::Absent)
+            });
+            store.commit(all).expect("the records land");
+            let read = |store: &SqliteStore| {
+                let rows = if by_correlation {
+                    store.pending_events_by_correlation(second, None, page)
+                } else {
+                    store.open_waits_of_task(owner.id, None, page)
+                };
+                rows.map(|rows| rows.len()).map_err(|error| error.kind())
+            };
+            assert_eq!(
+                read(&store),
+                Ok(1),
+                "{edit}: the genuine match reads before the edit"
+            );
+            sql(&dir, &edit);
+            assert_eq!(read(&store), Err(PortErrorKind::Unavailable), "{edit}");
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{edit}"
+            );
+            drop(store);
+            remove(&dir);
+        }
+    }
+
+    /// A handle whose open ran a layout step commits, since its checks keep the schema of the new layout.
+    #[test]
+    fn a_handle_opened_across_a_layout_step_commits() {
+        let (dir, store) = store_with("stepped-commit", subject(1));
+        drop(store);
+        let steps = [crate::layout::STEPS[0], super::SECOND_STEP];
+        let stepped =
+            SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 2");
+        assert_eq!(stepped.commit(put(subject(2))), Ok(()));
+        assert_eq!(stepped.fault(), None);
+        drop(stepped);
+        remove(&dir);
+    }
+
+    /// `fault()` reads the handle's state alone and leaves a transaction a panic left open, and the next commit
+    /// rolls it back and quarantines the handle.
+    #[test]
+    fn a_commit_settles_a_transaction_left_open() {
+        let (dir, store) = store_with("commit-settles", subject(1));
+        super::live(&store.raw())
+            .execute_batch("BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;")
+            .expect("leave a transaction open");
+        assert_eq!(
+            store.fault(),
+            None,
+            "fault() reads the handle's state alone"
+        );
+        assert!(
+            !super::live(&store.raw()).is_autocommit(),
+            "the transaction still stands"
+        );
+        assert_eq!(store.commit(put(subject(2))), Err(CommitError::Unavailable));
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::Rollback, ErrorClass::Other, 0))
+        );
+        assert!(
+            super::live(&store.raw()).is_autocommit(),
+            "the commit rolled it back"
+        );
+        assert_eq!(super::mark(&dir), 0, "the open transaction's write is gone");
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A record cell of another storage class, a version stored as text or a pending time stored as text, is commentlint: allow(JUDGE)
+    /// damage: the read returns `Unavailable`, the fault names the read, and the next commit is refused. commentlint: allow(JUDGE)
+    #[test]
+    fn a_record_cell_of_another_storage_class_is_damage() {
+        let pending = Record::Event(event(1, "pending"));
+        let edits = [
+            ("UPDATE record SET version = 'one' WHERE kind = 7", true),
+            (
+                "UPDATE record SET pending_since = 'late' WHERE kind = 2",
+                false,
+            ),
+        ];
+        for (edit, by_get) in edits {
+            let (dir, store) = store_with("storage-class", subject(1));
+            store
+                .commit(put(pending.clone()))
+                .expect("the pending event lands");
+            drop(store);
+            unstrict(
+                &dir,
+                "record",
+                ") STRICT, WITHOUT ROWID",
+                ") WITHOUT ROWID",
+                edit,
+            );
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            let read = if by_get {
+                store.get(&subject(1).key()).map(|_| ())
+            } else {
+                let Record::Event(event) = &pending else {
+                    unreachable!()
+                };
+                store
+                    .pending_event_summary(event.delivery_id.source())
+                    .map(|_| ())
+            };
+            assert_eq!(
+                read.map_err(|error| error.kind()),
+                Err(PortErrorKind::Unavailable)
+            );
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{edit}"
+            );
+            assert_eq!(store.commit(put(subject(2))), Err(CommitError::Unavailable));
+            drop(store);
+            remove(&dir);
+        }
+    }
+
+    /// An index column that disagrees with its row's body is damage: each indexed read that returns records commentlint: allow(JUDGE)
+    /// checks that the decoded record holds the entry the read selected it by. commentlint: allow(JUDGE)
+    #[test]
+    fn an_index_column_that_disagrees_with_its_body_is_damage() {
+        use tod_core::ports::record_store::PageLimit;
+        let (first, second) = (event(1, "first"), event(2, "second"));
+        let mut handled = event(3, "handled");
+        handled.status = EventStatus::Handled;
+        let owner = task(4);
+        let correlation = CorrelationId::mint(at(), 5).expect("an id time inside the id range");
+        let mut settled = Wait::new(
+            correlation,
+            owner.id,
+            Trigger::CompletionEvent,
+            at(),
+            CancelRule::WithTask,
+            scope(),
+            CompartmentId::of(scope()),
+            at(),
+        );
+        settled.state = WaitState::Completed;
+        let page = PageLimit::new(8).expect("a page limit");
+        let key = |record: Record| hex(&record.key().to_bytes());
+        let delivery = format!(
+            "UPDATE record SET delivery = x'{}' WHERE key = x'{}'",
+            hex(&second.delivery_id.to_bytes()),
+            key(Record::Event(first.clone()))
+        );
+        let pending = format!(
+            "PRAGMA ignore_check_constraints = ON; UPDATE record SET pending_source = x'00', \
+             pending_since = 0, pending_correlation = x'{}' WHERE key = x'{}'",
+            hex(&correlation.to_bytes()),
+            key(Record::Event(handled.clone()))
+        );
+        let open = format!(
+            "UPDATE record SET open_wait_task = x'{}' WHERE kind = 4",
+            hex(&owner.id.to_bytes())
+        );
+        type Read<'a> = &'a dyn Fn(&SqliteStore) -> Result<usize, PortErrorKind>;
+        let by_delivery: Read<'_> = &|store| {
+            let row = store.event_by_delivery(&second.delivery_id);
+            row.map(|row| usize::from(row.is_some()))
+                .map_err(|error| error.kind())
+        };
+        let by_correlation: Read<'_> = &|store| {
+            let rows = store.pending_events_by_correlation(correlation, None, page);
+            rows.map(|rows| rows.len()).map_err(|error| error.kind())
+        };
+        let by_task: Read<'_> = &|store| {
+            let rows = store.open_waits_of_task(owner.id, None, page);
+            rows.map(|rows| rows.len()).map_err(|error| error.kind())
+        };
+        let reads = [
+            (delivery, by_delivery, 1),
+            (pending, by_correlation, 0),
+            (open, by_task, 0),
+        ];
+        for (edit, read, before) in reads {
+            let dir = fresh("index-disagrees");
+            let store = SqliteStore::create(&dir, clock()).expect("create");
+            let records = [
+                Record::Event(first.clone()),
+                Record::Event(second.clone()),
+                Record::Event(handled.clone()),
+                Record::Task(owner.clone()),
+                Record::Wait(settled.clone()),
+            ];
+            let all = records.into_iter().fold(Transaction::new(), |all, record| {
+                all.put(record, Expect::Absent)
+            });
+            store.commit(all).expect("the records land");
+            assert_eq!(read(&store), Ok(before), "{edit}: before");
+            sql(&dir, &edit);
+            assert_eq!(read(&store), Err(PortErrorKind::Unavailable), "{edit}");
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{edit}"
+            );
+            drop(store);
+            remove(&dir);
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// A summary whose count and time disagree is damage, also when a valid time of the same source stands commentlint: allow(JUDGE)
+    /// beside the damaged one. commentlint: allow(JUDGE)
+    #[test]
+    fn a_summary_beside_a_damaged_time_is_damage() {
+        let (older, newer) = (event(1, "older"), event(2, "newer"));
+        let source = older.delivery_id.source().clone();
+        let key = hex(&Record::Event(older.clone()).key().to_bytes());
+        let edits = [
+            format!(
+                "PRAGMA ignore_check_constraints = ON; UPDATE record SET pending_since = NULL WHERE key = x'{key}'"
+            ),
+            format!("UPDATE record SET pending_since = 'late' WHERE key = x'{key}'"),
+        ];
+        for edit in edits {
+            let (dir, store) = store_with("summary-damage", Record::Event(older.clone()));
+            store
+                .commit(put(Record::Event(newer.clone())))
+                .expect("the newer event lands");
+            drop(store);
+            if edit.starts_with("PRAGMA") {
+                sql(&dir, &edit);
+            } else {
+                unstrict(
+                    &dir,
+                    "record",
+                    ") STRICT, WITHOUT ROWID",
+                    ") WITHOUT ROWID",
+                    &edit,
+                );
+            }
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            let summary = store
+                .pending_event_summary(&source)
+                .expect_err("a damaged time");
+            assert_eq!(summary.kind(), PortErrorKind::Unavailable, "{edit}");
+            assert_eq!(
+                fault_of(&store),
+                Some((Phase::Read, ErrorClass::Corrupt, 0)),
+                "{edit}"
+            );
+            assert_eq!(store.commit(put(subject(3))), Err(CommitError::Unavailable));
+            drop(store);
+            remove(&dir);
+        }
+    }
+
+    /// A task body whose tag is above the binary's level is `Refused` by a read, which quarantines nothing, and commentlint: allow(JUDGE)
+    /// is damage to a fence, which quarantines the handle at the guard and applies nothing. commentlint: allow(JUDGE)
+    #[test]
+    fn a_newer_task_body_under_a_fence_is_damage() {
+        let owner = task(1);
+        let (dir, store) = store_with("newer-task", Record::Task(owner.clone()));
+        drop(store);
+        sql(
+            &dir,
+            "UPDATE record SET body = CAST(x'02' || substr(body, 2) AS BLOB) WHERE kind = 3",
+        );
+        let reader = SqliteStore::open(&dir, clock()).expect("open");
+        let read = reader
+            .get(&Record::Task(owner.clone()).key())
+            .expect_err("a newer body");
+        assert_eq!(read.kind(), PortErrorKind::Refused, "{read}");
+        assert_eq!(reader.fault(), None);
+        let writer = SqliteStore::open(&dir, clock()).expect("open");
+        let fenced = put(subject(2)).fence(owner.id, FencingToken::INITIAL);
+        assert_eq!(writer.commit(fenced), Err(CommitError::Unavailable));
+        assert_eq!(
+            fault_of(&writer),
+            Some((Phase::Guard, ErrorClass::Corrupt, 0))
+        );
+        assert_eq!(
+            reader.get(&subject(2).key()),
+            Ok(None),
+            "the commit applied nothing"
+        );
+        drop((reader, writer));
+        remove(&dir);
+    }
+
+    /// A pending event with a correlation id stores its delivery bytes, its source's text, its `created_at` and commentlint: allow(JUDGE)
+    /// the id's 16 bytes; put again as handled it keeps the delivery bytes and clears the pending columns. commentlint: allow(JUDGE)
+    #[test]
+    fn a_handled_event_leaves_the_pending_indexes() {
+        let correlation = CorrelationId::mint(at(), 9).expect("an id time inside the id range");
+        let mut pending = event(1, "correlated");
+        pending.correlation_id = Some(correlation);
+        let (dir, store) = store_with("pending-columns", Record::Event(pending.clone()));
+        type Columns = (
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<i64>,
+            Option<Vec<u8>>,
+        );
+        let columns = || -> Columns {
+            let sql =
+                "SELECT delivery, pending_source, pending_since, pending_correlation FROM record";
+            connect(&dir)
+                .query_row(sql, [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .expect("the event's row")
+        };
+        let delivery = Some(pending.delivery_id.to_bytes());
+        let since = i64::try_from(pending.created_at.as_millis()).expect("a fixture time");
+        let source = pending.delivery_id.source().as_str().as_bytes().to_vec();
+        let set = (
+            delivery.clone(),
+            Some(source),
+            Some(since),
+            Some(correlation.to_bytes().to_vec()),
+        );
+        assert_eq!(columns(), set, "a pending event fills its index columns");
+        let mut handled = pending;
+        handled.status = EventStatus::Handled;
+        let update = Transaction::new().put(Record::Event(handled), Expect::Version(1));
+        store.commit(update).expect("the handled event lands");
+        assert_eq!(
+            columns(),
+            (delivery, None, None, None),
+            "a handled event keeps its delivery alone"
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    /// An `Expect::Version` above `i64::MAX` conflicts even when its low 63 bits equal the stored version. The
+    /// companion put rolls back and the row keeps its version.
+    #[test]
+    fn an_expected_version_past_the_engine_integer_conflicts() {
+        let (dir, store) = store_with("unfit-version", subject(1));
+        for unfit in [(1 << 63) + 1, 1 << 63, u64::MAX] {
+            let update = put(subject(2)).put(subject(1), Expect::Version(unfit));
+            assert_eq!(
+                store.commit(update),
+                Err(CommitError::Conflict(subject(1).key())),
+                "a put under Version({unfit})"
+            );
+            assert_eq!(store.fault(), None, "Version({unfit}) quarantines nothing");
+        }
+        let check = Transaction::new().check(subject(1).key(), Expect::Version((1 << 63) + 1));
+        assert_eq!(
+            store.commit(check.put(subject(2), Expect::Absent)),
+            Err(CommitError::Conflict(subject(1).key())),
+            "a check under a version past the engine's integer"
+        );
+        let held = store
+            .get(&subject(1).key())
+            .expect("a read")
+            .expect("the row");
+        assert_eq!((held.version(), held.record()), (1, &subject(1)));
+        assert_eq!(
+            store.get(&subject(2).key()),
+            Ok(None),
+            "the companion put rolled back"
+        );
+        drop(store);
+        remove(&dir);
+    }
+
+    /// Each indexed read names its index in its statement. A handle that is open while a peer drops the index
+    /// returns `Unavailable` from that read.
+    #[test]
+    fn a_read_whose_index_is_missing_fails_at_once() {
+        use tod_core::ports::record_store::PageLimit;
+        let page = PageLimit::new(8).expect("a page limit");
+        let correlation = CorrelationId::mint(at(), 5).expect("an id time inside the id range");
+        let mut pending = event(1, "pending");
+        pending.correlation_id = Some(correlation);
+        let owner = task(2);
+        let open = Wait::new(
+            CorrelationId::mint(at(), 6).expect("an id time inside the id range"),
+            owner.id,
+            Trigger::CompletionEvent,
+            at(),
+            CancelRule::WithTask,
+            scope(),
+            CompartmentId::of(scope()),
+            at(),
+        );
+        type Read<'a> = &'a dyn Fn(&SqliteStore) -> Result<usize, PortErrorKind>;
+        let by_delivery: Read<'_> = &|store| {
+            let row = store.event_by_delivery(&pending.delivery_id);
+            row.map(|row| usize::from(row.is_some()))
+                .map_err(|error| error.kind())
+        };
+        let summary: Read<'_> = &|store| {
+            let summary = store.pending_event_summary(pending.delivery_id.source());
+            summary
+                .map(|summary| summary.count())
+                .map_err(|error| error.kind())
+        };
+        let by_correlation: Read<'_> = &|store| {
+            let rows = store.pending_events_by_correlation(correlation, None, page);
+            rows.map(|rows| rows.len()).map_err(|error| error.kind())
+        };
+        let by_task: Read<'_> = &|store| {
+            let rows = store.open_waits_of_task(owner.id, None, page);
+            rows.map(|rows| rows.len()).map_err(|error| error.kind())
+        };
+        let reads = [
+            ("record_delivery", by_delivery),
+            ("record_pending_source", summary),
+            ("record_pending_correlation", by_correlation),
+            ("record_open_wait_task", by_task),
+        ];
+        for (index, read) in reads {
+            let dir = fresh("missing-index");
+            let store = SqliteStore::create(&dir, clock()).expect("create");
+            let records = [
+                Record::Event(pending.clone()),
+                Record::Task(owner.clone()),
+                Record::Wait(open.clone()),
+            ];
+            let all = records.into_iter().fold(Transaction::new(), |all, record| {
+                all.put(record, Expect::Absent)
+            });
+            store.commit(all).expect("the records land");
+            assert_eq!(read(&store), Ok(1), "{index}: the read finds its one match");
+            sql(&dir, &format!("DROP INDEX {index}"));
+            assert_eq!(
+                read(&store),
+                Err(PortErrorKind::Unavailable),
+                "{index}: the read fails once its index is gone"
+            );
+            drop(store);
+            remove(&dir);
+        }
+    }
+
+    /// `MAX_BODY_LEN` bounds the event body alone; all applicable event index columns occupy additional space.
+    #[test]
+    fn an_event_with_all_applicable_index_columns_set_lands_at_the_body_bound() {
+        use tod_core::ports::record_store::{PageLimit, Versioned};
+        use tod_core::records::{MAX_BODY_LEN, SubjectId, encode};
+        let source = SourceId::new(&"s".repeat(256)).expect("a source of 256 bytes");
+        let correlation = CorrelationId::mint(at(), 9).expect("an id time inside the id range");
+        let subject_id = SubjectId::mint(at(), 1).expect("an id time inside the id range");
+        let wide = |key_len: usize, subjects: usize| {
+            let key = DeliveryKey::new(&"k".repeat(key_len)).expect("a key of at most 256 bytes");
+            let mut event = event(1, "wide");
+            event.delivery_id = DeliveryId::new(source.clone(), key);
+            event.correlation_id = Some(correlation);
+            event.subjects = vec![subject_id; subjects];
+            event
+        };
+        let fits = |event: &Event| {
+            let body = encode(&Record::Event(event.clone()));
+            body.map(|body| body.len()).ok()
+        };
+        let length = |event: &Event| fits(event).expect("an event within the bound encodes");
+        let each = length(&wide(236, 1)) - length(&wide(236, 0));
+        let mut subjects = (MAX_BODY_LEN - length(&wide(236, 0)) - 8) / each;
+        while fits(&wide(236, subjects + 1)).is_some() {
+            subjects += 1;
+        }
+        let rest = MAX_BODY_LEN - length(&wide(236, subjects));
+        let pending = wide(236 + rest, subjects);
+        assert_eq!(
+            length(&pending),
+            MAX_BODY_LEN,
+            "the event's body is at the bound"
+        );
+        let dir = fresh("widest-row");
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        let store = SqliteStore::open(&dir, clock()).expect("open");
+        let key = Record::Event(pending.clone()).key();
+        assert_eq!(
+            store.commit(put(Record::Event(pending.clone()))),
+            Ok(()),
+            "the row lands"
+        );
+        let row = Some(Versioned::new(Record::Event(pending.clone()), 1));
+        assert_eq!(store.get(&key), Ok(row.clone()), "the row reads back whole");
+        assert_eq!(
+            store.event_by_delivery(&pending.delivery_id),
+            Ok(row.clone())
+        );
+        let page = PageLimit::new(8).expect("a page limit");
+        assert_eq!(
+            store.pending_events_by_correlation(correlation, None, page),
+            Ok(row.into_iter().collect())
+        );
+        let mut handled = pending;
+        handled.status = EventStatus::Handled;
+        assert_eq!(
+            length(&handled),
+            MAX_BODY_LEN,
+            "the handled body is at the bound"
+        );
+        let update = Transaction::new().put(Record::Event(handled.clone()), Expect::Version(1));
+        assert_eq!(store.commit(update), Ok(()), "the row lands again");
+        let row = Some(Versioned::new(Record::Event(handled), 2));
+        assert_eq!(store.get(&key), Ok(row));
+        assert_eq!(store.fault(), None);
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A row's `RecordKind` and key bytes together identify it. A subject and a task with equal key bytes stand
+    /// in two rows: an update of one under its version leaves the other at its version and body.
+    #[test]
+    fn a_put_changes_the_row_of_its_own_kind_alone() {
+        use tod_core::ports::record_store::Versioned;
+        use tod_core::records::Alias;
+        let owner = Record::Task(task(7));
+        let held = subject(7);
+        assert_eq!(
+            owner.key().to_bytes(),
+            held.key().to_bytes(),
+            "the two kinds' keys hold the same bytes"
+        );
+        let (dir, store) = store_with("same-key-bytes", owner.clone());
+        assert_eq!(store.commit(put(held.clone())), Ok(()), "the subject lands");
+        let Record::Subject(mut revised) = held else {
+            unreachable!("a subject");
+        };
+        revised
+            .aliases
+            .push(Alias::new("revised").expect("a valid alias"));
+        let revised = Record::Subject(revised);
+        let update = Transaction::new().put(revised.clone(), Expect::Version(1));
+        assert_eq!(store.commit(update), Ok(()), "the subject's update lands");
+        let task_row = Versioned::new(owner.clone(), 1);
+        let subject_row = Versioned::new(revised.clone(), 2);
+        assert_eq!(
+            store.get(&owner.key()),
+            Ok(Some(task_row.clone())),
+            "the task's row stays"
+        );
+        assert_eq!(store.get(&revised.key()), Ok(Some(subject_row.clone())));
+        assert_eq!(store.scan(RecordKind::Task), Ok(vec![task_row]));
+        assert_eq!(store.scan(RecordKind::Subject), Ok(vec![subject_row]));
+        let stale = Transaction::new().put(owner.clone(), Expect::Version(2));
+        assert_eq!(
+            store.commit(stale),
+            Err(CommitError::Conflict(owner.key())),
+            "the task's version is its own, not the subject's"
+        );
+        assert_eq!(store.fault(), None);
+        drop(store);
+        remove(&dir);
+    }
+
+    fn listing(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("list the store directory")
+            .map(|entry| {
+                let entry = entry.expect("an entry");
+                let kind = entry.file_type().expect("an entry's own type");
+                assert!(kind.is_file(), "{:?} is a regular file", entry.file_name());
+                (
+                    entry.file_name(),
+                    std::fs::read(entry.path()).expect("read an entry"),
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn a_form_level_below_one_or_of_another_class_is_refused() {
+        let lower = |level: i64| {
+            move |dir: &Path| {
+                let edit = format!(
+                    "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = {level}"
+                );
+                sql(dir, &edit);
+            }
+        };
+        let text = |layout: i64| {
+            move |dir: &Path| {
+                let edit = format!("UPDATE meta SET form_level = 'one', layout = {layout}");
+                unstrict(dir, "meta", ")) STRICT", "))", &edit);
+            }
+        };
+        let (zero, below, text_one, text_two) = (lower(0), lower(-1), text(1), text(2));
+        let plants: [Plant<'_>; 4] = [&zero, &below, &text_one, &text_two];
+        for plant in plants {
+            let dir = fresh("malformed-level");
+            drop(SqliteStore::create(&dir, clock()).expect("create"));
+            plant(&dir);
+            let before = listing(&dir);
+            let refused = SqliteStore::open(&dir, clock()).expect_err("a malformed level");
+            assert_eq!(refused, crate::OpenError::Meta);
+            let adopted = SqliteStore::from_connection(connect(&dir), clock());
+            assert_eq!(
+                adopted.expect_err("a malformed level"),
+                crate::OpenError::Meta
+            );
+            assert_eq!(
+                listing(&dir),
+                before,
+                "the refusal leaves the store as it was"
+            );
+            remove(&dir);
+        }
+    }
 }
 
 #[test]
@@ -645,20 +2306,18 @@ fn create_returns_a_handle_with_the_engine_settings() {
     let store = SqliteStore::create(&dir, clock()).expect("create");
     let inner = store.inner.lock().expect("lock");
     let read = |pragma: &str| -> i64 {
-        inner
-            .connection
+        live(&inner)
             .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
             .expect("read the setting")
     };
     assert_eq!((read("synchronous"), read("busy_timeout")), (2, 5000));
-    let mode: String = inner
-        .connection
+    let mode: String = live(&inner)
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("read the journal mode");
     assert_eq!(mode, "wal");
     drop(inner);
     drop(store);
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 #[test]
@@ -682,7 +2341,7 @@ fn two_connections_of_open_file_write_and_read_side_by_side() {
     writer.execute_batch("COMMIT").expect("commit");
     assert_eq!(mark(), Ok(5));
     drop((writer, reader));
-    remove(dir.parent().expect("the test's directory"));
+    remove(&dir);
 }
 
 fn store_and_log(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
@@ -756,6 +2415,174 @@ fn a_refused_migration_beside_a_log_keeps_the_store_file_and_the_log() {
             "{name}"
         );
         assert!(store_and_log(&dir) == before, "{name}: the files changed");
-        remove(dir.parent().expect("the test's directory"));
+        remove(&dir);
+    }
+}
+
+/// The scratch helper's teardown checks each directory without following a link before it goes one level in, commentlint: allow(JUDGE)
+/// and a name of more than one component fails the case with the path. commentlint: allow(JUDGE)
+mod teardown {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    use super::scratch::Scratch;
+
+    const SENTINEL: &[u8] = b"a store file outside the case";
+
+    fn parent() -> PathBuf {
+        let parent = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tod-store-sqlite-unit"
+        ));
+        fs::create_dir_all(&parent).expect("make the unit tests' directory");
+        parent
+    }
+
+    fn message(run: impl FnOnce()) -> String {
+        let panic = catch_unwind(AssertUnwindSafe(run)).expect_err("the call fails the case");
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .expect("a panic message")
+    }
+
+    /// A case directory outside the case under test, with a store directory whose store file is the sentinel. commentlint: allow(JUDGE)
+    fn outside(name: &str) -> (Scratch, PathBuf) {
+        let mut outside = Scratch::new(&parent(), name);
+        let store = outside.store("store");
+        fs::create_dir(&store).expect("make the outside store directory");
+        fs::write(store.join("store.db"), SENTINEL).expect("write the sentinel");
+        (outside, store)
+    }
+
+    fn sentinel_stands(store: &Path) {
+        let found = fs::read(store.join("store.db")).expect("the sentinel stands");
+        assert_eq!(found, SENTINEL);
+    }
+
+    #[test]
+    fn a_link_at_a_recorded_directory_stops_teardown_before_any_unlink() {
+        let (outside, target) = outside("teardown-outside");
+        let mut case = Scratch::new(&parent(), "teardown-linked-store");
+        let root = case.path().to_path_buf();
+        let fixture = case.made_dir(Scratch::CASE, "fixture");
+        let store = case.store_in(fixture, "store");
+        fs::create_dir(case.dir_path(fixture)).expect("make the fixture directory");
+        symlink(&target, &store).expect("plant a link at the store directory");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&store.display().to_string()), "{refused}");
+        sentinel_stands(&target);
+        fs::remove_file(&store).expect("remove the link");
+        fs::remove_dir(store.parent().expect("the fixture")).expect("remove the fixture");
+        fs::remove_dir(&root).expect("remove the case directory");
+
+        let mut case = Scratch::new(&parent(), "teardown-linked-fixture");
+        let root = case.path().to_path_buf();
+        let fixture = case.made_dir(Scratch::CASE, "fixture");
+        case.store_in(fixture, "store");
+        let linked = case.dir_path(fixture);
+        symlink(target.parent().expect("the outside case"), &linked)
+            .expect("plant a link at the fixture directory");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&linked.display().to_string()), "{refused}");
+        sentinel_stands(&target);
+        fs::remove_file(&linked).expect("remove the link");
+        fs::remove_dir(&root).expect("remove the case directory");
+        outside.remove();
+    }
+
+    #[test]
+    fn a_case_directory_replaced_by_a_link_stops_teardown() {
+        let (outside, target) = outside("teardown-outside-root");
+        let mut case = Scratch::new(&parent(), "teardown-linked-root");
+        let root = case.path().to_path_buf();
+        case.store("store");
+        fs::remove_dir(&root).expect("remove the case directory");
+        symlink(target.parent().expect("the outside case"), &root)
+            .expect("plant a link at the case directory");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&root.display().to_string()), "{refused}");
+        sentinel_stands(&target);
+        fs::remove_file(&root).expect("remove the link");
+        outside.remove();
+    }
+
+    fn born(path: &Path) -> SystemTime {
+        fs::symlink_metadata(path)
+            .and_then(|found| found.created())
+            .expect("read a birth time")
+    }
+
+    /// A case whose directory is born after `than`, so a directory moved in from `than` is older than the case. commentlint: allow(JUDGE)
+    fn newer_case(name: &str, than: &Path) -> Scratch {
+        for _ in 0..100_000 {
+            let case = Scratch::new(&parent(), name);
+            if born(case.path()) > born(than) {
+                return case;
+            }
+            case.remove();
+        }
+        panic!("no case directory is born after {}", than.display());
+    }
+
+    /// A directory that stood before the case, moved to a recorded name, stops teardown before it unlinks commentlint: allow(JUDGE)
+    /// anything inside: at a store directory and at a directory that holds one. commentlint: allow(JUDGE)
+    #[test]
+    fn an_older_directory_at_a_recorded_name_stops_teardown_before_any_unlink() {
+        let (outside, target) = outside("teardown-outside-older");
+        let mut case = newer_case("teardown-moved-store", &target);
+        let root = case.path().to_path_buf();
+        let store = case.store("store");
+        fs::rename(&target, &store).expect("move the outside store directory in");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&store.display().to_string()), "{refused}");
+        sentinel_stands(&store);
+        fs::rename(&store, &target).expect("move the outside store directory back");
+        fs::remove_dir(&root).expect("remove the case directory");
+
+        let mut case = newer_case("teardown-moved-fixture", &target);
+        let root = case.path().to_path_buf();
+        let fixture = case.made_dir(Scratch::CASE, "fixture");
+        case.store_in(fixture, "store");
+        let moved = case.dir_path(fixture);
+        let outside_case = target.parent().expect("the outside case").to_path_buf();
+        fs::rename(&outside_case, &moved).expect("move the outside case in");
+        let refused = message(move || case.remove());
+        assert!(refused.contains(&moved.display().to_string()), "{refused}");
+        sentinel_stands(&moved.join("store"));
+        fs::rename(&moved, &outside_case).expect("move the outside case back");
+        fs::remove_dir(&root).expect("remove the case directory");
+        outside.remove();
+    }
+
+    #[test]
+    fn a_name_of_more_than_one_component_fails_the_case() {
+        let mut case = Scratch::new(&parent(), "teardown-names");
+        let root = case.path().to_path_buf();
+        for name in ["a/b", "..", ".", "/absolute", "", "a/"] {
+            let refused = message(|| {
+                case.store(name);
+            });
+            assert!(
+                refused.contains(&root.display().to_string()),
+                "{name}: {refused}"
+            );
+            let refused = message(|| {
+                case.made_dir(Scratch::CASE, name);
+            });
+            assert!(
+                refused.contains("names no single entry"),
+                "{name}: {refused}"
+            );
+        }
+        let refused = message(|| {
+            Scratch::new(&parent(), "../escape");
+        });
+        assert!(refused.contains("names no single entry"), "{refused}");
+        case.remove();
     }
 }
