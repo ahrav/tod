@@ -197,9 +197,9 @@ mod tests {
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, Locator,
-        ModelVersion, PayloadRef, RunId, ScopeId, TaskId, Timestamp, TraceEntry, TraceId,
-        TraceKind, WorkerId,
+        CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, Event, EventId, EventKind,
+        EvidenceRef, InstructionVersion, Key, Locator, ModelVersion, PayloadRef, RunId, ScopeId,
+        SourceId, TaskId, Timestamp, TraceEntry, TraceId, TraceKind, WorkerId,
     };
     use tod_core::trace::{
         MANIFEST_FORMAT, MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError,
@@ -714,6 +714,84 @@ mod tests {
             TraceError::MalformedManifest(ManifestError::TooLong)
         );
         assert_eq!((faulty.puts(), memory.record_store().commits()), (0, 0));
+    }
+
+    /// An event part and a trace part are read in the request's compartment alone. Each part's bytes stand in
+    /// the blobs of both compartments, so the part's record decides: at home the request records and rebuilds,
+    /// and under a context of the other compartment the recording is refused at the part's index and writes
+    /// nothing. A request entry of the other compartment that names the part is refused the same way at rebuild.
+    #[test]
+    fn a_part_whose_record_lies_in_another_compartment_is_refused_at_its_index() {
+        let memory = InMemoryPorts::new(3);
+        let ports = memory.ports();
+        let kernel = kernel(ports.clone());
+        let (home, away) = (context(1), context(2));
+        assert_ne!(home.compartment, away.compartment);
+        let event = EventId::mint(at(1), 50).expect("time 1 has ids");
+        let key = DeliveryKey::new("a delivery").expect("a key");
+        let delivery = DeliveryId::new(SourceId::new("ci").expect("a source"), key);
+        let kind = EventKind::new("build").expect("a kind");
+        let taken = ContentHash::of(b"event");
+        let stored = Event::new(
+            event,
+            delivery,
+            kind,
+            taken,
+            home.scope,
+            home.compartment,
+            at(1),
+        );
+        let put = Transaction::new().put(Record::Event(stored), Expect::Absent);
+        assert_eq!(ports.record_store.commit(put), Ok(()));
+        let entry = output(&kernel, &home, b"entry");
+        for (compartment, bytes) in [
+            (home.compartment, &b"event"[..]),
+            (away.compartment, b"event"),
+            (away.compartment, b"entry"),
+        ] {
+            let put = ports.blob_store.put(compartment, bytes);
+            assert_eq!(put, Ok(ContentHash::of(bytes)));
+        }
+        let parts = [
+            (EvidenceRef::Event(event), &b"event"[..]),
+            (EvidenceRef::Trace(entry), b"entry"),
+        ];
+        for (part, bytes) in parts {
+            let manifest = Manifest::new(vec![part], vec![], 5, ContentHash::of(bytes))
+                .expect("no breakpoints");
+            let request = kernel
+                .record_model_request(&home, &manifest)
+                .expect("the request is recorded at home");
+            let prompt = kernel.rebuild_prompt(request).expect("the prompt rebuilds");
+            assert_eq!(prompt.bytes(), bytes, "{part:?}");
+
+            let (rows, commits) = (
+                entries(&*ports.record_store),
+                memory.record_store().commits(),
+            );
+            assert_eq!(
+                refusal(kernel.record_model_request(&away, &manifest)),
+                TraceError::ForeignPart(0),
+                "{part:?}"
+            );
+            assert_eq!(
+                (
+                    entries(&*ports.record_store),
+                    memory.record_store().commits()
+                ),
+                (rows, commits),
+                "{part:?}: the refusal writes nothing"
+            );
+            let payload = TracePayload::Bytes(bytes_of(&manifest));
+            let planted = kernel
+                .record_trace(&away, TraceLabel::Request.kind(), payload)
+                .expect("the entry is recorded");
+            assert_eq!(
+                refusal(kernel.rebuild_prompt(planted)),
+                TraceError::ForeignPart(0),
+                "{part:?}"
+            );
+        }
     }
 
     #[test]

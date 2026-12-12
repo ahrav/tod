@@ -151,6 +151,8 @@ fn task_builds_empty_and_full() {
         fencing_token: FencingToken::INITIAL,
         state: TaskState::Pending,
         lease_expires_at: None,
+        exposed: false,
+        read_private: false,
         scope,
         compartment,
         created_at,

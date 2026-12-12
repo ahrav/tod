@@ -182,6 +182,8 @@ fn full(kind: RecordKind) -> Record {
             task.fencing_token = FencingToken::new(4).unwrap();
             task.state = TaskState::Running;
             task.lease_expires_at = Some(at(300));
+            task.exposed = true;
+            task.read_private = true;
         }
         Record::Wait(_) => unreachable!("a wait has no optional field and no list"),
         Record::Operation(operation) => {
@@ -380,12 +382,12 @@ goldens! {
         28292a2b2c2d2e2f01015461736b20696420303030303030303601436f727265\
         6c6174696f6e203030303853636f70652069642030303030303031436f6d7061\
         72746d656e742030303033c80101";
-    task_plain: Task, plain, "015461736b20696420303030303030303600000000000053636f706520696420\
-        30303030303031436f6d706172746d656e742030303033c80101";
+    task_plain: Task, plain, "015461736b206964203030303030303036000000000000000053636f70652069\
+        642030303030303031436f6d706172746d656e742030303033c80101";
     task_full: Task, full, "015461736b206964203030303030303036015461736b20696420303030303030\
         3037015375626a65637420696420303030313101576f726b6572206964203030\
-        30303135040101ac0253636f70652069642030303030303031436f6d70617274\
-        6d656e742030303033c80101";
+        30303135040101ac02010153636f70652069642030303030303031436f6d7061\
+        72746d656e742030303033c80101";
     wait_plain: Wait, plain, "01436f7272656c6174696f6e20303030385461736b2069642030303030303030\
         3600f403000053636f70652069642030303030303031436f6d706172746d656e\
         742030303033c80101";
@@ -552,6 +554,37 @@ fn a_wait_body_in_each_state_by_hand() {
         ];
         assert_eq!(encode(&wait), Ok(fields.concat()), "{state:?}");
         assert_eq!(decode(RecordKind::Wait, &fields.concat()), Ok(wait));
+    }
+}
+
+/// A task body with exactly one of its two facts set pins `exposed` before `read_private` in the stored bytes.
+#[test]
+fn a_task_body_with_one_fact_by_hand() {
+    for (exposed, read_private) in [(true, false), (false, true)] {
+        let Record::Task(mut task) = plain(RecordKind::Task) else {
+            unreachable!("plain(Task) is a task");
+        };
+        (task.exposed, task.read_private) = (exposed, read_private);
+        let task = Record::Task(task);
+        let fields: [&[u8]; 14] = [
+            &[1],                      // tag
+            b"Task id 00000006",       // id
+            &[0],                      // parent_task
+            &[0],                      // serves
+            &[0],                      // lease_holder
+            &[0],                      // fencing_token
+            &[0],                      // state
+            &[0],                      // lease_expires_at
+            &[u8::from(exposed)],      // exposed
+            &[u8::from(read_private)], // read_private
+            b"Scope id 0000001",       // scope
+            b"Compartment 0003",       // compartment
+            &[0xc8, 0x01],             // created_at
+            &[1],                      // schema_version
+        ];
+        let case = (exposed, read_private);
+        assert_eq!(encode(&task), Ok(fields.concat()), "{case:?}");
+        assert_eq!(decode(RecordKind::Task, &fields.concat()), Ok(task));
     }
 }
 
@@ -938,6 +971,8 @@ fn seeded(kind: RecordKind, seed: u64) -> Record {
                 TaskState::Cancelled,
             ]),
             lease_expires_at: set(2).then(|| at(d.number())),
+            exposed: set(3),
+            read_private: set(4),
             scope,
             compartment,
             created_at: created,
@@ -1116,6 +1151,8 @@ fn shape(record: &Record) -> (Vec<bool>, Vec<usize>) {
             fencing_token: _,
             state: _,
             lease_expires_at,
+            exposed: _,
+            read_private: _,
             scope: _,
             compartment: _,
             created_at: _,

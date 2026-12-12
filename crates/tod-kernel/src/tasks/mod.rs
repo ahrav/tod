@@ -14,7 +14,6 @@ use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
 /// How far `completion_of` reads a correlation id's pending events: one page of `PageLimit::MAX`, or every
 /// page to the end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reach {
     #[cfg_attr(
         not(test),
@@ -88,7 +87,8 @@ impl Kernel {
             }
             let mut requests = BTreeMap::new();
             for request in &step.effects {
-                requests.insert(operation_id(&task, request), request);
+                let id = operation_id(&task, request);
+                requests.insert(id, (request, self.stored_operation(lease, &task, id)?));
             }
             let to = match step.then {
                 StepEnd::Continue => TaskState::Running,
@@ -103,7 +103,7 @@ impl Kernel {
             let mut open_wait = opened;
             if to == TaskState::Waiting
                 && !opened
-                && let Some((correlation, wait_version)) = self.open_wait_of(task.id)?
+                && let Some((correlation, wait_version)) = self.open_wait_of(&task)?
             {
                 // A witness this step also puts conflicts on its `Absent` put, so the plan runs again.
                 if !planned.contains(&correlation) {
@@ -116,8 +116,7 @@ impl Kernel {
             if to == TaskState::Done && self.leaves_unsent(task.id, requests.keys())? {
                 return Err(KernelError::IllegalTransition);
             }
-            for (id, request) in requests {
-                let current = self.stored_operation(id)?;
+            for (request, current) in requests.into_values() {
                 if let Some((operation, expect)) = self.plan_effect(&task, request, current)? {
                     transaction = transaction.put(Record::Operation(operation), expect);
                 }
@@ -149,10 +148,7 @@ impl Kernel {
                     return Ok(Plan::Done(state));
                 }
                 WaitPlan::Registered(_) => return Ok(Plan::Retry),
-                WaitPlan::New(new, completion) if task.state == TaskState::Running => {
-                    (new, completion)
-                }
-                WaitPlan::New(..) => return Err(KernelError::IllegalTransition),
+                WaitPlan::New(new, completion) => (new, completion),
             };
             let state = new.state;
             let mut transaction = guarded(lease, version).put(Record::Wait(new), Expect::Absent);
@@ -167,7 +163,13 @@ impl Kernel {
     fn plan_wait(&self, task: &Task, request: &WaitRequest) -> Result<WaitPlan, KernelError> {
         let correlation = request.correlation_id;
         if let Some((stored, _)) = self.load::<Wait>(&Key::Wait(correlation))? {
+            if stored.compartment != task.compartment {
+                return Err(KernelError::WrongTask);
+            }
             return Ok(WaitPlan::Registered(stored.state));
+        }
+        if task.state != TaskState::Running {
+            return Err(KernelError::IllegalTransition);
         }
         let now = self.now()?;
         let mut wait = Wait::new(
@@ -192,43 +194,75 @@ impl Kernel {
         Ok(WaitPlan::New(wait, completion))
     }
 
-    /// The first pending event, in key order, that carries the wait's correlation id and is unbound or bound
-    /// to the wait's task, found within `reach` of that id's pending events. `wait` is stored or planned.
+    /// The first pending event, in key order, that carries the wait's correlation id, stands in the wait's
+    /// compartment and is unbound or bound to the wait's task, found within `reach` of that id's pending
+    /// events. `wait` is stored or planned; a planned wait takes the registering task's compartment.
+    /// A store that answers an event id at or before the id read before it, inside a page or on the next
+    /// page, breaks its paging contract, and the read ends with `Unavailable`.
+    ///
+    /// Until a wait registers, correlated events keep their binding and stay pending: binding an unbound
+    /// completion or handling a pending one requires its wait. Kernel verbs preserve each stored event's
+    /// correlation id and compartment. A walk with no match therefore witnesses absence at its first read.
+    /// Finding the same event and version on a second walk establishes that it existed at that walk's first
+    /// read. Any earlier match present then would have persisted until its page. A competing registration
+    /// conflicts with the new wait's `Absent` put. Both results rest on every writer of the store keeping a
+    /// pending event's correlation id and compartment between two pages.
     pub(crate) fn completion_of(
         &self,
         wait: &Wait,
         reach: Reach,
     ) -> Result<Option<(Event, u64)>, KernelError> {
         let store = &self.ports.record_store;
-        let mut after = None;
-        loop {
-            let page = store
-                .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
-                .map_err(unavailable)?;
-            let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
-            for row in page {
-                let (event, version) = unpack::<Event>(row)?;
-                advances(after.as_ref(), &event.id)?;
-                if event.task.is_none_or(|bound| bound == wait.task) {
-                    return Ok(Some((event, version)));
+        let mut candidate = None;
+        self.attempt(|| {
+            let mut after = None;
+            loop {
+                let first_page = after.is_none();
+                let page = store
+                    .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
+                    .map_err(unavailable)?;
+                let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
+                for row in page {
+                    let (event, version) = unpack::<Event>(row)?;
+                    advances(after.as_ref(), &event.id)?;
+                    if event.compartment == wait.compartment
+                        && event.task.is_none_or(|bound| bound == wait.task)
+                    {
+                        let witness = Some((event.id, version));
+                        if first_page || candidate == witness {
+                            return Ok(Plan::Done(Some((event, version))));
+                        }
+                        candidate = witness;
+                        return Ok(Plan::Retry);
+                    }
+                    after = Some(event.id);
                 }
-                after = Some(event.id);
+                if last {
+                    return Ok(Plan::Done(None));
+                }
             }
-            if last {
-                return Ok(None);
-            }
-        }
+        })
     }
 
-    /// The first `Open` wait of `task` in key order, with its store version.
-    fn open_wait_of(&self, task: TaskId) -> Result<Option<(CorrelationId, u64)>, KernelError> {
-        let open = self
-            .ports
-            .record_store
-            .open_waits_of_task(task, None, ONE)
-            .map_err(unavailable)?;
-        let first = open.into_iter().next().map(unpack::<Wait>).transpose()?;
-        Ok(first.map(|(wait, version)| (wait.correlation_id, version)))
+    /// Among `Open` waits matching both `task.id` and `task.compartment`, `open_wait_of` returns the correlation
+    /// ID and store version of the first in key order.
+    fn open_wait_of(&self, task: &Task) -> Result<Option<(CorrelationId, u64)>, KernelError> {
+        let mut after = None;
+        loop {
+            let open = self
+                .ports
+                .record_store
+                .open_waits_of_task(task.id, after, ONE)
+                .map_err(unavailable)?;
+            let first = open.into_iter().next().map(unpack::<Wait>).transpose()?;
+            match first {
+                Some((wait, _)) if wait.compartment != task.compartment => {
+                    advances(after.as_ref(), &wait.correlation_id)?;
+                    after = Some(wait.correlation_id);
+                }
+                first => return Ok(first.map(|(wait, version)| (wait.correlation_id, version))),
+            }
+        }
     }
 
     /// `true` when `task` holds an `Intended` or `Dispatched` operation, or one of `requested` names an
@@ -258,7 +292,10 @@ impl Kernel {
     }
 
     /// One unfenced commit settles the wait under its version, marks a completion event handled and returns a
-    /// `Waiting` task to `Pending`. A settled wait keeps its record and its store version.
+    /// `Waiting` task to `Pending`. A completion is judged before the wait's state: an absent event is
+    /// `NotFound`, an event of another correlation id or of another compartment than the wait's is
+    /// `NotCorrelated`, and an event bound to another task is `WrongTask`. A settled wait keeps its record and
+    /// its store version.
     pub fn settle_wait(
         &self,
         correlation_id: CorrelationId,
@@ -268,19 +305,27 @@ impl Kernel {
             let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation_id))? else {
                 return Ok(Plan::Done(SettleOutcome::NotRegistered));
             };
-            if wait.state != WaitState::Open {
-                return Ok(Plan::Done(SettleOutcome::AlreadySettled(wait.state)));
-            }
-            let mut transaction = Transaction::new();
-            let to = match settlement {
+            let completion = match settlement {
                 Settlement::Completion(id) => {
-                    let (mut event, event_version) = self.fetch::<Event>(Key::Event(id))?;
-                    if event.correlation_id != Some(correlation_id) {
+                    let (event, event_version) = self.fetch::<Event>(Key::Event(id))?;
+                    if event.correlation_id != Some(correlation_id)
+                        || event.compartment != wait.compartment
+                    {
                         return Err(KernelError::NotCorrelated);
                     }
                     if event.task.is_some_and(|bound| bound != wait.task) {
                         return Err(KernelError::WrongTask);
                     }
+                    Some((event, event_version))
+                }
+                Settlement::Timeout => None,
+            };
+            if wait.state != WaitState::Open {
+                return Ok(Plan::Done(SettleOutcome::AlreadySettled(wait.state)));
+            }
+            let mut transaction = Transaction::new();
+            let to = match completion {
+                Some((mut event, event_version)) => {
                     if event.status != EventStatus::Handled || event.task.is_none() {
                         event.status = EventStatus::Handled;
                         event.task = Some(wait.task);
@@ -289,7 +334,7 @@ impl Kernel {
                     }
                     WaitState::Completed
                 }
-                Settlement::Timeout => {
+                None => {
                     if self.now()? < wait.deadline {
                         return Err(KernelError::NotDue);
                     }
@@ -516,11 +561,65 @@ mod tests {
         assert_eq!(kernel.leaves_unsent(task, [].iter()), Ok(true));
     }
 
+    #[test]
+    fn a_finish_judges_each_requested_operation_by_its_own_key() {
+        let ports = InMemoryPorts::new(0);
+        let at = Timestamp::from_millis(1);
+        let (Some(scope), Some(task), Some(other)) = (
+            ScopeId::mint(at, 1),
+            TaskId::mint(at, 2),
+            TaskId::mint(at, 3),
+        ) else {
+            panic!("a time inside the 48-bit range")
+        };
+        let compartment = CompartmentId::of(scope);
+        let tracker = DestinationId::new("tracker").expect("a destination id");
+        let operation = |owner: TaskId, n: usize, state: OperationState| {
+            let kind = EffectKind::new(&format!("effect-{n}")).expect("an effect kind");
+            let id = OperationId::derive(compartment, owner, Serves::Goal, &kind, &tracker);
+            let hash = ContentHash::of(b"payload");
+            let mut held = Operation::new(id, owner, hash, tracker.clone(), scope, compartment, at);
+            held.state = state;
+            if state == OperationState::Confirmed {
+                held.receipt = Some(Receipt::new("receipt").expect("a receipt"));
+            }
+            held
+        };
+        let store = ports.record_store();
+        let put = |held: &Operation| {
+            let put = Transaction::new().put(Record::Operation(held.clone()), Expect::Absent);
+            assert_eq!(store.commit(put), Ok(()));
+        };
+        let sent = operation(other, 1, OperationState::Confirmed);
+        let waiting = operation(other, 2, OperationState::Intended);
+        let leaving = operation(other, 3, OperationState::Dispatched);
+        let absent = operation(other, 4, OperationState::Intended).id;
+        for held in [&sent, &waiting, &leaving] {
+            put(held);
+        }
+        let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 4).expect("a worker id"));
+        let unsent = |requested: &[OperationId]| kernel.leaves_unsent(task, requested.iter());
+        assert_eq!(unsent(&[]), Ok(false), "the task holds no operation");
+        assert_eq!(unsent(&[sent.id]), Ok(false), "another task's sent one");
+        assert_eq!(unsent(&[waiting.id]), Ok(true), "another task's intent");
+        assert_eq!(unsent(&[leaving.id]), Ok(true), "another task's mark");
+        assert_eq!(unsent(&[absent]), Ok(true), "an absent operation");
+        assert_eq!(unsent(&[sent.id, absent]), Ok(true));
+        put(&operation(task, 5, OperationState::Confirmed));
+        assert_eq!(unsent(&[sent.id]), Ok(false), "its own sent one");
+        put(&operation(task, 6, OperationState::Dispatched));
+        assert_eq!(unsent(&[]), Ok(true), "its own mark");
+        assert_eq!(unsent(&[sent.id]), Ok(true), "its own mark");
+    }
+
     /// `Stuck` simulates a stalled cursor by requesting the first page on every call to
     /// `pending_events_by_correlation` or `records_with`, and panics past four such calls.
     struct Stuck {
         inner: std::sync::Arc<dyn RecordStore>,
         reads: std::sync::atomic::AtomicUsize,
+        /// When `inclusive` is true, `Stuck` prepends the cursor row if present, then truncates the page to
+        /// `limit`.
+        inclusive: bool,
     }
 
     impl Stuck {
@@ -530,6 +629,20 @@ mod tests {
         }
         fn reads(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn page(
+            &self,
+            cursor: Option<Key>,
+            limit: PageLimit,
+            rest: Result<Vec<Versioned>, PortError>,
+        ) -> Result<Vec<Versioned>, PortError> {
+            let mut page = Vec::new();
+            if let Some(key) = cursor {
+                page.extend(self.inner.get(&key)?);
+            }
+            page.extend(rest?);
+            page.truncate(limit.get());
+            Ok(page)
         }
     }
 
@@ -541,7 +654,7 @@ mod tests {
             self.inner.get(key)
         }
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-            self.inner.scan(kind)
+            panic!("a kernel verb scans the {kind:?} records")
         }
         fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
             self.inner.event_by_delivery(delivery)
@@ -552,10 +665,16 @@ mod tests {
         fn pending_events_by_correlation(
             &self,
             correlation: CorrelationId,
-            _: Option<EventId>,
+            after: Option<EventId>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
             self.read();
+            if self.inclusive {
+                let rest = self
+                    .inner
+                    .pending_events_by_correlation(correlation, after, limit);
+                return self.page(after.map(Key::Event), limit, rest);
+            }
             self.inner
                 .pending_events_by_correlation(correlation, None, limit)
         }
@@ -570,10 +689,14 @@ mod tests {
         fn records_with(
             &self,
             entry: &IndexEntry,
-            _: Option<&Key>,
+            after: Option<&Key>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
             self.read();
+            if self.inclusive {
+                let rest = self.inner.records_with(entry, after, limit);
+                return self.page(after.cloned(), limit, rest);
+            }
             self.inner.records_with(entry, None, limit)
         }
         fn records_due(
@@ -632,10 +755,11 @@ mod tests {
         }
         assert_eq!(ports.record_store().commit(batch), Ok(()));
         let worker = WorkerId::mint(at, 5).expect("a worker id");
-        let stuck = || {
+        let stuck = |inclusive| {
             std::sync::Arc::new(Stuck {
                 inner: ports.ports().record_store,
                 reads: std::sync::atomic::AtomicUsize::new(0),
+                inclusive,
             })
         };
         let kernel_over = |store: &std::sync::Arc<Stuck>| {
@@ -643,12 +767,6 @@ mod tests {
             wired.record_store = store.clone();
             Kernel::new(wired, worker)
         };
-        let finishing = stuck();
-        assert_eq!(
-            kernel_over(&finishing).leaves_unsent(task, [].iter()),
-            Err(KernelError::Unavailable)
-        );
-        assert_eq!(finishing.reads(), 2, "the repeated page ends the walk");
         let wait = Wait::new(
             correlation,
             task,
@@ -659,12 +777,27 @@ mod tests {
             compartment,
             at,
         );
-        let registering = stuck();
-        assert_eq!(
-            kernel_over(&registering).completion_of(&wait, Reach::ToEnd),
-            Err(KernelError::Unavailable)
-        );
-        assert_eq!(registering.reads(), 2, "the repeated page ends the walk");
+        for inclusive in [false, true] {
+            let finishing = stuck(inclusive);
+            assert_eq!(
+                kernel_over(&finishing).leaves_unsent(task, [].iter()),
+                Err(KernelError::Unavailable),
+                "inclusive: {inclusive}"
+            );
+            assert_eq!(finishing.reads(), 2, "the stalled page ends the walk");
+            let registering = stuck(inclusive);
+            assert_eq!(
+                kernel_over(&registering).completion_of(&wait, Reach::ToEnd),
+                Err(KernelError::Unavailable),
+                "inclusive: {inclusive}"
+            );
+            assert_eq!(registering.reads(), 2, "the stalled page ends the walk");
+        }
+        assert_eq!(crate::advances(None, &1_u8), Ok(()));
+        assert_eq!(crate::advances(Some(&1_u8), &2), Ok(()));
+        let stalled = Err(KernelError::Unavailable);
+        assert_eq!(crate::advances(Some(&1_u8), &1), stalled, "an equal key");
+        assert_eq!(crate::advances(Some(&2_u8), &1), stalled, "an earlier key");
         let control = Kernel::new(ports.ports(), worker);
         assert_eq!(control.leaves_unsent(task, [].iter()), Ok(false));
         assert_eq!(control.completion_of(&wait, Reach::ToEnd), Ok(None));

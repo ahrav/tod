@@ -6,8 +6,13 @@ use tod_core::records::{
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
+use crate::gate::Admission;
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
+
+/// The store versions of its operation a send needs: the mark, the outcome, and the receipt or lookup that
+/// settles an `Unknown` outcome.
+const SEND_VERSIONS: u64 = 3;
 
 /// What `dispatch` found before any destination call.
 #[expect(
@@ -67,7 +72,7 @@ impl Kernel {
         self.attempt(|| {
             let (task, version) = self.leased(lease)?;
             let id = operation_id(&task, &request);
-            let current = self.stored_operation(id)?;
+            let current = self.stored_operation(lease, &task, id)?;
             let open =
                 |(operation, _): &(Operation, Expect)| operation.state == OperationState::Intended;
             if current.as_ref().is_some_and(|stored| !open(stored)) {
@@ -90,18 +95,28 @@ impl Kernel {
         })
     }
 
-    /// The stored operation `id` with the expectation a put on it carries.
+    /// A put to `Key::Operation(id)` uses the returned `Expect::Version` to detect a conflicting write.
+    /// `stored_operation` returns `WrongTask` when `operation.compartment != task.compartment`, whatever the
+    /// operation's state. On that mismatch, a lease error takes precedence over `KernelError::WrongTask`.
     pub(crate) fn stored_operation(
         &self,
+        lease: &Lease,
+        task: &Task,
         id: OperationId,
     ) -> Result<Option<(Operation, Expect)>, KernelError> {
         let stored = self.load::<Operation>(&Key::Operation(id))?;
+        if let Some((operation, _)) = &stored
+            && operation.compartment != task.compartment
+        {
+            return self.leased(lease).and(Err(KernelError::WrongTask));
+        }
         Ok(stored.map(|(operation, version)| (operation, Expect::Version(version))))
     }
 
     /// The put that `request` makes over `current`, the operation its id names as stored or as planned: a new
     /// `Intended` operation, or the replaced task, scope and payload of one still `Intended`. An operation past
-    /// its dispatch mark stays as stored, and the plan is `None`.
+    /// its dispatch mark stays as stored, and the plan is `None`. A replacement whose put would leave fewer
+    /// versions than a send needs returns `OutOfRange` before the payload is stored.
     pub(crate) fn plan_effect(
         &self,
         task: &Task,
@@ -113,6 +128,11 @@ impl Kernel {
             .is_some_and(|(operation, _)| operation.state != OperationState::Intended)
         {
             return Ok(None);
+        }
+        if let Some((_, Expect::Version(version))) = &current
+            && version.checked_add(1 + SEND_VERSIONS).is_none()
+        {
+            return Err(KernelError::OutOfRange);
         }
         let payload = self
             .ports
@@ -139,10 +159,16 @@ impl Kernel {
         Ok(Some(put))
     }
 
-    /// Refuses a cancelled task before the fence is consulted. Then it checks the fence, the operation's task
-    /// and its state; it checks the publish set of the task's effective authority, and commits the fenced
-    /// mark with a guard on each scope version it read, before the destination call. The call that meets an
-    /// outcome it cannot establish stores `Unknown` and returns it.
+    /// Refuses a cancelled task before the fence is consulted. Then it checks the fence and the operation's
+    /// task. An `Unknown`, `Confirmed` or `Failed` operation answers from its state once the task's version
+    /// stands across both task reads, and writes nothing at any store version. For an `Intended` or
+    /// `Dispatched` one it takes the gate's admission, which blocks a destination outside the publish set of
+    /// the task's effective authority and defers a send of a task that is exposed and has read private data;
+    /// on `Dispatched` it then looks the write up, and a held write's confirmation takes one store version of
+    /// the operation. A send needs three versions left (the mark, the outcome, and the receipt or lookup that
+    /// settles an `Unknown` outcome) and returns `OutOfRange` with fewer, before any mark or send. It commits
+    /// the fenced mark with a guard on the task's version and on each scope version it read before the
+    /// destination call. The call that meets an outcome it cannot establish stores `Unknown` and returns it.
     pub fn dispatch(
         &self,
         lease: &Lease,
@@ -172,12 +198,8 @@ impl Kernel {
         }
         let (task, task_version) = self.fenced(lease, held)?;
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
-        if operation.task != task.id {
+        if operation.task != task.id || operation.compartment != task.compartment {
             return Err(KernelError::WrongTask);
-        }
-        // The mark and the outcome commit each take a store version of the operation.
-        if version.checked_add(2).is_none() {
-            return Err(KernelError::OutOfRange);
         }
         let first = match operation.state {
             OperationState::Intended => true,
@@ -197,23 +219,27 @@ impl Kernel {
             (Key::Task(lease.task), Some(task_version)),
             (Key::Operation(id), Some(version)),
         ];
-        let chain = self.scope_chain(task.scope, &mut rows)?;
-        let to = &operation.destination;
-        let granted = chain.filter(|chain| {
-            chain
-                .iter()
-                .all(|(scope, _)| scope.authority.can_publish(to))
-        });
+        let allowed = match self.admission(&task, &operation.destination, &mut rows)? {
+            Admission::Allow(chain) => Some(chain),
+            Admission::Block | Admission::Defer => None,
+        };
         // A denial, and a lookup before any commit, rest on rows that held their versions together.
-        if (granted.is_none() || !first) && !self.unchanged(&rows)? {
+        if (allowed.is_none() || !first) && !self.unchanged(&rows)? {
             return Ok(Plan::Retry);
         }
-        let chain = granted.ok_or(KernelError::Denied(DenialKind::Publish))?;
+        let chain = allowed.ok_or(KernelError::Denied(DenialKind::Publish))?;
         if !first {
             let found = self.ports.destination.lookup(&operation);
             if let Some(receipt) = found.map_err(unavailable)? {
+                // The confirmation takes one store version of the operation.
+                if version == u64::MAX {
+                    return Err(KernelError::OutOfRange);
+                }
                 return Ok(Plan::Done(Mark::Held(receipt)));
             }
+        }
+        if version.checked_add(SEND_VERSIONS).is_none() {
+            return Err(KernelError::OutOfRange);
         }
         let mut transaction = guarded(lease, task_version);
         for (scope, scope_version) in chain {

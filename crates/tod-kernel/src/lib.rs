@@ -2,8 +2,9 @@
 //!
 //! A verb reads what it needs through the record store, plans a transaction from those reads, and commits it.
 //! `intake` commits each chunk and each failed read, `cancel_task` commits the task and then its waits in
-//! batches, and `dispatch` commits its mark before the destination call and the outcome after it; an error in
-//! one phase keeps the commits of the phases before it. On `Conflict`, or where the rows a verb read changed
+//! batches, `dispatch` commits its mark before the destination call and the outcome after it, and `read`
+//! commits the facts its record owes the actor's task before it serves the record; an error in one phase keeps
+//! the commits of the phases before it. On `Conflict`, or where the rows a verb read changed
 //! under it, the verb plans that transaction again from fresh reads; `ATTEMPTS` counts every plan of one
 //! transaction. A failure the verb cannot store as an outcome ends it with an error. `dispatch` stores a
 //! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
@@ -31,9 +32,8 @@ mod router;
 mod tasks;
 mod trace;
 
-/// The verb returns `KernelError::Contended` when every one of `ATTEMPTS` plans of one transaction meets
-/// `Conflict` or finds that the rows it read changed under it; a verb that commits in phases gives each phase
-/// this bound.
+/// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
+/// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
 const ATTEMPTS: usize = 8;
 
 #[derive(Debug)]
@@ -68,12 +68,16 @@ pub enum KernelError {
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
     /// The record's state machine rejects the requested transition, a step or a new wait or intent names a task
-    /// that is not `Running`, or a finish would leave an operation unsent.
+    /// that is not `Running`, a finish would leave an operation unsent, a step marks handled a pending
+    /// completion whose correlation id has no wait stored or among the step's waits, or a `Continue` step marks
+    /// events handled with no wait and no intent to continue them.
     IllegalTransition,
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
-    /// a completion and its wait belong to different tasks.
+    /// a completion and its wait belong to different tasks. A registration names a stored wait in a different
+    /// compartment from the lease's task, or `dispatch`, `request_effect` or a step's intent names an operation
+    /// in a different compartment from the lease's task.
     WrongTask,
-    /// A completion event lacks the wait's correlation id.
+    /// A completion event lacks the wait's correlation id, or stands in another compartment than the wait's.
     NotCorrelated,
     /// The blob store holds no bytes for the payload hash an operation names.
     PayloadMissing,
@@ -81,8 +85,11 @@ pub enum KernelError {
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
-    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, or a
-    /// lease expiry leaves no later store time.
+    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
+    /// expiry leaves no later store time, or an operation's store version leaves too few versions for
+    /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
+    /// its state-only answers and its publish check, which come first. A payload replacement of an `Intended`
+    /// operation that would leave fewer than three is refused the same way.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
@@ -133,7 +140,9 @@ impl fmt::Display for KernelError {
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
             Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
             Self::Contended => f.write_str("the records kept changing under the call"),
-            Self::OutOfRange => f.write_str("a clock or a token is out of range"),
+            Self::OutOfRange => {
+                f.write_str("a clock, a token or an operation's store version is out of range")
+            }
             Self::NotLeased => f.write_str("no claim granted the lease"),
             Self::Trace(error) => write!(f, "the trace refused: {error}"),
         }
@@ -302,7 +311,7 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::ports::record_store::{RecordKind, RecordStore};
+    use tod_core::ports::record_store::{CommitError, RecordKind, RecordStore};
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{FencingToken, Key, ScopeId, Statement, TaskId, Timestamp, WorkerId};
     use tod_core::verbs::{ChangeRequest, Lease, Question, ToolRequest};
@@ -369,8 +378,26 @@ mod tests {
         );
         assert_eq!(
             kernel.propose_change(&lease, request),
-            Err(KernelError::NotBuilt)
+            Err(KernelError::NotFound(Key::Task(task)))
         );
         assert_store_empty(&ports);
+    }
+
+    /// Each commit result that ends a verb maps to its refusal.
+    #[test]
+    fn each_commit_result_has_its_kernel_error() {
+        let at = Timestamp::from_millis(1);
+        let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
+        for (error, refusal) in [
+            (CommitError::Fenced(task), KernelError::LeaseLost),
+            (
+                CommitError::Conflict(Key::Task(task)),
+                KernelError::Contended,
+            ),
+            (CommitError::Invalid, KernelError::TooLarge),
+            (CommitError::Unavailable, KernelError::Unavailable),
+        ] {
+            assert_eq!(super::commit_error(error), refusal);
+        }
     }
 }

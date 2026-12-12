@@ -136,7 +136,7 @@ impl EffectRequest {
 }
 
 /// A run's request to change the record at `target`, a scope or a judge record, with the change as opaque
-/// `payload` bytes. `Kernel::propose_change` takes it, and the host judges it from stored records.
+/// `payload` bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeRequest {
     pub target: Key,
