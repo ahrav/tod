@@ -12,9 +12,20 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
         .fence(lease.task, lease.token)
 }
 
+/// `lease_expiry` requires `now + LEASE_TERM_MS < u64::MAX`, so the store's clock can pass the expiry, and
+/// returns `OutOfRange` on equality or overflow.
+fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
+    now.as_millis()
+        .checked_add(LEASE_TERM_MS)
+        .filter(|&at| at < u64::MAX)
+        .map(Timestamp::from_millis)
+        .ok_or(KernelError::OutOfRange)
+}
+
 impl Kernel {
     /// A lease is live while the store's clock stands at or before its expiry; another worker's claim is
-    /// granted once the clock passes it. Each grant raises the fencing token.
+    /// granted once the clock passes it. Each grant raises the fencing token. If the raised token would reach
+    /// `u64::MAX`, `claim` returns `OutOfRange`.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
         self.attempt(|| {
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
@@ -31,13 +42,9 @@ impl Kernel {
             let token = held
                 .fencing_token
                 .successor()
+                .filter(|token| token.get() < u64::MAX)
                 .ok_or(KernelError::OutOfRange)?;
-            let expires_at = now
-                .as_millis()
-                .checked_add(LEASE_TERM_MS)
-                .filter(|&at| at < u64::MAX)
-                .ok_or(KernelError::OutOfRange)?;
-            let expires_at = Timestamp::from_millis(expires_at);
+            let expires_at = lease_expiry(now)?;
             held.state = state;
             held.lease_holder = Some(self.worker);
             held.lease_expires_at = Some(expires_at);
@@ -45,6 +52,41 @@ impl Kernel {
             let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
             Ok(Plan::Commit(put, Lease::new(task, token, expires_at)))
         })
+    }
+
+    /// A renewal keeps the token and the holder field. A current token can renew an expired lease. After
+    /// `LeaseLost`, `renew` returns `TaskCancelled` if a fresh read finds the task in `TaskState::Cancelled`.
+    pub fn renew(&self, lease: &Lease) -> Result<Lease, KernelError> {
+        let renewed = self.attempt(|| {
+            let held = self.fetch::<Task>(Key::Task(lease.task))?;
+            if held.0.state == TaskState::Cancelled {
+                return Err(KernelError::TaskCancelled);
+            }
+            let (mut task, version) = self.fenced(lease, held)?;
+            if task.state != TaskState::Running {
+                return Err(KernelError::IllegalTransition);
+            }
+            let expires_at = lease_expiry(self.now()?)?;
+            task.lease_expires_at = Some(expires_at);
+            let put = Transaction::new()
+                .fence(lease.task, lease.token)
+                .put(Record::Task(task), Expect::Version(version));
+            Ok(Plan::Commit(
+                put,
+                Lease::new(lease.task, lease.token, expires_at),
+            ))
+        });
+        match renewed {
+            Err(KernelError::LeaseLost | KernelError::Contended) if self.cancelled(lease.task) => {
+                Err(KernelError::TaskCancelled)
+            }
+            other => other,
+        }
+    }
+
+    fn cancelled(&self, task: TaskId) -> bool {
+        self.fetch::<Task>(Key::Task(task))
+            .is_ok_and(|(task, _)| task.state == TaskState::Cancelled)
     }
 
     /// `leased` returns the task with the store version from the same fetch, once the lease's token holds.
@@ -67,7 +109,9 @@ impl Kernel {
             }
             return Ok(held);
         }
-        let fence = Transaction::new().fence(lease.task, lease.token);
+        let fence = Transaction::new()
+            .fence(lease.task, lease.token)
+            .check(Key::Task(lease.task), Expect::Version(held.1));
         match self.ports.record_store.commit(fence) {
             Err(error) => Err(commit_error(error)),
             Ok(()) => Err(KernelError::Contended),
