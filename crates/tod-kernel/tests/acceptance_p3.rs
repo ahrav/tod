@@ -1112,6 +1112,11 @@ mod acceptance {
                 Ok(SettleOutcome::Settled),
                 "{run}: the first offer"
             );
+            assert_eq!(
+                rig.wait(first).state,
+                WaitState::TimedOut,
+                "{run}: the first offer stored the timeout"
+            );
             let repeated = quiet(&rig, behind.records(), || {
                 behind.kernel.settle_wait(first, Settlement::Timeout)
             });
