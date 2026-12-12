@@ -427,6 +427,8 @@ mod tests {
         let _ = rig.slot(A, 0).draw(0);
     }
 
+    /// The test needs a `usize` wide enough to hold a plan ordinal above `u32::MAX`.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     #[should_panic(expected = "a plan ordinal fits in u32")]
     fn a_pick_whose_plan_ordinal_passes_32_bits_panics() {

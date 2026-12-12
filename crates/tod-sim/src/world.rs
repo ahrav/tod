@@ -54,11 +54,6 @@ const fn shifted(at: Timestamp, offset: i64) -> Timestamp {
     Timestamp::from_millis(shifted.expect("a slot clock at its offset is a valid timestamp"))
 }
 
-const _: () = assert!(
-    usize::BITS >= u64::BITS,
-    "the rig reads each push ordinal as a usize"
-);
-
 fn checked<T>(minted: Option<T>) -> T {
     minted.expect("the store clock lies inside the time range of an id")
 }
@@ -207,6 +202,11 @@ impl World {
     /// Each source's pushed keys come from the world's own log of its pushes. A position of the in-memory intake
     /// is the ordinal of its push, so the stored and the acknowledged length are the ordinals of the cursor's
     /// position and of the intake's `acked`, also past the last push.
+    ///
+    /// # Panics
+    ///
+    /// `snapshot` panics if a cursor's position or the intake's `acked` value exceeds `usize::MAX`, which is
+    /// `u32::MAX` on a 32-bit target.
     pub fn snapshot(&self) -> Snapshot {
         let store = self.host.record_store();
         let at = self.store_time();

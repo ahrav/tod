@@ -37,8 +37,10 @@ heading of the world and slot unit.
   length is the ordinal of the cursor's position and the acknowledged length the ordinal of `acked`. A position
   past the last push keeps its ordinal, as the core's `SourceLog` states, so I1.a and I1.b see a cursor or an
   acknowledgement that runs past the pushes; a count of `delivered_through` would cap both at the pushes and hide
-  that. The rig builds only where `usize` holds every `u64`, so each ordinal converts exactly; a compile-time
-  assertion in `world.rs` states it.
+  that. Each ordinal converts to `usize` through a checked conversion: on a target whose `usize` holds every
+  `u64` it converts exactly, and on a 32-bit target the rig builds and the snapshot panics with "a push ordinal
+  fits in usize" at an ordinal past `u32::MAX`, so a wide ordinal ends the case and no check reads a narrowed
+  one.
 - **Shared by reference.** Every method of the world takes `&self`, and the world guards its log of pushes and
   its slots' clocks with locks that `ports::hold` takes and releases inside one method, so the engine and each
   role step on the stack share one `Arc<World>`.
