@@ -201,13 +201,20 @@ impl Rig {
         }
     }
 
-    /// A further worker over the same records, with its own kernel handle.
+    /// A further worker's ports over the rig's records, with its record store behind `NoScan`, and that store,
+    /// so a case kills its handle through `NoScan::records`. A kernel a case builds over a worker's own store
+    /// takes its ports here, so a verb that scans fails on every worker.
+    pub fn worker_ports(&self) -> (Ports, Arc<NoScan>) {
+        let store = NoScan::over(self.worker_store());
+        let mut ports: Ports = self.ports.worker().ports();
+        ports.record_store = store.clone();
+        (ports, store)
+    }
+
+    /// A further worker over the same records, with its own kernel handle over a `NoScan` store.
     pub fn other_worker(&self) -> Kernel {
-        let worker = self.ports.worker();
-        Kernel::new(
-            worker.ports(),
-            WorkerId::mint(self.at(), self.draw()).unwrap(),
-        )
+        let (ports, _) = self.worker_ports();
+        Kernel::new(ports, WorkerId::mint(self.at(), self.draw()).unwrap())
     }
 
     pub fn note(&self, sources: Vec<Key>) -> Key {
@@ -221,12 +228,12 @@ impl Rig {
     }
 }
 
-/// A kernel of a further worker whose destination is `destination`.
+/// A kernel of a further worker over a `NoScan` store whose destination is `destination`.
 pub fn kernel_with(
     rig: &Rig,
     destination: Arc<dyn tod_core::ports::destination::Destination>,
 ) -> Kernel {
-    let mut ports: Ports = rig.ports.worker().ports();
+    let (mut ports, _) = rig.worker_ports();
     ports.destination = destination;
     Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap())
 }

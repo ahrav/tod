@@ -272,12 +272,9 @@ fn a_dead_store_ends_each_verb_with_an_error_and_sends_and_acknowledges_nothing(
         b"body".to_vec(),
     );
     let operation = rig.kernel.request_effect(&lease, effect).unwrap();
-    let worker = rig.ports.worker();
-    worker.record_store().kill_after(0);
-    let dead = Kernel::new(
-        worker.ports(),
-        WorkerId::mint(rig.at(), rig.draw()).unwrap(),
-    );
+    let (ports, store) = rig.worker_ports();
+    store.records().kill_after(0);
+    let dead = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
     let acked = rig.ports.intake().acked(&rig.source);
     rig.ports.intake().push(&rig.source, arrival("unread"));
     assert_eq!(dead.intake(&rig.source, 4), Err(KernelError::Unavailable));
@@ -288,7 +285,7 @@ fn a_dead_store_ends_each_verb_with_an_error_and_sends_and_acknowledges_nothing(
     );
     assert_eq!(rig.ports.destination().sends(&tracker()), vec![]);
     assert_eq!(dead.cancel_task(lease.task), Err(KernelError::Unavailable));
-    assert!(worker.record_store().killed());
+    assert!(store.records().killed());
 }
 
 #[test]
@@ -1163,12 +1160,9 @@ fn a_cancel_again_finishes_the_waits_a_crash_left_open() {
     let waits = vec![wait_on(first, START + 50), wait_on(second, START + 50)];
     let parked = Step::new(vec![], waits, vec![], StepEnd::Park);
     assert_eq!(rig.kernel.commit_step(&lease, parked), Ok(()));
-    let crashing = rig.ports.worker();
-    crashing.record_store().kill_after(1);
-    let dead = Kernel::new(
-        crashing.ports(),
-        WorkerId::mint(rig.at(), rig.draw()).unwrap(),
-    );
+    let (ports, crashing) = rig.worker_ports();
+    crashing.records().kill_after(1);
+    let dead = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
     assert_eq!(dead.cancel_task(lease.task), Err(KernelError::Unavailable));
     let (cancelled, version) = rig.task(lease.task);
     assert_eq!(cancelled.state, TaskState::Cancelled);
@@ -1515,7 +1509,7 @@ fn paged(rig: &Rig, page: usize, skew: u64) -> (Arc<Paged>, Kernel) {
         store: rig.ports.record_store().worker(),
         skew,
     });
-    let mut ports: Ports = rig.ports.worker().ports();
+    let (mut ports, _) = rig.worker_ports();
     ports.intake = intake.clone();
     (
         intake,
@@ -1908,12 +1902,9 @@ fn a_dispatch_judges_one_state_of_the_chain_before_a_lookup_or_a_denial() {
 /// A crash after the mark and the send leaves `operation` dispatched with its write held: the dispatching
 /// handle applies the mark's commit and refuses the outcome's.
 fn dispatched_with_write(rig: &Rig, lease: &Lease, operation: OperationId) {
-    let crashing = rig.ports.worker();
-    crashing.record_store().kill_after(1);
-    let kernel = Kernel::new(
-        crashing.ports(),
-        WorkerId::mint(rig.at(), rig.draw()).unwrap(),
-    );
+    let (ports, crashing) = rig.worker_ports();
+    crashing.records().kill_after(1);
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
     assert_eq!(
         kernel.dispatch(lease, operation),
         Err(KernelError::Unavailable)
@@ -2515,7 +2506,7 @@ impl BlobStore for SlowBlobs {
 #[test]
 fn a_check_is_dated_when_the_read_returns_and_its_events_after_their_payloads() {
     let rig = Rig::new();
-    let mut ports: Ports = rig.ports.worker().ports();
+    let (mut ports, _) = rig.worker_ports();
     ports.blob_store = Arc::new(SlowBlobs {
         inner: rig.ports.ports().blob_store,
         store: rig.ports.record_store().worker(),
@@ -3852,7 +3843,8 @@ fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle()
 
 /// A store handle over the rig's records that shows the rows of one key `offset` store versions above the
 /// stored ones, so a test puts an operation near the largest version. A put on that key under
-/// `Version(u64::MAX)` conflicts, as the store's contract has it for every key.
+/// `Version(u64::MAX)` conflicts, as the store's contract has it for every key. Its `scan` panics, as `NoScan`'s
+/// does, so a version-edge case fails a verb that scans.
 struct Shifted {
     inner: tod_core::ports::record_store::InMemoryRecordStore,
     key: Key,
@@ -3910,8 +3902,7 @@ impl RecordStore for Shifted {
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-        let rows = self.inner.scan(kind)?;
-        Ok(rows.into_iter().map(|row| self.shown(row)).collect())
+        panic!("a kernel verb scans the {kind:?} records")
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
