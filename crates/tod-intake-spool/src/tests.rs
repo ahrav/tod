@@ -1894,7 +1894,10 @@ fn a_refused_open_removes_no_log_or_index_that_stood_before_it() {
 fn forbidden_directory_mode_precedes_child_lookup() {
     use std::os::unix::fs::PermissionsExt;
     let mut case = case("unsearchable");
-    let dir = unlaid(&mut case);
+    // The fixture is an empty directory: a runner that can search it finds `spool.db` missing, and one that
+    // cannot gets a permission error, so only the mode check answers `ModeBits`.
+    let dir = case.spool("spool");
+    std::fs::create_dir(&dir).expect("make the directory");
     std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o640)).unwrap();
     let refused = IntakeSpool::open(&dir).unwrap_err();
     std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
@@ -2425,6 +2428,9 @@ fn a_lock_held_on_the_parent_stops_no_create_or_open() {
 #[test]
 fn a_spool_reopens_through_a_parent_it_cannot_read() {
     use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os(UNPRIVILEGED).is_some() {
+        println!("{STARTED}");
+    }
     let mut case = case("parent-unreadable");
     let (dir, created) = spool(&mut case);
     let name = source("producer");
@@ -2435,13 +2441,59 @@ fn a_spool_reopens_through_a_parent_it_cannot_read() {
     let restricted = std::fs::read_dir(&parent).is_err();
     let opened = IntakeSpool::open(&dir).map(|handle| handle.last(&name));
     std::fs::set_permissions(&parent, PermissionsExt::from_mode(0o700)).expect("restore the mode");
-    assert!(restricted || privileged(), "the parent refuses a listing");
     assert_eq!(
         opened,
         Ok(Ok(at(BASE + 1))),
         "open reaches the spool through a searchable parent it cannot read"
     );
     case.remove();
+    let rerun = std::env::var_os(UNPRIVILEGED).is_some();
+    if restricted {
+        if rerun {
+            println!("{REFUSED}");
+        }
+        return;
+    }
+    assert!(
+        !rerun && privileged(),
+        "the parent refuses a listing to an unprivileged run"
+    );
+    match unprivileged("tests::a_spool_reopens_through_a_parent_it_cannot_read") {
+        Some(output) => assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(&format!("{REFUSED}\n")),
+            "the unprivileged run lists no parent and opens the spool: {output:?}"
+        ),
+        None => eprintln!(
+            "unexercised: this runner lists the parent, and no unprivileged run could start"
+        ),
+    }
+}
+
+const UNPRIVILEGED: &str = "TOD_SPOOL_UNPRIVILEGED_RUN";
+const REFUSED: &str = "the parent refused a listing";
+/// The rerun prints this line first, which tells a started rerun from a `setpriv` that could not start it.
+const STARTED: &str = "the unprivileged run started";
+
+/// `unprivileged` reruns the one unit test `test` through `setpriv`, which drops `dac_override` and
+/// `dac_read_search`, so the directory mode bits govern listing and search in the rerun. It answers `None`
+/// where `setpriv` cannot start the test binary.
+fn unprivileged(test: &str) -> Option<std::process::Output> {
+    const CAPS: &str = "-dac_override,-dac_read_search";
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let output = std::process::Command::new("setpriv")
+        .arg(format!("--inh-caps={CAPS}"))
+        .arg(format!("--bounding-set={CAPS}"))
+        .arg("--")
+        .arg(exe)
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(UNPRIVILEGED, "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .contains(STARTED)
+        .then_some(output)
 }
 
 /// A privileged runner reads a directory without its read bit.
