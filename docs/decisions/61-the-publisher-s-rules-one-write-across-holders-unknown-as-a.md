@@ -18,9 +18,9 @@ alone is no ground to refuse the call, and a port error can still keep the recei
 the id names a holder, so a holder that pauses between its dispatch mark and its send, and the successor that
 takes the task over, both send under one id, and the key absorbs the later send. `dispatch` keeps its order of
 mark, send and outcome, and gains no commit. The port's doc text states the scope and the window of the key,
-and that `lookup` answers `None` once the store released a write. The key absorbs a
-late send only while the destination holds the write: past that window `lookup` finds none and a later
-`deliver` is a new write, so a destination that can drop a write is judged for this rule when it is adopted.
+and that a store releases no write. A store with a retention period is outside the port's contract until the
+port states a retention window, which takes a ruling on the port's text with the declared window and a case
+that the kernel does not send again for a row older than it.
 Weighed against: a fence judged at the destination's acceptance. The token in `deliver` changes the port's
 signature, and once the key holds, the token rejects nothing more.
 

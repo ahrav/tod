@@ -557,7 +557,8 @@ mod conformance {
         #[derive(Clone, Copy, PartialEq)]
         enum Fault {
             None,
-            /// `lookup` answers `None` for every id.
+            /// The first `lookup` call behind the destination's first delivery answers `None` when it asks for
+            /// the delivered id. Every other `lookup` answers from the held writes.
             LookupFindsNone,
             /// A `deliver` under a held id stores a second write and returns the first write's receipt.
             SecondWrite,
@@ -587,6 +588,8 @@ mod conformance {
             fault: Fault,
             maker: std::thread::ThreadId,
             writes: Mutex<Vec<ControlWrite>>,
+            /// The id of the destination's first delivery until the next `lookup` call takes it.
+            missing: Mutex<Option<OperationId>>,
         }
 
         impl Faulty {
@@ -595,6 +598,7 @@ mod conformance {
                     fault,
                     maker: std::thread::current().id(),
                     writes: Mutex::new(Vec::new()),
+                    missing: Mutex::new(None),
                 };
                 let tracker = DestinationId::new("tracker").expect("a valid destination");
                 let observe = |id: OperationId| -> Vec<Vec<u8>> {
@@ -639,6 +643,9 @@ mod conformance {
                     writer: caller,
                 };
                 let Some(at) = writes.iter().position(|write| write.id == operation.id) else {
+                    if self.fault == Fault::LookupFindsNone && writes.is_empty() {
+                        *self.missing.lock().expect("no holder panicked") = Some(operation.id);
+                    }
                     writes.push(write(&fresh));
                     return Ok(fresh);
                 };
@@ -661,7 +668,8 @@ mod conformance {
             }
 
             fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
-                if self.fault == Fault::LookupFindsNone {
+                let missing = self.missing.lock().expect("no holder panicked").take();
+                if missing == Some(operation.id) {
                     return Ok(None);
                 }
                 let writes = self.writes.lock().expect("no holder panicked");

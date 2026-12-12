@@ -11,8 +11,9 @@ use crate::records::{
 /// Both methods key on `operation.id`: a destination holds at most one write for each operation id. Within one
 /// destination store, for as long as it holds the write, every `deliver` under one id leaves that one held write,
 /// and every successful `deliver` under the id returns its receipt, across callers, handles and overlapping calls.
-/// Once the store releases the write, `lookup` returns `None` until the store holds another write under the id,
-/// and a later successful `deliver` can create that write. The caller must supply an `operation.id` derived with
+/// A store releases no write: the caller reads a `None` from `lookup` as a write that never landed and can deliver
+/// again, so a released write would let one id take a second write. A store with a retention period is outside
+/// this contract until the port states a retention window. The caller must supply an `operation.id` derived with
 /// [`OperationId::derive`] for `operation.destination`.
 pub trait Destination: Send + Sync {
     /// On success, `deliver` writes `payload` under the operation id and returns the write's receipt. When the id
@@ -23,13 +24,12 @@ pub trait Destination: Send + Sync {
     /// # Errors
     ///
     /// [`PortErrorKind::OutcomeUnknown`] means the write may or may not be held. After it, the caller uses
-    /// `lookup` to check whether the destination holds a write for `operation.id`; a `None` after the store
-    /// released a write reads the same as a write that never landed. Even while the store holds the write,
-    /// `deliver` can return a `PortError`, including `OutcomeUnknown` or `Unavailable`.
+    /// `lookup` to check whether the destination holds a write for `operation.id`. Even while the store holds the
+    /// write, `deliver` can return a `PortError`, including `OutcomeUnknown` or `Unavailable`.
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError>;
 
     /// `lookup` returns the receipt of the write held under the operation id, or `None` when the id holds none
-    /// at the time of the call, including after the store released a write.
+    /// at the time of the call.
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError>;
 }
 

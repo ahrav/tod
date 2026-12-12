@@ -95,13 +95,14 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
             .filter(|write| write.operation_id() == operation.id);
         let held: Vec<&Receipt> = held.map(|write| write.receipt()).collect();
         let confirmed = operation.state == OperationState::Confirmed;
-        let rule = "a receipt exactly when Confirmed, the held write's (L-5)";
+        let rule = "a receipt exactly when Confirmed (L-5)";
         assert_eq!(
             operation.receipt.is_some(),
             confirmed,
             "{rule}: {operation:?}"
         );
         if let Some(receipt) = operation.receipt.as_ref() {
+            let rule = "the receipt is the one held write's (L-5)";
             assert_eq!(held, [receipt], "{rule}: {operation:?}");
         }
     }
@@ -1008,7 +1009,15 @@ mod acceptance {
             // `skipped` settled. The second peer confirms `conflicted` after the successor plans that row's
             // confirmation and before the successor commits it, so the successor's commit loses to the peer's.
             let (early, skipped_row) = settle(early_peer, skipped);
-            let (late, conflicted_row) = settle(peer, conflicted);
+            let (settle_late, conflicted_row) = settle(peer, conflicted);
+            // The late peer reads the `killed` and `lost` rows as it runs, before its own confirmation.
+            let (ports, seen) = (world.rig.ports.worker(), Arc::new(Mutex::new(None)));
+            let seeing = seen.clone();
+            let late = move || {
+                let rows = (world_row(&ports, killed), world_row(&ports, lost));
+                *locked(&seeing) = Some(rows);
+                settle_late();
+            };
             successor.store.after_get(Key::Operation(resting), early);
             world.expire(&lease);
             claimed(&successor.kernel, task);
@@ -1022,6 +1031,7 @@ mod acceptance {
                     store.before_commit(late);
                 });
             let killed_version = world.rig.row(&Key::Operation(killed)).version();
+            let lost_row = world.rig.row(&Key::Operation(lost));
             let (commits, attempts) = (
                 successor.store.records().commits(),
                 successor.store.commit_attempts().len(),
@@ -1040,6 +1050,15 @@ mod acceptance {
             let conflict = Err(CommitError::Conflict(Key::Operation(conflicted)));
             let walked = successor.store.commit_attempts().split_off(attempts);
             assert_eq!(walked, [Ok(()), conflict, Ok(())], "{rule}");
+            let rule =
+                "the late peer runs after the walk commits `killed` and before it commits `lost`";
+            let (killed_seen, lost_seen) = locked(&seen).take().expect("the late peer ran");
+            let Record::Operation(seen_operation) = killed_seen.record() else {
+                panic!("{rule}: the `killed` key holds an operation");
+            };
+            assert_eq!(seen_operation.state, OperationState::Confirmed, "{rule}");
+            assert_eq!(killed_seen.version(), killed_version + 1, "{rule}");
+            assert_eq!(lost_seen, lost_row, "{rule}");
             assert_eq!(successor.store.records().commits(), commits + 2, "{rule}");
             let rule = "the successor's own commit confirms the Dispatched row";
             let killed_row = world.rig.row(&Key::Operation(killed));
@@ -1430,6 +1449,26 @@ mod oracle_controls {
     #[should_panic(expected = "a receipt exactly when Confirmed")]
     fn the_check_refuses_a_receipt_on_an_open_row() {
         let (world, id) = requested("the_check_refuses_a_receipt_on_an_open_row");
+        let mut planted = world.rig.operation(id);
+        planted.receipt = Some(Receipt::new("planted").unwrap());
+        world.rig.put(Record::Operation(planted));
+        judge(&world);
+    }
+
+    #[test]
+    #[should_panic(expected = "the receipt is the one held write's (L-5)")]
+    fn the_check_refuses_a_confirmed_row_with_another_receipt() {
+        let world = World::new("the_check_refuses_a_confirmed_row_with_another_receipt");
+        let worker = world.handle("worker");
+        let task = world.task(Serves::Goal);
+        let lease = claimed(&worker.kernel, task);
+        let (id, _) = world.fresh(&worker, &lease, "sent");
+        assert_eq!(worker.kernel.dispatch(&lease, id), CONFIRMED);
+        assert_eq!(
+            world.held_ids(),
+            [id],
+            "the destination holds the row's write"
+        );
         let mut planted = world.rig.operation(id);
         planted.receipt = Some(Receipt::new("planted").unwrap());
         world.rig.put(Record::Operation(planted));
