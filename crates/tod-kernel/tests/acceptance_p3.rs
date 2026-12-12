@@ -1671,6 +1671,43 @@ mod acceptance {
                 judge(&served.expect(&what), parked_order, &what);
             }
 
+            for key in [Key::Task(task), Key::Scope(child), Key::Scope(rig.scope)] {
+                let stored = rig.row(&key);
+                let handoff = Handoff::new();
+                let (hand, watch) = (handoff.clone(), rig.worker_store());
+                let bump = peer_put(&rig, stored.record().clone());
+                hooked.after_read(move || {
+                    bump();
+                    hand.hand(&watch);
+                });
+                hooked.after_read(|| ());
+                hooked.after_read(|| ());
+                let ran = hooked.ran().after_read;
+                let contended = KernelError::Contended;
+                let call = || waker.wake_context(task);
+                assert_refused_after_hook(
+                    observer,
+                    hooked.records(),
+                    &sharing,
+                    &handoff,
+                    contended,
+                    call,
+                );
+                assert_eq!(
+                    hooked.ran().after_read,
+                    ran + 3,
+                    "{run}: {key:?} moved after the third indexed read"
+                );
+                assert_eq!(
+                    rig.row(&key),
+                    Versioned::new(stored.record().clone(), stored.version() + 1),
+                    "{run}: the peer raised the version of {key:?} and kept its record"
+                );
+                let served = quiet(&rig, hooked.records(), || waker.wake_context(task));
+                let what = format!("served after the version of {key:?} rose");
+                judge(&served.expect(&what), parked_order, &what);
+            }
+
             assert_eq!(rig.kernel.cancel_task(task), Ok(()), "{run}");
             let cancelled = wake(&earlier);
             let settled_order = [rows.timed, open_low, rows.completed, open_high];

@@ -4784,7 +4784,7 @@ fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants
 }
 
 #[test]
-fn a_wake_context_answers_contended_when_its_task_row_moves_before_the_scope_loads() {
+fn a_wake_context_answers_contended_when_its_task_row_moves_before_the_scope_loads_or_after_the_lists() {
     let (rig, hooked) = Rig::over(Hooked::over);
     let compartment = CompartmentId::of(rig.scope);
     let mut placed = [(); 2].map(|()| {
@@ -4850,7 +4850,45 @@ fn a_wake_context_answers_contended_when_its_task_row_moves_before_the_scope_loa
         scope: old,
         ..rig.task(task).0
     }));
+    let stored = rig.row(&Key::Task(task));
+    let handoff = Handoff::new();
+    let (hand, watch) = (handoff.clone(), rig.worker_store());
+    let bump = peer_put(&rig, stored.record().clone());
+    hooked.after_read(move || {
+        bump();
+        hand.hand(&watch);
+    });
+    hooked.after_read(|| ());
+    hooked.after_read(|| ());
+    let call = || rig.kernel.wake_context(task);
+    let contended = KernelError::Contended;
+    assert_refused_after_hook(
+        rig.observer(),
+        hooked.records(),
+        &rig.destination,
+        &handoff,
+        contended,
+        call,
+    );
+    assert_eq!(
+        hooked.ran().after_read,
+        3,
+        "the task's version rose after the third indexed read"
+    );
+    assert_eq!(
+        rig.row(&Key::Task(task)),
+        Versioned::new(stored.record().clone(), stored.version() + 1),
+        "the peer raised the task's version and kept its record"
+    );
+
+    let (before, commits) = (snapshot(rig.observer()), hooked.records().commits());
     let served = rig.kernel.wake_context(task).unwrap();
+    assert_eq!(snapshot(rig.observer()), before, "the wake writes nothing");
+    assert_eq!(
+        hooked.records().commits(),
+        commits,
+        "the wake commits nothing"
+    );
     assert_eq!(
         (served.task.scope, served.goal_versions.len()),
         (old, 2),
