@@ -39,10 +39,12 @@ pub const MAX_SUBJECTS: usize = 65_280;
 /// of the spool, not of the arrival: the producer keeps the arrival and appends it to the replacement spool.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
 /// The detail of the `Unavailable` that `append` and an advancing `ack` answer where the log, with the file's
-/// page count and the write's reserve, would pass the count of frames that `open` admits. The call writes
-/// nothing and the handle goes on; the producer keeps the arrival and appends it again under the same key. The
-/// answer lasts until the last handle's close folds the log into the file and removes it; where the page count
-/// alone leaves an append no room, it lasts for appends, and the producer appends to the replacement spool.
+/// page count and the write's reserve, would pass the count of frames that `open` admits. Before it answers, the
+/// call runs a checkpoint that truncates the log and tries the write once more. The call writes no delivery or
+/// position and the handle goes on; the producer keeps the arrival and appends it again under the same key. The
+/// answer lasts while a reader's snapshot or another writer holds that checkpoint back, or until the last
+/// handle's close folds the log into the file and removes it; where the page count alone leaves an append no
+/// room, it lasts for appends, and the producer appends to the replacement spool.
 pub const LOG_FULL: &str = "the spool's log has no room for another write";
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -469,7 +471,8 @@ impl IntakeSpool {
     /// The bound leaves every later millisecond's delivery positions free; a stored row above it is damage.
     /// Refusal leaves storage unchanged.
     /// `Unavailable` with the detail [`LOG_FULL`] where the log has no room for the write, and for a write lock
-    /// that stays held past the busy timeout; both leave the handle usable and the spool unchanged.
+    /// that stays held past the busy timeout; both leave the handle usable and the spool's deliveries and positions
+    /// unchanged.
     /// `Unavailable` also for another engine error before the commit, for a failed read of the log's metadata
     /// or header, and on a failed handle. `OutcomeUnknown` for an error of the
     /// commit itself, after which the handle has failed.
@@ -484,6 +487,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused("the arrival names more than 65,280 subjects"));
             }
             let subjects: Vec<u8> = arrival.subjects().iter().flat_map(|id| id.to_bytes()).collect();
+            spare(connection, || {
             let write = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
                 .map_err(Fault::engine(WRITE))?;
             // Under the write lock, `range` checks the source row and tests for a conflicting delivery in one
@@ -520,6 +524,7 @@ impl IntakeSpool {
             let at = position(last)?;
             write.commit().map_err(Fault::Commit)?;
             Ok(at)
+            })
         })
     }
 
@@ -686,8 +691,9 @@ impl Intake for IntakeSpool {
     /// `ack` reads the acknowledged position without a transaction and returns at once where `through` stands
     /// at or below it, so a repeat takes no write lock. Otherwise one write transaction reads the positions
     /// again, refuses a `through` past the last position, and sets the acknowledged position and deletes the
-    /// deliveries at or below it. Where the log has no room for the write, it answers `Unavailable` with the
-    /// detail [`LOG_FULL`], writes nothing and keeps the handle.
+    /// deliveries at or below it. Where the log has no room for the write after a checkpoint that truncates it,
+    /// it answers `Unavailable` with the detail [`LOG_FULL`], moves no position and keeps the handle; a failed
+    /// read of the log's metadata or header answers `Unavailable` and fails the handle.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";
@@ -697,33 +703,54 @@ impl Intake for IntakeSpool {
             if through <= acked {
                 return Ok(());
             }
-            let write = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
-                .map_err(Fault::engine(WRITE))?;
-            let (last, acked) = self.range(&write, source)?;
-            if through > last || through <= acked {
-                write.rollback().map_err(Fault::engine(UNDO))?;
-                if through > last {
-                    let detail = "the acknowledgement passes the source's last position";
-                    return Err(Fault::Refused(detail));
+            spare(connection, || {
+                let write = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
+                    .map_err(Fault::engine(WRITE))?;
+                let (last, acked) = self.range(&write, source)?;
+                if through > last || through <= acked {
+                    write.rollback().map_err(Fault::engine(UNDO))?;
+                    if through > last {
+                        let detail = "the acknowledgement passes the source's last position";
+                        return Err(Fault::Refused(detail));
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            let name = source.as_str().as_bytes();
-            self.room(&write, GROWTH)?;
-            write
-                .execute(
-                    "UPDATE source SET acked = ?2 WHERE name = ?1",
-                    params![name, through],
-                )
-                .and_then(|_| {
-                    write.execute(
-                        "DELETE FROM delivery WHERE source = ?1 AND position <= ?2",
+                let name = source.as_str().as_bytes();
+                self.room(&write, GROWTH)?;
+                write
+                    .execute(
+                        "UPDATE source SET acked = ?2 WHERE name = ?1",
                         params![name, through],
                     )
-                })
-                .map_err(Fault::engine(SET))?;
-            write.commit().map_err(Fault::Commit)
+                    .and_then(|_| {
+                        write.execute(
+                            "DELETE FROM delivery WHERE source = ?1 AND position <= ?2",
+                            params![name, through],
+                        )
+                    })
+                    .map_err(Fault::engine(SET))?;
+                write.commit().map_err(Fault::Commit)
+            })
         })
+    }
+}
+
+/// `spare` runs `write` and, where it answers `Fault::Full`, runs a checkpoint that truncates the log, outside
+/// the write's transaction, which `write` ends with no write, and then runs `write` once more in a new one. A
+/// checkpoint that a reader's snapshot or another writer holds back past the busy timeout answers `Fault::Full`.
+fn spare<T>(connection: &Connection, write: impl Fn() -> Result<T, Fault>) -> Result<T, Fault> {
+    match write() {
+        Err(Fault::Full) => {}
+        answer => return answer,
+    }
+    let held = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    match held {
+        Ok(0) => write(),
+        Ok(_) => Err(Fault::Full),
+        Err(error) if busy(&error) => Err(Fault::Full),
+        Err(error) => Err(Fault::Engine("truncate the log", error)),
     }
 }
 

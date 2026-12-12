@@ -3437,7 +3437,8 @@ fn a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_
 /// The spool's own writes keep the log within what `open` admits. Under an open handle, a log of `MAX_FRAMES`
 /// whole frames, and one a single frame short of room for the file's pages and `GROWTH` more, refuses an append
 /// and an advancing acknowledgement with `LOG_FULL` and keeps its length, and one a single frame short of room
-/// for the pages and twice `GROWTH` refuses an append; a log at each write's room takes it. The log is made as in
+/// for the pages and twice `GROWTH` refuses an append, while a reader's snapshot holds back the checkpoint that
+/// would truncate the log; a log at each write's room takes it. The log is made as in
 /// `a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_file`, with no bytes written.
 #[test]
 fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes() {
@@ -3470,6 +3471,19 @@ fn log_room(dir: &Path, log: &Path) {
     let length = |frames: u64| 32 + frames * frame + frame - 1;
     set_len(log, length(super::MAX_FRAMES));
     let handle = IntakeSpool::open(dir).expect("a log at the bound opens");
+    // A reader's snapshot holds back the checkpoint that would truncate the log, within a short busy timeout.
+    handle
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .busy_timeout(Duration::from_millis(20))
+        .expect("shorten the busy timeout");
+    let reader = other(dir, Duration::from_secs(5));
+    reader.execute_batch("BEGIN").expect("begin a read");
+    let count: i64 = reader
+        .query_row("SELECT count(*) FROM delivery", [], |row| row.get(0))
+        .expect("hold a snapshot");
+    assert_eq!(count, 1, "the reader sees the delivery");
     let room = |handle: &IntakeSpool, growth: u64| {
         let kept = handle.lock();
         let connection = kept.as_ref().expect("a live connection");
@@ -3543,7 +3557,7 @@ fn log_room(dir: &Path, log: &Path) {
         Err(full.clone()),
         "append at the bound once more"
     );
-    drop(handle);
+    drop((reader, handle));
     assert!(super::absent(log), "the last close removes the log");
     let handle = IntakeSpool::open(dir).expect("open after the last close");
     assert_eq!(
@@ -3561,6 +3575,72 @@ fn log_room(dir: &Path, log: &Path) {
         "the appended delivery is read"
     );
     drop(handle);
+}
+
+/// A write that meets a full log runs a checkpoint that truncates the log and goes through once no reader holds
+/// a snapshot, while another live handle stays open; while a reader's snapshot holds the checkpoint back, the
+/// write answers `LOG_FULL`. The log is made as in `log_room`.
+#[test]
+fn a_full_log_is_truncated_and_the_write_goes_through_beside_an_idle_handle() {
+    let mut case = case("log-reclaim");
+    let (dir, log) = logged(&mut case, 1_024, &[arrival("a")]);
+    let frame = 1_024 + 24;
+    let full_length = 32 + super::MAX_FRAMES * frame + frame - 1;
+    let handle = IntakeSpool::open(&dir).expect("open");
+    let idle = IntakeSpool::open(&dir).expect("open a second handle");
+    handle
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .busy_timeout(Duration::from_millis(20))
+        .expect("shorten the busy timeout");
+    let name = source("producer");
+    let full = tod_core::port_error::PortError::new(PortErrorKind::Unavailable, super::LOG_FULL);
+    set_len(&log, full_length);
+    let reader = other(&dir, Duration::from_secs(5));
+    reader.execute_batch("BEGIN").expect("begin a read");
+    let count: i64 = reader
+        .query_row("SELECT count(*) FROM delivery", [], |row| row.get(0))
+        .expect("hold a snapshot");
+    assert_eq!(count, 1, "the reader sees the delivery");
+    assert_eq!(
+        (
+            handle.append(&name, &arrival("b")),
+            handle.ack(&name, at(BASE + 1))
+        ),
+        (Err(full.clone()), Err(full.clone())),
+        "a reader's snapshot holds the checkpoint back"
+    );
+    assert_eq!(
+        std::fs::metadata(&log).expect("metadata").len(),
+        full_length,
+        "the log keeps its length"
+    );
+    drop(reader);
+    assert_eq!(
+        handle.append(&name, &arrival("b")),
+        Ok(at(BASE + 2)),
+        "the append goes through after the checkpoint"
+    );
+    assert!(
+        std::fs::metadata(&log).expect("metadata").len() < full_length,
+        "the checkpoint truncated the log"
+    );
+    set_len(&log, full_length);
+    assert_eq!(
+        handle.ack(&name, at(BASE + 1)),
+        Ok(()),
+        "the acknowledgement goes through after the checkpoint"
+    );
+    assert_eq!(
+        (idle.last(&name), idle.acked(&name)),
+        (Ok(at(BASE + 2)), Ok(at(BASE + 1))),
+        "the idle handle stays open and reads both writes"
+    );
+    let batch = idle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(batch.arrivals(), [arrival("b")], "the delivery stands");
+    drop((handle, idle));
+    case.remove();
 }
 
 /// An append that the frame bound admits leaves room to acknowledge it. With the handle's bound lowered to the
