@@ -163,6 +163,9 @@ impl Kernel {
     fn plan_wait(&self, task: &Task, request: &WaitRequest) -> Result<WaitPlan, KernelError> {
         let correlation = request.correlation_id;
         if let Some((stored, _)) = self.load::<Wait>(&Key::Wait(correlation))? {
+            if stored.compartment != task.compartment {
+                return Err(KernelError::WrongTask);
+            }
             return Ok(WaitPlan::Registered(stored.state));
         }
         if task.state != TaskState::Running {
@@ -198,10 +201,12 @@ impl Kernel {
     /// page, breaks its paging contract, and the read ends with `Unavailable`.
     ///
     /// Until a wait registers, correlated events keep their binding and stay pending: binding an unbound
-    /// completion or handling a pending one requires its wait. A walk with no match therefore witnesses
-    /// absence at its first read. Finding the same event and version on a second walk establishes that it
-    /// existed at that walk's first read. Any earlier match present then would have persisted until its
-    /// page. A competing registration conflicts with the new wait's `Absent` put.
+    /// completion or handling a pending one requires its wait. Kernel verbs preserve each stored event's
+    /// correlation id and compartment. A walk with no match therefore witnesses absence at its first read.
+    /// Finding the same event and version on a second walk establishes that it existed at that walk's first
+    /// read. Any earlier match present then would have persisted until its page. A competing registration
+    /// conflicts with the new wait's `Absent` put. Both results rest on every writer of the store keeping a
+    /// pending event's correlation id and compartment between two pages.
     pub(crate) fn completion_of(
         &self,
         wait: &Wait,

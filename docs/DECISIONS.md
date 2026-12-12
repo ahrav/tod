@@ -4159,6 +4159,28 @@ unbound where it started unbound. `register_wait` refuses a new wait of a task t
 `IllegalTransition` before it reads the clock or pages pending events. The doc of
 `NotCorrelated` names both causes, and its `Display` text stays.
 
+**A stored row of another compartment is refused by the writing verbs.** `register_wait` and a step's wait
+request refuse with `WrongTask` a stored wait under the requested correlation id whose `compartment` differs
+from the leased task's, for every state of that wait, so the answer shows the state of no wait outside the
+task's compartment; the occupied correlation id itself stays observable, since a wait's key is its id. A
+stored wait of the task's own compartment still returns its state, as decision 8's repeat rule says.
+`request_effect` and a continuing `commit_step` refuse with `WrongTask` an `Intended` operation at the derived
+id whose `compartment` differs from the task's, before the replacement payload is stored, so a refused call
+puts no blob and commits nothing; an `Intended` operation of another task in the same compartment is still
+taken over. The variant doc of `WrongTask` names both causes beside the compartment cause of `dispatch`, and
+its `Display` text stays. This extends the `register_wait` and `request_effect` bullets of "The reference
+kernel's verb bodies" and that entry's gloss of `WrongTask`.
+
+**The premise of the two-walk witness.** The matching helper now judges an event's compartment beside its
+correlation id and binding, so the proof in "Indexed intake, wait registration and refused opens" that a
+confirmed later-page match was the first eligible event, and that a walk with no match witnesses absence,
+rests on the compartment too: while the wait is absent, no writer changes a pending event's correlation id,
+compartment or binding between two pages of a walk. No kernel verb does: intake puts each event as a new row,
+and `bind`, `commit_step`, `register_wait` and `settle_wait` change an event's task and status alone. A host
+write that moves pending events between compartments or correlation ids across the cursor voids both results;
+supporting such a writer needs a selection from one indexed snapshot or a guard that every such writer
+raises, which is a change of the record store port.
+
 **Observe mode.** The case of invariant 8 in the integrity binary also needs the staged finish of the tasks
 package, so `.config/nextest.toml` keeps its `integrity_i7_i8` term, and the second of the two units to land
 removes it, as "The integrity binary starts in observe mode" has it. The three cases of invariant 7 pass.

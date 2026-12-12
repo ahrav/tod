@@ -120,6 +120,12 @@ impl Kernel {
         {
             return Ok(None);
         }
+        if current
+            .as_ref()
+            .is_some_and(|(operation, _)| operation.compartment != task.compartment)
+        {
+            return Err(KernelError::WrongTask);
+        }
         if let Some((_, Expect::Version(version))) = &current
             && version.checked_add(1 + SEND_VERSIONS).is_none()
         {

@@ -1876,6 +1876,111 @@ fn a_repeated_registration_checks_its_lease_again_after_a_peer_raises_the_token(
     }
 }
 
+/// If the requested correlation ID names a wait outside the caller's compartment, both registration paths
+/// return `WrongTask` for every state of that wait and write nothing. For a wait owned by another task in the
+/// caller's compartment, `register_wait` returns the stored `WaitState`.
+#[test]
+fn a_registration_naming_a_wait_of_another_compartment_is_refused_whatever_its_state() {
+    let (rig, store) = Rig::over(NoScan::over);
+    let (observer, caller, scripted) = (rig.observer(), store.records(), &*rig.destination);
+    let lease = rig.leased_task("start");
+    let owner = rig.leased_task("owner").task;
+    let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let (home, foreign) = (CompartmentId::of(rig.scope), CompartmentId::of(elsewhere));
+    let deadline = Timestamp::from_millis(START + 50);
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let states = [
+        WaitState::Open,
+        WaitState::Completed,
+        WaitState::TimedOut,
+        WaitState::Cancelled,
+    ];
+    for state in states {
+        let correlation = rig.correlation();
+        let mut wait = Wait::new(
+            correlation,
+            owner,
+            trigger,
+            deadline,
+            rule,
+            elsewhere,
+            foreign,
+            rig.at(),
+        );
+        wait.state = state;
+        rig.put(Record::Wait(wait));
+        let request = || wait_on(correlation, START + 50);
+        let register = || rig.kernel.register_wait(&lease, request());
+        assert_refused(observer, caller, scripted, KernelError::WrongTask, register);
+        let park = Step::new(vec![], vec![request()], vec![], StepEnd::Park);
+        let step = || rig.kernel.commit_step(&lease, park);
+        assert_refused(observer, caller, scripted, KernelError::WrongTask, step);
+
+        let shared = rig.correlation();
+        let mut twin = Wait::new(
+            shared,
+            owner,
+            trigger,
+            deadline,
+            rule,
+            rig.scope,
+            home,
+            rig.at(),
+        );
+        twin.state = state;
+        rig.put(Record::Wait(twin));
+        let repeat = rig
+            .kernel
+            .register_wait(&lease, wait_on(shared, START + 50));
+        assert_eq!(repeat, Ok(state), "a home repeat answers {state:?}");
+    }
+    assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
+}
+
+/// If the caller's request derives the id of an `Intended` operation outside the caller's compartment,
+/// `request_effect` and a continuing `commit_step` return `WrongTask` before they store the new payload.
+#[test]
+fn a_replacement_of_an_intent_of_another_compartment_is_refused_before_its_payload_is_stored() {
+    let (rig, store) = Rig::over(NoScan::over);
+    let (observer, caller, scripted) = (rig.observer(), store.records(), &*rig.destination);
+    let lease = rig.leased_task("start");
+    let home = CompartmentId::of(rig.scope);
+    let elsewhere = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let foreign = CompartmentId::of(elsewhere);
+    let kind = EffectKind::new("forged").unwrap();
+    let id = OperationId::derive(home, lease.task, Serves::Goal, &kind, &tracker());
+    let stored = ContentHash::of(b"bytes of another compartment");
+    let planted = Operation::new(
+        id,
+        lease.task,
+        stored,
+        tracker(),
+        elsewhere,
+        foreign,
+        rig.at(),
+    );
+    rig.put(Record::Operation(planted));
+    let body = b"replacing bytes".to_vec();
+    let request = || EffectRequest::new(kind.clone(), tracker(), body.clone());
+    let blobs = rig.ports.ports().blob_store;
+    let hash = ContentHash::of(&body);
+    let effect = || rig.kernel.request_effect(&lease, request());
+    assert_refused(observer, caller, scripted, KernelError::WrongTask, effect);
+    assert_eq!(blobs.get(home, &hash), Ok(None), "no payload stored");
+    let step = Step::new(vec![], vec![], vec![request()], StepEnd::Continue);
+    let step = || rig.kernel.commit_step(&lease, step);
+    assert_refused(observer, caller, scripted, KernelError::WrongTask, step);
+    assert_eq!(blobs.get(home, &hash), Ok(None), "no payload stored");
+
+    let other = rig.leased_task("other").task;
+    let at_home = Operation::new(id, other, stored, tracker(), rig.scope, home, rig.at());
+    rig.put(Record::Operation(at_home));
+    assert_eq!(rig.kernel.request_effect(&lease, request()), Ok(id));
+    let taken = rig.operation(id);
+    assert_eq!((taken.task, taken.payload_hash), (lease.task, hash));
+    assert_eq!(blobs.get(home, &hash), Ok(Some(body.clone())));
+}
+
 #[test]
 fn a_finish_between_the_read_and_the_commit_refuses_a_new_wait_and_a_new_intent() {
     for intent in [false, true] {

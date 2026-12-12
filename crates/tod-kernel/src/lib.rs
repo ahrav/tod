@@ -73,7 +73,9 @@ pub enum KernelError {
     /// events handled with no wait and no intent to continue them.
     IllegalTransition,
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
-    /// a completion and its wait belong to different tasks.
+    /// a completion and its wait belong to different tasks. A registration names a stored wait in a different
+    /// compartment from the lease's task, or `dispatch`, `request_effect` or a step's intent names an operation
+    /// in a different compartment from the lease's task.
     WrongTask,
     /// A completion event lacks the wait's correlation id, or stands in another compartment than the wait's.
     NotCorrelated,
