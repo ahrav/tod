@@ -30,7 +30,6 @@ mod conformance {
         use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore, conformance};
         use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
-        /// `OneCompartment` exposes blobs across compartments to test the suite's isolation check.
         struct OneCompartment {
             inner: InMemoryBlobStore,
             compartment: CompartmentId,
@@ -70,7 +69,6 @@ mod conformance {
         use tod_core::ports::clock::{Clock, InMemoryClock, conformance};
         use tod_core::records::Timestamp;
 
-        /// `GoesBack` gives readings that fall one millisecond each to test the suite's monotonic check.
         struct GoesBack {
             inner: InMemoryClock,
             readings: AtomicU64,
@@ -99,7 +97,6 @@ mod conformance {
         use super::refuses;
         use tod_core::ports::entropy::{Entropy, InMemoryEntropy, conformance};
 
-        /// `Twice` gives each draw on two calls in a row to test the suite's distinct-draws check.
         struct Twice {
             inner: InMemoryEntropy,
             held: Mutex<Option<u128>>,
@@ -136,7 +133,6 @@ mod conformance {
         };
         use tod_core::records::Locator;
 
-        /// `ShortBundle` answers a held key with `short` to test the suite's whole-bundle check.
         struct ShortBundle {
             inner: InMemoryFailureBundles,
             short: FailureBundle,
@@ -148,7 +144,6 @@ mod conformance {
             }
         }
 
-        /// `whole` and `short` differ only in their artifact lists, so the case isolates a lost last artifact.
         #[test]
         fn suite_refuses_a_bundle_without_its_last_artifact() {
             let artifacts = ["artifacts/run-7/trace", "artifacts/run-7/log"]
@@ -174,7 +169,6 @@ mod conformance {
         use tod_core::ports::intake::{Arrival, Batch, InMemoryIntake, Intake, conformance};
         use tod_core::records::{Position, SourceId};
 
-        /// `KeepsNoAck` leaves acknowledged deliveries eligible for redelivery.
         struct KeepsNoAck(InMemoryIntake);
 
         impl Intake for KeepsNoAck {
@@ -508,8 +502,8 @@ mod conformance {
         /// queue.
         #[test]
         fn suite_refuses_a_task_given_twice() {
-            let tasks = [9, 3].map(|n| {
-                TaskId::mint(Timestamp::from_millis(n), 0).expect("a time inside the id range")
+            let tasks = [1, 2].map(|n| {
+                TaskId::mint(Timestamp::from_millis(5), n).expect("a time inside the id range")
             });
             let inner = InMemoryWorkQueue::default();
             for task in tasks {
