@@ -19,6 +19,7 @@ pub struct Ran {
     pub before_commit: usize,
     pub before_read: usize,
     pub after_read: usize,
+    pub before_get: usize,
     pub after_get: usize,
     pub read_faults: usize,
     pub repeated: usize,
@@ -30,12 +31,16 @@ pub struct Ran {
 type CommitRecord = Box<dyn FnMut(&Transaction) + Send>;
 
 /// A store over a worker's handle that runs a queued hook before each commit and each indexed read, last
-/// first, and after the first `get` of a named key, so a peer's write lands between a verb's reads and its
-/// commit. The case keeps the handle through `records`, to arm its kill and read its commit count.
+/// first, and before or after the first `get` of a named key, so a peer's write lands between a verb's reads
+/// and its commit. It logs the key of each `get` and the result of each commit attempt. The case keeps the
+/// handle through `records`, to arm its kill and read its commit count.
 pub struct Hooked {
     inner: InMemoryRecordStore,
     before_commit: Mutex<Vec<Hook>>,
+    before_get: Mutex<Vec<(Key, Hook)>>,
     after_get: Mutex<Vec<(Key, Hook)>>,
+    gets: Mutex<Vec<Key>>,
+    commits: Mutex<Vec<Result<(), CommitError>>>,
     before_read: Mutex<Vec<Hook>>,
     after_read: Mutex<Vec<Hook>>,
     read_faults: Mutex<Vec<PortErrorKind>>,
@@ -52,7 +57,10 @@ impl Hooked {
         Arc::new(Self {
             inner: records,
             before_commit: Mutex::new(vec![]),
+            before_get: Mutex::new(vec![]),
             after_get: Mutex::new(vec![]),
+            gets: Mutex::new(vec![]),
+            commits: Mutex::new(vec![]),
             before_read: Mutex::new(vec![]),
             after_read: Mutex::new(vec![]),
             read_faults: Mutex::new(vec![]),
@@ -91,8 +99,25 @@ impl Hooked {
         *locked(&self.repeating) = true;
     }
 
+    pub fn before_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
+        locked(&self.before_get).push((key, Box::new(hook)));
+    }
+
     pub fn after_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
         locked(&self.after_get).push((key, Box::new(hook)));
+    }
+
+    /// The number of reads of `key` through this handle.
+    pub fn reads(&self, key: &Key) -> usize {
+        locked(&self.gets)
+            .iter()
+            .filter(|read| *read == key)
+            .count()
+    }
+
+    /// The result of each commit attempt through this handle, applied or refused, in order.
+    pub fn commit_attempts(&self) -> Vec<Result<(), CommitError>> {
+        locked(&self.commits).clone()
     }
 
     /// From now on, each commit that applies hands its transaction to `record` after it applied.
@@ -147,19 +172,26 @@ impl Hooked {
     }
 }
 
+/// Takes the first hook queued for `key`.
+fn hook_for(hooks: &Mutex<Vec<(Key, Hook)>>, key: &Key) -> Option<Hook> {
+    let mut hooks = locked(hooks);
+    let at = hooks.iter().position(|(named, _)| named == key);
+    at.map(|at| hooks.remove(at).1)
+}
+
 impl RecordStore for Hooked {
     fn now(&self) -> Result<Timestamp, PortError> {
         self.inner.now()
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        locked(&self.gets).push(key.clone());
+        if let Some(hook) = hook_for(&self.before_get, key) {
+            hook();
+            locked(&self.ran).before_get += 1;
+        }
         let row = self.inner.get(key);
-        let hook = {
-            let mut hooks = locked(&self.after_get);
-            let at = hooks.iter().position(|(named, _)| named == key);
-            at.map(|at| hooks.remove(at).1)
-        };
-        if let Some(hook) = hook {
+        if let Some(hook) = hook_for(&self.after_get, key) {
             hook();
             locked(&self.ran).after_get += 1;
         }
@@ -234,7 +266,9 @@ impl RecordStore for Hooked {
             locked(&self.ran).before_commit += 1;
         }
         let kept = locked(&self.record).is_some().then(|| transaction.clone());
-        self.inner.commit(transaction)?;
+        let result = self.inner.commit(transaction);
+        locked(&self.commits).push(result.clone());
+        result?;
         if let (Some(kept), Some(record)) = (kept, locked(&self.record).as_mut()) {
             record(&kept);
             locked(&self.ran).recorded += 1;

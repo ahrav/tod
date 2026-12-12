@@ -39,6 +39,15 @@ const LATER_EVERY: usize = 5;
 const SLACK: u64 = 64;
 /// One scan of the event kind costs at least this many operations more on B than on A.
 const CONTROL: u64 = 640;
+/// The kinds a `Later` writes. A scan of each costs more than `SLACK` operations more on B than on A, so a read
+/// that walks one of them fails the cost bound.
+const LATER_KINDS: [RecordKind; 5] = [
+    RecordKind::Task,
+    RecordKind::Wait,
+    RecordKind::Operation,
+    RecordKind::Link,
+    RecordKind::Claim,
+];
 const AT: u64 = 1_700_000_000_000;
 
 struct Fixture {
@@ -194,6 +203,8 @@ struct Costed {
     misses: (Option<Versioned>, Option<Versioned>),
     later: Vec<Vec<Versioned>>,
     scan: u64,
+    /// The operations of one scan of each of `LATER_KINDS`, in its order.
+    walks: [u64; 5],
 }
 
 /// Records that hold the later entries under one task: a child of the task with a settled wait of the child, an
@@ -387,12 +398,21 @@ fn measure(dir: &Path, fixture: &Fixture, current: &Event, later: &Later, open: 
         .expect("the control scan answers");
     assert!(!scanned.is_empty(), "the control scan reads the events");
     let scan = operations.swap(0, Ordering::Relaxed);
+    let walks = LATER_KINDS.map(|kind| {
+        let walked = store.scan(kind).expect("a control scan answers");
+        assert!(
+            !walked.is_empty(),
+            "the control scan reads the {kind:?} kind"
+        );
+        operations.swap(0, Ordering::Relaxed)
+    });
     Costed {
         answers: (task, delivery, summary, events, waits),
         costs,
         misses: (missed, unheard),
         later,
         scan,
+        walks,
     }
 }
 
@@ -515,5 +535,11 @@ pub fn case() {
         long.scan,
         short.scan
     );
+    for (kind, (a, b)) in LATER_KINDS.iter().zip(short.walks.iter().zip(long.walks)) {
+        assert!(
+            b > a + SLACK,
+            "a walk of the {kind:?} kind grows past the slack with history: {b} against {a}"
+        );
+    }
     case.remove();
 }

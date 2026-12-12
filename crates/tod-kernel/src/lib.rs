@@ -25,6 +25,7 @@ use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Event, Key, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
 };
+use tod_core::trace::TraceError;
 
 mod gate;
 mod intake;
@@ -33,6 +34,7 @@ mod ledger;
 mod queue;
 mod router;
 mod tasks;
+mod trace;
 
 /// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
 /// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
@@ -70,7 +72,9 @@ pub enum KernelError {
     /// A timeout asked to settle a wait whose deadline the store's clock has yet to reach.
     NotDue,
     /// The record's state machine rejects the requested transition, a step or a new wait or intent names a task
-    /// that is not `Running`, or a finish would leave an operation unsent.
+    /// that is not `Running`, a finish would leave an operation unsent, a step marks handled a pending
+    /// completion whose correlation id has no wait stored or among the step's waits, or a `Continue` step marks
+    /// events handled with no wait and no intent to continue them.
     IllegalTransition,
     /// An event a step marks handled is not bound to the lease's task, an operation belongs to another task, or
     /// a completion and its wait belong to different tasks.
@@ -83,11 +87,15 @@ pub enum KernelError {
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
-    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, or a
-    /// lease expiry leaves no later store time.
+    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
+    /// expiry leaves no later store time, or an operation's store version leaves too few versions for
+    /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
+    /// its state-only answers and its publish check, which come first. A payload replacement of an `Intended`
+    /// operation that would leave fewer than three is refused the same way.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
+    Trace(TraceError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,8 +142,11 @@ impl fmt::Display for KernelError {
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
             Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
             Self::Contended => f.write_str("the records kept changing under the call"),
-            Self::OutOfRange => f.write_str("a clock or a token is out of range"),
+            Self::OutOfRange => {
+                f.write_str("a clock, a token or an operation's store version is out of range")
+            }
             Self::NotLeased => f.write_str("no claim granted the lease"),
+            Self::Trace(error) => write!(f, "the trace refused: {error}"),
         }
     }
 }

@@ -2,9 +2,10 @@
 //! standard output, a pipe the parent owns, and blocks by reading its standard input to the end, so it dies with
 //! its parent. Every wait of the parent has a fixed deadline.
 
+use std::cell::RefCell;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child as Process, Command, ExitStatus, Stdio};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tod_core::records::Timestamp;
-use tod_store_sqlite::HostClock;
+use tod_store_sqlite::{FILE_NAME, HostClock};
 
 use crate::scratch::Scratch;
 
@@ -26,8 +27,14 @@ const DIR: &str = "TOD_ACCEPTANCE_DIR";
 /// same line.
 const TOKEN: &str = "@tod ";
 pub const REFUSED: &str = "refused the case directory";
-/// The parent uses the same 20-second timeout for every seed.
-pub const DEADLINE: Duration = Duration::from_secs(20);
+/// `plain_store_files` reports this frame when its pre-open check refuses a store file.
+pub const REFUSED_BY_CHECK: &str = "refused the case directory at the pre-open check";
+/// The step child reports this frame when the engine's no-follow open of `store.db` meets a link.
+pub const REFUSED_BY_ENGINE: &str = "refused the case directory at the engine's no-follow open";
+/// The same 60 seconds for every seed: on a shared busy disk a child once reached no line within 20.
+pub const DEADLINE: Duration = Duration::from_secs(60);
+/// 120 seconds for a whole site wait: 60 was sized for one line, and the wait covers every line up to the site.
+pub const SITE_DEADLINE: Duration = Duration::from_secs(120);
 
 pub fn seed() -> u64 {
     match std::env::var("TOD_SEED") {
@@ -121,9 +128,12 @@ pub fn case_dir(case: &str, seed: u64) -> Scratch {
     )
 }
 
-/// The case directory the parent names on the child's command, resolved. A child refuses a path that does not commentlint: allow(JUDGE)
-/// resolve strictly beneath the resolved `CARGO_TARGET_TMPDIR`: it reports `REFUSED` and panics before it opens or commentlint: allow(JUDGE)
-/// creates any store, and each child calls this ahead of its first store. commentlint: allow(JUDGE)
+/// The child resolves the case directory named on its command line before it opens any store. If the resolved
+/// path equals or falls outside the resolved `CARGO_TARGET_TMPDIR`, the child reports `REFUSED` and panics.
+/// Inside the case directory, the step child refuses a pass entry other than a real directory with `REFUSED`.
+/// Both children check the store's files through `plain_store_files`, which reports `REFUSED_BY_CHECK`, and the
+/// step child reports `REFUSED_BY_ENGINE` when its no-follow open of `store.db` meets a link. The checks read a
+/// tree that no other writer changes while a child runs.
 pub fn child_dir() -> PathBuf {
     let named = PathBuf::from(std::env::var_os(DIR).expect("the parent names the case directory"));
     let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the scratch root");
@@ -134,6 +144,24 @@ pub fn child_dir() -> PathBuf {
             panic!(
                 "the case directory {named:?} resolves to {resolved:?}, not strictly beneath {root:?}"
             );
+        }
+    }
+}
+
+/// `plain_store_files` reads the metadata of `store.db`, the log `store.db-wal` and the index `store.db-shm` in
+/// `dir` without following links. It accepts a missing name or a regular file with one link. For any other
+/// entry it reports `REFUSED_BY_CHECK` and panics. The check holds for a tree that no other writer changes
+/// before the engine's open.
+pub fn plain_store_files(dir: &Path) {
+    for name in [FILE_NAME, "store.db-wal", "store.db-shm"] {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Ok(found) if found.is_file() && found.nlink() == 1 => {}
+            found => {
+                report(REFUSED_BY_CHECK);
+                panic!("{path:?} stands as {found:?}, not as a store file with one name");
+            }
         }
     }
 }
@@ -155,6 +183,8 @@ pub struct Child {
     process: Process,
     lines: Receiver<String>,
     reader: Option<JoinHandle<()>>,
+    /// The last line `line_by` returned; a timeout's message names it.
+    last: RefCell<Option<String>>,
 }
 
 impl Child {
@@ -184,15 +214,36 @@ impl Child {
             process,
             lines,
             reader: Some(reader),
+            last: RefCell::new(None),
         }
     }
 
     /// A timeout, or a child that ends first, fails the case and names `site`.
     pub fn line(&self, site: &str) -> String {
-        match self.lines.recv_timeout(DEADLINE) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => panic!("the child reached no line by {site} in time"),
-            Err(RecvTimeoutError::Disconnected) => panic!("the child ended before {site}"),
+        self.line_by(site, Instant::now() + DEADLINE, DEADLINE)
+    }
+
+    /// `line_by` waits for the next line for the time left until `end`, the end of the caller's `budget`. An expired
+    /// `end`, a timeout, or a disconnected `lines` channel with no buffered line panics with `site` and the last line
+    /// `line_by` returned, and a timeout's message names `budget`.
+    pub fn line_by(&self, site: &str, end: Instant, budget: Duration) -> String {
+        let left = end
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero());
+        let last = || self.last.borrow().clone();
+        match left.map(|left| self.lines.recv_timeout(left)) {
+            Some(Ok(line)) => {
+                self.last.replace(Some(line.clone()));
+                line
+            }
+            None | Some(Err(RecvTimeoutError::Timeout)) => panic!(
+                "the child reached no line by {site} within {budget:?}; the last line heard was {:?}",
+                last()
+            ),
+            Some(Err(RecvTimeoutError::Disconnected)) => panic!(
+                "the child ended before {site}; the last line heard was {:?}",
+                last()
+            ),
         }
     }
 
@@ -202,7 +253,11 @@ impl Child {
             if let Some(status) = self.process.try_wait().expect("poll the child") {
                 return status;
             }
-            assert!(Instant::now() < end, "the child ended in time at {site}");
+            assert!(
+                Instant::now() < end,
+                "the child ended within {DEADLINE:?} at {site}; the last line heard was {:?}",
+                self.last.borrow()
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -230,10 +285,10 @@ impl Child {
         self.drain(site);
     }
 
-    /// `refused` requires the refusal line of `child_dir` as the child's first line and a child that then ends commentlint: allow(JUDGE)
-    /// with the test harness's failure status, 101. commentlint: allow(JUDGE)
-    pub fn refused(mut self, site: &str) {
-        assert_eq!(self.line(site), REFUSED, "the child refuses at {site}");
+    /// `refused` requires the child to send `frame` as its first line and exit with the test harness's failure
+    /// status, 101.
+    pub fn refused(mut self, site: &str, frame: &str) {
+        assert_eq!(self.line(site), frame, "the child refuses at {site}");
         drop(self.process.stdin.take());
         let status = self.wait(site);
         assert_eq!(
@@ -244,20 +299,20 @@ impl Child {
         self.drain(site);
     }
 
-    /// Reads the pipe to its end within `DEADLINE`, then joins the reader that has ended.
+    /// `drain` waits up to `DEADLINE` for the pipe to close, then joins the reader. Each caller has read the
+    /// child's last frame: a site frame at a kill cut, a refusal frame, or the frame before a clean end. Any
+    /// further frame fails the case.
     fn drain(&mut self, site: &str) {
-        let end = Instant::now() + DEADLINE;
-        loop {
-            match self
-                .lines
-                .recv_timeout(end.saturating_duration_since(Instant::now()))
-            {
-                Ok(_) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("the child's pipe reached its end in time at {site}")
-                }
-            }
+        match self.lines.recv_timeout(DEADLINE) {
+            Ok(line) => panic!(
+                "the child sent {line:?} behind its last frame {:?} at {site}",
+                self.last.borrow()
+            ),
+            Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => panic!(
+                "the child's pipe reached its end within {DEADLINE:?} at {site}; the last line heard was {:?}",
+                self.last.borrow()
+            ),
         }
         if let Some(reader) = self.reader.take() {
             reader.join().expect("the pipe's reader ends");

@@ -195,12 +195,19 @@ impl SqliteStore {
     /// The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call and the
     /// life of the returned handle, and lets processes of this binary alone create or replace entries in
     /// `dir`: `open` checks the database and sidecar paths by name, and the engine resolves those names again
-    /// when opening the files.
+    /// when opening the files. For the span of the call the caller keeps the modes as they stand: the mode of the
+    /// store directory itself, of the main file and of each engine file present. A mode that changes inside the
+    /// call to one that `open` refuses can be missed by that call; the next `open` refuses such a mode where it is
+    /// still present when that `open` reads it, since a clean last close removes the log and the index and the
+    /// engine can reset the mode of an empty log or index.
     ///
     /// The caller gives a store whose files the engine can write, as for `from_connection`: `open` reads the
-    /// owner's write bit of each engine file and the main file's access. A store whose log or index is
-    /// read-only for a cause the owner bit does not show (an immutable attribute, a read-only mount) opens, since
-    /// the engine opens such a file read-only, and the engine refuses the handle's first write.
+    /// owner's write bit of the main file and of each engine file, and the main file's access. A store whose
+    /// log or index is read-only for a cause the owner bit does not show (an immutable attribute, a read-only
+    /// mount) opens, since the engine opens such a file read-only, and the engine refuses the handle's first
+    /// write.
+    ///
+    /// `open` refuses a main file without the owner's write bit for every process, a privileged one included.
     ///
     /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
     /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
@@ -233,7 +240,7 @@ impl SqliteStore {
             return Err(OpenError::NotRegularFile);
         };
         let mut mode = directory.permissions().mode() | file.permissions().mode();
-        let (mut journal, mut protected) = (false, false);
+        let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 mode |= found.permissions().mode();
