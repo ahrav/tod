@@ -524,6 +524,11 @@ mod tests {
                     .filter(attribute)
                     .all(|line| known(&line))
             );
+            assert_eq!(
+                attributes.lines().filter(|line| *line == proof).count(),
+                1,
+                "{harness}"
+            );
             let held: Vec<&str> = body.lines().map(str::trim).collect();
             for id in lane.rows {
                 let row = ledger
