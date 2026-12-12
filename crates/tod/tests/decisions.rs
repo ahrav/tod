@@ -355,7 +355,7 @@ const LINE_MAX: usize = 4096;
 
 /// `Long` holds the number of a line that exceeds `LINE_MAX`.
 #[derive(Debug)]
-struct Long(usize);
+struct Long(u64);
 
 impl std::fmt::Display for Long {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -368,7 +368,7 @@ impl std::error::Error for Long {}
 /// `bounded_line` replaces `line` with the next line, including its line end when present, and returns its byte
 /// length. A zero return indicates the end of the text. `line` holds at most `LINE_MAX` bytes. For a longer line,
 /// `bounded_line` returns an `io::Error` wrapping `Long(number)`.
-fn bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>, number: usize) -> io::Result<usize> {
+fn bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>, number: u64) -> io::Result<usize> {
     line.clear();
     loop {
         let buffer = match reader.fill_buf() {
@@ -391,7 +391,7 @@ fn bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>, number: usize) ->
 /// Each nonblank README bullet defines a valid `Area:` value. Matching preserves whitespace after the `- ` prefix.
 fn areas(mut reader: impl BufRead) -> io::Result<Vec<String>> {
     let (mut areas, mut line) = (Vec::new(), Vec::new());
-    let mut number = 1;
+    let mut number: u64 = 1;
     while bounded_line(&mut reader, &mut line, number)? > 0 {
         if let Some(area) = text(&line).and_then(|line| line.strip_prefix("- "))
             && !area.trim().is_empty()
@@ -452,7 +452,7 @@ fn entry_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<&'
 /// `tail_faults` retains one line at a time. `open` marks an empty or unterminated last line.
 fn tail_faults(mut reader: impl BufRead) -> io::Result<Vec<&'static str>> {
     let empty = |line: &[u8]| matches!(line, b"\n" | b"\r\n");
-    let (mut line, mut number, mut open) = (Vec::new(), 3, false);
+    let (mut line, mut number, mut open) = (Vec::new(), 3u64, false);
     bounded_line(&mut reader, &mut line, number)?;
     let mut faults = Vec::new();
     if !empty(&line) {
