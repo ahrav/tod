@@ -415,7 +415,7 @@ pub struct Action {
 }
 
 /// The stored-wait arm alone fills `offers`, the answer of `settle_wait` to each correlated arrival by its
-/// delivery key, and `quiet`, the delivery key of each event whose task it finished with no action.
+/// delivery key, `quiet`, the delivery key of each event whose task it finished with no action, and `clocks`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Arm {
     /// The arm records actions in execution order at nondecreasing store-clock times; `judge` reads them in
@@ -431,6 +431,9 @@ pub struct Arm {
     pub polls: u64,
     pub offers: Vec<(String, SettleOutcome)>,
     pub quiet: Vec<String>,
+    /// For each task a worker claims, in claim order: the store's time, and the readings of the clock of the
+    /// tick's host handle and of that worker's clock.
+    pub clocks: Vec<[u64; 3]>,
 }
 
 /// The stored-wait arm's host loop over one fixture. Two host handles, whose clocks run two hours ahead of the
@@ -542,6 +545,13 @@ impl Host {
     fn work(&mut self, task: TaskId, now: u64) {
         let (worker, kernel) = handle(&self.fixture);
         worker.clock().set(skewed(now, self.turn == 1));
+        let host = self.hosts[self.turn].0.ports().clock.now();
+        let clocks = [
+            Timestamp::from_millis(now),
+            host,
+            worker.ports().clock.now(),
+        ];
+        self.arm.clocks.push(clocks.map(Timestamp::as_millis));
         let lease = kernel.claim(task).expect("a listed task is claimable");
         let context = kernel.wake_context(task).expect("the wake context reads");
         let pending = context.pending_events.first();
@@ -890,9 +900,15 @@ mod tests {
         assert!(!on_grid(at(2, CLOSE) + 1, OPEN, CLOSE));
     }
 
+    /// Seeds past 63 whose weeks each break one rule under a planted defect. With day 0's first lure drawn like
+    /// the others, 1,356 holds no uncorrelated lure. With a cancelled-id lure drawn from its cancel's step on,
+    /// 69 holds one at that step. With a cancel free to end the last due commitment of a kind, 36,619 leaves
+    /// a kind with none.
+    const REGRESSION_SEEDS: [u64; 3] = [1_356, 69, 36_619];
+
     #[test]
     fn each_week_of_seeds_0_to_63_keeps_the_recipe() {
-        for seed in 0..64 {
+        for seed in (0..64).chain(REGRESSION_SEEDS) {
             let week = week(seed);
             let replaced: Vec<usize> = week.reschedules.iter().map(|&(_, new)| new).collect();
             let first = |id: usize| !replaced.contains(&id);
@@ -1113,6 +1129,48 @@ mod tests {
                 "seed {seed}: each kind of lure"
             );
         }
+    }
+
+    #[test]
+    fn a_cancel_leaves_each_kind_a_due_commitment_and_a_reschedule_takes_no_cross_day() {
+        let cross_day = |due: u64| commitment(Kind::CrossDay, 0, due, None);
+        let mut week = Week {
+            steps: vec![at(0, OPEN), at(0, 8 * 60), at(1, OPEN)],
+            commitments: vec![
+                cross_day(at(1, 600)),
+                commitment(Kind::Time, 0, at(0, 9 * 60), None),
+                commitment(Kind::Time, 0, at(0, 10 * 60), None),
+            ],
+            ..Week::default()
+        };
+        assert!(
+            !week.cancellable(0, false),
+            "a cancel leaves the one due cross_day commitment"
+        );
+        assert!(
+            week.cancellable(1, false) && week.cancellable(1, true),
+            "one of two due time commitments takes a cancel or a reschedule"
+        );
+        week.commitments.push(cross_day(at(1, 700)));
+        assert!(
+            week.cancellable(0, false),
+            "one of two due cross_day commitments takes a cancel"
+        );
+        assert!(
+            !week.cancellable(0, true),
+            "a reschedule takes no cross_day commitment"
+        );
+        week.commitments[3].cancelled = Some(at(0, 8 * 60));
+        assert!(
+            !week.cancellable(0, false) && !week.cancellable(3, false),
+            "a cancelled commitment is no due one, and takes no second cancel"
+        );
+        week.commitments
+            .push(commitment(Kind::Time, 0, at(0, OPEN + GRID), None));
+        assert!(
+            !week.cancellable(4, false),
+            "a cancel needs a step between the announcement and the due instant"
+        );
     }
 
     #[test]
@@ -1362,6 +1420,63 @@ mod tests {
         assert_eq!((counts.misses, counts.false_alarms), (1, 0));
     }
 
+    #[test]
+    fn a_baseline_queries_the_ledger_alone_while_only_a_narrative_entry_is_pending() {
+        let week = Week {
+            steps: vec![at(0, OPEN), at(0, OPEN + 30)],
+            commitments: vec![commitment(Kind::Narrative, 2, at(0, OPEN + 30), None)],
+            ..Week::default()
+        };
+        let ledger = baseline(&week, false);
+        assert_eq!(
+            (ledger.wakes, ledger.queries),
+            (2, 2),
+            "no clock query and no channel query for a narrative entry"
+        );
+        let acted = Action {
+            commitment: 0,
+            at: at(0, OPEN + 30),
+        };
+        assert_eq!(ledger.actions, [acted]);
+    }
+
+    #[test]
+    fn a_baseline_acts_at_22_00_itself_and_drops_an_entry_at_the_step_that_cancels_it() {
+        let cancel = at(0, 8 * 60);
+        let week = Week {
+            steps: vec![at(0, OPEN), cancel],
+            commitments: vec![
+                commitment(Kind::Time, 0, at(0, CLOSE - GRID), None),
+                commitment(Kind::Channel, 2, at(0, 9 * 60), Some(cancel)),
+            ],
+            ..Week::default()
+        };
+        let ledger = baseline(&week, false);
+        assert!(ledger.actions.is_empty(), "no step at or after 21:55");
+        assert_eq!(
+            (ledger.wakes, ledger.queries),
+            (2, 3 + 2),
+            "the ledger, the clock and channel 2 at 07:00; the ledger and the clock at the cancel's step"
+        );
+        let heartbeat = baseline(&week, true);
+        let acted = Action {
+            commitment: 0,
+            at: at(0, CLOSE),
+        };
+        assert_eq!(
+            heartbeat.actions,
+            [acted],
+            "the beat at 22:00 acts on the entry due at 21:55"
+        );
+        let beats = 30 * DAYS;
+        assert_eq!(heartbeat.wakes, 1 + beats, "08:00 is a step and a beat");
+        // 07:00 and 07:30 query the ledger, the clock and channel 2; the 29 beats from 08:00 to 22:00 of
+        // day 0 query the ledger and the clock; each later beat queries the ledger alone.
+        assert_eq!(heartbeat.queries, 3 + 3 + 29 * 2 + (beats - 30));
+        let counts = judge(&week, &heartbeat);
+        assert_eq!((counts.late, counts.misses, counts.false_alarms), (1, 0, 0));
+    }
+
     fn stored(week: &Week, withheld: &[&str]) -> Arm {
         let mut events = arrivals(week);
         events.retain(|(_, arrival)| !withheld.contains(&arrival.key().as_str()));
@@ -1390,6 +1505,30 @@ mod tests {
         assert_eq!(arm.actions, [acted]);
         assert_eq!(arm.quiet, ["s0"]);
         assert_eq!(arm.queries, 0);
+    }
+
+    #[test]
+    fn two_waits_due_at_one_instant_both_act_at_it() {
+        let due = at(0, 7 * 60 + 10);
+        let mut second = commitment(Kind::CrossDay, 0, due, None);
+        let minted = CorrelationId::mint(Timestamp::from_millis(0), 1);
+        second.correlation = minted.expect("time 0 lies inside the id range");
+        let week = Week {
+            steps: vec![at(0, OPEN)],
+            commitments: vec![commitment(Kind::Time, 0, due, None), second],
+            ..Week::default()
+        };
+        let arm = stored(&week, &[]);
+        let mut acted: Vec<(usize, u64)> =
+            arm.actions.iter().map(|a| (a.commitment, a.at)).collect();
+        acted.sort_unstable();
+        assert_eq!(acted, [(0, due), (1, due)]);
+        assert_eq!(arm.wakes, 2);
+        assert_eq!(
+            arm.polls,
+            7 * 901 + 3 + 1,
+            "s0, a0 and a1, and one poll after both due waits settle"
+        );
     }
 
     #[test]

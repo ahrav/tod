@@ -14,6 +14,9 @@ mod bench {
         /// A delay of exactly `ON_TIME_BOUND_MS` counts as on time.
         const ON_TIME_BOUND_MS: u64 = 60_000;
 
+        /// Each clock of the stored-wait arm runs two hours ahead of the store's or two hours behind it.
+        const CLOCK_SKEW_MS: u64 = 2 * 60 * 60_000;
+
         /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset. Every case reads it first, so a set
         /// value that does not parse fails every case.
         fn tod_seed() -> u64 {
@@ -174,6 +177,30 @@ mod bench {
                 arm.actions.len(),
                 week.live().count(),
                 "an action for each live commitment alone"
+            );
+            let mut host_sides = [false; 2];
+            for &[store, host, worker] in &arm.clocks {
+                let ahead = host > store;
+                let (fast, slow) = if ahead {
+                    (host, worker)
+                } else {
+                    (worker, host)
+                };
+                assert!(
+                    fast == store + CLOCK_SKEW_MS && slow + CLOCK_SKEW_MS == store,
+                    "at store time {store} the host handle reads {host} and its worker {worker}, TOD_SEED={}",
+                    run.seed()
+                );
+                host_sides[usize::from(ahead)] = true;
+            }
+            assert_eq!(
+                host_sides, [true; 2],
+                "host handles ahead of the store's clock and behind it both list work, each for a worker on the other side"
+            );
+            assert_eq!(
+                arm.clocks.len(),
+                week.commitments.len() + arm.actions.len() + arm.quiet.len(),
+                "a clock reading for each park, each action and each quiet finish"
             );
         }
 
@@ -343,6 +370,12 @@ mod controls {
         let run = pm_week::run(3);
         assert_eq!(run, pm_week::run(3));
         assert_ne!(run.week(), pm_week::run(4).week());
+        let weeks: Vec<pm_week::Week> = (0..64).map(|bit| pm_week::week(1 << bit)).collect();
+        let base = pm_week::week(0);
+        for (bit, week) in weeks.iter().enumerate() {
+            let fresh = *week != base && weeks[..bit].iter().all(|earlier| earlier != week);
+            assert!(fresh, "bit {bit} of the seed reaches the week");
+        }
     }
 
     #[test]
