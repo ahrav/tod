@@ -213,9 +213,7 @@ pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
 }
 
 impl Record {
-    /// `Ok` where [`encode`] writes a body for this record, and the error it gives otherwise. The check counts
-    /// the body's bytes and keeps none of them.
-    pub fn validate_body(&self) -> Result<(), FormError> {
+    pub(crate) fn validate_body(&self) -> Result<(), FormError> {
         serialize_body(self, BoundedSize::default()).map(|_| ())
     }
 }

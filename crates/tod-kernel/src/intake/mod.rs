@@ -4,7 +4,7 @@ use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
     DeliveryId, DeliveryKey, Event, EventId, IntakeFailure, Key, Position, SourceCursor, SourceId,
-    TaskId, Timestamp,
+    TaskId, Timestamp, encode,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
 
@@ -210,7 +210,7 @@ fn bindable(event: &Event) -> Result<(), KernelError> {
     // Every task id encodes in 16 bytes, so this one stands for the task any binder sets.
     let any = TaskId::mint(Timestamp::from_millis(0), 0).ok_or(KernelError::OutOfRange)?;
     bound.task = Some(any);
-    Record::Event(bound)
-        .validate_body()
+    encode(&Record::Event(bound))
+        .map(drop)
         .map_err(|_| KernelError::TooLarge)
 }
