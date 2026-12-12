@@ -64,9 +64,13 @@ module list gives the pump and the probe.
     token and holder are the claimant's. `finish` then sets the value aside and writes nothing
     (`a_claim_commits_over_a_nested_dispatch_that_blocked_its_task`).
 
-  A guarantee at admission, that no lease is granted on a `Waiting` or a blocked task, needs the claim's commit
-  to check the versions of the operations and waits that the selection read. That is a change of the kernel's
-  claim and no part of this unit.
+  A guarantee at admission, that no lease is granted on a `Waiting` or a blocked task, has two halves. For a
+  blocked task, whose rows a dispatch or a settlement closed with the task record unchanged, the claim's commit
+  would check the versions of the operations and waits that the selection read. For a `Waiting` task, which a
+  park reaches by writing the task itself, also over a wait registered ahead of the park, the claim would refuse
+  the `Waiting` state it reads on each plan, or check the task version that the selection read. Both halves are
+  changes of the kernel's claim and no part of this unit; the kernel's takeover of a parked task stands as it
+  is.
 - **Finishes.** No task is finished over open work: `finish` commits the finishing step only while every row is
   closed and the task is `Running`, so a task is finished once. The lease value is dropped when the finish
   answers `Ok`; a finish that applied and answered `Unavailable` keeps it until the next `finish`, which reads
