@@ -76,8 +76,10 @@ pub trait Runner: Send + Sync {
     fn answer(&self, run: CorrelationId, seq: u64, reply: RunReply) -> Result<(), PortError>;
 
     /// `stop` ends a live run as `Stopped` and drops its unanswered request. After any `stop` result, a
-    /// successful poll returns `Idle` or `Ended`; after `stop` returns `Ok`, a successful poll returns `Ended` with
-    /// the run's first cause. On an ended run `stop` returns `Ok`, and the first cause stays.
+    /// successful poll of a run that was accepted when `stop` was called returns `Idle` or `Ended`.
+    /// After `stop` returns `Ok`, a successful poll of that run returns `Ended` with the run's first cause.
+    /// On an ended run `stop` returns `Ok`, and the first cause stays.
+    /// For an id with no accepted work, `stop` returns an error of kind `Refused` and the id stays free.
     fn stop(&self, run: CorrelationId) -> Result<(), PortError>;
 }
 
@@ -89,6 +91,7 @@ pub trait ScriptedPeer: Send {
 
 /// `Ask` hands the runner the peer's next request. `Exit` ends the run as `RunEnd::Exited`. `Hang` keeps the run
 /// live with nothing asked until `stop` ends it.
+/// The runner drops a move that returns after `stop` ended the run, and the cause stays `Stopped`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerMove {
     Ask(RunRequest),
@@ -122,6 +125,7 @@ pub enum FailedCall {
 /// One entry of `InMemoryRunner::log`. `Asked(n)` stands at request n's first hand-over. The runner logs
 /// `Answered(n, reply)` when it accepts the reply, just before the peer's move receives it. `Stopped` stands
 /// once for each `stop` call, and `Ended` stands once, when the first cause is set.
+/// Each `stop` call under an accepted id logs one `Stopped`; a refused `stop` returns ahead of the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum RunEvent {
@@ -139,6 +143,7 @@ type MakePeer = dyn Fn(TaskId) -> Box<dyn ScriptedPeer> + Send + Sync;
 /// peer run with the lock released. While a move runs and the run lives, a poll of that run returns `Idle`; a
 /// `stop` during the move ends the run at once, and the runner drops the move's result. A factory or a peer
 /// that panics leaves its run polling `Idle` until `stop` ends it.
+/// If a peer stops its run before panicking, `poll` returns `Ok(RunPoll::Ended(RunEnd::Stopped))`.
 #[derive(Default)]
 pub struct InMemoryRunner {
     state: Mutex<State>,

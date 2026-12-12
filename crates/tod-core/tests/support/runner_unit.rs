@@ -338,6 +338,50 @@ fn stop_during_a_move(draw: u128, after_stop: PeerMove) {
     );
 }
 
+struct StopsThenPanics {
+    runner: Weak<InMemoryRunner>,
+    run: CorrelationId,
+}
+
+impl ScriptedPeer for StopsThenPanics {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        if reply.is_none() {
+            return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
+        }
+        let runner = self.runner.upgrade().expect("the test holds the runner");
+        assert_eq!(runner.stop(self.run), Ok(()), "stop during a move is Ok");
+        panic!("the peer panics after its stop");
+    }
+}
+
+#[test]
+fn a_peer_that_stops_its_run_and_panics_leaves_it_stopped() {
+    let run = id(9, 0x50);
+    let runner = Arc::new(InMemoryRunner::default());
+    let weak = Arc::downgrade(&runner);
+    runner.on_submit(Box::new(move |_| {
+        Box::new(StopsThenPanics {
+            runner: Weak::clone(&weak),
+            run,
+        })
+    }));
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New), "a fresh id");
+    let first = RunPoll::Asked {
+        seq: 1,
+        request: RunRequest::ModelCall(Vec::new()),
+    };
+    assert_eq!(runner.poll(run), Ok(first), "the peer asks request 1");
+    catch_unwind(AssertUnwindSafe(|| {
+        runner.answer(run, 1, RunReply::Stepped)
+    }))
+    .expect_err("the peer's panic leaves the answer");
+    assert_eq!(
+        runner.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Stopped)),
+        "the stop before the panic holds"
+    );
+}
+
 /// Hangs from its start and holds a probe of its drop.
 struct Probed {
     _probe: DropProbe,
