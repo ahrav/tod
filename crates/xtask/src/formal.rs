@@ -399,7 +399,7 @@ mod tests {
         ] {
             assert_eq!(
                 select(&words(args)).map(|l| l.len()),
-                Err(USAGE.to_string()),
+                Err("usage: cargo xtask formal [--row <ledger row id>]".to_string()),
                 "{args:?}"
             );
             assert_eq!(main(&words(args)), 2, "{args:?}");
@@ -612,5 +612,66 @@ mod tests {
         let (verdict, run) = run_lane(lane, root, &[("kani", "0.68.0")]);
         assert_eq!(verdict, unrun("no pin for cbmc"));
         assert!(run.is_none());
+    }
+
+    /// The stand-in's log exposes an early `cargo` probe even when the verdict stays the same. The child
+    /// process isolates the stand-in's `PATH` from other tests.
+    #[cfg(unix)]
+    #[test]
+    fn rules_1_and_2_start_no_cargo_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("formal-rules-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (stand_in, calls) = (dir.join("cargo"), dir.join("calls"));
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STAND_CALLS\"\n";
+        std::fs::write(&stand_in, script).unwrap();
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let control = Command::new("cargo")
+            .args(kani::PROBE)
+            .env("PATH", &dir)
+            .env("STAND_CALLS", &calls)
+            .status();
+        assert!(control.unwrap().success(), "the stand-in starts as cargo");
+        let logged = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(logged, "kani --version\n", "the stand-in logs its call");
+        std::fs::remove_file(&calls).unwrap();
+        let name = "formal::tests::rule_1_comes_before_rule_2_and_both_before_any_probe";
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads", "1"])
+            .env("PATH", &dir)
+            .env("STAND_CALLS", &calls)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{shown}");
+        assert!(shown.contains("test result: ok. 1 passed;"), "{shown}");
+        let log = std::fs::read_to_string(&calls);
+        let unwritten = log.as_ref().err().map(std::io::Error::kind);
+        assert_eq!(unwritten, Some(std::io::ErrorKind::NotFound), "{log:?}");
+        std::fs::remove_file(&stand_in).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_version_line_of_a_tool_decides_where_two_disagree() {
+        let kani = "Kani Rust Verifier 0.68.0 (cargo plugin)";
+        let off_kani = "Kani Rust Verifier 0.69.0 (cargo plugin)";
+        assert_eq!(
+            cause(Some(&format!("{kani}\nCBMC 6.11.0\nCBMC 6.12.0\n"))),
+            None
+        );
+        assert_eq!(
+            cause(Some(&format!("{kani}\nCBMC 6.12.0\nCBMC 6.11.0\n"))),
+            Some("cbmc CBMC 6.12.0, pinned 6.11.0".to_string())
+        );
+        assert_eq!(
+            cause(Some(&format!("{kani}\n{off_kani}\nCBMC 6.11.0\n"))),
+            None
+        );
+        assert_eq!(
+            cause(Some(&format!("{off_kani}\n{kani}\nCBMC 6.11.0\n"))),
+            Some(format!("kani {off_kani}, pinned 0.68.0"))
+        );
     }
 }
