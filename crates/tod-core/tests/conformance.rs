@@ -275,16 +275,16 @@ mod conformance {
                 assert_eq!(
                     sends,
                     [first, first, second],
-                    "sends holds the suite's first id twice and its second once, in call order"
+                    "sends at {to:?} holds the suite's first id twice and its second once, in call order"
                 );
-                assert_ne!(first, second, "the suite sends two operation ids");
+                assert_ne!(first, second, "the suite sends two operation ids to {to:?}");
                 assert_eq!(
                     held(&destination, to),
                     [
                         (first, payloads[0].to_vec(), receipt(early)),
                         (second, payloads[0].to_vec(), receipt(late)),
                     ],
-                    "writes holds one write for each id the suite sent, with the first payload and a receipt counted across destinations"
+                    "writes at {to:?} holds one write for each id the suite sent, with the first payload and a receipt counted across destinations"
                 );
             }
 
@@ -1809,6 +1809,8 @@ mod conformance {
             let correlation = CorrelationId::mint(at, 1).expect(mint);
             conformance(&router, &unbound, task, correlation);
 
+            // The router must return `New` for `other` after routing `unbound` and again after routing `other`'s
+            // bound copy.
             let other_scope = ScopeId::mint(at, 2).expect(mint);
             let mut other = Event::new(
                 EventId::mint(at, 2).expect(mint),
@@ -1825,6 +1827,7 @@ mod conformance {
             other.subjects.push(SubjectId::mint(at, 2).expect(mint));
             let other_task = TaskId::mint(at, 2).expect(mint);
             let other_correlation = CorrelationId::mint(at, 2).expect(mint);
+            conformance(&router, &other, other_task, other_correlation);
             conformance(&router, &other, other_task, other_correlation);
         }
     }
