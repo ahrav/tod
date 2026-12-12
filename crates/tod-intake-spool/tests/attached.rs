@@ -167,8 +167,8 @@ fn a_first_open_beside_another_process_reader_answers_within_its_bound() {
         "the first open answers the engine's busy code while the reader holds the file"
     );
     assert!(
-        took < Duration::from_secs(10),
-        "the answer comes within its bound: {took:?}"
+        took >= Duration::from_secs(5) && took < Duration::from_secs(10),
+        "the answer comes once the five-second busy timeout has passed and within its bound: {took:?}"
     );
     assert_eq!(
         snapshot(&dir),
