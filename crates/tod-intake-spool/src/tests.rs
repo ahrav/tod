@@ -4367,8 +4367,15 @@ fn openers_of_a_refused_file_leave_its_file_and_log_bytes() {
     drop((editor, created));
     let path = dir.join(FILE_NAME);
     std::fs::remove_file(super::sidecar(&path, "-shm")).expect("remove the index");
-    let files = || ["", "-wal"].map(|suffix| std::fs::read(super::sidecar(&path, suffix)).ok());
-    let before = files();
+    let files = |moment: &str| {
+        let main =
+            std::fs::read(&path).unwrap_or_else(|error| panic!("read spool.db {moment}: {error}"));
+        [
+            Some(main),
+            std::fs::read(super::sidecar(&path, "-wal")).ok(),
+        ]
+    };
+    let before = files("before the openers");
     assert!(
         before[1].as_ref().is_some_and(|log| log.len() > 32),
         "the log holds frames"
@@ -4394,7 +4401,7 @@ fn openers_of_a_refused_file_leave_its_file_and_log_bytes() {
         .map(|opener| opener.join().expect("an opener ends"))
         .sum();
     assert_eq!(
-        files(),
+        files("after the openers"),
         before,
         "no opener changes the file or its log ({answers} answers)"
     );
