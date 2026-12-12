@@ -83,10 +83,12 @@ pub fn report(line: &str) {
     out.flush().expect("flush the parent's pipe");
 }
 
-/// `block` waits until the parent closes the child's standard input, then ends the process with status 0.
 pub fn block() -> ! {
     let mut rest = Vec::new();
-    let _ = std::io::stdin().lock().read_to_end(&mut rest);
+    std::io::stdin()
+        .lock()
+        .read_to_end(&mut rest)
+        .expect("read standard input to its end");
     std::process::exit(0)
 }
 
@@ -129,9 +131,10 @@ impl Child {
             .expect("start a child");
         let out = process.stdout.take().expect("the child's pipe");
         let (send, lines) = mpsc::channel();
+        // A failed or non-UTF-8 line panics the reader, and `join` reports it.
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(out).lines() {
-                let Ok(line) = line else { break };
+                let line = line.expect("read a line of the child's pipe");
                 if let Some(rest) = line.strip_prefix(TOKEN) {
                     let _ = send.send(rest.to_owned());
                 }
