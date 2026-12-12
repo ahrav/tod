@@ -3428,6 +3428,27 @@ and the link checks stay bound to the name, under the one-user rule of "One host
 restore as one unit". A private `enter`, which takes the function that opens the kept connection, lets a unit
 test move another spool over the file between the two reads.
 
+### What the spool defends
+
+This states once what the entries above add up to. At admission `open` refuses a directory or `spool.db` that
+is missing, no directory or no regular file, or carries a group or other mode bit; a file of zero or one byte;
+a rollback journal; an application id or a layout number other than the spool's; a base that is no positive
+multiple of 2^20; a main file past 0xFFFF_FFFE pages or a log past `u32::MAX` frames; any engine error of the
+check's read, such as a page the engine finds corrupt; a kept connection whose base differs from the checked
+one; and a `synchronous` setting that does not read back as FULL. In every call (`last`, `acked`, `read`,
+`ack`, `append`) it answers as damage, with `Unavailable`, the handle closed and nothing written: a source row
+outside `B <= acked <= last` and `B < last <= min(B + 2^20, 2^63 - 1)` or with a counter that is no integer;
+a delivery of the source at or below `acked` or past `last`, or of a source with no row; and in `read`, a
+missing position inside the window, a stored text or id that the core's constructors refuse, and a row past
+the size bounds. It detects no change that leaves no contradiction in the file: a counter moved with no
+delivery beside it, a lost row whose deliveries were all pruned, or payload bytes changed within their
+bounds. A writer that is no spool handle keeps these duties: it closes before the first handle opens and
+stays off the file while a handle lives, since `open` takes an engine connection beside live handles for
+theirs; it writes no row outside the rules above and changes no counter, delivery, id, layout number, base or
+schema object, triggers and foreign keys included; it keeps the directory and its entries in place,
+owner-only, unaliased by links or mounts, and free of other advisory locks; it replaces, truncates or
+removes no file, log or index by name; and it restores the spool only with the other two stores, as one unit.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens
