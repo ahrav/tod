@@ -413,6 +413,11 @@ mod acceptance {
         const ONCE: &str = "acceptance::p3::completion_leaves_pending_only_beside_its_settled_wait";
         const MARK: &str = "acceptance::p3::handled_mark_names_its_continuation";
 
+        /// `Taken` pairs each stored event's ID with the correlation ID of its arrival at the hook's intake.
+        type Taken = Arc<Mutex<Vec<(EventId, CorrelationId)>>>;
+
+        type Woken = Arc<Mutex<Vec<(CorrelationId, TaskState)>>>;
+
         /// A task that serves a finding holds an open wait, an `Intended` operation and an owner link with no
         /// result. Its finish carries one handled event and names the wait check, then `Evidence`, then
         /// `ProtectedCheck` as each is cured, and then commits.
@@ -718,6 +723,16 @@ mod acceptance {
             assert_eq!(fx.rig.wait(answered).state, WaitState::Completed);
             assert_eq!(fx.rig.event_status(completion), EventStatus::Handled);
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+            let fx = Fx::new(n);
+            let lease = fx.task(Serves::Goal);
+            let answered = fx.rig.correlation();
+            let completion = fx.event("answer", None, Some(answered));
+            let waits = vec![wait_on(answered, DEADLINE)];
+            let alone = Step::new(vec![], waits, vec![], StepEnd::Finish);
+            assert_eq!(fx.kernel().commit_step(&lease, alone), Ok(()));
+            assert_eq!(fx.rig.wait(answered).state, WaitState::Completed);
+            assert_eq!(fx.rig.event_status(completion), EventStatus::Handled);
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
         }
 
         /// A task that serves a finding in a scope whose parent is absent fails `ProtectedCheck`; once the
@@ -875,18 +890,26 @@ mod acceptance {
             assert_eq!(fx.rig.operation(operation).task, holder.task);
         }
 
-        /// For an owner `judges` link, the finish reads `ResultOf(finding)` once; for an owner `cites` link it
-        /// reads `ResultOf(finding)` zero times. In both cases, the commit checks the version of
-        /// `Key::Scope(fx.rig.scope)`.
         fn results_unread(n: u64) {
-            for kind in ["judges", "cites"] {
+            let rows = [
+                (Origin::Owner, "judges", 1),
+                (Origin::Owner, "cites", 0),
+                (Origin::Agent, "judges", 0),
+            ];
+            for (origin, kind, reads) in rows {
                 let fx = Fx::new(n);
                 let finding = fx.subject("finding");
                 let lease = fx.task(Serves::Finding(finding));
                 let verifier = fx.verifier();
                 let copy = fx.bytes("the protected copy");
                 let evidence = vec![EvidenceRef::Blob(ContentHash::of(&copy))];
-                fx.link_of(finding, Origin::Owner, kind, evidence, fx.home());
+                fx.link_of(finding, origin, kind, evidence, fx.home());
+                let owned = fx.holding(IndexEntry::OwnerLinkTo(finding)).len();
+                assert_eq!(
+                    owned,
+                    usize::from(origin == Origin::Owner),
+                    "{origin:?} {kind}"
+                );
                 fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
                 let (kernel, probe, hooked) = fx.probed(false);
                 let scope = (
@@ -903,12 +926,12 @@ mod acceptance {
                     *seen.lock().unwrap() |= transaction.guards().iter().any(guard);
                 });
                 let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
-                assert_eq!(committed, Ok(()), "{kind}");
+                assert_eq!(committed, Ok(()), "{origin:?} {kind}");
                 let results = probe.reads_of(&IndexEntry::ResultOf(finding));
-                assert_eq!(results, usize::from(kind == "judges"), "{kind}");
+                assert_eq!(results, reads, "{origin:?} {kind}");
                 assert!(
                     *checked.lock().unwrap(),
-                    "{kind}: the commit checks the scope"
+                    "{origin:?} {kind}: the commit checks the scope"
                 );
             }
         }
@@ -1230,7 +1253,7 @@ mod acceptance {
             let wait = fx.observer().get(&Key::Wait(correlation));
             assert_eq!(wait, Ok(None), "the refused step stores no wait");
             assert_eq!(kernel.commit_step(&lease, step), Ok(()));
-            completed_by(&fx, completion, lease.task);
+            completed_by(&fx, completion, correlation, lease.task);
             assert_eq!(fx.rig.event_status(first), EventStatus::Handled);
         }
 
@@ -1251,7 +1274,7 @@ mod acceptance {
             assert_eq!(hooked.records().commits(), commits + 1, "one commit");
             let reads = probe.log().correlation_reads;
             assert_eq!(reads, 1, "a wait stored `Completed` takes no further look");
-            completed_by(&fx, earlier, lease.task);
+            completed_by(&fx, earlier, correlation, lease.task);
             let left = fx.rig.event(later);
             assert_eq!((left.status, left.task), (EventStatus::Pending, None));
         }
@@ -1479,14 +1502,16 @@ mod acceptance {
         }
 
         /// During the next `before_commit` hook on `hooked`, a second worker takes in one completion of each of
-        /// `correlations`; `taken` gains the id of each event the hook stores.
+        /// `correlations`; `taken` records each stored event's ID paired with the correlation ID of the arrival
+        /// that the event's delivery key names.
         fn completions_in_between(
             fx: &Fx,
             hooked: &Hooked,
             correlations: &[CorrelationId],
             key: &str,
-            taken: &Arc<Mutex<Vec<EventId>>>,
+            taken: &Taken,
         ) {
+            let mut arrivals = Vec::new();
             for (index, &correlation) in correlations.iter().enumerate() {
                 let before = fx.holding(IndexEntry::PendingCorrelation(correlation));
                 assert_eq!(
@@ -1495,34 +1520,47 @@ mod acceptance {
                     "no pending event of the id stands before the call"
                 );
                 let label = format!("{key}-{index}-{}", fx.n);
+                arrivals.push((DeliveryKey::new(&label).unwrap(), correlation));
                 let completion = arrival(&label).with_correlation_id(correlation);
                 fx.rig.ports.intake().push(&fx.rig.source, completion);
             }
             let (taker, _) = fx.worker();
-            let (source, count) = (fx.rig.source.clone(), correlations.len());
+            let (source, observer) = (fx.rig.source.clone(), fx.rig.worker_store());
             let taken = taken.clone();
             hooked.before_commit(move || {
                 let outcome = taker.intake(&source, 8).unwrap();
                 assert_eq!(
                     outcome.stored.len(),
-                    count,
+                    arrivals.len(),
                     "the hook takes each completion in"
                 );
-                taken.lock().unwrap().extend(outcome.stored);
+                for id in outcome.stored {
+                    let row = observer.get(&Key::Event(id)).unwrap();
+                    let Some(Record::Event(event)) = row.map(Versioned::into_record) else {
+                        panic!("the hook's intake stores each event it reports")
+                    };
+                    let input = arrivals
+                        .iter()
+                        .find(|(label, _)| label == event.delivery_id.key());
+                    let Some(&(_, correlation)) = input else {
+                        panic!("the event's delivery key names an arrival of the hook")
+                    };
+                    taken.lock().unwrap().push((id, correlation));
+                }
             });
         }
 
-        /// After each applied commit of `hooked`, every `Handled` event identified in `taken` has its wait
-        /// stored in a state other than `Open`.
-        fn watch_commits(fx: &Fx, hooked: &Hooked, taken: &Arc<Mutex<Vec<EventId>>>) {
+        /// After each applied commit of `hooked`, the observer reads the task of each wait that the commit puts
+        /// `Completed` and verifies that the task has left `Waiting`. For each pair in `taken` whose event is
+        /// `Handled`, the event carries the pair's correlation ID and that ID's wait is stored settled. The event
+        /// of each pair in `taken` must have a row. The returned log holds the task state read after each commit
+        /// that completes a wait, beside that wait's correlation ID.
+        fn watch_commits(fx: &Fx, hooked: &Hooked, taken: &Taken) -> Woken {
             let (observer, taken) = (fx.rig.worker_store(), taken.clone());
+            let woken = Arc::new(Mutex::new(vec![]));
+            let log = woken.clone();
             hooked.record_commits(move |transaction| {
                 let puts = transaction.puts();
-                let put_of = |key: Key| {
-                    puts.iter()
-                        .find(|put| put.key() == key)
-                        .map(|put| put.record())
-                };
                 for put in puts {
                     let Record::Wait(wait) = put.record() else {
                         continue;
@@ -1540,28 +1578,29 @@ mod acceptance {
                         handled,
                         "the commit that completes a wait marks its completion"
                     );
-                    if put_of(Key::Task(wait.task)).is_none() {
-                        let task = observer.get(&Key::Task(wait.task)).unwrap().unwrap();
-                        let Record::Task(task) = task.into_record() else {
-                            panic!("a task under a task key")
-                        };
-                        assert_ne!(
-                            task.state,
-                            TaskState::Waiting,
-                            "a completed wait wakes its task"
-                        );
-                    }
-                }
-                for &id in taken.lock().unwrap().iter() {
-                    let Some(row) = observer.get(&Key::Event(id)).unwrap() else {
-                        continue;
+                    let task = observer.get(&Key::Task(wait.task)).unwrap().unwrap();
+                    let Record::Task(task) = task.into_record() else {
+                        panic!("a task under a task key")
                     };
-                    let Record::Event(event) = row.into_record() else {
-                        panic!("an event under an event key")
+                    assert_ne!(
+                        task.state,
+                        TaskState::Waiting,
+                        "the commit that completes a wait wakes its task"
+                    );
+                    log.lock().unwrap().push((wait.correlation_id, task.state));
+                }
+                for &(id, requested) in taken.lock().unwrap().iter() {
+                    let row = observer.get(&Key::Event(id)).unwrap();
+                    let Some(Record::Event(event)) = row.map(Versioned::into_record) else {
+                        panic!("the hook's reported event has its row")
                     };
                     if event.status == EventStatus::Handled {
-                        let correlation = event.correlation_id.expect("a completion");
-                        let wait = observer.get(&Key::Wait(correlation)).unwrap();
+                        assert_eq!(
+                            event.correlation_id,
+                            Some(requested),
+                            "a handled completion carries its arrival's correlation id"
+                        );
+                        let wait = observer.get(&Key::Wait(requested)).unwrap();
                         let Some(Record::Wait(wait)) = wait.map(Versioned::into_record) else {
                             panic!("a handled completion has its wait stored")
                         };
@@ -1569,49 +1608,84 @@ mod acceptance {
                     }
                 }
             });
+            woken
         }
 
         #[track_caller]
-        fn completed_by(fx: &Fx, id: EventId, task: TaskId) {
+        fn completed_by(fx: &Fx, id: EventId, correlation: CorrelationId, task: TaskId) {
             let event = fx.rig.event(id);
             assert_eq!(
-                (event.status, event.task),
-                (EventStatus::Handled, Some(task))
+                (event.status, event.task, event.correlation_id),
+                (EventStatus::Handled, Some(task), Some(correlation))
             );
-            let correlation = event.correlation_id.expect("a completion");
             assert_eq!(fx.rig.wait(correlation).state, WaitState::Completed);
         }
 
         /// A completion taken in between a registration's read and its commit completes the wait in that call,
         /// as does a completion taken in during the step that creates its wait. The same guarantee covers both
-        /// waits of a step that creates two, and a parking step leaves its task `Pending`.
+        /// waits of a two-wait step. After a `Park` step, the observer sees the task in `Pending` at the end of
+        /// the commit that completes its wait. Each call drains the pending events for every requested
+        /// correlation ID.
         fn further_look(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let (kernel, hooked) = fx.hooked();
             let taken = Arc::new(Mutex::new(vec![]));
-            watch_commits(&fx, &hooked, &taken);
-            let check = |calls: usize| {
+            let woken = watch_commits(&fx, &hooked, &taken);
+            let check = |calls: usize, requested: &[CorrelationId], woke: TaskState| {
                 assert_eq!(
                     hooked.ran().before_commit,
                     calls,
                     "the hook ran inside call {calls}"
                 );
-                for &id in taken.lock().unwrap().iter() {
-                    completed_by(&fx, id, lease.task);
+                let taken = taken.lock().unwrap();
+                for &(id, correlation) in taken.iter() {
+                    completed_by(&fx, id, correlation, lease.task);
+                }
+                let woken = woken.lock().unwrap();
+                for &correlation in requested {
+                    let of = |&&(_, of): &&(EventId, CorrelationId)| of == correlation;
+                    let ids = taken.iter().filter(of).count();
+                    assert_eq!(ids, 1, "call {calls}: one completion of each requested id");
+                    let wait = fx.rig.wait(correlation).state;
+                    assert_eq!(
+                        wait,
+                        WaitState::Completed,
+                        "call {calls}: the requested wait"
+                    );
+                    let found = fx.observer().pending_events_by_correlation(
+                        correlation,
+                        None,
+                        PageLimit::MAX,
+                    );
+                    assert_eq!(
+                        found.unwrap(),
+                        vec![],
+                        "call {calls}: the completion is handled"
+                    );
+                    let states: Vec<TaskState> = woken
+                        .iter()
+                        .filter(|&&(woke, _)| woke == correlation)
+                        .map(|&(_, state)| state)
+                        .collect();
+                    assert_eq!(
+                        states,
+                        vec![woke],
+                        "call {calls}: the task after the completing commit"
+                    );
                 }
             };
             let registered = fx.rig.correlation();
             completions_in_between(&fx, &hooked, &[registered], "registered", &taken);
             let got = kernel.register_wait(&lease, wait_on(registered, DEADLINE));
             assert_eq!(got, Ok(WaitState::Completed));
-            check(1);
+            check(1, &[registered], TaskState::Running);
             let rows = [
-                (StepEnd::Continue, 1),
-                (StepEnd::Continue, 2),
-                (StepEnd::Park, 1),
+                (StepEnd::Continue, 1, TaskState::Running),
+                (StepEnd::Continue, 2, TaskState::Running),
+                (StepEnd::Park, 1, TaskState::Pending),
             ];
-            for (calls, (then, count)) in (2..).zip(rows) {
+            for (calls, (then, count, woke)) in (2..).zip(rows) {
                 let correlations: Vec<CorrelationId> =
                     (0..count).map(|_| fx.rig.correlation()).collect();
                 let key = format!("{then:?}-{count}");
@@ -1619,7 +1693,7 @@ mod acceptance {
                 let waits = correlations.iter().map(|&c| wait_on(c, DEADLINE)).collect();
                 let step = Step::new(vec![], waits, vec![], then);
                 assert_eq!(kernel.commit_step(&lease, step), Ok(()), "{key}");
-                check(calls);
+                check(calls, &correlations, woke);
             }
             assert_eq!(
                 taken.lock().unwrap().len(),
@@ -1664,12 +1738,13 @@ mod acceptance {
             let taker = Kernel::new(wired, WorkerId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
             let source = fx.rig.source.clone();
             let taken = Arc::new(Mutex::new(vec![]));
-            watch_commits(&fx, &hooked, &taken);
+            let woken = watch_commits(&fx, &hooked, &taken);
             let stored = taken.clone();
             let take = move || {
                 let outcome = taker.intake(&source, 8).unwrap();
                 assert_eq!(outcome.stored.len(), 1);
-                stored.lock().unwrap().extend(outcome.stored);
+                let paired = outcome.stored.into_iter().map(|id| (id, correlation));
+                stored.lock().unwrap().extend(paired);
             };
             if during {
                 hooked.before_commit(take);
@@ -1690,10 +1765,16 @@ mod acceptance {
                 "the registration's commits"
             );
             assert!(hooked.ran().recorded > 0, "the commit observer ran");
-            let [id] = taken.lock().unwrap()[..] else {
+            let [(id, _)] = taken.lock().unwrap()[..] else {
                 panic!("the hook stored one completion")
             };
-            completed_by(&fx, id, lease.task);
+            completed_by(&fx, id, correlation, lease.task);
+            let woke = woken.lock().unwrap().clone();
+            assert_eq!(
+                woke,
+                vec![(correlation, TaskState::Running)],
+                "the task after the completing commit"
+            );
             let left = fx.holding(IndexEntry::PendingCorrelation(correlation));
             assert_eq!(
                 left, ahead,
@@ -1705,6 +1786,12 @@ mod acceptance {
         fn left_open(fx: &Fx, correlation: CorrelationId, id: EventId, key: &str) {
             assert_eq!(fx.rig.wait(correlation).state, WaitState::Open, "{key}");
             assert_eq!(fx.rig.event_status(id), EventStatus::Pending, "{key}");
+            let pending = fx
+                .observer()
+                .pending_events_by_correlation(correlation, None, PageLimit::MAX)
+                .unwrap();
+            let keys: Vec<Key> = pending.iter().map(|row| row.record().key()).collect();
+            assert_eq!(keys, vec![Key::Event(id)], "{key}: one pending completion");
             let settled = fx
                 .kernel()
                 .settle_wait(correlation, Settlement::Completion(id));
@@ -1733,7 +1820,7 @@ mod acceptance {
                 }
                 assert_eq!(hooked.ran().before_commit, 1, "{key}: the hook ran");
                 assert!(records.killed(), "{key}: the look's commit met the kill");
-                let [id] = taken.lock().unwrap()[..] else {
+                let [(id, _)] = taken.lock().unwrap()[..] else {
                     panic!("{key}: the hook stored one completion")
                 };
                 left_open(&fx, correlation, id, key);
@@ -1765,7 +1852,7 @@ mod acceptance {
                     1,
                     "{key}: the look's read met the fault"
                 );
-                let [id] = taken.lock().unwrap()[..] else {
+                let [(id, _)] = taken.lock().unwrap()[..] else {
                     panic!("{key}: the hook stored one completion")
                 };
                 left_open(&fx, correlation, id, key);
@@ -1802,7 +1889,7 @@ mod acceptance {
                 "the peer's cancelled wait keeps its row"
             );
             assert_eq!(fx.rig.wait(correlation).state, WaitState::Cancelled);
-            let [id] = taken.lock().unwrap()[..] else {
+            let [(id, _)] = taken.lock().unwrap()[..] else {
                 panic!("the hook stored one completion")
             };
             let event = fx.rig.event(id);
@@ -1908,7 +1995,7 @@ mod acceptance {
             let twice = vec![wait_on(taken, DEADLINE), wait_on(taken, DEADLINE)];
             let step = Step::new(vec![only], twice, vec![], StepEnd::Continue);
             assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
-            completed_by(&fx, only, lease.task);
+            completed_by(&fx, only, taken, lease.task);
             let timed = fx.rig.correlation();
             let registered = fx.kernel().register_wait(&lease, wait_on(timed, DEADLINE));
             assert_eq!(registered, Ok(WaitState::Open));
@@ -2136,6 +2223,13 @@ mod acceptance {
             fx.refused(KernelError::WrongTask, repeat);
             assert_eq!(fx.rig.event_status(theirs), EventStatus::Pending);
             let wait = fx.rig.row(&Key::Wait(correlation));
+            let operation = fx.operation_id(lease.task, Serves::Goal, "comment");
+            let absent = fx.observer().get(&Key::Operation(operation));
+            assert_eq!(
+                absent,
+                Ok(None),
+                "the continuation is unstored before the step"
+            );
             let effects = vec![fx.effect("comment", "the continuation")];
             let beside = Step::new(
                 vec![theirs],
@@ -2145,6 +2239,15 @@ mod acceptance {
             );
             assert_eq!(fx.kernel().commit_step(&lease, beside), Ok(()));
             assert_eq!(fx.rig.event_status(theirs), EventStatus::Handled);
+            let stored = fx.observer().get(&Key::Operation(operation)).unwrap();
+            let Some(Record::Operation(stored)) = stored.map(Versioned::into_record) else {
+                panic!("the step stores its continuation")
+            };
+            assert_eq!(
+                (stored.state, stored.task),
+                (OperationState::Intended, lease.task),
+                "the step stores its continuation under the marking task"
+            );
             let kept = fx.rig.row(&Key::Wait(correlation));
             assert_eq!(kept, wait, "the other task's wait keeps its row");
             let (own, step) = step(owner.task, "own");
