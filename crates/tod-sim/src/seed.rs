@@ -38,7 +38,8 @@ pub fn below(stream: &InMemoryEntropy, bound: u64) -> u64 {
 /// The text of `u64`'s parse error where `value` is present and does not parse.
 pub fn parse_seed(value: Option<&str>) -> Result<u64, String> {
     value.map_or(Ok(0), |text| {
-        text.parse::<u64>().map_err(|error| error.to_string())
+        let unsigned = text.strip_prefix('+').map_or(text, |_| "+");
+        unsigned.parse::<u64>().map_err(|error| error.to_string())
     })
 }
 
@@ -48,7 +49,11 @@ pub fn parse_seed(value: Option<&str>) -> Result<u64, String> {
 ///
 /// The standard library's text where the variable holds text that is not Unicode or not a decimal `u64`.
 pub fn read_seed() -> Result<u64, String> {
-    match env::var("TOD_SEED") {
+    seed_of(env::var("TOD_SEED"))
+}
+
+fn seed_of(read: Result<String, VarError>) -> Result<u64, String> {
+    match read {
         Ok(text) => parse_seed(Some(&text)),
         Err(VarError::NotPresent) => parse_seed(None),
         Err(error) => Err(error.to_string()),
@@ -165,10 +170,13 @@ impl Streams {
 mod tests {
     use std::collections::BTreeSet;
 
-    use tod_core::ports::entropy::Entropy;
+    use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
+
+    use std::env::VarError;
 
     use super::{
-        Stream, Streams, below, cohort, encoding, episode_digit, parse_seed, stream, sub_seed,
+        Stream, Streams, below, cohort, encoding, episode_digit, parse_seed, seed_of, stream,
+        sub_seed,
     };
     use crate::ports::SlotId;
 
@@ -288,9 +296,31 @@ mod tests {
         assert_eq!(parse_seed(Some("18446744073709551615")), Ok(u64::MAX));
         let digit = "x7".parse::<u64>().expect_err("x7 is no decimal");
         assert_eq!(parse_seed(Some("x7")), Err(digit.to_string()));
-        for text in ["", "18446744073709551616", "-1", " 7", "0x10"] {
+        assert_eq!(parse_seed(Some("007")), Ok(7));
+        for text in [
+            "",
+            "18446744073709551616",
+            "-1",
+            " 7",
+            "0x10",
+            "+7",
+            "+0",
+            "+",
+        ] {
             assert!(parse_seed(Some(text)).is_err(), "{text:?} parses");
         }
+        assert_eq!(parse_seed(Some("+7")), Err(digit.to_string()));
+    }
+
+    #[test]
+    fn the_read_of_the_variable_maps_each_result() {
+        assert_eq!(seed_of(Err(VarError::NotPresent)), Ok(0));
+        assert_eq!(seed_of(Ok("7".to_owned())), Ok(7));
+        let digit = "x7".parse::<u64>().expect_err("x7 is no decimal");
+        assert_eq!(seed_of(Ok("x7".to_owned())), Err(digit.to_string()));
+        let raw = VarError::NotUnicode(std::ffi::OsString::from("7"));
+        let text = raw.to_string();
+        assert_eq!(seed_of(Err(raw)), Err(text));
     }
 
     #[test]
@@ -308,6 +338,28 @@ mod tests {
             );
         }
         assert_ne!(plain.fault.next_u128(), moved.fault.next_u128());
+    }
+
+    #[test]
+    fn the_streams_draw_as_the_generators_of_the_written_vectors() {
+        for (seed, vector) in VECTORS {
+            let built = Streams::new(CASE, seed, 2);
+            assert_eq!(built.ports, vector[6], "seed {seed}");
+            let pairs = [
+                (&built.params, vector[0]),
+                (&built.workloads[0], vector[1]),
+                (&built.workloads[1], vector[2]),
+                (&built.schedule, vector[3]),
+                (&built.fault, vector[4]),
+                (&built.clock, vector[5]),
+            ];
+            for (stream, written) in pairs {
+                let fresh = InMemoryEntropy::new(written);
+                for _ in 0..4 {
+                    assert_eq!(stream.next_u128(), fresh.next_u128(), "seed {seed}");
+                }
+            }
+        }
     }
 
     #[test]
