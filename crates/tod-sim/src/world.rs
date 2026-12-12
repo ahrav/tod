@@ -10,8 +10,8 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryKey, DestinationId, Key, Position, Scope,
-    ScopeId, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Timestamp, WorkerId,
+    Authority, Budget, CompartmentId, Cost, DeliveryKey, DestinationId, Position, Scope, ScopeId,
+    SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -268,8 +268,8 @@ impl World {
         tod_core::ports::clock::Clock::now(seat.adapters.clock())
     }
 
-    /// The snapshot includes logs for fixture names and for sources or destinations of slot calls that reached
-    /// an adapter.
+    /// The snapshot includes a source log for each source named by the world or by a stored cursor, and a
+    /// destination log for each destination named by the world.
     ///
     /// Each source's pushed keys come from the world's own log of its pushes. A position of the in-memory intake
     /// is the ordinal of its push, so the stored and the acknowledged length are the ordinals of the cursor's
@@ -282,22 +282,24 @@ impl World {
     pub fn snapshot(&self) -> Snapshot {
         let store = self.host.record_store();
         let at = self.store_time();
-        let records = RecordKind::ALL
-            .into_iter()
-            .flat_map(|kind| stored(store.scan(kind)));
+        let kinds = RecordKind::ALL.into_iter();
+        let records: Vec<_> = kinds.flat_map(|kind| stored(store.scan(kind))).collect();
         let (intake, to) = (self.host.intake(), self.host.destination());
         let pushes = hold(&self.pushes, "the world's pushes");
         let names = hold(&self.names, NAMES);
-        let sources = names.sources.iter().map(|source| {
-            let cursor = stored(store.get(&Key::SourceCursor(source.clone())));
-            let position = match cursor.map(|row| row.into_record()) {
-                Some(Record::SourceCursor(cursor)) => cursor.position,
-                _ => Position::START,
-            };
+        let cursors = records.iter().filter_map(|row| match row.record() {
+            Record::SourceCursor(cursor) => Some((cursor.source.clone(), cursor.position)),
+            _ => None,
+        });
+        let mut positions: BTreeMap<_, _> = cursors.collect();
+        for source in &names.sources {
+            positions.entry(source.clone()).or_insert(Position::START);
+        }
+        let sources = positions.into_iter().map(|(source, position)| {
             let stored_length = length(position);
-            let acked = length(intake.acked(source));
-            let pushed = pushes.get(source).cloned().unwrap_or_default();
-            SourceLog::new(source.clone(), pushed, stored_length, acked)
+            let acked = length(intake.acked(&source));
+            let pushed = pushes.get(&source).cloned().unwrap_or_default();
+            SourceLog::new(source, pushed, stored_length, acked)
         });
         let destinations = names.destinations.iter().map(|destination| {
             let writes = to
@@ -438,7 +440,7 @@ mod tests {
     use super::testing::{A, B, START, arrival, fixture, rig, source, to};
     use super::{Names, Watch, World};
     use crate::ports::scripted::{Scripted, Seen};
-    use crate::ports::{Engine, Grant, Verb, hold};
+    use crate::ports::{Engine, Grant, Method, Verb, hold};
 
     fn count(snapshot: &Snapshot, kind: RecordKind) -> usize {
         let rows = snapshot.records().values();
@@ -788,6 +790,47 @@ mod tests {
         assert!(check_end(&snapshot, &ExpectedWork::default()).is_clean());
         assert_eq!(*hold(&inside, "the acknowledged lengths"), [Some(3)]);
         engine.release();
+    }
+
+    /// A slot's commit of a cursor at position 1 brings `gamma` into the snapshot as a source. The snapshot taken
+    /// inside that commit's `after` holds the log of `gamma`, and `check_state` reports I1.a for `gamma` alone.
+    #[test]
+    fn a_cursor_committed_under_a_source_outside_the_fixture_fails_i1_a() {
+        let world = Arc::new(World::new(5, START, fixture()));
+        let engine = Arc::new(Scripted::default());
+        let stray = SourceId::new("gamma").expect("a valid source");
+        let inside = Arc::new(Mutex::new(Vec::new()));
+        let (observer, sink) = (world.clone(), inside.clone());
+        engine.watch(move |_, call, _| {
+            if call.method == Method::Commit {
+                hold(&sink, "the commit's snapshots").push(observer.snapshot());
+            }
+        });
+        let (ports, ..) = world.wire(A, 0, engine.clone());
+        let declared = world.snapshot();
+        let scope = declared.cursor(source(0)).expect("a cursor").scope;
+        let compartment = CompartmentId::of(scope);
+        let mut cursor = SourceCursor::new(stray.clone(), 60_000, scope, compartment, START);
+        cursor.position = Position::new(1).expect("a position");
+        let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+        ports.record_store.commit(put).expect("the cursor is put");
+        engine.release();
+
+        let taken = std::mem::take(&mut *hold(&inside, "the commit's snapshots"));
+        assert_eq!(taken.len(), 1, "one commit passed the wrapper");
+        let concern = Concern::Source(stray.clone());
+        let past = [Violation::new("i1_a", "I1.a", concern)];
+        let log = SourceLog::new(stray.clone(), Vec::new(), 1, 0);
+        for snapshot in [&taken[0], &world.snapshot()] {
+            assert_eq!(check_state(snapshot).violations, past);
+            assert_eq!(snapshot.sources().get(&stray), Some(&log));
+            assert_eq!(snapshot.sources().len(), 3);
+            for ordinal in 0..2 {
+                let held = snapshot.sources().get(&source(ordinal));
+                assert_eq!(held, declared.sources().get(&source(ordinal)));
+            }
+        }
+        assert_eq!(declared.sources().len(), 2);
     }
 
     /// The stray destination's log holds the send of the dropped request and the landed write, whose operation
