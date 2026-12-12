@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use postcard::ser_flavors::Flavor;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -130,7 +131,15 @@ impl Bounded {
     }
 }
 
-impl postcard::ser_flavors::Flavor for Bounded {
+fn extended_len(len: usize, additional: usize) -> postcard::Result<usize> {
+    if additional > MAX_BODY_LEN - len {
+        Err(postcard::Error::SerializeBufferFull)
+    } else {
+        Ok(len + additional)
+    }
+}
+
+impl Flavor for Bounded {
     type Output = Vec<u8>;
 
     fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
@@ -157,41 +166,71 @@ impl postcard::ser_flavors::Flavor for Bounded {
     }
 }
 
-fn body<T: Serialize>(
+#[derive(Default)]
+struct BoundedSize(usize);
+
+impl Flavor for BoundedSize {
+    type Output = Self;
+
+    fn try_push(&mut self, _: u8) -> postcard::Result<()> {
+        self.0 = extended_len(self.0, 1)?;
+        Ok(())
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        self.0 = extended_len(self.0, bytes.len())?;
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<Self> {
+        Ok(self)
+    }
+}
+
+fn body<T: Serialize, F: Flavor>(
     kind: RecordKind,
     version: SchemaVersion,
     record: &T,
-) -> Result<Vec<u8>, FormError> {
+    output: F,
+) -> Result<F::Output, FormError> {
     if version != SchemaVersion::INITIAL {
         return Err(FormError::NotCurrent {
             kind,
             version: version.get(),
         });
     }
-    postcard::serialize_with_flavor(&(version.get(), record), Bounded::new(MAX_BODY_LEN)).map_err(
-        |error| match error {
-            postcard::Error::SerializeBufferFull => FormError::TooLarge,
-            other => from_postcard(other),
-        },
-    )
+    postcard::serialize_with_flavor(&(version.get(), record), output).map_err(|error| match error {
+        postcard::Error::SerializeBufferFull => FormError::TooLarge,
+        other => from_postcard(other),
+    })
 }
 
 /// The stored body of `record`: its tag, then its struct. Equal records give equal bytes. A record whose
 /// `schema_version` is not `SchemaVersion::INITIAL` has no body and gives `NotCurrent`, and a record whose body
 /// would be longer than `MAX_BODY_LEN` gives `TooLarge`.
 pub fn encode(record: &Record) -> Result<Vec<u8>, FormError> {
+    serialize_body(record, Bounded::new(MAX_BODY_LEN))
+}
+
+impl Record {
+    pub(crate) fn validate_body(&self) -> Result<(), FormError> {
+        serialize_body(self, BoundedSize::default()).map(|_| ())
+    }
+}
+
+fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, FormError> {
     match record {
-        Record::Scope(r) => body(RecordKind::Scope, r.schema_version, r),
-        Record::Event(r) => body(RecordKind::Event, r.schema_version, r),
-        Record::Task(r) => body(RecordKind::Task, r.schema_version, r),
-        Record::Wait(r) => body(RecordKind::Wait, r.schema_version, r),
-        Record::Operation(r) => body(RecordKind::Operation, r.schema_version, r),
-        Record::TraceEntry(r) => body(RecordKind::TraceEntry, r.schema_version, r),
-        Record::Subject(r) => body(RecordKind::Subject, r.schema_version, r),
-        Record::Link(r) => body(RecordKind::Link, r.schema_version, r),
-        Record::Claim(r) => body(RecordKind::Claim, r.schema_version, r),
-        Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r),
-        Record::Note(r) => body(RecordKind::Note, r.schema_version, r),
+        Record::Scope(r) => body(RecordKind::Scope, r.schema_version, r, output),
+        Record::Event(r) => body(RecordKind::Event, r.schema_version, r, output),
+        Record::Task(r) => body(RecordKind::Task, r.schema_version, r, output),
+        Record::Wait(r) => body(RecordKind::Wait, r.schema_version, r, output),
+        Record::Operation(r) => body(RecordKind::Operation, r.schema_version, r, output),
+        Record::TraceEntry(r) => body(RecordKind::TraceEntry, r.schema_version, r, output),
+        Record::Subject(r) => body(RecordKind::Subject, r.schema_version, r, output),
+        Record::Link(r) => body(RecordKind::Link, r.schema_version, r, output),
+        Record::Claim(r) => body(RecordKind::Claim, r.schema_version, r, output),
+        Record::SourceCursor(r) => body(RecordKind::SourceCursor, r.schema_version, r, output),
+        Record::Note(r) => body(RecordKind::Note, r.schema_version, r, output),
     }
 }
 

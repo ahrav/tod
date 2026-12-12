@@ -10,12 +10,12 @@ use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{
     Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
     ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion, InstructionVersion,
-    IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation,
-    OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId, SchemaVersion,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, TextError, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait,
-    WaitState, WorkerId,
+    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, FormError, GoalVersion,
+    InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, MAX_BODY_LEN,
+    ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin, PayloadRef,
+    Position, Receipt, RunId, SchemaVersion, Scope, ScopeId, Serves, SourceCursor, SourceId,
+    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, TextError, Timestamp,
+    TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId, encode,
 };
 
 /// The most guards and puts that one transaction holds, counted together.
@@ -79,10 +79,12 @@ pub trait RecordStore: Send + Sync {
     /// `commit` judges the transaction and applies its puts in one atomic step against every other commit, so each
     /// guard and put expectation still holds when the puts land. An available store returns
     /// [`CommitError::Invalid`] when [`Transaction::is_valid`] returns `false` or when a put's record holds a
-    /// `schema_version` other than the one the record constructors stamp, [`SchemaVersion::INITIAL`], then judges
+    /// `schema_version` other than the one the record constructors stamp, [`SchemaVersion::INITIAL`], or a
+    /// stored body longer than [`MAX_BODY_LEN`], both of which [`encode`] refuses, then judges
     /// the guards in list order, then each put's expectation in list order, against the state before the commit,
     /// and returns the first failure. Each put stores the version [`Expect::next`] gives, so a put under `Version(u64::MAX)`
-    /// conflicts even when its key holds that version. [`CommitError::Unavailable`] takes precedence over
+    /// conflicts even when its key holds that version. An adapter whose layout cannot store a successor answers
+    /// [`CommitError::Conflict`] for that put. [`CommitError::Unavailable`] takes precedence over
     /// every judged result.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError>;
 }
@@ -349,7 +351,8 @@ pub enum CommitError {
     /// The fenced task is absent or holds a different fencing token.
     Fenced(TaskId),
     /// [`Transaction::is_valid`] returned `false`, or a put's record holds a `schema_version` other than
-    /// the one the record constructors stamp, [`SchemaVersion::INITIAL`].
+    /// the one the record constructors stamp, [`SchemaVersion::INITIAL`], or a stored body longer than
+    /// [`MAX_BODY_LEN`].
     Invalid,
     /// The store could not take the commit, or lost the answer to a commit that may have applied, so the
     /// outcome can be unknown. A later read shows the current state and names no attempt that wrote it, and a
@@ -481,22 +484,6 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
         | Record::Claim(_)
         | Record::SourceCursor(_)
         | Record::Note(_) => Vec::new(),
-    }
-}
-
-fn schema_version(record: &Record) -> SchemaVersion {
-    match record {
-        Record::Scope(record) => record.schema_version,
-        Record::Event(record) => record.schema_version,
-        Record::Task(record) => record.schema_version,
-        Record::Wait(record) => record.schema_version,
-        Record::Operation(record) => record.schema_version,
-        Record::TraceEntry(record) => record.schema_version,
-        Record::Subject(record) => record.schema_version,
-        Record::Link(record) => record.schema_version,
-        Record::Claim(record) => record.schema_version,
-        Record::SourceCursor(record) => record.schema_version,
-        Record::Note(record) => record.schema_version,
     }
 }
 
@@ -695,6 +682,11 @@ impl RecordStore for InMemoryRecordStore {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let valid = transaction.is_valid()
+            && transaction
+                .puts
+                .iter()
+                .all(|put| put.record.validate_body().is_ok());
         let mut state = self.lock();
         let handle = &mut state.handles[self.handle];
         let fires = match handle.kill {
@@ -705,6 +697,9 @@ impl RecordStore for InMemoryRecordStore {
         if fires {
             handle.kill = Kill::Fired;
             return Err(CommitError::Unavailable);
+        }
+        if !valid {
+            return Err(CommitError::Invalid);
         }
         for (key, row) in judge(&state.rows, transaction)? {
             state.rows.insert(key, row);
@@ -719,13 +714,6 @@ fn judge(
     rows: &BTreeMap<Key, Versioned>,
     transaction: Transaction,
 ) -> Result<Vec<(Key, Versioned)>, CommitError> {
-    if !transaction.is_valid() {
-        return Err(CommitError::Invalid);
-    }
-    let known = |put: &Put| schema_version(&put.record) == SchemaVersion::INITIAL;
-    if !transaction.puts.iter().all(known) {
-        return Err(CommitError::Invalid);
-    }
     let version = |key: &Key| rows.get(key).map(Versioned::version);
     for guard in &transaction.guards {
         match guard {
@@ -735,8 +723,11 @@ fn judge(
                 }
             }
             Guard::Fence(task, token) => {
-                let row = rows.get(&Key::Task(*task)).map(Versioned::record);
-                if !matches!(row, Some(Record::Task(held)) if held.fencing_token == *token) {
+                let stored_token = match rows.get(&Key::Task(*task)).map(Versioned::record) {
+                    Some(Record::Task(row)) => Some(row.fencing_token),
+                    _ => None,
+                };
+                if !token.passes(stored_token) {
                     return Err(CommitError::Fenced(*task));
                 }
             }
@@ -2298,6 +2289,7 @@ pub fn conformance_indexed(
     settled_records_leave_their_reads(store, other, &mut mint);
     pages_hold_each_record_once(store, other, [&events, &waits]);
     unknown_schema_version_is_invalid(store, &mut mint);
+    body_at_the_bound_lands(store, &mut mint);
     scan_orders_ids_of_two_times(store, &mut mint);
     now_after_a_commit_on_another_handle(store, other, &mut mint);
     stopped_handle_refuses_commits(store, stopped, &mut mint);
@@ -3660,6 +3652,108 @@ fn unknown_schema_version_is_invalid(store: &dyn RecordStore, mint: &mut Mint) {
     }
 }
 
+/// A note whose stored body is exactly `MAX_BODY_LEN` bytes long: subjects fill all but the last 140 bytes or a
+/// little more, and one cursor key of 137 bytes or a little more, whose length varint takes two bytes, fills the
+/// rest.
+fn longest_note(mint: &mut Mint) -> Note {
+    let len = MAX_BODY_LEN;
+    let id = NoteId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let body = ContentHash::of(b"conformance");
+    let mut note = Note::new(id, body, mint.scope, mint.compartment, mint.at);
+    let length = |note: &Note| match encode(&Record::Note(note.clone())) {
+        Ok(bytes) => bytes.len(),
+        Err(other) => panic!("a note below the bound encodes: {other:?}"),
+    };
+    let subject = mint.subject().id;
+    let empty = length(&note);
+    note.subjects.push(subject);
+    let each = length(&note) - empty;
+    let wanted = (len - 200 - empty) / each;
+    note.subjects.resize(wanted, subject);
+    while length(&note) + each <= len - 140 {
+        note.subjects.push(subject);
+    }
+    let rest = len - length(&note);
+    let fill = Mint::long("c", rest - 3, SourceId::new);
+    note.sources.push(Key::SourceCursor(fill));
+    assert_eq!(length(&note), len, "the note's body has the wanted length");
+    note
+}
+
+/// A body of exactly `MAX_BODY_LEN` bytes lands and reads back whole; a transaction that holds one a byte longer
+/// is `Invalid` and applies none of its puts.
+/// `note` under `id` with one more byte in its cursor key's text, whose length varint keeps its two bytes, so
+/// a note of exactly `MAX_BODY_LEN` bytes and an id of the same width give a body one byte longer.
+fn one_byte_past(mut note: Note, id: NoteId) -> Note {
+    note.id = id;
+    let Some(Key::SourceCursor(text)) = note.sources.pop() else {
+        panic!("the longest note ends with a cursor key");
+    };
+    let text = format!("{}c", text.as_str());
+    assert!(
+        text.len() < 1 << 14,
+        "the text's length varint keeps two bytes"
+    );
+    note.sources
+        .push(Key::SourceCursor(Mint::label(&text, SourceId::new)));
+    note
+}
+
+fn body_at_the_bound_lands(store: &dyn RecordStore, mint: &mut Mint) {
+    let note = longest_note(mint);
+    let longest = Record::Note(note.clone());
+    let rule = "a record whose body is MAX_BODY_LEN bytes lands and reads back whole";
+    lands(store, put(&longest, Expect::Absent), rule);
+    holds(store, &longest, 1, rule);
+    let id = NoteId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let over = Record::Note(one_byte_past(note.clone(), id));
+    let rule = "a body a byte past MAX_BODY_LEN is TooLarge";
+    assert_eq!(encode(&over), Err(FormError::TooLarge), "{rule}");
+    let fresh = Record::Task(mint.task());
+    let rule = "a transaction that holds a body a byte past MAX_BODY_LEN is invalid";
+    refused(store, put_all([&fresh, &over]), CommitError::Invalid, rule);
+    refused(store, put_all([&over, &fresh]), CommitError::Invalid, rule);
+    for record in [&fresh, &over] {
+        absent(
+            store,
+            record,
+            "a transaction with an oversized body applies none of its puts",
+        );
+    }
+    // In isolation, the failing check and the stale put each yield `Conflict`, and the fence on `missing`
+    // yields `Fenced`.
+    let missing = mint.task().id;
+    let failing = [
+        Transaction::new().check(longest.key(), Expect::Version(7)),
+        Transaction::new().fence(missing, FencingToken::INITIAL),
+        Transaction::new().put(longest.clone(), Expect::Version(9)),
+    ];
+    let rule =
+        "an oversized body is Invalid ahead of a failing check, a failing fence and a stale put";
+    for transaction in failing {
+        let transaction = transaction
+            .put(over.clone(), Expect::Absent)
+            .put(fresh.clone(), Expect::Absent);
+        refused(store, transaction, CommitError::Invalid, rule);
+        holds(store, &longest, 1, rule);
+        absent(store, &fresh, rule);
+        absent(store, &over, rule);
+    }
+    let held_id = note.id;
+    let grown = Record::Note(one_byte_past(note, held_id));
+    let rule = "a matching update whose body is a byte past MAX_BODY_LEN is invalid";
+    refused(
+        store,
+        put(&grown, Expect::Version(1)),
+        CommitError::Invalid,
+        rule,
+    );
+    let beside = put(&fresh, Expect::Absent).put(grown, Expect::Version(1));
+    refused(store, beside, CommitError::Invalid, rule);
+    holds(store, &longest, 1, rule);
+    absent(store, &fresh, rule);
+}
+
 fn scan_orders_ids_of_two_times(store: &dyn RecordStore, mint: &mut Mint) {
     let (earlier, later) = two_times(mint);
     let (late_draw, early_draw) = (mint.draw(), mint.draw());
@@ -3805,8 +3899,12 @@ fn stopped_handle_refuses_commits(
     let duplicate = put_all([&fresh, &fresh]);
     let taken = put(&held, Expect::Absent);
     let checked = Transaction::new().check(held_key.clone(), Expect::Absent);
+    let id = NoteId::mint(mint.ids, mint.draw()).expect("an id time inside the id range");
+    let over = Record::Note(one_byte_past(longest_note(mint), id));
+    let oversized = put(&over, Expect::Absent).put(fresh.clone(), Expect::Absent);
     let rule = "the live handle judges the stopped handle's refusals";
     refused(store, duplicate.clone(), CommitError::Invalid, rule);
+    refused(store, oversized.clone(), CommitError::Invalid, rule);
     refused(
         store,
         taken.clone(),
@@ -3829,6 +3927,7 @@ fn stopped_handle_refuses_commits(
         Transaction::new().fence(missing, FencingToken::INITIAL),
         put(&with_schema(&fresh, later), Expect::Absent),
         duplicate,
+        oversized,
         taken,
         checked,
     ];
@@ -3838,6 +3937,7 @@ fn stopped_handle_refuses_commits(
         refused(stopped, transaction, CommitError::Unavailable, rule);
         let rule = "a commit the stopped handle refuses applies nothing";
         assert_eq!(every_read(store, keys, &event, task), before, "{rule}");
+        absent(store, &over, rule);
         assert_eq!(scan(store, RecordKind::Subject), whole, "{rule}");
     }
     drop(whole);
@@ -3909,8 +4009,8 @@ mod tests {
     use super::{Guard, TRANSACTION_BOUND};
     use crate::port_error::PortError;
     use crate::records::{
-        CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, SchemaVersion, SourceId,
-        TaskId, Timestamp, WaitState,
+        CompartmentId, CorrelationId, DeliveryId, EventId, EventStatus, FormError, MAX_BODY_LEN,
+        SchemaVersion, SourceId, TaskId, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -4345,6 +4445,10 @@ mod tests {
         KeepsADeadlineOfMax,
         KeepsADeadlineOfZero,
         ScanStopsAtAThousand,
+        RefusesABodyAtTheBound,
+        OversizedAppliesTheRest,
+        JudgesGuardsBeforeSize,
+        SizesOnlyInserts,
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
@@ -5110,13 +5214,55 @@ mod tests {
             } else {
                 transaction
             };
-            let known = |put: &&Put| super::schema_version(&put.record) == SchemaVersion::INITIAL;
-            if self.fault == Fault::InvalidAppliesTheRest
-                && !transaction.puts.iter().all(|put| known(&put))
+            let length = |put: &Put| super::encode(&put.record).map(|body| body.len());
+            if self.fault == Fault::RefusesABodyAtTheBound
+                && transaction
+                    .puts
+                    .iter()
+                    .any(|put| length(put) == Ok(MAX_BODY_LEN))
+            {
+                return Err(CommitError::Invalid);
+            }
+            let oversized = |put: &Put| super::encode(&put.record) == Err(FormError::TooLarge);
+            if self.fault == Fault::SizesOnlyInserts
+                && transaction
+                    .puts
+                    .iter()
+                    .any(|put| put.expect != Expect::Absent && oversized(put))
+            {
+                return Ok(());
+            }
+            if self.fault == Fault::JudgesGuardsBeforeSize && transaction.puts.iter().any(oversized)
+            {
+                let guards = Transaction {
+                    guards: transaction.guards.clone(),
+                    puts: Vec::new(),
+                };
+                self.inner.commit(guards)?;
+            }
+            let kept: Option<fn(&Put) -> bool> = match self.fault {
+                Fault::OversizedAppliesTheRest => {
+                    Some(|put| !matches!(super::encode(&put.record), Err(FormError::TooLarge)))
+                }
+                Fault::InvalidAppliesTheRest => Some(|put| {
+                    !matches!(
+                        super::encode(&put.record),
+                        Err(FormError::NotCurrent { .. })
+                    )
+                }),
+                _ => None,
+            };
+            if let Some(kept) = kept
+                && !transaction.puts.iter().all(kept)
             {
                 let rest = Transaction {
                     guards: Vec::new(),
-                    puts: transaction.puts.iter().filter(known).cloned().collect(),
+                    puts: transaction
+                        .puts
+                        .iter()
+                        .filter(|put| kept(put))
+                        .cloned()
+                        .collect(),
                 };
                 let _ = self.inner.commit(rest);
                 return Err(CommitError::Invalid);
@@ -5429,6 +5575,32 @@ mod tests {
     #[should_panic(expected = "is invalid, also beside a guard")]
     fn the_second_suite_catches_a_store_that_normalizes_the_schema_version() {
         run_faulty(Fault::NormalizesSchema);
+    }
+
+    #[test]
+    #[should_panic(expected = "a record whose body is MAX_BODY_LEN bytes lands")]
+    fn the_second_suite_catches_a_store_that_refuses_a_body_at_the_bound() {
+        run_faulty(Fault::RefusesABodyAtTheBound);
+    }
+
+    #[test]
+    #[should_panic(expected = "a transaction with an oversized body applies none of its puts")]
+    fn the_second_suite_catches_an_oversized_put_that_applies_the_rest() {
+        run_faulty(Fault::OversizedAppliesTheRest);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a matching update whose body is a byte past MAX_BODY_LEN is invalid"
+    )]
+    fn the_second_suite_catches_a_store_that_sizes_only_inserts() {
+        run_faulty(Fault::SizesOnlyInserts);
+    }
+
+    #[test]
+    #[should_panic(expected = "an oversized body is Invalid ahead of a failing check")]
+    fn the_second_suite_catches_a_store_that_judges_guards_before_the_size() {
+        run_faulty(Fault::JudgesGuardsBeforeSize);
     }
 
     #[test]

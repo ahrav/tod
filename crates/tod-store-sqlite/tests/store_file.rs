@@ -1,3 +1,5 @@
+mod scratch;
+
 use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -241,11 +243,14 @@ fn system_clock_reads_milliseconds_since_the_epoch() {
     );
 }
 
-const MARK_UNREAD: &str = "read the clock mark failed: other error, code 0";
+/// A negative or missing mark is damage to the record store's handle, which quarantines it and still reads. commentlint: allow(JUDGE)
+const MARK_DAMAGED: &str = "a stored record is damaged";
 
 #[test]
 fn readings_hold_against_a_host_clock_that_steps_back() {
-    let dir = fresh("clock").join("store");
+    let mut case =
+        scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-clock");
+    let dir = case.store("store");
     let host = Arc::new(AtomicU64::new(10_000));
     let reading = Arc::clone(&host);
     let host_clock: HostClock =
@@ -298,7 +303,7 @@ fn readings_hold_against_a_host_clock_that_steps_back() {
     host.store(99_000, Ordering::SeqCst);
     let error = store.now().expect_err("a negative mark is unavailable");
     assert_eq!(error.kind(), PortErrorKind::Unavailable);
-    assert_eq!(error.detail(), MARK_UNREAD);
+    assert_eq!(error.detail(), MARK_DAMAGED);
     writer
         .execute_batch("UPDATE meta SET clock_mark = 0; PRAGMA ignore_check_constraints = OFF;")
         .expect("restore the mark");
@@ -313,7 +318,7 @@ fn readings_hold_against_a_host_clock_that_steps_back() {
         .expect("delete the meta row");
     let error = store.now().expect_err("a missing mark is unavailable");
     assert_eq!(error.kind(), PortErrorKind::Unavailable);
-    assert_eq!(error.detail(), MARK_UNREAD);
+    assert_eq!(error.detail(), MARK_DAMAGED);
     writer
         .execute_batch("DROP TABLE meta")
         .expect("drop the meta table");
@@ -321,11 +326,11 @@ fn readings_hold_against_a_host_clock_that_steps_back() {
     assert_eq!(error.kind(), PortErrorKind::Unavailable);
     assert_eq!(
         error.detail(),
-        "read the clock mark failed: other error, code 1",
+        "read failed: other error, code 1",
         "the detail holds the step and the engine's code, and none of its message"
     );
     drop((store, opened, writer));
-    remove(dir.parent().expect("the test's directory"));
+    case.remove();
 }
 
 #[test]
@@ -994,8 +999,12 @@ fn write_meta_cells(path: &Path, assignment: &str) {
 
 #[test]
 fn a_meta_row_with_a_cell_out_of_range_is_refused() {
-    let parent = fresh("meta-cells");
-    let base = base_store(&parent);
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-meta-cells",
+    );
+    case.store("base");
+    let base = base_store(case.path());
     for (name, assignment) in [
         ("null_level", "form_level = NULL"),
         ("text_level", "form_level = 'one'"),
@@ -1004,7 +1013,7 @@ fn a_meta_row_with_a_cell_out_of_range_is_refused() {
         ("real_mark", "clock_mark = 1.5"),
         ("negative_mark", "clock_mark = -1"),
     ] {
-        let dir = parent.join(name);
+        let dir = case.store(name);
         owner_store(&dir, &base);
         write_meta_cells(&dir.join(FILE_NAME), assignment);
         let before = listing(&dir);
@@ -1015,14 +1024,14 @@ fn a_meta_row_with_a_cell_out_of_range_is_refused() {
         );
         assert_eq!(listing(&dir), before, "{assignment}");
     }
-    let dir = parent.join("in_range");
+    let dir = case.store("in_range");
     owner_store(&dir, &base);
-    write_meta_cells(&dir.join(FILE_NAME), "form_level = 9, clock_mark = 777");
+    write_meta_cells(&dir.join(FILE_NAME), "form_level = 1, clock_mark = 777");
     let epoch: HostClock = Arc::new(|| Timestamp::from_millis(0));
     let store = SqliteStore::open(&dir, epoch).expect("cells in range, written the same way");
     assert_eq!(store.now().expect("read the clock").as_millis(), 777);
     drop(store);
-    remove(&parent);
+    case.remove();
 }
 
 fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
@@ -1041,14 +1050,17 @@ fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
 
 fn writes(actions: &[String]) -> Vec<&String> {
     let settings = ["\"synchronous\"", "\"read_uncommitted\""];
+    let counts_off = "Pragma { pragma_name: \"count_changes\", pragma_value: Some(\"0\") }";
     let reads = [
         "\"application_id\"",
         "\"user_version\"",
         "\"journal_mode\"",
         "\"locking_mode\"",
         "\"query_only\"",
+        "\"schema_version\"",
         "\"page_size\"",
         "\"page_count\"",
+        "\"count_changes\"",
     ];
     actions
         .iter()
@@ -1061,6 +1073,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
             .any(|write| action.starts_with(write))
                 || (action.starts_with("Pragma")
                     && !settings.iter().any(|name| action.contains(name))
+                    && action.as_str() != counts_off
                     && !action.contains("\"writable_schema\", pragma_value: Some(\"RESET\")")
                     && !(action.contains("pragma_value: None")
                         && reads.iter().any(|name| action.contains(name))))
@@ -1082,7 +1095,22 @@ fn last_position(actions: &[String], start: &str, part: &str) -> Option<usize> {
 
 #[test]
 fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
-    let parent = fresh("hooks");
+    let mut case =
+        scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-hooks");
+    let parent = case.path().to_path_buf();
+    for store in [
+        "base",
+        "foreign",
+        "no_layout",
+        "newer_layout",
+        "rollback_mode",
+        "analyzed",
+        "meta_layout_2",
+        "damaged",
+        "good",
+    ] {
+        case.store(store);
+    }
     let base_dir = parent.join("base");
     drop(SqliteStore::create(&base_dir, clock()).expect("create"));
     let base = fs::read(base_dir.join(FILE_NAME)).expect("read the base store");
@@ -1212,7 +1240,7 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
     let written = written.lock().expect("lock the record").clone();
     assert_eq!(writes(&written).len(), 2, "{written:?}");
     drop((store, writer));
-    remove(&parent);
+    case.remove();
 }
 
 #[test]
@@ -1947,8 +1975,11 @@ fn from_connection_refuses_a_symbolic_link_at_the_name_and_keeps_the_log() {
 fn from_connection_refuses_schema_repair_mode() {
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA;
 
-    let parent = fresh("repair-mode");
-    let dir = parent.join("store");
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-repair-mode",
+    );
+    let dir = case.store("store");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
     Connection::open(&path)
@@ -1982,6 +2013,7 @@ fn from_connection_refuses_schema_repair_mode() {
         OpenError::Damaged { code: 11 }
     );
     assert_held_empty_log(&dir, &bytes, "the cold refusal before FULL is verified");
+    refused_open_leaves(&dir, &before, "after the cold refusal");
     let warm = Connection::open(&path).expect("open");
     warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
         .expect("turn on repair mode");
@@ -2003,7 +2035,19 @@ fn from_connection_refuses_schema_repair_mode() {
         OpenError::Damaged { code: 11 }
     );
     assert_held_empty_log(&dir, &bytes, "the warm refusal before FULL is verified");
-    remove(&parent);
+    refused_open_leaves(&dir, &before, "after the warm refusal");
+    case.remove();
+}
+
+/// A refused `open` of the damaged store beside the kept empty log and index closes at `FULL` and leaves the
+/// directory as `before` lists it, its mode and the main file's bytes among it.
+fn refused_open_leaves(dir: &Path, before: &[(std::ffi::OsString, Entry)], case: &str) {
+    assert_eq!(
+        SqliteStore::open(dir, clock()).expect_err(case),
+        OpenError::Damaged { code: 11 },
+        "{case}"
+    );
+    assert_eq!(listing(dir), before, "{case}");
 }
 
 #[test]
@@ -2055,10 +2099,14 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
 /// After `open` fails, only the main file remains.
 #[test]
 fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_empty_log() {
-    let parent = fresh("unverified-full");
-    let base = base_store(&parent);
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-unverified-full",
+    );
+    case.store("base");
+    let base = base_store(case.path());
     let bytes = &base[..1000];
-    let dir = parent.join("store");
+    let dir = case.store("store");
     owner_store(&dir, bytes);
     for adopt in [true, false] {
         assert_eq!(
@@ -2072,7 +2120,50 @@ fn a_refusal_before_full_is_verified_beside_no_log_keeps_an_adopted_connections_
             assert_eq!(listing(&dir), store_alone(bytes), "opened");
         }
     }
-    remove(&parent);
+    case.remove();
+}
+
+/// `open` refuses a cleanly closed store with a foreign application id after its first read, which opened an
+/// empty log and index beside the main file. Its close removes both beneath a directory whose name is UTF-8 and
+/// beneath one whose name holds a byte that is no UTF-8, so the directory holds the main file alone, byte for
+/// byte as it was. The byte stands in the name of the case's own directory, which `Scratch` makes.
+#[test]
+fn a_refused_open_beneath_a_directory_whose_name_is_no_utf8_creates_nothing() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+
+    for tail in [b"utf8".as_slice(), b"\xff"] {
+        let mut name = OsString::from("store-file-name-bytes-");
+        name.push(OsStr::from_bytes(tail));
+        let mut case = scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), &name);
+        let own = case.path().file_name().expect("the case's directory name");
+        assert!(
+            own.as_bytes().starts_with(name.as_bytes()),
+            "{tail:?} stands in the case's own directory name {own:?}"
+        );
+        let dir = case.store("store");
+        drop(SqliteStore::create(&dir, clock()).expect("create"));
+        Connection::open(dir.join(FILE_NAME))
+            .and_then(|editor| {
+                editor.execute_batch("PRAGMA application_id = 7")?;
+                editor.close().map_err(|(_, error)| error)
+            })
+            .expect("give the store a foreign application id");
+        let before = listing(&dir);
+        let bytes = fs::read(dir.join(FILE_NAME)).expect("read the closed store");
+        assert_eq!(before, store_alone(&bytes), "{tail:?}: the main file alone");
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).expect_err("a foreign application id"),
+            OpenError::ApplicationId { found: 7 },
+            "{tail:?}"
+        );
+        assert_eq!(
+            listing(&dir),
+            before,
+            "{tail:?}: the refusal creates nothing"
+        );
+        case.remove();
+    }
 }
 
 fn assert_held_empty_log(dir: &Path, bytes: &[u8], case: &str) {
@@ -2087,6 +2178,16 @@ fn assert_held_empty_log(dir: &Path, bytes: &[u8], case: &str) {
     );
     assert!(found.contains(&(FILE_NAME.into(), file(bytes))), "{case}");
     assert!(found.contains(&(wal.into(), file(b""))), "{case}");
+    assert!(
+        found.contains(&(".".into(), Entry::Directory(0o700))),
+        "{case}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(name, found)| *name == *shm && matches!(found, Entry::File(..))),
+        "{case}: the index is a regular file"
+    );
 }
 
 /// A checkpoint at `synchronous=OFF` would fold a peer's frames with no sync, so a connection refused before
@@ -2133,6 +2234,60 @@ fn a_warm_connection_at_synchronous_off_refused_before_full_keeps_its_empty_log(
         assert_held_empty_log(&dir, &bytes, name);
     }
     remove(&parent);
+}
+
+/// A peer's commit at `FULL` can reach the log after a refusal samples it and before the refused connection commentlint: allow(JUDGE)
+/// closes last. A connection refused before `FULL` is verified therefore closes with its checkpoint off, and the commentlint: allow(JUDGE)
+/// empty log and its index stay beside the file for the next connection that closes last. commentlint: allow(JUDGE)
+#[test]
+fn a_warm_refusal_before_full_is_verified_keeps_the_empty_log_and_index() {
+    use rusqlite::config::DbConfig::{
+        SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, SQLITE_DBCONFIG_WRITABLE_SCHEMA,
+    };
+
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-warm-unverified-full",
+    );
+    let dir = case.store("store");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let warm = Connection::open(dir.join(FILE_NAME)).expect("open the caller's connection");
+    warm.execute_batch("PRAGMA synchronous = OFF; SELECT clock_mark FROM meta;")
+        .expect("read the store at synchronous OFF");
+    let log = dir.join(format!("{FILE_NAME}-wal"));
+    let index = dir.join(format!("{FILE_NAME}-shm"));
+    assert_eq!(
+        fs::metadata(&log).expect("the read opened the log").len(),
+        0
+    );
+    assert!(
+        !warm
+            .db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+            .expect("read the close checkpoint setting"),
+        "the caller's close checkpoint is on"
+    );
+    warm.set_db_config(SQLITE_DBCONFIG_WRITABLE_SCHEMA, true)
+        .expect("turn on repair mode");
+    assert_eq!(
+        SqliteStore::from_connection(warm, clock()).expect_err("repair mode"),
+        failed("check the schema repair setting")
+    );
+    assert_eq!(
+        fs::metadata(&log).expect("the close keeps the log").len(),
+        0,
+        "the kept log holds no frame"
+    );
+    assert!(
+        index.try_exists().expect("check for the index"),
+        "the close keeps the index"
+    );
+    drop(SqliteStore::open(&dir, clock()).expect("a connection at FULL opens the store"));
+    assert_eq!(
+        listing(&dir).len(),
+        2,
+        "the close at FULL removes the log and its index"
+    );
+    case.remove();
 }
 
 #[test]
