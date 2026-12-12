@@ -10,7 +10,7 @@
 //! counts as a duplicate. The wrapper records what it did with each call, read off the destination around the
 //! call, and each request it landed late.
 //!
-//! The modes come from the LIMBO paper (<https://arxiv.org/abs/2609.29095>). The `docs/DECISIONS.md` entry
+//! The modes come from the LIMBO paper (<https://arxiv.org/abs/2609.29095>). The `docs/decisions/` entry
 //! "LIMBO runs twelve fault modes over one keyed destination (decision 17)" separates the paper's fault model
 //! from the harness's choices.
 

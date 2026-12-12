@@ -16,7 +16,7 @@ impl FsBlobStore {
     /// `create` accepts an absent path or an empty directory, and gives the root mode 0700. It syncs the commentlint: allow(JUDGE)
     /// root's parent, writes the marker under the private name `.new-LAYOUT` and syncs it, links it to commentlint: allow(JUDGE)
     /// `LAYOUT`, removes the private name and syncs the root, so a root that holds `LAYOUT` has its marker's commentlint: allow(JUDGE)
-    /// bytes and its own entry behind a completed sync. "The marker" in `docs/DECISIONS.md` gives the reasons. commentlint: allow(JUDGE)
+    /// bytes and its own entry behind a completed sync. "The marker" in `docs/decisions/` gives the reasons. commentlint: allow(JUDGE)
     ///
     /// # Errors
     ///

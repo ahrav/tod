@@ -4,8 +4,8 @@
 //! find the earliest `pending_since`. A busy `BEGIN IMMEDIATE` leaves the handle usable. Any other engine error
 //! of a commit, a transaction-control statement that leaves the transaction state as it was, or damage a read
 //! meets, makes the handle refuse every later commit. A last clock reading above `i64::MAX` makes every later
-//! valid commit on the handle return `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/DECISIONS.md` records the rules
-//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate". commentlint: allow(JUDGE)
+//! valid commit on the handle return `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
+//! under "SQLite record store".
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, named_params, params};

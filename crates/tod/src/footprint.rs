@@ -2,7 +2,7 @@
 //! the directory it is given, as intake will: the events in mix order, in chunks of 30, each chunk one commit commentlint: allow(JUDGE)
 //! of its events and the cursor of its first event's source, after one put of each event's payload. It then commentlint: allow(JUDGE)
 //! drops both stores and sums the bytes the filesystem allocates to every file under the two directories. commentlint: allow(JUDGE)
-//! `docs/DECISIONS.md` gives the record values under "The mix's record values" and the rule under "The footprint commentlint: allow(JUDGE)
+//! `docs/decisions/` gives the record values under "The mix's record values" and the rule under "The footprint commentlint: allow(JUDGE)
 //! takes the mix in as intake will, and its counting rule". commentlint: allow(JUDGE)
 
 use std::collections::{BTreeMap, BTreeSet};
