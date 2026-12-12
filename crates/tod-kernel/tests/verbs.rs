@@ -24,7 +24,7 @@ use tod_core::records::{
 use tod_core::trace::TraceError;
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
-    Step, StepEnd,
+    Step, StepEnd, WakeContext,
 };
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
@@ -4719,8 +4719,20 @@ fn a_state_only_answer_and_a_held_write_need_no_send_budget() {
 
 #[test]
 fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants_no_read() {
-    let rig = Rig::new();
-    let lease = rig.leased_task("goal");
+    let (rig, store) = Rig::over(NoScan::over);
+    let local = rig.take_in(arrival("goal"));
+    let task = rig.kernel.bind(local).unwrap().expect("a new task");
+    let lease = rig.kernel.claim(task).unwrap();
+    let kind = EffectKind::new("known").unwrap();
+    let home = CompartmentId::of(rig.scope);
+    let operation = OperationId::derive(home, task, Serves::Goal, &kind, &tracker());
+    let effect = EffectRequest::new(kind, tracker(), vec![]);
+    assert_eq!(rig.kernel.request_effect(&lease, effect), Ok(operation));
+    let correlation = rig.correlation();
+    let registered = rig
+        .kernel
+        .register_wait(&lease, wait_on(correlation, START + 100 * LEASE_TERM_MS));
+    assert_eq!(registered, Ok(WaitState::Open));
     let foreign = ScopeId::mint(rig.at(), rig.draw()).unwrap();
     let compartment = CompartmentId::of(foreign);
     let elsewhere = SourceId::new("elsewhere").unwrap();
@@ -4732,10 +4744,45 @@ fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants
         rig.at(),
     );
     rig.put(Record::SourceCursor(cursor));
-    let before = rig.kernel.wake_context(lease.task).unwrap();
+    let wake = || {
+        let (before, commits) = (snapshot(rig.observer()), store.records().commits());
+        let context = rig.kernel.wake_context(task).unwrap();
+        assert_eq!(snapshot(rig.observer()), before, "the wake writes nothing");
+        assert_eq!(
+            store.records().commits(),
+            commits,
+            "the wake commits nothing on the kernel's handle"
+        );
+        context
+    };
+    let scope = match rig.row(&Key::Scope(rig.scope)).into_record() {
+        Record::Scope(scope) => scope,
+        other => panic!("{other:?} under a scope key"),
+    };
+    let judge = |context: &WakeContext, pending: &[EventId], what: &str| {
+        assert_eq!(context.task, rig.task(task).0, "{what}: the task row");
+        assert_eq!(
+            context.goal_versions,
+            vec![scope.goal_version],
+            "{what}: the chain's goal version"
+        );
+        assert_eq!(
+            context.operations,
+            vec![rig.operation(operation)],
+            "{what}: the task's operation"
+        );
+        assert_eq!(
+            context.waits,
+            vec![rig.wait(correlation)],
+            "{what}: the task's wait"
+        );
+        assert_eq!(context.pending_events, pending, "{what}: the pending ids");
+    };
+    judge(&wake(), &[local], "before the foreign intake");
+
     rig.ports
         .intake()
-        .push(&elsewhere, arrival("foreign").with_task(lease.task));
+        .push(&elsewhere, arrival("foreign").with_task(task));
     let outcome = rig.kernel.intake(&elsewhere, 8).unwrap();
     let [event] = outcome.stored[..] else {
         panic!("intake stored {:?} for one arrival", outcome.stored);
@@ -4743,40 +4790,20 @@ fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants
     let stored = rig.event(event);
     assert_eq!(
         (stored.compartment, stored.task, stored.status),
-        (compartment, Some(lease.task), EventStatus::Pending),
+        (compartment, Some(task), EventStatus::Pending),
         "the source's compartment, bound to the task"
     );
-    let scope = match rig.row(&Key::Scope(rig.scope)).into_record() {
-        Record::Scope(scope) => scope,
-        other => panic!("{other:?} under a scope key"),
-    };
     assert!(
         !scope.authority.can_read(compartment),
         "the chain lacks the event's compartment"
     );
-    let (snapshot_before, commits) = (snapshot(rig.observer()), rig.observer().commits());
-    let context = rig.kernel.wake_context(lease.task).unwrap();
-    assert_eq!(
-        snapshot(rig.observer()),
-        snapshot_before,
-        "the wake writes nothing"
-    );
-    assert_eq!(
-        rig.observer().commits(),
-        commits,
-        "the wake commits nothing"
-    );
-    let mut pending = before.pending_events.clone();
-    pending.push(event);
+    let mut pending = vec![local, event];
     pending.sort_unstable();
-    assert_eq!(context.pending_events, pending, "every bound pending id");
-    let mut rest = context.clone();
-    rest.pending_events = before.pending_events.clone();
-    assert_eq!(rest, before, "only the pending list differs");
-    let read = || rig.kernel.read(lease.task, &Key::Event(event));
+    judge(&wake(), &pending, "every bound pending id");
+    let read = || rig.kernel.read(task, &Key::Event(event));
     assert_refused(
         rig.observer(),
-        rig.observer(),
+        store.records(),
         &rig.destination,
         DENIED,
         read,
@@ -4784,7 +4811,8 @@ fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants
 }
 
 #[test]
-fn a_wake_context_answers_contended_when_its_task_row_moves_before_the_scope_loads_or_after_the_lists() {
+fn a_wake_context_answers_contended_when_its_task_row_moves_before_the_scope_loads_or_after_the_lists()
+ {
     let (rig, hooked) = Rig::over(Hooked::over);
     let compartment = CompartmentId::of(rig.scope);
     let mut placed = [(); 2].map(|()| {

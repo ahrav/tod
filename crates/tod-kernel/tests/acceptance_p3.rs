@@ -1790,6 +1790,11 @@ mod acceptance {
                 page + 1
             );
             let versions = [child, rig.scope].map(|scope| scope_of(&rig, scope).goal_version);
+            assert_eq!(served.task, rig.task(wide).0, "{run}: the wide task row");
+            assert_eq!(
+                served.goal_versions, versions,
+                "{run}: the wide task's chain of goal versions"
+            );
             let built = WakeContext::new(
                 rig.task(wide).0,
                 versions.to_vec(),
