@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    DeliveryId, Event, EventId, EventStatus, IntakeFailure, Key, Position, SourceCursor, SourceId,
+    DeliveryId, DeliveryKey, Event, EventId, IntakeFailure, Key, Position, SourceCursor, SourceId,
     Timestamp,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
@@ -66,18 +66,25 @@ impl Kernel {
             }
         };
         let checked_at = self.now()?;
+        // `seen` catches repeated delivery keys within the chunk even when the first arrival is still pending.
+        // `witness` calls `event_by_delivery` once per distinct delivery key in the chunk. The commit checks each
+        // event found at the version its lookup read, so a found event that a peer changed since the lookup makes
+        // the commit a `Conflict`.
         let mut seen = BTreeSet::new();
-        if !batch.arrivals().is_empty() {
-            let events = self.scan::<Event>()?.into_iter().map(|(event, _)| event);
-            let ours = events.filter(|event| event.delivery_id.source() == source);
-            seen.extend(ours.map(|event| event.delivery_id.key().clone()));
-        }
-        let (mut new, mut duplicates) = (Vec::new(), 0);
+        let mut witnesses = Vec::new();
+        let mut pending = Vec::new();
         for arrival in batch.arrivals() {
-            if !seen.insert(arrival.key().clone()) {
-                duplicates += 1;
+            if !seen.insert(arrival.key()) {
                 continue;
             }
+            match self.witness(source, arrival.key())? {
+                Some(witness) => witnesses.push(witness),
+                None => pending.push(arrival),
+            }
+        }
+        let duplicates = batch.arrivals().len() - pending.len();
+        let mut new = Vec::with_capacity(pending.len());
+        for arrival in pending {
             let payload = self
                 .ports
                 .blob_store
@@ -87,6 +94,9 @@ impl Kernel {
         }
         let now = self.now()?;
         let mut transaction = Transaction::new();
+        for (key, version) in witnesses {
+            transaction = transaction.check(key, Expect::Version(version));
+        }
         let mut stored = Vec::new();
         for (id, payload, arrival) in new {
             let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
@@ -105,6 +115,18 @@ impl Kernel {
         let transaction = transaction.put(Record::SourceCursor(cursor), Expect::Version(version));
         let taken = IntakeOutcome::new(stored, duplicates, batch.position());
         Ok(Plan::Commit(transaction, Ok(taken)))
+    }
+
+    /// When several events match `source` and `key`, `witness` returns the least record key and its store version.
+    fn witness(
+        &self,
+        source: &SourceId,
+        key: &DeliveryKey,
+    ) -> Result<Option<(Key, u64)>, KernelError> {
+        let delivery = DeliveryId::new(source.clone(), key.clone());
+        let stored = self.ports.record_store.event_by_delivery(&delivery);
+        let row = stored.map_err(unavailable)?;
+        Ok(row.map(|row| (row.record().key(), row.version())))
     }
 
     /// Stores `failure` on the cursor, which keeps its position, so a retry after a conflict reads the source
@@ -130,10 +152,10 @@ impl Kernel {
     }
 
     /// Judged inside the call from the stored cursor, the source's pending events and the store's clock, with
-    /// no commit, so every kernel handle reads one answer. The clock is read before and after the scan of the
-    /// events and the cursor again after both; a changed staleness verdict or cursor version starts the reads
-    /// over, and after `ATTEMPTS` such starts the call returns `Contended`. A failed read counts as a sign of
-    /// life beside a good check: an outage reads `Unreadable` while failed reads keep arriving within
+    /// no commit, so every kernel handle reads one answer. The clock is read before and after the source's
+    /// pending summary, and the cursor again after both; a changed staleness verdict or cursor version starts
+    /// the reads over, and after `ATTEMPTS` such starts the call returns `Contended`. A failed read counts as a
+    /// sign of life beside a good check: an outage reads `Unreadable` while failed reads keep arriving within
     /// `stale_after_ms` of each other, and `Stale` once the newest attempt is older.
     pub fn intake_health(&self, source: &SourceId) -> Result<IntakeHealth, KernelError> {
         let key = Key::SourceCursor(source.clone());
@@ -148,13 +170,12 @@ impl Kernel {
                 now.as_millis().saturating_sub(alive_at.as_millis()) > cursor.stale_after_ms
             };
             let before = stale(self.now()?);
-            let (mut pending, mut oldest) = (0, None::<Timestamp>);
-            for (event, _) in self.scan::<Event>()? {
-                if event.delivery_id.source() == source && event.status == EventStatus::Pending {
-                    pending += 1;
-                    oldest = Some(oldest.map_or(event.created_at, |at| at.min(event.created_at)));
-                }
-            }
+            let summary = self
+                .ports
+                .record_store
+                .pending_event_summary(source)
+                .map_err(unavailable)?;
+            let pending = summary.count();
             let after = stale(self.now()?);
             if before != after || self.fetch::<SourceCursor>(key.clone())?.1 != version {
                 return Ok(Plan::Retry);
@@ -171,7 +192,7 @@ impl Kernel {
             let mut health = IntakeHealth::new(state, cursor.position, pending);
             health.checked_at = cursor.checked_at;
             health.last_failure = cursor.last_failure;
-            health.oldest_pending_at = oldest;
+            health.oldest_pending_at = summary.oldest();
             Ok(Plan::Done(health))
         })
     }

@@ -35,6 +35,11 @@ INSERT INTO child SELECT kind FROM record;";
 
 const MARK: i64 = 777;
 
+/// The binary's layout steps followed by `later`, each a test-only step.
+fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
+    [layout::STEPS, later].concat()
+}
+
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
 
@@ -142,22 +147,73 @@ fn store_with_rows(name: &str) -> (PathBuf, Vec<Row>) {
 #[test]
 fn a_second_step_moves_a_store_that_holds_rows() {
     let (dir, held) = store_with_rows("second-step");
-    let steps = [layout::STEPS[0], SECOND_STEP];
-    let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 2");
+    let steps = after_steps(&[SECOND_STEP]);
+    let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3");
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (2, (1, 2, 1, MARK)));
+    assert_eq!((user_version, meta), (3, (1, 3, 1, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
 
-    let again = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("reopen at 2");
+    let again = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("reopen at 3");
     drop(again);
     assert_eq!(
         SqliteStore::open(&dir, clock()).expect_err("the shorter step list"),
-        OpenError::NewerLayout { found: 2, known: 1 }
+        OpenError::NewerLayout { found: 3, known: 2 }
     );
+    remove(&dir);
+}
+
+/// A store of layout 1 that holds a record is refused for the least populated layout, 2, also where the step list
+/// runs to layout 3, and the refusal writes nothing.
+#[test]
+fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = fresh("populated-three-steps");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .expect("make the store directory");
+    let file = dir.join(FILE_NAME);
+    let connection = Connection::open(&file).expect("create the store file");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("set 0600");
+    connection
+        .execute_batch("PRAGMA journal_mode = WAL")
+        .expect("switch to the log");
+    let first = transaction(
+        &connection,
+        TransactionBehavior::Immediate,
+        "layout 1",
+        |guard| layout::apply(guard, &layout::STEPS[..1], 0).map_err(OpenError::engine("layout 1")),
+    );
+    first.expect("write layout 1");
+    connection
+        .execute_batch("INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, x'aa')")
+        .expect("write a record at layout 1");
+    drop(connection);
+    let before = (state(&connect(&dir)), rows(&connect(&dir)));
+    assert_eq!((before.0).1, 1, "the store stands at layout 1");
+    let bytes = |name: &str| match fs::read(dir.join(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read {name}: {error}"),
+    };
+    let files = (bytes(FILE_NAME), bytes(&format!("{FILE_NAME}-wal")));
+    let steps = after_steps(&[SECOND_STEP]);
+    assert_eq!(steps.len(), 3);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a populated store"),
+        OpenError::PopulatedOlderLayout { found: 1, least: 2 }
+    );
+    assert_eq!(
+        (bytes(FILE_NAME), bytes(&format!("{FILE_NAME}-wal"))),
+        files,
+        "the store file and its log keep their bytes"
+    );
+    assert_eq!((state(&connect(&dir)), rows(&connect(&dir))), before);
     remove(&dir);
 }
 
@@ -165,7 +221,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
 fn a_failing_last_step_leaves_the_store_as_it_was() {
     let (dir, held) = store_with_rows("failing-step");
     let before = state(&connect(&dir));
-    let steps = [layout::STEPS[0], SECOND_STEP, FAILING_STEP];
+    let steps = after_steps(&[SECOND_STEP, FAILING_STEP]);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a failing step"),
         OpenError::Failed {
@@ -176,10 +232,10 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 1, 1, MARK));
+    assert_eq!(before.2, (1, 2, 1, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
-    SqliteStore::open(&dir, clock()).expect("the store still opens at layout 1");
+    SqliteStore::open(&dir, clock()).expect("the store still opens at layout 2");
     remove(&dir);
 }
 
@@ -204,8 +260,6 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     remove(&dir);
 }
 
-/// A refused `open` relies on the `open_file` default of `synchronous=FULL` for its close checkpoint on a WAL
-/// store.
 #[test]
 fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
     let dir = fresh("default-synchronous");
@@ -410,7 +464,7 @@ fn an_engine_code_takes_the_class_of_its_primary_code() {
 fn a_refused_meta_write_leaves_the_store_as_it_was() {
     let (dir, held) = store_with_rows("freezing-step");
     let before = state(&connect(&dir));
-    let steps = [layout::STEPS[0], SECOND_STEP, FREEZING_STEP];
+    let steps = after_steps(&[SECOND_STEP, FREEZING_STEP]);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a refused meta write"),
         OpenError::Failed {
@@ -428,7 +482,11 @@ fn a_refused_meta_write_leaves_the_store_as_it_was() {
 
 #[test]
 fn a_refused_store_with_a_pending_step_stays_unmoved() {
-    let steps = [layout::STEPS[0], SECOND_STEP];
+    let steps = after_steps(&[SECOND_STEP]);
+    // The same steps move the unchanged store, so each refusal below comes from its schema change.
+    let (control, _) = store_with_rows("refused-pending-control");
+    drop(SqliteStore::with_steps(connect(&control), clock(), &steps).expect("move to layout 3"));
+    remove(&control);
     for (name, change) in [
         ("refused-pending", "DROP INDEX record_delivery"),
         (
@@ -465,9 +523,9 @@ fn a_refused_store_with_a_pending_step_stays_unmoved() {
 #[test]
 fn migrate_judges_the_store_under_the_write_lock() {
     let (dir, _) = store_with_rows("recheck");
-    let three = [layout::STEPS[0], REPEATABLE_STEP, THIRD_STEP];
-    let two = [layout::STEPS[0], REPEATABLE_STEP];
-    drop(SqliteStore::with_steps(connect(&dir), clock(), &three).expect("move to layout 3"));
+    let three = after_steps(&[REPEATABLE_STEP, THIRD_STEP]);
+    let two = after_steps(&[REPEATABLE_STEP]);
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &three).expect("move to layout 4"));
     let stale = connect(&dir);
     let writer = connect(&dir);
     writer
@@ -488,11 +546,11 @@ fn migrate_judges_the_store_under_the_write_lock() {
     writer.execute_batch("ROLLBACK").expect("free the lock");
     assert_eq!(
         migrate(&stale, &two, &dir.join(FILE_NAME)),
-        Err(OpenError::NewerLayout { found: 3, known: 2 })
+        Err(OpenError::NewerLayout { found: 4, known: 3 })
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (3, (1, 3, 1, MARK)));
+    assert_eq!((moved.1, moved.2), (4, (1, 4, 1, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -503,8 +561,8 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((3, 1)),
-        "the store already at layout 3 needs no step"
+        Ok((4, 1)),
+        "the store already at layout 4 needs no step"
     );
     assert_eq!(
         data_version(),
@@ -661,7 +719,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 1, 1, 0),
+        (1, 2, 1, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -672,7 +730,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
 fn from_connection_refuses_a_connection_with_a_temp_object() {
     let (dir, held) = store_with_rows("temp-object");
     let before = state(&connect(&dir));
-    for steps in [layout::STEPS, &[layout::STEPS[0], SECOND_STEP][..]] {
+    for steps in [layout::STEPS, &after_steps(&[SECOND_STEP])[..]] {
         let connection = connect(&dir);
         connection
             .execute_batch(
@@ -699,7 +757,7 @@ fn from_connection_refuses_a_connection_with_a_temp_object() {
 fn a_step_whose_marker_write_takes_no_effect_rolls_back() {
     let (dir, held) = store_with_rows("ignored-marker");
     let before = state(&connect(&dir));
-    let steps = [layout::STEPS[0], IGNORING_STEP];
+    let steps = after_steps(&[IGNORING_STEP]);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("an ignored update"),
         OpenError::Meta
@@ -715,7 +773,7 @@ fn a_step_whose_marker_write_takes_no_effect_rolls_back() {
 fn a_refused_commit_leaves_the_store_as_it_was() {
     let (dir, held) = store_with_rows("refused-commit");
     let before = state(&connect(&dir));
-    let steps = [layout::STEPS[0], DEFERRED_VIOLATION];
+    let steps = after_steps(&[DEFERRED_VIOLATION]);
     let connection = connect(&dir);
     connection
         .execute_batch("PRAGMA foreign_keys = ON")
@@ -940,7 +998,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
     let edits = [
         "DELETE FROM meta",
-        "UPDATE meta SET layout = 2",
+        "UPDATE meta SET layout = 3",
         "UPDATE meta SET form_level = 2",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
@@ -1721,9 +1779,9 @@ mod adapter {
     fn a_handle_opened_across_a_layout_step_commits() {
         let (dir, store) = store_with("stepped-commit", subject(1));
         drop(store);
-        let steps = [crate::layout::STEPS[0], super::SECOND_STEP];
+        let steps = super::after_steps(&[super::SECOND_STEP]);
         let stepped =
-            SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 2");
+            SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3");
         assert_eq!(stepped.commit(put(subject(2))), Ok(()));
         assert_eq!(stepped.fault(), None);
         drop(stepped);
@@ -1816,7 +1874,8 @@ mod adapter {
     /// checks that the decoded record holds the entry the read selected it by. commentlint: allow(JUDGE)
     #[test]
     fn an_index_column_that_disagrees_with_its_body_is_damage() {
-        use tod_core::ports::record_store::PageLimit;
+        use tod_core::ports::record_store::{DueIndex, IndexEntry, PageLimit};
+        use tod_core::records::{DestinationId, EffectKind, Operation, OperationId};
         let (first, second) = (event(1, "first"), event(2, "second"));
         let mut handled = event(3, "handled");
         handled.status = EventStatus::Handled;
@@ -1833,6 +1892,25 @@ mod adapter {
             at(),
         );
         settled.state = WaitState::Completed;
+        let other = task(6).id;
+        let deadline = CorrelationId::mint(at(), 7).expect("an id time inside the id range");
+        let mut open_wait = settled.clone();
+        (open_wait.correlation_id, open_wait.task) = (deadline, other);
+        open_wait.state = WaitState::Open;
+        let (effect, destination) = (
+            EffectKind::new("report").expect("a valid label"),
+            DestinationId::new("tracker").expect("a valid label"),
+        );
+        let compartment = CompartmentId::of(scope());
+        let operation = Operation::new(
+            OperationId::derive(compartment, owner.id, Serves::Goal, &effect, &destination),
+            owner.id,
+            ContentHash::of(b"operation"),
+            destination,
+            scope(),
+            compartment,
+            at(),
+        );
         let page = PageLimit::new(8).expect("a page limit");
         let key = |record: Record| hex(&record.key().to_bytes());
         let delivery = format!(
@@ -1850,6 +1928,19 @@ mod adapter {
             "UPDATE record SET open_wait_task = x'{}' WHERE kind = 4",
             hex(&owner.id.to_bytes())
         );
+        let retargeted = format!(
+            "UPDATE record SET operation_task = x'{}' WHERE kind = 5",
+            hex(&other.to_bytes())
+        );
+        let moved_deadline = format!(
+            "UPDATE record SET open_wait_deadline = x'{}' WHERE key = x'{}'",
+            hex(&(AT + 1).to_be_bytes()),
+            key(Record::Wait(open_wait.clone()))
+        );
+        let short_time = format!(
+            "UPDATE record SET claimable_from = x'00' WHERE key = x'{}'",
+            key(Record::Task(owner.clone()))
+        );
         type Read<'a> = &'a dyn Fn(&SqliteStore) -> Result<usize, PortErrorKind>;
         let by_delivery: Read<'_> = &|store| {
             let row = store.event_by_delivery(&second.delivery_id);
@@ -1864,10 +1955,27 @@ mod adapter {
             let rows = store.open_waits_of_task(owner.id, None, page);
             rows.map(|rows| rows.len()).map_err(|error| error.kind())
         };
-        let reads = [
+        let by_operation_task: Read<'_> = &|store| {
+            let rows = store.records_with(&IndexEntry::OperationTask(other), None, page);
+            rows.map(|rows| rows.len()).map_err(|error| error.kind())
+        };
+        let due = |index| {
+            move |store: &SqliteStore| {
+                let rows = store.records_due(index, Timestamp::from_millis(u64::MAX), None, page);
+                rows.map(|rows| rows.len()).map_err(|error| error.kind())
+            }
+        };
+        let (by_deadline, by_claimable) = (
+            due(DueIndex::OpenWaitDeadline),
+            due(DueIndex::ClaimableFrom),
+        );
+        let reads: [(String, Read<'_>, usize); 6] = [
             (delivery, by_delivery, 1),
             (pending, by_correlation, 0),
             (open, by_task, 0),
+            (retargeted, by_operation_task, 0),
+            (moved_deadline, &by_deadline, 1),
+            (short_time, &by_claimable, 1),
         ];
         for (edit, read, before) in reads {
             let dir = fresh("index-disagrees");
@@ -1878,6 +1986,8 @@ mod adapter {
                 Record::Event(handled.clone()),
                 Record::Task(owner.clone()),
                 Record::Wait(settled.clone()),
+                Record::Wait(open_wait.clone()),
+                Record::Operation(operation.clone()),
             ];
             let all = records.into_iter().fold(Transaction::new(), |all, record| {
                 all.put(record, Expect::Absent)
@@ -1894,6 +2004,45 @@ mod adapter {
             drop(store);
             remove(&dir);
         }
+    }
+
+    /// A due read past the largest time with a cursor of a later kind answers as the other reads do: an empty
+    /// page on a live and on a quarantined handle, and `Unavailable` once the handle closed its connection.
+    #[test]
+    fn a_due_read_past_the_largest_time_takes_the_handles_checks() {
+        use tod_core::ports::record_store::{DueIndex, PageLimit};
+        use tod_core::records::Key;
+        let dir = fresh("due-past-the-end");
+        let store = SqliteStore::create(&dir, clock()).expect("create");
+        let held = task(1);
+        store
+            .commit(put(Record::Task(held.clone())))
+            .expect("a task lands");
+        let last = Timestamp::from_millis(u64::MAX);
+        let wait = CorrelationId::mint(at(), 2).expect("an id time inside the id range");
+        let after = (last, Key::Wait(wait));
+        let read = |store: &SqliteStore| {
+            let rows =
+                store.records_due(DueIndex::ClaimableFrom, last, Some(&after), PageLimit::MAX);
+            rows.map_err(|error| error.kind())
+        };
+        assert_eq!(read(&store), Ok(Vec::new()), "a live handle");
+        store.raw().fault = Some(crate::Fault::other(Phase::Commit));
+        assert_eq!(read(&store), Ok(Vec::new()), "a quarantined handle");
+        drop(store.raw().connection.take().map(Connection::close));
+        assert_eq!(
+            read(&store),
+            Err(PortErrorKind::Unavailable),
+            "a closed handle"
+        );
+        let get = store.get(&Key::Task(held.id)).map_err(|error| error.kind());
+        assert_eq!(
+            get,
+            Err(PortErrorKind::Unavailable),
+            "the other reads answer alike"
+        );
+        drop(store);
+        remove(&dir);
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -2368,25 +2517,25 @@ fn a_refused_migration_beside_a_log_keeps_the_store_file_and_the_log() {
     let cases = [
         (
             "failing-step-log",
-            vec![layout::STEPS[0], SECOND_STEP, FAILING_STEP],
+            after_steps(&[SECOND_STEP, FAILING_STEP]),
             false,
             failed(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
         ),
         (
             "freezing-step-log",
-            vec![layout::STEPS[0], SECOND_STEP, FREEZING_STEP],
+            after_steps(&[SECOND_STEP, FREEZING_STEP]),
             false,
             failed(1811),
         ),
         (
             "ignored-marker-log",
-            vec![layout::STEPS[0], IGNORING_STEP],
+            after_steps(&[IGNORING_STEP]),
             false,
             OpenError::Meta,
         ),
         (
             "refused-commit-log",
-            vec![layout::STEPS[0], DEFERRED_VIOLATION],
+            after_steps(&[DEFERRED_VIOLATION]),
             true,
             failed(787),
         ),

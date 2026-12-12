@@ -1163,9 +1163,9 @@ mod conformance {
 
     mod record_store {
         use tod_core::ports::record_store::{
-            CommitError, Expect, Guard, InMemoryRecordStore, PageLimit, PendingSummary, Record,
-            RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned, conformance,
-            conformance_indexed,
+            CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
+            PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+            Versioned, conformance, conformance_indexed,
         };
         use tod_core::records::{
             Alias, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
@@ -1738,6 +1738,8 @@ mod conformance {
                         handle.pending_event_summary(&source),
                         handle.pending_events_by_correlation(correlation, None, limit),
                         handle.open_waits_of_task(task, None, limit),
+                        handle.records_with(&IndexEntry::WaitTask(task), None, limit),
+                        handle.records_due(DueIndex::OpenWaitDeadline, later, None, limit),
                     )
                 };
                 let one = PendingSummary::new(1, Some(later)).expect("a valid summary");
@@ -1745,21 +1747,24 @@ mod conformance {
                     Ok(Some(Versioned::new(pending.clone(), 1))),
                     Ok(one),
                     Ok(vec![Versioned::new(pending, 1)]),
+                    Ok(vec![Versioned::new(open.clone(), 1)]),
+                    Ok(vec![Versioned::new(open.clone(), 1)]),
                     Ok(vec![Versioned::new(open, 1)]),
                 );
                 assert_eq!(
                     reads(&worker),
                     expected,
-                    "a killed handle still answers the four reads"
+                    "a killed handle still answers the six indexed reads"
                 );
                 let mut handled = event;
                 handled.status = EventStatus::Handled;
                 let mut settled = wait;
                 settled.state = WaitState::Cancelled;
                 let handled = Record::Event(handled);
+                let settled = Record::Wait(settled);
                 let settle = Transaction::new()
                     .put(handled.clone(), Expect::Version(1))
-                    .put(Record::Wait(settled), Expect::Version(1));
+                    .put(settled.clone(), Expect::Version(1));
                 assert_eq!(
                     observer.commit(settle),
                     Ok(()),
@@ -1771,8 +1776,11 @@ mod conformance {
                     Ok(none),
                     Ok(Vec::new()),
                     Ok(Vec::new()),
+                    Ok(vec![Versioned::new(settled, 2)]),
+                    Ok(Vec::new()),
                 );
-                let rule = "a killed handle answers the four reads after another handle's commit";
+                let rule =
+                    "a killed handle answers the six indexed reads after another handle's commit";
                 assert_eq!(reads(&worker), expected, "{rule}");
             }
         }
