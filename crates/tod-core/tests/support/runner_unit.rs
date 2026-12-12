@@ -481,6 +481,8 @@ enum Fault {
     PollsTheLatestRun,
     /// A `stop` ends every accepted run.
     StopsEveryRun,
+    /// A `stop` of a run that an earlier `stop` named ends every accepted run.
+    SecondStopStopsEveryRun,
     /// After a `stop`, an answer under an answered number returns `Ok`.
     AnswersAfterAStop,
     /// After a second `stop`, a stopped run polls `Ended(Exited)`.
@@ -596,12 +598,21 @@ impl Runner for Wrong {
 
     fn stop(&self, run: CorrelationId) -> Result<(), PortError> {
         self.no_run(run)?;
-        let inner_ids: Vec<_> = {
+        let (repeated, inner_ids): (bool, Vec<_>) = {
             let mut seen = self.seen();
+            let repeated = seen.stops.contains(&run);
             seen.stops.push(run);
-            seen.runs.iter().map(|(_, inner)| *inner).collect()
+            (
+                repeated,
+                seen.runs.iter().map(|(_, inner)| *inner).collect(),
+            )
         };
-        if self.fault == Some(Fault::StopsEveryRun) {
+        let every = match self.fault {
+            Some(Fault::StopsEveryRun) => true,
+            Some(Fault::SecondStopStopsEveryRun) => repeated,
+            _ => false,
+        };
+        if every {
             for inner in inner_ids {
                 let _ = self.inner.stop(inner);
             }
@@ -660,6 +671,10 @@ fn the_poll_suite_fails_a_call_that_reaches_another_run() {
     the_poll_suite_fails(
         Fault::StopsEveryRun,
         "a stop of another run leaves this run's request outstanding",
+    );
+    the_poll_suite_fails(
+        Fault::SecondStopStopsEveryRun,
+        "the calls under an ended run's id leave another run's request outstanding",
     );
 }
 
