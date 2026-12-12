@@ -996,10 +996,8 @@ mod mix {
         dir.finish();
     }
 
-    /// Behind the record store's `open`, `open` syncs the record store's directory and checks the result: where commentlint: allow(JUDGE)
-    /// its owner can search and write that directory and cannot read it, the record store's own checks pass and commentlint: allow(JUDGE)
-    /// the directory cannot be opened for its sync, so `open` answers `Root` and returns no pair. A second commentlint: allow(JUDGE)
-    /// `open` with the mode back returns both stores. commentlint: allow(JUDGE)
+    /// `stores::open` holds the record directory handle across `SqliteStore::open`, then syncs the handle. At
+    /// mode 0300, `File::open` returns `PermissionDenied` for the record directory.
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     #[test]
     fn stores_open_refuses_a_record_store_whose_directory_sync_fails() {
@@ -1027,6 +1025,44 @@ mod mix {
             "{refused:?}"
         );
         drop(stores::open(&dir).expect("both stores open with the mode back"));
+        dir.finish();
+    }
+
+    /// Opening a FIFO for blocking reads waits until a writer connects.
+    #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+    #[test]
+    fn stores_open_refuses_a_fifo_at_the_record_store_name_without_opening_it() {
+        let dir = scratch("mix-stores-records-fifo");
+        made_blobs(&dir, &dir, &[]);
+        drop(
+            FsBlobStore::create(&dir.join(BLOBS), Durability::Full)
+                .expect("the blob store is made"),
+        );
+        dir.made_dir(dir.join(BLOBS));
+        let fifo = dir.made_file(dir.join(RECORDS));
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo starts");
+        assert!(made.success(), "mkfifo makes the FIFO");
+        let (send, receive) = std::sync::mpsc::channel();
+        let root = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let refused = stores::open(&root).map(drop);
+            send.send(refused).expect("the case waits for the answer");
+        });
+        let refused = receive
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("stores::open returns");
+        assert!(
+            matches!(
+                refused,
+                Err(stores::Error::Records(
+                    tod_store_sqlite::OpenError::NotRegularFile
+                ))
+            ),
+            "{refused:?}"
+        );
         dir.finish();
     }
 

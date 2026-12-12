@@ -46,8 +46,8 @@ pub enum Error {
     /// write it. commentlint: allow(JUDGE)
     NotPrivate,
     /// Resolving the root, reading the metadata of the root or of either store entry, making the root or setting commentlint: allow(JUDGE)
-    /// its mode, or syncing the root's parent, the blob store's directory or, behind the record store's `open`, commentlint: allow(JUDGE)
-    /// the record store's directory failed with this kind. commentlint: allow(JUDGE)
+    /// its mode, syncing the root's parent or the blob store's directory, or opening or syncing the held handle
+    /// on the record store's directory failed with this kind.
     Root(ErrorKind),
 }
 
@@ -114,21 +114,29 @@ pub fn create(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
 /// refusal comes before the record store's `open` runs; `open` then syncs the blob store's directory, so its commentlint: allow(JUDGE)
 /// marker's entry is behind a completed sync before a record handle exists. The record store's engine opens its commentlint: allow(JUDGE)
 /// log and index beside an existing store file, and the record store's `open` runs any pending layout step. commentlint: allow(JUDGE)
-/// `open` then syncs the record store's directory and checks the result before it returns the pair: after a clean commentlint: allow(JUDGE)
-/// close the engine removes its log, makes it again at its first read, and discards the result of its own sync commentlint: allow(JUDGE)
-/// of that directory, so the new log's entry is behind a checked sync before the record handle commits. commentlint: allow(JUDGE)
+/// `open` holds a handle on the record store's directory across `SqliteStore::open`, which makes the engine's
+/// log, and syncs that handle after `SqliteStore::open` returns.
 ///
 /// # Errors
 ///
 /// - `NotPrivate` for an existing root that is a link, another entry that is not a directory, or a directory that commentlint: allow(JUDGE)
 ///   its group or others can write. commentlint: allow(JUDGE)
 /// - `OneStore` for a root that holds one store name of the two. commentlint: allow(JUDGE)
-/// - `Root` if `open` fails to resolve `root`, read metadata of the root or either store entry, sync the blob commentlint: allow(JUDGE)
-///   store's directory, or, behind the record store's `open`, sync the record store's directory; the record commentlint: allow(JUDGE)
-///   handle is then dropped. commentlint: allow(JUDGE)
+/// - `Root` if `open` fails to resolve `root`, read metadata of the root or either store entry, or sync the blob
+///   store's directory, and, after `SqliteStore::open` returns, if the open or the sync of the record store's
+///   directory handle failed.
 /// - The adapters' refusals, the blob store's `NotDirectory` among them for a root that holds neither store. commentlint: allow(JUDGE)
 /// - `NotFull` when the blob store's durability is other than `Durability::Full`. commentlint: allow(JUDGE)
 pub fn open(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
+    open_with(root, held, File::sync_all)
+}
+
+/// Tests use `hold` to observe when the records directory opens and `sync` to inject a sync failure.
+fn open_with(
+    root: &Path,
+    hold: impl FnOnce(&Path) -> Result<File, ErrorKind>,
+    sync: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<(SqliteStore, FsBlobStore), Error> {
     let root = &absolute(root).map_err(Error::Root)?;
     admit(root)?;
     // The blob store's durability is judged before the record store's `open` can run a layout step. commentlint: allow(JUDGE)
@@ -137,10 +145,22 @@ pub fn open(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
         return Err(Error::NotFull);
     }
     sync_dir(&root.join(BLOBS)).map_err(Error::Root)?;
-    let records =
-        SqliteStore::open(&root.join(RECORDS), Arc::new(system_clock)).map_err(Error::Records)?;
-    sync_dir(&root.join(RECORDS)).map_err(Error::Root)?;
+    let dir = root.join(RECORDS);
+    // `hold` runs before `SqliteStore::open`, and an `Error::Records` comes ahead of an error of `hold`.
+    let handle = hold(&dir);
+    let records = SqliteStore::open(&dir, Arc::new(system_clock)).map_err(Error::Records)?;
+    handle
+        .and_then(|handle| sync(&handle).map_err(|error| error.kind()))
+        .map_err(Error::Root)?;
     Ok((records, blobs))
+}
+
+/// `held` checks the entry type before `File::open` because opening a FIFO can block.
+fn held(dir: &Path) -> Result<File, ErrorKind> {
+    match present(dir)? {
+        Some(found) if found.is_dir() => File::open(dir).map_err(|error| error.kind()),
+        _ => Err(ErrorKind::NotADirectory),
+    }
 }
 
 /// `path` as an absolute path with its trailing separator removed, so a metadata read of it reads a final link commentlint: allow(JUDGE)
@@ -196,4 +216,110 @@ fn sync_dir(dir: &Path) -> Result<(), ErrorKind> {
     File::open(dir)
         .and_then(|handle| handle.sync_all())
         .map_err(|error| error.kind())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fs::{self, DirBuilder, File};
+    use std::io::{self, ErrorKind};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::path::{Path, PathBuf};
+
+    use tod_store_sqlite::FILE_NAME;
+
+    use super::{BLOBS, Error, RECORDS, create, held, open, open_with};
+
+    /// A new case directory under the workspace's `target/tmp` that holds a pair `create` made and closed.
+    fn closed_pair(name: &str) -> PathBuf {
+        let base = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"));
+        fs::create_dir_all(base).expect("the scratch base is made");
+        let dir = base.join(format!("tod-stores-{name}-{}", std::process::id()));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("the case's directory is new");
+        drop(create(&dir).expect("both stores are made"));
+        dir
+    }
+
+    fn remove_pair(dir: &Path) {
+        let records = dir.join(RECORDS);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let file = records.join(format!("{FILE_NAME}{suffix}"));
+            if let Err(error) = fs::remove_file(&file) {
+                assert_eq!(error.kind(), ErrorKind::NotFound, "{file:?}");
+            }
+        }
+        fs::remove_file(dir.join(BLOBS).join("LAYOUT")).expect("the marker is removed");
+        for made in [records, dir.join(BLOBS), dir.to_path_buf()] {
+            fs::remove_dir(&made).unwrap_or_else(|error| panic!("{made:?}: {error}"));
+        }
+    }
+
+    fn identity(file: &File) -> (u64, u64) {
+        let found = file.metadata().expect("the handle's metadata reads");
+        (found.dev(), found.ino())
+    }
+
+    /// A clean close removes the record store's log. `open` opens its handle on the record store's directory
+    /// before the record store's `open` makes the log again, then syncs that same handle.
+    #[test]
+    fn open_holds_the_record_directory_before_the_engine_makes_its_log() {
+        let dir = closed_pair("held-before-log");
+        let records = dir.join(RECORDS);
+        let log = records.join(format!("{FILE_NAME}-wal"));
+        let absent = |path: &PathBuf| {
+            fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        };
+        assert!(absent(&log), "the clean close removed the log");
+        let (opened, synced) = (Cell::new(None), Cell::new(None));
+        let pair = open_with(
+            &dir,
+            |at| {
+                let handle = held(at)?;
+                opened.set(Some((identity(&handle), absent(&log))));
+                Ok(handle)
+            },
+            |handle| {
+                synced.set(Some(identity(handle)));
+                handle.sync_all()
+            },
+        )
+        .expect("both stores open");
+        let found = fs::symlink_metadata(&records).expect("the directory's metadata reads");
+        let directory = (found.dev(), found.ino());
+        assert_eq!(
+            opened.get(),
+            Some((directory, true)),
+            "the handle opens on the record store's directory while its log is absent"
+        );
+        assert_eq!(
+            synced.get(),
+            Some(directory),
+            "the sync runs on that handle"
+        );
+        assert!(!absent(&log), "the record store's open made its log");
+        drop(pair);
+        remove_pair(&dir);
+    }
+
+    /// When the held handle's sync returns `StorageFull`, `open` returns `Err(Error::Root(StorageFull))`.
+    /// A second `open` with the system's sync returns both stores.
+    #[test]
+    fn open_answers_root_where_the_held_handle_fails_its_sync() {
+        let dir = closed_pair("held-sync");
+        let synced = Cell::new(false);
+        let refused = open_with(&dir, held, |_| {
+            synced.set(true);
+            Err(io::Error::from(ErrorKind::StorageFull))
+        });
+        assert!(synced.get(), "open ran the handle's sync");
+        assert!(
+            matches!(refused, Err(Error::Root(ErrorKind::StorageFull))),
+            "{refused:?}"
+        );
+        drop(open(&dir).expect("both stores open with the system's sync"));
+        remove_pair(&dir);
+    }
 }

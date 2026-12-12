@@ -5023,3 +5023,37 @@ change". The allocation test compares regular-file blocks regardless of how the 
 blocks. The short-run child applies its selected fixture after the directory is claimed and before intake. Its
 umask clears the owner's write bit; the child checks mode 0700 before it plants a stray file or explicitly makes
 the directory read-only. Neither refusal depends on scheduling the parent during intake.
+
+### The wiring's `open` holds the record store's directory across the record store's `open`
+
+This replaces, in "The package `tod` wires the two stores behind two features", the sentences from "Behind the
+record store's `open` and ahead of the returned pair" to "acknowledge a commit through that log", and, in "The
+package `tod`'s cases hold what a planted defect would change", the words "and no case observes a sync that
+`open` makes". It answers C10 of the review panel's sixth round, which the decision panel held.
+
+`stores::open` opens a handle on `records` before `SqliteStore::open` runs and syncs that same handle after it
+returns. After a clean close the engine removes its log and makes it again at that `open`'s first read, and it
+discards the result of its own sync of the directory; a sync on a descriptor opened after the log exists can
+miss a writeback error that the engine's descriptor collected first, since Linux reports such an error to each
+descriptor that was open when it occurred. The held handle was open before the log existed, so its sync reports
+an error of the directory's write from that point on. An error that another descriptor reported before the
+handle opened, such as a peer's or an earlier failed call's, stays outside what this sync can report.
+
+The handle opens only where `symlink_metadata` reads a directory at `records`, so a FIFO there cannot block the
+call; any other entry goes to the record store's `open`, which refuses it as `NotRegularFile`. The record
+store's refusals come first: an error of the handle's open waits until `SqliteStore::open` returns, and then the
+handle's open error or its sync's error answers `Root` with the kind, and the record handle is dropped. The
+wiring's syncs of the root's parent in `create` and of the blob store's directory in `open` stand as before.
+
+The seam is a private function, `open_with`, that takes the handle's open and its sync as two closures; `open`
+passes the type-checked open and `File::sync_all`. It adds no public item. Two unit cases of `stores.rs`
+observe it: the handle opens on the record store's directory while the log of a cleanly closed store is absent,
+and the sync runs on that handle; and an error returned by that sync makes `open` answer `Root` with its kind.
+Both fail against the earlier order, with the handle's open behind `SqliteStore::open`. The two unit cases make
+their directory new under the workspace's `target/tmp` and remove the pair's files and directories by name, as
+the scratch rule asks, without the scratch helper: the library's unit-test binary takes the helper once, through
+`footprint.rs`, and Clippy's `duplicate_mod` refuses a second `#[path]` module of the same file. A case of
+`tests/mix.rs` puts a FIFO at `records` and requires `NotRegularFile` within 20 seconds.
+
+The record store's own `create`, `open` and `from_connection` (C1, and C10's second site) are the work of a
+defect ticket over both crates, by the lead's ruling, and this change leaves `crates/tod-store-sqlite` as it is.
