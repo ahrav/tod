@@ -4714,3 +4714,277 @@ new entry loosen a budget. A budget only tightens: a change may raise a higher-i
 lower-is-better one, and no entry moves a budget the other way. The reason is the measure gate, which compares
 each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
 measurement above a budget goes to the campaign's lead.
+
+## Formal evidence
+
+The entries of the first formal enrollment, which covers invariants 2, 3 and 6 with bounded proofs and a model.
+The link between the model and the code is a later ticket's, by the decision panel's ruling `ask:c9-link-later`,
+and its ledger row stays open. Each later ticket of the enrollment keeps this heading once and every line of the
+earlier tickets.
+
+### The enrollment's statements come from its companion issues byte for byte
+
+The enrollment's contract is five files: `verification/ledger.json` (one row for each agreed statement, with its
+source, fixed text, bounds, assumptions, label, witness, mutant and oracle, every row `open`),
+`verification/statements.md` (each row's sheet: its further fixed rules, witnesses, mutants and limits),
+`verification/project.yaml` (scope, fault model, tool pins, trusted base and frozen paths),
+`verification/findings-policy.md` and `verification/judges/formal.sh` (the rows' judge, a launcher that calls
+the workspace's runner for one row). The launcher runs once the runner lands with a later ticket of the
+enrollment. Until then each Kani row is run by the M1 gate's bare command `cargo kani --harness <name>` and read
+against its sheet's lines, and every row stays open; the M1 gate keeps those bare commands after the runner
+lands. The enrollment panel wrote the statements, and the enrollment specification's (#75) two
+companion issues carry each file between marker lines with its sha256. The first commit of the enrollment's
+first ticket adds the five files with exactly those bytes and nothing else, so the tree and the agreed text are
+compared byte for byte. An implementer writes only what a sheet leaves open: the harness code around a fixed
+block and its covers. A change of a contract file enters only by a ruling of the campaign's lead, in a commit of
+its own that names the ruling.
+
+### Two factorings expose the rules of invariants 2 and 6 to the proofs
+
+`OperationId::derive` keeps its signature and its digest. Its encoding moves into `OperationId::encode`, a
+`pub(crate)` function that takes the compartment, the task's id, the `serves` value and the kind and destination
+as byte slices, and feeds a sink the version byte, then each of the four encoded fields as its length in 8
+little-endian bytes and its bytes. `derive` hashes exactly what `encode` feeds, so a proof over the stream
+speaks about the digest's input without calling the hash. The unit test `digest_follows_the_recorded_encoding`
+pins version 1's bytes at a goal input and a finding input, unchanged.
+
+The fence comparison becomes `FencingToken::passes(self, stored: Option<Self>) -> bool`, in an `impl` block of
+its own after the counter macro's invocation: a presented token passes exactly where the task's row stands and
+its token equals the presented one, and an absent task fails. The in-memory record store's commit check calls it
+with the token of the task's row as it stood before the commit, and with `None` where no task row stands, which
+includes a task the same commit inserts. The kernel's own read-side test of the token stays, since it chooses the
+error a verb returns; the store's fence is the rule.
+
+Both factorings keep behavior: every test that the gate's default run executes passes unchanged, the record
+store's conformance suite among them, and no test file changed. The default filter skips the whole
+`integrity_i7_i8` binary, so its four cases, which fail on the base for the reason the reference kernel's entry
+above gives, did not run. The findings policy accepts these two factorings ahead of the proofs; any other change of production
+code for a proof's sake is a request to the campaign's lead.
+
+### One table scopes the prover's bare command to the core
+
+The root manifest holds `[workspace.metadata.kani.flags]` with the one key `package = ["tod-core"]`. The pinned
+Kani reads that table of the manifest where a run starts and turns it into its package flag, and cargo ignores
+it, so each judge's command `cargo kani --harness <name>` at the workspace's root builds the core and its
+dependencies alone under the prover's toolchain. Without the table each call would build every member, and a
+member that fails there would fail all three harnesses. The text `kani` stands in the root manifest on that
+header line alone, since a further key can turn a failing run green. The core's manifest holds it in one lint
+entry alone, which the next entry states.
+
+The compile probe decided the table over the fallback of no table. On the aarch64 worker, with Kani 0.68.0 and
+CBMC 6.11.0, a probe harness of three lines that calls `FencingToken::new` and `successor` ran twice. With the
+table, cargo's `Compiling` lines named the core and its dependencies alone (`serde`, `postcard`, `blake3` and
+their build and macro crates), the run ended with `VERIFICATION:- SUCCESSFUL` and
+`Complete - 1 successfully verified harnesses, 0 failures, 1 total.`, status 0, in 11.5 s of wall time. Without
+the table, the run also built `tod`, `tod-kernel` and `tod-sim`, each compiled under the prover's toolchain, and
+ended with the same two lines and status 0 in 4.3 s; that run reused the first run's build of the dependencies,
+so the two times are not comparable. The core with `serde` and `postcard` compiles under the
+prover's toolchain unchanged, so no line was reworded for the prover's build. The probe's harness was never
+committed.
+
+### The harness file holds three harnesses around the rows' fixed blocks
+
+All three harnesses stand in `crates/tod-core/src/proofs.rs`, declared by the two lines `#[cfg(kani)]` and
+`mod proofs;` at the end of the core's root module, so the ordinary build never compiles the file and
+`cfg(kani)` stands in source on that one declaration. The core's manifest holds the one lint entry
+`unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }`, so clippy accepts the `cfg`. No `kani` crate
+is declared and no production crate gains a dependency.
+
+- `kani_i3_wait_settles_once` holds the block of row `i3-wait-settles-once` and its 7 covers. It calls
+  `machines::wait` once with both states symbolic, so the rule holds for every pair of states, self-pairs
+  included. A refused move returns no new state, so the rule extends to every sequence of calls in which each
+  `Ok` result becomes the next call's source state and an `Err` leaves the source state unchanged; that step is
+  an inference from the one-call check, which the run itself does not cover. Two settlers that read the same
+  stored `Open` wait rely on the version guard of the wait's put, as the row's limits below state.
+- `kani_i2_operation_identity`, under `#[kani::unwind(75)]`, holds the blocks of rows `i2-operation-identity` and
+  `i2-operation-state`, 6 covers after the first and 2 after the second. The identity part compares two calls of
+  `OperationId::encode` against the harness's own statement of one action and never calls the hash.
+- `kani_i6_fencing` holds the block of row `i6-fencing` and its 6 covers: the successor of every 64-bit token,
+  and `FencingToken::passes` on every pair of tokens, present or absent, and on the old token presented after one
+  grant.
+
+The wait and operation-state checks map a symbolic byte to a state themselves, and each harness states its own
+predicates, so the prover adds no derive and no predicate to production code and the oracle stays apart from the
+code. A harness calls pure functions of
+the core and no port and no kernel verb. The file holds two `kani::assume` calls, both on the text lengths of the
+identity part, no stub and no should-panic attribute. The proof attribute stands on its own line, and no other
+function or module name holds one of the three harness names, since the prover's filter matches by substring.
+
+### The artifact map and the Kani subject list
+
+`verification/artifact-maps.json` is the campaign's default map with the statement ledger moved from `maps` to
+`records`, so `reach.py` selects no file for being the source of a quote the ledger cites at a fixed commit, this
+decision file among them. It adds three entries: `verification/conformance/*.json` under the kind of model
+links, a record entry for the digest record `verification/digests.json`, and a tool entry, `formal runner`, for
+`crates/xtask/**` and `.cargo/config.toml`. The map lands whole here, so no later ticket of the enrollment renames
+a kind.
+
+`verification/kani/subjects.json` names the harness file and, by harness, the files it proves from the
+repository's root: the state machines', the operation id's, the value types', and the files of the state enums,
+the ids and the references whose items the harnesses build. The list and the harness file's comments cite by
+path only those subjects and name every other file in words, so `reach.py` selects the subjects and no call
+site. The formal stage is taken by a change to the harness file or to any listed subject, and by a change to the
+model once its lane is enrolled. Before the runner lands, that ticket runs all three bare commands at a head that
+holds both changes. Once PR1b's lanes ticket lands the runner, it runs every lane through the runner at such a
+head. Once PR1b's records ticket lands the digest record, it also brings that record up to date there; an
+updated digest alone is no rerun.
+
+### Tool pins and what a worker needs
+
+The Kani rows are pinned to Kani 0.68.0 with CBMC 6.11.0, the Kani toolchain `nightly-2026-08-21` and the
+workspace's Rust 1.100.1. The model's lane pins Quint 0.35.0 and Apalache 0.63.0, and the later link's lane pins
+the Quint Rust evaluator v0.8.0 beside them. The `tools` lines of `verification/project.yaml` hold the five tool
+pins (Kani, CBMC, Quint, Apalache and the evaluator); the sheets, the bounds of the ledger row `model-code-link`
+and the project file's trusted base name them too, so a changed pin of the five tools is a change of contract
+files. The sheet of the Kani rows names the Kani toolchain and the workspace's Rust, and no `tools` line holds
+either, so a change of either Rust pin is a change of that sheet and enters as a contract change.
+`rust-toolchain.toml` holds the workspace's Rust alone, stands outside the contract files and moves only with
+the sheet.
+
+Each bare Kani command compiles the whole core and its dependencies under the Kani toolchain, an older nightly
+than the workspace's Rust, so a change anywhere in the core, in either manifest or in the lock file must also
+build there. The
+subject list decides which changes owe the formal stage; whether a change to another file of the core owes a
+build under the prover is the campaign's lead's to rule.
+
+By decision 12 of the enrollment specification (#75), a host that runs every lane holds these tools with a
+completed Kani 0.68.0 setup and its toolchain `nightly-2026-08-21`, the workspace's Rust, a C compiler, node,
+Java 21 and a Quint home directory that already holds that Apalache and, for the link's lane, that evaluator, so
+no lane downloads a tool. The three bare Kani commands of this ticket need only the completed Kani setup, CBMC,
+the workspace's Rust and a C compiler. Which host holds the tools is the campaign's driver's matter. The lanes run on a worker, outside the
+repository's hosted checks, and their lines stand in each pull request.
+
+### Results of the four Kani rows
+
+Each result carries the label `exhaustive-within-bounds`: the prover checked every input inside the row's
+bounds, under the row's assumptions, and says nothing outside them. None is a proof of the property in general.
+Tools: Kani 0.68.0, CBMC 6.11.0, Kani toolchain `nightly-2026-08-21`, workspace Rust 1.100.1, on the aarch64
+worker. Each run is the judge's bare command `cargo kani --harness <name>` at the workspace's root, which exited 0
+and printed `VERIFICATION:- SUCCESSFUL`, `Complete - 1 successfully verified harnesses, 0 failures, 1 total.` and
+the cover line, with no unwinding failure and no assertion of the harness file reported unreachable.
+
+- **`i3-wait-settles-once`**, `kani_i3_wait_settles_once`: `7 of 7 cover properties satisfied`, 3.7 s of wall
+  time. Bounds: two independent symbolic bytes mapped to all 4 × 4 pairs of wait states, self-pairs included;
+  one call of `machines::wait`, no setup transitions, no loop or unwind override. Assumptions: no `kani::assume`
+  call; the assertion assumes no caller or store behavior. Limits: all three kernel callers pass `Open`, either
+  in a wait just built or after a test or filter of the stored wait, and write only on `Ok`, so no caller
+  reaches a refused move from a settled state. Two settlers that read the same `Open` row rely on the version
+  guard of the put, which the store's suite checks for an ignored wait version; the sealed first-settlement case
+  is sequential, and no sealed case exercises that race. The 16-pair unit test already catches the changed
+  edges.
+- **`i2-operation-identity`** and **`i2-operation-state`**, one invocation of `kani_i2_operation_identity` under
+  `#[kani::unwind(75)]`: `8 of 8 cover properties satisfied`, 34.1 s of wall time, 28.9 s of it verification.
+  The identity part's label is `exhaustive-within-bounds` for the stream, not the digest.
+  Bounds: two calls of `OperationId::encode` over all 128-bit ids, both `serves` tags, each of four text lengths
+  0 to 4 and every byte, a stream of at most 74 bytes; and one call of `machines::operation` over all 3 × 5 pairs
+  from `Unknown`, `Confirmed` and `Failed`. Assumptions: exactly two `kani::assume` calls, both on the text
+  lengths, and neither restricts ids, tags, content, equality or edges; for the digest, `derive` hashes exactly `encode`'s stream and BLAKE3 gives different digests for the
+  compared different inputs, a trusted premise and no result of the run. Limits of the identity part: texts
+  above 4 bytes stay outside the check (the real bounds are 64 and 256 bytes); no hash call and no real attempt,
+  worker or payload, and those last inputs do not enter the signatures; `digest_follows_the_recorded_encoding`
+  pins version 1 at two inputs, one goal and one finding, with a 256-byte destination; no claim for longer texts
+  or for the kernel's choice of arguments. Limits of the state part: the row starts at a stored source state and sees neither the
+  delivery's classification nor the mark. No kernel verb calls `machines::operation` from `Unknown` to
+  `Dispatched` or to `Failed`. A receipt or lookup can settle `Unknown` to `Confirmed` through `store_outcome`.
+  The mark refuses `Unknown` in its own match; a send again from `Dispatched` after an empty lookup keeps the
+  state and makes no machine call. The 25-pair unit test already catches the added resend edge, and a mark that
+  sends from `Unknown` failed the sealed takeover case on 12 of 16 seeds tested. The shared invocation carries
+  the identity part's encoding limits.
+- **`i6-fencing`**, `kani_i6_fencing`: `6 of 6 cover properties satisfied`, 3.8 s of wall time. Bounds: every
+  pair of 64-bit tokens, the stored token present or absent, and the presented token's successor as the stored
+  token after one grant; one successor and one fence call per path, no loop or unwind override. Assumptions: no
+  `kani::assume` call; `FencingToken::new` starts at 0 and accepts every `u64`. Limits: no transaction or commit
+  is seen, and the earlier-token check is derived, composing the equality rule with the successor. That the
+  store's commit check judges the fence against the stored token before any put rests on the port's suite;
+  inside a kernel commit that puts or checks the task, the task's version expectation guards the write too.
+  In the enrollment's fault study, dropping the fence of `register_wait` and `mark` alone failed no test; the sealed invariant 6 case caught a bad
+  store comparison through a fence-only commit's error, not through an applied stale write. `bind` puts the
+  initial token under an absent expectation and later kernel puts keep the token read or store its successor
+  under the version read, while an unfenced store put can lower a token.
+
+The run of `kani_i2_operation_identity` also lists nine unreachable checks, each inside the prover's library or
+the standard library (pointer offsets, an alignment test, a formatting constructor, `abs_diff`), and three
+unsupported-construct checks there (`same_allocation`, `Location::caller` and the non-unwinding panic path), each
+with status `SUCCESS`; no check of the harness file is unreachable.
+
+The three first green runs took 41.6 s of wall time in sum. That sum is an estimate of what one full run of the
+three Kani lanes costs on this worker: it adds three single bare-command runs, each timed from its start to its
+exit, and leaves out the runner's own build and probes, which land with a later ticket. At `04db96b`, the commit
+that answers the pre-PR reviews, the three commands printed the same lines in 5.3 s, 34.2 s and 3.8 s, 43.3 s in
+sum, and every mutant run below was repeated there with the same verdict.
+
+Each owed mutant ran in a scratch copy of the tree under the row's bare command. Six ended with status 1,
+`VERIFICATION:- FAILED` and the row's message among the failed checks: the settled wait that accepts a cancel and
+the `Open` arm without `Cancelled` (invariant 3); the omitted field length and the finding's field that takes the
+task's id (identity); `Unknown` that accepts `Dispatched` (operation state); `<=` in `passes`, with both
+`i6: fence requires present equal token` and `i6: earlier token fails after one grant`. The seventh owed mutant,
+`checked_sub(1)` in `successor`, no longer compiles: the task engine port's constant for the first grant
+evaluates `FencingToken::INITIAL.successor()` at compile time and panics, and a mutant that breaks the build
+counts for nothing. The sheet's two further mutants of the same clause, `Some(self.0.wrapping_add(1))` and the
+unchanged grant `Some(self.0)`, each ended with status 1 and `i6: successor is the next value or none at
+maximum`, so the clause's assertion turns red under a change that compiles. By the ruling of the campaign's
+lead of 2026-12-11, the clause's owed red run is the sheet's next mutant of the same clause, `wrapping_add(1)`,
+with `Some(self.0)` beside it, and the first mutant's build failure stands recorded with its cause; no contract
+file changes.
+
+### The launcher refuses a bad call and keeps its own checkout
+
+This entry replaces, for `verification/judges/formal.sh` alone, the rule of "The enrollment's statements come
+from its companion issues byte for byte" that the five contract files keep the companion issues' bytes. Round 1
+of the review panel on the first ticket found three defects of the launcher. C1: for a relative `$0`, its `cd`
+followed `CDPATH`, so it could enter another checkout of the same layout and print that path on standard output.
+C2: it replaced itself with cargo, so cargo's own statuses, such as 101 for a failed build and 127 for an absent
+command, came back outside the launcher's statuses 0, 1 and 2. C3: it dropped every argument after the row id.
+By the decision panel's ruling `ask:c9-launcher-bytes` of 2026-12-11, which the campaign's lead carried, the
+launcher takes a new text of eleven lines: a call without exactly one nonempty row id ends with status 2; a
+failed `dirname` ends the launcher with status 2; the `cd` clears `CDPATH` and discards its output; and the
+runner runs as a child, whose statuses 0 and 1 pass through and whose every other status becomes 2. The launcher
+no longer replaces itself with the runner, so a caller that limits the run's time signals the process group. Its
+sha256 moves from `78186ab5b7b85e4fb13fca5df0ce7b87259a8de6d0fd0cc473f9af159010e220` to
+`2c96fca8b2275a90478fd1276d18193c2b391a2184b153c856787522bb4b4547`. The published companion issue keeps the
+earlier text, and no other contract file changes. This commit holds the launcher and this entry alone.
+
+### Further controls of the four Kani rows, and the limits they show
+
+A second pass over the four rows at the commit `cd12540` asked of each assertion whether it reaches the inputs
+its row names and whether it turns red when its line of the core is wrong. No statement, bound, cover or pin
+changed, and no contract file. Tools as above, on the aarch64 worker; each figure is one run, and the three bare
+commands ran twice on the unchanged tree first with the same lines (31.4 s and 31.6 s for
+`kani_i2_operation_identity`, 1.2 s to 1.4 s for the other two).
+
+- **Reach.** A scratch copy of the harness file with further covers behind the pinned ones had every one
+  satisfied: all 16 pairs of wait states; all 15 pairs of the operation's row; for the identity part, equal keys
+  of two goal calls and of two finding calls, the shortest stream of 66 bytes, streams of 74 bytes under equal
+  and under different keys, and two calls that differ in the scope alone, the tag alone, the subject alone, the
+  kind's bytes or length alone, the destination's bytes or length alone, and in one bit of the time part and of
+  the draw part of an id; for the fence, equal tokens at 0 and at `u64::MAX`, the first and the last grant, and
+  two tokens that differ in one high bit. `#[kani::unwind(74)]` fails the unwinding assertion and a 73-byte
+  buffer fails a bounds check, so the run writes and compares a stream of 74 bytes.
+- **Controls.** All fifteen mutants of the four sheets ran, the eight further ones included: fourteen end with
+  status 1, `VERIFICATION:- FAILED` and their clause's message, and `checked_sub(1)` still fails the build, as
+  above. 55 more changes of one or two lines, in `machines::wait`, in the result both machines share, in the arms
+  of `machines::operation` for the three source states its row names, in `OperationId::encode` and the id bytes
+  it reads, and in
+  `FencingToken::passes`, `successor`, `new` and `get` each turn red the clause that speaks about the changed
+  line. Each of the eight assertions fails under 4 to 23 of the 69 changes. Three of them pass every test of the
+  workspace: a text at the bound that loses its last byte, a successor that skips one value among 2^64, and a
+  finding that takes the task's id for one task in 256.
+- **What the harnesses pass by their statements.** Eight changes of the encoding's layout keep it injective
+  within the bound and pass the identity part: the version byte dropped or changed, the byte order of a length
+  and of an id, the order of the two texts, a tag's value, a one-byte length and a length taken modulo 8. The
+  tests refuse each, seven of them through `digest_follows_the_recorded_encoding` alone. Three changes of the
+  `Intended` and `Dispatched` arms of `machines::operation` and one of `machines::task` pass, since no row names
+  them; the unit tests of the machines refuse them. Five changes of how `derive` calls `encode` (no hashing,
+  swapped texts, a fixed `serves`) pass the identity part, which never calls `derive`, and fail the unit tests.
+  Four changes of how the store's commit check calls `passes` fail the store's suite; no harness calls the
+  store. So the prover checks the functions themselves for every input in the bounds, and tests at chosen inputs
+  check their two callers.
+- **The identity row's bound, shown by a change that nothing refuses.** With the length prefix dropped for texts
+  of 8 to 15 bytes, the kinds `abcdefgh` and `abcdefghi` with the destinations `ijklmnopq` and `jklmnopq` share
+  one stream and one operation id, and both the bare command and all 313 tests pass. Two more changes of the
+  same line pass both (a length of 8 written as 0, a length of 5 written as 4); their collisions need an empty
+  destination or a control byte in a kind, values the types refuse. A scratch copy of the harness with texts of
+  up to 8 bytes passes on the unchanged tree in 36.3 s of verification and turns all three red; up to 16 bytes
+  it takes 64.3 s and up to 32 bytes 155.0 s. The row keeps its bound of 4, a frozen bound: a wider bound and a
+  test over longer texts are asked of the campaign's lead for the next freeze. Until then the claim for texts
+  above 4 bytes is the sheet's: none.
