@@ -344,6 +344,22 @@ pub fn conformance_shared(
     );
     assert_eq!(observe(first.id), [wording], "one write under the id");
 
+    let [reverse, other_reverse] = records(OVERLAPPED_IDS + 1, wording);
+    assert_eq!(
+        lookup(destination, &reverse),
+        None,
+        "an unsent key is absent"
+    );
+    let landed = other
+        .deliver(&other_reverse, wording)
+        .expect("deliver answers");
+    assert_eq!(
+        lookup(destination, &reverse),
+        Some(landed),
+        "the first handle finds the other's write"
+    );
+    assert_eq!(observe(reverse.id), [wording], "one write under the id");
+
     let handles = [destination, other];
     let count = handles.len() * THREADS_PER_HANDLE;
     for n in 0..=OVERLAPPED_IDS {
@@ -356,45 +372,13 @@ pub fn conformance_shared(
             (records(n, payload)[side].clone(), payload)
         });
         let id = sent[0].0.id;
-        let barrier = std::sync::Barrier::new(count);
-        let released = AtomicUsize::new(0);
-        let receipts: Vec<Receipt> = std::thread::scope(|threads| {
-            // Each worker waits for its permit until every worker is spawned. A failed spawn drops the permits,
-            // and each waiting worker then returns without delivering.
-            let mut permits = Vec::with_capacity(count);
-            let mut running = Vec::with_capacity(count);
-            for (handle, (record, payload)) in handles.into_iter().zip(&sent) {
-                for _ in 0..THREADS_PER_HANDLE {
-                    let (permit, start) = std::sync::mpsc::channel::<()>();
-                    let barrier = &barrier;
-                    let released = &released;
-                    running.push(threads.spawn(move || {
-                        start.recv().ok()?;
-                        barrier.wait();
-                        // The `released` gate keeps every worker out of `deliver` until all workers have returned
-                        // from `barrier.wait()`.
-                        released.fetch_add(1, Ordering::SeqCst);
-                        while released.load(Ordering::SeqCst) < count {
-                            std::thread::yield_now();
-                        }
-                        Some(handle.deliver(record, payload))
-                    }));
-                    permits.push(permit);
-                }
-            }
-            for permit in permits {
-                permit
-                    .send(())
-                    .expect("a spawned worker waits for its permit");
-            }
-            let joined = running.into_iter().map(|thread| {
-                let delivered = thread.join().unwrap_or_else(|panic| resume_unwind(panic));
-                delivered
-                    .expect("every worker got its permit")
-                    .expect("deliver answers")
-            });
-            joined.collect()
-        });
+        if n != 0 {
+            assert!(
+                observe(id).is_empty(),
+                "fresh id {id:?} of round {n} holds no write before its race"
+            );
+        }
+        let receipts = race(handles, &sent, &|_| {});
         assert!(
             receipts.iter().all(|receipt| *receipt == receipts[0]),
             "{count} overlapping deliveries under id {id:?} of round {n} get one receipt: {receipts:?}"
@@ -423,5 +407,149 @@ pub fn conformance_shared(
                 "each handle finds the one write of round {n}"
             );
         }
+    }
+}
+
+/// One round of `conformance_shared`: `THREADS_PER_HANDLE` workers on each handle deliver that handle's record
+/// and payload of `sent`, and the round returns their receipts in spawn order. `spawning` runs before each spawn
+/// with the zero-based spawn index.
+fn race(
+    handles: [&dyn Destination; 2],
+    sent: &[(Operation, &[u8]); 2],
+    spawning: &dyn Fn(usize),
+) -> Vec<Receipt> {
+    let count = handles.len() * THREADS_PER_HANDLE;
+    let barrier = std::sync::Barrier::new(count);
+    let released = AtomicUsize::new(0);
+    std::thread::scope(|threads| {
+        // Each worker waits for its permit until every worker is spawned. A failed spawn drops the permits,
+        // and each waiting worker then returns without delivering.
+        let mut permits = Vec::with_capacity(count);
+        let mut running = Vec::with_capacity(count);
+        for (handle, (record, payload)) in handles.into_iter().zip(sent) {
+            for _ in 0..THREADS_PER_HANDLE {
+                spawning(running.len());
+                let (permit, start) = std::sync::mpsc::channel::<()>();
+                let barrier = &barrier;
+                let released = &released;
+                running.push(threads.spawn(move || {
+                    start.recv().ok()?;
+                    barrier.wait();
+                    // The `released` gate keeps every worker out of `deliver` until all workers have returned
+                    // from `barrier.wait()`.
+                    released.fetch_add(1, Ordering::SeqCst);
+                    while released.load(Ordering::SeqCst) < count {
+                        std::thread::yield_now();
+                    }
+                    Some(handle.deliver(record, payload))
+                }));
+                permits.push(permit);
+            }
+        }
+        for permit in permits {
+            permit
+                .send(())
+                .expect("a spawned worker waits for its permit");
+        }
+        let joined = running.into_iter().map(|thread| {
+            let delivered = thread.join().unwrap_or_else(|panic| resume_unwind(panic));
+            delivered
+                .expect("every worker got its permit")
+                .expect("deliver answers")
+        });
+        joined.collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// An in-memory destination that counts the `deliver` calls it forwards.
+    #[derive(Default)]
+    struct Counting {
+        store: InMemoryDestination,
+        delivered: AtomicUsize,
+    }
+
+    impl Destination for Counting {
+        fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+            self.delivered.fetch_add(1, Ordering::SeqCst);
+            self.store.deliver(operation, payload)
+        }
+
+        fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+            self.store.lookup(operation)
+        }
+    }
+
+    fn tracker() -> DestinationId {
+        DestinationId::new("tracker").expect("a valid destination")
+    }
+
+    /// The same record and payload for both handles of one round.
+    fn sent() -> [(Operation, &'static [u8]); 2] {
+        let at = Timestamp::from_millis(0);
+        let mint = "time 0 lies inside the id range";
+        let scope = ScopeId::mint(at, 1).expect(mint);
+        let compartment = CompartmentId::of(scope);
+        let task = TaskId::mint(at, 2).expect(mint);
+        let kind = EffectKind::new("race").expect("a valid label");
+        let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &tracker());
+        let payload: &'static [u8] = b"race";
+        let hash = ContentHash::of(payload);
+        let operation = Operation::new(id, task, hash, tracker(), scope, compartment, at);
+        [(operation.clone(), payload), (operation, payload)]
+    }
+
+    #[test]
+    fn a_failed_spawn_ends_the_round_before_any_delivery() {
+        let counting = Arc::new(Counting::default());
+        let racing = counting.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let handles: [&dyn Destination; 2] = [&*racing, &*racing];
+            // The fifth spawn fails while the first four workers wait for their permits.
+            let failing = |index: usize| assert_ne!(index, THREADS_PER_HANDLE, "the spawn fails");
+            let aborted = catch_unwind(AssertUnwindSafe(|| race(handles, &sent(), &failing)));
+            done.send(aborted.is_err())
+                .expect("the test waits for the round");
+        });
+        let rule = "a failed spawn ends the round within the bound";
+        let panicked = finished.recv_timeout(Duration::from_secs(60)).expect(rule);
+        assert!(panicked, "a failed spawn panics the round");
+        let delivered = counting.delivered.load(Ordering::SeqCst);
+        assert_eq!(delivered, 0, "no worker of the aborted round delivers");
+    }
+
+    #[test]
+    fn a_round_with_every_spawn_delivers_through_each_worker() {
+        let counting = Counting::default();
+        let receipts = race([&counting, &counting], &sent(), &|_| {});
+        assert_eq!(
+            receipts.len(),
+            2 * THREADS_PER_HANDLE,
+            "a receipt for each worker"
+        );
+        let rule = "the workers of one id get one receipt";
+        assert!(
+            receipts.iter().all(|receipt| *receipt == receipts[0]),
+            "{rule}"
+        );
+        let delivered = counting.delivered.load(Ordering::SeqCst);
+        assert_eq!(
+            delivered,
+            2 * THREADS_PER_HANDLE,
+            "each worker delivers once"
+        );
+        assert_eq!(
+            counting.store.writes(&tracker()).len(),
+            1,
+            "one write under the id"
+        );
     }
 }

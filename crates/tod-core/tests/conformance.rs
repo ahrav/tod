@@ -352,7 +352,46 @@ mod conformance {
             conformance_shared(&first, &second, &tracker, [b"one", b"two"], &observe, 5);
         }
 
-        /// The fault a `Faulty` destination shows.
+        /// `OwnSight::lookup` consults the shared store only for ids passed to this handle's `deliver`.
+        struct OwnSight<'a> {
+            store: &'a InMemoryDestination,
+            delivered: Mutex<Vec<OperationId>>,
+        }
+
+        impl Destination for OwnSight<'_> {
+            fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+                let mut delivered = self.delivered.lock().expect("no holder panicked");
+                delivered.push(operation.id);
+                self.store.deliver(operation, payload)
+            }
+
+            fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+                let delivered = self.delivered.lock().expect("no holder panicked");
+                if !delivered.contains(&operation.id) {
+                    return Ok(None);
+                }
+                self.store.lookup(operation)
+            }
+        }
+
+        #[test]
+        #[should_panic(expected = "the first handle finds the other's write")]
+        fn shared_suite_refuses_a_first_handle_that_sees_only_its_own_writes() {
+            let store = InMemoryDestination::new();
+            let first = OwnSight {
+                store: &store,
+                delivered: Mutex::new(Vec::new()),
+            };
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                let writes = store.writes(&tracker);
+                let held = writes.iter().filter(|write| write.operation_id() == id);
+                held.map(|write| write.payload().to_vec()).collect()
+            };
+            conformance_shared(&first, &store, &tracker, [b"one", b"two"], &observe, 9);
+        }
+
+        /// Race faults act on ids a worker thread wrote first.
         #[derive(Clone, Copy, PartialEq)]
         enum Fault {
             None,
@@ -360,7 +399,18 @@ mod conformance {
             LookupFindsNone,
             /// A `deliver` under a held id stores a second write and returns the first write's receipt.
             SecondWrite,
+            /// A `deliver` under a held id from a thread other than the id's writer replaces the held payload
+            /// and returns the held receipt.
             OverwriteOnRetry,
+            /// A `deliver` from another thread under a worker's write stores a second write and returns the
+            /// held receipt.
+            SecondWriteInRace,
+            /// A `deliver` from another thread under a worker's write returns a receipt of its own.
+            OwnReceiptInRace,
+            /// A worker's `deliver` under the building thread's write returns another receipt.
+            OtherReceiptOnRetry,
+            /// `lookup` answers `None` for a worker's write.
+            LookupMissesRaced,
         }
 
         struct ControlWrite {
@@ -370,8 +420,10 @@ mod conformance {
             writer: std::thread::ThreadId,
         }
 
+        /// `Faulty` uses `fault` to select the `Destination` behavior under test.
         struct Faulty {
             fault: Fault,
+            maker: std::thread::ThreadId,
             writes: Mutex<Vec<ControlWrite>>,
         }
 
@@ -379,6 +431,7 @@ mod conformance {
             fn judged(fault: Fault) {
                 let destination = Self {
                     fault,
+                    maker: std::thread::current().id(),
                     writes: Mutex::new(Vec::new()),
                 };
                 let tracker = DestinationId::new("tracker").expect("a valid destination");
@@ -388,10 +441,25 @@ mod conformance {
                     held.map(|write| write.payload.clone()).collect()
                 };
                 let payloads: [&[u8]; 2] = [b"one", b"two"];
-                if fault == Fault::OverwriteOnRetry {
-                    conformance_shared(&destination, &destination, &tracker, payloads, &observe, 7);
-                } else {
-                    conformance(&destination, &tracker, payloads, &observe, 7);
+                let shared = |run| {
+                    conformance_shared(
+                        &destination,
+                        &destination,
+                        &tracker,
+                        payloads,
+                        &observe,
+                        run,
+                    );
+                };
+                match fault {
+                    Fault::None => {
+                        conformance(&destination, &tracker, payloads, &observe, 7);
+                        shared(8);
+                    }
+                    Fault::LookupFindsNone | Fault::SecondWrite => {
+                        conformance(&destination, &tracker, payloads, &observe, 7);
+                    }
+                    _ => shared(7),
                 }
             }
         }
@@ -400,27 +468,34 @@ mod conformance {
             fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
                 let mut writes = self.writes.lock().expect("no holder panicked");
                 let caller = std::thread::current().id();
-                let held = writes.iter_mut().find(|write| write.id == operation.id);
-                let held = held.map(|write| {
-                    if self.fault == Fault::OverwriteOnRetry && caller != write.writer {
-                        write.payload = payload.to_vec();
-                    }
-                    write.receipt.clone()
-                });
-                if self.fault != Fault::SecondWrite
-                    && let Some(receipt) = held
-                {
-                    return Ok(receipt);
-                }
                 let text = format!("receipt-{}", writes.len() + 1);
-                let receipt = held.unwrap_or(Receipt::new(&text).expect("a valid receipt"));
-                writes.push(ControlWrite {
+                let fresh = Receipt::new(&text).expect("a valid receipt");
+                let write = |receipt: &Receipt| ControlWrite {
                     id: operation.id,
                     payload: payload.to_vec(),
                     receipt: receipt.clone(),
                     writer: caller,
-                });
-                Ok(receipt)
+                };
+                let Some(at) = writes.iter().position(|write| write.id == operation.id) else {
+                    writes.push(write(&fresh));
+                    return Ok(fresh);
+                };
+                let (writer, held) = (writes[at].writer, writes[at].receipt.clone());
+                let raced = writer != self.maker && caller != writer;
+                let retried = writer == self.maker && caller != self.maker;
+                match self.fault {
+                    Fault::OverwriteOnRetry if caller != writer => {
+                        writes[at].payload = payload.to_vec();
+                    }
+                    Fault::SecondWrite => writes.push(write(&held)),
+                    Fault::SecondWriteInRace if raced => writes.push(write(&held)),
+                    Fault::OwnReceiptInRace if raced => return Ok(fresh),
+                    Fault::OtherReceiptOnRetry if retried => {
+                        return Ok(Receipt::new("retry").expect("a valid receipt"));
+                    }
+                    _ => {}
+                }
+                Ok(held)
             }
 
             fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
@@ -429,7 +504,12 @@ mod conformance {
                 }
                 let writes = self.writes.lock().expect("no holder panicked");
                 let held = writes.iter().find(|write| write.id == operation.id);
-                Ok(held.map(|write| write.receipt.clone()))
+                let missed = |write: &&ControlWrite| {
+                    self.fault == Fault::LookupMissesRaced && write.writer != self.maker
+                };
+                Ok(held
+                    .filter(|write| !missed(write))
+                    .map(|write| write.receipt.clone()))
             }
         }
 
@@ -454,6 +534,30 @@ mod conformance {
         #[should_panic(expected = "concurrent retries keep the original payload")]
         fn shared_suite_refuses_overwrite_on_concurrent_retry() {
             Faulty::judged(Fault::OverwriteOnRetry);
+        }
+
+        #[test]
+        #[should_panic(expected = "concurrent retries return the original receipt")]
+        fn shared_suite_refuses_another_receipt_on_retry() {
+            Faulty::judged(Fault::OtherReceiptOnRetry);
+        }
+
+        #[test]
+        #[should_panic(expected = "of round 1 get one receipt")]
+        fn shared_suite_refuses_two_receipts_in_a_race() {
+            Faulty::judged(Fault::OwnReceiptInRace);
+        }
+
+        #[test]
+        #[should_panic(expected = "of round 1 hold one write of one payload")]
+        fn shared_suite_refuses_a_second_write_in_a_race() {
+            Faulty::judged(Fault::SecondWriteInRace);
+        }
+
+        #[test]
+        #[should_panic(expected = "each handle finds the one write of round 1")]
+        fn shared_suite_refuses_a_lookup_that_misses_a_raced_write() {
+            Faulty::judged(Fault::LookupMissesRaced);
         }
 
         /// One `deliver` call as a `Recording` handle received it.
@@ -508,14 +612,22 @@ mod conformance {
             conformance_shared(&handle(0), &handle(1), &tracker, payloads, &observe, 8);
 
             let calls = calls.into_inner().expect("no holder panicked");
-            let (sequential, concurrent) = calls.split_at(2);
+            let (sequential, concurrent) = calls.split_at(3);
             let (retries, raced) = concurrent.split_at(8);
             let sent = |call: &Call| (call.side, call.id, call.payload.clone());
-            let first = sequential[0].id;
+            let (first, reverse) = (sequential[0].id, sequential[2].id);
             assert_eq!(
                 sequential.iter().map(sent).collect::<Vec<_>>(),
-                [(0, first, b"one".to_vec()), (1, first, b"two".to_vec())],
-                "in sequence, each handle delivers once under one id, with a payload of its own"
+                [
+                    (0, first, b"one".to_vec()),
+                    (1, first, b"two".to_vec()),
+                    (1, reverse, b"one".to_vec())
+                ],
+                "in sequence, each handle delivers once under one id with a payload of its own, then the other handle alone writes a second id"
+            );
+            assert_ne!(
+                first, reverse,
+                "the second sequential id is an id of its own"
             );
             let tasks = [sequential[0].task, sequential[1].task];
             assert_ne!(tasks[0], tasks[1], "the two handles deliver for two tasks");
@@ -545,7 +657,7 @@ mod conformance {
             }
 
             assert_eq!(raced.len(), 32 * 8, "32 ids take eight deliveries each");
-            let mut ids = vec![first];
+            let mut ids = vec![first, reverse];
             let mut earlier: Option<[Vec<u8>; 2]> = None;
             for round in raced.chunks(8) {
                 let id = round[0].id;
