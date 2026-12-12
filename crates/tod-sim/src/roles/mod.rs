@@ -366,7 +366,10 @@ mod tests {
         let sent = fenced(slot, Verb::Dispatch(operation), |kernel, lease| {
             kernel.dispatch(lease, operation)
         });
-        sent.expect("a lease").expect("a dispatch")
+        assert!(sent.is_some(), "the slot holds a lease");
+        let snapshot = rig.shared.world.snapshot();
+        let stored = snapshot.operations().find(|held| held.id == operation);
+        stored.expect("the stored operation").state
     }
 
     #[test]
@@ -387,12 +390,18 @@ mod tests {
             1,
             "the refused claim is not made again on unchanged state"
         );
-        rig.shared.world.move_store(expiry);
+        rig.shared
+            .world
+            .move_store(Timestamp::from_millis(expiry.as_millis() - 1));
         assert_eq!(claim(&mut second, &work), Ok(Did::Acted));
         assert_eq!(
             starts(&rig, B, claims),
             2,
             "a moved store clock admits the claim again"
+        );
+        assert!(
+            second.lease().is_none(),
+            "the lease is live before its expiry"
         );
         second.drop_lease();
         let past = Timestamp::from_millis(expiry.as_millis() + 1);
@@ -634,7 +643,12 @@ mod tests {
         assert_eq!(starts(&rig, A, claims), 1);
         rig.shared.world.move_store(past(expiry));
         assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
-        assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
+        let own = |verb: &Verb| matches!(verb, Verb::Claim(at) if *at == task);
+        assert_eq!(
+            starts(&rig, A, own),
+            2,
+            "the claim starts past the expiry; the contract leaves its answer open"
+        );
     }
 
     #[test]
@@ -852,6 +866,32 @@ mod tests {
             let finishes = |verb: &Verb| matches!(verb, Verb::CommitStep { handled, .. } if handled.is_empty());
             assert_eq!(starts(&rig, A, finishes), 0);
         }
+    }
+
+    #[test]
+    fn step_verb_marks_every_handled_event_wait_and_intent_of_the_step() {
+        let events =
+            [4, 5].map(|draw| tod_core::records::EventId::mint(START, draw).expect("an id"));
+        let waits = [6, 7].map(|draw| CorrelationId::mint(START, draw).expect("an id"));
+        let deadline = Timestamp::from_millis(START.as_millis() + 600_000);
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let requests = waits.map(|id| WaitRequest::new(id, trigger, deadline, rule));
+        let effects = [0, 1].map(|ordinal| {
+            let kind = EffectKind::new("send").expect("a label");
+            EffectRequest::new(kind, to(ordinal), b"x".to_vec())
+        });
+        let step = Step::new(
+            events.to_vec(),
+            requests.to_vec(),
+            effects.to_vec(),
+            StepEnd::Park,
+        );
+        let expected = Verb::CommitStep {
+            handled: events.to_vec(),
+            waits: waits.to_vec(),
+            destinations: vec![to(0), to(1)],
+        };
+        assert_eq!(step_verb(&step), expected);
     }
 
     #[test]
