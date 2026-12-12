@@ -423,13 +423,13 @@ impl ModeRun {
 ///
 /// ```compile_fail,E0616
 /// let mut run = tod_sim::limbo::run(0);
-/// run.modes.pop();
+/// let _ = &mut run.modes;
 /// ```
 ///
 /// ```compile_fail,E0615
 /// let run = tod_sim::limbo::run(0);
 /// let mut arm = run.modes()[0].episodes[0].ledger.clone();
-/// arm.sends = u64::MAX;
+/// let _ = &mut arm.sends;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
