@@ -267,6 +267,26 @@ mod conformance {
                 });
                 held.collect::<Vec<_>>()
             };
+            for (to, landed) in [(&tracker, [1, 2]), (&mail, [3, 4])] {
+                let sends = destination.sends(to);
+                let first = *sends.first().expect("the suite sends to each destination");
+                let second = *sends.last().expect("the suite sends to each destination");
+                assert_eq!(
+                    sends,
+                    [first, first, second],
+                    "sends holds the suite's first id twice and its second once, in call order"
+                );
+                assert_ne!(first, second, "the suite sends two operation ids");
+                let wording = payloads[0].to_vec();
+                assert_eq!(
+                    held(&destination, to),
+                    [
+                        (first, wording.clone(), receipt(landed[0])),
+                        (second, wording, receipt(landed[1])),
+                    ],
+                    "writes holds one write for each id the suite sent, with the first payload and a receipt counted across destinations"
+                );
+            }
             let fresh = InMemoryDestination::new();
             let (lost, dropped, both) = (
                 operation(1, &tracker, b"lost"),
@@ -1787,6 +1807,24 @@ mod conformance {
             let task = TaskId::mint(at, 1).expect(mint);
             let correlation = CorrelationId::mint(at, 1).expect(mint);
             conformance(&router, &unbound, task, correlation);
+
+            let other_scope = ScopeId::mint(at, 2).expect(mint);
+            let mut other = Event::new(
+                EventId::mint(at, 2).expect(mint),
+                DeliveryId::new(
+                    SourceId::new("conformance-other").expect("a valid source"),
+                    DeliveryKey::new("router-2").expect("a valid key"),
+                ),
+                unbound.kind.clone(),
+                ContentHash::of(b"other router event"),
+                other_scope,
+                CompartmentId::of(other_scope),
+                unbound.created_at,
+            );
+            other.subjects.push(SubjectId::mint(at, 2).expect(mint));
+            let other_task = TaskId::mint(at, 2).expect(mint);
+            let other_correlation = CorrelationId::mint(at, 2).expect(mint);
+            conformance(&router, &other, other_task, other_correlation);
         }
     }
 
