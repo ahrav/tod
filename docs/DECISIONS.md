@@ -5049,7 +5049,9 @@ The seam is a private function, `open_with`, that takes the handle's open and it
 passes the type-checked open and `File::sync_all`. It adds no public item. Two unit cases of `stores.rs`
 observe it: the handle opens on the record store's directory while the log of a cleanly closed store is absent,
 and the sync runs on that handle; and an error returned by that sync makes `open` answer `Root` with its kind.
-Both fail against the earlier order, with the handle's open behind `SqliteStore::open`. The two unit cases make
+Of the two, the case that observes the log absent at the moment of the hold fails where the hold moves
+behind `SqliteStore::open`; the case that injects a sync error observes that the error is not dropped and
+passes under either order. The two unit cases make
 their directory new under the workspace's `target/tmp` and remove the pair's files and directories by name, as
 the scratch rule asks, without the scratch helper: the library's unit-test binary takes the helper once, through
 `footprint.rs`, and Clippy's `duplicate_mod` refuses a second `#[path]` module of the same file. A case of
