@@ -61,7 +61,7 @@ impl DueWait {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct WakeContext {
     pub task: Task,
     pub goal_versions: Vec<GoalVersion>,
@@ -89,7 +89,7 @@ impl WakeContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub handled: Vec<EventId>,
     pub waits: Vec<WaitRequest>,
@@ -114,7 +114,7 @@ impl Step {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepEnd {
     Continue,
     Park,
@@ -123,7 +123,7 @@ pub enum StepEnd {
 
 /// `correlation_id` identifies the awaited event. The wait can time out once `RecordStore::now` reaches
 /// `deadline`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct WaitRequest {
     pub correlation_id: CorrelationId,
     pub trigger: Trigger,
@@ -163,7 +163,7 @@ pub enum SettleOutcome {
     NotRegistered,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ToolRequest {
     pub input: Vec<u8>,
 }
@@ -175,7 +175,7 @@ impl ToolRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct EffectRequest {
     pub kind: EffectKind,
     pub destination: DestinationId,
@@ -208,7 +208,7 @@ impl ChangeRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     pub text: Statement,
 }

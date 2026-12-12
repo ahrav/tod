@@ -1841,17 +1841,217 @@ mod conformance {
     }
 
     mod runner {
-        use tod_core::ports::runner::{InMemoryRunner, conformance};
-        use tod_core::records::{TaskId, Timestamp};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::runner::{
+            FailedCall, InMemoryRunner, PeerMove, RunEvent, RunPoll, Runner, ScriptedPeer,
+            Submitted, SuiteScript, conformance, conformance_polls,
+        };
+        use tod_core::records::{ContentHash, CorrelationId, TaskId, Timestamp};
+        use tod_core::run::{RunReply, RunRequest};
+
+        /// `SuiteScript::Echo`'s peer: it exits after reply number `asks`.
+        struct Echo {
+            asks: u32,
+            replies: u32,
+        }
+
+        impl ScriptedPeer for Echo {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                let Some(reply) = reply else {
+                    return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
+                };
+                self.replies += 1;
+                if self.replies >= self.asks {
+                    return PeerMove::Exit;
+                }
+                if let RunReply::Correlation(id) = reply {
+                    let digest = ContentHash::of(&id.to_bytes());
+                    PeerMove::Ask(RunRequest::ModelCall(digest.as_bytes().to_vec()))
+                } else {
+                    PeerMove::Hang
+                }
+            }
+        }
+
+        /// `SuiteScript::AskThenHang`'s peer.
+        struct AskThenHang;
+
+        impl ScriptedPeer for AskThenHang {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                if reply.is_none() {
+                    PeerMove::Ask(RunRequest::ModelCall(Vec::new()))
+                } else {
+                    PeerMove::Hang
+                }
+            }
+        }
 
         #[test]
         fn in_memory() {
             let runner = InMemoryRunner::default();
-            let tasks = [1, 2].map(|n| {
-                TaskId::mint(Timestamp::from_millis(5), n).expect("a time inside the id range")
-            });
+            let tasks = [1, 2].map(task);
             conformance(&runner, tasks, 1);
             conformance(&runner, tasks, 2);
+            let fresh = InMemoryRunner::default();
+            conformance(&fresh, tasks, 1);
+
+            conformance_polls(
+                &runner,
+                &|script| arm(&runner, script),
+                &|| {},
+                1,
+                tasks[0],
+                3,
+            );
+
+            submit_dropped_accepts_nothing();
+            submit_applied_accepts_the_run_once();
+            a_failed_answer_leaves_the_request_outstanding();
+
+            fn arm(runner: &InMemoryRunner, script: SuiteScript) {
+                runner.on_submit(match script {
+                    SuiteScript::Echo { asks } => {
+                        Box::new(move |_| Box::new(Echo { asks, replies: 0 }))
+                    }
+                    SuiteScript::AskThenHang => Box::new(|_| Box::new(AskThenHang)),
+                });
+            }
+
+            fn task(draw: u128) -> TaskId {
+                TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range")
+            }
+
+            /// The 9 ms timestamp distinguishes these run ids from suite ids minted at 0 ms.
+            fn run_id(draw: u128) -> CorrelationId {
+                CorrelationId::mint(Timestamp::from_millis(9), draw)
+                    .expect("a time inside the id range")
+            }
+
+            fn first_request() -> RunPoll {
+                RunPoll::Asked {
+                    seq: 1,
+                    request: RunRequest::ModelCall(Vec::new()),
+                }
+            }
+
+            fn submit_dropped_accepts_nothing() {
+                let kinds = [
+                    PortErrorKind::Unavailable,
+                    PortErrorKind::Refused,
+                    PortErrorKind::OutcomeUnknown,
+                ];
+                for (draw, kind) in (1..).zip(kinds) {
+                    let runner = InMemoryRunner::default();
+                    arm(&runner, SuiteScript::AskThenHang);
+                    let run = run_id(draw);
+                    runner.fail_next(FailedCall::SubmitDropped, kind);
+                    assert_eq!(
+                        runner.submit(run, task(1)).map_err(|error| error.kind()),
+                        Err(kind),
+                        "the dropped submission returns the armed kind"
+                    );
+                    assert_eq!(
+                        runner.runs(),
+                        Vec::new(),
+                        "a dropped submission accepts nothing"
+                    );
+                    assert_eq!(
+                        runner.poll(run).map_err(|error| error.kind()),
+                        Err(PortErrorKind::Refused),
+                        "the id holds no run"
+                    );
+                    assert_eq!(
+                        runner.submit(run, task(1)),
+                        Ok(Submitted::New),
+                        "the id stayed free"
+                    );
+                }
+            }
+
+            fn submit_applied_accepts_the_run_once() {
+                let runner = InMemoryRunner::default();
+                let made = Arc::new(AtomicU32::new(0));
+                let counter = Arc::clone(&made);
+                runner.on_submit(Box::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Box::new(AskThenHang)
+                }));
+                let run = run_id(4);
+                runner.fail_next(FailedCall::SubmitApplied, PortErrorKind::OutcomeUnknown);
+                assert_eq!(
+                    runner.submit(run, task(1)).map_err(|error| error.kind()),
+                    Err(PortErrorKind::OutcomeUnknown),
+                    "the applied submission loses its answer"
+                );
+                assert_eq!(
+                    runner.runs(),
+                    vec![run],
+                    "the applied submission accepted the run"
+                );
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::Duplicate),
+                    "the repeat"
+                );
+                assert_eq!(runner.poll(run), Ok(first_request()), "the run's peer asks");
+                assert_eq!(
+                    made.load(Ordering::SeqCst),
+                    1,
+                    "one peer was made for the id"
+                );
+                let other_kind = std::panic::catch_unwind(|| {
+                    InMemoryRunner::default()
+                        .fail_next(FailedCall::SubmitApplied, PortErrorKind::Refused);
+                });
+                assert!(
+                    other_kind.is_err(),
+                    "an applied submission fails with OutcomeUnknown alone"
+                );
+            }
+
+            fn a_failed_answer_leaves_the_request_outstanding() {
+                let runner = InMemoryRunner::default();
+                arm(&runner, SuiteScript::AskThenHang);
+                let run = run_id(5);
+                let reply = RunReply::Correlation(run_id(6));
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::New),
+                    "a fresh id is new"
+                );
+                assert_eq!(runner.poll(run), Ok(first_request()), "the peer asks");
+                runner.fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+                assert_eq!(
+                    runner
+                        .answer(run, 1, reply.clone())
+                        .map_err(|error| error.kind()),
+                    Err(PortErrorKind::Unavailable),
+                    "the failed answer returns the armed kind"
+                );
+                assert_eq!(
+                    runner.log(run),
+                    vec![RunEvent::Asked(1)],
+                    "no reply was delivered"
+                );
+                assert_eq!(
+                    runner.poll(run),
+                    Ok(first_request()),
+                    "request 1 stays outstanding"
+                );
+                assert_eq!(
+                    runner.answer(run, 1, reply.clone()),
+                    Ok(()),
+                    "the next answer delivers"
+                );
+                assert_eq!(
+                    runner.log(run),
+                    vec![RunEvent::Asked(1), RunEvent::Answered(1, reply)],
+                    "one hand-over and one delivery"
+                );
+            }
         }
     }
 
