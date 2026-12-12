@@ -1357,6 +1357,28 @@ mod tests {
     }
 
     #[test]
+    fn the_judge_counts_an_action_at_the_last_instant_of_the_clock() {
+        let week = Week {
+            commitments: vec![commitment(Kind::Time, 0, u64::MAX, None)],
+            ..Week::default()
+        };
+        let last = Action {
+            commitment: 0,
+            at: u64::MAX,
+        };
+        let arm = Arm {
+            actions: vec![last],
+            ..Arm::default()
+        };
+        let counts = judge(&week, &arm);
+        assert_eq!(
+            (counts.on_time, counts.misses, counts.false_alarms),
+            (1, 0, 0),
+            "the day's end is capped at the clock's last instant"
+        );
+    }
+
+    #[test]
     fn a_baseline_queries_the_ledger_the_clock_and_each_pending_channel_and_acts_at_its_wakes() {
         let minute = |m: u64| at(0, m);
         let commitments = vec![
