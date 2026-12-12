@@ -2,6 +2,8 @@
 //! the operation id must mark where the kind ends. The sample is the 6,112 splits of the prefixes of 2 to 128
 //! bytes with kinds of up to 64 bytes, and the cases claim that `OperationId::derive` gives them distinct ids.
 
+// `mod records` puts the cases under the filter `records::`, which also selects the cases of
+// `tests/records.rs`.
 mod records {
     mod operation_id {
         use std::collections::HashMap;
@@ -37,6 +39,8 @@ mod records {
             assert_eq!(kept.len(), 6_112);
         }
 
+        /// The two actions have identical concatenated kind and destination bytes, so `OperationId::derive`
+        /// must distinguish the 8-byte and 9-byte kinds.
         #[test]
         fn the_named_pair_gets_two_ids() {
             assert_ne!(
