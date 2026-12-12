@@ -1648,6 +1648,72 @@ mod acceptance {
                 WaitState::Completed,
             ];
             assert_eq!(parked_states, want, "{run}");
+
+            let page = PageLimit::MAX.get();
+            let wide = fixture_task(&rig, child, None);
+            let wide_lease = holder.kernel.claim(wide).unwrap();
+            let mut wide_operations: Vec<OperationId> = (0..=page)
+                .map(|n| {
+                    let kind = EffectKind::new(&format!("wide-{n}-{}", stream.draw())).unwrap();
+                    let effect = EffectRequest::new(kind, tracker(), vec![]);
+                    holder.kernel.request_effect(&wide_lease, effect).unwrap()
+                })
+                .collect();
+            wide_operations.sort();
+            let far = store_now(&rig) + 100 * LEASE_TERM_MS;
+            let mut wide_waits: Vec<CorrelationId> = (0..=page)
+                .map(|_| {
+                    let correlation = CorrelationId::mint(rig.at(), seeded(&mut stream)).unwrap();
+                    let registered = holder
+                        .kernel
+                        .register_wait(&wide_lease, wait_on(correlation, far));
+                    assert_eq!(registered, Ok(WaitState::Open), "{run}");
+                    correlation
+                })
+                .collect();
+            wide_waits.sort();
+            for n in 0..=page {
+                let bound = arrival(&format!("wide-{n}")).with_task(wide);
+                rig.ports.intake().push(&rig.source, bound);
+            }
+            let mut wide_pending = earlier.kernel.intake(&rig.source, page).unwrap().stored;
+            wide_pending.extend(earlier.kernel.intake(&rig.source, page).unwrap().stored);
+            assert_eq!(wide_pending.len(), page + 1, "{run}: one page and one more");
+            wide_pending.sort();
+            let served = quiet(&rig, later.records(), || later.kernel.wake_context(wide));
+            let served = served.expect("the wide task's context");
+            let held: Vec<_> = wide_operations
+                .iter()
+                .map(|&id| rig.operation(id))
+                .collect();
+            assert_eq!(
+                served.operations,
+                held,
+                "{run}: {} operations in id order",
+                page + 1
+            );
+            let registered: Vec<_> = wide_waits.iter().map(|&id| rig.wait(id)).collect();
+            assert_eq!(
+                served.waits,
+                registered,
+                "{run}: {} waits in id order",
+                page + 1
+            );
+            assert_eq!(
+                served.pending_events,
+                wide_pending,
+                "{run}: {} pending ids in key order",
+                page + 1
+            );
+            let versions = [child, rig.scope].map(|scope| scope_of(&rig, scope).goal_version);
+            let built = WakeContext::new(
+                rig.task(wide).0,
+                versions.to_vec(),
+                held,
+                registered,
+                wide_pending,
+            );
+            assert_eq!(served, built, "{run}: the wide projection");
         }
 
         #[test]
