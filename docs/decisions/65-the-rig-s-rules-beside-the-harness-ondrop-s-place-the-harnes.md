@@ -31,7 +31,7 @@ and runs the harness's doc tests" (`64-tod-sim-holds-the-rig-and-the-benchmark-h
 the two `compile_fail` blocks of `limbo`. The first takes `&mut run.modes`, which fails because `modes` is a
 private field of `Run` (E0616); the second takes `&mut arm.sends`, which fails because `sends` is a public
 method of `Arm` and no field, so a caller cannot assign an arm's send count (E0615). The passing `no_run` block
-builds the same owned, mutable `Arm` and reads `Arm::sends`, so each `compile_fail` block differs from code that
-compiles by its member access alone. The error numbers are the diagnostics each block expects: on the pinned
+binds the same mutable `run`, builds the same owned, mutable `Arm` and reads `Arm::sends`, so each `compile_fail`
+block differs from code that compiles by its member access alone. The error numbers are the diagnostics each block expects: on the pinned
 stable toolchain rustdoc checks that each block fails to compile and leaves the number unchecked. A default
 `cargo test -p tod-sim` runs them, and so does `cargo test --doc --workspace`.

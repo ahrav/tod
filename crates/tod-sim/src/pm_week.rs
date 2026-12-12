@@ -176,9 +176,10 @@ fn count(stream: &InMemoryEntropy, low: u64, span: u64) -> u64 {
 /// The week of `seed`. Each day opens with a step at 07:00 and holds 9 to 12 more on the grid from 07:05 to
 /// 21:55, off the four routine minutes the week draws first. A commitment by time is due on that grid off the
 /// day's steps; a narrative cue is a step two steps or more after its announcement, and a channel cue a grid
-/// instant off the steps that [`Week::cues`] gives. Each announcement is a step five minutes or more before its
-/// due instant, and a day or more before it for `cross_day`. These rules hold for the commitments each day
-/// draws; a reschedule's narrative replacement is due at a step five minutes or more after its announcement.
+/// instant off the steps before the day's last step, or any gap of a day with none there. Each announcement is
+/// a step five minutes or more before its due instant, and a day or more before it for `cross_day`. These rules
+/// hold for the commitments each day draws; a reschedule's narrative replacement is due at a step five minutes
+/// or more after its announcement.
 #[must_use]
 pub fn week(seed: u64) -> Week {
     let stream = InMemoryEntropy::new(seed);

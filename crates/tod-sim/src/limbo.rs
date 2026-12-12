@@ -416,7 +416,8 @@ impl ModeRun {
 /// count is the length of its recorded deliveries:
 ///
 /// ```no_run
-/// let run = tod_sim::limbo::run(0);
+/// let mut run = tod_sim::limbo::run(0);
+/// let _ = &mut run;
 /// let mut arm = run.modes()[0].episodes[0].ledger.clone();
 /// let _ = &mut arm;
 /// assert_eq!(arm.sends(), arm.deliveries.len() as u64);

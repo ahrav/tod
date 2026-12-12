@@ -19,7 +19,8 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
   first draws four routine minutes, which no step takes, so a routine `time` commitment is due at the same
   minute each day; each day adds one or two one-off `time` commitments, two to four `narrative` ones, whose cue
   is a step two steps or more after the announcement, and one to three `channel` ones, whose cue is a grid
-  instant between two steps of its day, before the day's last step, on one of three channels. The week adds three to seven `cross_day` commitments, due on
+  instant between two steps of its day, before the day's last step, on one of three channels; a day whose steps
+  leave no gap before the last one would take any of its gaps, which no seed from 0 to 63 draws. The week adds three to seven `cross_day` commitments, due on
   days 1 to 6. A commitment by time is due on the grid off the steps, so the ledger is never awake at its due
   instant. Each announcement is a step five minutes or more before the due instant, past the 30-second lease of
   the worker that parks it, and a day or more before it for `cross_day`.
