@@ -261,6 +261,10 @@ impl IntakeSpool {
     /// errors. For other failures, `Failed` identifies the step. The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
+    ///
+    /// If the directory's sync fails, the engine attempts to remove the empty log when the last connection closes.
+    /// A later successful `open` leaves both the earlier log's removal and the durability of its directory entry
+    /// uncertain.
     pub fn open(dir: &Path) -> Result<Self, OpenError> {
         Self::enter(dir, connect, |dir: &Path| File::open(dir), &File::sync_all)
     }

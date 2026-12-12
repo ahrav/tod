@@ -5327,7 +5327,11 @@ opens a handle on the spool directory before its first engine connection and syn
 with the close checkpoint held, after the kept connection's first read, which makes the log again after a clean
 close while the engine discards the result of its own directory sync; a failed open or sync of the handle answers
 `Failed` at its step with no handle left open, which replaces the last sentence of "Sync the log's name before the
-layout commits". In every call (`last`, `acked`, `read`, `ack`, `append`) it answers as damage, with `Unavailable`, the
+layout commits". The removal of the empty log behind a failed directory sync is best effort, which qualifies "A
+failed directory sync takes away the empty log that open made": the engine's removal of the log at the last
+connection's close is unchecked, and a later successful `open` proves neither that the earlier log was removed
+nor that its directory entry was durable. In every call (`last`, `acked`, `read`, `ack`, `append`) it answers as
+damage, with `Unavailable`, the
 handle closed and nothing written: a source row outside `B <= acked <= last` and `B < last <= min(B + 2^20, 2^63 -
 1)` or with a counter that is no integer; a delivery of the source at or below `acked`, past `last` or with no
 position, or of a source with no row; and in `read`, a missing or repeated position inside the window, a stored
