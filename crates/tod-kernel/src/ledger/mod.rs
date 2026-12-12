@@ -288,7 +288,7 @@ impl Kernel {
     }
 
     /// Writes the receipt under the operation's version with no fence, so a receipt lands after a cancel or a
-    /// takeover. A repeated receipt changes nothing.
+    /// takeover. The caller must supply a receipt the destination issued for `operation`.
     pub fn record_receipt(
         &self,
         operation: OperationId,

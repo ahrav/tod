@@ -3918,11 +3918,13 @@ verb bodies" that left an `Unknown` operation's settlement to package 4.
 
 **The destination enforces the operation id as its key.** Within one destination store, for as long as it holds
 the write, every `deliver` under one id leaves that one held write, and every successful `deliver` under the id
-returns its receipt, across callers, handles and overlapping calls. A second `deliver` under an id is legal; a
-second held write is not. No input of the id names
-a holder, so a holder that pauses between its dispatch mark and its send, and the successor that takes the task
-over, both send under one id, and the key absorbs the later send. `dispatch` keeps its order of mark, send and
-outcome, and gains no commit. The port's doc text states the scope and the window of the key. The key absorbs a
+returns its receipt, across callers, handles and overlapping calls. A `deliver` under a held id with another
+task or other valid payload bytes keeps the held write and, on success, returns its receipt; that difference
+alone is no ground to refuse the call, and a port error can still keep the receipt from the caller. No input of
+the id names a holder, so a holder that pauses between its dispatch mark and its send, and the successor that
+takes the task over, both send under one id, and the key absorbs the later send. `dispatch` keeps its order of
+mark, send and outcome, and gains no commit. The port's doc text states the scope and the window of the key,
+and that `lookup` answers `None` once the store released a write. The key absorbs a
 late send only while the destination holds the write: past that window `lookup` finds none and a later
 `deliver` is a new write, so a destination that can drop a write is judged for this rule when it is adopted.
 Weighed against: a fence judged at the destination's acceptance. The token in `deliver` changes the port's
@@ -3935,14 +3937,23 @@ signature, and once the key holds, the token rejects nothing more.
   as a receipt carries none, so a lost lease does not stop it; where it finds a stored `Confirmed` or `Failed`,
   the state machine refuses the move and the stored row and its version stand.
 - `conformance_shared(destination, other, to, payloads, observe, run)` beside `conformance`: in sequence, a
-  write delivered through one handle is absent before, found and kept through the other. Eight workers then
-  retry that id with different bytes from the original. Its known payload and receipt must survive every retry.
-  For each of 32 fresh ids, eight threads, four on each handle, start behind one barrier and deliver under
-  the id. Each handle's four threads use one payload. The two handles swap payloads from one id to the next. All
-  eight get one receipt while the destination holds one write of one payload. A worker waits for its permit
-  until all eight are spawned, so a failed spawn ends the call without a round half started. Past the barrier
-  each worker counts itself and yields until all eight have left it. All eight are then ready to deliver;
-  the scheduler decides whether calls overlap inside the adapter. The ids differ
+  write delivered through one handle is absent before, found and kept through the other, and a write that only
+  `other` makes under a further id is absent before and found after through `destination`, so a handle whose
+  `lookup` answers from its own deliveries alone fails in either place. Round 0 then has eight workers, four on
+  each handle, retry the first id with different bytes from the original. Its known payload and receipt must
+  survive every retry. Rounds 1 to 32 (`OVERLAPPED_IDS`, public beside `THREADS_PER_HANDLE`) each take a fresh
+  id, which must hold no write before its race, so a second run whose race ids ignore `run` fails there. Eight
+  threads, four on each handle, start behind one barrier and deliver under the id. Each handle's four threads
+  use one payload. The two handles swap payloads from one id to the next. All eight get one receipt while the
+  destination holds one write of one payload. One round's launch is the private function `race`, which takes a
+  hook run before each spawn. A worker waits for its permit until all eight are spawned, so a failed spawn ends
+  the round with no delivery and no worker left at the barrier; a unit test fails the fifth spawn and requires
+  the round to end within 60 seconds with no `deliver` call, beside a control round of eight deliveries. Past the
+  barrier each worker counts itself and yields until all eight have left it. A barrier releases its waiters
+  one after another, so a worker released first can finish a short delivery before its peers return from the
+  barrier; the count holds every worker until all have returned, which raises the rate at which the two
+  handles' deliveries overlap. The scheduler still decides whether calls overlap inside the adapter, and no
+  deterministic test holds the count: its effect is a rate. The ids differ
   by subject, since a finding's id leaves the task out, and the two handles deliver records of two tasks that
   serve one finding. The threads run inside the function through `std::thread::scope`, so every adapter's suite
   runs them; they are the first threads in the core's `src/`. The core's case passes the one in-memory value
@@ -3951,11 +3962,18 @@ signature, and once the key holds, the token rejects nothing more.
   rule red only by chance; the pull request states the rate a scratch run saw, for a fault inside one handle
   and for a fault that only two handles show. On one CPU two deliveries overlap only where the scheduler
   preempts one inside its window, so the overlapping rule has its power on two CPUs or more.
-- Both suite functions have cases of their own under `conformance::destination` in the core. `conformance`
-  passes a control destination that keeps the key rule, and stops at each of its two faults: a `lookup` that
-  finds no write, and a second write stored under a held id. A recording pair of handles over one in-memory
-  store lists the `deliver` calls of `conformance_shared`: one on each handle in sequence, eight retries,
-  then eight for each of 32 further ids. Each handle uses one payload per id and swaps payloads with its peer
+- Both suite functions have cases of their own under `conformance::destination` in the core. A control
+  destination keeps the key rule and carries one fault at a time. `conformance` passes it with no fault and
+  stops at each of two faults: a `lookup` that finds no write, and a second write stored under a held id.
+  `conformance_shared` passes it with no fault and stops at five faults, each keyed on the delivering thread so
+  that it turns its own assertion red on every schedule and on one CPU: a retry from another thread that
+  replaces the held payload, a retry that returns another receipt, a second write stored during a race, a
+  receipt of its own returned during a race, and a `lookup` that misses a write a worker made. It also stops at
+  two independent stores, at the peer lookup, and at a first handle whose `lookup` sees only its own
+  deliveries, at the reverse lookup. A recording pair of handles over one in-memory
+  store lists the `deliver` calls of `conformance_shared`: one on each handle in sequence, one on `other` for
+  the reverse id, eight retries, then eight for each of 32 further ids. Each handle uses one payload per id and
+  swaps payloads with its peer
   at the next id. Each record names its handle's task and the hash of its payload. The in-memory case runs both
   suites a second time over one destination id, each under a run of its own, which holds the ids of two runs
   apart. The start barrier and the count behind it change how often two deliveries overlap and leave the calls
@@ -3963,8 +3981,10 @@ signature, and once the key holds, the token rejects nothing more.
 
 **`Unknown` is a state, and a successor reconciles first.** `dispatch` returns the state its outcome commit left
 stored: `Unknown` for the call that first meets an outcome it cannot establish, and `Confirmed` where a receipt
-landed during the send. A `dispatch` that reads the operation `Unknown` calls no destination and returns
-`OutcomeUnknown`. A `Dispatched` operation with no write is sent again only after a lookup that finds none, under
+landed during the send. An attempt of `dispatch` that reads the operation `Unknown` makes no further destination
+call and returns `OutcomeUnknown`; an earlier attempt of the same call can already have looked up a `Dispatched`
+operation before its mark lost a conflict to a peer that stored `Unknown`. A `Dispatched` operation with no
+write is sent again only after a lookup that finds none, under
 a current lease and where the publish check admits it. `Failed` is stored only for a definite refusal of a first
 send whose mark's version still stands, and has no edge out. "Never sent again" is a rule over calls: a
 `deliver` whose mark committed while the operation was `Dispatched` can still arrive after another handle stored
@@ -3980,18 +4000,30 @@ where `Unknown` gives `OutcomeUnknown` and `Confirmed` and `Failed` return the s
 denial and the lookup of a send again rest on rows whose versions held when read again, and a granted first send
 rests its grant on the mark's version checks of the task, each scope of the chain and the operation; for a send
 again, the lookup; `PayloadMissing`; the mark; the
-send; the outcome commit. When `deliver` returns `Unavailable`, `dispatch` returns that error without an
+send; the outcome commit. A send again's lookup thus comes before its mark, a held write found by that lookup
+is confirmed with no mark and no send, and every `deliver` follows a committed fenced mark of its own call. The
+rustdoc of `dispatch` and the crate's summary of the verbs state the mark before "the destination call"; that
+call is `deliver`. When `deliver` returns `Unavailable`, `dispatch` returns that error without an
 outcome commit. The mark stays `Dispatched` unless another writer changed it. A peer's confirmation stands.
+`delivery_outcome` classifies the destination's answer: `Unavailable` becomes the call's error with no outcome
+commit, `Refused` is a definite refusal of this delivery, and every other kind, one the core adds later
+included, leaves this delivery's outcome unknown.
 
 `reconcile_task(task)` pages `records_with` over `OperationTask` of the task to the end, retaining only the ids
 it reads as `Dispatched` or `Unknown`. This bounds temporary storage to one page plus the open ids even when a
 task has a long history of settled operations. In ascending id order it calls `reconcile`: one lookup, and a held write
 confirms the operation with its receipt; `reconcile` reads the row again, so a row settled since the index read
 takes no lookup. It never sends, takes no lease, reads no task row and returns
-`Ok` for a task that holds no operation or is absent. A failed index read or lookup ends the call with
-`Unavailable`, and the confirmations stored before it stand; an outcome commit that conflicts through every
-attempt ends it with `Contended`; a row that another handle settled first keeps its stored state and is no
-error. The host calls it after `claim` and before it hands the run its context; no verb checks that order, and a
+`Ok` for a task that holds no operation or is absent. A failed index read, row read, lookup or outcome commit
+ends the call with `Unavailable`, and the confirmations stored before it stand; after `Unavailable` from an
+outcome commit, that row's confirmation may or may not be stored, since a commit that reports `Unavailable` may
+have applied. An outcome commit that conflicts through every attempt ends it with `Contended`; a row that
+another handle settled first, before or during the walk's own commit, keeps its stored state and is no error.
+Each index page is a read of its own, so `Ok` means the pass over the rows those pages held is complete, and a
+row whose lookup found no write stays open. `reconcile_task` joins `intake`, `cancel_task` and `dispatch` in
+the list of "The reference kernel's verb bodies" of verbs that commit in phases: each confirmation is a commit
+of its own, and an error keeps the confirmations before it. The host calls it after `claim` and before it
+hands the run its context; no verb checks that order, and a
 host that skips it shows its run `Unknown` where `Confirmed` was knowable. It calls no `scan`.
 
 Two limits stand. An operation of one finding that another task holds is not listed by the requester's

@@ -10,21 +10,26 @@ use crate::records::{
 
 /// Both methods key on `operation.id`: a destination holds at most one write for each operation id. Within one
 /// destination store, for as long as it holds the write, every `deliver` under one id leaves that one held write,
-/// and every successful `deliver` under the id returns its receipt, across callers, handles and overlapping calls;
-/// a second `deliver` under an id is legal, and a second held write is not. The caller must supply an
-/// `operation.id` derived with [`OperationId::derive`] for `operation.destination`.
+/// and every successful `deliver` under the id returns its receipt, across callers, handles and overlapping calls.
+/// Once the store releases the write, `lookup` returns `None` until the store holds another write under the id,
+/// and a later successful `deliver` can create that write. The caller must supply an `operation.id` derived with
+/// [`OperationId::derive`] for `operation.destination`.
 pub trait Destination: Send + Sync {
     /// On success, `deliver` writes `payload` under the operation id and returns the write's receipt. When the id
-    /// already holds a write, a successful `deliver` keeps that write and returns its receipt. The caller passes as
-    /// `payload` the bytes that `operation.payload_hash` names.
+    /// already holds a write, a successful `deliver` keeps that write and returns its receipt, whatever task the
+    /// record names and whatever valid payload it carries. The caller passes as `payload` the bytes that
+    /// `operation.payload_hash` names.
     ///
     /// # Errors
     ///
     /// [`PortErrorKind::OutcomeUnknown`] means the write may or may not be held. After it, the caller uses
-    /// `lookup` to check whether the destination holds a write for `operation.id`.
+    /// `lookup` to check whether the destination holds a write for `operation.id`; a `None` after the store
+    /// released a write reads the same as a write that never landed. Even while the store holds the write,
+    /// `deliver` can return a `PortError`, including `OutcomeUnknown` or `Unavailable`.
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError>;
 
-    /// `lookup` returns the receipt of the write held under the operation id, or `None` when the id holds none.
+    /// `lookup` returns the receipt of the write held under the operation id, or `None` when the id holds none
+    /// at the time of the call, including after the store released a write.
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError>;
 }
 
@@ -260,9 +265,9 @@ pub fn conformance(
 }
 
 /// `conformance_shared` races deliveries for each of these operation ids.
-const OVERLAPPED_IDS: u16 = 32;
+pub const OVERLAPPED_IDS: u16 = 32;
 /// `conformance_shared` runs this many delivering threads on each handle for one id.
-const THREADS_PER_HANDLE: usize = 4;
+pub const THREADS_PER_HANDLE: usize = 4;
 
 /// `conformance_shared` runs the key rule of [`Destination`] across two handles, `destination` and `other`, of
 /// one destination store: a caller over one shared value passes it twice. It derives its operation ids from
@@ -271,9 +276,8 @@ const THREADS_PER_HANDLE: usize = 4;
 /// that accepts both with no fault armed; the suite leaves its writes in the destination.
 ///
 /// In sequence, `other` finds no write under an id, `destination` delivers one, and `other` finds it and keeps it
-/// on its own delivery. For each of `OVERLAPPED_IDS` operation ids, `THREADS_PER_HANDLE` threads on each handle
-/// start behind one barrier and deliver under that id, each handle's threads with one payload and the two
-/// handles with different payloads, which swap from one id to the next. All the threads get the same receipt,
+/// on its own delivery. For each of [`OVERLAPPED_IDS`] operation ids, [`THREADS_PER_HANDLE`] threads on each
+/// handle race to deliver under that id. All the threads get the same receipt,
 /// and the destination holds one write with one of the two payloads. The ids differ by subject, and the two
 /// handles deliver records of two tasks that serve one finding.
 ///
@@ -436,7 +440,8 @@ fn race(
                     start.recv().ok()?;
                     barrier.wait();
                     // The `released` gate keeps every worker out of `deliver` until all workers have returned
-                    // from `barrier.wait()`.
+                    // from `barrier.wait()`. Workers can resume at different times after the barrier opens, and
+                    // the gate raises the chance that the two handles' deliveries overlap.
                     released.fetch_add(1, Ordering::SeqCst);
                     while released.load(Ordering::SeqCst) < count {
                         std::thread::yield_now();
