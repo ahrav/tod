@@ -58,6 +58,12 @@ const DIR_SYNC: &str = "sync the spool directory";
 const PARENT_SYNC: &str = "sync the spool directory's parent";
 const HOLD_STEP: &str = "hold the close checkpoint";
 const LIVE: &str = "hold the live spool";
+const LOG: &str = "find the spool's log as a regular file";
+/// The pinned engine's `walFramePage` computes `(frame + 33) / 4096` in 32 bits, so a log of 2^32 - 33 frames commentlint: allow(JUDGE)
+/// or more recovers one hash page; the bound stays 4,096 frames below that count. commentlint: allow(JUDGE)
+const MAX_FRAMES: u64 = u32::MAX as u64 - 4_096;
+/// The engine numbers pages in 32 bits and keeps the largest number free.
+const MAX_PAGES: u64 = 0xFFFF_FFFE;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -228,8 +234,10 @@ impl IntakeSpool {
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
     /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. Files of zero
-    /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, a rollback journal yields `Failed`.
-    /// Admission checks the application id, layout and base in one read transaction. The operational
+    /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, a rollback journal, or a log that is no
+    /// regular file, yields `Failed`.
+    /// Admission checks the application id, layout and base in one read transaction, and the connection the
+    /// handle keeps reads these entries and runs both size guards again before its first read. The operational
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
@@ -261,13 +269,7 @@ impl IntakeSpool {
         if file.permissions().mode() & 0o077 != 0 {
             return Err(OpenError::ModeBits);
         }
-        if file.len() <= 1 {
-            return Err(OpenError::ApplicationId { found: 0 });
-        }
-        if optional_metadata(&sidecar(&path, "-journal"))?.is_some() {
-            let step = "find the spool file without a rollback journal";
-            return Err(OpenError::Failed { step, code: 0 });
-        }
+        sound(&path)?;
         let live = File::open(dir).map_err(OpenError::io("open the spool directory"))?;
         let started = std::time::Instant::now();
         let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
@@ -286,13 +288,13 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) => {
                         share(&live, started)?;
-                        return Self::adopt(connect(&path)?, Some(live), Some(base));
+                        return Self::adopt(kept(&connect, &path)?, Some(live), Some(base));
                     }
                     // An engine connection holds the file: beside live handles it is theirs.
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive && code & 0xff == 5 =>
                     {
-                        return Self::adopt(connect(&path)?, Some(live), None);
+                        return Self::adopt(kept(&connect, &path)?, Some(live), None);
                     }
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive || code & 0xff == 5 =>
@@ -481,6 +483,7 @@ impl IntakeSpool {
                 "SELECT s.last, s.acked,
                    EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position <= s.acked)
                    OR EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position > s.last)
+                   OR EXISTS (SELECT 1 FROM delivery WHERE source = ?1 AND position IS NULL)
                  FROM source AS s WHERE s.name = ?1
                  UNION ALL SELECT NULL, NULL, 1 WHERE NOT EXISTS (SELECT 1 FROM source WHERE name = ?1)
                    AND EXISTS (SELECT 1 FROM delivery WHERE source = ?1)",
@@ -510,8 +513,9 @@ impl IntakeSpool {
 impl Intake for IntakeSpool {
     /// `read` runs in one read transaction, so the source's positions and its rows come from one snapshot. The
     /// rows must be exactly the positions `start + 1` to `start + n`, with `start` the greater of `after` and
-    /// the acknowledged position and `n` the lesser of `max` and the count after `start`; any other rows, and a
-    /// stored text or id that the core's constructors refuse, are damage, which fails the handle.
+    /// the acknowledged position and `n` the lesser of `max` and the count after `start`; any other rows in
+    /// that window, a repeated position among them, and a stored text or id that the core's constructors
+    /// refuse, are damage, which fails the handle.
     fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
         const BEGIN: &str = "begin the read";
         const ROWS: &str = "read the deliveries";
@@ -529,17 +533,22 @@ impl Intake for IntakeSpool {
             let start = after.max(acked);
             let count = max.min(last - start);
             let budget = i64::from(read.limit(Limit::SQLITE_LIMIT_LENGTH).map_err(Fault::engine(ROWS))?) - 8 - source.as_str().len() as i64;
+            // The window's bound and a limit of one row past `count` let a repeated position anywhere in the
+            // window shift the rows, which the checks below answer as damage.
             let mut statement = read
                 .prepare(
                     "SELECT position, key, kind, subjects, payload, correlation, task FROM delivery
-                     WHERE source = ?1 AND position > ?2
+                     WHERE source = ?1 AND position > ?2 AND position <= ?5
                        AND spool_check_size(?4, octet_length(key), octet_length(kind), octet_length(subjects),
                          octet_length(payload), octet_length(correlation), octet_length(task))
                      ORDER BY position LIMIT ?3",
                 )
                 .map_err(Fault::engine(ROWS))?;
             let rows = statement
-                .query_map(params![source.as_str().as_bytes(), start, count, budget], stored)
+                .query_map(
+                    params![source.as_str().as_bytes(), start, count + 1, budget, start + count],
+                    stored,
+                )
                 .map_err(Fault::engine(ROWS))?;
             let mut entries = Vec::new();
             for (offset, row) in (1..).zip(rows) {
@@ -644,8 +653,8 @@ fn stored(row: &Row<'_>) -> rusqlite::Result<(i64, Option<Arrival>)> {
     Ok((row.get(0)?, arrival))
 }
 
-/// `check` reads the application id, then the layout number, then the base, in one read transaction, and
-/// returns the base.
+/// `check` reads the application id, then the layout number, then the base and the pager's page limit, in one
+/// read transaction, and returns the base.
 fn check(connection: &Connection) -> Result<i64, OpenError> {
     let read = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
         .map_err(OpenError::engine(CHECK))?;
@@ -661,7 +670,12 @@ fn check(connection: &Connection) -> Result<i64, OpenError> {
     }
     let base =
         number("SELECT position FROM base WHERE id = 1").map_err(OpenError::engine(CHECK))?;
-    if base < 1 << BASE_SHIFT || base & ((1 << BASE_SHIFT) - 1) != 0 {
+    // The pager raises its page limit to the page count that the log's last commit names when it reads.
+    let pages = number("PRAGMA main.max_page_count").map_err(OpenError::engine(CHECK))?;
+    if base < 1 << BASE_SHIFT
+        || base & ((1 << BASE_SHIFT) - 1) != 0
+        || !u64::try_from(pages).is_ok_and(|pages| pages <= MAX_PAGES)
+    {
         return Err(OpenError::Failed {
             step: CHECK,
             code: 0,
@@ -741,14 +755,44 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
     }
 }
 
-/// The caller holds the spool directory's exclusive lock across the check and its handoff to the live
-/// connection. A lock that another SQLite client holds on the file answers the engine's busy code at once.
+/// `sound` reads the entries at `path` by name and returns the lengths of `spool.db` and its log, 0 for an
+/// absent log. A file of zero or one byte is `ApplicationId { found: 0 }`, and a rollback journal, or a log that
+/// is no regular file, is `Failed` with its step and code 0.
+fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
+    let length = entry(path, fs::Metadata::is_file)?.len();
+    if length <= 1 {
+        return Err(OpenError::ApplicationId { found: 0 });
+    }
+    if optional_metadata(&sidecar(path, "-journal"))?.is_some() {
+        let step = "find the spool file without a rollback journal";
+        return Err(OpenError::Failed { step, code: 0 });
+    }
+    match optional_metadata(&sidecar(path, "-wal"))? {
+        None => Ok((length, 0)),
+        Some(log) if log.is_file() => Ok((length, log.len())),
+        Some(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
+    }
+}
+
+/// `kept` opens the connection a handle keeps and runs `sound` and `fits` again before its first read, which
+/// would otherwise meet a file moved in after the check.
+fn kept(
+    connect: &impl Fn(&Path) -> Result<Connection, OpenError>,
+    path: &Path,
+) -> Result<Connection, OpenError> {
+    let connection = connect(path)?;
+    let (length, log) = sound(path)?;
+    fits(&connection, length, log)?;
+    Ok(connection)
+}
+
+/// The caller holds the spool directory's lock across the check and its handoff to the live connection. A
+/// lock that another SQLite client holds on the file answers the engine's busy code at once.
 fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
     use std::fmt::Write;
     use std::os::unix::ffi::OsStrExt;
 
-    let wal = optional_metadata(&sidecar(path, "-wal"))?;
-    let log = wal.map_or(0, |wal| wal.len());
+    let (length, log) = sound(path)?;
     let connection = if log != 0 {
         // The exclusive locking mode, set before the first read, makes the pager take the file's exclusive lock
         // through the process's shared lock records and rebuild the log's index in heap memory.
@@ -757,7 +801,7 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
         connection
             .busy_timeout(Duration::ZERO)
             .map_err(OpenError::engine("set the busy timeout"))?;
-        fits(&connection, path, log)?;
+        fits(&connection, length, log)?;
         if connection
             .is_readonly(rusqlite::MAIN_DB)
             .map_err(OpenError::engine(CHECK))?
@@ -787,32 +831,24 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
         let flags =
             CONNECTION_FLAGS | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
         let connection = configure(Connection::open_with_flags(uri, flags))?;
-        fits(&connection, path, log)?;
+        fits(&connection, length, log)?;
         connection
     };
     check(&connection)
 }
 
-/// `fits` enforces the size limits before `check` runs. It returns `Failed` at `CHECK` with code 0 when the
-/// main file exceeds `0xFFFF_FFFE` pages of `PRAGMA page_size` bytes, or when the complete frames after the
-/// log's 32-byte header, at `max(header page size, 512) + 24` bytes each, exceed `u32::MAX`.
-fn fits(connection: &Connection, path: &Path, log: u64) -> Result<(), OpenError> {
+/// `fits` enforces the size limits before the connection's first read. It returns `Failed` at `CHECK` with
+/// code 0 when the main file of `length` bytes exceeds `MAX_PAGES` pages of `PRAGMA page_size` bytes, or when
+/// the log of `log` bytes holds more than `MAX_FRAMES` whole frames after its 32-byte header, counted at the
+/// engine's smallest frame, a 512-byte page and its 24-byte header, so the count is never below the engine's.
+fn fits(connection: &Connection, length: u64, log: u64) -> Result<(), OpenError> {
     let page: i64 = connection
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .map_err(OpenError::engine(CHECK))?;
-    let length = entry(path, fs::Metadata::is_file)?.len();
-    let mut header = [0; 12];
-    if log > 32 {
-        File::open(sidecar(path, "-wal"))
-            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
-            .map_err(OpenError::io(CHECK))?;
-    }
-    let frame =
-        u64::from(u32::from_be_bytes([header[8], header[9], header[10], header[11]]).max(512)) + 24;
     let page = u64::try_from(page).unwrap_or(0);
     if page == 0
-        || length.div_ceil(page) > 0xFFFF_FFFE
-        || log.saturating_sub(32) / frame > u64::from(u32::MAX)
+        || length.div_ceil(page) > MAX_PAGES
+        || log.saturating_sub(32) / (512 + 24) > MAX_FRAMES
     {
         return Err(OpenError::Failed {
             step: CHECK,
