@@ -230,17 +230,14 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
         return Ok(Did::Idle);
     };
     attempt(ctx, key, |ctx| {
-        let claim = |kernel: &Kernel| kernel.claim_runnable(task);
-        match ctx.call(Verb::Claim(task), None, claim) {
+        match ctx.call(Verb::Claim(task), None, |kernel| kernel.claim(task)) {
             Ok(lease) => {
                 ctx.keep_lease(lease);
                 Ok(None)
             }
             Err(error) => {
-                let moved = error == KernelError::IllegalTransition
-                    && ctx.world().snapshot().task(task).is_some_and(|t| {
-                        !matches!(t.state, TaskState::Pending | TaskState::Running)
-                    });
+                let state = ctx.world().snapshot().task(task).map(|held| held.state);
+                let moved = matches!(state, Some(TaskState::Done | TaskState::Cancelled));
                 classify(&error, moved).map(Some)
             }
         }
@@ -300,11 +297,11 @@ mod tests {
         CancelRule, CorrelationId, DeliveryId, DeliveryKey, EffectKind, Key, OperationState,
         TaskId, TaskState, Timestamp, Trigger,
     };
-    use tod_core::verbs::{EffectRequest, Step, StepEnd, WaitRequest};
+    use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Lease, Step, StepEnd, WaitRequest};
     use tod_kernel::{CheckStage, DenialKind, KernelError};
 
     use tod_core::ports::entropy::InMemoryEntropy;
-    use tod_core::ports::record_store::{Record, Versioned};
+    use tod_core::ports::record_store::{CommitError, Record, Versioned};
     use tod_core::predicates::Snapshot;
     use tod_core::records::{EventId, OperationId, WaitState};
 
@@ -314,7 +311,7 @@ mod tests {
     };
     use super::{Class, Did, RowState, attempt, claim, classify, fenced, finish, rows, step_verb};
     use crate::ports::scripted::Seen;
-    use crate::ports::{SlotId, Verb};
+    use crate::ports::{Method, Outcome, SlotId, Verb};
     use crate::report::FailureId;
     use crate::seed::below;
     use crate::slot::{Attempt, Phase, SlotContext};
@@ -610,41 +607,105 @@ mod tests {
         assert_eq!(starts(&rig, B, claims), 0);
     }
 
-    #[test]
-    fn a_claim_does_not_wake_a_task_parked_during_its_attempt() {
-        let rig = rig();
-        let (mut holder, mut contender) = (rig.slot(A, 0), rig.slot(B, 0));
-        let (mut work, task) = planned(&rig, &mut holder);
-        let id = CorrelationId::mint(START, 9).expect("an id");
-        work.tasks[0].rows[0].kind = RowKind::Wait(id);
-        claim(&mut holder, &work).expect("the first claim");
-        let lease = holder.lease().cloned().expect("a lease");
-        let snapshot = rig.shared.world.snapshot();
-        let event = snapshot.events().next().expect("an event").id;
-        let wait = WaitRequest::new(
-            id,
-            Trigger::CompletionEvent,
-            Timestamp::from_millis(START.as_millis() + 600_000),
-            CancelRule::WithTask,
-        );
-        let step = Step::new(vec![event], vec![wait], vec![], StepEnd::Park);
-        rig.shared.world.move_store(past(lease.expires_at));
-        // Park after the contender reads Running, so its versioned claim has to retry.
-        rig.engine.nest(B, before_calls(&rig, B) + 1, move || {
-            let parked = fenced(&mut holder, step_verb(&step), |kernel, lease| {
-                kernel.commit_step(lease, step)
-            });
-            assert_eq!(parked, Some(Ok(())));
+    /// The three port calls of a claim that commits at its first plan. A step nested ahead of `Get` runs behind
+    /// the role's selection, and a step nested ahead of `Now` or `Commit` runs behind the claim's read of the
+    /// task as well.
+    const CLAIM_CALLS: [Method; 3] = [Method::Get, Method::Now, Method::Commit];
+
+    /// Nests `step` ahead of the `nth` port call that `slot` makes from now on, and has it assert that this call
+    /// is `method`.
+    fn nest_at(
+        rig: &Rig,
+        slot: SlotId,
+        nth: usize,
+        method: Method,
+        step: impl FnOnce() + Send + 'static,
+    ) {
+        let engine = std::sync::Arc::downgrade(&rig.engine);
+        let at = before_calls(rig, slot) + u32::try_from(nth).expect("a small count");
+        rig.engine.nest(slot, at, move || {
+            let seen = engine.upgrade().expect("the rig is running").seen();
+            assert!(
+                matches!(seen.last(), Some(Seen::Before(at, call)) if *at == slot && call.method == method),
+                "the step runs ahead of the claim's {method:?}"
+            );
+            step();
         });
-        assert_eq!(claim(&mut contender, &work), Ok(Did::Acted));
-        assert!(rig.engine.unused().is_empty());
-        let snapshot = rig.shared.world.snapshot();
-        let held = snapshot.task(task).expect("the parked task");
-        assert_eq!(held.state, TaskState::Waiting);
-        assert_eq!(held.fencing_token, lease.token);
-        assert!(contender.lease().is_none());
-        assert_eq!(snapshot.wait(id).expect("the wait").state, WaitState::Open);
-        assert!(host_kernel(&rig.shared.world).claim(task).is_ok());
+    }
+
+    /// The holder parks the task inside the contender's claim, behind the role's selection, with the holder's
+    /// lease past its expiry. `Kernel::claim` grants a parked task whose lease has expired, so the slot keeps
+    /// the granted lease. Where the park runs behind the claim's read of the task as `Running`, the claim's
+    /// first commit conflicts and its second plan reads the task `Waiting`.
+    #[test]
+    fn a_claim_takes_over_a_task_that_a_nested_step_parked() {
+        for (nth, method) in CLAIM_CALLS.into_iter().enumerate() {
+            let rig = rig();
+            let (mut holder, mut contender) = (rig.slot(A, 0), rig.slot(B, 0));
+            let (mut work, task) = planned(&rig, &mut holder);
+            let id = CorrelationId::mint(START, 9).expect("an id");
+            work.tasks[0].rows[0].kind = RowKind::Wait(id);
+            claim(&mut holder, &work).expect("the first claim");
+            let lease = holder.lease().cloned().expect("a lease");
+            let snapshot = rig.shared.world.snapshot();
+            let event = snapshot.events().next().expect("an event").id;
+            let wait = WaitRequest::new(
+                id,
+                Trigger::CompletionEvent,
+                Timestamp::from_millis(START.as_millis() + 600_000),
+                CancelRule::WithTask,
+            );
+            let step = Step::new(vec![event], vec![wait], vec![], StepEnd::Park);
+            let now = past(lease.expires_at);
+            rig.shared.world.move_store(now);
+            nest_at(&rig, B, nth, method, move || {
+                let parked = fenced(&mut holder, step_verb(&step), |kernel, lease| {
+                    kernel.commit_step(lease, step)
+                });
+                assert_eq!(parked, Some(Ok(())));
+            });
+            assert_eq!(claim(&mut contender, &work), Ok(Did::Acted), "{method:?}");
+            assert!(rig.engine.unused().is_empty(), "the nested park ran");
+            let token = lease.token.successor().expect("a next token");
+            let expires_at = Timestamp::from_millis(now.as_millis() + LEASE_TERM_MS);
+            let granted = Lease::new(task, token, expires_at);
+            assert_eq!(
+                contender.lease(),
+                Some(&granted),
+                "{method:?}: the slot keeps the lease that `Kernel::claim` grants on the parked task"
+            );
+            let commits = commits(&rig, B);
+            let (applied, conflicted) = commits.split_last().expect("a commit");
+            assert_eq!(*applied, Outcome::Done);
+            assert_eq!(
+                conflicted.len(),
+                usize::from(method != Method::Get),
+                "{method:?}: a park behind the claim's read conflicts with the claim's first commit"
+            );
+            assert!(matches!(
+                conflicted,
+                [] | [Outcome::Refused(CommitError::Conflict(_))]
+            ));
+            let snapshot = rig.shared.world.snapshot();
+            let held = snapshot.task(task).expect("the claimed task");
+            assert_eq!(held.state, TaskState::Running);
+            assert_eq!(held.fencing_token, token);
+            assert_eq!(held.lease_holder, Some(contender.worker()));
+            assert_eq!(held.lease_expires_at, Some(expires_at));
+            assert_eq!(snapshot.wait(id).expect("the wait").state, WaitState::Open);
+            assert_eq!(
+                finish(&mut contender, &work),
+                Ok(Did::Idle),
+                "the row's wait is open, so the slot neither finishes nor sets the value aside"
+            );
+            assert_eq!(contender.lease(), Some(&granted));
+            assert_eq!(
+                claim(&mut contender, &work),
+                Ok(Did::Idle),
+                "a slot that holds a lease value claims nothing"
+            );
+            assert_eq!(starts(&rig, B, claims), 1);
+        }
     }
 
     #[test]
@@ -697,6 +758,18 @@ mod tests {
         );
         rig.shared.world.push(0, arrival("k3"));
         assert!(!slot.tried(key));
+    }
+
+    /// The outcome of each commit that `slot` made, in call order.
+    fn commits(rig: &Rig, slot: SlotId) -> Vec<Outcome> {
+        let seen = rig.engine.seen();
+        let commit = |entry: &Seen| match entry {
+            Seen::After(at, call, outcome) if *at == slot && call.method == Method::Commit => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        };
+        seen.iter().filter_map(commit).collect()
     }
 
     fn host_kernel(world: &crate::world::World) -> tod_kernel::Kernel {

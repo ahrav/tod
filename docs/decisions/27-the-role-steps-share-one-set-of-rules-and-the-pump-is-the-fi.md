@@ -44,6 +44,17 @@ module list gives the pump and the probe.
   stored expiry has passed. A `Waiting` task is never chosen as a candidate, and neither is a task whose rows that are not
   closed are all passed. The claim accepts every classified result, since the contract leaves a claim by the
   current holder open.
+- **Selection and admission.** The claim rules are rules of candidate selection: `claim` reads them on the
+  observer's snapshot and then calls `Kernel::claim`, the contract's verb, which reads the task again and commits
+  under the task's version alone. The reference kernel runs unchanged under the rig, and the rig adds no claim
+  of its own to it. A step of another slot that runs between the selection and the claim's commit can therefore
+  leave the slot with a lease on a task that the selection would have passed over. One such schedule is
+  pinned by a test of `roles/mod.rs`, with the nested step ahead of the claim's read, its clock call and its
+  commit:
+  - *A park.* The holder, its lease past the stored expiry, parks the task. `Kernel::claim` grants a `Waiting`
+    task whose lease has expired, the takeover of a parked task, so the slot keeps the granted lease, and the
+    task is `Running` again under the raised token with its wait still `Open`. `finish` leaves the value in
+    place while the row is open (`a_claim_takes_over_a_task_that_a_nested_step_parked`).
 - **Finishes.** No task is finished over open work: `finish` commits the finishing step only while every row is
   closed and the task is `Running`, so a task is finished once. The lease value is dropped when the finish
   answers `Ok`; a finish that applied and answered `Unavailable` keeps it until the next `finish`, which reads
