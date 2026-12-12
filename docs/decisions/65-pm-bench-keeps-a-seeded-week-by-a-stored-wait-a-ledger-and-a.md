@@ -22,8 +22,8 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
   instant between two steps of its day, before the day's last step, on one of three channels; a day whose steps
   leave no gap before the last one would take any of its gaps, which no seed from 0 to 63 draws. The week adds three to seven `cross_day` commitments, due on
   days 1 to 6. A commitment by time is due on the grid off the steps, so the ledger is never awake at its due
-  instant. Each announcement is a step five minutes or more before the due instant, past the 30-second lease of
-  the worker that parks it, and a day or more before it for `cross_day`.
+  instant. Each announcement is a step of the due day five minutes or more before the due instant, past the 30-second
+  lease of the worker that parks it, or for `cross_day` a step a day or more before it.
 - *Cancels and reschedules.* Two to four reschedules, then two to four cancels, each at a step strictly between
   the commitment's announcement and its due instant. A reschedule is a cancel and a new announcement of the same
   kind and channel at that step, due on the same day five minutes or more later; a replacement is never
@@ -65,8 +65,12 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
   instant is the store's time at the finishing commit. Every clock of the arm runs two hours off the store's:
   the host loop runs through two kernel handles, one ahead and one behind, which take the ticks in turn, and
   every fresh worker of a tick runs on the side opposite to that tick's host handle, so the workers' offset
-  switches with the host on the next tick. A clock feeds only the ids a handle mints, so a kernel
-  that judged a due wait by it would act up to two hours early. A cancel that finds its task finished leaves the
+  switches with the host on the next tick. The arm records, for each task a worker claims, the store's time and
+  the readings of the tick's host handle and of that worker's clock, and the case `stored_wait_acts_on_time`
+  holds each pair two hours off the store's time on opposite sides, with host handles on both sides over the
+  week. A clock feeds only the ids a handle mints, so a kernel
+  that judged a due wait by it would act up to two hours early. `bind` gives every arrival a task, a correlated
+  one its wait's task, and the run stops where it gives none. A cancel that finds its task finished leaves the
   task as it is, so an action before the cancel stands for the judge to count. The steps keep the rules of #52
   on any base: no finish over an open wait, no bare `Continue` mark, no completion listed beside its open wait.
   This form keeps every commitment on time over seeds 0 to 63 with no change to the kernel, which settles the

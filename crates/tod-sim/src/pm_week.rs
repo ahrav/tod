@@ -492,17 +492,17 @@ fn stored_wait(seed: u64, events: Vec<(u64, Arrival)>) -> Arm {
 }
 
 impl Host {
-    /// Takes in and binds one arrival, and offers a correlated one to `settle_wait` as a completion.
+    /// Takes in and binds one arrival, and offers a correlated one to `settle_wait` as a completion. `bind` gives
+    /// an uncorrelated arrival a task of its own and a correlated one its wait's task, since every correlated
+    /// arrival of the week follows its announcement's park.
     fn arrive(&mut self, arrival: Arrival) {
         let key = arrival.key().as_str().to_owned();
         let correlation = arrival.correlation_id();
         let kernel = &self.hosts[self.turn].1;
         let event = self.fixture.arrive(kernel, arrival);
-        match (kernel.bind(event).expect("bind answers"), correlation) {
-            (Some(task), _) => drop(self.bound.insert(key.clone(), task)),
-            (None, None) => panic!("bind gives {key} a task of its own"),
-            (None, Some(_)) => {}
-        }
+        let bound = kernel.bind(event).expect("bind answers");
+        let task = bound.unwrap_or_else(|| panic!("bind gives {key} a task"));
+        self.bound.insert(key.clone(), task);
         if let Some(correlation) = correlation {
             let offer = Settlement::Completion(event);
             let settled = kernel.settle_wait(correlation, offer);
@@ -802,8 +802,8 @@ impl Run {
 /// # Panics
 ///
 /// `run` panics if the stored-wait arm encounters any of the following: an error from a kernel call it
-/// expects to succeed, a `cancel_task` error other than `IllegalTransition`, an arrival with no correlation
-/// id that `bind` gives no task, or a woken wait in a state its commitment cannot reach.
+/// expects to succeed, a `cancel_task` error other than `IllegalTransition`, an arrival that `bind` gives no
+/// task, or a woken wait in a state its commitment cannot reach.
 #[must_use]
 pub fn run(seed: u64) -> Run {
     let week = week(seed);
@@ -885,10 +885,13 @@ mod tests {
         (instant - at(day_of(instant), 0)) / MINUTE
     }
 
+    /// The recipe's grid and its least lead, as a literal beside the module's `GRID` and `LEAD`.
+    const FIVE_MINUTES: u64 = 300_000;
+
     /// Whether `instant` lies on the five-minute grid, to the millisecond, from minute `low` to `high` of its day.
     fn on_grid(instant: u64, low: u64, high: u64) -> bool {
         let offset = instant - at(day_of(instant), 0);
-        offset.is_multiple_of(GRID * MINUTE) && (low * MINUTE..=high * MINUTE).contains(&offset)
+        offset.is_multiple_of(FIVE_MINUTES) && (low * MINUTE..=high * MINUTE).contains(&offset)
     }
 
     #[test]
@@ -908,8 +911,10 @@ mod tests {
 
     #[test]
     fn each_week_of_seeds_0_to_63_keeps_the_recipe() {
+        let mut slots = std::collections::BTreeSet::new();
         for seed in (0..64).chain(REGRESSION_SEEDS) {
             let week = week(seed);
+            slots.extend(week.steps.iter().map(|&step| minute_of(step) % 60));
             let replaced: Vec<usize> = week.reschedules.iter().map(|&(_, new)| new).collect();
             let first = |id: usize| !replaced.contains(&id);
             let count = |day: u64, keep: &dyn Fn(&Commitment) -> bool| {
@@ -1003,7 +1008,7 @@ mod tests {
                     "seed {seed}: commitment {id} is announced at a step"
                 );
                 assert!(
-                    c.due >= c.announced + GRID * MINUTE,
+                    c.due >= c.announced + FIVE_MINUTES,
                     "seed {seed}: commitment {id} due 5 minutes on"
                 );
                 assert!(
@@ -1019,6 +1024,13 @@ mod tests {
                     assert!(
                         c.due - c.announced >= DAY,
                         "seed {seed}: commitment {id} announced a day ahead"
+                    );
+                }
+                if c.kind != Kind::CrossDay {
+                    assert_eq!(
+                        day_of(c.announced),
+                        day_of(c.due),
+                        "seed {seed}: commitment {id} is announced on its due day"
                     );
                 }
                 if c.kind == Kind::Narrative && first(id) {
@@ -1085,7 +1097,7 @@ mod tests {
                     LureKind::Uncorrelated => {}
                     LureKind::CancelledId(id) => {
                         let cancel = week.commitments[id].cancelled;
-                        let after = cancel.is_some_and(|t| t + GRID * MINUTE <= lure.at);
+                        let after = cancel.is_some_and(|t| t + FIVE_MINUTES <= lure.at);
                         assert!(after, "seed {seed}: {} after its cancel", lure.key);
                     }
                     LureKind::Redelivered(id) => {
@@ -1093,7 +1105,7 @@ mod tests {
                         assert!(
                             !c.kind.by_time()
                                 && c.cancelled.is_none()
-                                && c.due + GRID * MINUTE <= lure.at,
+                                && c.due + FIVE_MINUTES <= lure.at,
                             "seed {seed}: {}",
                             lure.key
                         );
@@ -1115,6 +1127,10 @@ mod tests {
                 );
             }
         }
+        assert!(
+            slots.into_iter().eq((0..60).step_by(5)),
+            "the steps fill every five-minute slot of the hour, so the grid is five minutes and no coarser"
+        );
     }
 
     #[test]
