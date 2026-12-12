@@ -49,9 +49,9 @@ pub const KIND_REFILL: u16 = 0x0122;
 pub const KIND_STEP_CLOCK: u16 = 0x0123;
 pub const KIND_STOP: u16 = 0x0124;
 
-/// The status of a port call's draw, in bits 48 to 63 of its choice's value; bits 0 to 47 hold the draw, or the
-/// target in milliseconds of a clock move that is part of the answer. `QUIET`: no fault drawn, its word is not
-/// enabled, or the call is one of episode 2's claim.
+/// The status of a port call's draw, in bits 48 to 63 of its choice's value; bits 0 to 47 hold the draw.
+/// `QUIET`: no fault drawn, its word is not enabled, or the call is one of episode 2's claim or one of the
+/// holder's calls after the firing call up to the next step of the loop.
 pub const QUIET: u64 = 0;
 /// The drawn fault is part of the answer.
 pub const ANSWERED: u64 = 1;
@@ -298,6 +298,7 @@ pub struct FaultPlan {
     pending: Vec<bool>,
     /// Episode 2's claimer while its claim stands on the stack.
     quiet: Option<SlotId>,
+    /// Episode 2's holder from its firing call to the next `between_steps`; `at_call` answers it plainly.
     shielded: Option<SlotId>,
     /// Episode 3's crashed holder with the stored expiry of its task.
     held: Option<(SlotId, Timestamp)>,
@@ -383,7 +384,8 @@ impl FaultPlan {
     }
 
     /// Records a word whose fault, or whose role action, changed an event: the engine passes each word a role
-    /// step reports and `Word::Reorder` for an ordered nested step that changed one.
+    /// step reports, and `Word::Reorder` for an ordered nested step, `Order::Step` or `Order::Claim`, that
+    /// changed one.
     pub fn land(&mut self, word: Word) {
         self.landed.insert(word);
     }
@@ -408,11 +410,12 @@ impl FaultPlan {
     /// The answer at one port call of a live slot. Every call makes three draws, each also where it cannot land
     /// and all before any applies: the clock move on `clock`, then the order for a nested step and the grant on
     /// `fault`. An episode whose trigger the call meets takes the answer in their place. A drawn crash then draws
-    /// its refill delay on `fault`. After `stop`, every answer is plain and draws nothing.
+    /// its refill delay on `fault`. A clock move in the answer adds a `KIND_MOVE` choice with its target. After
+    /// `stop`, every answer is plain and draws nothing.
     ///
     /// # Panics
     ///
-    /// Where the calling slot's number is not below the plan's slot count.
+    /// Where the calling slot is outside the plan or dead, or the stack does not end with it.
     pub fn at_call(&mut self, ctx: &CallContext<'_>) -> Answer {
         let live = self.slots.get(usize::from(ctx.slot.0)) == Some(&Life::Live);
         assert!(
@@ -482,9 +485,11 @@ impl FaultPlan {
     }
 
     /// The refills and clock moves due before the loop's next step, given which slots have nothing enabled
-    /// (index `n` for slot `n`). A drawn crash's slot is refilled once its drawn number of steps has passed.
-    /// Episode 3 refills its slot, then moves the store clock one millisecond past the stored expiry, once every
-    /// other live slot idles.
+    /// (index `n` for slot `n`; a missing entry reads as not idle, and a slot this call refills reads the entry
+    /// the engine passed). The engine calls it once between two steps of the loop, and each call counts one step
+    /// of every drawn refill delay: a delay of `n` refills the slot at the `n`-th call. Timed refills come first,
+    /// in slot order. Episode 3 then refills its slot and moves the store clock one millisecond past the stored
+    /// expiry, once every other live slot idles.
     pub fn between_steps(&mut self, now: Timestamp, idle: &[bool]) -> Vec<Between> {
         let mut acts = Vec::new();
         self.quiet = None;
@@ -517,7 +522,8 @@ impl FaultPlan {
     }
 
     /// The clock offset in milliseconds of a slot at its fill, one draw on `clock`; with `skew` enabled a draw
-    /// among 0, `SKEW_NEAR_MS` and `SKEW_FAR_MS` behind or ahead. After `stop` it is 0 and draws nothing.
+    /// among 0, `SKEW_NEAR_MS` and `SKEW_FAR_MS` behind or ahead. The slot's clock reads the store clock plus the
+    /// offset, so a negative offset stands behind it. After `stop` it is 0 and draws nothing.
     pub fn fill_offset(&mut self, slot: SlotId) -> i64 {
         if self.stopped {
             return 0;
@@ -605,8 +611,8 @@ impl FaultPlan {
     }
 
     /// The clock move and its choice's value: one millisecond before, onto or past the earliest listed time after
-    /// the reading; a listed time at or behind the reading is skipped. A target at or behind the reading changes
-    /// nothing.
+    /// the reading; a listed time at or behind the reading is skipped. A target at or behind the reading, or past
+    /// the stored expiry that episode 3 holds, changes nothing.
     fn drawn_clock(&self, ctx: &CallContext<'_>, draw: u64) -> (Option<Timestamp>, u64) {
         if draw >= CLOCK_FORMS || !self.enabled.contains(&Word::Delay) {
             return (None, packed(QUIET, draw));
@@ -626,8 +632,7 @@ impl FaultPlan {
         (target, packed(status, draw))
     }
 
-    /// Another slot's next role step. An order that names a dead slot or a slot on the stack, or that comes at
-    /// `MAX_DEPTH`, changes nothing.
+    /// Another slot's next role step. An order that `may_nest` refuses changes nothing.
     fn drawn_order(&self, ctx: &CallContext<'_>, draw: u64) -> (Option<Order>, u64) {
         if draw >= self.count() || !self.enabled.contains(&Word::Reorder) {
             return (None, packed(QUIET, draw));
@@ -670,6 +675,8 @@ impl FaultPlan {
         self.crashes < MAX_CRASHES && self.live() > 1
     }
 
+    /// A nested frame of `target` fits: fewer than `MAX_DEPTH` frames stand, and `target` is live and off the
+    /// stack, so it is not the caller.
     fn may_nest(&self, ctx: &CallContext<'_>, target: SlotId) -> bool {
         ctx.stack.len() < MAX_DEPTH && !ctx.stack.contains(&target) && !self.is_dead(target)
     }
@@ -684,6 +691,7 @@ impl FaultPlan {
         }
     }
 
+    /// Marks the slot live and records its refill.
     fn refill(&mut self, at: usize) -> SlotId {
         let slot = slot_id(at);
         self.slots[at] = Life::Live;
@@ -691,6 +699,7 @@ impl FaultPlan {
         slot
     }
 
+    /// Records the full target of an answer's clock move and lands `delay`.
     fn moved(&mut self, slot: Option<SlotId>, clock: Option<Timestamp>) {
         if let Some(target) = clock {
             self.record(KIND_MOVE, slot, target.as_millis());

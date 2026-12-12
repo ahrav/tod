@@ -2,16 +2,17 @@
 Area: Simulation rig
 
 This entry and the next ones of ticket 26 stand under "Seeds and the fault plan". `TOD_SEED` is a decimal
-unsigned 64-bit value, and unset means 0. `seed::parse_seed` takes the variable's value as an optional string
-and returns the seed, or the standard library's text of why the value does not parse, which `report::run_case`
-takes as its error; `seed::read_seed` is the one function that reads the variable. A value that does not parse
-fails every case, an empty value and a value with spaces among them.
+unsigned 64-bit value, and unset means 0. `seed::parse_seed` takes the variable's value as an optional string and
+returns the seed, or the standard library's text of why the value does not parse, which `report::run_case` takes
+as its error; `seed::read_seed` is the one function that reads the variable. A value is decimal digits alone, as
+the sealed tests of the core read it, so a leading `+` fails with the standard library's text of an invalid
+digit. A value that does not parse fails every case, an empty value and a value with spaces among them.
 
 A sub-seed is the first eight bytes, read little-endian, of the core's content hash over four fields in this
 order, each a `u32` little-endian byte length and then its bytes: the tag `tod-sim/streams/v1`, the case's full
-libtest path, the seed as eight little-endian bytes, and the stream's label. A change of the encoding takes a
-new tag. A stream is one `InMemoryEntropy` built from its sub-seed, with no wrapper, and a draw below a bound
-goes through `seed::below`. The labels and what each stream decides:
+libtest path, the seed as eight little-endian bytes, and the stream's label. A change of the encoding takes a new
+tag. A stream is one `InMemoryEntropy` built from its sub-seed, with no wrapper, and a draw below a bound goes
+through `seed::below`. The labels and what each stream decides:
 
 | Label | Decides |
 |---|---|
@@ -22,8 +23,10 @@ goes through `seed::below`. The labels and what each stream decides:
 | `clock` | at each port call the clock move; at each fill the slot's clock offset |
 | `ports` | no draws: its sub-seed is the seed of `InMemoryPorts::new`, so minted ids follow the case and the seed |
 
-`n` is the slot's number in decimal. The streams are independent values, and a run's count of port calls, which its schedule moves, sets how far each stream has gone: a crash's refill delay is one more draw on `fault`. The cohort is `seed % 8` and the episode digit `(seed / 8) % 8`, both of
-the raw seed. No decision depends on `debug_assertions`.
+`n` is the slot's number in decimal. The streams are independent values, and a run's count of port calls, which
+its schedule moves, sets how far each stream has gone: a crash's refill delay is one more draw on `fault`. The
+cohort is `seed % 8` and the episode digit `(seed / 8) % 8`, both of the raw seed. No decision depends on
+`debug_assertions`.
 
 The written vectors, for the case `sim::i6::stale_holder_is_fenced_inside_a_verb`, give the sub-seeds of
 `params`, `workload-0`, `workload-1`, `schedule`, `fault`, `clock` and `ports` in that order. The unit tests of
