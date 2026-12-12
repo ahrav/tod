@@ -12,7 +12,8 @@ use tod_core::ports::destination::Destination;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::record_store::{
-    CommitError, PageLimit, PendingSummary, Put, RecordKind, RecordStore, Transaction, Versioned,
+    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Put, RecordKind, RecordStore,
+    Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
@@ -73,6 +74,8 @@ pub enum Method {
     PendingSummary,
     PendingByCorrelation,
     OpenWaitsOfTask,
+    RecordsWith,
+    RecordsDue,
     Commit,
     BlobPut,
     BlobGet,
@@ -93,6 +96,8 @@ impl Method {
             | Self::PendingSummary
             | Self::PendingByCorrelation
             | Self::OpenWaitsOfTask
+            | Self::RecordsWith
+            | Self::RecordsDue
             | Self::Commit => Port::RecordStore,
             Self::BlobPut | Self::BlobGet => Port::BlobStore,
             Self::Read | Self::Ack => Port::Intake,
@@ -110,6 +115,8 @@ impl Method {
             | Self::PendingSummary
             | Self::PendingByCorrelation
             | Self::OpenWaitsOfTask
+            | Self::RecordsWith
+            | Self::RecordsDue
             | Self::Read
             | Self::Ack => (true, false),
             Self::Commit | Self::Deliver => (true, true),
@@ -355,6 +362,29 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         let call = Call::plain(Method::OpenWaitsOfTask);
         self.gate
             .pass(&call, |_| self.inner.open_waits_of_task(task, after, limit))
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let call = Call::plain(Method::RecordsWith);
+        self.gate
+            .pass(&call, |_| self.inner.records_with(entry, after, limit))
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let call = Call::plain(Method::RecordsDue);
+        let read = |_| self.inner.records_due(index, through, after, limit);
+        self.gate.pass(&call, read)
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -681,7 +711,8 @@ mod tests {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{
-        CommitError, Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
+        CommitError, DueIndex, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
+        Transaction,
     };
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::ports::{blob_store, clock, destination, entropy, intake, record_store};
@@ -1891,6 +1922,8 @@ mod tests {
             Method::PendingSummary => (Port::RecordStore, true, false),
             Method::PendingByCorrelation => (Port::RecordStore, true, false),
             Method::OpenWaitsOfTask => (Port::RecordStore, true, false),
+            Method::RecordsWith => (Port::RecordStore, true, false),
+            Method::RecordsDue => (Port::RecordStore, true, false),
             Method::Commit => (Port::RecordStore, true, true),
             Method::BlobPut => (Port::BlobStore, false, false),
             Method::BlobGet => (Port::BlobStore, false, false),
@@ -1901,7 +1934,7 @@ mod tests {
         }
     }
 
-    const METHODS: [Method; 14] = [
+    const METHODS: [Method; 16] = [
         Method::Now,
         Method::Get,
         Method::Scan,
@@ -1909,6 +1942,8 @@ mod tests {
         Method::PendingSummary,
         Method::PendingByCorrelation,
         Method::OpenWaitsOfTask,
+        Method::RecordsWith,
+        Method::RecordsDue,
         Method::Commit,
         Method::BlobPut,
         Method::BlobGet,
@@ -1977,6 +2012,12 @@ mod tests {
                 failed(store.pending_events_by_correlation(correlation(), None, limit))
             }
             Method::OpenWaitsOfTask => failed(store.open_waits_of_task(task.id, None, limit)),
+            Method::RecordsWith => {
+                failed(store.records_with(&IndexEntry::OperationTask(task.id), None, limit))
+            }
+            Method::RecordsDue => {
+                failed(store.records_due(DueIndex::ClaimableFrom, at(), None, limit))
+            }
             Method::Commit => match store.commit(put(&task)) {
                 Ok(()) => None,
                 Err(CommitError::Unavailable) => Some(PortErrorKind::Unavailable),
@@ -2001,6 +2042,8 @@ mod tests {
             | Method::PendingSummary
             | Method::PendingByCorrelation
             | Method::OpenWaitsOfTask
+            | Method::RecordsWith
+            | Method::RecordsDue
             | Method::BlobPut
             | Method::BlobGet => plain(method),
             Method::Commit => commit_call(&task(2)),
@@ -2053,8 +2096,8 @@ mod tests {
             failed_before += 1;
         }
         assert_eq!(
-            failed_before, 10,
-            "the ten rows of the table's first column"
+            failed_before, 12,
+            "the twelve rows of the table's first column"
         );
     }
 
@@ -2102,7 +2145,7 @@ mod tests {
                 refused += 1;
             }
         }
-        assert_eq!(refused, 15, "3 fail-before rows and 12 apply-and-fail rows");
+        assert_eq!(refused, 17, "3 fail-before rows and 14 apply-and-fail rows");
     }
 
     #[test]
