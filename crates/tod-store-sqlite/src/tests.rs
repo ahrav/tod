@@ -196,7 +196,11 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
     drop(connection);
     let before = (state(&connect(&dir)), rows(&connect(&dir)));
     assert_eq!((before.0).1, 1, "the store stands at layout 1");
-    let bytes = |name: &str| fs::read(dir.join(name)).unwrap_or_default();
+    let bytes = |name: &str| match fs::read(dir.join(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read {name}: {error}"),
+    };
     let files = (bytes(FILE_NAME), bytes(&format!("{FILE_NAME}-wal")));
     let steps = after_steps(&[SECOND_STEP]);
     assert_eq!(steps.len(), 3);
@@ -256,8 +260,6 @@ fn a_lowered_synchronous_setting_reads_back_full() {
     remove(&dir);
 }
 
-/// A refused `open` relies on the `open_file` default of `synchronous=FULL` for its close checkpoint on a WAL
-/// store.
 #[test]
 fn open_file_reads_the_engine_default_synchronous_full_on_a_wal_store() {
     let dir = fresh("default-synchronous");

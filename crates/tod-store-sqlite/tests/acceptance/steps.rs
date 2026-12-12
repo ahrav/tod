@@ -3,11 +3,14 @@
 //! reopens the store and compares it whole with its own model.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{
     CommitError, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
@@ -21,7 +24,7 @@ use tod_core::records::{
     SourceId, Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp,
     TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId,
 };
-use tod_store_sqlite::{FILE_NAME, OpenError, Phase, SqliteStore};
+use tod_store_sqlite::{FILE_NAME, HostClock, OpenError, Phase, SqliteStore};
 
 use crate::harness::{self, Child, Draws, fixed};
 
@@ -492,6 +495,43 @@ fn pass_dir(case: &Path, site: u8) -> PathBuf {
     case.join(format!("site-{site}"))
 }
 
+/// The step child's connection to the pass's store at `dir`, beneath the case directory that `child_dir` resolved.
+/// The child reads `dir` with `symlink_metadata`: it creates the store where `dir` is absent, accepts a real
+/// directory and refuses any other kind. It reads `store.db`, and the log and the index where they exist, the same
+/// way and accepts a regular file with one link alone. It opens `store.db` read-write without the create flag and
+/// with the no-follow flag. The child reports `REFUSED` when the directory check fails, `REFUSED_BY_CHECK` when
+/// `plain_store_files` refuses a store file and `REFUSED_BY_ENGINE` when the open meets a link, then panics.
+/// `SqliteStore::create` makes the directory and
+/// the file by calls that fail where the name exists. The checks and the open are separate calls by name, so they
+/// hold for a tree that no other writer changes while the child runs.
+fn open_pass(dir: &Path, clock: &HostClock) -> Connection {
+    let refuse = |frame: &str, path: &Path, found: &dyn std::fmt::Debug| -> ! {
+        harness::report(frame);
+        panic!("{path:?} stands as {found:?}, not as the store the child makes or opens");
+    };
+    match fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            drop(SqliteStore::create(dir, Arc::clone(clock)).expect("create the pass's store"));
+        }
+        Ok(found) if found.is_dir() => {}
+        found => refuse(harness::REFUSED, dir, &found),
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let file = dir.join(FILE_NAME);
+    harness::plain_store_files(dir);
+    match Connection::open_with_flags(&file, flags) {
+        Ok(connection) => connection,
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK =>
+        {
+            refuse(harness::REFUSED_BY_ENGINE, &file, &error)
+        }
+        Err(error) => panic!("open the store file: {error}"),
+    }
+}
+
 /// A child: it commits the steps the store lacks up to `planned` without arming, arms the hook of `site` for
 /// the planned commit alone and is killed there. The hook counts every firing of the commit hook, armed or not,
 /// and the child sends the count with each acknowledgement.
@@ -506,11 +546,8 @@ fn child(role: &str, seed: u64) -> ! {
     let dir = pass_dir(&harness::child_dir(), site);
     let start = WRITER_CLOCK + 10_000 * u64::try_from(planned).expect("a small step");
     let clock = harness::stepped(start);
-    if !dir.exists() {
-        drop(SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the pass's store"));
-    }
+    let mut connection = open_pass(&dir, &clock);
     let (armed, fired) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicU64::new(0)));
-    let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
     let (hook_armed, hook_fired) = (Arc::clone(&armed), Arc::clone(&fired));
     let commit_hook = move || {
         hook_fired.fetch_add(1, Ordering::SeqCst);
@@ -581,11 +618,12 @@ struct Heard {
 
 impl Heard {
     /// Reads lines until the site, checking each acknowledgement and refusal on the way, and returns 1 for the
-    /// site reached.
-    fn until_site(&mut self, child: &Child, site: u8, planned: usize) -> usize {
+    /// site reached. `within` bounds the whole wait for the site.
+    fn until_site(&mut self, child: &Child, site: u8, planned: usize, within: Duration) -> usize {
         let name = format!("site {site} of step {planned}");
+        let end = Instant::now() + within;
         loop {
-            let line = child.line(&name);
+            let line = child.line_by(&name, end, within);
             let words: Vec<&str> = line.split(' ').collect();
             match words[..] {
                 ["reading", step, millis] => {
@@ -669,7 +707,7 @@ pub fn case() {
         let mut heard = Heard::default();
         for planned in 1..=steps {
             let child = Child::spawn(TEST, &format!("step {site} {planned}"), seed, &case);
-            reached += heard.until_site(&child, site, planned);
+            reached += heard.until_site(&child, site, planned, harness::SITE_DEADLINE);
             let name = format!("site {site} of step {planned}");
             killed += child.kill(&name);
             let acked = heard.acked.expect("commit 0 is acknowledged");
@@ -706,6 +744,43 @@ pub fn case() {
     stored_rows(&pass_dir(&case, 3), &plan, steps);
     raised_form_level(&pass_dir(&case, 3), &plan);
     newer_tag(&pass_dir(&case, 2), &plan);
+    scratch.remove();
+}
+
+pub const REPEATS: &str = "acceptance::children::end_a_site_wait_that_hears_no_site";
+
+/// Repeated `reading 1 0` lines leave the `until_site` end instant unchanged.
+pub fn repeats() {
+    if harness::role().is_some() {
+        loop {
+            harness::report("reading 1 0");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let seed = harness::seed();
+    let scratch = harness::case_dir("repeats", seed);
+    let child = Child::spawn(REPEATS, "repeat a reading", seed, scratch.path());
+    assert_eq!(child.line("the first line"), "reading 1 0");
+    let within = Duration::from_secs(1);
+    let wait = std::thread::spawn(move || Heard::default().until_site(&child, 1, 1, within));
+    let bound = 20 * within;
+    let end = Instant::now() + bound;
+    while !wait.is_finished() {
+        assert!(
+            Instant::now() < end,
+            "the site wait ends within {bound:?} while the child repeats a reading"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let payload = wait.join().expect_err("the site wait fails");
+    let message = payload
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(
+        message.contains("no line by site 1 of step 1 within 1s")
+            && message.contains("the last line heard was Some(\"reading 1 0\")"),
+        "the timeout names the site, its budget and the last line heard: {message}"
+    );
     scratch.remove();
 }
 
@@ -766,7 +841,7 @@ fn raised_form_level(dir: &Path, plan: &Plan) {
     }
 }
 
-fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+pub fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     let mut found: Vec<_> = std::fs::read_dir(dir)
         .expect("list the store")
         .map(|entry| {
@@ -907,9 +982,9 @@ fn newer_tag(dir: &Path, plan: &Plan) {
     let refusal = store.get(&key).expect_err("a newer tag is refused");
     assert_eq!(refusal.kind(), PortErrorKind::Refused, "{refusal:?}");
     let detail = refusal.detail();
-    assert!(
-        detail.contains("level 2") && detail.contains("binary's 1"),
-        "both numbers: {detail}"
+    assert_eq!(
+        detail, "a stored Subject body is at form level 2, above this binary's 1",
+        "both numbers"
     );
     assert_eq!(
         store
