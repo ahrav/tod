@@ -5239,6 +5239,32 @@ its entries in place, owner-only, unaliased by links or mounts, and free of othe
 truncates or removes no file, log or index by name; and it restores the spool only with the other two stores, as
 one unit.
 
+### A joining open takes the shared lock beside a holder in the kernel's lock table
+
+This replaces the sentences of "The spool directory's own lock admits a handle" from "A lock that every live
+handle holds" to "no delivery of a refused file is touched". An opener that finds the spool directory's advisory
+lock held reads the kernel's table of file locks, `/proc/locks`, and takes the shared lock only where an open file
+holds a shared advisory lock on the directory's inode; otherwise it retries as it does beside an exclusive holder.
+A process holds that shared lock after its own check passed, after `create` laid the file, or after such a reading
+showed another holder, so no opener holds it on a refused file that no live handle ever held, and no opener takes
+another opener's check for a live handle's connection. Under the shared lock the check runs as before, so a
+holder with no engine connection is still no evidence alone. The case
+`openers_of_a_refused_file_leave_its_names_and_bytes` runs eight openers of a refused file whose log holds frames
+for six seconds; on the parent it found the index created in six runs of six.
+
+The reasons for this form: the advisory lock reports no count of its holders. A check under the exclusive lock
+alone, with a join at once on a shared lock taken after the exclusive try failed, lets an opener take the shared
+lock between a refusing checker's release and its own try; that form failed the case with two openers. A held
+shared lock turned into an exclusive one tells whether others hold it, but on Linux a failed conversion drops
+the lock. The table names an inode as `<major>:<minor>:<inode>` by its superblock's device, which on btrfs
+subvolumes differs from the device that `stat` reports, so the reading matches the inode number alone; a shared
+lock on another filesystem's inode of the same number reads as a holder, and the opener then runs the check
+under the shared lock as before. Where the table or the directory's metadata reads with an error, the opener
+takes the shared lock as before. The table lists a lock only where the process that took it stands in the
+reader's pid namespace, so producers and the kernel run in one pid namespace, and a handle stays with the process
+that opened it: beside a live handle that the table hides, a joining open retries until the busy timeout and
+answers `Failed` at the lock's step.
+
 ## Measures
 
 ### Bench targets print budgets, and a budget only tightens

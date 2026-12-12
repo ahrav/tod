@@ -3573,3 +3573,95 @@ fn a_failed_sync_of_the_directory_handle_refuses_open() {
     drop(live);
     case.remove();
 }
+
+/// Three or more openers of a refused file with no live handle leave its names and bytes: no opener creates the
+/// log's index or changes the file or its log, whatever order their locks and checks take.
+#[test]
+fn openers_of_a_refused_file_leave_its_names_and_bytes() {
+    let mut case = case("refused-openers");
+    let (dir, created) = spool(&mut case);
+    created
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    let editor = other(&dir, Duration::from_secs(5));
+    let held = created.lock();
+    for connection in [&**held.as_ref().expect("a live connection"), &editor] {
+        connection
+            .set_db_config(super::HOLD, true)
+            .expect("keep the log at close");
+    }
+    drop(held);
+    editor
+        .execute("UPDATE base SET position = position + 1", [])
+        .expect("move the base off its multiple of 2^20");
+    drop((editor, created));
+    let path = dir.join(FILE_NAME);
+    let index = super::sidecar(&path, "-shm");
+    std::fs::remove_file(&index).expect("remove the index");
+    let files = || ["", "-wal"].map(|suffix| std::fs::read(super::sidecar(&path, suffix)).ok());
+    let before = files();
+    assert!(
+        before[1].as_ref().is_some_and(|log| log.len() > 32),
+        "the log holds frames"
+    );
+    let end = std::time::Instant::now() + Duration::from_secs(6);
+    let openers: Vec<_> = (0..8)
+        .map(|_| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let mut answers = 0;
+                while std::time::Instant::now() < end {
+                    assert!(IntakeSpool::open(&dir).is_err(), "open refuses the file");
+                    answers += 1;
+                }
+                answers
+            })
+        })
+        .collect();
+    let answers: usize = openers
+        .into_iter()
+        .map(|opener| opener.join().expect("an opener ends"))
+        .sum();
+    assert!(
+        super::absent(&index),
+        "no opener creates the index ({answers} answers)"
+    );
+    assert_eq!(files(), before, "no opener changes the file or its log");
+    case.remove();
+}
+
+/// `shared` finds a shared advisory lock that another open file holds on the directory, and neither an exclusive
+/// lock there nor a shared lock on another directory.
+#[test]
+fn the_lock_table_shows_another_files_shared_lock_on_the_directory_alone() {
+    let mut case = case("lock-table");
+    let [dir, sibling] = ["held", "sibling"].map(|name| {
+        let dir = case.dir(case.path().join(name));
+        std::fs::create_dir(&dir).expect("make the directory");
+        dir
+    });
+    let probe = File::open(&dir).expect("open the directory");
+    let holder = File::open(&dir).expect("open the directory again");
+    let beside = File::open(&sibling).expect("open the sibling");
+    assert!(!super::shared(&probe), "no file holds a lock");
+    beside
+        .lock_shared()
+        .expect("hold the sibling's shared lock");
+    assert!(
+        !super::shared(&probe),
+        "a lock on another directory is none of its own"
+    );
+    holder.lock().expect("hold the exclusive lock");
+    assert!(
+        !super::shared(&probe),
+        "an exclusive lock is no live handle's"
+    );
+    holder.unlock().expect("release");
+    holder.lock_shared().expect("hold the shared lock");
+    assert!(
+        super::shared(&probe),
+        "another file's shared lock is a live handle's"
+    );
+    drop((probe, holder, beside));
+    case.remove();
+}
