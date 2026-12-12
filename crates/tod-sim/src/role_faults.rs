@@ -19,7 +19,7 @@ use crate::roles::intake::PUMP;
 use crate::roles::{CLAIM, Did, Role, RowState, claim, fenced, finish, rows};
 use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
 
-fn grant_delivery(target: &Rig, grant: Grant) {
+pub(crate) fn grant_delivery(target: &Rig, grant: Grant) {
     let reference = rig();
     let mut slot = reference.slot(A, 0);
     let (work, task) = planned(&reference, &mut slot);

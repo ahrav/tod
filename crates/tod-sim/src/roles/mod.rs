@@ -307,12 +307,13 @@ mod tests {
 
     use super::fixture::{
         another, before_calls, claims, past, planned, send_request, starts, step_and_dispatch,
-        step_and_dispatch_to,
+        step_and_dispatch_to, step_to,
     };
     use super::{Class, Did, RowState, attempt, claim, classify, fenced, finish, rows, step_verb};
     use crate::ports::scripted::Seen;
-    use crate::ports::{Method, Outcome, SlotId, Verb};
+    use crate::ports::{Grant, Method, Outcome, SlotId, Verb};
     use crate::report::FailureId;
+    use crate::role_faults::grant_delivery;
     use crate::seed::below;
     use crate::slot::{Attempt, Phase, SlotContext};
     use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
@@ -703,6 +704,89 @@ mod tests {
                 claim(&mut contender, &work),
                 Ok(Did::Idle),
                 "a slot that holds a lease value claims nothing"
+            );
+            assert_eq!(starts(&rig, B, claims), 1);
+        }
+    }
+
+    /// The old holder's dispatch meets a dropped request inside the contender's claim, behind the role's
+    /// selection, with the holder's lease past its expiry. The dispatch puts the operation alone, so the task
+    /// keeps its version and the claim's first commit applies: the contender holds a lease on a task whose one
+    /// row is passed. `finish` then sets the lease value aside.
+    #[test]
+    fn a_claim_commits_over_a_nested_dispatch_that_blocked_its_task() {
+        for (nth, method) in CLAIM_CALLS.into_iter().enumerate() {
+            let rig = rig();
+            let (mut holder, mut contender) = (rig.slot(A, 0), rig.slot(B, 0));
+            let (work, task) = planned(&rig, &mut holder);
+            claim(&mut holder, &work).expect("the first claim");
+            let lease = holder.lease().cloned().expect("a lease");
+            grant_delivery(&rig, Grant::FailBefore);
+            let operation = step_to(&rig, &mut holder, task, 0);
+            let now = past(lease.expires_at);
+            rig.shared.world.move_store(now);
+            nest_at(&rig, B, nth, method, move || {
+                let sent = fenced(&mut holder, Verb::Dispatch(operation), |kernel, lease| {
+                    kernel.dispatch(lease, operation)
+                });
+                assert_eq!(sent, Some(Ok(OperationState::Unknown)));
+            });
+            let selected = rig.shared.world.snapshot();
+            assert_eq!(claim(&mut contender, &work), Ok(Did::Acted), "{method:?}");
+            assert!(
+                rig.engine.unused().is_empty(),
+                "the nested dispatch ran and its request was dropped"
+            );
+            let token = lease.token.successor().expect("a next token");
+            let expires_at = Timestamp::from_millis(now.as_millis() + LEASE_TERM_MS);
+            let granted = Lease::new(task, token, expires_at);
+            assert_eq!(
+                contender.lease(),
+                Some(&granted),
+                "{method:?}: the claim's answer"
+            );
+            assert_eq!(commits(&rig, B), [Outcome::Done], "the claim's first plan");
+            let claimed = rig.shared.world.snapshot();
+            let held = claimed.task(task).expect("the claimed task");
+            assert_eq!(held.state, TaskState::Running);
+            assert_eq!(held.fencing_token, token);
+            assert_eq!(held.lease_holder, Some(contender.worker()));
+            let stored = claimed.operation(operation).expect("the operation");
+            assert_eq!(stored.state, OperationState::Unknown);
+            let log = &claimed.destinations()[&to(0)];
+            assert!(
+                log.writes.is_empty() && log.sends == [operation],
+                "one send and no held write"
+            );
+            assert_eq!(rows(&claimed, held, &work.tasks[0]), [RowState::Passed]);
+            let keys = selected.records().keys().chain(claimed.records().keys());
+            let moved = |key: &&Key| selected.records().get(*key) != claimed.records().get(*key);
+            let written = keys
+                .filter(moved)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                written.into_iter().collect::<Vec<_>>(),
+                [&Key::Task(task), &Key::Operation(operation)],
+                "the claim put the task, and the dispatch the operation"
+            );
+            let calls = before_calls(&rig, B);
+            assert_eq!(
+                finish(&mut contender, &work),
+                Ok(Did::Acted),
+                "no row is open and one is passed: the slot sets the value aside"
+            );
+            assert!(contender.lease().is_none());
+            assert_eq!(
+                rig.shared.world.snapshot(),
+                claimed,
+                "the set-aside writes nothing: the stored token and holder stay the contender's"
+            );
+            assert_eq!(before_calls(&rig, B), calls, "and makes no port call");
+            assert_eq!(finish(&mut contender, &work), Ok(Did::Idle));
+            assert_eq!(
+                claim(&mut contender, &work),
+                Ok(Did::Idle),
+                "the blocked task is no candidate"
             );
             assert_eq!(starts(&rig, B, claims), 1);
         }
