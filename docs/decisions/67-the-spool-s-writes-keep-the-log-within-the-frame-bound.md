@@ -2,7 +2,8 @@
 Area: Intake spool
 
 This adds to "The frame guard counts a long log by its header's page size" and to the sentence of "The spool takes
-six file rules" that gives the spool no byte bound of its own, which now holds for the main file and the disk. The
+six file rules" on the spool's byte bound: `room` charges the main file's page count against the frame bound, so
+that bound caps the main file too, and the disk bounds the rest. The
 engine writes a log's frames before it updates the shared index, so the index's limit is no cap on the log's
 length, and the spool's own appends and acknowledgements could grow a log past the count of frames that every
 later `open` refuses. `append` and the advancing `ack` therefore call `room` inside their `BEGIN IMMEDIATE`

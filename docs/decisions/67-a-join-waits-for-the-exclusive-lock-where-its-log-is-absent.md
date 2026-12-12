@@ -22,8 +22,10 @@ This narrows the window and leaves a limit. The dropped connection holds its clo
 that its first read made stays at the name from that read until the maker's retry. In that window a second opener
 under the shared lock can join that log, pass its own sync and take an append; where the second opener's sync
 fails instead, the maker's retry then passes its sync on that same log, though the failed sync covered the log's
-name. The closure is a lock of the spool's own that validated handles hold, listed for the defect ticket over the
-three stores.
+name. The framed-log probe of the quiescence check is a second place where a log is made under the shared lock:
+where the last live handle's close removes the log after the check read its length, the probe's first read makes a
+new log, and `joined`, which reads the log's identity after the probe, keeps that log with no retry. The closure is
+a lock of the spool's own that validated handles hold, listed for the defect ticket over the three stores.
 
 The case `a_joiner_whose_live_handle_leaves_before_its_first_read_syncs_under_the_exclusive_lock` drops the last
 live handle inside the joiner's `connect` and opens a second handle inside the joiner's failing sync. On the

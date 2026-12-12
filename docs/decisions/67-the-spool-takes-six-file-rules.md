@@ -76,6 +76,10 @@ runs in whichever commit crosses 1,000 log frames, a producer's `append` or the 
 keeps its largest backlog's pages. The engine reports no error of that checkpoint to the commit that ran it;
 the commit's own frames are synced in the log before the checkpoint starts. The two burst benches time the
 kernel's take-in alone and report no file size, so the producer's commit cost and the kept pages wait for a
-measurement of append latency and file bytes before a checkpoint policy is set. The spool has no byte bound of
-its own: a full disk is an engine error that closes the handle, and a drain on a shared filesystem needs room
-for the record store's and blob store's growth beside the spool's high-water size.
+measurement of append latency and file bytes before a checkpoint policy is set. The spool's byte bound is the
+frame bound's cap on the main file, which "The frame bound stands at the engine's Unix index limit" derives:
+`room` charges the file's whole page count against the bound, so past 268,386,270 pages, about 1.1 TB at
+4,096-byte pages, every append answers `LOG_FULL`, and past 268,394,462 every advancing acknowledgement too, and
+the operator sees `LOG_FULL` at every write. A budget for the main file's size belongs to the checkpoint policy
+of the defect ticket over the three stores. A full disk is an engine error that closes the handle, and a drain on
+a shared filesystem needs room for the record store's and blob store's growth beside the spool's high-water size.
