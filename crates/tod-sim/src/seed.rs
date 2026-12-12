@@ -38,7 +38,7 @@ pub fn below(stream: &InMemoryEntropy, bound: u64) -> u64 {
 /// The text of `u64`'s parse error where `value` is present and does not parse.
 pub fn parse_seed(value: Option<&str>) -> Result<u64, String> {
     value.map_or(Ok(0), |text| {
-        text.parse().map_err(|error| format!("{error}"))
+        text.parse::<u64>().map_err(|error| error.to_string())
     })
 }
 
@@ -51,7 +51,7 @@ pub fn read_seed() -> Result<u64, String> {
     match env::var("TOD_SEED") {
         Ok(text) => parse_seed(Some(&text)),
         Err(VarError::NotPresent) => parse_seed(None),
-        Err(error) => Err(format!("{error}")),
+        Err(error) => Err(error.to_string()),
     }
 }
 

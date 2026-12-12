@@ -14,8 +14,8 @@ Each is one draw, made also where it cannot land, and all three are drawn before
 `clock`, then the order and the grant on `fault`. With `r` the rate's denominator:
 
 - **Clock move**, `below(clock, 3r)`: a value `v` below 3 with `delay` enabled aims at one millisecond before
-  (0), onto (1) or past (2) the earliest listed time at or after the reading. A target at or behind the reading
-  changes nothing, so a move only raises the store clock.
+  (0), onto (1) or past (2) the earliest listed time after the reading; a listed time at or behind the reading is
+  skipped. A target at or behind the reading changes nothing, so a move only raises the store clock.
 - **Order**, `below(fault, r * slots)`: a value below the slot count with `reorder` enabled names that slot's
   next role step. An order that names a dead slot, a slot on the stack or the caller, or that comes with
   `MAX_DEPTH` (3) frames on the stack, changes nothing.

@@ -22,7 +22,7 @@ goes through `seed::below`. The labels and what each stream decides:
 | `clock` | at each port call the clock move; at each fill the slot's clock offset |
 | `ports` | no draws: its sub-seed is the seed of `InMemoryPorts::new`, so minted ids follow the case and the seed |
 
-`n` is the slot's number in decimal. The cohort is `seed % 8` and the episode digit `(seed / 8) % 8`, both of
+`n` is the slot's number in decimal. The streams are independent values, and a run's count of port calls, which its schedule moves, sets how far each stream has gone: a crash's refill delay is one more draw on `fault`. The cohort is `seed % 8` and the episode digit `(seed / 8) % 8`, both of
 the raw seed. No decision depends on `debug_assertions`.
 
 The written vectors, for the case `sim::i6::stale_holder_is_fenced_inside_a_verb`, give the sub-seeds of

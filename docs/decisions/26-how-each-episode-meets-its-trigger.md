@@ -12,11 +12,12 @@ meet waits for a later call.
 - **Episode 2** fires at a commit whose verb in flight is the digit's fenced verb, where the lease's token still
   equals the stored token of its task and the task is not `Cancelled`, and for `dispatch` only where the commit
   moves the operation from `Intended`. Elsewhere the store refuses anyway or the commit carries no fence. The
-  other slot is the lowest slot number that is not the caller's; where it is dead or on the stack, the trigger
-  waits. The answer moves the store clock one millisecond past the stored expiry where that is later than the
+  other slot is the lowest slot number that is not the caller's; where it is dead or on the stack, or the stack
+  already holds three frames, the trigger waits. The answer moves the store clock one millisecond past the stored expiry where that is later than the
   reading, orders `Order::Claim` of the lease's task on the other slot, and grants `Proceed`, since a failing
-  grant there would use the episode up with no `Fenced` answer. While that claim stands on the stack, its own
-  calls draw and are answered plainly, with no fault and no nesting. Its words are `reorder`, and `delay` where
+  grant there would use the episode up with no `Fenced` answer. The engine runs the claim as a frame of the other
+  slot; while it stands on the stack, its own calls draw and are answered plainly, with no fault and no
+  nesting, and the next step of the loop ends that window. Its words are `reorder`, and `delay` where
   the clock move lands.
 - **Episode 3** fires at a call of a verb other than `claim` whose lease is its task's first and whose fence
   holds, where a crash leaves a live slot. The grant is a crash; the slot then waits for the episode, not for a
