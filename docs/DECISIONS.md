@@ -5065,3 +5065,370 @@ commands ran twice on the unchanged tree first with the same lines (31.4 s and 3
   it takes 64.3 s and up to 32 bytes 155.0 s. The row keeps its bound of 4, a frozen bound: a wider bound and a
   test over longer texts are asked of the campaign's lead for the next freeze. Until then the claim for texts
   above 4 bytes is the sheet's: none.
+
+### The kernel's model is one Quint file
+
+`quint/tod_kernel.qnt` models the kernel's verbs on one task, one wait and one operation across two workers, a
+kill and a takeover (decision 6 of the first formal enrollment's specification, issue 75). `module tod_kernel`
+holds the fixed lines of the ledger rows `model-i2`, `model-i3` and `model-i6`, the written definitions and the
+witness predicates; `module main` holds `import tod_kernel.*` and the directed runs alone. One file gives the
+exhaustive check under TLC and, unchanged, traces that name the action and the picks of every step, which the
+model-to-code link of a later ticket reads; Quint's type checker and test runner judge the file before the
+checker starts. The fallback, weighed and set aside: a TLA+ module under the same TLC with an action variable
+kept by hand, which loses the type checker and the named picks.
+
+The model's header cites three core files by path from the repository's root (`crates/tod-core/src/machines.rs`,
+`crates/tod-core/src/records/operation.rs` and `crates/tod-core/src/records/values.rs`) and names everything
+else in words, since the selection program reads each tracked path in an artifact's text as a file the artifact
+names. The statements were written by the enrollment panel of the specification; the model around them was
+written by this ticket's implementer, who wrote no statement.
+
+### The model keeps the verbs' commit boundaries, and claim and settle read and then commit
+
+Each of the model's nineteen actions is a direct alternative of `step` with its own picks, and assigns the
+verdict. A commit tests its guards and applies its puts as one step; `claim` and `settle` are each a read step
+that saves what the verb saw in the worker's pending read and a commit step that applies only where the stored
+version is still the one read (decision 8 of issue 75).
+
+| Action (picks) | Kernel item it follows |
+|---|---|
+| `claimRead` (`w`), `claimCommit` (`w`) | `claim`: its reads, then its put under the version read; a conflict is the retry loop `attempt` |
+| `expire`, `kill` (`w`) | no verb: the store's clock passing the expiry; a crash at a commit boundary |
+| `renew` (`w`) | `renew` of decision 4 of issue 52; the base holds no such verb |
+| `staleCommit` (`w`) | a passed holder's fenced verb: `fenced` and the store's commit check |
+| `registerWait` (`w`, `early`) | `register_wait`; `early` is the pending completion of `plan_wait` |
+| `park` (`w`), `finish` (`w`) | `commit_step` with `StepEnd::Park` and `StepEnd::Finish` |
+| `settleRead` (`w`, `pick`), `settleCommit` (`w`) | `settle_wait`: its reads, then both rows under the versions read |
+| `cancelTask`, `cancelWaits` | `cancel_task`: its first commit, then `cancel_open_waits` |
+| `requestEffect` (`w`) | `request_effect` |
+| `mark` (`w`), `send` (`w`, `got`), `outcome` (`w`) | `dispatch`: the private `mark`, the `deliver` call read by `delivery_outcome`, the private `store_outcome` |
+| `reconcile` (`i`), `recordReceipt` (`i`) | `reconcile` and `record_receipt` |
+
+Two kernel commit shapes stand as other model steps. `dispatch`'s confirmation of a write that its lookup finds
+for a `Dispatched` row is the model's `reconcile` step. One commit of `commit_step` that registers a wait and
+parks is two model steps, `registerWait` then `park`, and `request_effect`'s put of the task is its own step
+before a later `park` or `finish`. The split adds intermediate states, so at those steps the invariants are
+checked on a superset of the kernel's states.
+
+The picks stand as these names: `w` a worker, `early` a Boolean, `pick` the settlement's target (`Completed` or
+`TimedOut`), `got` the send's answer (`delivered`, `lost`, `dropped` or `refused`, the set `ANSWERS`) and `i` an
+operation row's id, drawn from the two workers' ids. The verdict takes six words: `Init`, `Ok`, `ClaimConflict`,
+`SettleConflict`, `Fenced` and `Refused`. The link that a later ticket builds reads the action names, the picks
+and the verdict words by name.
+
+The guards and writes that no sheet fixes, each with the kernel item it follows:
+
+- `kill` sets the flight to `idle`: a crash loses the worker's call state, and a write the destination already
+  took stands.
+- `renew`'s put clears `expired` and keeps the token (decision 4 of issue 52).
+- `registerWait` needs a `Running` task and an absent wait (`register_wait` on a running task's one wait).
+- `finish` passes `false` as the open-wait argument of `taskEdge` and tests no operation (`commit_step`). Its
+  guard of no open wait is the sheet's, and it is narrower than `commit_step` at this base, which accepts
+  `Running` to `Done` whatever the open-wait argument says; issue 58 makes that edge require no open wait too,
+  which the model's guard already matches.
+- `cancelTask` keeps `holder` and `expired`; `cancelWaits` needs a `Cancelled` task and
+  `waitEdge(wait, "Cancelled")` (`cancel_task`, then `cancel_open_waits`).
+- `reconcile` and `recordReceipt` are guarded by `opEdge(state, "Confirmed")`, since an edge guards every move.
+  Their held-write guard is the sheet's: the model assumes that a receipt belongs to a write held under its id,
+  while `record_receipt` takes its caller's receipt on trust and only `reconcile` looks the write up.
+- `mark` picks its path by the row's state: a first send from `Intended` also tests `opEdge(state,
+  "Dispatched")`, and a send again from `Dispatched` needs an empty lookup (the private `mark` matches `Intended`
+  for a first send and `Dispatched` for a send again); both need the row to exist.
+- `send` accepts only the four answers of `ANSWERS`, which the step's pick and `outcome`'s guard read too.
+- `staleCommit` is enabled in every task state, since the store's fence refuses a stale token whatever the task's
+  state.
+- `reconcile` and `recordReceipt` draw `i` from the ids the two workers derive (`actionIds`, a `pure val`), and
+  `confirmable` tests that the row exists. That set reads no state, so TLC's trace names the action and its pick
+  at every step; a pick from the stored rows' ids prints such a step as `step` alone.
+
+Left out beside decision 8's list (time beyond an `expire` action, events beyond the one pick at registration,
+scopes, payloads, the destination's unavailable answer, a second task, wait, action or kill, a restart and
+overflow): the finish's own test of unsent operations, a guard of `commit_step` that issue 58 changes; a finish
+with an open wait, which `commit_step` admits and a later settlement then settles; a request again on an
+`Intended` row, where `request_effect` replaces the payload and puts the task and the operation again; a step of
+`commit_step` with `StepEnd::Continue`, which puts the task unchanged under its version; and a renewal of a lease
+that has not expired, which the sheet of `model-i6` leaves out. In the model's projection the last three would
+only raise a version, so they would add version conflicts that apply nothing: a bare `Continue` step puts the
+task unchanged, a request again puts the `Intended` row and the task again, and a live renewal keeps an expiry
+flag that is already clear. What the projection drops of them stands outside the check: the payload a request
+again replaces, the waits, intents and event marks a `Continue` step carries, and the deadline a renewal moves.
+Renewal is a verb of the tasks specification that the base does not hold yet.
+
+### The model is checked by TLC on one finite instance
+
+`quint verify quint/tod_kernel.qnt --main main --backend tlc --apalache-version 0.63.0 --invariants i2 i3 i6`
+runs the TLC of the pinned Apalache distribution on the model's translation (decision 7). Each `quint` command runs
+from a new scratch directory outside the checkout, with `TMPDIR` inside it and the model named by its path in the
+checkout, since `verify` writes `_apalache-out/` in its working directory. The check assumes that no other
+Apalache server answers at Quint's default endpoint, so the translation comes from the 0.63.0 server that the same
+invocation starts; one `quint verify` runs at a time on a host, and isolating the endpoint for each run is the
+work of the model's lane in the records ticket. That server listens on every interface at port 8822 while it
+translates, so from the strength step's last model commit on each `quint verify` of this ticket runs inside a
+network namespace that holds the loopback interface alone (`unshare -r -n`, then `ip link set lo up`), by the
+lead's ruling; the runs before it went out on the worker's own network. The instance: two
+workers, one task, one wait, one logical action, fencing tokens up to 3 (grants and cancels together), one kill,
+one send in flight and one pending read a worker, and a worker starts a verb only with no send of its own in
+flight and no read of its own pending (`oneVerb(w)` at `claimRead`, `settleRead`, `staleCommit`, `renew`,
+`registerWait`, `park`, `finish`, `requestEffect` and `mark`). That start bound is a limit of the instance: it
+leaves out every verb a worker starts while its own send is in flight or its own read is pending, a renewal
+that overlaps the same worker's call among them, and it bars neither the other worker's steps nor the commit,
+the send or the outcome of a verb already started. Deadlock checking is off, as the bounds of `model-i2` fix:
+some states have no successor, such as a `Done` task whose operation has settled with both workers idle, and at
+the token's cap no claim read or cancel is enabled. The check claims no deadlock freedom and no progress.
+
+The check ran on the checking host under Quint 0.35.0, Apalache 0.63.0 and Java 21 (`openjdk version "21.0.13.1"
+2026-11-17 LTS`), with TLC's 32 search threads (`32 workers` in its own line) on 32 cores and an 8192 MB heap.
+On the model of commit `6593a980bc2f` it exited with status 0 and found `<d>` = 5690695 distinct states. Its four
+result lines, as the host printed them, all on standard output:
+
+```text
+Model checking completed. No error has been found.
+28670429 states generated, 5690695 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 34.
+[ok] No violation found (17025ms).
+```
+
+The checks at commits `aff99a990834` and `307015c35d9f` printed the same first three lines: between `aff99a990834`
+and `6593a980bc2f` only the directed runs in `module main` changed, leaving the checked instance unchanged. Earlier
+completed checks of the model's previous revisions found the same 5690695 distinct states at printed depths of 34
+and 35, and a search of the same translation with TLC's coverage on printed 36: TLC's breadth-first search with
+several threads can print another depth in another run, so the distinct-state count is the figure to pin. The
+states generated fell from 28811631 to 28670429 when `mark`'s guard changed from a disjunction to a choice by the
+row's state: TLC enumerates each disjunct of an action as its own branch, so the old guard generated a successor
+twice where both disjuncts held, and the distinct states are the same. The checker's estimates of a missed state
+from a fingerprint collision at `6593a980bc2f`: `calculated (optimistic):  val = 7.1E-6` and `based on the actual
+fingerprints:  val = 1.0E-6`; the second figure differs between runs of one model.
+
+The result is `exhaustive-within-bounds` on this instance, under decision 8's assumption: a commit tests its
+guards and applies its puts as one step, and outside `claim` and `settle` a verb's read and its commit are one
+step too, so a fenced verb, the cancel and the outcome commit against a write between their read and their
+commit stay outside the model and rest on the store's version test and the port's suite; the sealed cases run the
+kernel's verbs one after another and reach no commit inside another running verb. The
+three sheets' limits, stated with the result:
+
+- `model-i2`: model only. One task and one action exclude cross-task identity; payload and wording, scopes,
+  authority, events, a second kill, real time and a destination that loses its records are outside the model.
+  Neither the real destination's behavior nor the kernel's code was checked. The per-worker start restriction is
+  a limit of the exhaustive instance, not a guarantee about all kernel callers.
+  The set of held writes stands for the destination's contract that it keeps one write per operation id, also
+  when deliveries overlap: `oneWrite` checks that the workers derive one key, not that a destination deduplicates,
+  and the record store's fence guards the mark, not the delivery. No conjunct observes `mark`'s empty-lookup guard
+  on a send again from `Dispatched`; the directed runs `lostKeepsWriteTest` and `droppedAdmitsRetryTest` observe
+  it on one schedule.
+- `model-i3`: the limits of `model-i2`. Early registration chooses a Boolean; it does not model a pending event.
+  `expire` admits every clock; checking a real deadline is outside the instance. Only commits are atomic; the
+  interval between a read and its commit is explored.
+  Each read step takes its inputs as one snapshot, so the interval explored starts at that snapshot.
+- `model-i6`: the limits of `model-i2` and `model-i3`. Ordinary puts can replace a token in the store; only
+  modeled kernel actions constrain writes here. No proof of store clock accuracy, completion after a kill or
+  actual adapter atomicity. A wrong fence can admit a stale put in the model. An actual kernel transaction also
+  guards the task version; dropping only its fence did not suffice to apply such a write in the store checks.
+
+The model-to-code link is no part of this increment (the decision panel's ruling `ask:c9-link-later`), so no
+check here shows that the core's functions agree with the model's edge definitions, and no check calls a
+kernel verb or a store. The records ticket of the first formal enrollment pins the distinct-state count in the
+model's lane and adds the model's digest entries.
+
+### Ten wrong variants and the witnesses
+
+Each wrong variant changes one line of a copy of the model in a new scratch directory, and runs as `timeout
+--kill-after=10 300 quint verify <copy> --main main --backend tlc --apalache-version 0.63.0 --invariant <X>`
+against its named conjunct alone, against its row's invariant where the ledger's `mutant.expect` or its sheet
+names that invariant, and, for the two variants of `model-i3`, against `not(hist.appliedTwice)` alone: sixteen
+runs. A variant that violates a named conjunct violates its row's invariant, since the invariant is the
+conjunction of its conjuncts.
+
+| Variant, by the definition it changes | Runs against | Clause the trace's last state shows |
+|---|---|---|
+| `opId` (salt from the worker) | `oneRow`; `i2` | `oneRow`: two rows, one under each worker's id |
+| `destinationKey` (key from the worker) | `oneWrite` | two held writes for the action |
+| `markSource` (admits `Unknown`) | `noMarkFromUnknown` | `hist.admits` holds `Unknown` |
+| `refusedTarget` (always `Failed`) | `noFalseFailure` | a `Failed` row beside its held write: a first send is refused, the other worker's send again lands, then the refused send's outcome commits |
+| `uncertainDeliveryTarget` (`Failed`) | `unknownIfUnestablished` | `hist.uncertain` holds `Failed` after a lost answer, beside the held write |
+| `settleEligible` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | `TimedOut` over a first `Completed`; a second applied settlement |
+| `settleWaitVersionOK` (always `true`) | `firstStands`; `i3`; `not(hist.appliedTwice)` | a stale commit's pick over the first settlement; a second applied settlement of one pick |
+| `fencePasses` (always `true`) | `fencedPuts`; `i6` | `hist.fenced` holds `(1, 2)` |
+| `grantToken` (the read token) | `grantsRise` | `hist.grants` holds `(0, 0)` |
+| `claimVersionOK` (always `true`) | `distinctGrants` | both workers hold token 1 |
+
+Each of the sixteen runs printed `Error: Invariant q_inv is violated.` and a line that starts `[violation] Found
+an issue`, with status 1, inside its limit. The runs were made again at commits `307015c35d9f` and `6593a980bc2f`
+with the same result. With several search threads the checker can report another short trace to the same clause in
+another run: for `settleWaitVersionOK` against `firstStands` one run printed two readers with different picks and
+another one reader whose commit lands after `cancelWaits`. Under the `markSource` variant a mark from `Unknown`
+raises the operation's version without end, so no variant runs with all three invariants or to completion.
+
+Each witness of the three sheets' witness plans is a named `val` of `module tod_kernel`, false at the start. The
+checker shows each on its negation, `--invariant "not(<name>)"` in place of the three invariants with a limit of
+300 seconds: `wUnknownStored`, `wRetryMark`, `wLateReceipt`, `wFirstRefusal`, `wSupersededRefusal` and
+`wMarkableUnknown` (row `model-i2`); `wFirstCompleted`, `wFirstTimedOut`, `wFirstCancelled`, `wResettled` and
+`wSettleRace` (row `model-i3`); `wTakeoverAfterKill`, `wStaleRefused`, `wFencedPut`, `wClaimRace` and `wRegrant`
+(row `model-i6`). Each printed a line that starts `[violation] Found an issue`, with status 1, at commit
+`aff99a990834` and again at commits `307015c35d9f` and `6593a980bc2f`. The sheet's
+`wOneRow` and its strict form `wOneRowStrict` are shown by directed run 1, not by a checker run.
+
+Three witnesses are narrower than the sheets' bare predicates, each for a stated reason. `wRetryMark` adds to the
+sheet's `hist.admits.contains("Dispatched")` that one worker's first mark is still in flight beside the other
+worker's send again, so a state where the first sender was killed or its send was already answered does not
+satisfy it. `wStaleRefused` adds a `Running` task and the grants `(0, 1)` and `(1, 2)` to the sheet's
+`hist.refused`, because a cancel also refuses a holder (claim, `cancelTask`, `staleCommit`) and the sheet's
+schedule is a takeover. In `wRegrant` no holder was refused, and a worker holds a nonzero token only after its own
+grant, since `kill` keeps the token and only `staleCommit` drops one: so the other worker's zero token, with no
+refusal, shows that one worker took both grants.
+
+Fifty-two directed runs stand in `module main`, each named with the suffix `Test` and selected by `quint test
+quint/tod_kernel.qnt --main main`. A run may check a state in its middle with `.expect(...)`, and
+`.then(<action>.fail())` checks that an action is disabled. Each run is evidence for its own schedule:
+
+- `takeoverKeepsOneRowTest` (run 1): w1 claims and requests the effect, the lease expires, w2 claims. It expects
+  the strict form of `oneRow`, `wOneRowStrict`: the sheet's predicate `wOneRow` and `me("w1").held == 1 and
+  hist.grants == Set((0, 1), (1, 2)) and hist.fenced == Set((1, 1))`, which fixes that w1 made the row before
+  the takeover. The sheet's predicate alone is also reached by a trace in which w2 makes the row itself after a
+  kill. The run goes on with w1's `staleCommit`, which ends in `Fenced`, sets `hist.refused` and leaves the task,
+  the wait and the operation row as they stood, and with w2's first mark, after which `hist.fenced` is
+  `Set((1, 1), (2, 2))` and `hist.admits` is `Set("Intended")`.
+- `settleRaceTest` (run 2): both workers read the `Open` wait at one version with different picks; w1 commits
+  and w2's commit ends in `SettleConflict`. It expects `wSettleRace`, and checks both pending reads before the
+  commits with `hist.fenced == Set((1, 1))` from the registration, w1's `Completed` with wait version 2 after
+  its commit, and the whole task row after each commit. The
+  checker's trace for `wSettleRace` read one pick for both workers in one run and different picks in another, so
+  this run is the evidence for the sheet's schedule.
+- `settleRaceEqualPicksTest` (run 4): the schedule of run 2 with one pick for both workers. It expects
+  `not(hist.appliedTwice) and waitV == 2`, `SettleConflict` as the verdict with the first pick standing and the
+  task row unchanged. Two further `TimedOut` reads by w2 each return `Refused` and leave the completed wait at
+  version 2, including when `hist.resettled` is already true.
+- `droppedOutcomeObservationTest`: w2 dies while w1's first send is marked. The dropped send leaves no write.
+  After the outcome, the uncertainty history contains the stored row's state and `unknownIfUnestablished` holds.
+- `supersededRefusalTest`: the checker's trace for `wSupersededRefusal` (a first send refused after the other
+  worker's send again raised the row's version, before that delivery lands), with w1 as the first sender, carried
+  on by w1's outcome. It expects the row `Unknown`, no held write, w2's send still in flight and `hist.uncertain`
+  equal to `Set("Unknown")`. The witness stops before the outcome because the ghost history keeps no refusal
+  flag: after the outcome the state reads the same as a dropped send's, so this run is the evidence for the
+  stored `Unknown`.
+- `supersededRefusalAfterDeliveryTest`: the same refusal with w2's delivery landing before w1's outcome. It
+  expects the row `Unknown` beside the held write.
+- `lostKeepsWriteTest` and `droppedAdmitsRetryTest`: one takeover schedule that differs only in w1's answer.
+  After `lost` the write is held and w2's send again is disabled while the row is still `Dispatched`; after
+  `dropped` no write is held and w2's send again is admitted with no saved version. The second run goes on with
+  w2's delivery, `reconcile` confirming the row, w2's own outcome refused by the edge (`Refused`, the row
+  `Confirmed` as it stood) and w2's `finish`.
+- `takeoverAfterKillTest`: the schedule of `model-i6`'s first witness, w1 killed holding its lease before the
+  expiry and before w2's claim read, then w2's grant. It expects `wTakeoverAfterKill`; the checker's trace for
+  that witness killed its holder after the expiry and after the successor's read in one run and before both in
+  another, so this run is the evidence for the sheet's order. w2's clean first send is then delivered, and its
+  outcome stores `Confirmed` with the write held.
+- `taskVersionConflictsTest`: conflicts on the task's version alone. w1's `renew` lands between w2's claim read
+  and its commit, which ends in `ClaimConflict` with the task row as `renew` left it and `hist.fenced` at
+  `Set((1, 1))` from the renewal; w1's `park` lands between
+  w2's settle read and its commit, which ends in `SettleConflict` with the wait version unchanged; w2's settle read
+  again then commits and wakes the parked task to `Pending`.
+- `cancelThenLateReceiptTest`: a lost answer stores `Unknown`, the cancel raises the token to 2, w1's next fenced
+  verb ends in `Fenced`, and a receipt after the cancel confirms the row and sets `hist.late`.
+- Six runs each end in `.fail()` on a step that a sheet disables, at a state where the step's other guards
+  hold. `requestAtLookupHitTest`: w2's `requestEffect` at the state of `wOneRowStrict`, where the row stands
+  under w2's derived id. `claimCommitNeedsReadTest` and `settleCommitNeedsReadTest`: a commit by the worker
+  that read nothing, after the other worker's claim or settlement. `secondKillTest`: a kill after a kill.
+  `confirmNeedsWriteTest`: `reconcile` on a `Dispatched` row whose request was dropped, so no write is held.
+  `refusalBesideWriteTest`: a `refused` answer for w2's send again after w1's first send was delivered.
+- `earlyRegistrationAndFinishLogFenceTest` and `parkLogsFenceTest` read `hist.fenced` after an early
+  registration under token 1 and a `finish` under token 2, and after a `park` under token 2, each the first
+  fenced put under its token.
+- Thirty-three runs each try one step that one more guard refuses, at a state where the step's other guards hold,
+  from two shared starts that `quint test` does not select (`held`: w1 holds token 1; `sending`: w1's marked send
+  is in flight). Nine try a start under the start bound, with the worker's own send in flight or its read pending
+  (`...WhileSendingTest`, `...WhileReadingTest`); five try a fenced action on a task that is not `Running`
+  (`...OffRunningTest`); six try fenced puts by a dead holder whose token still matches, and one tries
+  `staleCommit` by a dead holder whose token a takeover superseded (`...ByDeadHolderTest`); nine try an
+  `expire` with no holder and on an expired lease, a renewal before the
+  expiry, a `staleCommit` by the current holder, a `park` with no open wait, a `finish` beside one, a cancel of a
+  `Done` task, `cancelWaits` on a task that is not `Cancelled`, and a claim read under another worker's live
+  lease. Three read a put back: what a kill clears of a flight and of a pending read (`killClearsFlightTest`,
+  `killClearsReadTest`), and a `finish`'s version raise, which turns a claim read before it into a `ClaimConflict`
+  (`finishRaisesVersionTest`). `takeoverAfterKillTest` also reads that an outcome clears the saved version.
+- The claim race needs no directed run (run 3): the checker's trace for `wClaimRace` is the two readers'
+  schedule, both workers reading version 1 at base token 0, w1's grant, then w2's `ClaimConflict` with no put.
+
+### Each check of the model has a witness and a control, and eight more runs pin what no check rejected
+
+The model's ticket adds three kinds of check: the ten conjuncts of `i2`, `i3` and `i6`, the eighteen witness
+`val`s, and the directed runs. Its strength step asked of each one a sentence, a run that reaches the states the
+sentence speaks about, and a deliberate change that the check must reject. The ten owed variants are the controls
+of the ten conjuncts. Beside them the step tried one-change variants of the written lines, each a copy of the
+model in a scratch directory: a guard dropped, a put or a verdict changed, a ghost write dropped, a helper
+changed, an action removed from `step`. Each copy ran through `quint test` and through TLC on the translation
+that `quint compile --target tlaplus` gives, with the TLC of the pinned Apalache distribution, deadlock checking
+off and one `INVARIANT` line a conjunct, so the checker names the conjunct it found violated; the ticket's own
+commands gave every figure that an entry above records. A variant counts as rejected by a conjunct, by a directed
+run that fails, or by a witness whose negation then holds on the complete graph. A variant that only moves the
+distinct-state count is rejected by no check of this ticket; the records ticket pins that count in the model's
+lane.
+
+What the variants showed, and what this entry decides:
+
+- **Every conjunct rejects a change at each place it speaks about.** `fencedPuts` rejects the fence dropped from
+  each of the six fenced actions, one at a time, so each action's ghost write observes its own put. `firstStands`
+  rejects a registration over a standing wait, a cancel of a settled wait, and a settlement whose ghost write or
+  version raise is dropped. `noMarkFromUnknown` rejects a mark with no source test. `noFalseFailure` and
+  `unknownIfUnestablished` reject a refused answer that leaves a write, a mark that raises no version, a send
+  again that saves a version, an outcome that reads its own saved version, and a request that replaces a standing
+  row: the new `Intended` row restarts at version 1, so a later first mark can land on the version an earlier
+  mark saved. `grantsRise` rejects a cancel that raises no task version, under which a claim read before the
+  cancel still commits its grant.
+- **A ghost write can go missing with every invariant still true.** With the grant's, the mark's admission, the
+  stale refusal's or a fenced put's ghost write dropped, the conjunct that reads that history holds on every
+  state because it has nothing to read. The witnesses reject the first three (`wRegrant` and `wClaimRace`,
+  `wRetryMark`, `wStaleRefused` become unreachable), which is why a witness run is part of the check. The fence
+  history of `renew`, of both registrations, of `park`, of `finish` and of `mark` was read by no run, and the
+  two witnesses that read `hist.fenced` are satisfied by another action's put; the runs now read it at the
+  first fenced put under a token (`taskVersionConflictsTest`,
+  `settleRaceTest`, `earlyRegistrationAndFinishLogFenceTest`, `parkLogsFenceTest` and run 1), and run 1 also
+  reads `hist.refused` and `hist.admits`.
+- **Two witnesses rested on a guard that nothing rejected.** With `claimCommit` or `settleCommit` enabled for a
+  worker that read nothing, `wClaimRace` and `wSettleRace` are reached by one reader, and every invariant and
+  run passed. `claimCommitNeedsReadTest` and `settleCommitNeedsReadTest` now reject both variants, so the two
+  witnesses' states need two readers.
+- **Four sheet rules that no check observed now have a run.** A request at the successor's lookup hit
+  (`requestAtLookupHitTest`, at the state of `wOneRowStrict`), a lookup or receipt with no held write
+  (`confirmNeedsWriteTest`; `reconcile` and `recordReceipt` share `confirmable`), a refusal beside a held write
+  (`refusalBesideWriteTest`) and the bound of one kill (`secondKillTest`).
+- **An action missing from `step` fails no directed run,** since a run calls its actions by name. The witnesses
+  reject the loss of `claimRead`, `claimCommit`, `expire`, `kill`, `staleCommit`, `registerWait`, `settleRead`,
+  `settleCommit`, `cancelTask`, `cancelWaits`, `requestEffect`, `mark`, `send`, `outcome` and `recordReceipt`,
+  each of which leaves a witness unreachable; the loss of `renew`, `park`, `finish` or `reconcile` moves only
+  the distinct-state count.
+
+The lead then ruled on where further runs stand: the bound of 500 lines is the model's, `module tod_kernel`, which
+held 383 lines with the file's header at `6593a980bc2f`; the directed runs of `module main` are the model's tests and count apart,
+up to 150 lines, and one run is written for each guard that no check rejected. `module main` now holds 150 lines.
+Before the strength step 56 of the 134 variants passed every check and two gave no verdict inside the search
+limit; after its first eight runs 45 passed, and after the thirty-three further runs and the clause in
+`takeoverAfterKillTest` 13 do. The 13: eight lines that another line implies, which leave the graph as it is and
+so can fail no run (`mark`'s test that the task is not `Cancelled`, since the cancel's token raise already fences
+the mark; a first mark's edge test; the state a send again writes; the liveness tests of `send` and `outcome`,
+since a kill clears the flight; the source states and the edge test of a lookup, which imply each other; the early
+registration's edge test, a constant); a start state with its expiry flag set, which passes the checks but has
+a different reachable state set (the ordinary model cannot reach an expired task with no holder); and
+`renew`, `park`, `finish` or `reconcile` removed from `step`, which no run can see and which need a witness each:
+the lead gave those four witnesses to the records ticket, which pins the distinct-state count. The two variants
+with no verdict inside the search limit (`claimRead` with no `canReadClaim` test, the start bound dropped at
+`mark`) are now rejected by a run.
+
+The core's three edge functions and the model's agree on every input: a scratch test printed `machines::wait`,
+`machines::operation` and `machines::task` over all 91 pairs of states (16, 25 and 50 with the open-wait flag),
+and a scratch run compared `waitEdge`, `opEdge` and `taskEdge` with that table; the run failed when three entries
+were flipped. Neither file is committed, and the comparison is no link: the model's actions, their guards and the
+kernel's verbs are compared by no check, as the entry on the check states.
+
+### The uncertainty history observes the stored operation
+
+`outcome` constructs the next operation map once. It assigns that map to the store and reads its row for
+`outcomeObserved`. Reading the requested target instead could record `Unknown` when a faulty put actually
+stored `Failed`. A dropped request leaves no destination write, so `noFalseFailure` alone cannot detect it.
+
+On the same finite instance, under the assumptions and limits above, TLC again reported
+`exhaustive-within-bounds` for `i2`, `i3` and `i6`: 28670429 states generated, 5690695 distinct states,
+0 left on the queue, depth 34, status 0. Its fingerprint estimates were `7.1E-6` (optimistic) and `2.7E-6`
+(actual fingerprints). The check printed `[ok] No violation found (16713ms).` All 52 directed runs passed;
+all 16 negated witnesses and all 16 owed mutant runs produced the expected invariant violation. A separate
+wrong-write control stored `Failed` on the dropped send with w2 dead: the history then contained `Failed`
+and `unknownIfUnestablished` was false. The model with its header holds 387 lines and the tests hold 150.
