@@ -5057,3 +5057,8 @@ the scratch rule asks, without the scratch helper: the library's unit-test binar
 
 The record store's own `create`, `open` and `from_connection` (C1, and C10's second site) are the work of a
 defect ticket over both crates, by the lead's ruling, and this change leaves `crates/tod-store-sqlite` as it is.
+
+`open`'s documentation now states the caller's duty that `create`'s states: `open` is for a pair whose
+`create` returned both handles, and after a `create` error the caller creates the pair again in a fresh root.
+This answers C9 of the sixth round, which one seat of the decision panel held; the duty stays the caller's, as
+the wiring's entry records, since layout 1 of the blob store holds no record that `create` finished.

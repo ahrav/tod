@@ -117,6 +117,9 @@ pub fn create(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
 /// `open` holds a handle on the record store's directory across `SqliteStore::open`, which makes the engine's
 /// log, and syncs that handle after `SqliteStore::open` returns.
 ///
+/// `open` is for a pair whose `create` returned both handles; after a `create` error, the caller creates the
+/// pair again in a fresh root.
+///
 /// # Errors
 ///
 /// - `NotPrivate` for an existing root that is a link, another entry that is not a directory, or a directory that commentlint: allow(JUDGE)
