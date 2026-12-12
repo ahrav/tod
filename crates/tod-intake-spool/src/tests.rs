@@ -2846,7 +2846,8 @@ fn paged_at(dir: PathBuf, page: u32) -> (PathBuf, IntakeSpool) {
         .execute_batch(&format!("PRAGMA page_size = {page}"))
         .expect("set the page size");
     let base = i64::try_from(BASE).expect("fits");
-    let handle = IntakeSpool::lay(connection, &dir, base, super::sync_dir, None, None).expect("lay");
+    let handle =
+        IntakeSpool::lay(connection, &dir, base, super::sync_dir, None, None).expect("lay");
     (dir, handle)
 }
 
@@ -3006,6 +3007,8 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
         took >= super::BUSY_TIMEOUT && took < Duration::from_secs(10),
         "the check reads again until the busy timeout: {took:?}"
     );
+    // A live handle keeps a log, which a join takes; the empty log stands in for it beside the bare holder.
+    std::fs::write(super::sidecar(&path, "-wal"), []).expect("make an empty log");
     let mend = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         std::fs::write(&path, &healthy).expect("mend the page");
@@ -4052,6 +4055,66 @@ fn a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails() 
     );
     let opened = IntakeSpool::open(&dir).expect("the next open");
     assert_eq!(opened.last(&name), Ok(at(BASE + 1)), "the delivery stands");
+    drop(opened);
+    case.remove();
+}
+
+/// The last live handle closes inside a joiner's `connect`, between its shared lock and its kept connection's
+/// first read, and the close removes the log, so that read makes a new one. The joiner then waits for the
+/// exclusive lock and runs its sync under it; a second opener inside that failing sync meets the lock until the
+/// busy timeout and gets no handle on the log, which leaves with the refused connection.
+#[test]
+fn a_joiner_whose_live_handle_leaves_before_its_first_read_syncs_under_the_exclusive_lock() {
+    use std::cell::RefCell;
+    let mut case = case("join-after-last-close");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    assert!(!super::absent(&log), "the live handle keeps the log");
+    let live = RefCell::new(Some(created));
+    let leave = |at: &Path| {
+        drop(live.borrow_mut().take());
+        connect(at)
+    };
+    let second = RefCell::new(None);
+    let failed = |_: &File| {
+        let joined = IntakeSpool::open(&dir).map(|handle| handle.append(&name, &arrival("b")));
+        *second.borrow_mut() = Some(joined);
+        Err(std::io::Error::from_raw_os_error(5))
+    };
+    let refused = IntakeSpool::enter(&dir, leave, |at: &Path| File::open(at), &failed);
+    assert!(
+        live.borrow().is_none(),
+        "the live handle left inside connect"
+    );
+    assert_eq!(
+        second.take().expect("the joiner syncs its handle"),
+        Err(OpenError::Failed {
+            step: super::LIVE,
+            code: 0
+        }),
+        "the second opener meets the exclusive lock until the busy timeout: no handle, no append"
+    );
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Failed {
+            step: super::DIR_SYNC,
+            code: 5
+        }),
+        "the joiner refuses its failed sync"
+    );
+    assert!(
+        super::absent(&log),
+        "the log leaves with the refused connection"
+    );
+    let opened = IntakeSpool::open(&dir).expect("the next open");
+    let batch = opened.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("a")],
+        "the delivery stands alone"
+    );
     drop(opened);
     case.remove();
 }

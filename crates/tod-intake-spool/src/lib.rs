@@ -221,7 +221,14 @@ impl IntakeSpool {
             .map_err(OpenError::io("sync the spool file"))?;
         drop(file);
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
-        Self::lay(connect(&path)?, dir, base, sync_dir, Some(live), Some(above))
+        Self::lay(
+            connect(&path)?,
+            dir,
+            base,
+            sync_dir,
+            Some(live),
+            Some(above),
+        )
     }
 
     /// `lay` runs `create`'s steps on the engine's connection to the empty file: `synchronous=FULL`, the switch
@@ -279,7 +286,10 @@ impl IntakeSpool {
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
     /// The kept connection's first read in WAL mode creates the log if absent, so the subsequent directory sync
-    /// covers the log's name.
+    /// covers the log's name. An open beside live handles joins the log that they keep; where no log stands, or
+    /// the kept connection's first read finds another log at the name, it waits for the exclusive lock, so the
+    /// opener that makes a log holds that lock through its checked sync. A log removed and made again with the
+    /// same device, inode and birth time in that window is taken as the same log.
     ///
     /// # Errors
     ///
@@ -333,15 +343,24 @@ impl IntakeSpool {
             };
             if let Some(exclusive) = exclusive {
                 match check_quiescent(&path) {
-                    Ok(base) => {
+                    Ok(base) if exclusive => {
                         let kept = kept(&connect, &path)?;
                         return Self::adopt(kept, &path, Some(live), Some(base), sync);
+                    }
+                    Ok(base) => {
+                        if let Some(kept) = joined(&connect, &path)? {
+                            return Self::adopt(kept, &path, Some(live), Some(base), sync);
+                        }
+                        live.unlock().map_err(OpenError::io(LIVE))?;
                     }
                     // An engine connection holds the file: beside live handles it is theirs.
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive && code & 0xff == 5 =>
                     {
-                        return Self::adopt(kept(&connect, &path)?, &path, Some(live), None, sync);
+                        if let Some(kept) = joined(&connect, &path)? {
+                            return Self::adopt(kept, &path, Some(live), None, sync);
+                        }
+                        live.unlock().map_err(OpenError::io(LIVE))?;
                     }
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive || code & 0xff == 5 =>
@@ -853,6 +872,47 @@ fn kept(
     let (length, log) = sound(path)?;
     fits(&connection, path, length, log)?;
     Ok(connection)
+}
+
+/// `joined` opens the kept connection of an open under the shared lock beside the log that a live handle keeps,
+/// holds its close checkpoint and runs its first read. It answers `None` where no log stands at the name before
+/// the connection opens, or another log stands there after its first read, which a connection makes once the
+/// last handle's close has removed the log: the caller then waits for the exclusive lock, under which the log's
+/// maker syncs the directory before another opener can take a handle. A log is its device, its inode and its
+/// birth time where the file system keeps one. A `spool.db` other than the one at the start answers `Failed` at
+/// `CHECK` with code 0.
+fn joined(
+    connect: &impl Fn(&Path) -> Result<Connection, OpenError>,
+    path: &Path,
+) -> Result<Option<Connection>, OpenError> {
+    use std::os::unix::fs::MetadataExt;
+    let identity = || -> Result<_, OpenError> {
+        let file = entry(path, fs::Metadata::is_file)?;
+        let log = optional_metadata(&sidecar(path, "-wal"))?;
+        let log = log.map(|log| (log.dev(), log.ino(), log.created().ok()));
+        Ok(((file.dev(), file.ino()), log))
+    };
+    let before = identity()?;
+    if before.1.is_none() {
+        return Ok(None);
+    }
+    let connection = kept(connect, path)?;
+    connection
+        .set_db_config(HOLD, true)
+        .map_err(OpenError::engine(HOLD_STEP))?;
+    connection
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(OpenError::engine(CHECK))?;
+    let after = identity()?;
+    if after.0 != before.0 {
+        return Err(OpenError::Failed {
+            step: CHECK,
+            code: 0,
+        });
+    }
+    Ok((after.1 == before.1).then_some(connection))
 }
 
 /// The caller holds the spool directory's lock across the check and its handoff to the live connection. A
