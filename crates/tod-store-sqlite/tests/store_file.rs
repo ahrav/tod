@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
 use rusqlite::hooks::{AuthContext, Authorization};
+use rusqlite::{Connection, OpenFlags};
 use tod_core::port_error::PortErrorKind;
+use tod_core::ports::record_store::RecordKind;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
 
@@ -734,23 +735,13 @@ fn open_refuses_a_write_protected_store_file() {
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("set 0400");
-    if fs::OpenOptions::new().write(true).open(&path).is_ok() {
-        eprintln!("the process writes a 0400 file; the test asserts no refusal");
-    } else {
-        let before = listing(&dir);
-        let refusal = SqliteStore::open(&dir, clock()).expect_err("a write-protected file");
-        assert!(
-            matches!(
-                refusal,
-                OpenError::Failed {
-                    step: "open the store file",
-                    ..
-                }
-            ),
-            "{refusal:?}"
-        );
-        assert_eq!(listing(&dir), before);
-    }
+    let before = listing(&dir);
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).map(drop),
+        Err(failed(OPEN_FILE)),
+        "a write-protected file, whatever the process's privilege"
+    );
+    assert_eq!(listing(&dir), before);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
     remove(&parent);
 }
@@ -1161,20 +1152,17 @@ fn recorder(connection: &mut Connection) -> Arc<Mutex<Vec<String>>> {
 }
 
 fn writes(actions: &[String]) -> Vec<&String> {
-    let settings = [
-        "\"synchronous\"",
-        "\"read_uncommitted\"",
-        "\"count_changes\"",
-    ];
+    let settings = ["\"synchronous\"", "\"read_uncommitted\""];
+    let counts_off = "Pragma { pragma_name: \"count_changes\", pragma_value: Some(\"0\") }";
     let reads = [
         "\"application_id\"",
         "\"user_version\"",
         "\"journal_mode\"",
         "\"locking_mode\"",
         "\"query_only\"",
-        "\"schema_version\"",
         "\"page_size\"",
         "\"page_count\"",
+        "\"count_changes\"",
     ];
     actions
         .iter()
@@ -1187,6 +1175,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
             .any(|write| action.starts_with(write))
                 || (action.starts_with("Pragma")
                     && !settings.iter().any(|name| action.contains(name))
+                    && action.as_str() != counts_off
                     && !action.contains("\"writable_schema\", pragma_value: Some(\"RESET\")")
                     && !(action.contains("pragma_value: None")
                         && reads.iter().any(|name| action.contains(name))))
@@ -1379,9 +1368,10 @@ fn open_names_the_step_where_a_path_cannot_be_read() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
     }
     if reads_through {
-        eprintln!(
-            "the process reads through a directory without the search bit; the test asserts no refusal"
-        );
+        // The process reads through a directory without the search bit, so each store opens.
+        for (opened, step) in refusals {
+            assert_eq!(opened, Ok(()), "the process reads through: {step}");
+        }
     } else {
         for (refusal, step) in refusals {
             assert_eq!(
@@ -1989,7 +1979,11 @@ fn a_store_file_cut_inside_a_page_is_damaged_beside_a_log() {
                 let dir = parent.join(format!("{name}-{cut}-{adopt}"));
                 store_beside_log(&dir, &base, cut, &log);
                 let before = store_and_log(&dir);
-                assert_eq!(before.0.len(), base.len() - cut, "the cut stands");
+                assert_eq!(
+                    before.0.as_ref().map(Vec::len),
+                    Some(base.len() - cut),
+                    "the cut stands"
+                );
                 for again in [adopt, false] {
                     assert_refusal_keeps_the_files(
                         &dir,
@@ -2200,6 +2194,62 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
         failed("check that the connection writes")
     );
     assert_eq!(listing(&dir), before);
+    remove(&parent);
+}
+
+#[test]
+fn refusal_preserves_an_empty_wal_for_a_reader_or_a_retention_policy() {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+    let parent = fresh("empty-wal-retention");
+    for (name, reader, keep, persist) in [
+        ("default", false, false, false),
+        ("reader", true, false, false),
+        ("checkpoint-disabled", false, true, false),
+        ("persistent-wal", false, false, true),
+    ] {
+        let dir = parent.join(name);
+        drop(SqliteStore::create(&dir, clock()).unwrap());
+        let path = dir.join(FILE_NAME);
+        let before = listing(&dir);
+        let bytes = fs::read(&path).unwrap();
+        let peer = reader.then(|| {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("BEGIN; SELECT clock_mark FROM meta")
+                .unwrap();
+            db
+        });
+        let db = Connection::open(&path).unwrap();
+        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep)
+            .unwrap();
+        if persist {
+            db.file_control(
+                Some(rusqlite::MAIN_DB),
+                rusqlite::FileControl::PersistWal(&mut 1),
+            )
+            .unwrap();
+        }
+        db.execute_batch("SELECT clock_mark FROM meta; PRAGMA query_only = ON")
+            .unwrap();
+        assert_eq!(
+            SqliteStore::from_connection(db, clock()).unwrap_err(),
+            failed("check that the connection writes")
+        );
+        if reader || keep || persist {
+            assert_held_empty_log(&dir, &bytes, name);
+        } else {
+            assert_eq!(listing(&dir), before);
+        }
+        if let Some(peer) = peer {
+            assert_eq!(
+                peer.query_row("SELECT clock_mark FROM meta", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            peer.execute_batch("COMMIT").unwrap();
+        }
+    }
     remove(&parent);
 }
 
@@ -2429,15 +2479,23 @@ fn a_rollback_mode_store_beside_a_log_opens_until_the_log_goes() {
     remove(&parent);
 }
 
-/// The main file's bytes and the log's bytes. An absent file reads as no bytes, as the engine reads an absent
-/// log; a log that held bytes before a call is compared byte for byte.
-fn store_and_log(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+/// The main file's bytes and the log's bytes, each `None` where no file stands at its name, so an absent file
+/// and an empty one compare unequal.
+fn store_and_log(dir: &Path) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let read = |name: &str| match fs::read(dir.join(name)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => panic!("read {name}: {error}"),
     };
     (read(FILE_NAME), read(&format!("{FILE_NAME}-wal")))
+}
+
+/// A file's state as `store_and_log` reads it, for a message: "absent" or its length in bytes.
+fn described(file: Option<&Vec<u8>>) -> String {
+    file.map_or_else(
+        || "absent".to_owned(),
+        |bytes| format!("{} bytes", bytes.len()),
+    )
 }
 
 /// The page numbers of a log's frames up to the first frame that carries other salts.
@@ -2513,12 +2571,12 @@ fn edited(parent: &Path, name: &str, base: &[u8], sql: &str) -> Vec<u8> {
 }
 
 /// Runs `call` on the store at `dir` and asserts its refusal, and that the main file and the log hold after
-/// the refused handle or connection closed the bytes they held before. `before` is read before the caller's
-/// connection opens, since a read of the main file through the standard library drops the locks that the
-/// process's connection holds on it.
+/// the refused handle or connection closed the bytes they held before, and a file absent before stays absent.
+/// `before` is read before the caller's connection opens, since a read of the main file through the standard
+/// library drops the locks that the process's connection holds on it.
 fn assert_refusal_keeps_the_files(
     dir: &Path,
-    before: &(Vec<u8>, Vec<u8>),
+    before: &(Option<Vec<u8>>, Option<Vec<u8>>),
     refusal: Result<SqliteStore, OpenError>,
     expected: &OpenError,
     case: &str,
@@ -2527,15 +2585,15 @@ fn assert_refusal_keeps_the_files(
     let after = store_and_log(dir);
     assert!(
         after.0 == before.0,
-        "{case}: the main file changed from {} to {} bytes",
-        before.0.len(),
-        after.0.len()
+        "{case}: the main file changed from {} to {}",
+        described(before.0.as_ref()),
+        described(after.0.as_ref())
     );
     assert!(
         after.1 == before.1,
-        "{case}: the log changed from {} to {} bytes",
-        before.1.len(),
-        after.1.len()
+        "{case}: the log changed from {} to {}",
+        described(before.1.as_ref()),
+        described(after.1.as_ref())
     );
 }
 
@@ -2741,13 +2799,19 @@ fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
                 set_mode(&journal, 0o600);
             }
             let before = store_and_log(&dir);
-            assert_refusal_keeps_the_files(
-                &dir,
-                &before,
-                adopt_or_open(&dir, adopt, lagging()),
-                expected,
-                &name,
-            );
+            // A privileged process may write a 0400 file, so the caller's connection on a write-protected
+            // store file asks for read-only access.
+            let refusal = if adopt && case.store_mode & 0o200 == 0 {
+                let connection = Connection::open_with_flags(
+                    dir.join(FILE_NAME),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .expect("open the caller's read-only connection");
+                SqliteStore::from_connection(connection, lagging())
+            } else {
+                adopt_or_open(&dir, adopt, lagging())
+            };
+            assert_refusal_keeps_the_files(&dir, &before, refusal, expected, &name);
         }
     }
     remove(&parent);
@@ -2948,16 +3012,16 @@ fn a_refused_connection_that_closes_last_keeps_a_peers_commit() {
         );
         let (store, log) = store_and_log(&dir);
         assert!(
-            store == bytes,
-            "less {cut} bytes: the main file changed from {} to {} bytes",
+            store.as_deref() == Some(bytes),
+            "less {cut} bytes: the main file changed from {} bytes to {}",
             bytes.len(),
-            store.len()
+            described(store.as_ref())
         );
         assert!(
-            log == committed,
-            "less {cut} bytes: the log changed from {} to {} bytes",
+            log.as_ref() == Some(&committed),
+            "less {cut} bytes: the log changed from {} bytes to {}",
             committed.len(),
-            log.len()
+            described(log.as_ref())
         );
     }
     remove(&parent);
@@ -3084,7 +3148,10 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .expect("write a record at layout 1");
     drop(writer);
     let before = store_and_log(&dir);
-    assert!(!before.1.is_empty(), "the record stands in the log");
+    assert!(
+        before.1.as_ref().is_some_and(|log| !log.is_empty()),
+        "the record stands in the log"
+    );
     let refused = OpenError::PopulatedOlderLayout { found: 1, least: 2 };
     let opened = SqliteStore::open(&dir, clock());
     assert_refusal_keeps_the_files(&dir, &before, opened, &refused, "open");
@@ -3100,6 +3167,44 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
     assert!(
         matches!((begin, check, rollback), (Some(a), Some(b), Some(c)) if a < b && b < c),
         "the first read of the record table stands inside the migration's transaction: {actions:?}"
+    );
+
+    Connection::open(&path)
+        .expect("open the populated store")
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .expect("empty the log");
+    let bytes = fs::read(&path).expect("read the checkpointed store");
+    let mut connection = Connection::open(&path).expect("open for adoption");
+    let committed = Arc::new(Mutex::new(None));
+    let saved = Arc::clone(&committed);
+    let wal = dir.join(format!("{FILE_NAME}-wal"));
+    let peer_path = path.clone();
+    connection
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_CLOSE,
+            Some(move |_: rusqlite::trace::TraceEvent<'_>| {
+                assert!(fs::read(&wal).expect("read the empty log").is_empty());
+                let peer = Connection::open(&peer_path).expect("open a peer at close");
+                peer.execute_batch("UPDATE record SET version = version + 1")
+                    .expect("commit at close");
+                drop(peer);
+                *saved.lock().unwrap() = Some(fs::read(&wal).expect("read the peer's log"));
+            }),
+        )
+        .expect("install the close hook");
+    let adopted = SqliteStore::from_connection(connection, clock());
+    let frames = committed
+        .lock()
+        .unwrap()
+        .take()
+        .expect("peer committed at close");
+    assert_eq!(commit_frames(&frames), 1);
+    assert_refusal_keeps_the_files(
+        &dir,
+        &(Some(bytes), Some(frames)),
+        adopted,
+        &refused,
+        "peer commit during close",
     );
 
     Connection::open(newer.join(FILE_NAME))
@@ -3121,5 +3226,36 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .expect("delete the record");
     drop(SqliteStore::open(&dir, clock()).expect("the empty store moves"));
     assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 1, 0)));
+    case.remove();
+}
+
+/// A store of layout 1 that holds one record is refused by `open` with its files as they were, for a record of
+/// each kind.
+#[test]
+fn a_store_of_layout_1_with_one_record_of_any_kind_is_refused() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-populated-kinds",
+    );
+    let refused = OpenError::PopulatedOlderLayout { found: 1, least: 2 };
+    for kind in RecordKind::ALL {
+        let dir = case.store(&format!("kind_{}", kind.code()));
+        fs::create_dir(&dir).expect("make the store directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
+        let path = dir.join(FILE_NAME);
+        layout_1(&path, "UTF-8");
+        Connection::open(&path)
+            .and_then(|connection| {
+                connection.execute(
+                    "INSERT INTO record (kind, key, version, body) VALUES (?1, x'01', 1, x'aa')",
+                    [kind.code()],
+                )
+            })
+            .expect("write a record at layout 1");
+        let before = store_and_log(&dir);
+        let opened = SqliteStore::open(&dir, clock());
+        let name = format!("a store that holds one {kind:?}");
+        assert_refusal_keeps_the_files(&dir, &before, opened, &refused, &name);
+    }
     case.remove();
 }

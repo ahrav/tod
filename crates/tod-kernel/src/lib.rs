@@ -34,9 +34,8 @@ mod router;
 mod tasks;
 mod trace;
 
-/// The verb returns `KernelError::Contended` when every one of `ATTEMPTS` plans of one transaction meets
-/// `Conflict` or finds that the rows it read changed under it; a verb that commits in phases gives each phase
-/// this bound.
+/// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
+/// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
 const ATTEMPTS: usize = 8;
 
 #[derive(Debug)]
@@ -86,8 +85,11 @@ pub enum KernelError {
     TooLarge,
     /// Other handles changed the records the call read on each of its attempts.
     Contended,
-    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, or a
-    /// lease expiry leaves no later store time.
+    /// A worker's clock reads past the time range of an id, a fencing token is at its largest value, a lease
+    /// expiry leaves no later store time, or an operation's store version leaves too few versions for
+    /// `dispatch`: three for a send, one for a held write's confirmation. `dispatch` judges the versions after
+    /// its state-only answers and its publish check, which come first. A payload replacement of an `Intended`
+    /// operation that would leave fewer than three is refused the same way.
     OutOfRange,
     /// The token matches, but the task has yet to receive its first lease.
     NotLeased,
@@ -140,7 +142,9 @@ impl fmt::Display for KernelError {
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
             Self::TooLarge => f.write_str("the commit exceeds the transaction bound"),
             Self::Contended => f.write_str("the records kept changing under the call"),
-            Self::OutOfRange => f.write_str("a clock or a token is out of range"),
+            Self::OutOfRange => {
+                f.write_str("a clock, a token or an operation's store version is out of range")
+            }
             Self::NotLeased => f.write_str("no claim granted the lease"),
             Self::Trace(error) => write!(f, "the trace refused: {error}"),
         }
