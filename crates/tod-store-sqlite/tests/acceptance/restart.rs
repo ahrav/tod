@@ -400,7 +400,10 @@ fn measure(dir: &Path, fixture: &Fixture, current: &Event, later: &Later, open: 
     let scan = operations.swap(0, Ordering::Relaxed);
     let walks = LATER_KINDS.map(|kind| {
         let walked = store.scan(kind).expect("a control scan answers");
-        assert!(!walked.is_empty(), "the control scan reads the {kind:?} kind");
+        assert!(
+            !walked.is_empty(),
+            "the control scan reads the {kind:?} kind"
+        );
         operations.swap(0, Ordering::Relaxed)
     });
     Costed {
