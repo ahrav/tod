@@ -27,8 +27,20 @@ impl Kernel {
     /// granted once the clock passes it. Each grant raises the fencing token. If the raised token would reach
     /// `u64::MAX`, `claim` returns `OutOfRange`.
     pub fn claim(&self, task: TaskId) -> Result<Lease, KernelError> {
+        self.claim_inner(task, true)
+    }
+
+    /// Claims a pending or running task. A parked task returns `IllegalTransition` and keeps its lease.
+    pub fn claim_runnable(&self, task: TaskId) -> Result<Lease, KernelError> {
+        self.claim_inner(task, false)
+    }
+
+    fn claim_inner(&self, task: TaskId, allow_waiting: bool) -> Result<Lease, KernelError> {
         self.attempt(|| {
             let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
+            if held.state == TaskState::Waiting && !allow_waiting {
+                return Err(KernelError::IllegalTransition);
+            }
             let state = machines::task(held.state, TaskState::Running, false)?;
             let now = self.now()?;
             let live = held.lease_expires_at.is_some_and(|expiry| now <= expiry);
