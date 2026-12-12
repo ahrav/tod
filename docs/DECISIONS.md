@@ -4171,6 +4171,20 @@ taken over. The variant doc of `WrongTask` names both causes beside the compartm
 its `Display` text stays. This extends the `register_wait` and `request_effect` bullets of "The reference
 kernel's verb bodies" and that entry's gloss of `WrongTask`.
 
+**Where the gate's paths test a stored row's compartment.** Each path tests a stored row's compartment where
+it loads the row, ahead of any test of the row's state. `stored_operation`, through which `request_effect` and
+`commit_step` load the operation at the derived id, returns `WrongTask` for an operation whose `compartment`
+differs from the leased task's in each of its five states. A request over such a row returns `WrongTask`, a
+continuing step returns `WrongTask`, and so does a finish, since `commit_step` loads each requested row where
+it derives the row's id, before the finish's unsent check. The refusal stands behind a second lease check on
+the task's row, so a lease lost between the two reads answers `LeaseLost`, the answer that the retry after
+`request_effect`'s own version recheck gives. A bare `Park` reads its task's open waits one row a page, moves
+its cursor past each wait of another compartment, and takes the first wait of the task's own compartment as
+its witness under that wait's version. A park over foreign waits alone answers `IllegalTransition`, the answer
+of a park with no open wait, so the answer carries the state of no foreign wait. This replaces the `Intended`
+scope of the `request_effect` sentence of "A stored row of another compartment is refused by the writing
+verbs" above; that paragraph's refusal of a stored wait in `plan_wait` stands as written.
+
 **The premise of the two-walk witness.** The matching helper now judges an event's compartment beside its
 correlation id and binding, so the proof in "Indexed intake, wait registration and refused opens" that a
 confirmed later-page match was the first eligible event, and that a walk with no match witnesses absence,
