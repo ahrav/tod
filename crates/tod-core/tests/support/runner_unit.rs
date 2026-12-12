@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use super::{
     FIRST_RULE, InMemoryRunner, OVERLAP_RULE, PeerMove, RunEnd, RunEvent, RunPoll, Runner,
-    ScriptedPeer, Submitted, SuiteScript, conformance_polls, released_together, submits_once,
-    submits_overlapping,
+    ScriptedPeer, Submitted, SuiteScript, conformance, conformance_polls, released_together,
+    submits_once, submits_overlapping,
 };
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{ContentHash, CorrelationId, TaskId, Timestamp};
@@ -955,6 +955,30 @@ fn the_overlap_rule_ends_when_one_of_its_threads_fails_to_start() {
         0,
         "the seven started threads return before the barrier"
     );
+}
+
+#[test]
+fn the_submit_suite_leaves_the_five_ids_of_its_doc_with_no_stop() {
+    let runner = InMemoryRunner::default();
+    let other = TaskId::mint(Timestamp::from_millis(5), 2).expect("a time inside the id range");
+    let run: u64 = 7;
+    conformance(&runner, [task(), other], run);
+    let minted = |millis, draw: u128| id(millis, (u128::from(run) << 16) | draw);
+    let ids = vec![
+        minted(0, 1),
+        minted(0, 3),
+        minted(0, 2),
+        minted(1, 1),
+        minted(0, 0),
+    ];
+    assert_eq!(runner.runs(), ids, "the five ids in their acceptance order");
+    for accepted in ids {
+        assert_eq!(
+            runner.log(accepted),
+            Vec::new(),
+            "the suite calls no stop, so the run's log holds no Stopped"
+        );
+    }
 }
 
 /// Forgets an id once it answered `Duplicate` for it, so the id's next submission answers `New`.

@@ -429,6 +429,8 @@ impl Runner for InMemoryRunner {
 /// for each call. The rules hold within one adapter value, so a caller checks their reach by passing the same
 /// `run` to a second value, where every first submission answers `New`. The suite stops none of the five runs it
 /// accepts; they stand until the caller stops them or drops the adapter value.
+/// The five ids are `CorrelationId::mint(Timestamp::from_millis(millis), (u128::from(run) << 16) | draw)`:
+/// the draws 1, 3, 2 and 0 at 0 ms and the draw 1 at 1 ms.
 pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
     submits_once(
         &|correlation, task| runner.submit(correlation, task),
