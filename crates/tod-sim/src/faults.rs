@@ -760,10 +760,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     use tod_core::records::{
-        CompartmentId, CorrelationId, DestinationId, EffectKind, FencingToken, OperationId,
-        ScopeId, Serves, SourceId, TaskId, Timestamp,
+        CompartmentId, CorrelationId, DestinationId, EffectKind, EventId, FencingToken,
+        OperationId, ScopeId, Serves, SourceId, TaskId, Timestamp,
     };
-    use tod_core::verbs::{LEASE_TERM_MS, Lease};
+    use tod_core::verbs::{LEASE_TERM_MS, Lease, Settlement};
 
     use super::{
         ANSWERED, Answer, Between, COHORTS, CallContext, Choice, EPISODE, Episode, FaultPlan,
@@ -884,6 +884,47 @@ mod tests {
         Verb::Intake(SourceId::new("ci").expect("a valid source id"))
     }
 
+    /// The exhaustive match makes `ordinal` fail to compile when `Verb` gains a variant.
+    fn ordinal(verb: &Verb) -> usize {
+        match verb {
+            Verb::Intake(_) => 0,
+            Verb::IntakeHealth(_) => 1,
+            Verb::Bind(_) => 2,
+            Verb::Claim(_) => 3,
+            Verb::CommitStep { .. } => 4,
+            Verb::RegisterWait(_) => 5,
+            Verb::RequestEffect(_) => 6,
+            Verb::Dispatch(_) => 7,
+            Verb::SettleWait(..) => 8,
+            Verb::RecordReceipt(_) => 9,
+            Verb::Reconcile(_) => 10,
+            Verb::CancelTask(_) => 11,
+        }
+    }
+
+    /// One value of each verb, at the index `ordinal` gives it.
+    fn verbs() -> [Verb; 12] {
+        let source = SourceId::new("ci").expect("a valid source id");
+        let event = EventId::mint(at(1), 7).expect("a time inside the id range");
+        let wait = CorrelationId::mint(at(1), 9).expect("a time inside the id range");
+        let all = [
+            intake(),
+            Verb::IntakeHealth(source),
+            Verb::Bind(event),
+            Verb::Claim(task()),
+            commit_step(),
+            register(),
+            request(),
+            dispatch(),
+            Verb::SettleWait(wait, Settlement::Timeout),
+            Verb::RecordReceipt(operation()),
+            Verb::Reconcile(operation()),
+            Verb::CancelTask(task()),
+        ];
+        assert!(all.iter().map(ordinal).eq(0..12), "one value of each verb");
+        all
+    }
+
     fn token(value: u64) -> FencingToken {
         FencingToken::new(value).expect("every u64 is a token")
     }
@@ -960,9 +1001,9 @@ mod tests {
         choices.iter().any(|choice| choice.kind == KIND_FIRED)
     }
 
-    /// The last site's answer with its `KIND_FIRED` choice, or `None` where no episode fired there. Panics where
-    /// an episode fires at an earlier site.
-    fn firing_last(plan: &mut FaultPlan, sites: &[Site]) -> Option<(Answer, Choice)> {
+    /// The last site's answer with the choices of that call, or `None` where no episode fired there. Panics
+    /// where an episode fires at an earlier site.
+    fn firing_last(plan: &mut FaultPlan, sites: &[Site]) -> Option<(Answer, Vec<Choice>)> {
         let (last, before) = sites.split_last().expect("one site at least");
         for site in before {
             let _ = plan.at_call(&site.ctx());
@@ -970,8 +1011,7 @@ mod tests {
         }
         let answer = plan.at_call(&last.ctx());
         let choices = plan.take_choices();
-        let firing = choices.iter().find(|choice| choice.kind == KIND_FIRED)?;
-        Some((answer, *firing))
+        fired(&choices).then_some((answer, choices))
     }
 
     /// Asks at each site in turn and says whether an episode fired at the last one alone.
@@ -1119,20 +1159,31 @@ mod tests {
     /// The decoys of each episode digit, which meet its method under another verb or miss one of its conditions,
     /// then its trigger.
     fn sites(digit: u8) -> Vec<Site> {
-        let reconcile = || Some(Verb::Reconcile(operation()));
         let fenced = [register(), request(), dispatch()];
         match digit {
             1 | 6 => {
                 let cancelled = digit == 1;
-                let mut other_verb = Site::new(0, Method::Deliver, reconcile());
-                other_verb.cancel_planned = !cancelled;
                 let mut wrong_task = Site::new(0, Method::Deliver, Some(dispatch()));
                 wrong_task.cancel_planned = cancelled;
-                let mut commit = Site::new(0, Method::Commit, Some(dispatch()));
-                commit.cancel_planned = !cancelled;
+                let mut calls = vec![wrong_task];
+                for other in verbs() {
+                    if other != dispatch() {
+                        let mut other_verb = Site::new(0, Method::Deliver, Some(other));
+                        other_verb.cancel_planned = !cancelled;
+                        calls.push(other_verb);
+                    }
+                }
+                for method in METHODS {
+                    if method != Method::Deliver {
+                        let mut other_method = Site::new(0, method, Some(dispatch()));
+                        other_method.cancel_planned = !cancelled;
+                        calls.push(other_method);
+                    }
+                }
                 let mut trigger = Site::new(0, Method::Deliver, Some(dispatch()));
                 trigger.cancel_planned = !cancelled;
-                vec![other_verb, wrong_task, commit, trigger]
+                calls.push(trigger);
+                calls
             }
             2..=4 => {
                 let verb = fenced[usize::from(digit - 2)].clone();
@@ -1143,13 +1194,16 @@ mod tests {
                     site.stored_expiry = at(STORED);
                     site
                 };
-                let mut decoys: Vec<Site> = fenced
+                let mut decoys: Vec<Site> = verbs()
                     .iter()
                     .filter(|other| **other != verb)
                     .map(|other| site(Method::Commit, other))
                     .collect();
-                decoys.push(site(Method::Commit, &commit_step()));
-                decoys.push(site(Method::Get, &verb));
+                for method in METHODS {
+                    if method != Method::Commit {
+                        decoys.push(site(method, &verb));
+                    }
+                }
                 decoys.push(site(Method::Commit, &verb).leased(2));
                 let mut cancelled = site(Method::Commit, &verb);
                 cancelled.cancelled = true;
@@ -1232,12 +1286,24 @@ mod tests {
                         5 => 3,
                         _ => 4,
                     };
-                    let recorded = Choice {
-                        kind: KIND_FIRED,
+                    let record = |kind, value| Choice {
+                        kind,
                         slot: Some(SlotId(0)),
-                        value: number,
+                        value,
                     };
-                    assert_eq!(firing, Some((expected(digit), recorded)), "{place}");
+                    let (answer, records) = firing.unwrap_or_else(|| panic!("{place}"));
+                    assert_eq!(answer, expected(digit), "{place}");
+                    let draws = draw_choices(&records);
+                    assert_eq!(draws.len(), 3, "{place}");
+                    assert!(draws.iter().all(|choice| status(choice) == EPISODE));
+                    let mut written = vec![record(KIND_FIRED, number)];
+                    written.extend(draws);
+                    match digit {
+                        1 => written.insert(0, record(super::KIND_REFILL_DELAY, 4)),
+                        2..=4 => written.push(record(KIND_MOVE, STORED + 1)),
+                        _ => {}
+                    }
+                    assert_eq!(records, written, "{place}: the firing call's records");
                     assert!(built.fired(), "{place}");
                     let word = match digit {
                         1 | 5 => Word::Crash,
@@ -1332,6 +1398,35 @@ mod tests {
                     assert!(drawn, "{place}: slot {caller} draws faults again");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_calls_inside_episode_2_s_windows_crash_no_slot_and_land_no_word() {
+        let profile = Profile {
+            episodes: &[2],
+            drawn_crashes: true,
+            all_words: true,
+        };
+        for lap in 0..4 {
+            let mut built = plan(seed(7, 3, lap), 2, &profile);
+            let trigger = Site::new(0, Method::Commit, Some(request())).leased(1);
+            assert!(fires_last(&mut built, &[trigger]).is_some(), "lap {lap}");
+            let landed = built.landed().clone();
+            let mut claim = Site::new(1, Method::Commit, Some(Verb::Claim(task())));
+            claim.stack = vec![SlotId(0), SlotId(1)];
+            claim.instants = vec![at(EXPIRY + 10)];
+            let mut retry = Site::new(0, Method::Commit, Some(request())).leased(2);
+            retry.instants = vec![at(EXPIRY + 10)];
+            for site in [&claim, &retry] {
+                for _ in 0..1500 {
+                    assert_eq!(built.at_call(&site.ctx()), Answer::PLAIN, "lap {lap}");
+                    built.outcome(site.slot, &Outcome::Done);
+                }
+            }
+            assert_eq!(built.crashes(), 0, "lap {lap}");
+            assert!(!built.is_dead(SlotId(0)) && !built.is_dead(SlotId(1)));
+            assert_eq!(*built.landed(), landed, "lap {lap}");
         }
     }
 
@@ -1521,6 +1616,19 @@ mod tests {
         );
         let kinds: Vec<u16> = built.take_choices().iter().map(|c| c.kind).collect();
         assert_eq!(kinds, [KIND_REFILL]);
+        let mut built = held();
+        let acts = built.between_steps(at(STORED), &[false, true, true]);
+        let onto = [Between::Refill(SlotId(0)), Between::Clock(at(STORED + 1))];
+        assert_eq!(acts, onto, "the reading stands at the expiry");
+        let mut built = plan(seed(1, 5, 0), 2, &EPISODES);
+        let mut holder = Site::new(0, Method::Get, Some(commit_step())).leased(1);
+        holder.first_holder = true;
+        holder.stored_expiry = at(STORED);
+        assert!(fires_last(&mut built, &[holder]).is_some(), "cohort 1");
+        let acts = built.between_steps(at(STORED + 1), &[false, true]);
+        assert_eq!(acts, [Between::Refill(SlotId(0))]);
+        let crash: BTreeSet<Word> = [Word::Crash].into_iter().collect();
+        assert_eq!(*built.landed(), crash, "no move lands no delay");
     }
 
     #[test]
@@ -1644,7 +1752,9 @@ mod tests {
             let site = Site::new(live[call % live.len()], method, Some(intake()));
             answers.push((method, built.at_call(&site.ctx())));
             assert!(built.crashes() <= MAX_CRASHES, "a fourth crash");
-            let reserved = !built.fired() && built.episode().is_some_and(Episode::crashes);
+            let crashing = Some(Episode::CrashBeforeDeliver) == built.episode()
+                || Some(Episode::HolderCrash) == built.episode();
+            let reserved = !built.fired() && crashing;
             if reserved && slots > 1 {
                 let live = (0..slots).filter(|s| !built.is_dead(SlotId(*s))).count();
                 assert!(live >= 2, "call {call}: the episode's second live slot");
@@ -1659,16 +1769,17 @@ mod tests {
     #[test]
     fn drawn_crashes_keep_what_an_episode_needs_and_never_a_fourth_or_the_last_live_slot() {
         let profile = Profile {
-            episodes: &[1, 3],
+            episodes: &[1, 2, 3, 4],
             drawn_crashes: true,
             all_words: true,
         };
-        let mut most = 0;
+        let mut most = [0; 8];
         for slots in 1..=3 {
-            for digit in [0, 1, 5] {
+            for digit in [0, 1, 2, 5, 6] {
                 for lap in 0..12 {
                     let mut built = plan(seed(1 + (lap % 7) as u8, digit, lap), slots, &profile);
-                    let waiting = built.episode().is_some();
+                    assert_eq!(built.episode().is_some(), digit != 0, "digit {digit}");
+                    let waiting = matches!(digit, 1 | 5);
                     for _ in 0..60 {
                         let answers = drive(&mut built, slots, 50, &METHODS);
                         if waiting && slots > 1 {
@@ -1680,7 +1791,8 @@ mod tests {
                             .count();
                         assert!(slots > 1 || granted == 0, "the last live slot crashed");
                     }
-                    most = most.max(built.crashes());
+                    let reached = &mut most[usize::from(digit)];
+                    *reached = built.crashes().max(*reached);
                     if waiting && slots > 1 {
                         let live = (0..slots).find(|s| !built.is_dead(SlotId(*s))).unwrap();
                         let mut site = if digit == 1 {
@@ -1697,7 +1809,59 @@ mod tests {
                 }
             }
         }
-        assert_eq!(most, MAX_CRASHES, "the budget is reached");
+        for digit in [0_u8, 2, 6] {
+            let reached = most[usize::from(digit)];
+            assert_eq!(reached, MAX_CRASHES, "digit {digit}: the budget is reached");
+        }
+        for digit in [1_u8, 5] {
+            let reached = most[usize::from(digit)];
+            assert_eq!(reached, MAX_CRASHES - 1, "digit {digit}: one crash is kept");
+        }
+    }
+
+    #[test]
+    fn each_episode_fires_from_any_slot_and_inside_a_nested_step() {
+        for digit in 1..=6 {
+            for (caller, stack) in [(1, vec![1]), (2, vec![2]), (1, vec![2, 1])] {
+                let place = format!("digit {digit}, slot {caller}, stack {stack:?}");
+                let mut built = plan(seed(5, digit, 0), 3, &EPISODES);
+                let _ = built.take_choices();
+                let mut trigger = sites(digit).pop().expect("a trigger");
+                trigger.slot = SlotId(caller);
+                trigger.stack = stack.into_iter().map(SlotId).collect();
+                let firing = firing_last(&mut built, &[trigger]);
+                let (answer, records) = firing.unwrap_or_else(|| panic!("{place}"));
+                let slots: BTreeSet<Option<SlotId>> = records.iter().map(|c| c.slot).collect();
+                assert_eq!(
+                    slots,
+                    [Some(SlotId(caller))].into_iter().collect(),
+                    "{place}"
+                );
+                let mut expected = expected(digit);
+                if expected.order.is_some() {
+                    expected.order = Some(Order::Claim(SlotId(0), task()));
+                }
+                assert_eq!(answer, expected, "{place}");
+                let crashed = matches!(digit, 1 | 5);
+                for slot in 0..3 {
+                    let dead = built.is_dead(SlotId(slot));
+                    assert_eq!(dead, crashed && slot == caller, "{place}: slot {slot}");
+                }
+                if digit == 5 {
+                    let acts = built.between_steps(at(NOW), &[true; 3]);
+                    let refill = Between::Refill(SlotId(caller));
+                    assert_eq!(acts, [refill, Between::Clock(at(STORED + 1))], "{place}");
+                }
+            }
+        }
+        for verb in verbs() {
+            let claim = matches!(verb, Verb::Claim(_));
+            let mut built = plan(seed(5, 5, 0), 2, &EPISODES);
+            let mut holder = Site::new(0, Method::Get, Some(verb.clone())).leased(1);
+            holder.first_holder = true;
+            let fired = fires_last(&mut built, &[holder]).is_some();
+            assert_eq!(fired, !claim, "episode 3 inside {verb:?}");
+        }
     }
 
     #[test]
@@ -1997,6 +2161,14 @@ mod tests {
             assert_eq!(answer.order, Some(Order::Claim(SlotId(0), task())));
             assert_eq!(answer.clock, Some(at(STORED + 1)));
             assert_eq!(answer.grant, Grant::Proceed);
+        }
+        for (now, moved) in [(STORED - 1, true), (STORED, true), (STORED + 1, false)] {
+            let mut built = plan(seed(5, 3, 1), 2, &EPISODES);
+            let mut trigger = Site::new(1, Method::Commit, Some(request())).leased(1);
+            trigger.stored_expiry = at(STORED);
+            trigger.now = at(now);
+            let answer = fires_last(&mut built, &[trigger]).expect("the episode fires");
+            assert_eq!(answer.clock, moved.then(|| at(STORED + 1)), "now {now}");
         }
     }
 
@@ -2377,6 +2549,13 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn an_outcome_of_a_slot_outside_the_plan_panics() {
+        let mut built = plan(seed(1, 0, 0), 2, &NONE);
+        built.outcome(SlotId(2), &Outcome::Done);
+    }
+
+    #[test]
     #[should_panic(expected = "a fault plan takes one slot at least")]
     fn a_plan_of_no_slot_panics() {
         let _ = plan(seed(1, 0, 0), 0, &NONE);
@@ -2579,6 +2758,29 @@ mod tests {
             !built.landed().contains(&Word::Duplicate),
             "a refused commit"
         );
+    }
+
+    #[test]
+    fn a_commit_that_failed_before_its_effect_waits_for_no_outcome() {
+        let refused = || Outcome::Refused(tod_core::ports::record_store::CommitError::Unavailable);
+        let mut failed = 0;
+        for lap in 0..8 {
+            let mut built = plan(seed(2, 0, lap), 2, &NONE);
+            for _ in 0..4000 {
+                let site = Site::new(0, Method::Commit, Some(intake()));
+                match built.at_call(&site.ctx()).grant {
+                    Grant::ApplyAndFail => built.outcome(SlotId(0), &refused()),
+                    Grant::FailBefore => {
+                        built.outcome(SlotId(0), &Outcome::Done);
+                        failed += 1;
+                    }
+                    _ => {}
+                }
+                let duplicate = built.landed().contains(&Word::Duplicate);
+                assert!(!duplicate, "lap {lap}: no commit applied under a fault");
+            }
+        }
+        assert!(failed > 0, "a fail-before grant on a commit");
     }
 
     #[test]

@@ -316,6 +316,22 @@ mod tests {
             assert!(parse_seed(Some(text)).is_err(), "{text:?} parses");
         }
         assert_eq!(parse_seed(Some("+7")), Err(digit.to_string()));
+        for other in (0..=127).map(char::from) {
+            if other.is_ascii_digit() {
+                continue;
+            }
+            for text in [
+                format!("{other}7"),
+                format!("7{other}"),
+                format!("7{other}7"),
+            ] {
+                assert!(parse_seed(Some(&text)).is_err(), "{text:?} parses");
+            }
+        }
+        assert!(
+            parse_seed(Some("\u{667}")).is_err(),
+            "a digit outside ASCII"
+        );
     }
 
     #[test]
@@ -324,6 +340,9 @@ mod tests {
         assert_eq!(seed_of(Ok("7".to_owned())), Ok(7));
         let digit = "x7".parse::<u64>().expect_err("x7 is no decimal");
         assert_eq!(seed_of(Ok("x7".to_owned())), Err(digit.to_string()));
+        for text in ["", " 7", "7 ", "7\n", "+7"] {
+            assert!(seed_of(Ok(text.to_owned())).is_err(), "{text:?} parses");
+        }
         let raw = VarError::NotUnicode(std::ffi::OsString::from("7"));
         let text = raw.to_string();
         assert_eq!(seed_of(Err(raw)), Err(text));
