@@ -31,4 +31,7 @@ adapter or case of `crates/tod-core/tests/conformance.rs` changes.
    `refuses`, and compares the message there, with one failing line for a suite that returns and another for a
    panic with another message. The campaign's grader counts a case from its `test <name> ... ok` or
    `test <name> ... FAILED` line and reads no line of a `should_panic` case, so the file holds no
-   `should_panic` attribute.
+   `should_panic` attribute. Three cases under `controls::`, outside the grader's filter `conformance::`,
+   hold `refuses` to those two lines and to a pass on a panic that holds the rule, because a helper that
+   passes a suite that returns would pass an emptied suite, and no other case of the file fails for that
+   fault.

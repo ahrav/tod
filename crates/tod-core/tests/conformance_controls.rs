@@ -2,7 +2,8 @@
 //! one rule broken, and one case that runs the port's suite over it and passes where the suite panics with that
 //! rule's message. The cases stand under `conformance::<port>::`, the filter by which the ports are graded.
 //! Each case is a plain test that catches the suite's panic in `refuses`, because the grader counts a case by
-//! its `ok` result line.
+//! its `ok` result line. The cases under `controls::`, outside that filter, hold the helper `refuses` to its two
+//! failure messages.
 
 mod conformance {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -10,7 +11,7 @@ mod conformance {
     /// `refuses` runs `suite`, which runs a port's suite over a wrong adapter, and returns where the suite
     /// panics with a message that holds `rule` whole. It fails at one line where the suite returns, and at
     /// another where the suite panics with another message.
-    fn refuses(rule: &str, suite: impl FnOnce()) {
+    pub(super) fn refuses(rule: &str, suite: impl FnOnce()) {
         let payload = match catch_unwind(AssertUnwindSafe(suite)) {
             Ok(()) => panic!("the suite returned without a panic; the control expects: {rule}"),
             Err(payload) => payload,
@@ -527,5 +528,50 @@ mod conformance {
             let rule = "each pushed task comes out once";
             refuses(rule, || conformance(&queue, &tasks));
         }
+    }
+}
+
+mod controls {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::conformance::refuses;
+
+    const RULE: &str = "two readings do not go back";
+
+    /// The message `refuses` fails with when it judges `suite` by `RULE`.
+    fn failure(suite: impl FnOnce()) -> Result<(), String> {
+        catch_unwind(AssertUnwindSafe(|| refuses(RULE, suite))).map_err(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn refuses_passes_a_panic_that_holds_the_rule() {
+        let suite = || panic!("assertion `left == right` failed: {RULE}\n  left: 1\n right: 2");
+        assert_eq!(failure(suite), Ok(()));
+    }
+
+    #[test]
+    fn refuses_fails_a_suite_that_returns() {
+        let message = failure(|| ()).expect_err("refuses fails a suite that returns");
+        assert!(
+            message.starts_with("the suite returned without a panic"),
+            "{message}"
+        );
+    }
+
+    /// Each half of the rule stands whole in the panic's message, so a helper that compares a part of the rule
+    /// passes this panic.
+    #[test]
+    fn refuses_fails_a_panic_that_holds_the_rule_in_two_parts() {
+        let (head, tail) = RULE.split_at(RULE.len() / 2);
+        let message = failure(|| panic!("{head}, {tail}")).expect_err("refuses fails a split rule");
+        assert!(
+            message.starts_with("the suite panicked with another message"),
+            "{message}"
+        );
     }
 }
