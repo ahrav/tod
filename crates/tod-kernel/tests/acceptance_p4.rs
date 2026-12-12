@@ -944,9 +944,10 @@ mod acceptance {
                 ["open-a", "open-b", "open-c", "open-d", "open-e"].map(|tag| request(&lease, tag));
             open.sort();
             // `resting` gets the lowest open id to test that reconciliation reaches later rows even when `resting` remains `Unknown`.
-            let [resting, killed, mut roles @ ..] = open;
+            // `conflicted` takes the third id, so `lost` stands behind the row whose commit conflicts on every seed.
+            let [resting, killed, conflicted, mut roles @ ..] = open;
             world.stream.borrow_mut().shuffle(&mut roles);
-            let [lost, peered, skipped] = roles;
+            let [lost, skipped] = roles;
             let intended = request(&lease, "intended");
             let confirmed = request(&lease, "confirmed");
             let failed = request(&lease, "failed");
@@ -955,7 +956,7 @@ mod acceptance {
             let shared = world.rig.ports.destination();
             shared.drop_next_request();
             assert_eq!(holder.kernel.dispatch(&lease, resting), UNKNOWN);
-            for id in [lost, peered, skipped] {
+            for id in [lost, conflicted, skipped] {
                 shared.lose_next_response();
                 assert_eq!(holder.kernel.dispatch(&lease, id), UNKNOWN);
             }
@@ -975,7 +976,7 @@ mod acceptance {
                 (resting, OperationState::Unknown),
                 (killed, OperationState::Dispatched),
                 (lost, OperationState::Unknown),
-                (peered, OperationState::Unknown),
+                (conflicted, OperationState::Unknown),
                 (skipped, OperationState::Unknown),
                 (intended, OperationState::Intended),
                 (confirmed, OperationState::Confirmed),
@@ -987,7 +988,7 @@ mod acceptance {
                 assert_eq!(stored, state, "{id:?} before the takeover");
             }
             let held = world.held_ids();
-            let want = [lost, peered, skipped, confirmed, standing, killed];
+            let want = [lost, conflicted, skipped, confirmed, standing, killed];
             assert_eq!(held, want, "the held writes");
             let settled = [resting, intended, confirmed, failed, standing];
             let rows = || settled.map(|id| world.rig.row(&Key::Operation(id)));
@@ -1004,34 +1005,54 @@ mod acceptance {
                 (hook, kept)
             };
             // The first peer settles `skipped` right after the successor reads `resting`, so the successor reads
-            // `skipped` settled. The second peer confirms `killed` after the successor plans that row's confirmation
-            // and before the successor commits it, so the successor's commit loses to the peer's.
+            // `skipped` settled. The second peer confirms `conflicted` after the successor plans that row's
+            // confirmation and before the successor commits it, so the successor's commit loses to the peer's.
             let (early, skipped_row) = settle(early_peer, skipped);
-            let (late, killed_row) = settle(peer, killed);
+            let (late, conflicted_row) = settle(peer, conflicted);
             successor.store.after_get(Key::Operation(resting), early);
             world.expire(&lease);
             claimed(&successor.kernel, task);
-            // The claim's commit precedes this hook, so the hook runs before the successor's first confirmation.
-            successor.store.before_commit(late);
+            // The walk's point read of `conflicted` queues the late peer for the successor's next commit, the
+            // confirmation it plans for that row, so the successor's own confirmation of `killed` precedes it.
+            let queue = Arc::downgrade(&successor.store);
+            successor
+                .store
+                .after_get(Key::Operation(conflicted), move || {
+                    let store = queue.upgrade().expect("the successor walks");
+                    store.before_commit(late);
+                });
+            let killed_version = world.rig.row(&Key::Operation(killed)).version();
+            let (commits, attempts) = (
+                successor.store.records().commits(),
+                successor.store.commit_attempts().len(),
+            );
             assert_eq!(world.walk(&successor, task), Ok(()));
             let ran = successor.store.ran();
             let rule = "both peers settled first";
-            assert_eq!((ran.after_get, ran.before_commit), (1, 1), "{rule}");
-            for (id, kept) in [(skipped, &skipped_row), (killed, &killed_row)] {
+            assert_eq!((ran.after_get, ran.before_commit), (2, 1), "{rule}");
+            for (id, kept) in [(skipped, &skipped_row), (conflicted, &conflicted_row)] {
                 let row = world.rig.row(&Key::Operation(id));
                 assert_eq!(locked(kept).as_ref(), Some(&row), "the peer's row stands");
                 world.assert_confirmed(id);
             }
-            let mut looked = [resting, killed, lost, peered];
+            let rule =
+                "the walk commits `killed`, loses `conflicted` to the peer and commits `lost`";
+            let conflict = Err(CommitError::Conflict(Key::Operation(conflicted)));
+            let walked = successor.store.commit_attempts().split_off(attempts);
+            assert_eq!(walked, [Ok(()), conflict, Ok(())], "{rule}");
+            assert_eq!(successor.store.records().commits(), commits + 2, "{rule}");
+            let rule = "the successor's own commit confirms the Dispatched row";
+            let killed_row = world.rig.row(&Key::Operation(killed));
+            assert_eq!(killed_row.version(), killed_version + 1, "{rule}");
+            world.assert_confirmed(killed);
+            let mut looked = [resting, killed, conflicted, lost];
             looked.sort();
             // `resting` (Unknown) and `killed` (Dispatched) take the two lowest open ids, so an order by state
             // departs from the id order.
             let rule =
                 "one lookup for each row of the task open at its read, in id order, and no send";
             assert_eq!(successor.destination.calls(), lookups(&looked), "{rule}");
-            for id in [lost, peered] {
-                world.assert_confirmed(id);
-            }
+            world.assert_confirmed(lost);
             assert_eq!(
                 rows(),
                 before,
