@@ -210,7 +210,8 @@ pub struct Sent {
 }
 
 /// The seed, the prompt, the model and the output limit determine the answer. The prompt's length and the
-/// output limit determine the quote, which bounds the answer's cost.
+/// output limit determine the quote, which bounds the answer's cost. Its `submit` models acceptance and the
+/// repeat rule alone and publishes no completion.
 pub struct InMemoryModelAccess {
     seed: u64,
     state: Mutex<State>,

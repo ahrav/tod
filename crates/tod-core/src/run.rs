@@ -11,7 +11,10 @@ use crate::ports::record_store::{Record, RecordKind};
 use crate::records::{self, CorrelationId, Key, OperationId, OperationState, WaitState};
 use crate::verbs::{EffectRequest, Question, Step, ToolRequest, WaitRequest, WakeContext};
 
-/// `MAX_FRAME_BODY_LEN` limits the byte length of one complete `postcard`-encoded value.
+/// `MAX_FRAME_BODY_LEN` limits the byte length of one complete `postcard`-encoded value. A `RunReply::Record`
+/// whose stored body holds 16 KiB or more takes five bytes beside the body: the variant's number, the kind code
+/// and a three-byte length. So such a reply fits one frame for a stored body of at most
+/// `MAX_FRAME_BODY_LEN - 5` bytes, and a framing adapter's `answer` refuses a longer one.
 pub const MAX_FRAME_BODY_LEN: usize = records::MAX_BODY_LEN;
 
 /// The host returns the reply specified for the request's variant, or `RunReply::Refused`.
@@ -31,7 +34,8 @@ pub enum RunRequest {
     RunTool(ToolRequest),
     /// The host replies with `RunReply::Correlation`, the minted id.
     AskPerson(Question),
-    /// The host returns the model output's bytes in `RunReply::Model`.
+    /// The bytes the peer appends to its conversation. The host builds the full prompt from the run's earlier
+    /// context, its policy and these bytes, and returns the model output's bytes in `RunReply::Model`.
     ModelCall(Vec<u8>),
     /// The host replies with `RunReply::JobLog`: at most `max` bytes of the log of `job` from offset `from`.
     JobRead {
@@ -61,6 +65,8 @@ pub enum RunReply {
     Refused(RunRefusal),
 }
 
+/// Why the host refused a request. A refusal is a unit tag alone, so a run learns the class of the refusal and
+/// its retry rule from the tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunRefusal {
     /// The gate or the cap denied the call.
@@ -71,10 +77,13 @@ pub enum RunRefusal {
     Busy,
     /// The call may have committed.
     OutcomeUnknown,
-    /// The task's wait rule refused the call.
+    /// The run's own read-and-plan rule refused the call: a wait that this run stored stands `Open`, and the
+    /// run's wait budget refused the model call, or its budgeted model call holds effects, tool calls, questions
+    /// and steps with an effect until none of its waits is `Open`.
     Quiet,
-    /// The wake context's rows would pass `MAX_FRAME_BODY_LEN` bytes.
+    /// The wake context's rows would pass `MAX_FRAME_BODY_LEN` bytes. Only a wake context takes this tag.
     TooLarge,
+    /// Every refusal that no other tag names.
     Invalid,
 }
 
@@ -116,9 +125,9 @@ mod tests {
     use super::{RunRefusal, RunReply, RunRequest, kind_of};
     use crate::ports::record_store::{Record, RecordKind};
     use crate::records::{
-        CancelRule, CompartmentId, CorrelationId, DestinationId, EffectKind, EventId, GoalVersion,
-        Key, OperationId, OperationState, ScopeId, Serves, Statement, Task, TaskId, Timestamp,
-        Trigger, WaitState, encode,
+        CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
+        GoalVersion, Key, Operation, OperationId, OperationState, SchemaVersion, ScopeId, Serves,
+        Statement, Task, TaskId, Timestamp, Trigger, Wait, WaitState, encode,
     };
     use crate::verbs::{
         EffectRequest, Question, Step, StepEnd, ToolRequest, WaitRequest, WakeContext,
@@ -185,15 +194,36 @@ mod tests {
         RunRefusal::Invalid,
     ];
 
+    /// One reply of each kind but `Refused`, which the refusal loop wraps around each refusal.
     fn replies() -> Vec<RunReply> {
         let task = task();
         let event = EventId::mint(at(6), 6).expect("a time inside the id range");
         let goals = vec![GoalVersion::new(2).expect("a version")];
-        let context = WakeContext::new(task.clone(), goals, Vec::new(), Vec::new(), vec![event]);
         let (kind, destination) = (effect().kind, effect().destination);
         let operation =
             OperationId::derive(task.compartment, task.id, task.serves, &kind, &destination);
-        let mut replies = vec![
+        let mut row = Operation::new(
+            operation,
+            task.id,
+            ContentHash::of(&[0, 255]),
+            destination.clone(),
+            task.scope,
+            task.compartment,
+            at(7),
+        );
+        row.state = OperationState::Unknown;
+        let wait = Wait::new(
+            correlation(4),
+            task.id,
+            Trigger::CompletionEvent,
+            at(9),
+            CancelRule::WithTask,
+            task.scope,
+            task.compartment,
+            at(8),
+        );
+        let context = WakeContext::new(task.clone(), goals, vec![row], vec![wait], vec![event]);
+        vec![
             RunReply::WakeContext(context),
             RunReply::Record(Record::Task(task)),
             RunReply::Stepped,
@@ -205,14 +235,55 @@ mod tests {
                 bytes: b"log line\n".to_vec(),
                 next: 309,
             },
-        ];
-        replies.extend(REFUSALS.map(RunReply::Refused));
-        replies
+        ]
+    }
+
+    /// Each request's variant number, one arm for each variant, so that a new variant needs its own number.
+    fn request_tag(request: &RunRequest) -> u8 {
+        match request {
+            RunRequest::WakeContext => 0,
+            RunRequest::Read(_) => 1,
+            RunRequest::CommitStep(_) => 2,
+            RunRequest::RegisterWait(_) => 3,
+            RunRequest::RequestEffect(_) => 4,
+            RunRequest::RunTool(_) => 5,
+            RunRequest::AskPerson(_) => 6,
+            RunRequest::ModelCall(_) => 7,
+            RunRequest::JobRead { .. } => 8,
+        }
+    }
+
+    /// Each reply's variant number, one arm for each variant.
+    fn reply_tag(reply: &RunReply) -> u8 {
+        match reply {
+            RunReply::WakeContext(_) => 0,
+            RunReply::Record(_) => 1,
+            RunReply::Stepped => 2,
+            RunReply::Wait(_) => 3,
+            RunReply::Effect(..) => 4,
+            RunReply::Correlation(_) => 5,
+            RunReply::Model(_) => 6,
+            RunReply::JobLog { .. } => 7,
+            RunReply::Refused(_) => 8,
+        }
+    }
+
+    /// Each refusal's variant number, one arm for each variant.
+    fn refusal_tag(refusal: RunRefusal) -> u8 {
+        match refusal {
+            RunRefusal::Denied => 0,
+            RunRefusal::WrongTask => 1,
+            RunRefusal::Busy => 2,
+            RunRefusal::OutcomeUnknown => 3,
+            RunRefusal::Quiet => 4,
+            RunRefusal::TooLarge => 5,
+            RunRefusal::Invalid => 6,
+        }
     }
 
     /// Checks that `value` decodes to itself, encodes twice to equal bytes and opens with the variant's
     /// number `tag`.
-    fn round_trips<T>(tag: usize, value: &T)
+    fn round_trips<T>(tag: u8, value: &T)
     where
         T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
     {
@@ -222,11 +293,7 @@ mod tests {
             bytes,
             "{value:?} encodes to equal bytes twice"
         );
-        assert_eq!(
-            usize::from(bytes[0]),
-            tag,
-            "{value:?} opens with its variant's number"
-        );
+        assert_eq!(bytes[0], tag, "{value:?} opens with its variant's number");
         let decoded: T = postcard::from_bytes(&bytes).expect("the bytes decode");
         assert_eq!(&decoded, value, "{value:?} decodes to itself");
     }
@@ -235,23 +302,62 @@ mod tests {
     fn every_request_reply_and_refusal_round_trips() {
         let requests = requests();
         assert_eq!(requests.len(), 9, "one value of each request kind");
-        requests
-            .iter()
-            .enumerate()
-            .for_each(|(tag, value)| round_trips(tag, value));
-        let replies = replies();
-        assert_eq!(
-            replies.len(),
-            15,
-            "one value of each reply kind and refusal"
-        );
-        for (at, value) in replies.iter().enumerate() {
-            round_trips(at.min(8), value);
+        for request in &requests {
+            round_trips(request_tag(request), request);
         }
-        REFUSALS
-            .iter()
-            .enumerate()
-            .for_each(|(tag, value)| round_trips(tag, value));
+        let replies = replies();
+        assert_eq!(replies.len(), 8, "one value of each reply kind but Refused");
+        for reply in &replies {
+            round_trips(reply_tag(reply), reply);
+        }
+        for refusal in REFUSALS {
+            round_trips(refusal_tag(refusal), &refusal);
+            let reply = RunReply::Refused(refusal);
+            round_trips(reply_tag(&reply), &reply);
+        }
+    }
+
+    /// Checks that `value` encodes to `bytes` and that `bytes` decode to `value`.
+    fn pinned<T>(value: &T, bytes: &[u8])
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(
+            postcard::to_allocvec(value).expect("the value encodes"),
+            bytes,
+            "{value:?} encodes to its pinned bytes"
+        );
+        assert_eq!(
+            &postcard::from_bytes::<T>(bytes).expect("the pinned bytes decode"),
+            value,
+            "the pinned bytes decode to {value:?}"
+        );
+    }
+
+    #[test]
+    fn the_wire_bytes_stay_pinned() {
+        let ends = [
+            (StepEnd::Continue, 0),
+            (StepEnd::Park, 1),
+            (StepEnd::Finish, 2),
+        ];
+        for (then, tag) in ends {
+            let step = Step::new(Vec::new(), Vec::new(), Vec::new(), then);
+            pinned(&RunRequest::CommitStep(step), &[2, 0, 0, 0, tag]);
+        }
+        let read = RunRequest::JobRead {
+            job: correlation(2),
+            from: 300,
+            max: 4096,
+        };
+        let job = [0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        pinned(&read, &[&[8][..], &job, &[0xAC, 0x02, 0x80, 0x20]].concat());
+        let log = RunReply::JobLog {
+            bytes: b"ab".to_vec(),
+            next: 300,
+        };
+        pinned(&log, &[7, 2, b'a', b'b', 0xAC, 0x02]);
+        pinned(&RunReply::Refused(RunRefusal::Invalid), &[8, 6]);
     }
 
     /// The bytes of a `RunReply::Record`: the variant's number 1, then the pair of `code` and `body`.
@@ -283,6 +389,14 @@ mod tests {
             postcard::from_bytes::<RunReply>(&record_reply_bytes(code, &padded)),
             Err(postcard::Error::SerdeDeCustom),
             "a stored body with one byte added fails the decode"
+        );
+
+        let mut later = task();
+        later.schema_version = SchemaVersion::new(2).expect("a version");
+        assert_eq!(
+            postcard::to_allocvec(&RunReply::Record(Record::Task(later))),
+            Err(postcard::Error::SerdeSerCustom),
+            "a record that records::encode refuses fails the reply's serialization"
         );
     }
 

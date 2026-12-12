@@ -20,13 +20,20 @@ calls `records::decode`; an unknown code and a refused body are decode errors. `
 where its frame is decoded.
 
 The in-memory runner drives a scripted peer. The core holds the peer's interface, `ScriptedPeer` and
-`PeerMove`, and each script stands under `tests/`. The runner calls the peer's `next` inside `submit` and
-inside each `answer` that delivers, with its lock released, and starts no thread; its controls are
-`on_submit`, `fail_next`, `runs` and `log`. The second suite function, `conformance_polls`, reaches a runner
-through the trait alone and arms each run through the caller's `arm` with a `SuiteScript`, so a later adapter
-over real children runs it. Where it waits for a request or an end it calls the caller's `pace` after each
-idle poll and panics at the `idle_bound`-th idle poll of one wait, so a bound of 1 admits no idle poll while
-the suite waits, which the in-memory runner meets since its peer moves inside the calls.
+`PeerMove`, and each script stands under `tests/`: the conformance case's peers in `tests/conformance.rs`,
+and the unit cases of `ports/runner.rs` in `tests/support/runner_unit.rs`, which `runner.rs` loads as its
+test-only child module, so the unit cases keep their reach to the runner's private lock. The runner calls the
+peer's `next` inside `submit` and inside each `answer` that delivers, with its lock released, and starts no
+thread; its controls are `on_submit`, `fail_next`, `runs` and `log`. `fail_next` keeps one slot for each
+`FailedCall`, and arming a call again replaces its kind. An armed `SubmitApplied` waits for a submission that
+accepts a new run, since that failure reports a run the call applied, and a `Duplicate` applies nothing. The
+sandbox's `lose_next_submit_response`, in "The sandbox runs jobs on compute instances and declares recovery",
+is used up by the next submit whatever that call is; the runner's control differs there. The second suite
+function, `conformance_polls`, reaches a runner through the trait alone and arms each run through the caller's
+`arm` with a `SuiteScript`, so a later adapter over real children runs it. Where it waits for a request or an
+end it calls the caller's `pace` after each idle poll below the bound and panics at the `idle_bound`-th idle
+poll of one wait, so a bound of 1 admits no idle poll while the suite waits, which the in-memory runner meets
+since its peer moves inside the calls.
 
 This bends three rules of the provisional ports. `InMemoryRunner` keeps `Default`, and with no factory set
 every run's peer hangs, so the submit suite passes as before. It holds a boxed factory, so its `Debug` is

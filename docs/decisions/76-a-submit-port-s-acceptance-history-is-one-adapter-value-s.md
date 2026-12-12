@@ -7,9 +7,9 @@ accepted id, so a first submission there answers `New` even for an id that anoth
 that moved to a fresh value or a fresh backend keeps the outcome of its earlier call unknown. The earlier text
 said "one adapter's acceptance history" and left open whether that meant a value or a type.
 
-The helper `submits_once` sees one `submit` closure, so the reach is checked by each port's case: the case runs
-the suite again under the same `run` on a second value, and every first submission answers `New`. The runner's
-case does so now; the sandbox's and the model port's cases gain that call in their own units.
+The helper `submits_once` sees one `submit` closure, so it cannot check the reach on its own: each port's case
+runs the suite again under the same `run` on a second value, and every first submission answers `New`. The
+runner's case gains that call here; the sandbox's and the model port's cases already hold it.
 
 The helper holds four rules that the submit suite owes every adapter, beside its rounds of repeats:
 
@@ -20,7 +20,11 @@ The helper holds four rules that the submit suite owes every adapter, beside its
 3. Overlap: eight threads, released from one `std::sync::Barrier`, submit one fresh id, and exactly one answers
    `New` and seven `Duplicate`. The rule is a private function of its own, so a unit case runs it alone over an
    adapter that checks an id and inserts it under two locks; that case is the rule's one deterministic check,
-   since through the trait alone a wrong adapter fails it by chance.
+   since through the trait alone a wrong adapter fails it by chance. The id is the draw 0 at time 0, below
+   every id the helper accepted before it, so on a fresh adapter value an adapter that answers `Duplicate`
+   below its lowest accepted id fails here; a unit case runs the helper over such an adapter and observes the
+   overlap rule's failure. The first three draws exercise the interior of the accepted range, and this id its
+   lower edge.
 4. Reach: one adapter value, as above.
 
 Unit cases also run rules 1 and 2 over an adapter that keeps a high watermark and one that keys an id by its

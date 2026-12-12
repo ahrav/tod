@@ -1841,12 +1841,13 @@ mod conformance {
     }
 
     mod runner {
-        use std::sync::Arc;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, Mutex, PoisonError};
 
         use tod_core::port_error::PortErrorKind;
         use tod_core::ports::runner::{
-            FailedCall, InMemoryRunner, PeerMove, RunEvent, RunPoll, Runner, ScriptedPeer,
+            FailedCall, InMemoryRunner, PeerMove, RunEnd, RunEvent, RunPoll, Runner, ScriptedPeer,
             Submitted, SuiteScript, conformance, conformance_polls,
         };
         use tod_core::records::{ContentHash, CorrelationId, TaskId, Timestamp};
@@ -1910,6 +1911,9 @@ mod conformance {
             submit_dropped_accepts_nothing();
             submit_applied_accepts_the_run_once();
             a_failed_answer_leaves_the_request_outstanding();
+            an_armed_answer_waits_for_the_outstanding_request();
+            an_exit_logs_one_end_and_runs_keep_their_order();
+            a_panicking_factory_or_peer_leaves_its_run_idle();
 
             fn arm(runner: &InMemoryRunner, script: SuiteScript) {
                 runner.on_submit(match script {
@@ -1937,6 +1941,17 @@ mod conformance {
                 }
             }
 
+            /// A factory that counts the peers it makes; each peer asks request 1 and then hangs.
+            fn counting(runner: &InMemoryRunner) -> Arc<AtomicU32> {
+                let made = Arc::new(AtomicU32::new(0));
+                let counter = Arc::clone(&made);
+                runner.on_submit(Box::new(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Box::new(AskThenHang)
+                }));
+                made
+            }
+
             fn submit_dropped_accepts_nothing() {
                 let kinds = [
                     PortErrorKind::Unavailable,
@@ -1945,7 +1960,7 @@ mod conformance {
                 ];
                 for (draw, kind) in (1..).zip(kinds) {
                     let runner = InMemoryRunner::default();
-                    arm(&runner, SuiteScript::AskThenHang);
+                    let made = counting(&runner);
                     let run = run_id(draw);
                     runner.fail_next(FailedCall::SubmitDropped, kind);
                     assert_eq!(
@@ -1953,6 +1968,7 @@ mod conformance {
                         Err(kind),
                         "the dropped submission returns the armed kind"
                     );
+                    assert_eq!(made.load(Ordering::SeqCst), 0, "no peer was made");
                     assert_eq!(
                         runner.runs(),
                         Vec::new(),
@@ -1968,23 +1984,36 @@ mod conformance {
                         Ok(Submitted::New),
                         "the id stayed free"
                     );
+                    assert_eq!(made.load(Ordering::SeqCst), 1, "the retry made one peer");
+                    runner.fail_next(FailedCall::SubmitDropped, kind);
+                    assert_eq!(
+                        runner.submit(run, task(1)).map_err(|error| error.kind()),
+                        Err(kind),
+                        "a submission under an accepted id uses up the armed drop"
+                    );
+                    assert_eq!(
+                        runner.submit(run, task(1)),
+                        Ok(Submitted::Duplicate),
+                        "the drop left the accepted run as it was"
+                    );
+                    assert_eq!(made.load(Ordering::SeqCst), 1, "one peer for the id");
                 }
             }
 
             fn submit_applied_accepts_the_run_once() {
                 let runner = InMemoryRunner::default();
-                let made = Arc::new(AtomicU32::new(0));
-                let counter = Arc::clone(&made);
-                runner.on_submit(Box::new(move |_| {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Box::new(AskThenHang)
-                }));
+                let made = counting(&runner);
                 let run = run_id(4);
                 runner.fail_next(FailedCall::SubmitApplied, PortErrorKind::OutcomeUnknown);
                 assert_eq!(
                     runner.submit(run, task(1)).map_err(|error| error.kind()),
                     Err(PortErrorKind::OutcomeUnknown),
                     "the applied submission loses its answer"
+                );
+                assert_eq!(
+                    made.load(Ordering::SeqCst),
+                    1,
+                    "the applied submission made its peer"
                 );
                 assert_eq!(
                     runner.runs(),
@@ -2002,6 +2031,29 @@ mod conformance {
                     1,
                     "one peer was made for the id"
                 );
+                runner.fail_next(FailedCall::SubmitApplied, PortErrorKind::OutcomeUnknown);
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::Duplicate),
+                    "a Duplicate applies nothing and leaves the failure armed"
+                );
+                let (higher, lower) = (run_id(8), run_id(7));
+                assert_eq!(
+                    runner.submit(higher, task(1)).map_err(|error| error.kind()),
+                    Err(PortErrorKind::OutcomeUnknown),
+                    "the next new run uses up the armed failure"
+                );
+                assert_eq!(
+                    runner.submit(lower, task(1)),
+                    Ok(Submitted::New),
+                    "the failure fired once"
+                );
+                assert_eq!(
+                    runner.runs(),
+                    vec![run, higher, lower],
+                    "the accepted ids stand in the order of their acceptance"
+                );
+                assert_eq!(made.load(Ordering::SeqCst), 3, "one peer for each run");
                 let other_kind = std::panic::catch_unwind(|| {
                     InMemoryRunner::default()
                         .fail_next(FailedCall::SubmitApplied, PortErrorKind::Refused);
@@ -2014,11 +2066,58 @@ mod conformance {
                 );
             }
 
-            fn a_failed_answer_leaves_the_request_outstanding() {
+            /// Asks `asks` requests in turn and records each reply it receives in `received`, outside the
+            /// runner; request 1 carries no bytes and request n the byte n.
+            struct Recorder {
+                asks: usize,
+                received: Arc<Mutex<Vec<RunReply>>>,
+            }
+
+            impl ScriptedPeer for Recorder {
+                fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                    let mut received = self.received.lock().unwrap_or_else(PoisonError::into_inner);
+                    received.extend(reply.cloned());
+                    let next = received.len() + 1;
+                    if next > self.asks {
+                        return PeerMove::Hang;
+                    }
+                    PeerMove::Ask(recorded_request(next))
+                }
+            }
+
+            fn recorded_request(seq: usize) -> RunRequest {
+                let byte = u8::try_from(seq).expect("a short script");
+                RunRequest::ModelCall(if seq == 1 { Vec::new() } else { vec![byte] })
+            }
+
+            /// A runner whose every run plays a `Recorder` of `asks` requests, and the replies it received.
+            fn recording(asks: usize) -> (InMemoryRunner, Arc<Mutex<Vec<RunReply>>>) {
                 let runner = InMemoryRunner::default();
-                arm(&runner, SuiteScript::AskThenHang);
+                let received = Arc::new(Mutex::new(Vec::new()));
+                let shared = Arc::clone(&received);
+                runner.on_submit(Box::new(move |_| {
+                    Box::new(Recorder {
+                        asks,
+                        received: Arc::clone(&shared),
+                    })
+                }));
+                (runner, received)
+            }
+
+            fn received(replies: &Mutex<Vec<RunReply>>) -> Vec<RunReply> {
+                replies
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            }
+
+            fn a_failed_answer_leaves_the_request_outstanding() {
+                let (runner, replies) = recording(1);
                 let run = run_id(5);
-                let reply = RunReply::Correlation(run_id(6));
+                let (lost, reply) = (
+                    RunReply::Correlation(run_id(10)),
+                    RunReply::Correlation(run_id(6)),
+                );
                 assert_eq!(
                     runner.submit(run, task(1)),
                     Ok(Submitted::New),
@@ -2027,12 +2126,11 @@ mod conformance {
                 assert_eq!(runner.poll(run), Ok(first_request()), "the peer asks");
                 runner.fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
                 assert_eq!(
-                    runner
-                        .answer(run, 1, reply.clone())
-                        .map_err(|error| error.kind()),
+                    runner.answer(run, 1, lost).map_err(|error| error.kind()),
                     Err(PortErrorKind::Unavailable),
                     "the failed answer returns the armed kind"
                 );
+                assert_eq!(received(&replies), Vec::new(), "the peer received nothing");
                 assert_eq!(
                     runner.log(run),
                     vec![RunEvent::Asked(1)],
@@ -2049,9 +2147,207 @@ mod conformance {
                     "the next answer delivers"
                 );
                 assert_eq!(
+                    received(&replies),
+                    vec![reply.clone()],
+                    "the peer received the retry's reply alone"
+                );
+                assert_eq!(
                     runner.log(run),
                     vec![RunEvent::Asked(1), RunEvent::Answered(1, reply)],
                     "one hand-over and one delivery"
+                );
+            }
+
+            fn an_armed_answer_waits_for_the_outstanding_request() {
+                let (runner, replies) = recording(2);
+                let run = run_id(11);
+                let (first, second) = (
+                    RunReply::Correlation(run_id(12)),
+                    RunReply::Correlation(run_id(13)),
+                );
+                let other = RunReply::Correlation(run_id(14));
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::New),
+                    "a fresh id"
+                );
+                assert_eq!(runner.poll(run), Ok(first_request()), "the peer asks");
+                assert_eq!(runner.answer(run, 1, first.clone()), Ok(()), "answer 1");
+                let asked = RunPoll::Asked {
+                    seq: 2,
+                    request: recorded_request(2),
+                };
+                assert_eq!(
+                    runner.poll(run),
+                    Ok(asked.clone()),
+                    "the peer asks request 2"
+                );
+                runner.fail_next(FailedCall::Answer, PortErrorKind::Unavailable);
+                assert_eq!(
+                    runner.answer(run, 1, other.clone()),
+                    Ok(()),
+                    "a repeat of an answered number leaves the failure armed"
+                );
+                assert_eq!(
+                    runner
+                        .answer(run, 3, other.clone())
+                        .map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "a number no poll handed over leaves the failure armed"
+                );
+                assert_eq!(
+                    runner.answer(run, 2, other).map_err(|error| error.kind()),
+                    Err(PortErrorKind::Unavailable),
+                    "the answer to the outstanding request uses up the failure"
+                );
+                assert_eq!(runner.poll(run), Ok(asked), "request 2 stays outstanding");
+                assert_eq!(
+                    runner.answer(run, 2, second.clone()),
+                    Ok(()),
+                    "the retry delivers"
+                );
+                assert_eq!(
+                    received(&replies),
+                    vec![first.clone(), second.clone()],
+                    "the peer received one reply for each request"
+                );
+                assert_eq!(
+                    runner.log(run),
+                    vec![
+                        RunEvent::Asked(1),
+                        RunEvent::Answered(1, first),
+                        RunEvent::Asked(2),
+                        RunEvent::Answered(2, second),
+                    ],
+                    "two hand-overs and two deliveries"
+                );
+            }
+
+            fn an_exit_logs_one_end_and_runs_keep_their_order() {
+                let runner = InMemoryRunner::default();
+                arm(&runner, SuiteScript::Echo { asks: 1 });
+                let (run, lower) = (run_id(16), run_id(15));
+                let reply = RunReply::Correlation(run_id(17));
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::New),
+                    "a fresh id"
+                );
+                assert_eq!(runner.poll(run), Ok(first_request()), "the peer asks");
+                assert_eq!(runner.answer(run, 1, reply.clone()), Ok(()), "answer 1");
+                let exited = RunPoll::Ended(RunEnd::Exited);
+                assert_eq!(runner.poll(run), Ok(exited.clone()), "the peer exited");
+                let mut log = vec![
+                    RunEvent::Asked(1),
+                    RunEvent::Answered(1, reply),
+                    RunEvent::Ended(RunEnd::Exited),
+                ];
+                assert_eq!(runner.log(run), log, "one end after the last reply");
+                assert_eq!(runner.stop(run), Ok(()), "stop on an ended run is Ok");
+                log.push(RunEvent::Stopped);
+                assert_eq!(
+                    runner.log(run),
+                    log,
+                    "the stop logs Stopped and no second end"
+                );
+                assert_eq!(runner.poll(run), Ok(exited), "the first cause stays");
+                assert_eq!(
+                    runner.submit(lower, task(2)),
+                    Ok(Submitted::New),
+                    "a lower id"
+                );
+                assert_eq!(
+                    runner.runs(),
+                    vec![run, lower],
+                    "the accepted ids stand in the order of their acceptance"
+                );
+            }
+
+            /// Asks request 1 and panics on its reply.
+            struct PanicsOnReply;
+
+            impl ScriptedPeer for PanicsOnReply {
+                fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                    assert!(reply.is_none(), "the peer panics on its reply");
+                    PeerMove::Ask(RunRequest::ModelCall(Vec::new()))
+                }
+            }
+
+            /// The message of the panic that `call` raises.
+            fn panic_of(call: impl FnOnce()) -> String {
+                let payload = catch_unwind(AssertUnwindSafe(call)).expect_err("the call panics");
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .expect("a panic with a message")
+            }
+
+            fn a_panicking_factory_or_peer_leaves_its_run_idle() {
+                let stopped = RunPoll::Ended(RunEnd::Stopped);
+                let runner = InMemoryRunner::default();
+                runner.on_submit(Box::new(|_| panic!("the factory panics")));
+                let run = run_id(18);
+                let message = panic_of(|| {
+                    let _ = runner.submit(run, task(1));
+                });
+                assert_eq!(message, "the factory panics", "the factory's own panic");
+                assert_eq!(runner.runs(), vec![run], "the id stands accepted");
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::Duplicate),
+                    "no restart"
+                );
+                assert_eq!(runner.poll(run), Ok(RunPoll::Idle), "the run polls Idle");
+                assert_eq!(runner.stop(run), Ok(()), "stop ends the run");
+                assert_eq!(runner.poll(run), Ok(stopped.clone()), "the run stopped");
+                assert_eq!(
+                    runner.log(run),
+                    vec![RunEvent::Stopped, RunEvent::Ended(RunEnd::Stopped)],
+                    "one stop and one end"
+                );
+
+                let runner = InMemoryRunner::default();
+                runner.on_submit(Box::new(|_| Box::new(PanicsOnReply)));
+                let run = run_id(19);
+                let reply = RunReply::Correlation(run_id(20));
+                assert_eq!(
+                    runner.submit(run, task(1)),
+                    Ok(Submitted::New),
+                    "a fresh id"
+                );
+                assert_eq!(runner.poll(run), Ok(first_request()), "the peer asks");
+                let message = panic_of(|| {
+                    let _ = runner.answer(run, 1, reply.clone());
+                });
+                assert_eq!(
+                    message, "the peer panics on its reply",
+                    "the peer's own panic"
+                );
+                assert_eq!(runner.poll(run), Ok(RunPoll::Idle), "the run polls Idle");
+                assert_eq!(
+                    runner.answer(run, 1, reply.clone()),
+                    Ok(()),
+                    "the answer stands accepted"
+                );
+                assert_eq!(
+                    runner
+                        .answer(run, 2, reply.clone())
+                        .map_err(|error| error.kind()),
+                    Err(PortErrorKind::Refused),
+                    "no request 2 was asked"
+                );
+                assert_eq!(runner.stop(run), Ok(()), "stop ends the run");
+                assert_eq!(runner.poll(run), Ok(stopped), "the run stopped");
+                assert_eq!(
+                    runner.log(run),
+                    vec![
+                        RunEvent::Asked(1),
+                        RunEvent::Answered(1, reply),
+                        RunEvent::Stopped,
+                        RunEvent::Ended(RunEnd::Stopped),
+                    ],
+                    "one delivery, one stop and one end"
                 );
             }
         }
