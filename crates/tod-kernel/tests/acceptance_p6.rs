@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::ports::record_store::{
+    Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction,
+};
 use tod_core::records::{
     Authority, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId,
     Cost, DeliveryId, DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef,
@@ -241,6 +243,9 @@ type Answers = Vec<(&'static str, Result<String, KernelError>)>;
 type Committed = (&'static str, Vec<RecordKind>);
 
 struct Sweep<'a> {
+    rig: &'a Rig,
+    caller: &'a InMemoryRecordStore,
+    rules: std::collections::VecDeque<(&'static str, KernelError)>,
     answers: Answers,
     on_verb: &'a mut dyn FnMut(&'static str),
 }
@@ -252,7 +257,16 @@ impl Sweep<'_> {
         call: impl FnOnce() -> Result<T, KernelError>,
     ) -> Result<T, KernelError> {
         (self.on_verb)(verb);
-        let answer = call();
+        let answer = match self.rules.front() {
+            Some((rule, want)) if *rule == verb => {
+                let want = want.clone();
+                self.rules.pop_front();
+                let (observer, destination) = (self.rig.observer(), &*self.rig.destination);
+                assert_refused(observer, self.caller, destination, want.clone(), call);
+                Err(want)
+            }
+            _ => call(),
+        };
         let kept = answer.as_ref().map(|value| format!("{value:?}"));
         self.answers.push((verb, kept.map_err(Clone::clone)));
         answer
@@ -267,11 +281,19 @@ fn refusals(answers: &Answers) -> Vec<(&'static str, KernelError)> {
     refused.collect()
 }
 
-/// `on_verb` receives each verb's name before the verb runs. The sweep places its two destination faults only
-/// for a task that holds at most one fact, since the gate defers each send of a task that holds both.
-fn every_verb(rig: &Rig, task: TaskId, on_verb: &mut dyn FnMut(&'static str)) -> Answers {
+/// `on_verb` receives each verb name before the call. `rules` lists expected refusals in call order.
+fn every_verb(
+    rig: &Rig,
+    task: TaskId,
+    caller: &InMemoryRecordStore,
+    rules: Vec<(&'static str, KernelError)>,
+    on_verb: &mut dyn FnMut(&'static str),
+) -> Answers {
     let kernel = &rig.kernel;
     let mut sweep = Sweep {
+        rig,
+        caller,
+        rules: rules.into(),
         answers: Answers::new(),
         on_verb,
     };
@@ -341,6 +363,11 @@ fn every_verb(rig: &Rig, task: TaskId, on_verb: &mut dyn FnMut(&'static str)) ->
     let request = requested.expect("the sweep's model request");
     let _ = sweep.call("rebuild_prompt", || kernel.rebuild_prompt(request));
     let _ = sweep.call("cancel_task", || kernel.cancel_task(task));
+    let unrun: Vec<_> = sweep.rules.iter().collect();
+    assert!(
+        unrun.is_empty(),
+        "the sweep ran every owed refusal: {unrun:?}"
+    );
     sweep.answers
 }
 
@@ -667,7 +694,17 @@ mod acceptance {
 
             observer.advance(LEASE_TERM_MS + 1 + stream.between(0, 50));
             let mut taken = None;
-            let answers = every_verb(&rig, claimed, &mut |verb| {
+            let deferred = vec![
+                ("dispatch", PUBLISH),
+                ("dispatch", PUBLISH),
+                ("dispatch", PUBLISH),
+                ("record_receipt", KernelError::IllegalTransition),
+                ("propose_change", OVERSIGHT),
+                ("run_tool", KernelError::NotBuilt),
+                ("ask_person", KernelError::NotBuilt),
+            ];
+            let caller = store.records();
+            let answers = every_verb(&rig, claimed, caller, deferred.clone(), &mut |verb| {
                 assert_eq!(facts(&rig, claimed), (true, true), "{run}: before {verb}");
                 if verb == "register_wait" {
                     taken = Some(rig.task(claimed).0.fencing_token);
@@ -678,15 +715,6 @@ mod acceptance {
                 taken > renewed.token,
                 "{run}: the sweep's claim took the lease over"
             );
-            let deferred = vec![
-                ("dispatch", PUBLISH),
-                ("dispatch", PUBLISH),
-                ("dispatch", PUBLISH),
-                ("record_receipt", KernelError::IllegalTransition),
-                ("propose_change", OVERSIGHT),
-                ("run_tool", KernelError::NotBuilt),
-                ("ask_person", KernelError::NotBuilt),
-            ];
             assert_eq!(refusals(&answers), deferred, "{run}: {answers:?}");
             assert_eq!(facts(&rig, claimed), (true, true), "{run}: after the sweep");
             assert_eq!(rig.task(claimed).0.state, TaskState::Cancelled, "{run}");
@@ -1538,7 +1566,12 @@ mod acceptance {
             });
             let applied = hooked.records().commits();
             let mut held_before: Vec<(&'static str, (bool, bool))> = vec![];
-            let answers = every_verb(&rig, task, &mut |verb| {
+            let rules = vec![
+                ("propose_change", OVERSIGHT),
+                ("run_tool", KernelError::NotBuilt),
+                ("ask_person", KernelError::NotBuilt),
+            ];
+            let answers = every_verb(&rig, task, hooked.records(), rules, &mut |verb| {
                 *current.lock().unwrap() = verb;
                 held_before.push((verb, facts(&rig, task)));
             });
