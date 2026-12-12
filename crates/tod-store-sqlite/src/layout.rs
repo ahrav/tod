@@ -14,7 +14,11 @@ pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
 /// The form level of the records this binary reads and writes, the core's `SchemaVersion::INITIAL`.
 pub(crate) const FORM_LEVEL: i64 = SchemaVersion::INITIAL.get() as i64;
 
-pub(crate) const STEPS: &[&str] = &[STEP_1];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2];
+
+/// The least layout at which `open` takes a store that holds a record. The second step's columns of a row written
+/// before that step hold null, so a store below this layout moves while its record table is empty.
+pub(crate) const LEAST_POPULATED: i64 = 2;
 
 const STEP_1: &str = "\
 CREATE TABLE record (
@@ -30,6 +34,27 @@ CREATE INDEX record_pending_correlation ON record (pending_correlation) WHERE pe
 CREATE INDEX record_open_wait_task ON record (open_wait_task) WHERE open_wait_task IS NOT NULL;
 CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), layout INTEGER NOT NULL CHECK (layout >= 1),
   form_level INTEGER NOT NULL CHECK (form_level >= 1), clock_mark INTEGER NOT NULL CHECK (clock_mark >= 0)) STRICT;
+";
+
+/// The columns of the eight later entries. A time column holds the 8 big-endian bytes of its milliseconds, so
+/// byte order is time order, and its index orders by the time and then the key, the order of a due read.
+const STEP_2: &str = "\
+ALTER TABLE record ADD COLUMN operation_task BLOB;
+ALTER TABLE record ADD COLUMN owner_link_to BLOB;
+ALTER TABLE record ADD COLUMN result_of BLOB;
+ALTER TABLE record ADD COLUMN child_of BLOB;
+ALTER TABLE record ADD COLUMN pending_event_task BLOB;
+ALTER TABLE record ADD COLUMN wait_task BLOB;
+ALTER TABLE record ADD COLUMN claimable_from BLOB;
+ALTER TABLE record ADD COLUMN open_wait_deadline BLOB;
+CREATE INDEX record_operation_task ON record (operation_task) WHERE operation_task IS NOT NULL;
+CREATE INDEX record_owner_link_to ON record (owner_link_to) WHERE owner_link_to IS NOT NULL;
+CREATE INDEX record_result_of ON record (result_of) WHERE result_of IS NOT NULL;
+CREATE INDEX record_child_of ON record (child_of) WHERE child_of IS NOT NULL;
+CREATE INDEX record_pending_event_task ON record (pending_event_task) WHERE pending_event_task IS NOT NULL;
+CREATE INDEX record_wait_task ON record (wait_task) WHERE wait_task IS NOT NULL;
+CREATE INDEX record_claimable_from ON record (claimable_from, key) WHERE claimable_from IS NOT NULL;
+CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE open_wait_deadline IS NOT NULL;
 ";
 
 /// Each cell retains its SQLite storage class, so TEXT and BLOB values with identical bytes compare unequal.

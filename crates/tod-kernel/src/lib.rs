@@ -9,12 +9,18 @@
 //! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
 //! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
 //! takes its place.
+//!
+//! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
+
+#![forbid(unsafe_code)]
 
 use std::fmt;
 
 use tod_core::machines;
 use tod_core::port_error::PortError;
-use tod_core::ports::record_store::{CommitError, Record, RecordKind, Transaction, Versioned};
+use tod_core::ports::record_store::{
+    CommitError, IndexEntry, PageLimit, Record, RecordKind, Transaction, Versioned,
+};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Event, Key, Operation, Scope, SourceCursor, Task, Timestamp, Wait, WorkerId,
@@ -25,13 +31,13 @@ mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod queue;
 mod router;
 mod tasks;
 mod trace;
 
-/// The verb returns `KernelError::Contended` when every one of `ATTEMPTS` plans of one transaction meets
-/// `Conflict` or finds that the rows it read changed under it; a verb that commits in phases gives each phase
-/// this bound.
+/// Each transaction has its own planning budget. Within a plan, each completion lookup has a separate
+/// budget of `ATTEMPTS` walks to confirm a later-page match. Exhausting either budget returns `KernelError::Contended`.
 const ATTEMPTS: usize = 8;
 
 #[derive(Debug)]
@@ -168,6 +174,14 @@ fn unavailable(_: PortError) -> KernelError {
     KernelError::Unavailable
 }
 
+/// `advances` enforces forward progress across page boundaries.
+pub(crate) fn advances<T: Ord>(after: Option<&T>, next: &T) -> Result<(), KernelError> {
+    match after {
+        Some(after) if next <= after => Err(KernelError::Unavailable),
+        _ => Ok(()),
+    }
+}
+
 /// What one attempt of a verb decided: a result that needs no write, a transaction to commit first, or a
 /// fresh attempt because the rows it read changed under it.
 enum Plan<T> {
@@ -237,10 +251,44 @@ impl Kernel {
         Ok(true)
     }
 
-    /// `scan` preserves the record store's scan order and pairs each `T` with its store version.
-    fn scan<T: Stored>(&self) -> Result<Vec<(T, u64)>, KernelError> {
-        let rows = self.ports.record_store.scan(T::KIND).map_err(unavailable)?;
-        rows.into_iter().map(unpack).collect()
+    /// Every record that holds `entry`, in key order with its store version, read page by page through
+    /// `records_with` until a page comes back shorter than `PageLimit::MAX`. `entry` holds records of `T::KIND`.
+    /// Each page reflects the store's committed state at the time of its own read. A record that enters `entry`
+    /// at or behind the cursor falls outside later pages, and a record that leaves `entry` after its page was
+    /// read stays in the result. `records_holding` returns `Unavailable` if a key sorts at or before the
+    /// preceding key.
+    pub(crate) fn records_holding<T: Stored>(
+        &self,
+        entry: &IndexEntry,
+    ) -> Result<Vec<(T, u64)>, KernelError> {
+        self.holding_as(entry, |row| row)
+    }
+
+    pub(crate) fn holding_as<T: Stored, U>(
+        &self,
+        entry: &IndexEntry,
+        mut project: impl FnMut((T, u64)) -> U,
+    ) -> Result<Vec<U>, KernelError> {
+        debug_assert_eq!(entry.kind(), T::KIND, "an entry names records of its type");
+        let (mut rows, mut after) = (Vec::new(), None::<Key>);
+        loop {
+            let page = self
+                .ports
+                .record_store
+                .records_with(entry, after.as_ref(), PageLimit::MAX)
+                .map_err(unavailable)?;
+            let last = page.len() < PageLimit::MAX.get();
+            rows.reserve(page.len());
+            for row in page {
+                let key = row.record().key();
+                advances(after.as_ref(), &key)?;
+                after = Some(key);
+                rows.push(project(unpack(row)?));
+            }
+            if last {
+                return Ok(rows);
+            }
+        }
     }
 
     /// An id minted from this worker's clock and one entropy draw.
