@@ -1,4 +1,4 @@
-//! The test checks each decision file's name against the `<ticket>-<slug>.md` pattern and its first two lines
+//! The test checks each decision file's name against the `<ticket>-<slug>.md` pattern and its first three lines
 //! against `docs/decisions/README.md`. It requires regular files throughout `docs/decisions/` and reports a fault
 //! if `docs` lists an entry named `DECISIONS.md`. It finds `decisions` and `DECISIONS.md` among the names that
 //! `docs` lists, compared byte for byte, so a volume that folds case counts neither name under another case. Every
@@ -10,6 +10,8 @@
 //! `/proc`. On every other target `decision_files_keep_their_form` stands ignored with the reason that names those
 //! targets, and fails with that reason in a run that includes ignored tests. The tests of the rules run in memory
 //! and compile on every host.
+//!
+//! The test checks each decision file's final line end against `docs/decisions/README.md`.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead};
@@ -26,7 +28,7 @@ use std::io::{self, BufRead};
     )
 ))]
 mod tree {
-    use super::{areas, head_faults, name_in_form, reserved_names};
+    use super::{areas, head_faults, name_in_form, reserved_names, tail_faults};
     use std::fs::{self, File};
     use std::io::{self, BufReader, ErrorKind};
     use std::os::fd::AsRawFd;
@@ -35,22 +37,50 @@ mod tree {
 
     #[test]
     fn decision_files_keep_their_form() {
-        let report = walk().join("\n");
+        let report = walk(&checkout_docs()).join("\n");
         assert!(
             report.is_empty(),
             "docs/decisions out of form, by the rules of docs/decisions/README.md:\n{report}"
         );
     }
 
-    fn walk() -> Vec<String> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    /// A walk over `docs/` reports a fault for a listed `DECISIONS.md` and for a listing without `decisions`.
+    #[test]
+    fn walk_reports_the_names_docs_lists() {
+        let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("decisions-walk-{}", std::process::id()));
+        let docs = scratch.join("docs");
+        let legacy = docs.join("DECISIONS.md");
+        fs::create_dir(&scratch).unwrap();
+        fs::create_dir(&docs).unwrap();
+        File::create(&legacy).unwrap();
+        let report = walk(&docs);
+        fs::remove_file(&legacy).unwrap();
+        fs::remove_dir(&docs).unwrap();
+        fs::remove_dir(&scratch).unwrap();
+        assert_eq!(
+            report,
+            [
+                "docs/DECISIONS.md: a decision file stands outside docs/decisions/",
+                "docs/decisions: missing or no directory",
+            ]
+        );
+    }
+
+    fn checkout_docs() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
-            .unwrap();
-        let docs = root.join("docs");
-        let flags = pin_flags(&docs);
+            .unwrap()
+            .join("docs")
+    }
+
+    /// Judges the directory `docs` and its `decisions`, and reports each fault under the names `docs` and
+    /// `docs/decisions`.
+    fn walk(docs: &Path) -> Vec<String> {
+        let flags = pin_flags(docs);
         let mut faults = Vec::new();
-        let visited = in_directory(flags, &docs, |docs| {
+        let visited = in_directory(flags, docs, |docs| {
             let listed = fs::read_dir(docs).and_then(|entries| {
                 entries
                     .map(|entry| entry.map(|entry| entry.file_name()))
@@ -183,8 +213,13 @@ mod tree {
                 faults.push(format!("{shown}: the name is not <ticket>-<slug>.md"));
             }
             let head = file.and_then(|file| {
-                file.map(|file| head_faults(BufReader::new(file), &areas))
-                    .transpose()
+                file.map(|file| {
+                    let mut reader = BufReader::new(file);
+                    let mut faults = head_faults(&mut reader, &areas)?;
+                    faults.extend(tail_faults(reader)?);
+                    Ok(faults)
+                })
+                .transpose()
             });
             match head {
                 Ok(head) => faults.extend(
@@ -218,11 +253,7 @@ mod tree {
     fn acquiring_file_identity_does_not_open_data() {
         use std::io::Read;
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        let docs = root.join("docs");
+        let docs = checkout_docs();
         let flags = pin_flags(&docs);
         in_directory(flags, &docs, |docs| {
             in_directory(flags, &docs.join("decisions"), |dir| {
@@ -247,10 +278,12 @@ mod tree {
         target_arch = "riscv64"
     )
 )))]
-#[test]
-#[ignore = "the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64"]
-fn decision_files_keep_their_form() {
-    panic!("the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64");
+mod tree {
+    #[test]
+    #[ignore = "the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64"]
+    fn decision_files_keep_their_form() {
+        panic!("the tree is judged on Linux with glibc on aarch64, arm, x86_64, x86 and riscv64");
+    }
 }
 
 /// Reports whether the names hold `decisions` and whether they hold `DECISIONS.md`, each compared byte for byte.
@@ -301,6 +334,26 @@ fn head_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<&'s
     }
     if !area {
         faults.push("line 2 is not `Area: ` and a listed area");
+    }
+    Ok(faults)
+}
+
+/// Returns the faults of the text behind line 2: line 3 is present and empty, and the last line ends with one line
+/// end and holds a byte besides it. A line end is LF or CRLF.
+fn tail_faults(mut reader: impl BufRead) -> io::Result<Vec<&'static str>> {
+    let empty = |line: &[u8]| matches!(line, b"\n" | b"\r\n");
+    let (mut last, mut next) = (Vec::new(), Vec::new());
+    reader.read_until(b'\n', &mut last)?;
+    let mut faults = Vec::new();
+    if !empty(&last) {
+        faults.push("line 3 is not empty");
+    }
+    while reader.read_until(b'\n', &mut next)? > 0 {
+        std::mem::swap(&mut last, &mut next);
+        next.clear();
+    }
+    if !last.is_empty() && (!last.ends_with(b"\n") || empty(&last)) {
+        faults.push("the text does not end with one line end");
     }
     Ok(faults)
 }
@@ -399,6 +452,27 @@ fn each_rule_refuses_its_broken_case() {
             faults,
             "{}",
             head.escape_ascii()
+        );
+    }
+    let (line_3, line_end) = (
+        "line 3 is not empty",
+        "the text does not end with one line end",
+    );
+    let tails: [(&[u8], &[&str]); 7] = [
+        (b"\nText.\n", &[]),
+        (b"\r\nText.\r\n", &[]),
+        (b"X\n", &[line_3]),
+        (b"", &[line_3]),
+        (b"\nText.", &[line_end]),
+        (b"\nText.\n\n", &[line_end]),
+        (b"\n", &[line_end]),
+    ];
+    for (tail, faults) in tails {
+        assert_eq!(
+            tail_faults(tail).unwrap(),
+            faults,
+            "{}",
+            tail.escape_ascii()
         );
     }
 }
