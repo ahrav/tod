@@ -32,7 +32,8 @@ const CASE: &str = "step_commits_with_resume_state";
 pub const TEST: &str = "acceptance::p1::step_commits_with_resume_state::kills_at_three_sites";
 /// The time every fixture record carries and every id is minted at.
 const AT: u64 = 1_700_000_000_000;
-/// Each child's host clock starts here, past every fixture time, and steps by one millisecond.
+/// A child that plans step `p` starts its host clock at `WRITER_CLOCK + 10_000 * p`, past every fixture time, and
+/// the clock steps by one millisecond per call.
 const WRITER_CLOCK: u64 = AT + 1_000_000;
 /// The reading parent's host clock, below every reading of a writer.
 const READER_CLOCK: u64 = 1;
@@ -592,6 +593,8 @@ fn child(role: &str, seed: u64) -> ! {
         let before = next.load(Ordering::SeqCst);
         let reading = store.now().expect("a reading").as_millis();
         let after = next.load(Ordering::SeqCst);
+        // The start of this child's clock lies above every stored mark while `now` takes fewer than 10,000 host
+        // samples per call, so the host term is the greatest of the three. The parent's reopens check the mark.
         assert!(after > before, "step {step}: now calls the host clock");
         assert_eq!(
             reading,

@@ -241,7 +241,7 @@ impl Child {
                 last()
             ),
             Some(Err(RecvTimeoutError::Disconnected)) => panic!(
-                "the child ended before {site}; the last line heard was {:?}",
+                "the child ended, or the reader of its pipe failed, before {site}; the last line heard was {:?}",
                 last()
             ),
         }

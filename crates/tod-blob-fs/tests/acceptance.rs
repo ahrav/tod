@@ -710,8 +710,9 @@ mod acceptance {
                         .iter()
                         .map(|&compartment| {
                             let log = &engine_files(&file_of(&root, compartment))[1];
-                            match fs::metadata(log) {
-                                Ok(found) => found.len(),
+                            match fs::symlink_metadata(log) {
+                                Ok(found) if found.is_file() => found.len(),
+                                Ok(_) => panic!("the log {log:?} is no regular file"),
                                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
                                 Err(error) => panic!("measure the log {log:?}: {error}"),
                             }
