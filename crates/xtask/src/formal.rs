@@ -173,20 +173,37 @@ fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option
         return (Verdict::Unrun(cause), None);
     }
     let probe = cargo(root, &kani::PROBE).filter(|run| run.status.success());
-    let probe = probe.map(|run| String::from_utf8_lossy(&run.stdout).into_owned());
-    if let Some(cause) = probe_cause(lane.tools, pins, probe.as_deref()) {
+    let probe = probe
+        .as_ref()
+        .map(|run| text(&run.stdout, "probe's standard output"));
+    let rules_3_and_4 = |probe| probe_cause(lane.tools, pins, probe);
+    if let Some(cause) = probe.transpose().map_or_else(Some, rules_3_and_4) {
         return (Verdict::Unrun(cause), None);
     }
     let Some(run) = cargo(root, &kani::command(harness)) else {
         return (kani::verdict(covers, None, "", ""), None);
     };
-    let out = String::from_utf8_lossy(&run.stdout);
-    let err = String::from_utf8_lossy(&run.stderr);
-    let verdict = match kani::verdict(covers, run.status.code(), &out, &err) {
-        Verdict::Unrun(cause) => Verdict::Unrun(cause),
-        decided => probe_cause(lane.tools, pins, Some(&out)).map_or(decided, Verdict::Unrun),
-    };
-    (verdict, Some(run))
+    (read(lane, pins, &run), Some(run))
+}
+
+/// The verdict of one captured run: both streams decoded strictly, standard output first, then the tool's
+/// reader, and rules 3 and 4 over the run's own standard output behind a `pass` or `FAIL`.
+pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
+    let Tool::Kani { covers, .. } = lane.tool;
+    let out = text(&run.stdout, "command's standard output");
+    let err = text(&run.stderr, "command's standard error");
+    match (out, err) {
+        (Ok(out), Ok(err)) => match kani::verdict(covers, run.status.code(), out, err) {
+            Verdict::Unrun(cause) => Verdict::Unrun(cause),
+            decided => probe_cause(lane.tools, pins, Some(out)).map_or(decided, Verdict::Unrun),
+        },
+        (Err(cause), _) | (_, Err(cause)) => Verdict::Unrun(cause),
+    }
+}
+
+/// A captured stream as text, or the `UNRUN` cause that names the stream where it is no valid UTF-8.
+fn text<'a>(bytes: &'a [u8], name: &str) -> Result<&'a str, String> {
+    std::str::from_utf8(bytes).map_err(|_| format!("{name} not UTF-8"))
 }
 
 /// Runs `cargo <args>` at the root and returns its captured output, or `None` if the process fails to start.
@@ -651,6 +668,56 @@ mod tests {
         assert_eq!(unwritten, Some(std::io::ErrorKind::NotFound), "{log:?}");
         std::fs::remove_file(&stand_in).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A passing run of `kani-i3` with the probe's two lines ahead, and the unwinding warning of the pinned
+    /// Kani with the byte 255 in place of the `I` of `WARNING`.
+    fn i3_run() -> (String, Vec<u8>) {
+        let pass = format!(
+            "{PROBE} ** 7 of 7 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n\
+             Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n"
+        );
+        let mut damaged = UNWINDING.to_vec();
+        damaged[9] = 0xff;
+        (pass, damaged)
+    }
+
+    const UNWINDING: &[u8] =
+        b"**** WARNING: Use --unwinding-assertions to obtain sound verification results\n";
+
+    #[test]
+    fn a_run_stream_that_is_no_valid_utf8_reads_unrun_where_a_lossy_decode_would_pass() {
+        let (lane, unrun) = (&LANES[1], |cause: &str| Verdict::Unrun(cause.to_string()));
+        let read = |out: &[u8], err: &[u8]| {
+            let (stdout, stderr) = (out.to_vec(), err.to_vec());
+            read(
+                lane,
+                PINS,
+                &Output {
+                    status: Default::default(),
+                    stdout,
+                    stderr,
+                },
+            )
+        };
+        let (pass, damaged) = i3_run();
+        let pass = pass.as_bytes();
+        let unbroken: Vec<u8> = damaged.iter().copied().filter(|b| *b != 0xff).collect();
+        assert!(unbroken.starts_with(b"**** WARNNG: "));
+        assert_eq!(read(&[pass, &unbroken].concat(), b""), Verdict::Pass);
+        assert_eq!(read(pass, &unbroken), Verdict::Pass);
+        let warned = Verdict::Fail("unwinding checks off".to_string());
+        assert_eq!(read(&[pass, UNWINDING].concat(), b""), warned);
+        let out = [pass, &damaged].concat();
+        let lossy = String::from_utf8_lossy(&out);
+        assert_eq!(kani::verdict(7, Some(0), &lossy, ""), Verdict::Pass);
+        let (on_out, on_err) = (
+            unrun("command's standard output not UTF-8"),
+            unrun("command's standard error not UTF-8"),
+        );
+        assert_eq!(read(&out, b""), on_out);
+        assert_eq!(read(pass, &damaged), on_err);
+        assert_eq!(read(&out, &damaged), on_out);
     }
 
     #[test]

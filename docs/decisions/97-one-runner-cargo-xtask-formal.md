@@ -61,10 +61,14 @@ gives the line after its last; in the core's manifest such a line is the key `un
 tabs around it) of the table `[lints.rust]`; a line of either manifest that holds a backslash
 breaks the rule, since an escape in a quoted key (`\u`, `\U` or TOML 1.1's `\x`) spells `kani` without the
 text, and so does a line that holds `"""` or `'''`, since a multi-line string can hold a header's text; (2) a pinned tool has no pin line, `UNRUN no pin for <tool>`; (3) the
-probe cannot start, ends nonzero or prints no version line of the tool, `UNRUN <tool> absent`; (4) the version
+probe started and ended with status 0 and its standard output is no valid UTF-8, `UNRUN probe's standard
+output not UTF-8`, or the probe cannot start, ends nonzero or prints no version line of the tool,
+`UNRUN <tool> absent`; (4) the version
 line's version field, the first word behind the line's start and an optional `version `, is not the
-pinned version, `UNRUN <tool> <the line>, pinned <version>`. After it, a pure
-function of the pinned count, the exit status and the two streams: (5) a line that starts `CBMC appears to
+pinned version, `UNRUN <tool> <the line>, pinned <version>`. After it, the run's
+standard output and then its standard error are decoded strictly, and a stream that is no valid UTF-8 gives
+`UNRUN command's standard output not UTF-8` or `UNRUN command's standard error not UTF-8`, with the run
+replayed; else a pure function of the pinned count, the exit status and the two streams: (5) a line that starts `CBMC appears to
 have run out of memory`, `UNRUN` and that line up to its first full stop; (6) the command did not start, there
 is not exactly one summary line `Complete - V successfully verified harnesses, F failures, T total.` with V, F
 and T in decimal with no sign and no leading zero, V + F is
@@ -107,7 +111,10 @@ rule 1 reads a manifest only as a regular file with no link on its path below th
 resolves by the reading process's directory (`/proc/self/cwd/<file>`) showed the runner, started in a crate's
 directory, a clean file while the prover, started at the root, read another; and rules 3 and 4 read the
 lane's own run beside the probe, so a run whose version lines name other tools than the probe's gives no
-`pass` or `FAIL`. A row id that no lane lists is printed in Rust's
+`pass` or `FAIL`. One more comes from round 2's C14, toward `UNRUN` alone and with the decision panel as a
+further round of the same ruling: the runner decodes the probe's standard output and both streams of the run
+strictly, since a lossy decode turned a byte that is no valid UTF-8 inside a marker the reader looks for, such
+as the prefix of the unwinding warning, into other text, and the run passed with the marker unread. A row id that no lane lists is printed in Rust's
 debug escape (control characters as `\n`, `\r` or `\u{..}`, and `"`, `\` and `'` with a backslash), so the
 refusal stays one line.
 

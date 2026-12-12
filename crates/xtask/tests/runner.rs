@@ -515,3 +515,73 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
         assert!(stand.calls().is_empty(), "{args:?}");
     }
 }
+
+/// The stand-in that writes each stream with `%b`, so a case's text names a byte by its octal escape: `\0377`
+/// for the byte 255.
+fn escaping_stand(name: &str) -> Stand {
+    let stand = Stand::new(name);
+    let script = STAND_IN
+        .replace("printf '%s' ", "printf '%b' ")
+        .replace("printf '%s%s' ", "printf '%b%b' ");
+    assert_eq!(script.matches("printf '%b").count(), 4);
+    fs::write(stand.dir.join("cargo"), script).unwrap();
+    stand
+}
+
+/// The bytes the escaping stand-in writes for a text.
+fn written(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (i, part) in text.split("\\0377").enumerate() {
+        if i > 0 {
+            bytes.push(0xff);
+        }
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    bytes
+}
+
+/// A stream whose bytes are no valid UTF-8 reads `UNRUN` with the stream's name: the probe's ahead of rules 3
+/// and 4 with no command started and nothing replayed, the command's ahead of the reader with its run replayed.
+/// The byte stands in place of the `I` of the unwinding warning, which a lossy decode would let pass.
+#[test]
+fn a_stream_that_is_no_valid_utf8_is_unrun_and_names_the_stream() {
+    let warning =
+        "**** WARN\\0377NG: Use --unwinding-assertions to obtain sound verification results\n";
+    let probe = format!("{PROBE}{warning}");
+    let out = format!("{PASS}{warning}");
+    for (name, probe, run, cause, calls) in [
+        (
+            "probe-utf8",
+            probe.as_str(),
+            (PASS, ""),
+            "probe's standard output not UTF-8",
+            &[PROBE_CALL][..],
+        ),
+        (
+            "out-utf8",
+            PROBE,
+            (out.as_str(), ""),
+            "command's standard output not UTF-8",
+            &[PROBE_CALL, HARNESS_CALL],
+        ),
+        (
+            "err-utf8",
+            PROBE,
+            (PASS, warning),
+            "command's standard error not UTF-8",
+            &[PROBE_CALL, HARNESS_CALL],
+        ),
+    ] {
+        let stand = escaping_stand(name);
+        let output = stand.run((probe, 0), (run.0, run.1, 0));
+        let line = format!("{PREFIX}UNRUN {cause}\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), line, "{name}");
+        let replay = match calls.len() {
+            1 => Vec::new(),
+            _ => written(&format!("{PROBE}{}{}", run.0, run.1)),
+        };
+        assert_eq!(output.stderr, replay, "{name}");
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert_eq!(stand.calls(), calls, "{name}");
+    }
+}
