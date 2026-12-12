@@ -47,8 +47,7 @@ mod tree {
     /// A walk over `docs/` reports a fault for a listed `DECISIONS.md` and for a listing without `decisions`.
     #[test]
     fn walk_reports_the_names_docs_lists() {
-        let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("decisions-walk-{}", std::process::id()));
+        let scratch = scratch("decisions-walk");
         let docs = scratch.join("docs");
         let legacy = docs.join("DECISIONS.md");
         fs::create_dir(&scratch).unwrap();
@@ -67,6 +66,37 @@ mod tree {
         );
     }
 
+    #[test]
+    fn walk_reports_the_tail_faults_of_an_entry() {
+        let scratch = scratch("decisions-tail");
+        let docs = scratch.join("docs");
+        let dir = docs.join("decisions");
+        let (readme, entry) = (dir.join("README.md"), dir.join("12-a.md"));
+        fs::create_dir(&scratch).unwrap();
+        fs::create_dir(&docs).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&readme, "- Records\n").unwrap();
+        fs::write(&entry, "# T\nArea: Records\nX\n").unwrap();
+        let report = walk(&docs);
+        fs::remove_file(&entry).unwrap();
+        fs::remove_file(&readme).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir(&docs).unwrap();
+        fs::remove_dir(&scratch).unwrap();
+        assert_eq!(report, ["12-a.md: line 3 is not empty"]);
+    }
+
+    /// The process id and the time in the scratch name reduce the risk of a collision with a directory that an
+    /// earlier run left behind.
+    fn scratch(prefix: &str) -> PathBuf {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{prefix}-{}-{since}", std::process::id()))
+    }
+
     fn checkout_docs() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
@@ -75,8 +105,8 @@ mod tree {
             .join("docs")
     }
 
-    /// Judges the directory `docs` and its `decisions`, and reports each fault under the names `docs` and
-    /// `docs/decisions`.
+    /// A fault names `docs`, `docs/decisions`, `docs/DECISIONS.md` or `docs/decisions/README.md`, or an entry of
+    /// `docs/decisions` by its escaped file name, for any path the walk is given.
     fn walk(docs: &Path) -> Vec<String> {
         let flags = pin_flags(docs);
         let mut faults = Vec::new();
@@ -215,9 +245,9 @@ mod tree {
             let head = file.and_then(|file| {
                 file.map(|file| {
                     let mut reader = BufReader::new(file);
-                    let mut faults = head_faults(&mut reader, &areas)?;
-                    faults.extend(tail_faults(reader)?);
-                    Ok(faults)
+                    let mut found = head_faults(&mut reader, &areas)?;
+                    found.extend(tail_faults(reader)?);
+                    Ok(found)
                 })
                 .transpose()
             });
@@ -339,7 +369,7 @@ fn head_faults(mut reader: impl BufRead, areas: &[String]) -> io::Result<Vec<&'s
 }
 
 /// Returns the faults of the text behind line 2: line 3 is present and empty, and the last line ends with one line
-/// end and holds a byte besides it. A line end is LF or CRLF.
+/// end and holds a byte besides it. A line end is LF or CRLF. An empty tail has the line 3 fault alone.
 fn tail_faults(mut reader: impl BufRead) -> io::Result<Vec<&'static str>> {
     let empty = |line: &[u8]| matches!(line, b"\n" | b"\r\n");
     let (mut last, mut next) = (Vec::new(), Vec::new());
@@ -458,7 +488,7 @@ fn each_rule_refuses_its_broken_case() {
         "line 3 is not empty",
         "the text does not end with one line end",
     );
-    let tails: [(&[u8], &[&str]); 7] = [
+    let tails: [(&[u8], &[&str]); 9] = [
         (b"\nText.\n", &[]),
         (b"\r\nText.\r\n", &[]),
         (b"X\n", &[line_3]),
@@ -466,6 +496,8 @@ fn each_rule_refuses_its_broken_case() {
         (b"\nText.", &[line_end]),
         (b"\nText.\n\n", &[line_end]),
         (b"\n", &[line_end]),
+        (b"X", &[line_3, line_end]),
+        (b"\nText.\r", &[line_end]),
     ];
     for (tail, faults) in tails {
         assert_eq!(
