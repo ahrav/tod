@@ -2062,7 +2062,7 @@ fn validation_only_authorizes_header_and_base_reads() {
         connection
             .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
                 AuthAction::Pragma {
-                    pragma_name: "application_id" | "user_version" | "max_page_count",
+                    pragma_name: "application_id" | "user_version" | "max_page_count" | "page_count",
                     pragma_value: None,
                 }
                 | AuthAction::Select
@@ -3729,6 +3729,132 @@ fn an_append_at_the_bound_leaves_room_to_acknowledge_it() {
     assert_eq!(batch.arrivals(), [], "the delivery is released");
     drop(handle);
     case.remove();
+}
+
+/// The page count past which an advancing acknowledgement finds no room beside an empty log.
+const ACK_CUTOFF: u32 = 268_394_462;
+/// The page count past which an append finds no room beside an empty log.
+const APPEND_CUTOFF: u32 = 268_386_270;
+
+/// `grow` writes `pages` as the page count in the header of the closed spool's main file at `path` and extends
+/// the file with a hole to that many pages of 512 bytes, so the engine reads `pages` as the file's page count.
+fn grow(path: &Path, pages: u32) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open the main file");
+    file.write_all_at(&pages.to_be_bytes(), 28)
+        .expect("write the header's page count");
+    file.set_len(u64::from(pages) * 512)
+        .expect("extend the file with a hole");
+}
+
+/// `open` refuses a main file whose page count passes the acknowledgement cutoff, beside an absent and an
+/// empty log, with `Failed` at its own step, and keeps every name, length, allocated block and written byte.
+/// The page count stands in the file's header, beside a sparse length that holds that many 512-byte pages.
+#[test]
+fn open_refuses_a_file_past_the_acknowledgement_cutoff_and_keeps_its_bytes() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert_eq!(super::MAX_FRAMES - super::GROWTH, u64::from(ACK_CUTOFF));
+    let mut case = case("ack-cutoff");
+    let (dir, handle) = small_pages(&mut case);
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    drop(handle);
+    let path = dir.join(FILE_NAME);
+    let log = super::sidecar(&path, "-wal");
+    assert!(super::absent(&log), "the close removed the log");
+    let written = std::fs::read(&path).expect("read the main file");
+    grow(&path, ACK_CUTOFF + 1);
+    let state = || {
+        let blocks = std::fs::metadata(&path).expect("metadata").blocks();
+        let mut head = vec![0; written.len()];
+        std::os::unix::fs::FileExt::read_exact_at(
+            &File::open(&path).expect("open the main file"),
+            &mut head,
+            0,
+        )
+        .expect("read the written bytes");
+        (entries(&dir), blocks, head, std::fs::read(&log).ok())
+    };
+    for log_state in ["absent", "empty"] {
+        if log_state == "empty" {
+            std::fs::write(&log, []).expect("make an empty log");
+            std::fs::set_permissions(&log, PermissionsExt::from_mode(0o600)).expect("set 0600");
+        }
+        let before = state();
+        assert_eq!(
+            IntakeSpool::open(&dir).map(drop),
+            Err(OpenError::Failed {
+                step: super::DRAIN,
+                code: 0
+            }),
+            "a page count past the acknowledgement cutoff is refused beside an {log_state} log"
+        );
+        assert_eq!(
+            state(),
+            before,
+            "the refusal keeps every name, length, block and byte beside an {log_state} log"
+        );
+    }
+    std::fs::remove_file(&log).expect("remove the empty log");
+    std::fs::write(&path, &written).expect("restore the main file");
+    let handle = IntakeSpool::open(&dir).expect("the restored file opens");
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(batch.arrivals(), [arrival("a")], "the delivery stands");
+    drop(handle);
+    case.remove();
+}
+
+/// A main file whose page count stands between the append cutoff and the acknowledgement cutoff opens, answers
+/// an append with `LOG_FULL` and takes an advancing acknowledgement, which releases its delivery. The page count
+/// is made as in the test above, one page past the append cutoff and at the acknowledgement cutoff.
+#[test]
+fn a_file_between_the_two_cutoffs_opens_and_drains() {
+    assert_eq!(
+        super::MAX_FRAMES - 2 * super::GROWTH,
+        u64::from(APPEND_CUTOFF)
+    );
+    for pages in [APPEND_CUTOFF + 1, ACK_CUTOFF] {
+        let mut case = case("between-cutoffs");
+        let (dir, handle) = small_pages(&mut case);
+        let name = source("producer");
+        handle.append(&name, &arrival("a")).expect("append");
+        drop(handle);
+        grow(&dir.join(FILE_NAME), pages);
+        let handle = IntakeSpool::open(&dir).expect("a file between the cutoffs opens");
+        let count: i64 = handle
+            .lock()
+            .as_ref()
+            .expect("a live connection")
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("read the page count");
+        assert_eq!(count, i64::from(pages), "the engine reads the grown count");
+        assert_eq!(
+            handle.append(&name, &arrival("b")),
+            Err(tod_core::port_error::PortError::new(
+                PortErrorKind::Unavailable,
+                super::LOG_FULL
+            )),
+            "an append at {pages} pages finds no room"
+        );
+        assert_eq!(handle.last(&name), Ok(at(BASE + 1)), "no position issued");
+        assert_eq!(
+            handle.ack(&name, at(BASE + 1)),
+            Ok(()),
+            "an acknowledgement at {pages} pages fits"
+        );
+        assert_eq!(
+            handle.acked(&name),
+            Ok(at(BASE + 1)),
+            "the position is acknowledged"
+        );
+        let batch = handle.read(&name, Position::START, 4).expect("read");
+        assert_eq!(batch.arrivals(), [], "the delivery is released");
+        drop(handle);
+        case.remove();
+    }
 }
 
 /// A reserve above the bound answers no room before the header's read, so an absent or empty log answers it.

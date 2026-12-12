@@ -36,8 +36,9 @@ frames and the write's reserve, since one write adds at most the page count befo
 reserve. With the log empty after `spare`'s checkpoint, an append, which reserves 16,384 frames, finds room while
 the file holds at most 268,402,654 - 16,384 = 268,386,270 pages, and an advancing acknowledgement, which reserves
 8,192, while it holds at most 268,394,462: about 1.1 TB at 4,096-byte pages. The spool sets no `auto_vacuum`, so
-the page count never falls. Past the first count every append answers `LOG_FULL`, and past the second every
-advancing acknowledgement too, so the operator sees `LOG_FULL` at every write while the handle stays open. A budget
+the page count never falls. Past the first count every append answers `LOG_FULL`, and `open` refuses a file past
+the second with `Failed` at a step of its own that names the cutoff, changing no file, since no acknowledgement
+could release its deliveries; the spool's own appends stop below that count. A budget
 for the main file's size belongs to the checkpoint policy of the defect ticket over the three stores.
 
 A host's map count can end the index before the engine's counter does: each 32 KiB region is a mapping of its own,

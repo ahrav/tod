@@ -44,7 +44,9 @@ pub const EXHAUSTED: &str = "the source has exhausted its position range";
 /// position and the handle goes on; the producer keeps the arrival and appends it again under the same key. The
 /// answer lasts while a reader's snapshot or another writer holds that checkpoint back, or until the last
 /// handle's close folds the log into the file and removes it; where the page count alone leaves an append no
-/// room, it lasts for appends, and the producer appends to the replacement spool.
+/// room, it lasts for appends, and the producer appends to the replacement spool. An acknowledgement's answer
+/// ends at a checkpoint only where its cause is the log's length: `open` refuses a file whose page count passes
+/// the acknowledgement cutoff of 268,394,462 pages, so no `ack` meets that count.
 pub const LOG_FULL: &str = "the spool's log has no room for another write";
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -68,6 +70,9 @@ const HOLD_STEP: &str = "hold the close checkpoint";
 const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
 const HEADER: &str = "read the log's header";
+/// The step of the `Failed` that `open` answers for a file whose page count passes the acknowledgement cutoff,
+/// `MAX_FRAMES - GROWTH` pages: beside an empty log, an advancing acknowledgement's reserve then passes the bound.
+const DRAIN: &str = "keep the page count within the acknowledgement cutoff of 268,394,462 pages";
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
 /// `unixShmMap` rounds the requested region count up to a multiple of `max(1, system page size / 32 KiB)`, and
 /// a count past 65,535 wraps that field. With 256 KiB system pages (8 regions per group), the last region
@@ -591,7 +596,8 @@ impl IntakeSpool {
     /// `room` checks, under the write lock and before the write's first statement, that the log beside
     /// `spool.db` stays within the bound with the file's page count and `growth` frames more. An append
     /// reserves twice `GROWTH`, so that after any append the bound admits, an acknowledgement's `GROWTH` fits
-    /// beside an empty log.
+    /// beside an empty log. A page count past `MAX_FRAMES - GROWTH` leaves an acknowledgement no room beside an
+    /// empty log, and `open` refuses that file, so no `ack` reaches it.
     fn room(&self, write: &Connection, growth: u64) -> Result<(), Fault> {
         let number = |sql| {
             let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
@@ -836,6 +842,14 @@ fn check(connection: &Connection) -> Result<i64, OpenError> {
     {
         return Err(OpenError::Failed {
             step: CHECK,
+            code: 0,
+        });
+    }
+    // The count that `room` charges: past the cutoff, no acknowledgement could release a delivery.
+    let count = number("PRAGMA main.page_count").map_err(OpenError::engine(CHECK))?;
+    if !u64::try_from(count).is_ok_and(|count| count <= MAX_FRAMES - GROWTH) {
+        return Err(OpenError::Failed {
+            step: DRAIN,
             code: 0,
         });
     }
