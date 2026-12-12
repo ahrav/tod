@@ -4,10 +4,11 @@ Area: Intake spool
 This replaces the order of `create`'s steps in "The spool takes six file rules". After the switch to the
 write-ahead log `create` reads once, which makes the engine create `spool.db-wal` and `spool.db-shm`; the syncs
 of the directory and its parent then cover the log's name, and the layout commits into a log whose name is
-already durable on storage that honors a sync. The last sync of the directory after the commit stays. A sync
-that fails before the commit leaves a spool that `open` refuses as `ApplicationId { found: 0 }`. The guarantee
-covers the log that `create` makes; the engine's unchecked directory sync for a log it makes again after a
-clean close stays a rule that waits.
+already durable on storage that honors a sync, by the passed first sync of the handle on the directory that the
+second paragraph names, which `create` opened before the log was made and holds under the exclusive lock. The
+last sync of the directory after the commit stays. A sync that fails before the commit leaves a spool that `open`
+refuses as `ApplicationId { found: 0 }`. The guarantee covers the log that `create` makes; the engine's unchecked
+directory sync for a log it makes again after a clean close stays a rule that waits.
 
 At the first barrier `create` also syncs the handle on the directory that it opened before `spool.db` existed,
 after the directory's sync by path and before the parent's, and stops at `Failed` with the directory's step on its

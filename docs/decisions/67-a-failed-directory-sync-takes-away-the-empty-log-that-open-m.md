@@ -5,10 +5,11 @@ This adds to the sentence of "What the spool defends" on the directory handle's 
 sync of the directory can succeed though the entry that the failed one covered never reached storage, so a retried
 open that finds the log in place has no evidence that the log's name is durable. `adopt` therefore releases the
 close checkpoint when the sync fails and the log holds no bytes: where that close is the last connection's, it
-removes the log, and the next open makes its name again and syncs the directory under its own checked sync. Where
-another opener's connection shares the log at that close, as a joiner's retry can in the window that "A join waits
-for the exclusive lock where its log is absent or made anew" names, the log stays and that opener passes its own
-sync on it. A log that holds frames keeps its bytes and its held checkpoint, so a refused open changes neither the
+removes the log, and the next open makes its name again under the exclusive lock and syncs the directory under its
+own checked sync, on the handle it opened before that open made the log. Where another opener's connection shares
+the log at that close, as a joiner's retry can in the window that "A join waits for the exclusive lock where its
+log is absent or made anew" names, the log stays and that opener passes its own sync on it, which is no evidence
+for the log's name. A log that holds frames keeps its bytes and its held checkpoint, so a refused open changes neither the
 file nor its log, and a log that another connection shares stays, since the engine removes a log only at the last
 connection's close. The case `a_failed_sync_on_a_first_open_takes_the_log_it_made_away` failed on the parent, where
 the empty log stood after the refusal. It checks the order of the calls and the files' names and bytes; it is no

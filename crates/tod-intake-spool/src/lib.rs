@@ -301,7 +301,10 @@ impl IntakeSpool {
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
-    /// read. The directory sync after that read makes the log's name durable.
+    /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
+    /// name durable: `open` opened the directory's handle before the read and syncs it once, and the handle
+    /// reports each writeback error recorded since its open. In the window that the limit below names, a
+    /// joiner's passed sync is no evidence for the name of a log that another opener made.
     /// A join under the shared lock keeps only a log that stood before its connection opened and after its read.
     /// A failed shared-lock join releases the lock, allowing the retry to acquire the exclusive lock.
     /// `joined` identifies a log by `dev`, `ino` and `created`, so a remade log with equal values joins as the old
