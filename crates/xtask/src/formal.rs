@@ -182,7 +182,10 @@ fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option
     };
     let out = String::from_utf8_lossy(&run.stdout);
     let err = String::from_utf8_lossy(&run.stderr);
-    let verdict = kani::verdict(covers, run.status.code(), &out, &err);
+    let verdict = match kani::verdict(covers, run.status.code(), &out, &err) {
+        Verdict::Unrun(cause) => Verdict::Unrun(cause),
+        decided => probe_cause(lane.tools, pins, Some(&out)).map_or(decided, Verdict::Unrun),
+    };
     (verdict, Some(run))
 }
 

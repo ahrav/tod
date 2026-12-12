@@ -1,7 +1,8 @@
 //! The tests invoke the built `xtask` binary and intercept its `cargo` calls through `PATH`.
 //!
 //! The stand-in answers `cargo kani --version` and `cargo kani --harness <name>` with the output and status a
-//! case gives, and appends one line per call to a log: its argument count and arguments, its physical
+//! case supplies, prints `STAND_BANNER` ahead of a harness call's standard output, and appends one line per
+//! call to a log: its argument count and arguments, its physical
 //! directory, and the values of `PWD`, `CLICOLOR_FORCE`, `CARGO_PKG_NAME`, `CARGO_MANIFEST_DIR`,
 //! `RUSTUP_TOOLCHAIN`, `CARGO`, `RUST_RECURSION_COUNT` and `CARGO_HOME`.
 #![cfg(unix)]
@@ -19,7 +20,7 @@ printf '%s:%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$#\" \"$*\" \"$(pwd -P)\" \"$PWD\
 \"${RUSTUP_TOOLCHAIN-unset}\" \"${CARGO-unset}\" \"${RUST_RECURSION_COUNT-unset}\" \
 \"${CARGO_HOME-unset}\" >> \"$STAND_DIR/calls\"\n\
 case \"$2\" in --version) printf '%s' \"$STAND_PROBE\"; exit \"$STAND_PROBE_STATUS\" ;; esac\n\
-printf '%s' \"$STAND_OUT\"; printf '%s' \"$STAND_ERR\" >&2; exit \"$STAND_STATUS\"\n";
+printf '%s%s' \"$STAND_BANNER\" \"$STAND_OUT\"; printf '%s' \"$STAND_ERR\" >&2; exit \"$STAND_STATUS\"\n";
 
 const PROBE: &str = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0\n";
 const PASS: &str = " ** 7 of 7 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n\
@@ -105,6 +106,7 @@ impl Stand {
             .env("STAND_DIR", &self.dir)
             .env("STAND_PROBE", probe.0)
             .env("STAND_PROBE_STATUS", probe.1.to_string())
+            .env("STAND_BANNER", PROBE)
             .env("STAND_OUT", run.0)
             .env("STAND_ERR", run.1)
             .env("STAND_STATUS", run.2.to_string());
@@ -174,7 +176,7 @@ fn a_failed_check_replays_the_run_on_standard_error_behind_its_line() {
     let output = stand.run((PROBE, 0), (FAILED, "tool's standard error\n", 1));
     let fail = format!("{PREFIX}FAIL \"i3: settled wait refuses every move\"\n");
     assert_eq!(String::from_utf8_lossy(&output.stdout), fail);
-    let replay = format!("{FAILED}tool's standard error\n");
+    let replay = format!("{PROBE}{FAILED}tool's standard error\n");
     assert_eq!(String::from_utf8_lossy(&output.stderr), replay);
     assert_eq!(output.status.code(), Some(1));
 }
@@ -186,7 +188,7 @@ fn an_incomplete_command_is_unrun_and_replays_its_run() {
     let output = stand.run((PROBE, 0), ("Compiling tod-core\n", build, 1));
     let line = format!("{PREFIX}UNRUN no complete run, exit 1\n");
     assert_eq!(String::from_utf8_lossy(&output.stdout), line);
-    let replay = format!("Compiling tod-core\n{build}");
+    let replay = format!("{PROBE}Compiling tod-core\n{build}");
     assert_eq!(String::from_utf8_lossy(&output.stderr), replay);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(stand.calls(), [PROBE_CALL, HARNESS_CALL]);
@@ -230,6 +232,54 @@ fn a_probe_that_ends_nonzero_or_off_its_pin_is_unrun_and_starts_no_command() {
         assert!(output.stderr.is_empty(), "{name}: {output:?}");
         assert_eq!(output.status.code(), Some(2), "{name}");
         assert_eq!(stand.calls(), [PROBE_CALL], "{name}");
+    }
+}
+
+#[test]
+fn a_run_off_its_pin_behind_a_probe_on_it_is_unrun_and_replays_its_run() {
+    let kani = "Kani Rust Verifier 0.69.0 (cargo plugin)";
+    let cbmc = "CBMC 6.12.0";
+    let off_kani = format!("kani {kani}, pinned 0.68.0");
+    let off_cbmc = format!("cbmc {cbmc}, pinned 6.11.0");
+    let build = "error: could not compile `tod-core`\n";
+    for (name, banner, run, cause) in [
+        (
+            "kani-off",
+            format!("{kani}\nCBMC 6.11.0\n"),
+            (PASS, 0),
+            off_kani,
+        ),
+        (
+            "cbmc-off",
+            format!("{}\n{cbmc}\n", PROBE.lines().next().unwrap()),
+            (FAILED, 1),
+            off_cbmc,
+        ),
+        (
+            "no-banner",
+            String::new(),
+            (PASS, 0),
+            "kani absent".to_string(),
+        ),
+        (
+            "incomplete",
+            String::new(),
+            (build, 1),
+            "no complete run, exit 1".to_string(),
+        ),
+    ] {
+        let stand = Stand::new(name);
+        let output = stand
+            .command((PROBE, 0), (run.0, "", run.1))
+            .env("STAND_BANNER", &banner)
+            .output()
+            .unwrap();
+        let line = format!("{PREFIX}UNRUN {cause}\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), line, "{name}");
+        let replay = format!("{banner}{}", run.0);
+        assert_eq!(String::from_utf8_lossy(&output.stderr), replay, "{name}");
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert_eq!(stand.calls(), [PROBE_CALL, HARNESS_CALL], "{name}");
     }
 }
 

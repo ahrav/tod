@@ -76,7 +76,10 @@ text behind `Failed Checks: ` of each such line, joined by `; `; (8) T other tha
 `FAIL covers <K of M>, pinned <N>` from the first cover line, or `FAIL no cover line, pinned <N>`; (10) a check
 block holds `- Status: UNREACHABLE` with a `- Location:` line that names a function of the harness file
 (` in function proofs::`), `FAIL unreachable assertion <the block's description>`; (11) a line of either stream
-starts `**** WARNING: Use --unwinding-assertions`, `FAIL unwinding checks off`; (12) else `pass`.
+starts `**** WARNING: Use --unwinding-assertions`, `FAIL unwinding checks off`; (12) else `pass`. A verdict of
+rules 7 to 12 stands only where the run's own standard output passes rules 3 and 4 as the probe's does, since
+the pinned Kani prints the probe's two version lines at the start of every run; else that rule's `UNRUN`
+decides, and the run is replayed. The `UNRUN` of rules 5 and 6 keeps its cause.
 
 The reader's lines were read on the aarch64 worker with the pinned tools: the success line, the summary line,
 the cover line and the `Failed Checks: "<message>"` line of the red run (the mutant run of row
@@ -98,7 +101,13 @@ narrowed it to the version field, so `CBMC 6.12.0 (expected 6.11.0)` is off its 
 counts only in their canonical decimal form; and the refusal of a binary another checkout built. Rule 1 reads
 a table header after leading spaces or tabs as a table header in both manifests, as TOML does, so an indented
 header ends the core's `[lints.rust]` too (the second round of the panel's ruling
-`ask:c9-runner-stricter-rules`, which held the five clauses with every seat). A row id that no lane lists is printed in Rust's
+`ask:c9-runner-stricter-rules`, which held the five clauses with every seat). Two more come from round 1's
+C10 and C42, each toward `UNRUN` alone and with the decision panel as the fourth round of the same ruling:
+rule 1 reads a manifest only as a regular file with no link on its path below the root, since a link that
+resolves by the reading process's directory (`/proc/self/cwd/<file>`) showed the runner, started in a crate's
+directory, a clean file while the prover, started at the root, read another; and rules 3 and 4 read the
+lane's own run beside the probe, so a run whose version lines name other tools than the probe's gives no
+`pass` or `FAIL`. A row id that no lane lists is printed in Rust's
 debug escape (control characters as `\n`, `\r` or `\u{..}`, and `"`, `\` and `'` with a backslash), so the
 refusal stays one line.
 
