@@ -12,7 +12,7 @@ module list gives the pump and the probe.
 - **The plan.** The shared rules read the planned tasks and their rows from the core's `ExpectedWork`. A planned
   task's stored task is the task that its first row's event is bound to. A row is closed as the end conditions
   close it: its event is `Handled` and bound to the task, and its wait is stored for the task and not `Open`, or
-  its operation, the first of the task's at the row's destination in key order, is `Confirmed`. A row whose
+  the one operation of the task at the row's destination is `Confirmed`. A row whose
   operation is `Unknown` with no write held is passed: it counts as passed for the next row and bars the
   finish. Where a row matches several records (two events of its delivery, two operations of the task at its
   destination), the row resolves to none of them: two events give the row no event and the plan no task, and

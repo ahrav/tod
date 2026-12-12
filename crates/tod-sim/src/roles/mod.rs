@@ -103,8 +103,9 @@ pub fn task_of<'a>(snapshot: &'a Snapshot, planned: &PlannedTask) -> Option<&'a 
 }
 
 /// Each row's state for `task`, as `end_work` closes a row: the row's event is `Handled` and bound to the task,
-/// and its wait is stored for the task and not `Open`, or its operation, the first of the task's at the row's
-/// destination in key order, is `Confirmed`. A passed row reads the operation alone.
+/// and its wait is stored for the task and not `Open`, or the one operation of the task at the row's
+/// destination is `Confirmed`. Two operations of the task at that destination leave the row open. A passed row
+/// reads the operation alone.
 pub fn rows(snapshot: &Snapshot, task: &Task, planned: &PlannedTask) -> Vec<RowState> {
     let row_state = |row: &Row| {
         let handled = event_of(snapshot, row).is_some_and(|event| {
