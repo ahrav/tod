@@ -18,11 +18,18 @@ impl Kernel {
     pub fn intake(&self, source: &SourceId, max: usize) -> Result<IntakeOutcome, KernelError> {
         let mut outcome = IntakeOutcome::new(Vec::new(), 0, Position::START);
         let mut remaining = max;
+        let mut width = COMMIT_BOUND;
         loop {
-            let chunk = remaining.min(COMMIT_BOUND);
-            let taken = match self.attempt(|| self.take_chunk(source, chunk))? {
-                Ok(taken) => taken,
-                Err((failure, seen)) => {
+            let chunk = remaining.min(width);
+            let taken = match self.attempt(|| self.take_chunk(source, chunk)) {
+                // Arrivals ahead of a refused arrival commit one at a time.
+                Err(KernelError::TooLarge) if chunk > 1 => {
+                    width = 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+                Ok(Ok(taken)) => taken,
+                Ok(Err((failure, seen))) => {
                     self.attempt(|| self.store_failure(source, &failure, seen))?;
                     return Err(KernelError::SourceUnreadable);
                 }

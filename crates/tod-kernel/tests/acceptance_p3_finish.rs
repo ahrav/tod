@@ -1683,6 +1683,44 @@ mod acceptance {
             over(&fx, Some(fx.rig.correlation()));
             // The arrival the router binds carries no correlation id; its row runs on a rig and a source of its own.
             over(&Fx::new(n), None);
+            ahead_of_refused(&Fx::new(n), past);
+        }
+
+        /// Binding the second arrival would make its event body one byte larger than `MAX_BODY_LEN`. `intake`
+        /// stores the first, acknowledges the source through it and returns `KernelError::TooLarge`; the second
+        /// and third stay unstored and unacknowledged through a second call.
+        fn ahead_of_refused(fx: &Fx, past: usize) {
+            let (source, intake) = (&fx.rig.source, fx.rig.ports.intake());
+            let keys = ["ahead", "behind"].map(|label| format!("{label}-{}", fx.n));
+            let first = intake.push(source, arrival(&keys[0]));
+            intake.push(source, near_limit(fx, "refused", None, past + 1));
+            let last = intake.push(source, arrival(&keys[1]));
+            let stored = |key: &DeliveryKey| {
+                let delivery = DeliveryId::new(source.clone(), key.clone());
+                fx.observer()
+                    .event_by_delivery(&delivery)
+                    .unwrap()
+                    .is_some()
+            };
+            let delivered = intake.delivered_through(source, last);
+            let [ahead, refused, behind] = &delivered[..] else {
+                panic!("the source holds {} deliveries", delivered.len())
+            };
+            for _ in 0..2 {
+                let got = fx.kernel().intake(source, 8);
+                assert_eq!(got, Err(KernelError::TooLarge), "the refused arrival");
+                assert!(
+                    stored(ahead),
+                    "the arrival ahead of the refused one is stored"
+                );
+                assert!(!stored(refused), "the refused arrival is unstored");
+                assert!(!stored(behind), "the arrival behind it is unstored");
+                assert_eq!(
+                    intake.acked(source),
+                    first,
+                    "the source is acknowledged through the first"
+                );
+            }
         }
 
         /// A completion with no wait is refused in a `Continue` and in a `Finish` step, each beside an intent so
