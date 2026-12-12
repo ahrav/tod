@@ -26,12 +26,16 @@ kani 0.68.0 cbmc 6.11.0: UNRUN kani absent";
 
 /// The directories of a layout, parents first, each with the plain names the layout makes inside it: the
 /// launcher's copy, the link `b/verification`, the stand-in and the two files the stand-in writes when it runs.
-const TREE: [(&[&str], &[&str]); 6] = [
+/// `c` mirrors `a`'s directories, so a case sees whether a caller's `CDPATH` moves the runner's start to `c`.
+const TREE: [(&[&str], &[&str]); 9] = [
     (&[], &[]),
     (&["a"], &[]),
     (&["a", "verification"], &[]),
     (&["a", "verification", "judges"], &["formal.sh"]),
     (&["b"], &["verification"]),
+    (&["c"], &[]),
+    (&["c", "verification"], &[]),
+    (&["c", "verification", "judges"], &[]),
     (&["stand"], &["cargo", "cwd", "args"]),
 ];
 
@@ -187,7 +191,19 @@ fn a_call_through_a_directory_link_starts_the_runner_in_the_launchers_own_checko
         0,
     );
     assert_eq!(run.status.code(), Some(0));
-    assert_eq!(layout.stand_in_cwd(), Some(a));
+    assert_eq!(layout.stand_in_cwd(), Some(a.clone()));
+
+    let mut command = layout.command(
+        &[],
+        &layout.dir.join("a"),
+        "verification/judges/formal.sh",
+        &["i3-wait-settles-once"],
+        PASS,
+        0,
+    );
+    let run = command.env("CDPATH", layout.dir.join("c")).output();
+    assert_eq!(run.expect("sh starts").status.code(), Some(0));
+    assert_eq!(layout.stand_in_cwd(), Some(a), "a caller's CDPATH");
 }
 
 #[test]
@@ -310,6 +326,12 @@ fn the_launcher_answers_1_or_0_only_for_the_one_line_of_the_requested_rows_lane(
         layout.stand_in_cwd().is_some(),
         "the runner started for model-code-link"
     );
+    let model = "formal: model x [y] z: pass";
+    for row in ["model-i2", "model-i3", "model-i6"] {
+        assert_eq!(run(row, model, 0), Some(0), "{row}");
+        assert_eq!(run(row, PASS, 0), Some(2), "{row}");
+    }
+    assert_eq!(run("model-code-link", model, 0), Some(2));
 }
 
 #[test]
@@ -359,4 +381,8 @@ fn the_launcher_answers_2_for_a_second_line_and_names_kani_i6_for_its_row() {
         Some(0)
     );
     assert_eq!(run("i6-fencing", FAIL, 1), Some(2));
+    let row = ["i3-wait-settles-once"];
+    let blank = format!("{FAIL}\n");
+    let ended = layout.run(&["-e"], &layout.dir, script, &row, &blank, 1);
+    assert_eq!(ended.status.code(), Some(2), "an empty second line, sh -e");
 }

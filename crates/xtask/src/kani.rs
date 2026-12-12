@@ -196,27 +196,33 @@ mod tests {
     const FAILED_CHECK: &str = "Failed Checks: \"i3: settled wait refuses every move\"\nVERIFICATION:- FAILED\n\
         Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n";
 
-    /// Written from the tool's documents: a build error and no summary line, on standard error.
+    /// When `tod-core` fails to compile, Kani ends stdout with `BUILD_STOPPED` and writes `NO_COMPLETE_RUN` to
+    /// stderr.
+    const BUILD_STOPPED: &str =
+        "error: Failed to execute cargo (exit status: 101). Found 1 compilation errors.\n";
     const NO_COMPLETE_RUN: &str =
-        "error: could not compile `tod-core` (lib) due to 1 previous error\n";
+        "error: could not compile `tod-core` (lib) due to 1 previous error; 125 warnings emitted\n";
 
-    /// Written from the tool's documents.
-    const TWO_HARNESSES: &str = "VERIFICATION:- SUCCESSFUL\n ** 7 of 7 cover properties satisfied\n\
-        VERIFICATION:- SUCCESSFUL\n ** 7 of 7 cover properties satisfied\n\
+    const TWO_HARNESSES: &str = " ** 7 of 7 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n \
+        ** 7 of 7 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\nManual Harness Summary:\n\
         Complete - 2 successfully verified harnesses, 0 failures, 2 total.\n";
 
-    /// Written from the tool's documents.
     const OTHER_COVERS: &str = " ** 6 of 7 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n\
         Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
 
-    /// Written from the tool's documents, in the worker's form: the pinned Kani doubles an assertion's quotes.
+    /// The pinned Kani doubles an assertion's quotes.
     const UNREACHABLE: &str = "Check 1: proofs::kani_i3_wait_settles_once.assertion.1\n\t - Status: UNREACHABLE\n\
         \t - Description: \"\"stored\"\"\n\
         \t - Location: crates/tod-core/src/proofs.rs:24:9 in function proofs::kani_i3_wait_settles_once\n\n";
 
-    /// Written from the tool's documents.
     const UNWINDING: &str =
         "**** WARNING: Use --unwinding-assertions to obtain sound verification results\n";
+
+    const SOLVER_KILLED: &str = "CBMC failed\nVERIFICATION:- FAILED\n\
+        CBMC appears to have run out of memory. You may want to rerun your proof in an environment with \
+        additional memory or use stubbing to reduce the size of the code the verifier reasons about.\n\n\
+        Manual Harness Summary:\nVerification failed for - proofs::kani_i2_operation_identity\n\
+        Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n";
 
     fn fail(detail: &str) -> Verdict {
         Verdict::Fail(detail.to_string())
@@ -235,7 +241,7 @@ mod tests {
             ),
             (
                 "no complete run",
-                String::new(),
+                BUILD_STOPPED.to_string(),
                 NO_COMPLETE_RUN,
                 1,
                 "UNRUN no complete run, exit 1",
@@ -367,6 +373,27 @@ mod tests {
         let expected = Verdict::Unrun("CBMC appears to have run out of memory".to_string());
         assert_eq!(verdict(7, Some(1), out, ""), expected);
         assert_eq!(verdict(7, Some(0), &format!("{out}{PASS}"), ""), expected);
+        assert_eq!(verdict(8, Some(1), SOLVER_KILLED, ""), expected);
+    }
+
+    #[test]
+    fn a_harness_that_expects_a_panic_and_a_cover_line_with_a_parenthesis_give_no_pass() {
+        let broken = " ** 7 of 7 cover properties satisfied\n\
+            Failed Checks: \"i3: settled wait refuses every move\"\n\
+            VERIFICATION:- SUCCESSFUL (encountered one or more panics as expected)\n\
+            Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
+        let unrun = |n: i32| Verdict::Unrun(format!("no complete run, exit {n}"));
+        assert_eq!(verdict(7, Some(0), broken, ""), unrun(0));
+        let no_panic = " ** 7 of 7 cover properties satisfied\n\
+            VERIFICATION:- FAILED (encountered no panics, but at least one was expected)\n\
+            Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n";
+        assert_eq!(verdict(7, Some(1), no_panic, ""), unrun(1));
+        let vacuous = " ** 0 of 6 cover properties satisfied (6 unreachable)\nVERIFICATION:- SUCCESSFUL\n\
+            Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
+        assert_eq!(
+            verdict(6, Some(0), vacuous, ""),
+            fail("covers 0 of 6, pinned 6")
+        );
     }
 
     #[test]
@@ -499,6 +526,25 @@ mod tests {
             unreadable(CORE_MANIFEST),
             "a linked core manifest"
         );
+        fs::remove_file(dir.join(CORE_MANIFEST)).unwrap();
+        let dependency = CORE.replace("[dependencies]\n", "[dependencies]\nkani = \"0.68\"\n");
+        fs::write(dir.join(CORE_MANIFEST), &dependency).unwrap();
+        let core_line = table_cause(ROOT, &dependency);
+        let core_start = "kani table: crates/tod-core/Cargo.toml line ";
+        assert!(core_line.as_deref().unwrap().starts_with(core_start));
+        assert_eq!(table(&dir), core_line, "the core manifest's own text");
+        fs::remove_file(dir.join(ROOT_MANIFEST)).unwrap();
+        let pipe = dir.join(ROOT_MANIFEST);
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success(), "mkfifo");
+        // Opening the FIFO for reading unblocks the writer's open.
+        let writer = std::thread::spawn({
+            let pipe = pipe.clone();
+            move || fs::write(pipe, ROOT)
+        });
+        assert_eq!(table(&dir), unreadable(ROOT_MANIFEST), "a named pipe");
+        drop(fs::File::open(&pipe).unwrap());
+        let _ = writer.join().unwrap();
         for file in [
             ROOT_MANIFEST,
             CORE_MANIFEST,

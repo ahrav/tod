@@ -394,6 +394,8 @@ mod tests {
             &["formal", "extra"],
             &["lint"],
             &["formal", "--row", "i3-wait-settles-once", "--record"],
+            &["formal", "--rows", "i3-wait-settles-once"],
+            &["lint", "--row", "i3-wait-settles-once"],
         ] {
             assert_eq!(
                 select(&words(args)).map(|l| l.len()),
@@ -461,6 +463,77 @@ mod tests {
         }
     }
 
+    /// Each lane records its harness's unwind setting and assumption count in `lane.bounds` and its cover
+    /// count in `Tool::Kani::covers`. The test accepts the proof attribute and attributes starting with
+    /// `#[kani::unwind(`. Each row's assertion message and contiguous statement block must each occur exactly
+    /// once in the harness body.
+    #[test]
+    fn each_lanes_harness_holds_its_rows_assertions_and_the_bounds_its_line_names() {
+        let proofs = include_str!("../../tod-core/src/proofs.rs");
+        let ledger = include_str!("../../../verification/ledger.json");
+        for lane in LANES {
+            let Tool::Kani { harness, covers } = lane.tool;
+            let start = format!("\nfn {harness}() {{\n");
+            assert_eq!(proofs.matches(&start).count(), 1, "{harness}");
+            let (before, body) = proofs.split_once(&start).unwrap();
+            let body = body.split_once("\n}\n").unwrap().0;
+            let attributes = before.rsplit_once("\n}\n").map_or(before, |(_, own)| own);
+            assert_eq!(
+                body.matches("kani::cover!(").count(),
+                covers as usize,
+                "{harness}"
+            );
+            let unwind = attributes
+                .lines()
+                .find_map(|line| line.strip_prefix("#[kani::unwind(")?.strip_suffix(")]"));
+            let loops = unwind.map_or("no loop".to_string(), |n| format!("unwind {n}"));
+            let assumptions = match body.matches("kani::assume(").count() {
+                0 => "no assumption".to_string(),
+                n => format!("{n} assumptions"),
+            };
+            let stated = format!(", {loops}, {assumptions}");
+            assert_eq!(lane.bounds.matches(&stated).count(), 1, "{harness}");
+            assert_eq!(lane.bounds.matches("unwind ").count(), unwind.iter().len());
+            assert_eq!(lane.bounds.matches("assumption").count(), 1, "{harness}");
+            let proof = concat!("#[kani", "::proof]");
+            let attribute = |line: &&str| line.starts_with("#[");
+            let known = |line: &&str| *line == proof || line.starts_with("#[kani::unwind(");
+            assert!(
+                attributes
+                    .lines()
+                    .filter(attribute)
+                    .all(|line| known(&line))
+            );
+            let held: Vec<&str> = body.lines().map(str::trim).collect();
+            for id in lane.rows {
+                let row = ledger
+                    .split_once(&format!("\n   \"id\": \"{id}\""))
+                    .unwrap()
+                    .1;
+                let mutant = row.split_once("\"mutant\"").unwrap().1;
+                let expect = mutant.split_once("\"expect\": \"").unwrap().1;
+                let message = format!("\"{}\"\n", expect.split('"').next().unwrap());
+                assert_eq!(body.matches(&message).count(), 1, "{id} in {harness}");
+                let statement = row.split_once("\"statement\": {").unwrap().1;
+                let mut json = statement.split_once("\"text\": \"").unwrap().1.chars();
+                let mut block = String::new();
+                loop {
+                    match json.next().expect("the statement's text ends with a quote") {
+                        '"' => break,
+                        '\\' => block.push(match json.next().unwrap() {
+                            'n' => '\n',
+                            escaped => escaped,
+                        }),
+                        plain => block.push(plain),
+                    }
+                }
+                let fixed: Vec<&str> = block.lines().map(str::trim).collect();
+                let places = held.windows(fixed.len()).filter(|lines| *lines == fixed);
+                assert_eq!(places.count(), 1, "the fixed block of {id} in {harness}");
+            }
+        }
+    }
+
     #[test]
     fn the_launcher_names_each_lane_for_its_rows() {
         let launcher = include_str!("../../../verification/judges/formal.sh");
@@ -484,6 +557,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn no_file_of_the_runner_or_under_verification_holds_the_proof_attributes_text() {
+        fn files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, found);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate_dir.parent().and_then(Path::parent).unwrap();
+        let (mut found, mut sources) = (Vec::new(), 0);
+        for dir in [crate_dir, &root.join("verification"), &root.join(".cargo")] {
+            files(dir, &mut found);
+        }
+        for path in &found {
+            let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+            let shown = path.display();
+            for attribute in [
+                concat!("#[kani", "::proof"),
+                concat!("#[cfg_attr", "(kani,"),
+            ] {
+                assert!(!text.contains(attribute), "{shown}");
+            }
+            if path.starts_with(crate_dir) && path.extension().is_some_and(|e| e == "rs") {
+                assert!(!text.contains(concat!("cfg(", "kani)")), "{shown}");
+                sources += 1;
+            }
+        }
+        assert!(sources >= 6 && found.contains(&root.join("verification/ledger.json")));
     }
 
     #[test]
