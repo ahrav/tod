@@ -10,7 +10,7 @@ pub const LAST_DECISIONS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
-    /// `docs/DECISIONS.md` assigns each unit the `kind` range it may emit.
+    /// `docs/decisions/` assigns each unit the `kind` range it may emit.
     pub kind: u16,
     /// The slot's number, or `Decision::NO_SLOT` for a decision of the whole run.
     pub slot: u16,

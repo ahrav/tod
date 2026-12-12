@@ -699,6 +699,10 @@ pub(crate) mod scripted {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/on_drop.rs"]
+mod on_drop;
+
+#[cfg(test)]
 mod tests {
     use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -719,6 +723,7 @@ mod tests {
     };
     use tod_core::verbs::{HealthState, IntakeHealth, Lease};
 
+    use super::on_drop::OnDrop;
     use super::scripted::{Scripted, Seen};
     use super::{
         Call, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Gate, Grant, ILLEGAL_GRANT, Keys, Method, Outcome,
@@ -1507,24 +1512,6 @@ mod tests {
             Some(PortErrorKind::Unavailable),
             "the first grant stands"
         );
-    }
-
-    /// A capture whose `Drop` runs the closure it holds, so a case sees what the scripted engine allows at the
-    /// point where it drops a script that a test supplied.
-    struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
-
-    impl OnDrop {
-        fn new(run: impl FnOnce() + Send + 'static) -> Self {
-            Self(Some(Box::new(run)))
-        }
-    }
-
-    impl Drop for OnDrop {
-        fn drop(&mut self) {
-            if let Some(run) = self.0.take() {
-                run();
-            }
-        }
     }
 
     #[test]

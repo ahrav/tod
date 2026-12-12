@@ -9,6 +9,10 @@
 //! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
 //! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
 //! takes its place.
+//!
+//! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
+
+#![forbid(unsafe_code)]
 
 use std::fmt;
 
@@ -27,6 +31,7 @@ mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod queue;
 mod router;
 mod tasks;
 mod trace;
@@ -256,14 +261,22 @@ impl Kernel {
         &self,
         entry: &IndexEntry,
     ) -> Result<Vec<(T, u64)>, KernelError> {
+        self.holding_as(entry, |row| row)
+    }
+
+    pub(crate) fn holding_as<T: Stored, U>(
+        &self,
+        entry: &IndexEntry,
+        mut project: impl FnMut((T, u64)) -> U,
+    ) -> Result<Vec<U>, KernelError> {
         debug_assert_eq!(entry.kind(), T::KIND, "an entry names records of its type");
-        self.select_indexed(entry, |row| unpack(row).map(Some))
+        self.select_indexed(entry, |row| unpack(row).map(|row| Some(project(row))))
     }
 
     fn select_indexed<T>(
         &self,
         entry: &IndexEntry,
-        select: impl Fn(Versioned) -> Result<Option<T>, KernelError>,
+        mut select: impl FnMut(Versioned) -> Result<Option<T>, KernelError>,
     ) -> Result<Vec<T>, KernelError> {
         let (mut rows, mut after) = (Vec::new(), None::<Key>);
         loop {
@@ -273,6 +286,7 @@ impl Kernel {
                 .records_with(entry, after.as_ref(), PageLimit::MAX)
                 .map_err(unavailable)?;
             let last = page.len() < PageLimit::MAX.get();
+            rows.reserve(page.len());
             for row in page {
                 let key = row.record().key();
                 advances(after.as_ref(), &key)?;
