@@ -1981,6 +1981,12 @@ mod acceptance {
                 Ok(WaitState::Completed),
                 "{run}: the home completion"
             );
+            let stored = rig.wait(registered);
+            assert_eq!(
+                (stored.state, stored.task, stored.compartment),
+                (WaitState::Completed, lease.task, home_compartment),
+                "{run}: the registration stores the completed wait"
+            );
             let handled = rig.event(completion);
             assert_eq!(
                 (handled.status, handled.task),
@@ -2016,6 +2022,11 @@ mod acceptance {
                 (left.status, left.task),
                 (EventStatus::Pending, Some(lease.task)),
                 "{run}"
+            );
+            let health = rig.kernel.intake_health(&mirror).unwrap();
+            assert_eq!(
+                health.pending, 3,
+                "{run}: intake health counts the three foreign events"
             );
             let lodger = put_task(&rig, rig.scope, foreign);
             let lodger = rig.kernel.claim(lodger).unwrap();
@@ -2063,7 +2074,7 @@ mod acceptance {
             let health = rig.kernel.intake_health(&mirror).unwrap();
             assert_eq!(
                 health.pending, 3,
-                "{run}: intake health counts the three foreign events"
+                "{run}: the lodger's handled events leave the count at three"
             );
             let late = take(&mirror, behind_id, None);
             assert_eq!(
