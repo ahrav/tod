@@ -95,13 +95,14 @@ fn check(view: &InMemoryPorts, scope: ScopeId, expected: &Expected) {
             .filter(|write| write.operation_id() == operation.id);
         let held: Vec<&Receipt> = held.map(|write| write.receipt()).collect();
         let confirmed = operation.state == OperationState::Confirmed;
-        let rule = "a receipt exactly when Confirmed, the held write's (L-5)";
+        let rule = "a receipt exactly when Confirmed (L-5)";
         assert_eq!(
             operation.receipt.is_some(),
             confirmed,
             "{rule}: {operation:?}"
         );
         if let Some(receipt) = operation.receipt.as_ref() {
+            let rule = "the receipt is the one held write's (L-5)";
             assert_eq!(held, [receipt], "{rule}: {operation:?}");
         }
     }
@@ -1430,6 +1431,26 @@ mod oracle_controls {
     #[should_panic(expected = "a receipt exactly when Confirmed")]
     fn the_check_refuses_a_receipt_on_an_open_row() {
         let (world, id) = requested("the_check_refuses_a_receipt_on_an_open_row");
+        let mut planted = world.rig.operation(id);
+        planted.receipt = Some(Receipt::new("planted").unwrap());
+        world.rig.put(Record::Operation(planted));
+        judge(&world);
+    }
+
+    #[test]
+    #[should_panic(expected = "the receipt is the one held write's (L-5)")]
+    fn the_check_refuses_a_confirmed_row_with_another_receipt() {
+        let world = World::new("the_check_refuses_a_confirmed_row_with_another_receipt");
+        let worker = world.handle("worker");
+        let task = world.task(Serves::Goal);
+        let lease = claimed(&worker.kernel, task);
+        let (id, _) = world.fresh(&worker, &lease, "sent");
+        assert_eq!(worker.kernel.dispatch(&lease, id), CONFIRMED);
+        assert_eq!(
+            world.held_ids(),
+            [id],
+            "the destination holds the row's write"
+        );
         let mut planted = world.rig.operation(id);
         planted.receipt = Some(Receipt::new("planted").unwrap());
         world.rig.put(Record::Operation(planted));
