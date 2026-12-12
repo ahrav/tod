@@ -1236,8 +1236,11 @@ mod reconcile_task_pages {
         }
 
         let first = ids[0];
-        world.rig.ports.destination().lose_next_response();
-        assert_eq!(successor.kernel.dispatch(&taken, first), UNKNOWN);
+        let second = ids[page + 1];
+        for id in [first, second] {
+            world.rig.ports.destination().lose_next_response();
+            assert_eq!(successor.kernel.dispatch(&taken, id), UNKNOWN);
+        }
         let faults = successor.store.clone();
         successor
             .store
@@ -1250,8 +1253,14 @@ mod reconcile_task_pages {
             1,
             "the second index page failed"
         );
+        let sent = successor.destination.calls().len();
         assert_eq!(world.walk(&successor, task), Ok(()));
-        world.assert_confirmed(first);
+        let rule = "the walk again looks up the open rows of the first two pages, in id order";
+        let calls = successor.destination.calls();
+        assert_eq!(calls[sent..], lookups(&[first, second]), "{rule}");
+        for id in [first, second] {
+            world.assert_confirmed(id);
+        }
         world.checked();
     }
 
