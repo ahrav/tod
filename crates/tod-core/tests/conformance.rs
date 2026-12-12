@@ -252,6 +252,17 @@ mod conformance {
                 );
             }
 
+            // `alone` isolates the sends and writes that the checks below expect from `conformance`.
+            let alone = InMemoryDestination::new();
+            for (to, run) in [(&tracker, 1), (&mail, 2)] {
+                let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                    let writes = alone.writes(to);
+                    let held = writes.iter().filter(|write| write.operation_id() == id);
+                    held.map(|write| write.payload().to_vec()).collect()
+                };
+                conformance(&alone, to, payloads, &observe, run);
+            }
+
             let at = Timestamp::from_millis(9);
             let scope = ScopeId::mint(at, 9).expect("a time inside the id range");
             let compartment = CompartmentId::of(scope);
@@ -283,7 +294,7 @@ mod conformance {
             };
 
             for (to, [early, late]) in [(&tracker, [1, 2]), (&mail, [3, 4])] {
-                let sends = destination.sends(to);
+                let sends = alone.sends(to);
                 let first = *sends.first().expect("the suite sends to each destination");
                 let second = *sends.last().expect("the suite sends to each destination");
                 assert_eq!(
@@ -293,7 +304,7 @@ mod conformance {
                 );
                 assert_ne!(first, second, "the suite sends two operation ids to {to:?}");
                 assert_eq!(
-                    held(&destination, to),
+                    held(&alone, to),
                     [
                         (first, payloads[0].to_vec(), receipt(early)),
                         (second, payloads[0].to_vec(), receipt(late)),
