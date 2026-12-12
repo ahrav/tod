@@ -349,7 +349,7 @@ mod tests {
     use tod_core::ports::destination::Destination;
     use tod_core::ports::intake::Intake;
     use tod_core::ports::record_store::{
-        Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+        Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
     };
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
@@ -559,6 +559,27 @@ mod tests {
         let mut twice = fixture();
         twice.sources[1] = twice.sources[0].clone();
         let _ = World::new(5, START, twice);
+    }
+
+    #[test]
+    #[should_panic(expected = "a slot clock at its offset is a valid timestamp")]
+    fn a_move_that_takes_a_slot_clock_past_the_timestamp_range_panics() {
+        let world = World::new(5, START, fixture());
+        let engine = Arc::new(Scripted::default());
+        let _ = world.fill(A, 10, engine);
+        world.move_store(Timestamp::from_millis(u64::MAX - 5));
+    }
+
+    #[test]
+    fn a_fixture_past_the_transaction_bound_is_written_whole() {
+        let mut large = fixture();
+        large.subjects = TRANSACTION_BOUND;
+        let world = World::new(5, START, large);
+        let snapshot = world.snapshot();
+        assert_eq!(count(&snapshot, RecordKind::Subject), TRANSACTION_BOUND);
+        assert_eq!(snapshot.records().len(), TRANSACTION_BOUND + 5);
+        let last = Key::Subject(world.subject(TRANSACTION_BOUND - 1));
+        assert!(snapshot.records().contains_key(&last));
     }
 
     #[test]

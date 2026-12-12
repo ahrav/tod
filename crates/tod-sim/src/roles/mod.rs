@@ -311,7 +311,7 @@ mod tests {
 
     use super::{Class, Did, RowState, attempt, claim, classify, fenced, finish, rows, step_verb};
     use crate::ports::scripted::Seen;
-    use crate::ports::{Grant, SlotId, Verb};
+    use crate::ports::{Grant, Method, SlotId, Verb};
     use crate::report::FailureId;
     use crate::seed::below;
     use crate::slot::{Attempt, Phase, SlotContext};
@@ -1299,6 +1299,61 @@ mod tests {
         assert_eq!(state(&rig), Some(TaskState::Running));
         assert_eq!(finish(&mut second, &work), Ok(Did::Acted));
         assert_eq!(state(&rig), Some(TaskState::Done));
+    }
+
+    /// A twin rig gives the ordinal of the finish's commit among the slot's port calls. In the judged rig that
+    /// commit applies and answers `Unavailable`, the duplicate form of a commit.
+    #[test]
+    fn a_finish_that_applied_and_answered_unavailable_is_set_aside_at_the_next_step() {
+        let ready = || {
+            let rig = rig();
+            let mut slot = rig.slot(A, 0);
+            let (work, task) = planned(&rig, &mut slot);
+            claim(&mut slot, &work).expect("a claim");
+            assert_eq!(
+                step_and_dispatch(&rig, &mut slot, task),
+                OperationState::Confirmed
+            );
+            (rig, slot, work, task)
+        };
+        let commit = {
+            let (twin, mut slot, work, _) = ready();
+            let first = before_calls(&twin, A);
+            assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
+            let seen = twin.engine.seen();
+            let calls = seen.iter().filter_map(|entry| match entry {
+                Seen::Before(A, call) => Some(call.method),
+                _ => None,
+            });
+            let mut finish_calls = calls.skip(usize::try_from(first).expect("a small count"));
+            let at = finish_calls.position(|method| method == Method::Commit);
+            first + u32::try_from(at.expect("the finish commits")).expect("a small count")
+        };
+        let (rig, mut slot, work, task) = ready();
+        rig.engine.grant(A, commit, Grant::ApplyAndFail);
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Acted), "Unavailable");
+        assert!(rig.engine.unused().is_empty(), "the commit met its grant");
+        assert!(
+            slot.lease().is_some(),
+            "an Unavailable answer keeps the lease value"
+        );
+        let state = rig
+            .shared
+            .world
+            .snapshot()
+            .task(task)
+            .map(|held| held.state);
+        assert_eq!(state, Some(TaskState::Done), "the finish applied");
+        assert_eq!(
+            finish(&mut slot, &work),
+            Ok(Did::Acted),
+            "the next step reads the task Done and sets the value aside"
+        );
+        assert!(slot.lease().is_none());
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Idle));
+        let finishes =
+            |verb: &Verb| matches!(verb, Verb::CommitStep { handled, .. } if handled.is_empty());
+        assert_eq!(starts(&rig, A, finishes), 1, "the task is finished once");
     }
 
     /// The holder's finish runs as a nested step ahead of the claim's first port call.
