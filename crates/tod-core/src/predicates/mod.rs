@@ -4,7 +4,7 @@
 //! A state function takes one snapshot, a step function two consecutive snapshots, and an end condition the
 //! final snapshot with the expected work. Each returns a [`Tally`]: its violations, each with exactly one clause
 //! id, and a count of the instances whose premise held, keyed by the function's name. An end condition also
-//! counts the accepted states that the contract leaves open. `docs/DECISIONS.md` states each function's clause
+//! counts the accepted states that the contract leaves open. `docs/decisions/` states each function's clause
 //! under "The oracle's predicates and end conditions" and "The end conditions, and how a row and a task are
 //! found".
 
