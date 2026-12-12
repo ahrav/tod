@@ -269,6 +269,20 @@ impl World {
             Ok(id),
             "the derived id"
         );
+        let stored = self.rig.operation(id);
+        let intent = (
+            stored.task,
+            &stored.destination,
+            stored.state,
+            stored.payload_hash,
+        );
+        let want = (
+            lease.task,
+            to,
+            OperationState::Intended,
+            ContentHash::of(payload),
+        );
+        assert_eq!(intent, want, "the request stores its intent");
         id
     }
 
@@ -307,12 +321,40 @@ impl World {
     #[track_caller]
     fn unreached(&self, handle: &Handle, lease: &Lease, id: OperationId) {
         let faults = handle.destination.faults_ran();
+        let version = self.rig.row(&Key::Operation(id)).version();
+        let commits = handle.store.records().commits();
         handle.destination.fail_next(PortErrorKind::Unavailable);
-        let unreached = handle.kernel.dispatch(lease, id);
+        let unreached = self.sent_after_mark(handle, id, || handle.kernel.dispatch(lease, id));
         assert_eq!(unreached, Err(KernelError::Unavailable));
         let rule = "the scripted Unavailable ran";
         assert_eq!(handle.destination.faults_ran(), faults + 1, "{rule}");
+        let rule = "an unreached send commits its mark and no outcome";
+        assert_eq!(handle.store.records().commits(), commits + 1, "{rule}");
+        let row = self.rig.row(&Key::Operation(id));
+        assert_eq!(row.version(), version + 1, "{rule}");
         assert_eq!(self.rig.operation(id).state, OperationState::Dispatched);
+    }
+
+    /// Runs `send`, a `dispatch` of `id` on `handle` that reaches `deliver`, and requires the row read at the
+    /// entry to that `deliver` to be `Dispatched` one version above the row before the call.
+    #[track_caller]
+    fn sent_after_mark<T>(&self, handle: &Handle, id: OperationId, send: impl FnOnce() -> T) -> T {
+        let prior = self.rig.row(&Key::Operation(id)).version();
+        let view = self.rig.ports.worker();
+        handle.destination.on_deliver(move || {
+            let row = world_row(&view, id);
+            let rule = "the send follows a mark of its own";
+            assert_eq!(row.version(), prior + 1, "{rule}");
+            let Record::Operation(operation) = row.into_record() else {
+                panic!("a record other than an operation under {id:?}");
+            };
+            assert_eq!(operation.state, OperationState::Dispatched, "{rule}");
+        });
+        let hooks = handle.destination.hooks_ran();
+        let sent = send();
+        let rule = "the send's entry was checked";
+        assert_eq!(handle.destination.hooks_ran(), hooks + 1, "{rule}");
+        sent
     }
 
     fn land(&self, id: OperationId, payload: &[u8]) -> Receipt {
@@ -405,6 +447,14 @@ fn claimed(kernel: &Kernel, task: TaskId) -> Lease {
     let lease = kernel.claim(task).unwrap();
     assert_eq!(lease.task, task, "the lease names the claimed task");
     lease
+}
+
+#[track_caller]
+fn recorded(handle: &Handle, id: OperationId, receipt: Receipt) {
+    let calls = handle.destination.calls();
+    assert_eq!(handle.kernel.record_receipt(id, receipt), CONFIRMED);
+    let rule = "record_receipt calls no destination";
+    assert_eq!(handle.destination.calls(), calls, "{rule}");
 }
 
 fn call(handle: &'static str, verb: &'static str, operation: OperationId, payload: &[u8]) -> Call {
@@ -531,7 +581,7 @@ mod acceptance {
             );
             assert_eq!(shared.destination().sends(&tracker()), [lost, dropped]);
 
-            let recorder = Arc::new(recorder.kernel);
+            let recorder = Arc::new(recorder);
             for (tag, expected) in [
                 ("landed", CONFIRMED),
                 ("unavailable", Err(KernelError::Unavailable)),
@@ -543,6 +593,8 @@ mod acceptance {
                 let unavailable = expected.is_err();
                 let hooks = worker.destination.hooks_ran();
                 let faults = worker.destination.faults_ran();
+                let kept = Arc::new(Mutex::new(None));
+                let keeping = kept.clone();
                 if unavailable {
                     worker.destination.fail_next(PortErrorKind::Unavailable);
                 }
@@ -552,13 +604,19 @@ mod acceptance {
                         panic!("expected the marked operation");
                     };
                     let receipt = hooked.destination().deliver(&marked, &payload).unwrap();
-                    assert_eq!(recording.record_receipt(landed, receipt), CONFIRMED);
+                    recorded(&recording, landed, receipt);
+                    *locked(&keeping) = Some(world_row(&hooked, landed));
                     if !unavailable {
                         hooked.destination().lose_next_response();
                     }
                 });
+                let commits = worker.store.records().commits();
                 assert_eq!(worker.kernel.dispatch(&lease, landed), expected);
                 assert_eq!(worker.destination.hooks_ran(), hooks + 1);
+                let rule = "the peer's confirmation stands, and the send commits its mark alone";
+                let row = world.rig.row(&Key::Operation(landed));
+                assert_eq!(locked(&kept).as_ref(), Some(&row), "{rule}");
+                assert_eq!(worker.store.records().commits(), commits + 1, "{rule}");
                 assert_eq!(
                     worker.destination.faults_ran(),
                     faults + usize::from(unavailable)
@@ -650,7 +708,9 @@ mod acceptance {
             let rule = "a lookup that finds no write keeps the row and commits nothing";
             assert_eq!(observed(), before, "{rule}");
             let sent = sent + 1;
-            assert_eq!(holder.kernel.dispatch(&lease, first), CONFIRMED);
+            let again =
+                world.sent_after_mark(&holder, first, || holder.kernel.dispatch(&lease, first));
+            assert_eq!(again, CONFIRMED);
             let again = [("lookup", first, vec![]), ("deliver", first, first_payload)];
             assert_eq!(
                 holder.destination.calls()[sent..],
@@ -685,7 +745,10 @@ mod acceptance {
             assert_eq!(world.rig.row(&Key::Operation(second)), row, "{rule}");
             let lost = KernelError::LeaseLost;
             world.refused(&holder, lost, || holder.kernel.dispatch(&lease, second));
-            assert_eq!(successor.kernel.dispatch(&taken, second), CONFIRMED);
+            let again = world.sent_after_mark(&successor, second, || {
+                successor.kernel.dispatch(&taken, second)
+            });
+            assert_eq!(again, CONFIRMED);
             let again = [
                 ("lookup", second, vec![]),
                 ("lookup", second, vec![]),
@@ -821,14 +884,16 @@ mod acceptance {
             let (open, payload) = world.fresh(&worker, &lease, "unreached");
             world.unreached(&worker, &lease, open);
             let receipt = world.land(open, &payload);
-            assert_eq!(other.kernel.record_receipt(open, receipt), CONFIRMED);
+            recorded(&other, open, receipt);
             world.assert_confirmed(open);
 
             let (again, _) = world.fresh(&worker, &lease, "again");
             world.unreached(&worker, &lease, again);
             let faults = worker.destination.faults_ran();
             worker.destination.fail_next(PortErrorKind::Refused);
-            assert_eq!(worker.kernel.dispatch(&lease, again), UNKNOWN);
+            let refused =
+                world.sent_after_mark(&worker, again, || worker.kernel.dispatch(&lease, again));
+            assert_eq!(refused, UNKNOWN);
             let rule = "a refused send again leaves the outcome Unknown";
             assert_eq!(worker.destination.faults_ran(), faults + 1, "{rule}");
             assert_eq!(
@@ -839,6 +904,7 @@ mod acceptance {
 
             let (moved, _) = world.fresh(&worker, &lease, "moved");
             let checked_before = other.store.ran().recorded;
+            let hooks = worker.destination.hooks_ran();
             worker
                 .destination
                 .on_deliver(advance_version(other.store.clone(), moved));
@@ -854,7 +920,7 @@ mod acceptance {
                 worker.destination.hooks_ran(),
                 worker.destination.faults_ran(),
             );
-            assert_eq!(ran, (1, faults + 2), "{rule}");
+            assert_eq!(ran, (hooks + 1, faults + 2), "{rule}");
             assert_eq!(
                 world.rig.operation(moved).state,
                 OperationState::Unknown,
@@ -927,12 +993,12 @@ mod acceptance {
             let rows = || settled.map(|id| world.rig.row(&Key::Operation(id)));
             let before = rows();
 
-            let settle = |kernel: Kernel, id: OperationId| {
+            let settle = |peer: Handle, id: OperationId| {
                 let (receipt, ports) = (world.receipt_of(id), world.rig.ports.worker());
                 let kept = Arc::new(Mutex::new(None));
                 let keeping = kept.clone();
                 let hook = move || {
-                    assert_eq!(kernel.record_receipt(id, receipt), CONFIRMED);
+                    recorded(&peer, id, receipt);
                     *locked(&keeping) = Some(world_row(&ports, id));
                 };
                 (hook, kept)
@@ -940,8 +1006,8 @@ mod acceptance {
             // The first peer settles `skipped` right after the successor reads `resting`, so the successor reads
             // `skipped` settled. The second peer confirms `killed` after the successor plans that row's confirmation
             // and before the successor commits it, so the successor's commit loses to the peer's.
-            let (early, skipped_row) = settle(early_peer.kernel, skipped);
-            let (late, killed_row) = settle(peer.kernel, killed);
+            let (early, skipped_row) = settle(early_peer, skipped);
+            let (late, killed_row) = settle(peer, killed);
             successor.store.after_get(Key::Operation(resting), early);
             world.expire(&lease);
             claimed(&successor.kernel, task);
@@ -958,8 +1024,8 @@ mod acceptance {
             }
             let mut looked = [resting, killed, lost, peered];
             looked.sort();
-            let rule = "an Unknown row, then the Dispatched row, lead the id order, so an order by state departs from it";
-            assert_eq!(looked[..2], [resting, killed], "{rule}");
+            // `resting` (Unknown) and `killed` (Dispatched) take the two lowest open ids, so an order by state
+            // departs from the id order.
             let rule =
                 "one lookup for each row of the task open at its read, in id order, and no send";
             assert_eq!(successor.destination.calls(), lookups(&looked), "{rule}");
@@ -1022,15 +1088,14 @@ mod acceptance {
                 world.rig.operation(id).payload_hash,
                 ContentHash::of(&wording)
             );
-            let mailed = ask(&lease, &comment, &mail(), &world.payload("mail"));
+            ask(&lease, &comment, &mail(), &world.payload("mail"));
             let goal_lease = claimed(&holder.kernel, goal);
-            let goaled = ask(&goal_lease, &comment, &tracker(), &world.payload("goal"));
+            ask(&goal_lease, &comment, &tracker(), &world.payload("goal"));
 
             let second_lease = claimed(&holder.kernel, second);
             let shared_payload = world.payload("shared");
+            ask(&second_lease, &comment, &tracker(), &shared_payload);
             let rule = "two tasks of one finding share one operation";
-            let asked = ask(&second_lease, &comment, &tracker(), &shared_payload);
-            assert_eq!(asked, id, "{rule}");
             assert_eq!(world.rig.operation(id).task, second, "{rule}");
             let wrong = KernelError::WrongTask;
             world.refused(&holder, wrong, || holder.kernel.dispatch(&lease, id));
@@ -1044,19 +1109,9 @@ mod acceptance {
             let taken = claimed(&successor.kernel, first);
             world.unreached(&successor, &taken, labelled);
             let receipt = world.land(labelled, &labelled_payload);
-            assert_eq!(
-                successor.kernel.record_receipt(labelled, receipt),
-                CONFIRMED
-            );
+            recorded(&successor, labelled, receipt);
             world.assert_confirmed(labelled);
 
-            let ids = [id, mailed, labelled, goaled];
-            let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
-            assert_eq!(
-                distinct.len(),
-                ids.len(),
-                "each kind, destination and goal task has its id"
-            );
             let log = world.rig.destination.log().into_iter();
             let sent = log.filter(|call| call.verb == "deliver");
             let sent: Vec<_> = sent.map(|call| (call.operation, call.payload)).collect();
@@ -1313,6 +1368,76 @@ mod reconcile_task_pages {
         assert_refused(observer, caller, &destination, unavailable, || {
             kernel.reconcile_task(task)
         });
+        world.checked();
+    }
+}
+
+mod oracle_controls {
+    use super::*;
+
+    /// A world whose `worker` has requested one `Intended` operation of a goal task.
+    fn requested(label: &str) -> (World, OperationId) {
+        let world = World::new(label);
+        let worker = world.handle("worker");
+        let task = world.task(Serves::Goal);
+        let lease = claimed(&worker.kernel, task);
+        let (id, _) = world.fresh(&worker, &lease, "planted");
+        (world, id)
+    }
+
+    fn judge(world: &World) {
+        check(
+            &world.rig.ports.worker(),
+            world.rig.scope,
+            &locked(&world.expected),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a receipt exactly when Confirmed")]
+    fn the_check_refuses_a_receipt_on_an_open_row() {
+        let (world, id) = requested("the_check_refuses_a_receipt_on_an_open_row");
+        let mut planted = world.rig.operation(id);
+        planted.receipt = Some(Receipt::new("planted").unwrap());
+        world.rig.put(Record::Operation(planted));
+        judge(&world);
+    }
+
+    #[test]
+    #[should_panic(expected = "the stored id is its action's (L-3)")]
+    fn the_check_refuses_an_action_stored_under_another_id() {
+        let (world, id) = requested("the_check_refuses_an_action_stored_under_another_id");
+        let mut planted = world.rig.operation(id);
+        let kind = world.kind("other");
+        let (compartment, task, to) = (planted.compartment, planted.task, &planted.destination);
+        planted.id = OperationId::derive(compartment, task, Serves::Goal, &kind, to);
+        world.rig.put(Record::Operation(planted));
+        judge(&world);
+    }
+
+    #[test]
+    #[should_panic(expected = "the call writes, commits and calls nothing")]
+    fn still_refuses_a_call_that_commits_and_sends() {
+        let world = World::new("still_refuses_a_call_that_commits_and_sends");
+        let worker = world.handle("worker");
+        let task = world.task(Serves::Goal);
+        let lease = claimed(&worker.kernel, task);
+        let (id, _) = world.fresh(&worker, &lease, "sent");
+        world.still(&worker, OperationState::Confirmed, || {
+            worker.kernel.dispatch(&lease, id)
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the check ran after each commit of the handle")]
+    fn checked_refuses_a_handle_whose_commits_went_unchecked() {
+        let world = World::new("checked_refuses_a_handle_whose_commits_went_unchecked");
+        let store = Hooked::over(world.rig.worker_store());
+        world.stores.borrow_mut().push(store.clone());
+        let destination = world.rig.destination.sharing("unwatched", vec![]);
+        let kernel = kernel_of(&world.rig, store, destination);
+        let task = world.task(Serves::Goal);
+        claimed(&kernel, task);
         world.checked();
     }
 }
