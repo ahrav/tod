@@ -46,16 +46,16 @@ pub fn table(root: &Path) -> Option<String> {
 pub fn table_cause(root: &str, core: &str) -> Option<String> {
     let cause = |path: &str, index: usize| Some(format!("kani table: {path} line {}", index + 1));
     let escape = |line: &str| line.contains('\\');
-    let (mut package_next, mut in_table) = (None, false);
+    let (mut package_next, mut in_table, mut scoped) = (false, false, false);
     for (i, line) in root.lines().enumerate() {
-        if package_next.take().is_some() {
+        if std::mem::take(&mut package_next) {
             if line != "package = [\"tod-core\"]" {
                 return cause(ROOT_MANIFEST, i);
             }
-            in_table = true;
+            (in_table, scoped) = (true, true);
             continue;
         }
-        in_table &= !line.starts_with('[');
+        in_table &= !line.trim_start_matches([' ', '\t']).starts_with('[');
         if escape(line) || (in_table && !line.trim().is_empty()) {
             return cause(ROOT_MANIFEST, i);
         }
@@ -63,19 +63,21 @@ pub fn table_cause(root: &str, core: &str) -> Option<String> {
             if line != "[workspace.metadata.kani.flags]" {
                 return cause(ROOT_MANIFEST, i);
             }
-            package_next = Some(i);
+            package_next = true;
         }
     }
-    if package_next.is_some() {
+    if package_next || !scoped {
         return cause(ROOT_MANIFEST, root.lines().count());
     }
-    let core_breaks = |line: &str| {
-        let lint = line.starts_with("unexpected_cfgs ") || line.starts_with("unexpected_cfgs=");
-        escape(line) || (line.contains("kani") && !lint)
-    };
-    core.lines()
-        .position(core_breaks)
-        .and_then(|i| cause(CORE_MANIFEST, i))
+    let mut lints = false;
+    for (i, line) in core.lines().enumerate() {
+        lints = line == "[lints.rust]" || (lints && !line.starts_with('['));
+        let key = line.split_once('=').map_or("", |(key, _)| key.trim());
+        if escape(line) || (line.contains("kani") && !(lints && key == "unexpected_cfgs")) {
+            return cause(CORE_MANIFEST, i);
+        }
+    }
+    None
 }
 
 /// Decision 10's reader of one captured run, rules 5 to 12: the pinned cover count, the exit status (`None`
@@ -149,9 +151,10 @@ pub fn verdict(covers: u32, exit: Option<i32>, out: &str, err: &str) -> Verdict 
 /// V, F and T of `Complete - V successfully verified harnesses, F failures, T total.`
 fn summary(line: &str) -> Option<(u64, u64, u64)> {
     let rest = line.strip_prefix("Complete - ")?.strip_suffix(" total.")?;
+    let count = |n: &str| n.parse().ok().filter(|value: &u64| value.to_string() == n);
     let (v, rest) = rest.split_once(" successfully verified harnesses, ")?;
     let (f, t) = rest.split_once(" failures, ")?;
-    Some((v.parse().ok()?, f.parse().ok()?, t.parse().ok()?))
+    Some((count(v)?, count(f)?, count(t)?))
 }
 
 /// The description of the first check block with `- Status: UNREACHABLE` whose `- Location:` line names a
@@ -215,53 +218,97 @@ mod tests {
 
     #[test]
     fn the_seven_stored_cases_give_their_lines() {
-        let cases: [(&str, String, &str, i32, Verdict); 7] = [
-            ("a pass", PASS.to_string(), "", 0, Verdict::Pass),
+        let cases: [(&str, String, &str, i32, &str); 7] = [
+            ("a pass", PASS.to_string(), "", 0, "pass"),
             (
                 "a failed check",
                 FAILED_CHECK.to_string(),
                 "",
                 1,
-                fail("\"i3: settled wait refuses every move\""),
+                "FAIL \"i3: settled wait refuses every move\"",
             ),
             (
                 "no complete run",
                 String::new(),
                 NO_COMPLETE_RUN,
                 1,
-                Verdict::Unrun("no complete run, exit 1".to_string()),
+                "UNRUN no complete run, exit 1",
             ),
             (
                 "two matched harnesses",
                 TWO_HARNESSES.to_string(),
                 "",
                 0,
-                fail("2 harnesses matched"),
+                "FAIL 2 harnesses matched",
             ),
             (
                 "another cover line",
                 OTHER_COVERS.to_string(),
                 "",
                 0,
-                fail("covers 6 of 7, pinned 7"),
+                "FAIL covers 6 of 7, pinned 7",
             ),
             (
                 "an unreachable assertion",
                 format!("{UNREACHABLE}{PASS}"),
                 "",
                 0,
-                fail("unreachable assertion \"\"stored\"\""),
+                "FAIL unreachable assertion \"\"stored\"\"",
             ),
             (
                 "an unwinding warning",
                 format!("{PASS}{UNWINDING}"),
                 "",
                 0,
-                fail("unwinding checks off"),
+                "FAIL unwinding checks off",
             ),
         ];
         for (name, out, err, exit, expected) in cases {
-            assert_eq!(verdict(7, Some(exit), &out, err), expected, "{name}");
+            assert_eq!(verdict(7, Some(exit), &out, err).text(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_rule_decides_beside_a_later_one_and_pass_lines_are_whole_lines_of_standard_output()
+     {
+        let unrun = |cause: &str| Verdict::Unrun(cause.to_string());
+        let incomplete = unrun("no complete run, exit 0");
+        let warned = format!("{NO_COMPLETE_RUN}{UNWINDING}");
+        assert_eq!(
+            verdict(7, Some(1), &warned, ""),
+            unrun("no complete run, exit 1")
+        );
+        let oom = format!("CBMC appears to have run out of memory. Rerun.\n{UNWINDING}");
+        let oom_unrun = unrun("CBMC appears to have run out of memory");
+        assert_eq!(verdict(7, Some(1), &oom, ""), oom_unrun);
+        let both = format!("{UNREACHABLE}{PASS}{UNWINDING}");
+        assert_eq!(
+            verdict(7, Some(0), &both, ""),
+            fail("unreachable assertion \"\"stored\"\"")
+        );
+        assert_eq!(verdict(7, Some(0), "", PASS), incomplete);
+        let decorated = PASS.replace("SUCCESSFUL\n", "SUCCESSFUL (1 harness)\n");
+        assert_eq!(verdict(7, Some(0), &decorated, ""), incomplete);
+        let trailing = PASS.replace("1 total.\n", "1 total. done\n");
+        assert_eq!(verdict(7, Some(0), &trailing, ""), incomplete);
+        let failed_count = format!(" ** 0 of 12 failed\n{PASS}");
+        assert_eq!(verdict(7, Some(0), &failed_count, ""), Verdict::Pass);
+        let cover = " ** 7 of 7 cover properties satisfied\n";
+        let cover_on_err = PASS.replace(cover, "");
+        assert_eq!(
+            verdict(7, Some(0), &cover_on_err, cover),
+            fail("no cover line, pinned 7")
+        );
+        for (from, to) in [
+            ("Complete - 1 ", "Complete - +1 "),
+            ("Complete - 1 ", "Complete - 01 "),
+            (" 0 failures", " +0 failures"),
+            (" 0 failures", " 00 failures"),
+            (" 1 total.", " +1 total."),
+            (" 1 total.", " 01 total."),
+        ] {
+            let summary = PASS.replace(from, to);
+            assert_eq!(verdict(7, Some(0), &summary, ""), incomplete, "{to}");
         }
     }
 
@@ -395,13 +442,20 @@ mod tests {
             "[workspace]\nmetadata.kani.flags.no-unwinding-checks = true\n",
             1,
         );
-        assert_eq!(table_cause(&dotted, CORE), cause("Cargo.toml", 2));
+        let workspace_line = ROOT.lines().position(|l| l == "[workspace]").unwrap() + 1;
+        assert_eq!(
+            table_cause(&dotted, CORE),
+            cause("Cargo.toml", workspace_line + 1)
+        );
         let inline = ROOT.replacen(
             "[workspace]\n",
             "[workspace]\nmetadata = { kani = { flags = { z = true } } }\n",
             1,
         );
-        assert_eq!(table_cause(&inline, CORE), cause("Cargo.toml", 2));
+        assert_eq!(
+            table_cause(&inline, CORE),
+            cause("Cargo.toml", workspace_line + 1)
+        );
         let behind_blank =
             ROOT.replace(package, &format!("{package}\nno-unwinding-checks = true\n"));
         assert_eq!(
@@ -429,6 +483,44 @@ mod tests {
             table_cause(&header_last, CORE),
             cause("Cargo.toml", header_line + 1)
         );
+        for behind_header in [
+            "no-unwinding-checks = true\n",
+            "package = [\"tod-core\", \"tod-sim\"]\n",
+            "\npackage = [\"tod-core\"]\n",
+        ] {
+            let replaced = ROOT.replace(package, behind_header);
+            assert_eq!(
+                table_cause(&replaced, CORE),
+                cause("Cargo.toml", header_line + 1),
+                "{behind_header:?}"
+            );
+        }
+        for indented in [
+            "{package}  [workspace.lints.rust]\n",
+            "{package}\n\t[workspace.lints.rust]\n",
+        ] {
+            let next = ROOT.replace(package, &indented.replace("{package}", package));
+            assert_eq!(table_cause(&next, CORE), None, "{indented:?}");
+        }
+        let unscoped = ROOT.replace(&format!("[workspace.metadata.kani.flags]\n{package}"), "");
+        assert_eq!(
+            table_cause(&unscoped, CORE),
+            cause("Cargo.toml", unscoped.lines().count() + 1)
+        );
+        for table in ["[dependencies]\n", "[package.metadata.tod]\n"] {
+            let line = CORE
+                .lines()
+                .position(|l| format!("{l}\n") == table)
+                .unwrap()
+                + 2;
+            let lint_key = format!("{table}unexpected_cfgs = {{ package = \"kani\" }}\n");
+            let moved = CORE.replace(table, &lint_key);
+            assert_eq!(
+                table_cause(ROOT, &moved),
+                cause("crates/tod-core/Cargo.toml", line),
+                "{table}"
+            );
+        }
         let dependency_line = CORE.lines().position(|l| l == "[dependencies]").unwrap() + 2;
         let dependency = CORE.replace("[dependencies]\n", "[dependencies]\nkani = \"0.68\"\n");
         assert_eq!(
