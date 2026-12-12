@@ -7,6 +7,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -23,7 +24,43 @@ kani 0.68.0 cbmc 6.11.0: FAIL \"i3: settled wait refuses every move\"";
 const UNRUN: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
 kani 0.68.0 cbmc 6.11.0: UNRUN kani absent";
 
-/// The two checkouts and the stand-in's directory, removed by name when the test ends.
+/// The directories of a layout, parents first, each with the plain names the layout makes inside it: the
+/// launcher's copy, the link `b/verification`, the stand-in and the two files the stand-in writes when it runs.
+const TREE: [(&[&str], &[&str]); 6] = [
+    (&[], &[]),
+    (&["a"], &[]),
+    (&["a", "verification"], &[]),
+    (&["a", "verification", "judges"], &["formal.sh"]),
+    (&["b"], &["verification"]),
+    (&["stand"], &["cargo", "cwd", "args"]),
+];
+
+/// Makes `dir` new: the case fails with a line that names the path where the name already stands.
+fn new_dir(dir: &Path) {
+    if let Err(error) = fs::create_dir(dir) {
+        panic!("a new directory {}: {error}", dir.display());
+    }
+}
+
+/// Removes each listed name in `dir` as a name, a link unfollowed, then `dir` itself, which fails where an
+/// unlisted name stands in it. A listed name that the case never wrote is passed over.
+fn remove_by_name(dir: &Path, names: &[&str]) {
+    for name in names {
+        assert!(!name.contains('/'), "{name} is a plain name");
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => panic!("removing {}: {error}", path.display()),
+        }
+    }
+    if let Err(error) = fs::remove_dir(dir) {
+        panic!("removing {}: {error}", dir.display());
+    }
+}
+
+/// The two checkouts and the stand-in's directory. A case that passes removes each of them by name when it
+/// ends; a case that fails leaves them for inspection.
 struct Layout {
     dir: PathBuf,
 }
@@ -36,21 +73,27 @@ impl Layout {
             .as_nanos();
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("launcher-{name}-{}-{nanos}", std::process::id()));
-        fs::create_dir(&dir).expect("a new directory for the layout");
+        new_dir(&dir);
         let layout = Layout { dir };
+        for (parts, _) in &TREE[1..] {
+            new_dir(&layout.path(parts));
+        }
         let dir = &layout.dir;
-        let judges = dir.join("a/verification/judges");
-        fs::create_dir_all(&judges).unwrap();
         let launcher =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/judges/formal.sh");
-        fs::copy(launcher, judges.join("formal.sh")).unwrap();
-        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::copy(launcher, dir.join("a/verification/judges/formal.sh")).unwrap();
         symlink(dir.join("a/verification"), dir.join("b/verification")).unwrap();
-        fs::create_dir_all(dir.join("stand")).unwrap();
         let stand_in = dir.join("stand/cargo");
         fs::write(&stand_in, STAND_IN).unwrap();
         fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
         layout
+    }
+
+    /// The directory of the layout that `parts` names, one plain name a level.
+    fn path(&self, parts: &[&str]) -> PathBuf {
+        parts
+            .iter()
+            .fold(self.dir.clone(), |path, part| path.join(part))
     }
 
     /// `sh <shell_flags> <script> <args>` in `cwd` with the stand-in ahead on `PATH`.
@@ -106,7 +149,12 @@ impl Layout {
 
 impl Drop for Layout {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if std::thread::panicking() {
+            return;
+        }
+        for (parts, names) in TREE.iter().rev() {
+            remove_by_name(&self.path(parts), names);
+        }
     }
 }
 

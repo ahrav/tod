@@ -7,6 +7,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -34,6 +35,36 @@ fn root() -> PathBuf {
     fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
+/// The plain names a stand makes in its directory: the stand-in, the link to the root and the log the stand-in
+/// writes when it runs.
+const NAMES: [&str; 3] = ["cargo", "root-link", "calls"];
+
+/// Makes `dir` new: the case fails with a line that names the path where the name already stands.
+fn new_dir(dir: &Path) {
+    if let Err(error) = fs::create_dir(dir) {
+        panic!("a new directory {}: {error}", dir.display());
+    }
+}
+
+/// Removes each listed name in `dir` as a name, a link unfollowed, then `dir` itself, which fails where an
+/// unlisted name stands in it. A listed name that the case never wrote is passed over.
+fn remove_by_name(dir: &Path, names: &[&str]) {
+    for name in names {
+        assert!(!name.contains('/'), "{name} is a plain name");
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => panic!("removing {}: {error}", path.display()),
+        }
+    }
+    if let Err(error) = fs::remove_dir(dir) {
+        panic!("removing {}: {error}", dir.display());
+    }
+}
+
+/// The stand-in's directory. A case that passes removes each of its names when it ends; a case that fails
+/// leaves it for inspection.
 struct Stand {
     dir: PathBuf,
 }
@@ -46,7 +77,7 @@ impl Stand {
             .as_nanos();
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("runner-{name}-{}-{nanos}", std::process::id()));
-        fs::create_dir(&dir).expect("a new directory for the stand-in");
+        new_dir(&dir);
         let stand = Stand { dir };
         fs::write(stand.dir.join("cargo"), STAND_IN).unwrap();
         fs::set_permissions(stand.dir.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -98,7 +129,9 @@ impl Stand {
 
 impl Drop for Stand {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if !std::thread::panicking() {
+            remove_by_name(&self.dir, &NAMES);
+        }
     }
 }
 
