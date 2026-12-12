@@ -3527,14 +3527,22 @@ fn a_failed_indexed_read_ends_each_verb_with_unavailable() {
     let fixture = || {
         let (rig, store) = Rig::over(Hooked::over);
         let lease = rig.leased_task("goal");
-        let request = wait_on(rig.correlation(), START + 50);
+        let correlation = rig.correlation();
+        let request = wait_on(correlation, START + 50);
         let open = rig.kernel.register_wait(&lease, request);
         assert_eq!(open, Ok(WaitState::Open));
         rig.ports.intake().push(&rig.source, arrival("goal"));
-        (rig, store, lease)
+        (rig, store, lease, correlation)
     };
     for (name, call) in cases {
-        let (rig, store, lease) = fixture();
+        let (rig, store, lease, correlation) = fixture();
+        if name == "finish" {
+            // The finish case settles the wait before fault injection so the read fault targets the finish call.
+            let deadline = Timestamp::from_millis(START + 50);
+            rig.ports.record_store().set(deadline);
+            let settled = rig.kernel.settle_wait(correlation, Settlement::Timeout);
+            assert_eq!(settled, Ok(SettleOutcome::Settled));
+        }
         store.fail_next_read(PortErrorKind::Unavailable);
         assert_refused(
             rig.observer(),
@@ -3546,7 +3554,7 @@ fn a_failed_indexed_read_ends_each_verb_with_unavailable() {
         assert_eq!(store.ran().read_faults, 1, "{name}: the failure answered");
         assert_eq!(call(&rig, &lease), Ok(()), "{name}: the read answers");
     }
-    let (rig, store, lease) = fixture();
+    let (rig, store, lease, _) = fixture();
     let open = || {
         rig.observer()
             .open_waits_of_task(lease.task, None, PageLimit::MAX)
@@ -3743,6 +3751,13 @@ fn a_verb_over_a_page_that_repeats_returns_unavailable_and_commits_nothing() {
     assert_eq!(
         forward.register_wait(&lease, request()),
         Ok(WaitState::Open)
+    );
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    assert_eq!(
+        forward.settle_wait(shared, Settlement::Timeout),
+        Ok(SettleOutcome::Settled)
     );
     assert_eq!(forward.commit_step(&lease, finish()), Ok(()));
     assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
