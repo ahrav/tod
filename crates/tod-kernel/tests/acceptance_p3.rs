@@ -1003,7 +1003,10 @@ mod acceptance {
                 work.unwrap()
             };
             let polls = |rows: usize| (poll(&early, rows), poll(&poller, rows));
-            let only = |claimable: Vec<TaskId>| Work::new(claimable, vec![]);
+            let only = |claimable: Vec<TaskId>| Work {
+                claimable,
+                due: vec![],
+            };
             for millis in [expiry - 1, expiry] {
                 store_at(&rig, millis);
                 let want = only(unclaimed.clone());
@@ -1023,8 +1026,9 @@ mod acceptance {
             expired.sort();
             order.extend(expired);
             let want = only(order.clone());
+            let returned = polls(64);
             assert_eq!(
-                polls(64),
+                returned,
                 (want.clone(), want),
                 "{run}: listed past the expiry"
             );
@@ -1035,7 +1039,7 @@ mod acceptance {
                 (bounded.clone(), bounded),
                 "{run}: the first {rows}"
             );
-            for &id in &order {
+            for &id in &returned.1.claimable {
                 assert!(
                     poller.kernel.claim(id).is_ok(),
                     "{run}: the listed {id:?} is granted"
@@ -1095,23 +1099,27 @@ mod acceptance {
                 "{run}: a millisecond before the deadline"
             );
             store_at(&rig, deadline);
-            let timeout = vec![DueWait::new(first, Settlement::Timeout)];
+            let timeout = vec![DueWait {
+                correlation_id: first,
+                offer: Settlement::Timeout,
+            }];
+            let listed = (poll(&ahead), poll(&behind));
+            assert_eq!(listed, (timeout.clone(), timeout), "{run}");
+            let due = &listed.0[0];
+            let offered = ahead.kernel.settle_wait(due.correlation_id, due.offer);
             assert_eq!(
-                (poll(&ahead), poll(&behind)),
-                (timeout.clone(), timeout),
-                "{run}"
-            );
-            let offers = (
-                ahead.kernel.settle_wait(first, Settlement::Timeout),
-                quiet(&rig, behind.records(), || {
-                    behind.kernel.settle_wait(first, Settlement::Timeout)
-                }),
-            );
-            let settled = (
+                offered,
                 Ok(SettleOutcome::Settled),
-                Ok(SettleOutcome::AlreadySettled(WaitState::TimedOut)),
+                "{run}: the first offer"
             );
-            assert_eq!(offers, settled, "{run}: the timeout settles once");
+            let repeated = quiet(&rig, behind.records(), || {
+                behind.kernel.settle_wait(first, Settlement::Timeout)
+            });
+            assert_eq!(
+                repeated,
+                Ok(SettleOutcome::AlreadySettled(WaitState::TimedOut)),
+                "{run}: the timeout settles once"
+            );
 
             let next = rig.correlation();
             let deadline = store_now(&rig) + 1;
@@ -1130,16 +1138,24 @@ mod acceptance {
             );
             assert_eq!(
                 work,
-                Ok(Work::new(vec![bystander], vec![])),
+                Ok(Work {
+                    claimable: vec![bystander],
+                    due: vec![],
+                }),
                 "{run}: one reading of now serves both lists"
             );
             let work = quiet(&rig, hooked.records(), || sampled.next_work(limit(1)));
-            let both = Work::new(
-                vec![bystander],
-                vec![DueWait::new(next, Settlement::Timeout)],
-            );
+            let both = Work {
+                claimable: vec![bystander],
+                due: vec![DueWait {
+                    correlation_id: next,
+                    offer: Settlement::Timeout,
+                }],
+            };
             assert_eq!(work, Ok(both), "{run}: each list takes the limit");
-            let timeout = ahead.kernel.settle_wait(next, Settlement::Timeout);
+            let work = work.unwrap();
+            let due = &work.due[0];
+            let timeout = ahead.kernel.settle_wait(due.correlation_id, due.offer);
             assert_eq!(timeout, Ok(SettleOutcome::Settled), "{run}");
 
             let second = rig.correlation();
@@ -1159,20 +1175,19 @@ mod acceptance {
                 "{run}: the bystander's event sorts first"
             );
             store_at(&rig, deadline);
-            let offer = vec![DueWait::new(second, Settlement::Completion(completion))];
-            assert_eq!(
-                (poll(&ahead), poll(&behind)),
-                (offer.clone(), offer.clone()),
-                "{run}"
-            );
+            let offer = vec![DueWait {
+                correlation_id: second,
+                offer: Settlement::Completion(completion),
+            }];
+            let listed = (poll(&ahead), poll(&behind));
+            assert_eq!(listed, (offer.clone(), offer.clone()), "{run}");
             assert_eq!(
                 poll_at(&behind, 1),
                 offer,
                 "{run}: one page of events at any limit"
             );
-            let offered = ahead
-                .kernel
-                .settle_wait(second, Settlement::Completion(completion));
+            let due = &listed.0[0];
+            let offered = ahead.kernel.settle_wait(due.correlation_id, due.offer);
             assert_eq!(offered, Ok(SettleOutcome::Settled), "{run}");
             assert_eq!(rig.wait(second).state, WaitState::Completed, "{run}");
             let outcome = |id| (rig.event_status(id), rig.event(id).task);
@@ -1209,7 +1224,10 @@ mod acceptance {
                 "{run}: the eligible event sorts last"
             );
             store_at(&rig, deadline);
-            let offer = vec![DueWait::new(hidden, Settlement::Completion(eligible))];
+            let offer = vec![DueWait {
+                correlation_id: hidden,
+                offer: Settlement::Completion(eligible),
+            }];
             assert_eq!(
                 poll(&ahead),
                 offer,
@@ -1221,13 +1239,18 @@ mod acceptance {
                 matches!(stored[..], [id] if id < eligible),
                 "{run}: a full page stands ahead of the eligible event"
             );
-            let timeout = vec![DueWait::new(hidden, Settlement::Timeout)];
+            let timeout = vec![DueWait {
+                correlation_id: hidden,
+                offer: Settlement::Timeout,
+            }];
+            let listed = (poll(&ahead), poll_at(&behind, 1));
             assert_eq!(
-                (poll(&ahead), poll_at(&behind, 1)),
+                listed,
                 (timeout.clone(), timeout),
                 "{run}: the matching read stops after one page"
             );
-            let offered = ahead.kernel.settle_wait(hidden, Settlement::Timeout);
+            let due = &listed.0[0];
+            let offered = ahead.kernel.settle_wait(due.correlation_id, due.offer);
             assert_eq!(offered, Ok(SettleOutcome::Settled), "{run}");
             assert_eq!(rig.wait(hidden).state, WaitState::TimedOut, "{run}");
             assert_eq!(
@@ -1262,7 +1285,10 @@ mod acceptance {
             let listed = poll(&behind);
             let want: Vec<DueWait> = due[..64]
                 .iter()
-                .map(|&(_, correlation)| DueWait::new(correlation, Settlement::Timeout))
+                .map(|&(_, correlation_id)| DueWait {
+                    correlation_id,
+                    offer: Settlement::Timeout,
+                })
                 .collect();
             assert_eq!(listed, want, "{run}: 64 of 65 in deadline and id order");
             let rows = 1 + stream.index(63);
@@ -1403,23 +1429,43 @@ mod acceptance {
                     rows.pending.to_vec(),
                 )
             };
+            let judge = |served: &WakeContext, waits: [CorrelationId; 4], what: &str| {
+                assert_eq!(*served, expect(waits), "{run}: {what}");
+                let task_row = rig.task(task).0;
+                assert_eq!(served.task, task_row, "{run}: {what}: the task row");
+                let versions = [child, rig.scope].map(|scope| scope_of(&rig, scope).goal_version);
+                assert_eq!(
+                    served.goal_versions, versions,
+                    "{run}: {what}: the chain's goal versions"
+                );
+                let held: Vec<_> = operations.iter().map(|&id| rig.operation(id)).collect();
+                assert_eq!(
+                    served.operations, held,
+                    "{run}: {what}: the operations in state and id order"
+                );
+                let registered: Vec<_> = waits.iter().map(|&id| rig.wait(id)).collect();
+                assert_eq!(
+                    served.waits, registered,
+                    "{run}: {what}: the waits in state and id order"
+                );
+                assert_eq!(
+                    served.pending_events, rows.pending,
+                    "{run}: {what}: the pending ids in key order"
+                );
+            };
             let [open_low, open_high] = rows.open;
             let parked_order = [open_low, open_high, rows.timed, rows.completed];
             let wake = |worker: &Worker| {
                 quiet(&rig, worker.records(), || worker.kernel.wake_context(task)).unwrap()
             };
             let first = wake(&earlier);
-            assert_eq!(first, expect(parked_order), "{run}: the projection");
+            judge(&first, parked_order, "the projection");
             assert_eq!(wake(&later), first, "{run}: equal across worker clocks");
 
             store_at(&rig, store_now(&rig) + stream.between(1, LEASE_TERM_MS - 1));
             let renewed = holder.kernel.renew(&lease).unwrap();
             let second = wake(&later);
-            assert_eq!(
-                second,
-                expect(parked_order),
-                "{run}: the value after a commit"
-            );
+            judge(&second, parked_order, "the value after a commit");
             assert_ne!(second, first, "{run}: the renewal moved the task row");
 
             store_at(
@@ -1429,11 +1475,7 @@ mod acceptance {
             let taken = later.kernel.claim(task).unwrap();
             assert!(taken.token > renewed.token, "{run}");
             let third = wake(&earlier);
-            assert_eq!(
-                third,
-                expect(parked_order),
-                "{run}: the value after a takeover"
-            );
+            judge(&third, parked_order, "the value after a takeover");
             let mut back = third.clone();
             back.task.state = second.task.state;
             back.task.lease_holder = second.task.lease_holder;
@@ -1471,11 +1513,8 @@ mod acceptance {
                 };
                 rig.put(Record::Scope(restored));
                 let served = wake(&later);
-                assert_eq!(
-                    served,
-                    expect(parked_order),
-                    "{run}: served after the commit that restores {narrowed:?}"
-                );
+                let what = format!("served after the commit that restores {narrowed:?}");
+                judge(&served, parked_order, &what);
                 assert_ne!(
                     served.goal_versions, shown,
                     "{run}: the restored goal version shows"
@@ -1547,11 +1586,8 @@ mod acceptance {
             assert_refused(observer, hooked.records(), &sharing, denied, call);
             rig.put(Record::Scope(child_row));
             let served = quiet(&rig, hooked.records(), || waker.wake_context(task));
-            assert_eq!(
-                served,
-                Ok(expect(parked_order)),
-                "{run}: served once both scopes grant"
-            );
+            let what = "served once both scopes grant";
+            judge(&served.expect(what), parked_order, what);
 
             for moved in [rig.scope, child] {
                 let stored = scope_of(&rig, moved);
@@ -1583,21 +1619,14 @@ mod acceptance {
                     "{run}: {moved:?} moved after both scope loads"
                 );
                 let served = quiet(&rig, hooked.records(), || waker.wake_context(task));
-                assert_eq!(
-                    served,
-                    Ok(expect(parked_order)),
-                    "{run}: served with the revised goal version of {moved:?}"
-                );
+                let what = format!("served with the revised goal version of {moved:?}");
+                judge(&served.expect(&what), parked_order, &what);
             }
 
             assert_eq!(rig.kernel.cancel_task(task), Ok(()), "{run}");
             let cancelled = wake(&earlier);
             let settled_order = [rows.timed, open_low, rows.completed, open_high];
-            assert_eq!(
-                cancelled,
-                expect(settled_order),
-                "{run}: the value after the cancel"
-            );
+            judge(&cancelled, settled_order, "the value after the cancel");
             let states: Vec<WaitState> = cancelled.waits.iter().map(|wait| wait.state).collect();
             let want = [
                 WaitState::TimedOut,
