@@ -1,0 +1,445 @@
+//! The unit cases of `ports::runner`, which `runner.rs` loads as its test-only child module `tests`, so the
+//! scripted peers of these cases stand under `tests/`.
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::fmt::{self, Write as _};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Barrier, Mutex, PoisonError, Weak};
+
+use super::{
+    FIRST_RULE, InMemoryRunner, OVERLAP_RULE, PeerMove, RunEnd, RunEvent, RunPoll, Runner,
+    ScriptedPeer, Submitted, conformance_polls, submits_once, submits_overlapping,
+};
+use crate::port_error::PortError;
+use crate::records::{CorrelationId, TaskId, Timestamp};
+use crate::run::{RunReply, RunRequest};
+
+/// Checks an id under its lock, waits at a barrier of eight and inserts under the lock again, so all eight
+/// overlapping callers see the id free and answer `New`.
+struct SplitCheck {
+    accepted: Mutex<BTreeSet<CorrelationId>>,
+    hold: Barrier,
+}
+
+impl SplitCheck {
+    fn submit(&self, correlation: CorrelationId) -> Result<Submitted, PortError> {
+        let lock = || self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = lock().contains(&correlation);
+        self.hold.wait();
+        lock().insert(correlation);
+        if seen {
+            Ok(Submitted::Duplicate)
+        } else {
+            Ok(Submitted::New)
+        }
+    }
+}
+
+fn id(millis: u64, draw: u128) -> CorrelationId {
+    CorrelationId::mint(Timestamp::from_millis(millis), draw).expect("a time inside the id range")
+}
+
+fn fresh_id() -> CorrelationId {
+    id(0, 4)
+}
+
+fn task() -> TaskId {
+    TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range")
+}
+
+/// The message of the panic that `run` raises.
+fn panic_message(run: impl FnOnce()) -> String {
+    let payload = catch_unwind(AssertUnwindSafe(run)).expect_err("the rule panics");
+    payload
+        .downcast_ref::<String>()
+        .expect("the rule panics with a formatted message")
+        .clone()
+}
+
+#[test]
+fn the_overlap_rule_fails_a_check_and_insert_under_two_locks() {
+    let adapter = SplitCheck {
+        accepted: Mutex::default(),
+        hold: Barrier::new(8),
+    };
+    let message = panic_message(|| {
+        submits_overlapping(
+            &|correlation, (): ()| adapter.submit(correlation),
+            fresh_id(),
+            (),
+        );
+    });
+    assert_eq!(
+        message,
+        format!("{OVERLAP_RULE}; 8 answered New and 0 Duplicate")
+    );
+}
+
+#[test]
+fn the_overlap_rule_passes_over_the_in_memory_runner() {
+    let runner = InMemoryRunner::default();
+    let made = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&made);
+    runner.on_submit(Box::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::new(Quiet)
+    }));
+    submits_overlapping(
+        &|correlation, task| runner.submit(correlation, task),
+        fresh_id(),
+        task(),
+    );
+    assert_eq!(runner.runs(), vec![fresh_id()], "one run under the id");
+    assert_eq!(
+        made.load(Ordering::SeqCst),
+        1,
+        "overlapping submissions make one peer"
+    );
+}
+
+/// Hangs from its start.
+struct Quiet;
+
+impl ScriptedPeer for Quiet {
+    fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+        PeerMove::Hang
+    }
+}
+
+/// Answers `Duplicate` for every id at or below the highest id it accepted.
+#[derive(Default)]
+struct HighWater(Mutex<Option<CorrelationId>>);
+
+impl HighWater {
+    fn submit(&self, correlation: CorrelationId) -> Result<Submitted, PortError> {
+        let mut highest = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if highest.is_some_and(|highest| correlation <= highest) {
+            return Ok(Submitted::Duplicate);
+        }
+        *highest = Some(correlation);
+        Ok(Submitted::New)
+    }
+}
+
+/// Keys an id by its low 80 bits, the draw, and so drops its time part.
+#[derive(Default)]
+struct LowBits(Mutex<BTreeSet<u128>>);
+
+impl LowBits {
+    fn submit(&self, correlation: CorrelationId) -> Result<Submitted, PortError> {
+        let key = u128::from_be_bytes(correlation.to_bytes()) & ((1 << 80) - 1);
+        let mut keys = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(if keys.insert(key) {
+            Submitted::New
+        } else {
+            Submitted::Duplicate
+        })
+    }
+}
+
+#[test]
+fn the_order_and_time_rules_fail_a_watermark_and_a_key_of_low_bits() {
+    let rule = |place| format!("{FIRST_RULE}: first submission {place} of 4");
+    let high = HighWater::default();
+    let message = panic_message(|| {
+        submits_once(&|correlation, _: u8| high.submit(correlation), [1, 2], 1);
+    });
+    assert!(
+        message.contains(&rule(3)),
+        "the middle draw after the high one: {message}"
+    );
+    let low = LowBits::default();
+    let message = panic_message(|| {
+        submits_once(&|correlation, _: u8| low.submit(correlation), [1, 2], 1);
+    });
+    assert!(
+        message.contains(&rule(4)),
+        "the id of another time part: {message}"
+    );
+}
+
+/// Keeps the exact set of accepted ids and answers `Duplicate` for every id below the lowest one it accepted.
+#[derive(Default)]
+struct LowCut(Mutex<BTreeSet<CorrelationId>>);
+
+impl LowCut {
+    fn submit(&self, correlation: CorrelationId) -> Result<Submitted, PortError> {
+        let mut ids = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let below = ids.first().is_some_and(|lowest| correlation < *lowest);
+        Ok(if !below && ids.insert(correlation) {
+            Submitted::New
+        } else {
+            Submitted::Duplicate
+        })
+    }
+}
+
+#[test]
+fn the_submit_suite_runs_the_overlap_rule_below_its_lowest_id() {
+    let low = LowCut::default();
+    let message = panic_message(|| {
+        submits_once(&|correlation, _: u8| low.submit(correlation), [1, 2], 1);
+    });
+    assert_eq!(
+        message,
+        format!("{OVERLAP_RULE}; 0 answered New and 8 Duplicate"),
+        "the overlap's id lies below every id accepted before it"
+    );
+}
+
+/// Records, at each drop while its runner lives, whether the runner's lock was free.
+struct DropProbe {
+    runner: Weak<InMemoryRunner>,
+    free: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(runner) = self.runner.upgrade() {
+            let free = runner.state.try_lock().is_ok();
+            self.free
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(free);
+        }
+    }
+}
+
+/// The lock observations of `free` so far.
+fn seen(free: &Mutex<Vec<bool>>) -> Vec<bool> {
+    free.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Calls back into its runner inside each move: it checks that the move runs with the lock released and that a
+/// poll returns `Idle` meanwhile, makes the overlapping calls of a move, and stops its run inside the move that
+/// follows answer 1, where it then returns `after_stop`.
+struct Reentrant {
+    runner: Weak<InMemoryRunner>,
+    run: CorrelationId,
+    after_stop: PeerMove,
+    _probe: DropProbe,
+}
+
+impl ScriptedPeer for Reentrant {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let runner = self.runner.upgrade().expect("the test holds the runner");
+        assert!(
+            runner.state.try_lock().is_ok(),
+            "a move runs with the lock released"
+        );
+        assert_eq!(
+            runner.poll(self.run),
+            Ok(RunPoll::Idle),
+            "a poll during a move is Idle"
+        );
+        if reply.is_none() {
+            assert_eq!(
+                runner.submit(self.run, task()),
+                Ok(Submitted::Duplicate),
+                "a submission during the first move finds the run"
+            );
+            return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
+        }
+        let other = RunReply::Correlation(id(9, 0x20));
+        assert_eq!(
+            runner.answer(self.run, 1, other),
+            Ok(()),
+            "a repeat during the move delivers nothing"
+        );
+        assert_eq!(runner.stop(self.run), Ok(()), "stop during a move is Ok");
+        self.after_stop.clone()
+    }
+}
+
+#[test]
+fn a_stop_during_a_move_drops_the_move() {
+    let moves = [
+        PeerMove::Ask(RunRequest::ModelCall(vec![2])),
+        PeerMove::Exit,
+        PeerMove::Hang,
+    ];
+    for (draw, after_stop) in (1..).zip(moves) {
+        stop_during_a_move(draw, after_stop);
+    }
+}
+
+/// Runs one `Reentrant` peer under a fresh runner, id and task, whose move after answer 1 stops the run and
+/// returns `after_stop`.
+fn stop_during_a_move(draw: u128, after_stop: PeerMove) {
+    let run = id(9, draw);
+    let submitted =
+        TaskId::mint(Timestamp::from_millis(5), draw).expect("a time inside the id range");
+    let runner = Arc::new(InMemoryRunner::default());
+    let free = Arc::new(Mutex::new(Vec::new()));
+    let (weak, dropped) = (Arc::downgrade(&runner), Arc::clone(&free));
+    runner.on_submit(Box::new(move |given| {
+        let runner = weak.upgrade().expect("the test holds the runner");
+        assert!(
+            runner.state.try_lock().is_ok(),
+            "the factory runs with the lock released"
+        );
+        assert_eq!(given, submitted, "the factory receives the submitted task");
+        assert_eq!(runner.runs(), vec![run], "the run stands accepted");
+        Box::new(Reentrant {
+            runner: Weak::clone(&weak),
+            run,
+            after_stop: after_stop.clone(),
+            _probe: DropProbe {
+                runner: Weak::clone(&weak),
+                free: Arc::clone(&dropped),
+            },
+        })
+    }));
+    assert_eq!(
+        runner.submit(run, submitted),
+        Ok(Submitted::New),
+        "a fresh id is new"
+    );
+    let first = RunPoll::Asked {
+        seq: 1,
+        request: RunRequest::ModelCall(Vec::new()),
+    };
+    assert_eq!(runner.poll(run), Ok(first), "the peer asks request 1");
+    let reply = RunReply::Correlation(id(9, 0x21));
+    assert_eq!(
+        runner.answer(run, 1, reply.clone()),
+        Ok(()),
+        "answer 1 is accepted"
+    );
+    assert_eq!(
+        seen(&free),
+        vec![true],
+        "the runner drops the stopped run's peer with the lock released"
+    );
+    let stopped = RunPoll::Ended(RunEnd::Stopped);
+    assert_eq!(
+        runner.poll(run),
+        Ok(stopped),
+        "the stop during the move holds"
+    );
+    assert_eq!(runner.stop(run), Ok(()), "a second stop is Ok");
+    assert_eq!(
+        runner.log(run),
+        vec![
+            RunEvent::Asked(1),
+            RunEvent::Answered(1, reply),
+            RunEvent::Stopped,
+            RunEvent::Ended(RunEnd::Stopped),
+            RunEvent::Stopped,
+        ],
+        "one delivery, a Stopped for each stop and one end"
+    );
+}
+
+/// Hangs from its start and holds a probe of its drop.
+struct Probed {
+    _probe: DropProbe,
+}
+
+impl ScriptedPeer for Probed {
+    fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+        PeerMove::Hang
+    }
+}
+
+#[test]
+fn a_replaced_factory_and_a_stopped_peer_drop_with_the_lock_released() {
+    let runner = Arc::new(InMemoryRunner::default());
+    let free = Arc::new(Mutex::new(Vec::new()));
+    let peers = DropProbe {
+        runner: Arc::downgrade(&runner),
+        free: Arc::clone(&free),
+    };
+    runner.on_submit(Box::new(move |_| {
+        Box::new(Probed {
+            _probe: DropProbe {
+                runner: Weak::clone(&peers.runner),
+                free: Arc::clone(&peers.free),
+            },
+        })
+    }));
+    let run = id(9, 0x30);
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New), "a fresh id");
+    assert_eq!(seen(&free), Vec::<bool>::new(), "the hanging peer stands");
+    assert_eq!(runner.stop(run), Ok(()), "stop on a live run is Ok");
+    assert_eq!(
+        seen(&free),
+        vec![true],
+        "stop drops the run's peer with the lock released"
+    );
+    runner.on_submit(Box::new(|_| Box::new(Quiet)));
+    assert_eq!(
+        seen(&free),
+        vec![true, true],
+        "the replaced factory drops its captures with the lock released"
+    );
+}
+
+/// A sink that records, at each write, whether the runner's lock was free.
+struct LockProbe<'a> {
+    runner: &'a InMemoryRunner,
+    free: Vec<bool>,
+}
+
+impl fmt::Write for LockProbe<'_> {
+    fn write_str(&mut self, _text: &str) -> fmt::Result {
+        self.free.push(self.runner.state.try_lock().is_ok());
+        Ok(())
+    }
+}
+
+#[test]
+fn debug_writes_with_the_lock_released() {
+    let runner = InMemoryRunner::default();
+    let run = id(9, 0x40);
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New), "a fresh id");
+    let mut sink = LockProbe {
+        runner: &runner,
+        free: Vec::new(),
+    };
+    write!(sink, "{runner:?}").expect("the sink takes every write");
+    assert!(
+        !sink.free.is_empty() && sink.free.iter().all(|free| *free),
+        "every write of the formatter runs with the lock released: {:?}",
+        sink.free
+    );
+    assert_eq!(
+        format!("{runner:?}"),
+        format!(
+            "InMemoryRunner {{ runs: [{run:?}], has_factory: false, armed: Armed {{ submit_dropped: None, \
+             submit_applied: None, answer: None }}, .. }}"
+        ),
+        "the Debug shows the accepted ids, the factory flag and the armed failures"
+    );
+}
+
+#[test]
+fn the_poll_suite_panics_at_its_idle_bound() {
+    // With no factory set, every run's peer hangs from its start, so every poll is Idle.
+    let runner = InMemoryRunner::default();
+    let paces = Cell::new(0);
+    let message = panic_message(|| {
+        conformance_polls(
+            &runner,
+            &|_| {},
+            &|| paces.set(paces.get() + 1),
+            3,
+            task(),
+            1,
+        );
+    });
+    assert_eq!(
+        message,
+        "3 idle polls passed while the suite waited for a request or an end"
+    );
+    assert_eq!(
+        paces.get(),
+        2,
+        "the suite paces after each idle poll below the bound"
+    );
+}
