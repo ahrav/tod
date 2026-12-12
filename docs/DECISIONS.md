@@ -3682,14 +3682,19 @@ answers a cancel that overtook it. The runs take `--test-tool=nextest` on the co
 holds no cargo-mutants configuration file and the baseline under `cargo test` is red in `tod-core`'s sealed
 binary.
 
-### Read grants for pending event IDs and replay of tree cancellation
+### Pending event IDs of any compartment, the task row in the wake check, and replay of tree cancellation
 
-This entry extends the wake-context rule in "Lease renewal, the work queue, the wake context and a cancel that
-reaches the task tree". Intake stores the source cursor's compartment on each event. Its task binding identifies
-the recipient and conveys no read grant. The wake projection therefore requires every scope in the chain to grant
-read access to each pending event's compartment. It reuses the task's grant for events in that compartment. A
-denial ends the call with `Denied(Read)` and returns no partial list. Successful calls keep the same ordering and
-scope-version check. The check uses the event and scopes already loaded by the projection.
+This entry amends the wake-context rule in "Lease renewal, the work queue, the wake context and a cancel that
+reaches the task tree" on two points. First, by the lead's ruling, the pending list holds the id of each pending
+event bound to the task, whatever the event's compartment. Intake stores the source cursor's compartment on each
+event, a listed id grants no read, and `read` judges the event when the run asks for it. The check of a binding
+against the task's compartment belongs to package 2's durable intake, which issue 52 places out of this
+increment's scope, so `wake_context` keeps the three causes of `Denied(Read)` and a binding fault leaves the task
+wakeable. Second, the one version check ahead of the return also covers the task row whose scope chose the chain,
+as `read`'s check covers its actor's task row. A commit to the task row during the call (a renewal, a claim, a
+step, or a write that moves the task to another scope) answers `Contended` with nothing served, and the caller
+repeats the call. The earlier entry's words "the task's rows and the lists get no recheck" now read "the lists get
+no recheck".
 
 The same entry's cancellation guarantee requires the caller to retain the root ID and replay the command after an
 interruption. `next_work` reports claimable tasks and due waits; it does not discover unfinished cancellation

@@ -4142,3 +4142,144 @@ fn a_failure_queued_after_construction_answers_the_next_delivery_of_its_handle()
     );
     assert_eq!(rig.destination.log().len(), 1, "one shared log");
 }
+
+#[test]
+fn a_wake_context_lists_a_pending_event_of_another_compartment_and_its_id_grants_no_read() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let foreign = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let compartment = CompartmentId::of(foreign);
+    let elsewhere = SourceId::new("elsewhere").unwrap();
+    let cursor = SourceCursor::new(
+        elsewhere.clone(),
+        STALE_AFTER_MS,
+        foreign,
+        compartment,
+        rig.at(),
+    );
+    rig.put(Record::SourceCursor(cursor));
+    let before = rig.kernel.wake_context(lease.task).unwrap();
+    rig.ports
+        .intake()
+        .push(&elsewhere, arrival("foreign").with_task(lease.task));
+    let outcome = rig.kernel.intake(&elsewhere, 8).unwrap();
+    let [event] = outcome.stored[..] else {
+        panic!("intake stored {:?} for one arrival", outcome.stored);
+    };
+    let stored = rig.event(event);
+    assert_eq!(
+        (stored.compartment, stored.task, stored.status),
+        (compartment, Some(lease.task), EventStatus::Pending),
+        "the source's compartment, bound to the task"
+    );
+    let scope = match rig.row(&Key::Scope(rig.scope)).into_record() {
+        Record::Scope(scope) => scope,
+        other => panic!("{other:?} under a scope key"),
+    };
+    assert!(
+        !scope.authority.can_read(compartment),
+        "the chain lacks the event's compartment"
+    );
+    let (snapshot_before, commits) = (snapshot(rig.observer()), rig.observer().commits());
+    let context = rig.kernel.wake_context(lease.task).unwrap();
+    assert_eq!(
+        snapshot(rig.observer()),
+        snapshot_before,
+        "the wake writes nothing"
+    );
+    assert_eq!(
+        rig.observer().commits(),
+        commits,
+        "the wake commits nothing"
+    );
+    let mut pending = before.pending_events.clone();
+    pending.push(event);
+    pending.sort_unstable();
+    assert_eq!(context.pending_events, pending, "every bound pending id");
+    let mut rest = context.clone();
+    rest.pending_events = before.pending_events.clone();
+    assert_eq!(rest, before, "only the pending list differs");
+    let read = || rig.kernel.read(lease.task, &Key::Event(event));
+    assert_refused(
+        rig.observer(),
+        rig.observer(),
+        &rig.destination,
+        DENIED,
+        read,
+    );
+}
+
+#[test]
+fn a_wake_context_answers_contended_when_its_task_row_moves_before_the_scope_loads() {
+    let (rig, hooked) = Rig::over(Hooked::over);
+    let compartment = CompartmentId::of(rig.scope);
+    let mut placed = [(); 2].map(|()| {
+        let id = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        rig.put(Record::Scope(rig.scope_record(id, Some(rig.scope), &[])));
+        id
+    });
+    placed.sort();
+    let [old, new] = placed;
+    let task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let row = Task::new(task, Serves::Goal, old, compartment, rig.at());
+    rig.put(Record::Task(row));
+    let call = || rig.kernel.wake_context(task);
+    assert_refused(
+        rig.observer(),
+        hooked.records(),
+        &rig.destination,
+        DENIED,
+        call,
+    );
+
+    let (row, version) = rig.task(task);
+    let widened = rig.scope_record(old, Some(rig.scope), &[rig.scope]);
+    let swap = Transaction::new()
+        .put(
+            Record::Task(Task {
+                scope: new,
+                ..row.clone()
+            }),
+            Expect::Version(version),
+        )
+        .put(
+            Record::Scope(widened),
+            Expect::Version(rig.row(&Key::Scope(old)).version()),
+        );
+    let handoff = Handoff::new();
+    let (hand, watch) = (handoff.clone(), rig.worker_store());
+    hooked.after_get(Key::Task(task), move || {
+        assert_eq!(watch.commit(swap), Ok(()));
+        hand.hand(&watch);
+    });
+    let call = || rig.kernel.wake_context(task);
+    let contended = KernelError::Contended;
+    assert_refused_after_hook(
+        rig.observer(),
+        hooked.records(),
+        &rig.destination,
+        &handoff,
+        contended,
+        call,
+    );
+    assert_eq!(hooked.ran().after_get, 1, "the task moved after its read");
+    let call = || rig.kernel.wake_context(task);
+    assert_refused(
+        rig.observer(),
+        hooked.records(),
+        &rig.destination,
+        DENIED,
+        call,
+    );
+
+    rig.put(Record::Task(Task {
+        scope: old,
+        ..rig.task(task).0
+    }));
+    let served = rig.kernel.wake_context(task).unwrap();
+    assert_eq!(
+        (served.task.scope, served.goal_versions.len()),
+        (old, 2),
+        "served once the task's own scope grants"
+    );
+}
