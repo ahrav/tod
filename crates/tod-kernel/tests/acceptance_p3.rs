@@ -1698,8 +1698,12 @@ mod acceptance {
             let mut wide_operations: Vec<OperationId> = (0..=page)
                 .map(|n| {
                     let kind = EffectKind::new(&format!("wide-{n}-{}", stream.draw())).unwrap();
+                    let id =
+                        OperationId::derive(compartment, wide, Serves::Goal, &kind, &tracker());
                     let effect = EffectRequest::new(kind, tracker(), vec![]);
-                    holder.kernel.request_effect(&wide_lease, effect).unwrap()
+                    let requested = holder.kernel.request_effect(&wide_lease, effect);
+                    assert_eq!(requested, Ok(id), "{run}: the wide operation {n}");
+                    id
                 })
                 .collect();
             wide_operations.sort();
