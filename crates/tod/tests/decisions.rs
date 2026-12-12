@@ -70,20 +70,34 @@ mod tree {
     fn walk_reports_the_tail_faults_of_an_entry() {
         let scratch = scratch("decisions-tail");
         let docs = scratch.join("docs");
-        let dir = docs.join("decisions");
+        let (dir, legacy) = (docs.join("decisions"), docs.join("DECISIONS.md"));
         let (readme, entry) = (dir.join("README.md"), dir.join("12-a.md"));
+        let second = dir.join("13-B.md");
         fs::create_dir(&scratch).unwrap();
         fs::create_dir(&docs).unwrap();
         fs::create_dir(&dir).unwrap();
+        File::create(&legacy).unwrap();
         fs::write(&readme, "- Records\n").unwrap();
         fs::write(&entry, "# T\nArea: Records\nX\n").unwrap();
+        fs::write(&second, "# T\nArea: X\n\nText.").unwrap();
         let report = walk(&docs);
+        fs::remove_file(&second).unwrap();
         fs::remove_file(&entry).unwrap();
         fs::remove_file(&readme).unwrap();
+        fs::remove_file(&legacy).unwrap();
         fs::remove_dir(&dir).unwrap();
         fs::remove_dir(&docs).unwrap();
         fs::remove_dir(&scratch).unwrap();
-        assert_eq!(report, ["12-a.md: line 3 is not empty"]);
+        assert_eq!(
+            report,
+            [
+                "12-a.md: line 3 is not empty",
+                "13-B.md: line 2 is not `Area: ` and a listed area",
+                "13-B.md: the name is not <ticket>-<slug>.md",
+                "13-B.md: the text does not end with one line end",
+                "docs/DECISIONS.md: a decision file stands outside docs/decisions/",
+            ]
+        );
     }
 
     /// The process id and the time in the scratch name reduce the risk of a collision with a directory that an
@@ -488,7 +502,7 @@ fn each_rule_refuses_its_broken_case() {
         "line 3 is not empty",
         "the text does not end with one line end",
     );
-    let tails: [(&[u8], &[&str]); 9] = [
+    let tails: [(&[u8], &[&str]); 13] = [
         (b"\nText.\n", &[]),
         (b"\r\nText.\r\n", &[]),
         (b"X\n", &[line_3]),
@@ -498,6 +512,10 @@ fn each_rule_refuses_its_broken_case() {
         (b"\n", &[line_end]),
         (b"X", &[line_3, line_end]),
         (b"\nText.\r", &[line_end]),
+        (b" \n", &[line_3]),
+        (b"\r", &[line_3, line_end]),
+        (b"\r\nText.\r\n\r\n", &[line_end]),
+        (b"\nText.\n \n", &[]),
     ];
     for (tail, faults) in tails {
         assert_eq!(
