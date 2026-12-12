@@ -14,7 +14,7 @@ search of `crates/tod-sim/src` free of `impl Drop` without an exception.
 (decision 17)" (`64-limbo-runs-twelve-fault-modes-over-one-keyed-destination-dec.md`) has each episode take two
 values from each 128-bit draw, high half first. The LIMBO harness keeps that split beside `seed::below`, which
 takes one stream value for each decision: moving the harness to `below` would change every seed's plan and the
-known answers that its unit tests pin. A later harness, such as `pm_week`, draws through `below`.
+known answers that its unit tests pin. A later harness, such as `pm_week`, takes each decision through `below`.
 
 **The rules of "The crate's rules" that the harness departs from, by name.**
 
