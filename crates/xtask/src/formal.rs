@@ -1,0 +1,375 @@
+//! The runner `cargo xtask formal [--row <ledger row id>]`: one line a lane on standard output, a captured
+//! tool run on standard error behind the line of a lane that ran its command and did not pass, and the status
+//! of decision 10.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use crate::kani;
+use crate::lanes::{LANES, Lane, Tool};
+
+const USAGE: &str = "usage: cargo xtask formal [--row <ledger row id>]";
+
+/// The project file whose `tools` lines hold the pins, from the root.
+const PROJECT: &str = "verification/project.yaml";
+
+/// A lane's verdict: `pass`, `FAIL` with its detail, or `UNRUN` with its cause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail(String),
+    Unrun(String),
+}
+
+impl Verdict {
+    /// The text that ends the lane's line.
+    pub fn text(&self) -> String {
+        match self {
+            Verdict::Pass => "pass".to_string(),
+            Verdict::Fail(detail) if detail.is_empty() => "FAIL".to_string(),
+            Verdict::Fail(detail) => format!("FAIL {detail}"),
+            Verdict::Unrun(cause) => format!("UNRUN {cause}"),
+        }
+    }
+}
+
+/// Runs the lanes that the arguments select and returns the status: 1 where a lane is `FAIL`, else 2 where
+/// a lane is `UNRUN` or the command line is refused, else 0.
+pub fn main(args: Option<&[String]>) -> u8 {
+    let lanes: Vec<&Lane> = match args.unwrap_or_default() {
+        [formal] if formal == "formal" => LANES.iter().collect(),
+        [formal, flag, id] if formal == "formal" && flag == "--row" => {
+            match LANES.iter().find(|lane| lane.rows.contains(&id.as_str())) {
+                Some(lane) => vec![lane],
+                None => {
+                    eprintln!("formal: no lane judges the row {id}");
+                    return 2;
+                }
+            }
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+    let root = root();
+    let project = std::fs::read_to_string(root.join(PROJECT)).unwrap_or_default();
+    let pins = pins(&project);
+    let mut verdicts = Vec::new();
+    for lane in lanes {
+        let (verdict, run) = run_lane(lane, root, &pins);
+        println!("{}{}", prefix(lane, &pins), verdict.text());
+        if let Some(run) = run.filter(|_| verdict != Verdict::Pass) {
+            let mut err = std::io::stderr().lock();
+            // A failed write to standard error leaves the line and the status as they are.
+            let _ = err
+                .write_all(&run.stdout)
+                .and_then(|()| err.write_all(&run.stderr));
+        }
+        verdicts.push(verdict);
+    }
+    status(&verdicts)
+}
+
+/// The status of decision 10 over the lanes' verdicts.
+pub fn status(verdicts: &[Verdict]) -> u8 {
+    if verdicts.iter().any(|v| matches!(v, Verdict::Fail(_))) {
+        1
+    } else if verdicts.iter().any(|v| matches!(v, Verdict::Unrun(_))) {
+        2
+    } else {
+        0
+    }
+}
+
+/// The workspace's root: two directories above the script crate's manifest directory, fixed at build time.
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("the script crate's manifest directory stands two directories below the root")
+}
+
+/// The claim prefix of a lane's line, rendered from the table and the pins and ending with `: `.
+pub fn prefix(lane: &Lane, pins: &[(&str, &str)]) -> String {
+    let versions: Vec<String> = lane
+        .tools
+        .iter()
+        .map(|tool| format!("{tool} {}", pin(pins, tool).unwrap_or("unpinned")))
+        .collect();
+    let counts = match lane.tool {
+        Tool::Kani { covers, .. } => format!("{covers} covers"),
+    };
+    format!(
+        "formal: {} {} {} [{}; {counts}] {}: ",
+        lane.name,
+        lane.tool.name(),
+        lane.label,
+        lane.bounds,
+        versions.join(" ")
+    )
+}
+
+/// The pins: the lines behind the line `tools:` while each starts `  - `, each split at its first space
+/// into a name and a version.
+pub fn pins(project: &str) -> Vec<(&str, &str)> {
+    project
+        .lines()
+        .skip_while(|line| *line != "tools:")
+        .skip(1)
+        .map_while(|line| line.strip_prefix("  - "))
+        .filter_map(|pin| pin.split_once(' '))
+        .filter(|(_, version)| !version.is_empty())
+        .collect()
+}
+
+fn pin<'a>(pins: &[(&str, &'a str)], tool: &str) -> Option<&'a str> {
+    pins.iter()
+        .find(|(name, _)| *name == tool)
+        .map(|(_, version)| *version)
+}
+
+/// Rule 2: the first of the lane's tools that has no pin line.
+pub fn no_pin(tools: &[&str], pins: &[(&str, &str)]) -> Option<String> {
+    tools
+        .iter()
+        .find(|tool| pin(pins, tool).is_none())
+        .map(|tool| format!("no pin for {tool}"))
+}
+
+/// Rules 3 and 4 over the probe's standard output, `None` where the probe did not start or ended nonzero.
+/// `start` gives the start of a tool's version line. A version line passes where it holds the pinned version
+/// as a whole token: no digit, letter or dot stands on either side of it.
+pub fn probe_cause(
+    tools: &[&str],
+    pins: &[(&str, &str)],
+    probe: Option<&str>,
+    start: fn(&str) -> Option<&'static str>,
+) -> Option<String> {
+    let version_line = |tool: &str| {
+        let start = start(tool)?;
+        probe?.lines().find(|line| line.starts_with(start))
+    };
+    if let Some(tool) = tools.iter().find(|tool| version_line(tool).is_none()) {
+        return Some(format!("{tool} absent"));
+    }
+    tools.iter().find_map(|tool| {
+        let (line, version) = (version_line(tool)?, pin(pins, tool)?);
+        (!holds_token(line, version)).then(|| format!("{tool} {line}, pinned {version}"))
+    })
+}
+
+fn holds_token(line: &str, token: &str) -> bool {
+    let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '.'));
+    line.match_indices(token).any(|(i, _)| {
+        edge(line[..i].chars().next_back()) && edge(line[i + token.len()..].chars().next())
+    })
+}
+
+/// One lane: the rules before its command, then its command and the tool's reader. The captured run comes
+/// back where the command started.
+fn run_lane(lane: &Lane, root: &Path, pins: &[(&str, &str)]) -> (Verdict, Option<Output>) {
+    let Tool::Kani { harness, covers } = lane.tool;
+    let read = |path: &str| std::fs::read_to_string(root.join(path));
+    let table = match (read(kani::ROOT_MANIFEST), read(kani::CORE_MANIFEST)) {
+        (Ok(root_text), Ok(core_text)) => kani::table_cause(&root_text, &core_text),
+        (Err(_), _) => Some(format!("kani table: {} unreadable", kani::ROOT_MANIFEST)),
+        (_, Err(_)) => Some(format!("kani table: {} unreadable", kani::CORE_MANIFEST)),
+    };
+    if let Some(cause) = table.or_else(|| no_pin(lane.tools, pins)) {
+        return (Verdict::Unrun(cause), None);
+    }
+    let probe = cargo(root, &kani::PROBE).filter(|run| run.status.success());
+    let probe = probe.map(|run| String::from_utf8_lossy(&run.stdout).into_owned());
+    if let Some(cause) = probe_cause(lane.tools, pins, probe.as_deref(), kani::version_line_start) {
+        return (Verdict::Unrun(cause), None);
+    }
+    let Some(run) = cargo(root, &kani::command(harness)) else {
+        return (kani::verdict(covers, None, "", ""), None);
+    };
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    (
+        kani::verdict(covers, run.status.code(), &out, &err),
+        Some(run),
+    )
+}
+
+/// Runs `cargo <args>` at the root and captures it, `None` where it did not start. The child's `PWD` names
+/// the root, and the variables that `cargo run` sets for the script crate's binary are removed, so the child
+/// sees the environment of a shell at the root.
+fn cargo(root: &Path, args: &[&str]) -> Option<Output> {
+    let mut command = Command::new("cargo");
+    command.args(args).current_dir(root).env("PWD", root);
+    for (key, _) in std::env::vars_os() {
+        let key_text = key.to_string_lossy();
+        if key_text == "CARGO"
+            || key_text.starts_with("CARGO_PKG_")
+            || key_text.starts_with("CARGO_MANIFEST_")
+            || matches!(
+                &*key_text,
+                "CARGO_CRATE_NAME" | "CARGO_BIN_NAME" | "CARGO_PRIMARY_PACKAGE"
+            )
+        {
+            command.env_remove(&key);
+        }
+    }
+    command.output().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PINS: &[(&str, &str)] = &[("kani", "0.68.0"), ("cbmc", "6.11.0")];
+    const PROBE: &str = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0\n";
+
+    fn cause(probe: Option<&str>) -> Option<String> {
+        probe_cause(&["kani", "cbmc"], PINS, probe, kani::version_line_start)
+    }
+
+    #[test]
+    fn a_pass_prints_the_three_lines_of_issue_97() {
+        let lines: Vec<String> = LANES
+            .iter()
+            .map(|lane| prefix(lane, PINS) + &Verdict::Pass.text())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "formal: kani-i2 kani exhaustive-within-bounds [identity, every id, both tags, texts of 0 to 4 bytes, \
+                 unwind 75, 2 assumptions; state, all 15 pairs; 8 covers] kani 0.68.0 cbmc 6.11.0: pass",
+                "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] kani \
+                 0.68.0 cbmc 6.11.0: pass",
+                "formal: kani-i6 kani exhaustive-within-bounds [every pair of 64-bit tokens and row presence, no loop, \
+                 no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: pass",
+            ]
+        );
+    }
+
+    #[test]
+    fn another_pinned_count_or_pin_gives_another_claim_prefix() {
+        let lane = &LANES[1];
+        let other = Lane {
+            tool: Tool::Kani {
+                harness: "kani_i3_wait_settles_once",
+                covers: 8,
+            },
+            ..*lane
+        };
+        assert_ne!(prefix(&other, PINS), prefix(lane, PINS));
+        assert!(prefix(&other, PINS).contains("; 8 covers] "));
+        let off = prefix(lane, &[("kani", "0.69.0")]);
+        assert!(off.ends_with("] kani 0.69.0 cbmc unpinned: "), "{off}");
+    }
+
+    #[test]
+    fn the_pins_are_the_tools_lines_of_the_project_file() {
+        let project = include_str!("../../../verification/project.yaml");
+        let read = pins(project);
+        assert_eq!(&read[..2], PINS);
+        assert_eq!(read.len(), 5);
+        assert_eq!(
+            pins("tools:\n  - kani\n  - cbmc 6.11.0\nnext:\n  - kani 0.68.0\n"),
+            [("cbmc", "6.11.0")]
+        );
+    }
+
+    #[test]
+    fn a_probe_passes_only_on_a_version_line_that_holds_the_pinned_version_as_a_token() {
+        assert_eq!(cause(Some(PROBE)), None);
+        assert_eq!(
+            cause(Some("Kani Rust Verifier 0.68.0\nCBMC version 6.11.0\n")),
+            None
+        );
+        let longer = "Kani Rust Verifier 0.68.01 (cargo plugin)";
+        assert_eq!(
+            cause(Some(&format!("{longer}\nCBMC 6.11.0\n"))),
+            Some(format!("kani {longer}, pinned 0.68.0"))
+        );
+        let other = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.12.0\n";
+        assert_eq!(
+            cause(Some(other)),
+            Some("cbmc CBMC 6.12.0, pinned 6.11.0".to_string())
+        );
+        assert_eq!(
+            cause(Some("CBMC v6.11.0\nKani Rust Verifier 0.68.0\n")),
+            Some("cbmc CBMC v6.11.0, pinned 6.11.0".to_string())
+        );
+        assert_eq!(cause(None), Some("kani absent".to_string()));
+        assert_eq!(cause(Some("")), Some("kani absent".to_string()));
+        assert_eq!(
+            cause(Some("Kani Rust Verifier 0.68.0\n")),
+            Some("cbmc absent".to_string())
+        );
+        assert_eq!(
+            no_pin(&["kani", "cbmc"], &[("cbmc", "6.11.0")]),
+            Some("no pin for kani".to_string())
+        );
+        assert_eq!(
+            no_pin(&["kani", "cbmc"], &[("kani", "0.68.0")]),
+            Some("no pin for cbmc".to_string())
+        );
+        assert_eq!(no_pin(&["kani", "cbmc"], PINS), None);
+    }
+
+    #[test]
+    fn a_fail_comes_before_an_unrun_and_an_unrun_before_a_pass() {
+        let (pass, fail, unrun) = (
+            Verdict::Pass,
+            Verdict::Fail(String::new()),
+            Verdict::Unrun("kani absent".into()),
+        );
+        assert_eq!(status(&[pass.clone(), pass.clone(), pass.clone()]), 0);
+        assert_eq!(status(&[unrun.clone(), fail.clone(), pass.clone()]), 1);
+        assert_eq!(status(&[pass.clone(), unrun, pass]), 2);
+        assert_eq!(fail.text(), "FAIL");
+    }
+
+    #[test]
+    fn a_refused_command_line_and_a_row_no_lane_judges_end_with_status_2_before_any_lane() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for args in [
+            &[][..],
+            &["formal", "--record"],
+            &["formal", "--row"],
+            &["formal", "extra"],
+            &["lint"],
+            &["formal", "--row", "model-i2"],
+            &["formal", "--row", "model-code-link"],
+            &["formal", "--row", ""],
+            &["formal", "--row", "i3-wait-settles-once", "--record"],
+        ] {
+            assert_eq!(main(Some(&words(args))), 2, "{args:?}");
+        }
+        assert_eq!(main(None), 2);
+    }
+
+    #[test]
+    fn each_row_has_one_lane_and_each_lane_pins_its_rows_cover_count() {
+        let ledger = include_str!("../../../verification/ledger.json");
+        for lane in LANES {
+            let Tool::Kani { covers, .. } = lane.tool;
+            for row in lane.rows {
+                let at = ledger
+                    .find(&format!("\"id\": \"{row}\""))
+                    .expect("the row stands in the ledger");
+                let witness = &ledger[at..][ledger[at..].find("\"witness\"").unwrap()..];
+                let expect =
+                    format!("\"expect\": \"{covers} of {covers} cover properties satisfied\"");
+                assert!(
+                    witness[..witness.find('}').unwrap()].contains(&expect),
+                    "{row}"
+                );
+                assert_eq!(
+                    LANES.iter().filter(|l| l.rows.contains(row)).count(),
+                    1,
+                    "{row}"
+                );
+            }
+            let bad = |c: char| c == '"' || c == '\\' || c == ']' || c.is_control();
+            assert!(!lane.bounds.contains(bad), "{}", lane.name);
+        }
+    }
+}
