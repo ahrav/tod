@@ -560,8 +560,9 @@ mod conformance {
             Faulty::judged(Fault::LookupMissesRaced);
         }
 
-        /// One `deliver` call as a `Recording` handle received it.
+        /// One `deliver` or `lookup` call as a `Recording` handle received it. For `lookup`, `payload` is empty.
         struct Call {
+            verb: &'static str,
             side: usize,
             id: OperationId,
             task: TaskId,
@@ -569,26 +570,34 @@ mod conformance {
             payload: Vec<u8>,
         }
 
-        /// A handle of one in-memory store that lists each `deliver` call before it forwards the call.
+        /// `Recording` logs each `deliver` and `lookup` before forwarding the call to `store`.
         struct Recording<'a> {
             side: usize,
             store: &'a InMemoryDestination,
             calls: &'a Mutex<Vec<Call>>,
         }
 
-        impl Destination for Recording<'_> {
-            fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        impl Recording<'_> {
+            fn note(&self, verb: &'static str, operation: &Operation, payload: &[u8]) {
                 self.calls.lock().expect("no holder panicked").push(Call {
+                    verb,
                     side: self.side,
                     id: operation.id,
                     task: operation.task,
                     hash: operation.payload_hash,
                     payload: payload.to_vec(),
                 });
+            }
+        }
+
+        impl Destination for Recording<'_> {
+            fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+                self.note("deliver", operation, payload);
                 self.store.deliver(operation, payload)
             }
 
             fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+                self.note("lookup", operation, &[]);
                 self.store.lookup(operation)
             }
         }
@@ -612,10 +621,44 @@ mod conformance {
             conformance_shared(&handle(0), &handle(1), &tracker, payloads, &observe, 8);
 
             let calls = calls.into_inner().expect("no holder panicked");
-            let (sequential, concurrent) = calls.split_at(3);
+            let step = |call: &Call| (call.verb, call.side, call.id);
+            let (prefix, rounds) = calls.split_at(7);
+            let (first, reverse) = (prefix[1].id, prefix[5].id);
+            assert_eq!(
+                prefix.iter().map(step).collect::<Vec<_>>(),
+                [
+                    ("lookup", 1, first),
+                    ("deliver", 0, first),
+                    ("lookup", 1, first),
+                    ("deliver", 1, first),
+                    ("lookup", 0, reverse),
+                    ("deliver", 1, reverse),
+                    ("lookup", 0, reverse)
+                ],
+                "in sequence, each lookup of an id comes once before its first delivery and once after it"
+            );
+            assert_eq!(
+                rounds.len(),
+                33 * 10,
+                "33 rounds of eight deliveries and two lookups"
+            );
+            for round in rounds.chunks(10) {
+                let id = round[0].id;
+                assert!(
+                    round[..8].iter().all(|call| call.verb == "deliver"),
+                    "a round starts with its eight deliveries"
+                );
+                assert_eq!(
+                    round[8..].iter().map(step).collect::<Vec<_>>(),
+                    [("lookup", 0, id), ("lookup", 1, id)],
+                    "each handle looks the round's id up after the race"
+                );
+            }
+            let delivered: Vec<&Call> =
+                calls.iter().filter(|call| call.verb == "deliver").collect();
+            let (sequential, concurrent) = delivered.split_at(3);
             let (retries, raced) = concurrent.split_at(8);
-            let sent = |call: &Call| (call.side, call.id, call.payload.clone());
-            let (first, reverse) = (sequential[0].id, sequential[2].id);
+            let sent = |call: &&Call| (call.side, call.id, call.payload.clone());
             assert_eq!(
                 sequential.iter().map(sent).collect::<Vec<_>>(),
                 [
@@ -644,7 +687,7 @@ mod conformance {
                     .all(|call| call.id == first && call.payload == b"two"),
                 "both handles retry the known write with different bytes from the original"
             );
-            for call in &calls {
+            for call in &delivered {
                 assert_eq!(
                     call.task, tasks[call.side],
                     "each handle delivers records of one task"
