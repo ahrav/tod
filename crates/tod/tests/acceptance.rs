@@ -1,3 +1,8 @@
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+#[path = "../../tod-blob-fs/tests/support/scratch.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod scratch;
+
 mod acceptance {
     mod p1 {
         mod prompt_rebuilt_exactly {
@@ -1232,6 +1237,117 @@ mod acceptance {
                 let seed = seed();
                 let ports = InMemoryPorts::new(seed);
                 scenario(seed, &mut || ports.ports());
+            }
+
+            #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+            #[test]
+            fn on_disk() {
+                use tod::stores;
+                use tod_blob_fs::{Durability, FsBlobStore};
+                use tod_store_sqlite::SqliteStore;
+
+                let seed = seed();
+                let dir = crate::scratch::Scratch::new(
+                    std::path::Path::new(env!("CARGO_TARGET_TMPDIR")),
+                    "prompt-rebuilt-exactly-on-disk",
+                    Some(seed),
+                );
+                // The session puts and reads in the compartments of the home and the foreign context alone. commentlint: allow(JUDGE)
+                let databases =
+                    [context(1).compartment, context(2).compartment].map(|compartment| {
+                        let bytes = compartment.scope().to_bytes();
+                        bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                            + ".db"
+                    });
+                let made_blobs = |blobs: std::path::PathBuf| {
+                    let blobs = dir.made_dir(blobs);
+                    dir.made_file(blobs.join("LAYOUT"));
+                    for database in &databases {
+                        dir.made_database(blobs.join(database));
+                    }
+                };
+                let root = dir.made_dir(dir.join("stores"));
+                let records = dir.made_dir(root.join(stores::RECORDS));
+                dir.made_database(records.join("store.db"));
+                made_blobs(root.join(stores::BLOBS));
+                made_blobs(dir.join("new-blobs"));
+                let memory = InMemoryPorts::new(seed);
+                let mut held: Option<(Arc<SqliteStore>, Arc<FsBlobStore>)> = None;
+                let mut opens = 0;
+                scenario(seed, &mut || {
+                    opens += 1;
+                    let opened = match held.take() {
+                        None => stores::create(&root),
+                        Some((records, blobs)) => {
+                            assert_eq!(
+                                Arc::strong_count(&records),
+                                1,
+                                "a record store reference is alive"
+                            );
+                            assert_eq!(
+                                Arc::strong_count(&blobs),
+                                1,
+                                "a blob store reference is alive"
+                            );
+                            drop((records, blobs));
+                            stores::open(&root)
+                        }
+                    };
+                    let (records, blobs) = opened.expect("the stores open");
+                    let (records, blobs) = (Arc::new(records), Arc::new(blobs));
+                    held = Some((Arc::clone(&records), Arc::clone(&blobs)));
+                    Ports {
+                        record_store: records,
+                        blob_store: blobs,
+                        ..memory.ports()
+                    }
+                });
+
+                assert_eq!(opens, 2, "the scenario reopened the stores once");
+                for made in [
+                    root.clone(),
+                    root.join(stores::RECORDS),
+                    root.join(stores::BLOBS),
+                ] {
+                    dir.made_dir(made);
+                }
+                // Pairing the stored records with a new, empty blob store isolates `MissingManifest`. commentlint: allow(JUDGE)
+                let (records, _) = held.take().expect("the scenario opened the stores");
+                let empty = FsBlobStore::create(&dir.join("new-blobs"), Durability::Full)
+                    .expect("a new blob store is made");
+                dir.made_dir(dir.join("new-blobs"));
+                let ports = Ports {
+                    record_store: records,
+                    blob_store: Arc::new(empty),
+                    ..memory.ports()
+                };
+                let requests: Vec<TraceId> = ports
+                    .record_store
+                    .scan(RecordKind::TraceEntry)
+                    .expect("the store scans")
+                    .into_iter()
+                    .filter_map(|row| match row.into_record() {
+                        Record::TraceEntry(entry)
+                            if entry.kind == TraceLabel::Request.kind()
+                                && matches!(entry.payload_ref, PayloadRef::Stored(_)) =>
+                        {
+                            Some(entry.id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(requests.len() >= 16, "the session's requests are stored");
+                for request in requests {
+                    assert_eq!(
+                        trace_error(kernel(ports.clone()).rebuild_prompt(request)),
+                        TraceError::MissingManifest
+                    );
+                }
+                drop(ports);
+                dir.finish();
             }
         }
     }

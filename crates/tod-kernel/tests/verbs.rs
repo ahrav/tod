@@ -4150,6 +4150,48 @@ fn a_verb_over_a_page_that_repeats_returns_unavailable_and_commits_nothing() {
     assert_eq!(rig.task(lease.task).0.state, TaskState::Done);
 }
 
+/// A correlation page whose first row is eligible and whose later row repeats or precedes it ends both
+/// registrations with `Unavailable` before any commit: the matching helper checks every row of the page it
+/// reads, also past its first match.
+#[test]
+fn a_registration_over_a_page_out_of_key_order_returns_unavailable_and_commits_nothing() {
+    for how in [Misorder::Reverse, Misorder::RepeatHead] {
+        let (rig, store) = Rig::over(Hooked::over);
+        let lease = rig.leased_task("goal");
+        let shared = rig.correlation();
+        let first = completion(&rig, "first", shared, None);
+        let second = completion(&rig, "second", shared, None);
+        assert!(first < second, "the events sort in mint order");
+        store.misorder_pages(how);
+        let request = || wait_on(shared, START + 50);
+        let calls: [&dyn Fn() -> Result<(), KernelError>; 2] = [
+            &|| rig.kernel.register_wait(&lease, request()).map(drop),
+            &|| {
+                let step = Step::new(vec![], vec![request()], vec![], StepEnd::Continue);
+                rig.kernel.commit_step(&lease, step)
+            },
+        ];
+        for call in calls {
+            assert_refused(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                KernelError::Unavailable,
+                call,
+            );
+        }
+        // The same registration over a store whose pages keep key order handles the first event.
+        let forward = rig.other_worker();
+        assert_eq!(
+            forward.register_wait(&lease, request()),
+            Ok(WaitState::Completed),
+            "{how:?}"
+        );
+        assert_eq!(rig.event(first).status, EventStatus::Handled, "{how:?}");
+        assert_eq!(rig.event_status(second), EventStatus::Pending, "{how:?}");
+    }
+}
+
 #[test]
 #[should_panic(expected = "a walk over a repeating store ends")]
 fn the_hooked_store_panics_on_a_walk_that_keeps_reading_a_repeated_page() {
