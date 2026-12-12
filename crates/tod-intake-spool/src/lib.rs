@@ -68,9 +68,13 @@ const HOLD_STEP: &str = "hold the close checkpoint";
 const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
 const HEADER: &str = "read the log's header";
-/// The pinned engine's `walFramePage` computes `(frame + 33) / 4096` in 32 bits, so a log of 2^32 - 33 frames commentlint: allow(JUDGE)
-/// or more recovers one hash page; the bound stays 4,096 frames below that count. commentlint: allow(JUDGE)
-const MAX_FRAMES: u64 = u32::MAX as u64 - 4_096;
+/// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
+/// `unixShmMap` rounds the requested region count up to a multiple of `max(1, system page size / 32 KiB)`, and
+/// a count past 65,535 wraps that field. With 256 KiB system pages (8 regions per group), the last region
+/// mapped is 65,535 - 8, and smaller pages map that region too. `walFramePage` puts frame f in region
+/// (f + 33) / 4,096: the first region holds 4,062 frames beside the index's 136-byte header, and each later one
+/// holds 4,096. The bound is the last frame of region 65,527, below the 2^32 - 33 frames where that sum wraps.
+const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 /// The engine numbers pages in 32 bits and keeps the largest number free.
 const MAX_PAGES: u64 = 0xFFFF_FFFE;
 const GROWTH: u64 = 8_192;

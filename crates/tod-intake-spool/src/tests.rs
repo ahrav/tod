@@ -3223,8 +3223,38 @@ fn prefix(log: &Path, length: usize) -> Vec<u8> {
     bytes
 }
 
+/// The count of frames that the pinned engine's Unix index maps, as `MAX_FRAMES`'s rustdoc derives it: the first
+/// region's 4,062 frames and 4,096 frames for each region up to 65,527.
+const INDEX_FRAMES: u64 = 268_402_654;
+
+/// `MAX_FRAMES` is the last frame whose index region the pinned engine's Unix index maps for every group of up
+/// to 8 regions a mapping. `walFramePage` puts frame f in region (f + 33) / 4,096, and `unixShmMap` asks for the
+/// regions up to that one as whole groups, a count that its 16-bit `nRegion` holds up to 65,535.
+#[test]
+fn the_frame_bound_is_the_last_frame_the_engines_unix_index_maps() {
+    let region = |frame: u64| (frame + 33) / 4_096;
+    let request = |frame: u64, group: u64| (region(frame) + group) / group * group;
+    assert_eq!(super::MAX_FRAMES, INDEX_FRAMES, "the bound is the index's");
+    assert_eq!(
+        (region(4_062), region(4_063), region(INDEX_FRAMES)),
+        (0, 1, 65_527),
+        "the first region holds 4,062 frames and the bound's frame stands in region 65,527"
+    );
+    for group in [1, 2, 4, 8] {
+        assert!(
+            request(INDEX_FRAMES, group) <= u64::from(u16::MAX),
+            "the bound's region maps in groups of {group}"
+        );
+    }
+    assert!(
+        request(INDEX_FRAMES + 1, 8) > u64::from(u16::MAX),
+        "the next frame's request passes the counter in groups of 8"
+    );
+}
+
 /// The engine sums a frame's number and 33 in 32 bits to find its hash page, so a log of 2^32 - 33 frames or
-/// more reads as one page of 4,062 frames and drops its later commits.
+/// more reads as one page of 4,062 frames and drops its later commits; its Unix index counts its regions in 16
+/// bits, so `open` refuses a log past `INDEX_FRAMES` frames, the old bound of `u32::MAX - 4096` among them.
 #[test]
 fn open_refuses_a_log_whose_frame_count_wraps_the_engines_hash_pages() {
     let mut case = case("frame-hash-wrap");
@@ -3244,7 +3274,8 @@ fn open_refuses_a_log_whose_frame_count_wraps_the_engines_hash_pages() {
     for count in [
         u64::from(u32::MAX),
         u64::from(u32::MAX) - 32,
-        super::MAX_FRAMES + 1,
+        u64::from(u32::MAX) - 4_096,
+        INDEX_FRAMES + 1,
     ] {
         set_len(&log, 32 + count * 536);
         let before = (entries(&dir), index());
@@ -3268,7 +3299,7 @@ fn open_refuses_a_log_whose_frame_count_wraps_the_engines_hash_pages() {
             "the refusal keeps the log's frames"
         );
     }
-    set_len(&log, 32 + super::MAX_FRAMES * 536);
+    set_len(&log, 32 + INDEX_FRAMES * 536);
     let handle = IntakeSpool::open(&dir).expect("a log at the bound opens");
     let batch = handle
         .read(&source("producer"), Position::START, 4)
@@ -3434,7 +3465,7 @@ fn a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_
     case.remove();
 }
 
-/// The spool's own writes keep the log within what `open` admits. Under an open handle, a log of `MAX_FRAMES`
+/// The spool's own writes keep the log within what `open` admits. Under an open handle, a log of `INDEX_FRAMES`
 /// whole frames, and one a single frame short of room for the file's pages and `GROWTH` more, refuses an append
 /// and an advancing acknowledgement with `LOG_FULL` and keeps its length, and one a single frame short of room
 /// for the pages and twice `GROWTH` refuses an append, while a reader's snapshot holds back the checkpoint that
@@ -3469,7 +3500,7 @@ fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes()
 fn log_room(dir: &Path, log: &Path) {
     let frame = 1_024 + 24;
     let length = |frames: u64| 32 + frames * frame + frame - 1;
-    set_len(log, length(super::MAX_FRAMES));
+    set_len(log, length(INDEX_FRAMES));
     let handle = IntakeSpool::open(dir).expect("a log at the bound opens");
     // A reader's snapshot holds back the checkpoint that would truncate the log, within a short busy timeout.
     handle
@@ -3490,12 +3521,12 @@ fn log_room(dir: &Path, log: &Path) {
         let pages: i64 = connection
             .query_row("PRAGMA page_count", [], |row| row.get(0))
             .expect("read the page count");
-        super::MAX_FRAMES - u64::try_from(pages).expect("a count") - growth
+        INDEX_FRAMES - u64::try_from(pages).expect("a count") - growth
     };
     let name = source("producer");
     let full = tod_core::port_error::PortError::new(PortErrorKind::Unavailable, super::LOG_FULL);
     for (frames, what) in [
-        (super::MAX_FRAMES, "at the bound"),
+        (INDEX_FRAMES, "at the bound"),
         (
             room(&handle, super::GROWTH) + 1,
             "one frame short of an ack's room",
@@ -3551,7 +3582,7 @@ fn log_room(dir: &Path, log: &Path) {
         [arrival("b")],
         "the taken writes are read"
     );
-    set_len(log, length(super::MAX_FRAMES));
+    set_len(log, length(INDEX_FRAMES));
     assert_eq!(
         handle.append(&name, &arrival("c")),
         Err(full.clone()),
