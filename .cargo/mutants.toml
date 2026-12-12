@@ -1,4 +1,4 @@
-# cargo-mutants reads this file for every run in the workspace; docs/DECISIONS.md, "Mutation runs take the
+# cargo-mutants reads this file for every run in the workspace; docs/decisions/, "Mutation runs take the
 # nextest profile", gives the reasons.
 
 # The tests of a mutant's package run under nextest with the profile of .config/nextest.toml, as the

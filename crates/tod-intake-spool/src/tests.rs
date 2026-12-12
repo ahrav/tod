@@ -4020,7 +4020,7 @@ fn a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails() 
 
 /// Three or more openers of a refused file with no live handle each refuse it, and `spool.db` keeps its bytes,
 /// whatever order their locks and checks take. One opener's operational connection can create or rebuild the
-/// log's index, the race that the entry "The spool directory's own lock admits a handle" of `docs/DECISIONS.md`
+/// log's index, the race that the entry "The spool directory's own lock admits a handle" of `docs/decisions/`
 /// names, so the case reads the main file's bytes alone.
 #[test]
 fn openers_of_a_refused_file_leave_its_names_and_bytes() {
