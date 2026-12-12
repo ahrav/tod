@@ -3,8 +3,8 @@ Area: File destination
 
 `tod-destination-file` holds `FileDestination`, a destination over a file it is given: `open(path)` takes an
 existing regular file for reading and appending, and creates, truncates and changes nothing. It reads the type
-from the opened file, so a directory, a device or another file that is no regular file is refused and a link to a
-regular file opens. It reads no environment variable and checks no mode bits, since a grader makes the file under
+from the opened file, so a device or another file that is no regular file is refused and a link to a regular
+file opens; a directory already fails the open for appending. It reads no environment variable and checks no mode bits, since a grader makes the file under
 its own umask. An absent path or a refused type is an `OpenError`, the crate's own `#[non_exhaustive]` type with
 `Display` and `Error`, whose source is the cause. The type has no `Clone`; a second handle is a second `open`, and
 every handle opened over one file reaches one destination store.
@@ -40,8 +40,9 @@ the code it tests.
 A file whose last byte is no line end, or that holds a line of another form, is outside the contract. A partial
 last line holds no write. A key on a complete line keeps its receipt; a `deliver` of any other key answers
 `Unavailable` and appends nothing, so an append that failed part way leaves no second line for any key; a
-`lookup` whose key opens the partial line answers `Unavailable`, since that write's outcome is unknown, and a
-`lookup` of another key answers from the complete lines. A torn-tail repair and the refusal of a foreign line
+`lookup` whose key opens the partial line, or whose key field the partial line stops inside, answers
+`Unavailable`, since that write's outcome is unknown and can be the call's own, and a `lookup` of another key
+answers from the complete lines. A torn-tail repair and the refusal of a foreign line
 wait for the first process kill at a destination.
 
 The crate's own cases stand under `conformance::destination::`. They run `conformance` and `conformance_shared`

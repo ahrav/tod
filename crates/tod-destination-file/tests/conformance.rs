@@ -459,6 +459,27 @@ mod conformance {
                 );
             }
             scratch.finish();
+
+            // A partial line cut inside the key's field can be any key's, so a lookup leaves it unknown.
+            let scratch = Scratch::new("cut-key");
+            let destination = open(&scratch);
+            let cut = format!(r#"{{"key":"{}"#, &crate::hex(torn.id.as_bytes())[..6]);
+            append_by_hand(&scratch, cut.as_bytes());
+            let bytes = fs::read(&scratch.file).expect("read the file");
+            assert_eq!(
+                unavailable(destination.lookup(&torn)),
+                Err(PortErrorKind::Unavailable),
+                "a partial line cut inside the key's field"
+            );
+            assert_eq!(destination.lookup(&fresh), Ok(None), "another key's digits");
+            let answer = destination.deliver(&torn, PAYLOADS[0]).map(Some);
+            assert_eq!(unavailable(answer), Err(PortErrorKind::Unavailable));
+            assert_eq!(
+                fs::read(&scratch.file).expect("read the file"),
+                bytes,
+                "the file keeps its bytes"
+            );
+            scratch.finish();
         }
 
         /// `open` takes a regular file, also through a link, and refuses a directory and a device.

@@ -41,7 +41,7 @@ use tod_core::records::{Operation, Receipt};
 /// above whose last byte is a line end. If the final line is partial, `deliver` returns the receipt from the
 /// first complete line with a matching `key`, and otherwise answers `Unavailable` and leaves the file's bytes as
 /// they are. `lookup` returns `Unavailable` if the partial line starts with the `key` field for the requested
-/// operation id.
+/// operation id or stops inside that field, since the torn write can be the call's own.
 #[derive(Debug)]
 pub struct FileDestination {
     file: Mutex<File>,
@@ -73,9 +73,9 @@ impl FileDestination {
     ///
     /// # Errors
     ///
-    /// `open` returns [`OpenError`] if opening the path for reading and appending fails or the opened file has a
-    /// type other than regular. For a nonregular file, `OpenError` has a source of kind
-    /// [`io::ErrorKind::InvalidInput`].
+    /// `open` returns [`OpenError`] if opening the path for reading and appending fails, as it does for a
+    /// directory, or the opened file has a type other than regular, as a device has. For an opened nonregular
+    /// file, `OpenError` has a source of kind [`io::ErrorKind::InvalidInput`].
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         let file = OpenOptions::new().read(true).append(true).open(path);
         let file = file.map_err(|source| OpenError { source })?;
@@ -128,7 +128,7 @@ enum Tail {
     Whole,
     /// A partial line that opens with another key's prefix or with other bytes.
     Partial,
-    /// A partial line that opens with the call's key prefix.
+    /// A partial line that opens with the call's key prefix or stops inside it.
     PartialUnderKey,
 }
 
@@ -162,7 +162,9 @@ fn find(mut file: &File, operation: &Operation) -> Result<Found, PortError> {
     }
     let tail = match after {
         [] => Tail::Whole,
-        partial if partial.starts_with(key.as_bytes()) => Tail::PartialUnderKey,
+        partial if partial.starts_with(key.as_bytes()) || key.as_bytes().starts_with(partial) => {
+            Tail::PartialUnderKey
+        }
         _ => Tail::Partial,
     };
     Ok(Found {
