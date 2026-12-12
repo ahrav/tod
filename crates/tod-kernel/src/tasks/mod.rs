@@ -12,13 +12,11 @@ use crate::leases::guarded;
 use crate::ledger::operation_id;
 use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
+mod wake;
+
 /// How far `completion_of` reads a correlation id's pending events: one page of `PageLimit::MAX`, or every
 /// page to the end.
 pub(crate) enum Reach {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the work queue's due list reads one page")
-    )]
     OnePage,
     ToEnd,
 }
@@ -332,25 +330,39 @@ impl Kernel {
         })
     }
 
-    /// The first commit stores the task `Cancelled` with its token raised, so every lease on it is stale; the
-    /// commits after it cancel the task's open waits, at most `TRANSACTION_BOUND` in each. A repeated cancel
-    /// finishes the waits a crash left open.
+    /// Cancellation visits `task` and its descendants in parent-first order through `IndexEntry::ChildOf`, and
+    /// reads a node's children after processing that node.
     pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
-        self.attempt(|| {
-            let (mut held, version) = self.fetch::<Task>(Key::Task(task))?;
-            if held.state == TaskState::Cancelled {
-                return Ok(Plan::Done(()));
+        let mut nodes = vec![(task, true)];
+        while let Some((node, root)) = nodes.pop() {
+            if self.attempt(|| self.cancel_node(node, root))? {
+                while self.attempt(|| self.cancel_open_waits(node))? {}
             }
-            held.state = machines::task(held.state, TaskState::Cancelled, false)?;
-            held.fencing_token = held
-                .fencing_token
-                .successor()
-                .ok_or(KernelError::OutOfRange)?;
-            let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
-            Ok(Plan::Commit(put, ()))
-        })?;
-        while self.attempt(|| self.cancel_open_waits(task))? {}
+            let children = self
+                .holding_as(&IndexEntry::ChildOf(node), |(child, _): (Task, u64)| {
+                    child.id
+                })?;
+            nodes.extend(children.into_iter().map(|child| (child, false)));
+        }
         Ok(())
+    }
+
+    /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token`. The plan's value is
+    /// `true` where the node ends `Cancelled` and `false` where it stands `Done` below the root.
+    fn cancel_node(&self, node: TaskId, root: bool) -> Result<Plan<bool>, KernelError> {
+        let (mut held, version) = self.fetch::<Task>(Key::Task(node))?;
+        match held.state {
+            TaskState::Cancelled => return Ok(Plan::Done(true)),
+            TaskState::Done if !root => return Ok(Plan::Done(false)),
+            _ => {}
+        }
+        held.state = machines::task(held.state, TaskState::Cancelled, false)?;
+        held.fencing_token = held
+            .fencing_token
+            .successor()
+            .ok_or(KernelError::OutOfRange)?;
+        let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
+        Ok(Plan::Commit(put, true))
     }
 
     /// Plans the cancel of up to `TRANSACTION_BOUND` open waits of `task`, with `true` while one is planned.
