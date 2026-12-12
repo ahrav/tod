@@ -31,16 +31,24 @@ heading of the world and slot unit.
   then sets each filled slot's clock to the store clock plus its offset, so a slot keeps its offset through
   every move.
 - **The snapshot.** `World::snapshot` scans every record kind through the host handle and reads, for each
-  source of the fixture, the pushed delivery keys from the world's own log of `World::push`, and for each
-  destination its `writes` and `sends`. The intake's control `acked` and the cursor only give positions, which
-  the snapshot resolves to lengths: a position of the in-memory intake is the ordinal of its push, so the stored
-  length is the ordinal of the cursor's position and the acknowledged length the ordinal of `acked`. A position
-  past the last push keeps its ordinal, as the core's `SourceLog` states, so I1.a and I1.b see a cursor or an
-  acknowledgement that runs past the pushes; a count of `delivered_through` would cap both at the pushes and hide
-  that. Each ordinal converts to `usize` through a checked conversion: on a target whose `usize` holds every
-  `u64` it converts exactly, and on a 32-bit target the rig builds and the snapshot panics with "a push ordinal
-  fits in usize" at an ordinal past `u32::MAX`, so a wide ordinal ends the case and no check reads a narrowed
-  one.
-- **Shared by reference.** Every method of the world takes `&self`, and the world guards its log of pushes and
-  its slots' clocks with locks that `ports::hold` takes and releases inside one method, so the engine and each
-  role step on the stack share one `Arc<World>`.
+  source, the pushed delivery keys from the world's own log of `World::push`, and for each destination its
+  `writes` and `sends`. It reads these for the sources and the destinations of the fixture and for each further
+  one that a slot's call reached at an adapter. Every fill's wrappers call the run's engine through the world's
+  `Watch`, whose `after` adds the source of an intake call or the destination of a destination call to the
+  world's names, releases their lock and then hands the call to the engine. So an acknowledgement of a source
+  outside the fixture and a write or a send at a destination outside the fixture stand in the snapshot, where
+  I1.b and I2.i read them, also in a snapshot that the engine takes inside its `after` for that call. A call
+  that the rig fails or crashes ahead of the adapter adds no name, and a name stays through every refill. The
+  fixture alone gives the pump its sources and a plan its destinations. The host handle passes no wrapper, so
+  the snapshot reads a name that only the host handle touched where the fixture declares it. The intake's
+  control `acked` and the cursor only give positions, which the snapshot resolves to lengths: a position of the
+  in-memory intake is the ordinal of its push, so the stored length is the ordinal of the cursor's position and
+  the acknowledged length the ordinal of `acked`. A position past the last push keeps its ordinal, as the core's
+  `SourceLog` states, so I1.a and I1.b see a cursor or an acknowledgement that runs past the pushes; a count of
+  `delivered_through` would cap both at the pushes and hide that. Each ordinal converts to `usize` through a
+  checked conversion: on a target whose `usize` holds every `u64` it converts exactly, and on a 32-bit target
+  the rig builds and the snapshot panics with "a push ordinal fits in usize" at an ordinal past `u32::MAX`, so a
+  wide ordinal ends the case and no check reads a narrowed one.
+- **Shared by reference.** Every method of the world takes `&self`, and the world guards its log of pushes, its
+  names and its slots' clocks with locks that `ports::hold` takes and releases inside one method, so the engine
+  and each role step on the stack share one `Arc<World>`.

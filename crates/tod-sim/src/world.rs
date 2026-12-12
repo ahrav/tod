@@ -1,21 +1,24 @@
 //! The world of a run: the fixture, the observer's reads, the snapshot builder and the slot fill.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
     Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
 };
-use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DeliveryKey, DestinationId, Key, Position, Scope,
     ScopeId, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Timestamp, WorkerId,
 };
+use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
-use crate::ports::{Engine, Gate, SlotId, hold, slot_ports};
+use crate::ports::{
+    Call, Engine, Gate, Grant, Keys, Outcome, Probe, SlotId, Verb, hold, slot_ports,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureSource {
@@ -41,12 +44,56 @@ struct Seat {
     offset: i64,
 }
 
+/// The snapshot reads adapter state for the fixture's names and for each source or destination of a slot call
+/// that reached an adapter.
+struct Names {
+    sources: BTreeSet<SourceId>,
+    destinations: BTreeSet<DestinationId>,
+}
+
+/// `after` adds the call's source or destination to the world's names, releases their lock and then calls the
+/// run's engine, so a snapshot taken inside the engine's `after` reads that name.
+struct Watch {
+    engine: Arc<dyn Engine>,
+    names: Arc<Mutex<Names>>,
+}
+
+impl Engine for Watch {
+    fn before(&self, slot: SlotId, call: &Call) -> Grant {
+        self.engine.before(slot, call)
+    }
+
+    fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome) {
+        match &call.keys {
+            Keys::Source(source) => {
+                hold(&self.names, NAMES).sources.insert(source.clone());
+            }
+            Keys::Operation(_, to) => {
+                hold(&self.names, NAMES).destinations.insert(to.clone());
+            }
+            Keys::None | Keys::Puts(_) => {}
+        }
+        self.engine.after(slot, call, outcome);
+    }
+
+    fn start(&self, slot: SlotId, verb: &Verb, lease: Option<&Lease>) {
+        self.engine.start(slot, verb, lease);
+    }
+
+    fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>) {
+        self.engine.end(slot, verb, probe);
+    }
+}
+
+const NAMES: &str = "the world's names";
+
 pub struct World {
     host: InMemoryPorts,
     fixture: Fixture,
     subjects: Vec<SubjectId>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
+    names: Arc<Mutex<Names>>,
 }
 
 const fn shifted(at: Timestamp, offset: i64) -> Timestamp {
@@ -107,12 +154,22 @@ impl World {
             let committed = host.record_store().commit(setup);
             committed.expect("a fresh store takes the fixture's records, each source named once");
         }
+        let names = Names {
+            sources: fixture
+                .sources
+                .iter()
+                .map(|plan| &plan.source)
+                .cloned()
+                .collect(),
+            destinations: fixture.destinations.iter().cloned().collect(),
+        };
         Self {
             host,
             fixture,
             subjects,
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
+            names: Arc::new(Mutex::new(names)),
         }
     }
 
@@ -155,20 +212,32 @@ impl World {
     /// Where the slot's clock lies outside the time range of an id, where adding `offset` to the store clock
     /// overflows or underflows, and at the reserved slot number `Decision::NO_SLOT`.
     pub fn fill(&self, slot: SlotId, offset: i64, engine: Arc<dyn Engine>) -> Filled {
-        let adapters = Arc::new(self.host.worker());
-        let at = shifted(self.store_time(), offset);
-        adapters.clock().set(at);
-        let draw = self.host.ports().entropy.next_u128();
-        let worker = checked(WorkerId::mint(at, draw));
-        let (ports, gate) = slot_ports(slot, Arc::clone(&adapters), engine);
-        let seat = Seat { adapters, offset };
-        hold(&self.seats, "the world's seats").insert(slot, seat);
+        let (ports, gate, worker) = self.wire(slot, offset, engine);
         let kernel = Kernel::new(ports, worker);
         Filled {
             kernel,
             gate,
             worker,
         }
+    }
+
+    fn wire(
+        &self,
+        slot: SlotId,
+        offset: i64,
+        engine: Arc<dyn Engine>,
+    ) -> (Ports, Arc<Gate>, WorkerId) {
+        let adapters = Arc::new(self.host.worker());
+        let at = shifted(self.store_time(), offset);
+        adapters.clock().set(at);
+        let draw = self.host.ports().entropy.next_u128();
+        let worker = checked(WorkerId::mint(at, draw));
+        let names = Arc::clone(&self.names);
+        let engine = Arc::new(Watch { engine, names });
+        let (ports, gate) = slot_ports(slot, Arc::clone(&adapters), engine);
+        let seat = Seat { adapters, offset };
+        hold(&self.seats, "the world's seats").insert(slot, seat);
+        (ports, gate, worker)
     }
 
     pub fn store_time(&self) -> Timestamp {
@@ -199,6 +268,9 @@ impl World {
         tod_core::ports::clock::Clock::now(seat.adapters.clock())
     }
 
+    /// The snapshot includes logs for fixture names and for sources or destinations of slot calls that reached
+    /// an adapter.
+    ///
     /// Each source's pushed keys come from the world's own log of its pushes. A position of the in-memory intake
     /// is the ordinal of its push, so the stored and the acknowledged length are the ordinals of the cursor's
     /// position and of the intake's `acked`, also past the last push.
@@ -215,8 +287,8 @@ impl World {
             .flat_map(|kind| stored(store.scan(kind)));
         let (intake, to) = (self.host.intake(), self.host.destination());
         let pushes = hold(&self.pushes, "the world's pushes");
-        let sources = self.fixture.sources.iter().map(|plan| {
-            let source = &plan.source;
+        let names = hold(&self.names, NAMES);
+        let sources = names.sources.iter().map(|source| {
             let cursor = stored(store.get(&Key::SourceCursor(source.clone())));
             let position = match cursor.map(|row| row.into_record()) {
                 Some(Record::SourceCursor(cursor)) => cursor.position,
@@ -227,7 +299,7 @@ impl World {
             let pushed = pushes.get(source).cloned().unwrap_or_default();
             SourceLog::new(source.clone(), pushed, stored_length, acked)
         });
-        let destinations = self.fixture.destinations.iter().map(|destination| {
+        let destinations = names.destinations.iter().map(|destination| {
             let writes = to
                 .writes(destination)
                 .into_iter()
@@ -344,7 +416,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use tod_core::ports::destination::Destination;
     use tod_core::ports::intake::Intake;
@@ -352,16 +424,21 @@ mod tests {
         Expect, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
     };
     use tod_core::ports::wiring::InMemoryPorts;
-    use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
+    use tod_core::predicates::{
+        Concern, DestinationLog, ExpectedWork, HeldWrite, Snapshot, SourceLog, Violation,
+        check_end, check_state,
+    };
     use tod_core::records::{
         Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-        EffectKind, Event, EventId, Key, Operation, OperationId, Position, Scope, ScopeId, Serves,
-        SourceCursor, Subject, SubjectId, SubjectKind, Task, TaskId, Timestamp, Trigger, Wait,
+        DestinationId, EffectKind, Event, EventId, Key, Operation, OperationId, Position, Scope,
+        ScopeId, Serves, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task, TaskId,
+        Timestamp, Trigger, Wait,
     };
 
-    use super::World;
     use super::testing::{A, B, START, arrival, fixture, rig, source, to};
+    use super::{Names, Watch, World};
     use crate::ports::scripted::{Scripted, Seen};
+    use crate::ports::{Engine, Grant, Verb, hold};
 
     fn count(snapshot: &Snapshot, kind: RecordKind) -> usize {
         let rows = snapshot.records().values();
@@ -674,5 +751,94 @@ mod tests {
             assert_eq!(snapshot.cursor(source(ordinal)), Some(&cursor));
             assert_eq!(cursor.stale_after_ms, 60_000);
         }
+    }
+
+    /// A source enters the snapshot when a slot's acknowledgement of it reaches the adapter, ahead of the
+    /// engine's `after` for that call, and its log stays through a refill of the slot.
+    #[test]
+    fn an_acknowledgement_of_a_source_outside_the_fixture_fails_i1_b() {
+        let world = Arc::new(World::new(5, START, fixture()));
+        let engine = Arc::new(Scripted::default());
+        let stray = SourceId::new("gamma").expect("a valid source");
+        let inside = Arc::new(Mutex::new(Vec::new()));
+        let (observer, name, sink) = (world.clone(), stray.clone(), inside.clone());
+        engine.watch(move |_, _, _| {
+            let acked = observer
+                .snapshot()
+                .sources()
+                .get(&name)
+                .map(|log| log.acked);
+            hold(&sink, "the acknowledged lengths").push(acked);
+        });
+        let (ports, ..) = world.wire(A, 0, engine.clone());
+        let through = Position::new(3).expect("a position");
+        engine.grant(A, 0, Grant::FailBefore);
+        let failed = ports.intake.ack(&stray, through);
+        failed.expect_err("the rig fails the call before the adapter");
+        assert_eq!(world.snapshot().sources().len(), 2, "no adapter call");
+        ports.intake.ack(&stray, through).expect("an ack");
+        drop(world.wire(A, 0, engine.clone()));
+
+        let snapshot = world.snapshot();
+        let ahead = Violation::new("i1_b", "I1.b", Concern::Source(stray.clone()));
+        assert_eq!(check_state(&snapshot).violations, [ahead]);
+        let log = SourceLog::new(stray.clone(), Vec::new(), 0, 3);
+        assert_eq!(snapshot.sources().get(&stray), Some(&log));
+        assert_eq!(snapshot.sources().len(), 3);
+        assert!(check_end(&snapshot, &ExpectedWork::default()).is_clean());
+        assert_eq!(*hold(&inside, "the acknowledged lengths"), [Some(3)]);
+        engine.release();
+    }
+
+    /// The stray destination's log holds the send of the dropped request and the landed write, whose operation
+    /// id `check_end` reports under I2.i.
+    #[test]
+    fn a_write_at_a_destination_outside_the_fixture_fails_i2_i() {
+        let rig = rig();
+        let world = &rig.shared.world;
+        let (ports, ..) = world.wire(A, 0, rig.engine.clone());
+        let stray = DestinationId::new("pager").expect("a valid destination");
+        let scope = ScopeId::mint(START, 1).expect("a time inside the id range");
+        let compartment = CompartmentId::of(scope);
+        let operation = |draw: u128| {
+            let task = TaskId::mint(START, draw).expect("a time inside the id range");
+            let id = OperationId::derive(compartment, task, Serves::Goal, &kind(), &stray);
+            let hash = ContentHash::of(b"x");
+            Operation::new(id, task, hash, stray.clone(), scope, compartment, START)
+        };
+        let (dropped, landed) = (operation(2), operation(3));
+        rig.engine.grant(A, 0, Grant::FailBefore);
+        let unknown = ports.destination.deliver(&dropped, b"x");
+        unknown.expect_err("the destination drops the request");
+        let receipt = ports.destination.deliver(&landed, b"x").expect("a write");
+
+        let snapshot = world.snapshot();
+        let orphan = Concern::Key(Key::Operation(landed.id));
+        let orphan = Violation::new("end_operations", "I2.i", orphan);
+        let end = check_end(&snapshot, &ExpectedWork::default());
+        assert_eq!(end.violations, [orphan]);
+        let writes = vec![HeldWrite::new(landed.id, receipt)];
+        let log = DestinationLog::new(stray.clone(), writes, vec![dropped.id, landed.id]);
+        assert_eq!(snapshot.destinations().get(&stray), Some(&log));
+        assert_eq!(snapshot.destinations().len(), 3);
+        assert!(check_state(&snapshot).is_clean());
+    }
+
+    #[test]
+    fn a_watch_hands_each_verb_mark_to_the_engine() {
+        let rig = rig();
+        let names = Names {
+            sources: [source(0)].into(),
+            destinations: [to(0)].into(),
+        };
+        let watch = Watch {
+            engine: rig.engine.clone(),
+            names: Arc::new(names.into()),
+        };
+        let verb = Verb::Intake(source(0));
+        watch.start(B, &verb, None);
+        watch.end(B, &verb, None);
+        let marks = [Seen::Start(B, verb.clone(), None), Seen::End(B, verb, None)];
+        assert_eq!(rig.engine.seen(), marks);
     }
 }
