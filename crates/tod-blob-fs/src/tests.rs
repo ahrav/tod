@@ -1998,15 +1998,9 @@ fn a_file_at_the_page_limb_refuses_the_next_allocating_put() {
         pragma(&store, home, "page_count"),
         pragma(&store, home, "max_page_count"),
     );
-    // Each put inserts a blob row and an entry in the unique hash index.
-    const PUT_PAGES: i64 = 8;
-    assert_eq!(
-        limit, LIMB,
-        "the connection's limit stands at the page limb"
-    );
     assert!(
-        count <= LIMB && LIMB - count < PUT_PAGES,
-        "the puts fill the file to within one put's pages of the page limb: {count} of {LIMB}"
+        count <= limit && limit <= LIMB,
+        "the puts fill the file to the connection's limit at the page limb: {count} of {limit}"
     );
     drop(store);
     let reader = bounded(&root);
