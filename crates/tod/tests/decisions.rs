@@ -4,6 +4,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 #[test]
@@ -37,19 +38,19 @@ fn decision_files_keep_their_form() {
 }
 
 fn check_dir(dir: &Path, faults: &mut Vec<String>) {
-    let readme = dir.join("README.md");
-    let areas = match fs::symlink_metadata(&readme) {
-        Ok(meta) if meta.is_file() => File::open(&readme)
-            .and_then(|file| areas(BufReader::new(file)))
-            .unwrap_or_else(|error| {
+    let readme = open_regular(&dir.join("README.md"));
+    let areas =
+        match readme.and_then(|file| file.map(|file| areas(BufReader::new(file))).transpose()) {
+            Ok(Some(areas)) => areas,
+            Ok(None) => {
+                faults.push("docs/decisions/README.md: missing or no regular file".to_owned());
+                Vec::new()
+            }
+            Err(error) => {
                 faults.push(format!("docs/decisions/README.md: cannot be read: {error}"));
                 Vec::new()
-            }),
-        _ => {
-            faults.push("docs/decisions/README.md: missing or no regular file".to_owned());
-            Vec::new()
-        }
-    };
+            }
+        };
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => return faults.push(format!("docs/decisions: cannot be read: {error}")),
@@ -68,19 +69,43 @@ fn check_dir(dir: &Path, faults: &mut Vec<String>) {
         }
         // Escaping keeps each fault on one line and prints distinct names apart.
         let shown = name.as_encoded_bytes().escape_ascii().to_string();
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let file = open_regular(&entry.path());
+        if let Ok(None) = file {
             faults.push(format!("{shown}: no regular file"));
             continue;
         }
         if !name.to_str().is_some_and(name_in_form) {
             faults.push(format!("{shown}: the name is not <ticket>-<slug>.md"));
         }
-        let head =
-            File::open(entry.path()).and_then(|file| head_faults(BufReader::new(file), &areas));
+        let head = file.and_then(|file| {
+            file.map(|file| head_faults(BufReader::new(file), &areas))
+                .transpose()
+        });
         match head {
-            Ok(head) => faults.extend(head.into_iter().map(|fault| format!("{shown}: {fault}"))),
+            Ok(head) => faults.extend(
+                head.into_iter()
+                    .flatten()
+                    .map(|fault| format!("{shown}: {fault}")),
+            ),
             Err(error) => faults.push(format!("{shown}: cannot be read: {error}")),
         }
+    }
+}
+
+/// Opens the regular file at `path` and checks that the handle is the file the path named before the open, so a
+/// link or special file put in its place is never read. Returns `None` where the path names no regular file.
+fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(named) if named.is_file() => {
+            let file = File::open(path)?;
+            let opened = file.metadata()?;
+            let same =
+                opened.is_file() && (opened.dev(), opened.ino()) == (named.dev(), named.ino());
+            Ok(same.then_some(file))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
