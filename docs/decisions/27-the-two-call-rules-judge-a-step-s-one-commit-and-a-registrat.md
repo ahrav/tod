@@ -15,13 +15,17 @@ held under the rule's name. The engine applies them.
   wait from one this step wrote. Each intent of the step is stored as an operation whose task is the
   lease's task and whose destination is the intent's, or the rule reports I6.g at the task's key: the operation
   record holds no effect kind, and the oracle never derives an operation id (C6). The premise counts each judged
-  step; a mark of another verb is not judged, and a step whose commit the store refused reaches no rule. A
-  `commit_step` mark with no lease is judged: each event it marks handled fails I1.f, since no event is bound to
-  no task, its waits are judged by their keys, and its intents, which name no task, add nothing.
+  step; a mark of another verb is not judged, and a step whose commit the store refused reaches no rule. `SlotContext::call` panics on a fenced verb marked
+  with no lease, so the slot builds no such mark. A `commit_step` mark with no lease that a caller builds by hand
+  is still judged: each event it marks handled fails I1.f, since the rule requires an event bound to a task, its
+  waits are judged by their keys, and its intents, which name no task, add nothing. A wait is judged by its key
+  alone because `after` alone cannot tell a wait this step wrote from one an earlier registration kept; telling
+  them apart needs the snapshot before the commit, which decision 7 does not pass (request `27-review-rulings`).
 - **`registration(mark, start, after)`** (I3.b). The mark gives the correlation id of its `register_wait` and the
   registering lease; a mark of another verb or with no lease is not judged. `start` is the last snapshot taken before the slot's start
-  mark, and `after` the snapshot after the call's own commit. The premise counts each `register_wait` whose own
-  commit adds the wait, absent from `start`, while `start` held its pending completion: an event with the
+  mark, and `after` the snapshot after the call's own commit. The engine applies the rule to the call's own commit, the one whose
+  puts hold the wait's key; the rule itself reads the two snapshots alone. The premise counts each
+  `register_wait` whose own commit adds the wait, absent from `start`, while `start` held its pending completion: an event with the
   correlation id, `Pending`, unbound or bound to the lease's task. The lease names the task, so a wait that the
   kernel stores under another task still meets its completion. A wait that `after` holds `Open` there is a
   violation of I3.b. A completion bound to another task completes no wait of this task, so it holds no premise.

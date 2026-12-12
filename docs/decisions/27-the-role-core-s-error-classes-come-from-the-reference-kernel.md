@@ -14,7 +14,7 @@ this change, and every other value falls to the wildcard arm, which fails the ca
 | `NotDue`, a timeout that is not due | `NotDue` | `settle_wait` with `Settlement::Timeout` while the store's clock stands before the deadline |
 | `OutOfRange`, an id that cannot be minted | `OutOfRange` | `Kernel::mint` where the worker's clock lies past an id's time range |
 | `Contended`, by the lead's answer to request `27-contended-class` | `Contended` | `Kernel::attempt`, after its eight plans of one transaction each met `Conflict` or found their reads moved; `commit_error` for a commit's `Conflict`; the lease check of a fenced verb, where its read of the task met another token and its fence commit then applied |
-| `Moved`, where the caller says the state moved under the call | `IllegalTransition` | the conversion of `machines::Refused`: `claim` on a task that is `Done` or `Cancelled`, and a park step whose open wait a nested settlement closed; the direct return of `commit_step` for a finish whose task is not `Running` |
+| `Moved`, where the caller says the state moved under the call | `IllegalTransition` | the conversion of `machines::Refused`: `claim` on a task that is `Done` or `Cancelled`, and a park step whose open wait a nested settlement closed |
 
 The reference kernel also returns `OutOfRange` for a fencing token at its largest value, a lease expiry with no
 later store time and an operation with too few store versions left. A role step does not tell these apart from
@@ -27,8 +27,10 @@ nothing. `IllegalTransition` has other causes in the kernel (a step on a task th
 `Running`, a finish that would leave an operation unsent, a step that marks a completion before its wait), so it
 enters `Moved` only where the caller read, after the call, that the record it needed stands in another state; a
 claim reads that its task is `Done` or `Cancelled`, the two states from which the reference kernel's claim
-refuses, and a finish reads that its task is no longer `Running`. A claim refused while its task stands
-`Pending`, `Running` or `Waiting`, or stands absent, fails as `unclassified-error`. `Denied(Oversight)` is no
+refuses. A claim answered `IllegalTransition` while its task stands `Pending`, `Running` or `Waiting`, or stands
+absent, fails as `unclassified-error`. A finish passes `moved` false: within one finish no slot moves the task
+while its token stays, since a claim and a cancel each raise the token and meet the fence as `LeaseLost`, so
+every `IllegalTransition` of a finish (an operation left unsent among them) fails as `unclassified-error`. `Denied(Oversight)` is no
 answer of a role step's verbs and takes the wildcard arm. Every other value, `WrongTask`, `NotCorrelated`, `PayloadMissing`, `TooLarge`, `NotLeased`,
 `Unproven(_)`, `Trace(_)`, `NotBuilt` and any value a later kernel adds to the `#[non_exhaustive]` enum, takes
 the wildcard arm.

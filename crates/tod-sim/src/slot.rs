@@ -55,6 +55,10 @@ pub struct SlotContext {
 }
 
 impl SlotContext {
+    /// # Panics
+    ///
+    /// As `World::fill`: at the reserved slot number, and where the slot's clock leaves the timestamp range or
+    /// the time range of an id.
     pub fn new(slot: SlotId, shared: Shared, stream: InMemoryEntropy, offset: i64) -> Self {
         let filled = shared.world.fill(slot, offset, Arc::clone(&shared.engine));
         Self {
@@ -72,6 +76,10 @@ impl SlotContext {
 
     /// A fresh worker takes the slot: it keeps the slot's stream, counters and reported words, and starts with
     /// no lease value and an empty memory, since a fresh worker knows only what the store holds.
+    ///
+    /// # Panics
+    ///
+    /// As `World::fill`, where the slot's clock leaves the timestamp range or the time range of an id.
     pub fn refill(&mut self, offset: i64) {
         let engine = Arc::clone(&self.shared.engine);
         self.filled = self.shared.world.fill(self.slot, offset, engine);
@@ -102,15 +110,22 @@ impl SlotContext {
     ///
     /// # Panics
     ///
-    /// On `Verb::IntakeHealth`, whose form is `probe`.
+    /// On `Verb::IntakeHealth`, whose form is `probe`, and where `lease` is present for a verb that is not
+    /// fenced (`CommitStep`, `RegisterWait`, `RequestEffect`, `Dispatch`) or absent for one that is.
     pub fn call<T>(
         &mut self,
         verb: Verb,
         lease: Option<&Lease>,
         run: impl FnOnce(&Kernel) -> Result<T, KernelError>,
     ) -> Result<T, KernelError> {
-        let probe = matches!(verb, Verb::IntakeHealth(_));
-        assert!(!probe, "intake_health goes through SlotContext::probe");
+        use Verb as V;
+        let fenced = match verb {
+            V::IntakeHealth(_) => panic!("intake_health goes through probe"),
+            V::CommitStep { .. } | V::RegisterWait(_) => true,
+            V::Dispatch(_) | V::RequestEffect(_) => true,
+            _ => false,
+        };
+        assert!(fenced == lease.is_some(), "a lease marks a fenced verb");
         let engine = &self.shared.engine;
         engine.start(self.slot, &verb, lease);
         let result = run(&self.filled.kernel);
@@ -128,34 +143,42 @@ impl SlotContext {
         let before = (self.applied(), self.shared.world.store_time());
         let result = self.filled.kernel.intake_health(source);
         let judged = before == (self.applied(), self.shared.world.store_time());
-        let answer = result.as_ref().ok().cloned();
-        let probe = answer.map(|answer| Probe { answer, judged });
-        engine.end(self.slot, &verb, probe.as_ref());
-        result.map(|answer| (answer, judged))
+        let probe = result.map(|answer| Probe { answer, judged });
+        engine.end(self.slot, &verb, probe.as_ref().ok());
+        probe.map(|probe| (probe.answer, probe.judged))
     }
 
     /// Takes one of `candidates`, each with its plan ordinal, by a draw from the slot's stream, and records the
-    /// choice under `kind`. When the count and the ordinal each fit in 32 bits, the high 32 bits of the value
-    /// encode the candidate count and the low 32 bits the chosen plan ordinal. With no candidate it returns
-    /// `None` before any draw or record.
-    pub fn pick<T>(&self, kind: u16, mut candidates: Vec<(usize, T)>) -> Option<T> {
-        let count = u64::try_from(candidates.len()).ok()?;
+    /// choice under `kind`: the high 32 bits of the value encode the candidate count and the low 32 bits the
+    /// chosen plan ordinal. With no candidate it returns `None` before any draw or record.
+    ///
+    /// # Panics
+    ///
+    /// Where the count or the chosen ordinal exceeds `u32::MAX`.
+    pub fn pick<T>(&mut self, kind: u16, mut candidates: Vec<(usize, T)>) -> Option<T> {
+        let count = u64::from(u32::try_from(candidates.len()).expect("a count fits in u32"));
         if count == 0 {
             return None;
         }
         let at = usize::try_from(self.draw(count)).expect("a draw below the count fits");
         let (ordinal, chosen) = candidates.swap_remove(at);
-        let ordinal = u64::try_from(ordinal).expect("a plan ordinal fits in u64");
+        let ordinal = u64::from(u32::try_from(ordinal).expect("a plan ordinal fits in u32"));
         self.decide(kind, (count << 32) | ordinal);
         Some(chosen)
     }
 
-    pub fn decide(&self, kind: u16, value: u64) {
+    /// Hands the slot's decision of `kind` with `value` to `Shared::decide`, ahead of the verb it chose; the
+    /// engine adds the slot's count of port calls.
+    pub fn decide(&mut self, kind: u16, value: u64) {
         (self.shared.decide)(self.slot, kind, value);
     }
 
-    /// Draws below `bound` from the slot's workload stream.
-    pub fn draw(&self, bound: u64) -> u64 {
+    /// Draws below `bound` from the slot's workload stream. A hold, which sees `&SlotContext`, draws nothing.
+    ///
+    /// # Panics
+    ///
+    /// Where `bound` is 0.
+    pub fn draw(&mut self, bound: u64) -> u64 {
         below(&self.stream, bound)
     }
 
@@ -253,7 +276,9 @@ fn fail(tally: &mut Tally, function: &'static str, clause: &'static str, key: Ke
 
 /// I1.f requires each event named in `handled` to exist in `after` with status `Handled` and a task matching
 /// the mark's optional lease task. I6.g requires each named wait to be stored under its key and each named
-/// destination to hold an operation of the lease's task. Only `CommitStep` marks count toward the premise.
+/// destination to hold an operation of the lease's task; a mark with no lease judges no destination. `after` is
+/// the snapshot after the first commit that the marked slot's own port call applies inside the verb. Only
+/// `CommitStep` marks count toward the premise.
 pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     const NAME: &str = "commit_step";
     let mut tally = rule(NAME);
@@ -268,7 +293,7 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     let task = mark.lease.as_ref().map(|lease| lease.task);
     judged(&mut tally, NAME);
     for &id in handled {
-        let event = after.event(id);
+        let event = after.event(id).filter(|event| event.task.is_some());
         if !event.is_some_and(|event| event.status == EventStatus::Handled && event.task == task) {
             fail(&mut tally, NAME, "I1.f", Key::Event(id));
         }
@@ -292,7 +317,9 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
 
 /// I3.b for a `register_wait` mark with a lease: where `start` holds no wait under the mark's correlation id and
 /// holds a `Pending` completion of it, unbound or bound to the lease's task, the wait that `after` holds under
-/// that id is not `Open`. Each such call counts one premise.
+/// that id is not `Open`. Each such call counts one premise. `start` is the last snapshot before the slot's start
+/// mark and `after` the snapshot after the call's own commit; the engine picks that commit, the one whose puts
+/// hold the wait's key.
 pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
     const NAME: &str = "registration";
     let mut tally = rule(NAME);
@@ -336,6 +363,16 @@ mod tests {
 
     fn task_id() -> tod_core::records::TaskId {
         tod_core::records::TaskId::mint(START, 2).expect("a time inside the id range")
+    }
+
+    #[test]
+    #[should_panic(expected = "a lease marks a fenced verb")]
+    fn call_refuses_a_fenced_verb_with_no_lease() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let verb =
+            Verb::RegisterWait(tod_core::records::CorrelationId::mint(START, 3).expect("an id"));
+        let _ = slot.call(verb, None, |_| Ok(()));
     }
 
     #[test]
@@ -654,6 +691,21 @@ mod tests {
                 ],
                 "a mark with no lease fails each event it names"
             );
+            let mut unbound = first.clone();
+            unbound.task = None;
+            let lone = Mark {
+                verb: Verb::CommitStep {
+                    handled: vec![first.id],
+                    waits: Vec::new(),
+                    destinations: Vec::new(),
+                },
+                ..unleased.clone()
+            };
+            assert_eq!(
+                concerns(&commit_step(&lone, &snapshot(vec![Record::Event(unbound)]))),
+                [("I1.f", Concern::Key(Key::Event(first.id)))],
+                "an event bound to no task fails I1.f under a mark with no lease"
+            );
             let mut foreign = second.clone();
             foreign.task = Some(TaskId::mint(START, 7).expect("a time inside the id range"));
             let mut rebound = whole();
@@ -722,14 +774,19 @@ mod tests {
                 let late = registration(&mark, &snapshot(Vec::new()), &missed);
                 assert_eq!(late.premise_count("registration"), 0, "a late arrival");
             }
+            let mut ours = completion.clone();
+            ours.task = Some(task());
+            let early = snapshot(vec![Record::Event(ours.clone())]);
             let mut theirs = wait(WaitState::Open);
             theirs.task = TaskId::mint(START, 7).expect("an id");
-            let owner = snapshot(vec![Record::Event(handled.clone()), Record::Wait(theirs)]);
+            let owner = snapshot(vec![Record::Event(ours), Record::Wait(theirs)]);
+            let judged = registration(&mark, &early, &owner);
             assert_eq!(
-                concerns(&registration(&mark, &start, &owner)),
+                concerns(&judged),
                 i3_b,
                 "the lease's task, not the stored wait's, names the completion"
             );
+            assert_eq!(judged.premise_count("registration"), 1);
             let open = after(WaitState::Open);
             let unjudged = |start: Vec<Record>| {
                 let tally = registration(&mark, &snapshot(start), &open);

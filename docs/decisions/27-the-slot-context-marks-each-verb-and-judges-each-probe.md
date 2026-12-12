@@ -11,7 +11,8 @@ stream, and fills the slot through the world.
   in flight: the engine records both at the start mark and clears them at the end mark, since a context that
   kept a copy could not be read while a role step further up the stack borrows it. `run` makes the one kernel
   call that `verb` names, under `lease` where the verb is fenced; a panic inside `run` unwinds past the end mark
-  to the engine, which reports the case's `panic`.
+  to the engine, which reports the case's `panic`. `call` panics where a lease marks a verb that is not fenced
+  or a fenced verb (`commit_step`, `register_wait`, `request_effect`, `dispatch`) carries none.
 - **`probe(source)`** is `call`'s form for `intake_health`, and `call` refuses that verb. It reads the run's
   count of applied commits and the store's time before and after the kernel's call; the probe is judged where
   neither moved. The end mark carries the answer with that fact, the verb carries the source, and the probe
@@ -20,7 +21,8 @@ stream, and fills the slot through the world.
 - **Reads.** The world, through the host handle and the adapters' histories, the store's time and the slot's
   own clock reading.
 - **The stream.** One of the run's seeded streams, a value of the core's generator type that the builder passes
-  in; `draw(bound)` goes through `seed::below`.
+  in; `draw(bound)` goes through `seed::below`. `draw`, `pick` and `decide` take the context mutably, so a hold,
+  which sees the context by shared reference, neither draws nor records.
 - **Phase and words.** The phase (`Fault` or `Liveness`), which the engine sets; `enabled(word)` holds in the
   fault phase for a word the run enables. `changed(word)` reports a word whose role action changed an event, and
   the engine takes the reported words with `take_changed` for the fault plan.

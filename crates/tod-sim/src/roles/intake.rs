@@ -7,7 +7,9 @@ use crate::report::Failure;
 use crate::roles::{Did, Role, attempt, classify};
 use crate::slot::{Attempt, SlotContext};
 
+/// The decision kind of the pump's pick: the candidate count and the chosen source's fixture ordinal.
 pub const PUMP: u16 = 0x0201;
+/// The decision kind of the pump's batch: the drawn batch size.
 pub const BATCH: u16 = 0x0202;
 
 /// `intake` on a source that is unread, unacknowledged or failed, for a batch size drawn from `batch`: at least
@@ -41,8 +43,7 @@ impl Role for Pump {
         let high = (*self.batch.end()).max(1);
         let low = (*self.batch.start()).clamp(1, high);
         let span = u64::try_from(high - low).expect("a batch fits in u64");
-        let extra = usize::try_from(ctx.draw(span + 1)).expect("a draw inside the range fits");
-        let max = low + extra;
+        let max = low + usize::try_from(ctx.draw(span + 1)).expect("a draw fits");
         ctx.decide(BATCH, u64::try_from(max).expect("a batch fits in u64"));
         attempt(ctx, key, |ctx| {
             let verb = Verb::Intake(source.clone());
@@ -150,6 +151,12 @@ mod tests {
             Ok(Did::Idle),
             "a good read clears the failure"
         );
+        let cleared = rig.shared.world.snapshot().cursor(source(0)).cloned();
+        let cleared = cleared.expect("the cursor");
+        assert!(
+            cleared.last_failure.is_none(),
+            "the stored failure is cleared"
+        );
         rig.shared.world.push(0, arrival("k1"));
         cursor(&rig.shared.world, |cursor| {
             cursor.position = Position::new(1).expect("a position")
@@ -188,6 +195,29 @@ mod tests {
             [(A, super::PUMP), (A, super::BATCH)]
         );
         (stored, values)
+    }
+
+    #[test]
+    fn the_pump_records_its_pick_among_two_sources_before_the_intake() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        rig.shared.world.push(0, arrival("a1"));
+        rig.shared.world.push(1, arrival("b1"));
+        let mut pump = always();
+        assert_eq!(pump.step(&mut slot), Ok(Did::Acted));
+        let decisions = rig.decisions();
+        let (_, kind, value) = decisions[0];
+        assert_eq!((kind, value >> 32), (super::PUMP, 2), "two candidates");
+        let chosen = usize::try_from(value & 0xffff_ffff).expect("an ordinal");
+        let snapshot = rig.shared.world.snapshot();
+        let stored = [0, 1].map(|ordinal| snapshot.sources()[&source(ordinal)].stored);
+        assert_eq!(stored[chosen], 1, "the recorded source is the one taken");
+        assert_eq!(stored[1 - chosen], 0);
+        let seen = rig.engine.seen();
+        let intakes = seen
+            .iter()
+            .filter(|entry| matches!(entry, Seen::Start(_, Verb::Intake(_), _)));
+        assert_eq!(intakes.count(), 1);
     }
 
     #[test]

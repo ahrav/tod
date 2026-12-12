@@ -151,16 +151,14 @@ impl World {
     }
 
     pub fn pushed(&self) -> usize {
-        hold(&self.pushes, "the world's pushes")
-            .values()
-            .map(Vec::len)
-            .sum()
+        let pushes = hold(&self.pushes, "the world's pushes");
+        pushes.values().map(Vec::len).sum()
     }
 
     /// # Panics
     ///
-    /// Where the slot's clock lies outside the time range of an id, and where adding `offset` to the store
-    /// clock overflows or underflows.
+    /// Where the slot's clock lies outside the time range of an id, where adding `offset` to the store clock
+    /// overflows or underflows, and at the reserved slot number `Decision::NO_SLOT`.
     pub fn fill(&self, slot: SlotId, offset: i64, engine: Arc<dyn Engine>) -> Filled {
         let adapters = Arc::new(self.host.worker());
         let at = shifted(self.store_time(), offset);
@@ -184,6 +182,11 @@ impl World {
 
     /// Moves the store clock to `at` where `at` is later, and each filled slot's clock to its offset from the
     /// store clock.
+    ///
+    /// # Panics
+    ///
+    /// Where a slot's clock at its offset leaves the timestamp range; the store clock and the slots set before
+    /// it have moved by then, and the panic ends the case.
     pub fn move_store(&self, at: Timestamp) {
         self.host.record_store().set(at);
         let now = self.store_time();
