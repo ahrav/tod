@@ -74,14 +74,25 @@ impl Kernel {
     /// chain can read its compartment; its result is the first `Verified` claim in key order whose
     /// `evidence.first()` is the link's blob. `protected_check` requires a resolvable scope chain regardless of how many links count.
     /// A counted link with other than one blob fails the stage before `protected_check` reads any results.
+    /// A `ProtectedCheck` refusal applies only to the scope-row versions that `scope_chain` recorded.
     fn protected_check(&self, task: &Task) -> Result<Option<Vec<(Key, u64)>>, KernelError> {
         let Serves::Finding(finding) = task.serves else {
             return Ok(Some(vec![]));
         };
         let unproven = || KernelError::Unproven(CheckStage::ProtectedCheck);
-        let chain = self
-            .scope_chain(task.scope, &mut Vec::new())?
-            .ok_or_else(unproven)?;
+        let mut scope_rows = Vec::new();
+        let chain = self.scope_chain(task.scope, &mut scope_rows)?;
+        // A refusal stands while each row that `scope_chain` recorded still holds the version it read.
+        let refuse = || -> Result<Option<Vec<(Key, u64)>>, KernelError> {
+            if self.unchanged(&scope_rows)? {
+                Err(unproven())
+            } else {
+                Ok(None)
+            }
+        };
+        let Some(chain) = chain else {
+            return refuse();
+        };
         let mut guards: Vec<(Key, u64)> = chain
             .iter()
             .map(|(scope, version)| (Key::Scope(scope.id), *version))
@@ -105,7 +116,7 @@ impl Kernel {
             }
         })?;
         if malformed {
-            return Err(unproven());
+            return refuse();
         }
         let link_id = |link: &Link| link.id;
         if counted.is_empty() {
@@ -136,11 +147,13 @@ impl Kernel {
         for &(link, version, copy) in &counted {
             let on_copy = || cited.iter().filter(|&&(first, ..)| first == copy);
             if on_copy().any(|&(_, state, ..)| state == ClaimState::Disputed) {
-                return Err(unproven());
+                return refuse();
             }
-            let &(_, _, result, result_version) = on_copy()
-                .find(|&&(_, state, ..)| state == ClaimState::Verified)
-                .ok_or_else(unproven)?;
+            let Some(&(_, _, result, result_version)) =
+                on_copy().find(|&&(_, state, ..)| state == ClaimState::Verified)
+            else {
+                return refuse();
+            };
             guards.push((Key::Link(link), version));
             guards.push((Key::Claim(result), result_version));
         }

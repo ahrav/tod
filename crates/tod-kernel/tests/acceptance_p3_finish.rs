@@ -1256,6 +1256,57 @@ mod acceptance {
             assert_eq!(probe.reads_of(&result_of), 2, "the finish planned again");
         }
 
+        /// At first only the child scope holds the grant for the compartment of an owner `judges` link with no
+        /// result. After the finish reads the child, one peer commit swaps the two scopes' grants, so only the
+        /// parent holds it. Each committed state leaves the link uncounted and passes; the chain the finish read
+        /// across the peer's commit counts it. `commit_step` plans again over the committed chain and sets the
+        /// task to `Done`.
+        fn scopes_swap(n: u64) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let [child, parent] =
+                [(); 2].map(|()| ScopeId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
+            let verifier = fx.verifier();
+            let mut lower = fx
+                .rig
+                .scope_record(child, Some(parent), &[fx.rig.scope, verifier]);
+            let mut upper = fx.rig.scope_record(parent, None, &[fx.rig.scope]);
+            fx.rig.put(Record::Scope(lower.clone()));
+            fx.rig.put(Record::Scope(upper.clone()));
+            let copy = fx.bytes("a copy one scope of the chain reads");
+            fx.link(finding, Origin::Owner, &copy, CompartmentId::of(verifier));
+            let id = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            let task = Task::new(id, Serves::Finding(finding), child, fx.home(), fx.rig.at());
+            fx.rig.put(Record::Task(task));
+            let lease = fx.kernel().claim(id).unwrap();
+            std::mem::swap(&mut lower.authority, &mut upper.authority);
+            let (kernel, hooked) = fx.hooked();
+            let (store, witness) = (fx.rig.worker_store(), Arc::new(Mutex::new(None)));
+            let (seen, reader) = (witness.clone(), hooked.clone());
+            let [lower_key, upper_key] = [child, parent].map(Key::Scope);
+            let keys = (lower_key.clone(), upper_key.clone());
+            hooked.after_get(lower_key.clone(), move || {
+                let mut transaction = Transaction::new();
+                for record in [Record::Scope(lower), Record::Scope(upper)] {
+                    let version = store.get(&record.key()).unwrap().unwrap().version();
+                    transaction = transaction.put(record, Expect::Version(version));
+                }
+                assert_eq!(store.commit(transaction), Ok(()));
+                *seen.lock().unwrap() = Some((reader.reads(&keys.0), reader.reads(&keys.1)));
+            });
+            let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
+            assert_eq!(committed, Ok(()), "each committed state passes");
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+            assert_eq!(hooked.ran().after_get, 1, "the peer's commit ran");
+            let witness = *witness.lock().unwrap();
+            assert_eq!(
+                witness,
+                Some((1, 0)),
+                "the peer committed between the reads of the child and the parent"
+            );
+            assert!(hooked.reads(&upper_key) >= 2, "the finish planned again");
+        }
+
         /// A cancel lands after the finish reads its task, and the finish returns `LeaseLost`: where its
         /// commit exceeds the transaction bound over 40 verified links, and where its one link has no result
         /// and the verdict is `Unproven(ProtectedCheck)`. The finish's first read of the task returns the row
@@ -1369,6 +1420,7 @@ mod acceptance {
             for both_pass in [true, false] {
                 refusal_rechecks(n, both_pass);
             }
+            scopes_swap(n);
             moved_result(n);
             // A chain of one scope spends 3 of the bound of 64 and each link 2, so 31 links pass it.
             let links = stream.between(31, 40) as usize;
