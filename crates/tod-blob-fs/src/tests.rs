@@ -1,0 +1,2208 @@
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use tod_core::port_error::PortErrorKind;
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+use crate::file::open_file;
+use crate::{Durability, FsBlobStore, OpenError};
+
+#[path = "../tests/support/scratch.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the helper")]
+mod scratch;
+
+use scratch::Scratch;
+
+/// The unit tests' scratch base, found at compile time.
+const SCRATCH_BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
+
+fn fresh(name: &str) -> Scratch {
+    let base = PathBuf::from(SCRATCH_BASE);
+    fs::create_dir_all(&base).expect("make the scratch base");
+    Scratch::new(&base, name, None)
+}
+
+fn made_store(dir: &Scratch, root: &Path, compartments: &[CompartmentId]) {
+    dir.made_dir(root);
+    dir.made_file(root.join(crate::root::MARKER));
+    for &at in compartments {
+        dir.made_database(root.join(crate::hex(at) + ".db"));
+    }
+}
+
+/// `created` makes a store at a root the case recorded, then records the root's device and inode.
+fn created(dir: &Scratch, root: &Path, durability: Durability) -> FsBlobStore {
+    let store = FsBlobStore::create(root, durability).expect("create a store");
+    dir.made_dir(root);
+    store
+}
+
+fn compartment(draw: u128) -> CompartmentId {
+    CompartmentId::of(
+        ScopeId::mint(Timestamp::from_millis(7), draw).expect("time 7 lies inside the id range"),
+    )
+}
+
+fn pragma(store: &FsBlobStore, compartment: CompartmentId, name: &str) -> i64 {
+    store.lock().open[&compartment]
+        .connection
+        .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+        .expect("read a setting of the handle's connection")
+}
+
+fn synchronous(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
+    pragma(store, compartment, "synchronous")
+}
+
+fn busy_timeout(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
+    pragma(store, compartment, "busy_timeout")
+}
+
+#[test]
+fn adopt_sets_the_synchronous_level_of_the_marker() {
+    for (durability, level) in [(Durability::Full, 2), (Durability::NoSync, 1)] {
+        let dir = fresh(&format!(
+            "adopt_sets_the_synchronous_level_of_the_marker_{level}"
+        ));
+        let root = dir.join("root");
+        let (adopted, lazy) = (compartment(1), compartment(2));
+        made_store(&dir, &root, &[adopted, lazy]);
+        {
+            let store = created(&dir, &root, durability);
+            for at in [adopted, lazy] {
+                assert_eq!(store.put(at, b"x"), Ok(ContentHash::of(b"x")));
+            }
+            assert_eq!(store.durability(), durability);
+            assert_eq!(
+                synchronous(&store, lazy),
+                level,
+                "{durability:?}, the handle that create returned"
+            );
+        }
+        let store = FsBlobStore::open(&root).expect("open the store");
+        assert_eq!(store.durability(), durability);
+        let connection = open_file(&store.path(adopted)).expect("open the file");
+        connection
+            .execute_batch("PRAGMA synchronous = OFF")
+            .expect("lower the setting");
+        store
+            .adopt(adopted, connection)
+            .expect("adopt the connection");
+        assert_eq!(synchronous(&store, adopted), level, "{durability:?}");
+        assert_eq!(
+            store.get(lazy, &ContentHash::of(b"x")),
+            Ok(Some(b"x".to_vec()))
+        );
+        assert_eq!(
+            synchronous(&store, lazy),
+            level,
+            "{durability:?}, a lazy open"
+        );
+        drop(store);
+        dir.finish();
+    }
+}
+
+#[test]
+fn adopt_refuses_a_compartment_the_handle_holds_open() {
+    let dir = fresh("adopt_refuses_a_compartment_the_handle_holds_open");
+    let root = dir.join("root");
+    let (lazy, adopted) = (compartment(3), compartment(4));
+    made_store(&dir, &root, &[lazy, adopted]);
+    {
+        let store = created(&dir, &root, Durability::Full);
+        for at in [lazy, adopted] {
+            assert_eq!(store.put(at, b"y"), Ok(ContentHash::of(b"y")));
+        }
+    }
+    let store = FsBlobStore::open(&root).expect("open the store");
+    assert_eq!(
+        store.get(lazy, &ContentHash::of(b"y")),
+        Ok(Some(b"y".to_vec()))
+    );
+    let again = open_file(&store.path(lazy)).expect("open the file");
+    again
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("begin a transaction");
+    assert_eq!(
+        store.adopt(lazy, again),
+        Err(OpenError::AlreadyOpen),
+        "AlreadyOpen comes before InTransaction"
+    );
+    let first = open_file(&store.path(adopted)).expect("open the file");
+    store
+        .adopt(adopted, first)
+        .expect("adopt a first connection");
+    let second = open_file(&store.path(adopted)).expect("open the file");
+    assert_eq!(store.adopt(adopted, second), Err(OpenError::AlreadyOpen));
+    assert_eq!(
+        store.get(adopted, &ContentHash::of(b"y")),
+        Ok(Some(b"y".to_vec()))
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn adopt_refuses_a_connection_it_cannot_own() {
+    let dir = fresh("adopt_refuses_a_connection_it_cannot_own");
+    let root = dir.join("root");
+    let at = compartment(5);
+    made_store(&dir, &root, &[at]);
+    assert_eq!(
+        created(&dir, &root, Durability::Full).put(at, b"z"),
+        Ok(ContentHash::of(b"z"))
+    );
+    let store = FsBlobStore::open(&root).expect("open the store");
+    let path = store.path(at);
+    let refused = |sql: &str| {
+        let connection = open_file(&path).expect("open the file");
+        connection
+            .execute_batch(sql)
+            .expect("prepare the connection");
+        store.adopt(at, connection)
+    };
+    assert_eq!(refused("BEGIN IMMEDIATE"), Err(OpenError::InTransaction));
+    let active = open_file(&path).expect("open the file");
+    {
+        let mut statement = active
+            .prepare("SELECT id FROM blob")
+            .expect("prepare a read");
+        let mut rows = statement.query([]).expect("start the read");
+        assert!(rows.next().expect("step the read").is_some());
+        std::mem::forget(rows);
+        std::mem::forget(statement);
+    }
+    assert_eq!(
+        store.adopt(at, active),
+        Err(OpenError::InTransaction),
+        "a connection with an active statement"
+    );
+    assert_eq!(
+        refused("PRAGMA query_only = 1"),
+        Err(OpenError::Unsupported {
+            check: "check that the connection writes"
+        })
+    );
+    assert_eq!(
+        refused("CREATE TEMP TABLE blob (hash BLOB, data BLOB)"),
+        Err(OpenError::Unsupported {
+            check: "check the temporary schema"
+        })
+    );
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"z")),
+        Ok(Some(b"z".to_vec()))
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_payload_over_the_length_limit_is_refused() {
+    let dir = fresh("a_payload_over_the_length_limit_is_refused");
+    let root = dir.join("root");
+    let at = compartment(6);
+    made_store(&dir, &root, &[at]);
+    drop(created(&dir, &root, Durability::Full));
+    let store = FsBlobStore::open(&root).expect("open the store");
+    assert_eq!(store.put(at, b"small"), Ok(ContentHash::of(b"small")));
+    drop(store);
+    let store = FsBlobStore::open(&root).expect("open the store");
+    let connection = open_file(&store.path(at)).expect("open the file");
+    connection
+        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)
+        .expect("lower the length limit");
+    store.adopt(at, connection).expect("adopt the connection");
+    let large = vec![7; 2000];
+    let error = store
+        .put(at, &large)
+        .expect_err("an oversized payload fails");
+    assert_eq!(error.kind(), PortErrorKind::Refused, "{error}");
+    assert_eq!(
+        store.fault(),
+        None,
+        "an oversized payload quarantines nothing"
+    );
+    assert_eq!(
+        open(&root).get(at, &ContentHash::of(&large)),
+        Ok(None),
+        "an unrestricted handle finds no row"
+    );
+    assert_eq!(store.put(at, b"after"), Ok(ContentHash::of(b"after")));
+    drop(store);
+    assert_eq!(open(&root).put(at, &large), Ok(ContentHash::of(&large)));
+    let store = open(&root);
+    let connection = open_file(&store.path(at)).expect("open the file");
+    connection
+        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)
+        .expect("lower the length limit");
+    store.adopt(at, connection).expect("adopt the connection");
+    let error = store
+        .get(at, &ContentHash::of(&large))
+        .expect_err("a stored row over the limit fails the read");
+    assert_eq!(error.kind(), PortErrorKind::Refused, "{error}");
+    assert_eq!(
+        error.detail(),
+        "read the payload failed: other error, code 18"
+    );
+    assert_eq!(store.fault(), None, "an oversized row quarantines nothing");
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"after")),
+        Ok(Some(b"after".to_vec()))
+    );
+    drop(store);
+    dir.finish();
+}
+
+fn stored(name: &str, at: CompartmentId, bytes: &[u8]) -> (Scratch, PathBuf) {
+    let dir = fresh(name);
+    let root = dir.join("root");
+    made_store(&dir, &root, &[at]);
+    let store = created(&dir, &root, Durability::Full);
+    assert_eq!(store.put(at, bytes), Ok(ContentHash::of(bytes)));
+    (dir, root)
+}
+
+fn open(root: &Path) -> FsBlobStore {
+    FsBlobStore::open(root).expect("open the store")
+}
+
+#[test]
+fn adopt_refuses_the_same_compartment_under_another_root() {
+    let at = compartment(7);
+    let (dir, first) = stored("adopt_refuses_another_root", at, b"a");
+    let second = dir.join("second");
+    made_store(&dir, &second, &[at]);
+    assert_eq!(
+        created(&dir, &second, Durability::Full).put(at, b"b"),
+        Ok(ContentHash::of(b"b"))
+    );
+    let store = open(&first);
+    let foreign = open_file(&open(&second).path(at)).expect("open the second root's file");
+    assert_eq!(store.adopt(at, foreign), Err(OpenError::OtherFile));
+    let alias = dir.made_database(first.join(".new-alias.db"));
+    fs::hard_link(store.path(at), &alias).expect("link a second name to the file");
+    let aliased = open_file(&alias).expect("open the alias");
+    assert_eq!(store.adopt(at, aliased), Err(OpenError::OtherFile));
+    fs::remove_file(&alias).expect("remove the alias");
+    let memory = rusqlite::Connection::open_in_memory().expect("open a memory database");
+    assert_eq!(store.adopt(at, memory), Err(OpenError::OtherFile));
+    let second_path = open(&second).path(at);
+    let foreign = |sql: &str| {
+        let connection = open_file(&second_path).expect("open the second root's file");
+        connection
+            .execute_batch(sql)
+            .expect("prepare the foreign connection");
+        store.adopt(at, connection)
+    };
+    assert_eq!(
+        foreign("BEGIN IMMEDIATE"),
+        Err(OpenError::InTransaction),
+        "a transaction is judged before the connection's file"
+    );
+    assert_eq!(
+        foreign("PRAGMA query_only = 1"),
+        Err(OpenError::OtherFile),
+        "the connection's file is judged before its settings"
+    );
+    assert_eq!(
+        foreign("PRAGMA main.locking_mode = EXCLUSIVE"),
+        Err(OpenError::OtherFile)
+    );
+    assert_eq!(store.put(at, b"c"), Ok(ContentHash::of(b"c")));
+    drop(store);
+    assert_eq!(
+        open(&first).get(at, &ContentHash::of(b"c")),
+        Ok(Some(b"c".to_vec()))
+    );
+    assert_eq!(open(&second).get(at, &ContentHash::of(b"c")), Ok(None));
+    assert_eq!(
+        open(&second).get(at, &ContentHash::of(b"b")),
+        Ok(Some(b"b".to_vec()))
+    );
+    dir.finish();
+}
+
+#[test]
+fn adopt_turns_off_uncommitted_reads_on_a_shared_cache() {
+    use rusqlite::{Connection, OpenFlags};
+    let at = compartment(9);
+    let (dir, root) = stored("adopt_turns_off_uncommitted_reads", at, b"warm");
+    let store = open(&root);
+    let path = store.path(at);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+    let peer = Connection::open_with_flags(&path, flags).expect("open the peer");
+    let adopted = Connection::open_with_flags(&path, flags).expect("open the adopted connection");
+    adopted
+        .execute_batch("PRAGMA read_uncommitted = 1")
+        .expect("allow uncommitted reads");
+    store.adopt(at, adopted).expect("adopt the connection");
+    let hash = ContentHash::of(b"uncommitted");
+    peer.execute_batch("BEGIN IMMEDIATE")
+        .expect("begin the peer's write");
+    peer.execute(
+        "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+        rusqlite::params![&hash.as_bytes()[..], &b"uncommitted"[..]],
+    )
+    .expect("stage the peer's row");
+    let locked = store
+        .get(at, &hash)
+        .expect_err("a read the peer's write locks out answers neither bytes nor none");
+    assert_eq!(locked.kind(), PortErrorKind::Unavailable, "{locked}");
+    assert_eq!(
+        locked.detail(),
+        "read the payload failed: busy error, code 262"
+    );
+    assert_eq!(store.fault(), None, "a locked read quarantines nothing");
+    let locked = store
+        .put(at, b"uncommitted")
+        .expect_err("the peer's row is uncommitted");
+    assert_eq!(locked.kind(), PortErrorKind::Unavailable, "{locked}");
+    assert_eq!(store.fault(), None, "a locked probe quarantines nothing");
+    peer.execute_batch("ROLLBACK").expect("roll back the peer");
+    drop((store, peer));
+    assert_eq!(open(&root).get(at, &hash), Ok(None));
+    dir.finish();
+}
+
+#[test]
+fn adopt_refuses_attached_databases_and_exclusive_locking() {
+    let at = compartment(11);
+    let (dir, root) = stored("adopt_refuses_attached_databases", at, b"w");
+    let store = open(&root);
+    let other = dir.made_database(dir.join("other.db"));
+    drop(rusqlite::Connection::open(&other).expect("make a second file"));
+    let attached = open_file(&store.path(at)).expect("open the file");
+    attached
+        .execute_batch(&format!(
+            "ATTACH '{}' AS other",
+            dir.join("other.db").display()
+        ))
+        .expect("attach a second file");
+    assert_eq!(
+        store.adopt(at, attached),
+        Err(OpenError::Unsupported {
+            check: "check for attached databases"
+        })
+    );
+    let undecodable = open_file(&store.path(at)).expect("open the file");
+    undecodable
+        .execute(
+            "ATTACH DATABASE ?1 AS ?2",
+            rusqlite::params![
+                dir.join("other.db").to_str().expect("a UTF-8 path"),
+                &b"other-\xff"[..]
+            ],
+        )
+        .expect("attach a second file under an alias that is no UTF-8");
+    assert!(
+        matches!(undecodable.db_name(2), Err(rusqlite::Error::Utf8Error(..))),
+        "the third slot holds an alias that does not decode"
+    );
+    assert_eq!(
+        store.adopt(at, undecodable),
+        Err(OpenError::Unsupported {
+            check: "check for attached databases"
+        })
+    );
+    let exclusive = open_file(&store.path(at)).expect("open the file");
+    exclusive
+        .execute_batch("PRAGMA main.locking_mode = EXCLUSIVE")
+        .expect("ask for exclusive locking");
+    assert_eq!(
+        store.adopt(at, exclusive),
+        Err(OpenError::Unsupported {
+            check: "check the locking mode"
+        })
+    );
+    let read_only = rusqlite::Connection::open_with_flags(
+        store.path(at),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the file read-only");
+    assert_eq!(
+        store.adopt(at, read_only),
+        Err(OpenError::Unsupported {
+            check: "check that the connection writes"
+        })
+    );
+    let plain = open_file(&store.path(at)).expect("open the file");
+    store
+        .adopt(at, plain)
+        .expect("a main-only connection adopts");
+    assert_eq!(store.put(at, b"after"), Ok(ContentHash::of(b"after")));
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn the_first_put_syncs_the_compartments_log_under_full_alone() {
+    for durability in [Durability::Full, Durability::NoSync] {
+        let at = compartment(12);
+        let dir = fresh(&format!("the_first_put_syncs_the_log_{durability:?}"));
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        let created = created(&dir, &root, durability);
+        assert_eq!(created.put(at, b"w"), Ok(ContentHash::of(b"w")));
+        drop(created);
+        let store = open(&root);
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"w")),
+            Ok(Some(b"w".to_vec()))
+        );
+        let log = crate::file::sidecar(&store.path(at), "-wal");
+        let aside = dir.made_file(dir.join("log-aside"));
+        fs::rename(&log, &aside).expect("move the log's name aside");
+        std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
+        let put = store.put(at, b"w");
+        fs::remove_file(&log).expect("remove the link");
+        fs::rename(&aside, &log).expect("restore the log's name");
+        if durability == Durability::Full {
+            let error = put.expect_err("a device refuses the sync");
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+            let fault = store
+                .fault()
+                .expect("a failed log sync quarantines the handle");
+            assert_eq!(fault.step, "sync the compartment's log", "{fault}");
+            assert_eq!(fault.code, 22, "{fault}");
+        } else {
+            assert_eq!(put, Ok(ContentHash::of(b"w")), "NoSync runs no log sync");
+            assert_eq!(store.fault(), None);
+        }
+        assert_eq!(
+            store.get(at, &ContentHash::of(b"w")),
+            Ok(Some(b"w".to_vec()))
+        );
+        drop(store);
+        dir.finish();
+    }
+}
+
+#[test]
+fn a_busy_begin_leaves_the_handle_usable_and_a_repeat_takes_no_lock() {
+    let (at, lazy) = (compartment(13), compartment(14));
+    let (dir, root) = stored("a_busy_begin_leaves_the_handle_usable", at, b"stored");
+    made_store(&dir, &root, &[lazy]);
+    assert_eq!(open(&root).put(lazy, b"l"), Ok(ContentHash::of(b"l")));
+    let store = open(&root);
+    assert_eq!(
+        store.get(lazy, &ContentHash::of(b"l")),
+        Ok(Some(b"l".to_vec()))
+    );
+    assert_eq!(
+        busy_timeout(&store, lazy),
+        5000,
+        "the lazy open's busy timeout"
+    );
+    let connection = open_file(&store.path(at)).expect("open the file");
+    connection
+        .busy_timeout(std::time::Duration::ZERO)
+        .expect("set no busy timeout");
+    store.adopt(at, connection).expect("adopt the connection");
+    assert_eq!(
+        busy_timeout(&store, at),
+        0,
+        "adopt keeps the caller's busy timeout"
+    );
+    assert_eq!(store.put(at, b"stored"), Ok(ContentHash::of(b"stored")));
+    let writer = open_file(&store.path(at)).expect("open a second writer");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    assert_eq!(
+        store.put(at, b"stored"),
+        Ok(ContentHash::of(b"stored")),
+        "a repeat takes no write lock"
+    );
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"stored")),
+        Ok(Some(b"stored".to_vec())),
+        "a get answers while another connection holds the write lock"
+    );
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"fresh")),
+        Ok(None),
+        "a get of an absent hash answers none while another connection holds the write lock"
+    );
+    let error = store
+        .put(at, b"fresh")
+        .expect_err("a new payload meets the lock");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+    assert_eq!(error.detail(), "begin the write failed: busy error, code 5");
+    assert_eq!(store.fault(), None, "a busy BEGIN quarantines nothing");
+    writer
+        .execute_batch("ROLLBACK")
+        .expect("release the write lock");
+    assert_eq!(store.put(at, b"fresh"), Ok(ContentHash::of(b"fresh")));
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"fresh")),
+        Ok(Some(b"fresh".to_vec()))
+    );
+    drop((store, writer));
+    dir.finish();
+}
+
+#[test]
+fn a_builder_that_finds_the_name_published_keeps_the_winners_file() {
+    let at = compartment(15);
+    let (dir, root) = stored("a_builder_keeps_the_winners_file", at, b"winner");
+    let loser = open(&root);
+    assert!(loser.build(at).is_ok(), "the loser's building succeeds");
+    drop(loser);
+    assert_eq!(
+        open(&root).get(at, &ContentHash::of(b"winner")),
+        Ok(Some(b"winner".to_vec()))
+    );
+    let names: Vec<String> = fs::read_dir(&root)
+        .expect("read the root")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with(".new-"))
+        .collect();
+    assert!(
+        names.is_empty(),
+        "the loser removed its private name: {names:?}"
+    );
+    dir.finish();
+}
+
+#[test]
+fn a_row_over_the_length_limit_at_the_write_is_refused() {
+    let at = compartment(16);
+    let (dir, root) = stored("a_row_over_the_length_limit_at_the_write", at, b"small");
+    let store = open(&root);
+    let connection = open_file(&store.path(at)).expect("open the file");
+    connection
+        .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)
+        .expect("lower the length limit");
+    store.adopt(at, connection).expect("adopt the connection");
+    let near = vec![9; 990];
+    let error = store.put(at, &near).expect_err("the row passes the limit");
+    assert_eq!(error.kind(), PortErrorKind::Refused, "{error}");
+    assert_eq!(store.fault(), None, "an oversized row quarantines nothing");
+    assert_eq!(store.get(at, &ContentHash::of(&near)), Ok(None));
+    assert_eq!(store.put(at, b"after"), Ok(ContentHash::of(b"after")));
+    drop(store);
+    dir.finish();
+}
+
+fn rewrite_schema(path: &Path, sql: &str) {
+    let connection = rusqlite::Connection::open(path).expect("open the file for the fixture");
+    connection
+        .execute_batch("PRAGMA writable_schema = ON")
+        .expect("allow schema edits");
+    connection
+        .execute(
+            "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'blob'",
+            [sql],
+        )
+        .expect("rewrite the blob table's text");
+}
+
+#[test]
+fn a_cell_of_another_type_is_refused_and_repaired() {
+    const LOOSE: &str = "CREATE TABLE blob (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32), data)";
+    let strict = crate::file::LAYOUT
+        .lines()
+        .next()
+        .expect("the blob table's text");
+    let strict = strict
+        .strip_suffix(';')
+        .expect("a statement ends with a semicolon");
+    for (name, cell) in [
+        ("null", "NULL"),
+        ("text", "'text'"),
+        ("integer", "7"),
+        ("same", "'payload same'"),
+    ] {
+        let at = compartment(17);
+        let (dir, root) = stored(&format!("a_cell_of_another_type_{name}"), at, b"other");
+        let bytes = format!("payload {name}").into_bytes();
+        let hash = ContentHash::of(&bytes);
+        let path = open(&root).path(at);
+        rewrite_schema(&path, LOOSE);
+        rusqlite::Connection::open(&path)
+            .expect("open the loosened file")
+            .execute(
+                &format!("INSERT INTO blob (hash, data) VALUES (?1, {cell})"),
+                [&hash.as_bytes()[..]],
+            )
+            .expect("plant a cell of another type");
+        rewrite_schema(&path, strict);
+        let store = open(&root);
+        let error = store
+            .get(at, &hash)
+            .expect_err("a cell of another type is refused");
+        assert_eq!(error.kind(), PortErrorKind::Refused, "{name}: {error}");
+        assert_eq!(store.fault(), None, "{name}");
+        assert_eq!(
+            store.put(at, &bytes),
+            Ok(hash),
+            "{name}: the put repairs the row"
+        );
+        assert_eq!(store.get(at, &hash), Ok(Some(bytes.clone())), "{name}");
+        drop(store);
+        assert_eq!(
+            open(&root).get(at, &hash),
+            Ok(Some(bytes.clone())),
+            "{name}"
+        );
+        dir.finish();
+    }
+}
+
+#[test]
+fn a_file_the_engine_opens_read_only_is_refused() {
+    let at = compartment(18);
+    let (dir, root) = stored("a_file_the_engine_opens_read_only", at, b"r");
+    let path = open(&root).path(at);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("set 0400");
+    let store = open(&root);
+    for refused in [
+        store.get(at, &ContentHash::of(b"r")).map(|_| ()),
+        store.put(at, b"s").map(|_| ()),
+    ] {
+        let refused = refused.expect_err("a read-only file is refused");
+        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+        assert!(refused.detail().contains("Unsupported"), "{refused}");
+        assert!(
+            !refused.detail().contains(&*root.to_string_lossy()),
+            "{refused}"
+        );
+    }
+    assert_eq!(store.fault(), None);
+    for suffix in ["-wal", "-shm"] {
+        assert!(
+            !crate::file::sidecar(&path, suffix).exists(),
+            "the refusal leaves no {suffix} file"
+        );
+    }
+    drop(store);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
+    assert_eq!(
+        open(&root).get(at, &ContentHash::of(b"r")),
+        Ok(Some(b"r".to_vec()))
+    );
+    dir.finish();
+}
+
+#[test]
+fn a_built_file_holds_the_tickets_layout() {
+    let at = compartment(20);
+    let (dir, root) = stored("a_built_file_holds_the_tickets_layout", at, b"l");
+    let path = open(&root).path(at);
+    let connection =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open the closed file");
+    let pragma = |name: &str| -> i64 {
+        connection
+            .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+            .expect("read a pragma")
+    };
+    assert_eq!(pragma("application_id"), 1_416_586_306);
+    assert_eq!(pragma("user_version"), 1);
+    assert_eq!(pragma("page_size"), 1024);
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(mode, "wal");
+    let mut statement = connection
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")
+        .expect("prepare the schema read");
+    type Row = (String, String, String, Option<String>);
+    let rows: Vec<Row> = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("read the schema")
+        .collect::<Result<_, _>>()
+        .expect("read every schema row");
+    let row = |kind: &str, name: &str, table: &str, sql: Option<&str>| -> Row {
+        (
+            kind.to_owned(),
+            name.to_owned(),
+            table.to_owned(),
+            sql.map(str::to_owned),
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            row("index", "sqlite_autoindex_blob_1", "blob", None),
+            row(
+                "table",
+                "blob",
+                "blob",
+                Some(
+                    "CREATE TABLE blob (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32), data BLOB NOT NULL) STRICT"
+                )
+            ),
+            row(
+                "table",
+                "meta",
+                "meta",
+                Some(
+                    "CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment BLOB NOT NULL CHECK (length(compartment) = 16)) STRICT"
+                )
+            ),
+        ]
+    );
+    let meta: Vec<u8> = connection
+        .query_row("SELECT compartment FROM meta WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read the meta row");
+    assert_eq!(meta, at.scope().to_bytes());
+    drop(statement);
+    drop(connection);
+    dir.finish();
+}
+
+fn rewrite_meta(path: &Path, sql: &str) {
+    let connection = rusqlite::Connection::open(path).expect("open the file for the fixture");
+    connection
+        .execute_batch("PRAGMA writable_schema = ON")
+        .expect("allow schema edits");
+    connection
+        .execute(
+            "UPDATE sqlite_schema SET sql = ?1 WHERE name = 'meta'",
+            [sql],
+        )
+        .expect("rewrite the meta table's text");
+}
+
+#[test]
+fn a_null_meta_compartment_is_refused() {
+    const LOOSE: &str = "CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment)";
+    let strict = crate::file::LAYOUT
+        .lines()
+        .nth(1)
+        .expect("the meta table's text");
+    let strict = strict
+        .strip_suffix(';')
+        .expect("a statement ends with a semicolon");
+    let (at, other) = (compartment(21), compartment(22));
+    let (dir, root) = stored("a_null_meta_compartment_is_refused", at, b"m");
+    made_store(&dir, &root, &[other]);
+    assert_eq!(open(&root).put(other, b"o"), Ok(ContentHash::of(b"o")));
+    let path = open(&root).path(at);
+    rewrite_meta(&path, LOOSE);
+    rusqlite::Connection::open(&path)
+        .expect("open the loosened file")
+        .execute_batch("UPDATE meta SET compartment = NULL")
+        .expect("plant a NULL compartment");
+    rewrite_meta(&path, strict);
+    let store = open(&root);
+    let connection = open_file(&path).expect("open the file");
+    assert_eq!(store.adopt(at, connection), Err(OpenError::Meta));
+    for refused in [
+        store.get(at, &ContentHash::of(b"m")).map(|_| ()),
+        store.put(at, b"n").map(|_| ()),
+    ] {
+        let refused = refused.expect_err("a NULL compartment is refused");
+        assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+        assert!(refused.detail().contains("Meta"), "{refused}");
+    }
+    assert_eq!(store.fault(), None);
+    assert_eq!(
+        store.get(other, &ContentHash::of(b"o")),
+        Ok(Some(b"o".to_vec()))
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn adopt_refuses_a_connection_whose_file_moved() {
+    let at = compartment(23);
+    let (dir, root) = stored("adopt_refuses_a_connection_whose_file_moved", at, b"old");
+    let stale = open_file(&open(&root).path(at)).expect("open the old file");
+    made_store(&dir, &dir.join("away"), &[at]);
+    fs::rename(&root, dir.join("away")).expect("move the old root away");
+    dir.made_dir(dir.join("away"));
+    assert_eq!(
+        FsBlobStore::create(&root, Durability::Full)
+            .expect("create a new root at the same path")
+            .put(at, b"new"),
+        Ok(ContentHash::of(b"new"))
+    );
+    dir.remade_dir(&root);
+    let store = open(&root);
+    assert_eq!(store.adopt(at, stale), Err(OpenError::OtherFile));
+    for suffix in crate::file::ENGINE_FILES {
+        let name = crate::file::sidecar(&store.path(at), suffix);
+        assert!(
+            fs::symlink_metadata(&name)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "the refused connection left no {suffix} in the new root"
+        );
+    }
+    drop(store);
+    let fresh = open(&root);
+    assert_eq!(
+        fresh.get(at, &ContentHash::of(b"new")),
+        Ok(Some(b"new".to_vec()))
+    );
+    assert_eq!(fresh.get(at, &ContentHash::of(b"old")), Ok(None));
+    drop(fresh);
+    dir.finish();
+}
+
+#[test]
+fn adopt_reads_the_file_name_past_a_temp_table_of_the_pragmas_name() {
+    let at = compartment(25);
+    let (dir, root) = stored("adopt_reads_the_file_name_past_a_temp_table", at, b"t");
+    let second = dir.join("second");
+    made_store(&dir, &second, &[at]);
+    assert_eq!(
+        created(&dir, &second, Durability::Full).put(at, b"s"),
+        Ok(ContentHash::of(b"s"))
+    );
+    let store = open(&root);
+    let shadowed = open_file(&store.path(at)).expect("open the file");
+    shadowed
+        .execute_batch("CREATE TEMP TABLE pragma_database_list (x)")
+        .expect("make a temp table of the pragma's name");
+    assert_eq!(
+        store.adopt(at, shadowed),
+        Err(OpenError::Unsupported {
+            check: "check the temporary schema"
+        }),
+        "the file's own connection reaches the temp-schema check"
+    );
+    let expected = store.path(at);
+    let foreign = open_file(&open(&second).path(at)).expect("open the second root's file");
+    foreign
+        .execute("CREATE TEMP TABLE pragma_database_list (name, file)", [])
+        .expect("make a temp table of the pragma's name");
+    foreign
+        .execute(
+            "INSERT INTO temp.pragma_database_list VALUES ('main', ?1)",
+            [expected.to_str().expect("a UTF-8 path")],
+        )
+        .expect("plant the recipient's path");
+    assert_eq!(
+        store.adopt(at, foreign),
+        Err(OpenError::OtherFile),
+        "a temp table supplies no file name"
+    );
+    assert_eq!(store.put(at, b"u"), Ok(ContentHash::of(b"u")));
+    drop(store);
+    assert_eq!(open(&second).get(at, &ContentHash::of(b"u")), Ok(None));
+    dir.finish();
+}
+
+#[test]
+fn adopt_accepts_its_file_under_a_root_whose_name_is_no_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let at = compartment(24);
+    let dir = fresh("adopt_accepts_a_root_whose_name_is_no_utf8");
+    let root = dir.join(std::ffi::OsStr::from_bytes(b"root-\xff"));
+    made_store(&dir, &root, &[at]);
+    assert_eq!(
+        created(&dir, &root, Durability::Full).put(at, b"u"),
+        Ok(ContentHash::of(b"u"))
+    );
+    let store = open(&root);
+    let connection = open_file(&store.path(at)).expect("open the file");
+    store
+        .adopt(at, connection)
+        .expect("the compartment's own file adopts");
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"u")),
+        Ok(Some(b"u".to_vec()))
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn adopt_refuses_a_utf16_connection_on_a_root_whose_name_reads_as_another_root() {
+    use std::os::unix::ffi::OsStrExt;
+    let at = compartment(26);
+    let dir = fresh("adopt_refuses_a_utf16_connection_on_another_root");
+    // SQLite reads the lone 0xA9 byte as U+00A9, whose UTF-8 encoding (C2 A9) is the suffix of `spelled`.
+    let lone = dir.join(std::ffi::OsStr::from_bytes(b"root-\xa9"));
+    let spelled = dir.join(std::ffi::OsStr::from_bytes(b"root-\xc2\xa9"));
+    for (root, bytes) in [(&lone, b"lone"), (&spelled, b"utf8")] {
+        made_store(&dir, root, &[at]);
+        assert_eq!(
+            created(&dir, root, Durability::Full).put(at, bytes),
+            Ok(ContentHash::of(bytes))
+        );
+    }
+    let store = open(&spelled);
+    let foreign = open_file(&open(&lone).path(at)).expect("open the other root's file");
+    foreign
+        .execute_batch("PRAGMA encoding = 'UTF-16le'")
+        .expect("make the connection's text UTF-16 before its schema loads");
+    assert_eq!(store.adopt(at, foreign), Err(OpenError::OtherFile));
+    let own = open_file(&open(&lone).path(at)).expect("open the lone root's file");
+    own.execute_batch("PRAGMA encoding = 'UTF-16le'")
+        .expect("make the connection's text UTF-16");
+    assert_eq!(
+        open(&lone).adopt(at, own),
+        Err(OpenError::OtherFile),
+        "a converted name is refused on its own root as well"
+    );
+    assert_eq!(store.put(at, b"kept"), Ok(ContentHash::of(b"kept")));
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"utf8")),
+        Ok(Some(b"utf8".to_vec()))
+    );
+    assert_eq!(store.get(at, &ContentHash::of(b"lone")), Ok(None));
+    drop(store);
+    let other = open(&lone);
+    assert_eq!(other.get(at, &ContentHash::of(b"kept")), Ok(None));
+    assert_eq!(
+        other.get(at, &ContentHash::of(b"lone")),
+        Ok(Some(b"lone".to_vec()))
+    );
+    drop(other);
+    dir.finish();
+}
+
+#[test]
+fn an_error_takes_the_class_of_its_primary_code() {
+    use crate::error::{ErrorClass, Fault};
+    for (code, class) in [
+        (5, ErrorClass::Busy),
+        (6, ErrorClass::Busy),
+        (261, ErrorClass::Busy),
+        (262, ErrorClass::Busy),
+        (13, ErrorClass::Full),
+        (10, ErrorClass::Io),
+        (1034, ErrorClass::Io),
+        (11, ErrorClass::Corrupt),
+        (267, ErrorClass::Corrupt),
+        (26, ErrorClass::Corrupt),
+        (1, ErrorClass::Other),
+        (19, ErrorClass::Other),
+        (531, ErrorClass::Other),
+        (14, ErrorClass::Other),
+        (18, ErrorClass::Other),
+        (0, ErrorClass::Other),
+    ] {
+        assert_eq!(ErrorClass::of_code(code), class, "engine code {code}");
+    }
+    for (number, class) in [
+        (28, ErrorClass::Full),
+        (122, ErrorClass::Full),
+        (5, ErrorClass::Io),
+        (13, ErrorClass::Io),
+        (2, ErrorClass::Io),
+    ] {
+        let fault = Fault::io("a step", &std::io::Error::from_raw_os_error(number));
+        assert_eq!(
+            (fault.class, fault.code),
+            (class, number),
+            "error number {number}"
+        );
+        assert_eq!(
+            fault.to_string(),
+            format!("a step failed: {class} error, code {number}")
+        );
+    }
+    let texts = [
+        (ErrorClass::Busy, "busy"),
+        (ErrorClass::Full, "full"),
+        (ErrorClass::Io, "I/O"),
+        (ErrorClass::Corrupt, "corrupt"),
+        (ErrorClass::Other, "other"),
+    ];
+    for (class, text) in texts {
+        assert_eq!(class.to_string(), text);
+    }
+}
+
+#[test]
+fn a_locked_upsert_after_the_write_began_quarantines_the_handle() {
+    use rusqlite::{Connection, OpenFlags};
+    let at = compartment(25);
+    let (dir, root) = stored("a_locked_upsert_after_the_write_began", at, b"warm");
+    let store = open(&root);
+    let path = store.path(at);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+    let peer = Connection::open_with_flags(&path, flags).expect("open the peer");
+    let adopted = Connection::open_with_flags(&path, flags).expect("open the adopted connection");
+    store.adopt(at, adopted).expect("adopt the connection");
+    let mut statement = peer.prepare("SELECT id FROM blob").expect("prepare a read");
+    let mut rows = statement.query([]).expect("start the read");
+    assert!(rows.next().expect("step the read").is_some());
+    let error = store
+        .put(at, b"fresh")
+        .expect_err("the peer's read holds the table's lock");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+    assert_eq!(
+        error.detail(),
+        "write the payload failed: busy error, code 262"
+    );
+    let fault = store
+        .fault()
+        .expect("a locked upsert is no busy start, so it quarantines");
+    assert_eq!(fault.step, "write the payload", "{fault}");
+    drop(rows);
+    drop(statement);
+    drop((store, peer));
+    assert_eq!(open(&root).get(at, &ContentHash::of(b"fresh")), Ok(None));
+    dir.finish();
+}
+
+#[test]
+fn the_log_of_an_open_compartment_stays_near_the_engines_checkpoint_threshold() {
+    const MIB: usize = 1 << 20;
+    let at = compartment(26);
+    let (dir, root) = stored("the_log_of_an_open_compartment", at, b"warm");
+    let store = open(&root);
+    let log = crate::file::sidecar(&store.path(at), "-wal");
+    for fill in 1..=4_u8 {
+        let bytes = vec![fill; MIB];
+        assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)));
+    }
+    let len = fs::metadata(&log).expect("stat the open log").len();
+    assert!(
+        len > MIB as u64 && len < 2 * MIB as u64,
+        "after four puts of 1 MiB the open log holds {len} bytes: the engine's automatic checkpoint lets each commit start the log again"
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_teardown_removes_the_names_it_recorded_and_leaves_what_they_point_to() {
+    let outside = fresh("a_teardown_outside");
+    let sentinel = outside.made_file(outside.join("sentinel"));
+    fs::write(&sentinel, b"kept").expect("write the sentinel");
+    let outside_dir = outside.owner_dir(outside.join("kept"));
+    let dir = fresh("a_teardown_removes_the_names_it_recorded");
+    std::os::unix::fs::symlink(&outside_dir, dir.made_file(dir.join("dir-link")))
+        .expect("link to a directory outside the case");
+    std::os::unix::fs::symlink(&sentinel, dir.made_file(dir.join("file-link")))
+        .expect("link to a file outside the case");
+    dir.made_file(dir.join("never-made"));
+    let case = dir.to_path_buf();
+    dir.finish();
+    assert!(!case.exists(), "the teardown removed the case's directory");
+    assert_eq!(fs::read(&sentinel).expect("read the sentinel"), b"kept");
+    assert!(outside_dir.is_dir(), "the linked directory stays");
+    outside.finish();
+}
+
+#[test]
+fn a_teardown_that_meets_an_entry_it_did_not_record_fails_and_leaves_it() {
+    let dir = fresh("a_teardown_that_meets_an_entry_it_did_not_record");
+    let sub = dir.owner_dir(dir.join("sub"));
+    let known = dir.made_file(sub.join("known"));
+    fs::write(&known, b"known").expect("write a recorded file");
+    let stranger = sub.join("stranger");
+    fs::write(&stranger, b"stranger").expect("write a file the case leaves unrecorded");
+    let case = dir.to_path_buf();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dir.finish()))
+        .expect_err("the teardown fails");
+    let text = failed
+        .downcast_ref::<String>()
+        .expect("a formatted panic message");
+    assert!(
+        text.contains(&format!("{sub:?}")),
+        "the failure names the directory: {text}"
+    );
+    assert!(!known.exists(), "the recorded file is unlinked");
+    assert_eq!(fs::read(&stranger).expect("read the stranger"), b"stranger");
+    assert!(case.is_dir(), "the case's directory stays");
+    fs::remove_file(&stranger).expect("remove the stranger by name");
+    fs::remove_dir(&sub).expect("remove the emptied directory");
+    fs::remove_dir(&case).expect("remove the case's directory");
+}
+
+#[test]
+fn a_case_under_a_linked_ancestor_removes_only_what_it_made() {
+    let outside = fresh("a_linked_ancestor_outside");
+    let elsewhere = outside.owner_dir(outside.join("elsewhere"));
+    let sentinel = outside.made_file(elsewhere.join("sentinel"));
+    fs::write(&sentinel, b"kept").expect("write the sentinel");
+    let dir = fresh("a_case_under_a_linked_ancestor");
+    let ancestor = dir.made_file(dir.join("ancestor"));
+    std::os::unix::fs::symlink(&elsewhere, &ancestor).expect("link the ancestor elsewhere");
+    let inner = Scratch::new(&ancestor, "inner", None);
+    fs::write(inner.made_file(inner.join("made")), b"made").expect("write a file");
+    let made: Vec<_> = fs::read_dir(&elsewhere)
+        .expect("read the link's target")
+        .map(|entry| entry.expect("an entry").file_name())
+        .filter(|name| name != "sentinel")
+        .collect();
+    assert_eq!(
+        made.len(),
+        1,
+        "the inner case's directory stands in the target"
+    );
+    inner.finish();
+    assert_eq!(fs::read(&sentinel).expect("read the sentinel"), b"kept");
+    let left: Vec<_> = fs::read_dir(&elsewhere)
+        .expect("read the link's target")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(
+        left,
+        ["sentinel"],
+        "the teardown removed what the case made"
+    );
+    dir.finish();
+    assert!(elsewhere.is_dir(), "the link's target stays");
+    outside.finish();
+}
+
+#[test]
+fn the_length_check_refuses_a_file_the_engine_can_read_as_empty() {
+    use crate::file::BOUND;
+    const LONGEST: u64 = BOUND.longest;
+    let length = |len| BOUND.length(len);
+    // The engine's page count at its smallest page: the length rounded up to 512-byte pages, cut to 32 bits.
+    let pages = |len: u64| len.div_ceil(512) % (1 << 32);
+    assert_eq!(LONGEST, (1 << 41) - 512);
+    assert_ne!(
+        pages(LONGEST),
+        0,
+        "the longest passed file counts its pages"
+    );
+    assert_eq!(pages(LONGEST + 1), 0, "one byte more counts 0 pages");
+    assert_eq!(pages(1 << 41), 0, "2^41 bytes count 0 pages");
+    for len in [0, 1] {
+        assert_eq!(
+            length(len),
+            Err(OpenError::ApplicationId { found: 0 }),
+            "{len}"
+        );
+    }
+    for len in [2, 1024, LONGEST - 1, LONGEST] {
+        assert_eq!(length(len), Ok(()), "{len}");
+    }
+    for len in [LONGEST + 1, (1 << 41) - 1, 1 << 41, (1 << 41) + 1, u64::MAX] {
+        assert_eq!(length(len), Err(OpenError::Length { found: len }), "{len}");
+    }
+}
+
+#[test]
+fn a_released_close_copies_no_frame_and_removes_only_an_idle_log() {
+    use rusqlite::config::DbConfig;
+
+    use crate::file::{release, sidecar};
+    let dir = fresh("released-close");
+    let path = dir.made_database(dir.join("file.db"));
+    rusqlite::Connection::open(&path)
+        .and_then(|made| {
+            made.execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+            )
+        })
+        .expect("make a file in the write-ahead log mode");
+    let [log, index] = ["-wal", "-shm"].map(|suffix| sidecar(&path, suffix));
+    let held = |connection: &rusqlite::Connection| {
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("hold the close checkpoint");
+        let _: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read the file");
+    };
+    let before = fs::read(&path).expect("read the file");
+    let refused = open_file(&path).expect("open the file");
+    held(&refused);
+    open_file(&path)
+        .and_then(|peer| {
+            peer.execute_batch("INSERT INTO t VALUES (2);")
+                .map_err(OpenError::engine("commit as a peer"))
+        })
+        .expect("a peer commits after the refused connection read the file");
+    let frames = fs::read(&log).expect("read the log");
+    assert!(!frames.is_empty(), "the peer's frames wait in the log");
+    release(&refused);
+    drop(refused);
+    assert!(
+        fs::read(&path).expect("read the file") == before,
+        "the close copies no frame"
+    );
+    assert!(
+        fs::read(&log).expect("read the log") == frames,
+        "the log keeps the frames"
+    );
+    assert!(
+        index.exists(),
+        "the index stays beside a log that holds frames"
+    );
+    let control = open_file(&path).expect("open the file");
+    let _: i64 = control
+        .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+        .expect("read the rows");
+    drop(control);
+    assert!(
+        fs::read(&path).expect("read the file") != before,
+        "the control: a close with its checkpoint copies the frames"
+    );
+    let before = fs::read(&path).expect("read the file");
+    let refused = open_file(&path).expect("open the file");
+    held(&refused);
+    assert!(
+        log.exists() && index.exists(),
+        "the open made a log and an index"
+    );
+    release(&refused);
+    drop(refused);
+    assert!(
+        fs::read(&path).expect("read the file") == before,
+        "the file's bytes stay"
+    );
+    assert!(
+        !log.exists() && !index.exists(),
+        "the last close with no frame waiting removes the log and index"
+    );
+    dir.finish();
+}
+
+/// A child run of this test binary takes its role and a compartment's file as one positional argument,
+/// `PEER` and then the path, and tries the writer's lock on that file. Under `--exact` the argument matches
+/// no test name, so the child runs the lock case alone.
+const PEER: &str = "tod-blob-fs-lock-peer=";
+
+/// `peer_path` returns the file a peer run names in its arguments, or none in a run of its own. The path
+/// must resolve beneath the unit tests' scratch base before the engine opens it.
+fn peer_path() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let argument =
+        std::env::args_os().find(|argument| argument.as_bytes().starts_with(PEER.as_bytes()))?;
+    let path = Path::new(std::ffi::OsStr::from_bytes(
+        &argument.as_bytes()[PEER.len()..],
+    ));
+    let base = fs::canonicalize(SCRATCH_BASE).expect("resolve the scratch base");
+    let resolved = fs::canonicalize(path).expect("resolve the peer's file");
+    assert!(
+        resolved.starts_with(&base) && resolved != base,
+        "the peer's file {} lies outside the scratch base {}",
+        resolved.display(),
+        base.display()
+    );
+    Some(resolved)
+}
+
+/// The repair of an engine file's mode runs while a second handle of the same process holds the writer's
+/// lock through the compartment's index. The call takes the metadata of the index from when it stood empty,
+/// as a lazy open that read it in the engine's create window does, and finds it at 0600 with the index's
+/// bytes. A descriptor opened and closed on the index there would release every POSIX lock the process
+/// holds on it, so a peer process would take the writer's lock; the peer finds it busy, and the handle then
+/// commits.
+#[test]
+fn the_repair_of_a_mode_keeps_the_locks_a_handle_holds_on_the_index() {
+    use rusqlite::config::DbConfig;
+    use rusqlite::{Connection, OpenFlags, params};
+
+    use crate::file::{owner_only, sidecar};
+    const CASE: &str = "tests::the_repair_of_a_mode_keeps_the_locks_a_handle_holds_on_the_index";
+    if let Some(path) = peer_path() {
+        let peer = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .expect("open the file as a peer");
+        peer.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("hold the peer's close checkpoint");
+        peer.busy_timeout(std::time::Duration::ZERO)
+            .expect("ask once for the lock");
+        let taken = peer.execute_batch("BEGIN IMMEDIATE").is_ok();
+        println!(
+            "peer: {}",
+            if taken {
+                "took the writer's lock"
+            } else {
+                "busy"
+            }
+        );
+        return;
+    }
+    let home = compartment(41);
+    let dir = fresh("repair-keeps-locks");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let (first, second) = (b"first".as_slice(), b"second".as_slice());
+    let made = created(&dir, &root, Durability::Full);
+    assert_eq!(made.put(home, first), Ok(ContentHash::of(first)));
+    drop(made);
+    let store = open(&root);
+    let path = store.path(home);
+    let index = sidecar(&path, "-shm");
+    assert!(!index.exists(), "the last close removed the index");
+    fs::File::create(&index).expect("make an empty index");
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).expect("set 0600");
+    let empty = fs::symlink_metadata(&index).expect("read the empty index");
+    assert_eq!(
+        store.get(home, &ContentHash::of(first)),
+        Ok(Some(first.to_vec()))
+    );
+    let held = |sql: &str| {
+        let state = store.lock();
+        let connection = &state.open[&home].connection;
+        connection
+            .execute(
+                sql,
+                params![&ContentHash::of(second).as_bytes()[..], second],
+            )
+            .map(|_| ())
+    };
+    store.lock().open[&home]
+        .connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the writer's lock");
+    let now = fs::symlink_metadata(&index).expect("read the index");
+    assert!(
+        now.len() > 0 && now.ino() == empty.ino(),
+        "the engine maps the same index"
+    );
+    assert_eq!(
+        owner_only(&index, &empty),
+        Ok(()),
+        "an index at 0600 with bytes passes"
+    );
+    let mut tagged = std::ffi::OsString::from(PEER);
+    tagged.push(&path);
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", CASE, "--nocapture", "--test-threads=1"])
+        .arg(tagged)
+        .output()
+        .expect("run the peer");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the peer runs: {said}");
+    assert!(
+        said.contains("peer: busy"),
+        "the handle keeps the writer's lock: {said}"
+    );
+    held("INSERT INTO blob (hash, data) VALUES (?1, ?2)").expect("write through the handle");
+    store.lock().open[&home]
+        .connection
+        .execute_batch("COMMIT")
+        .expect("commit through the handle");
+    drop(store);
+    let reader = open(&root);
+    for bytes in [first, second] {
+        assert_eq!(
+            reader.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.to_vec()))
+        );
+    }
+    drop(reader);
+    dir.finish();
+}
+
+/// `owner_only` gives 0600 by path to an empty file of one link that the first metadata read found, a file
+/// at 0000 included, which no open of its owner could read or write; it passes a name that vanished and
+/// refuses a file that meanwhile holds bytes at another mode, a replaced file and a second link.
+#[test]
+fn the_repair_of_a_mode_sets_0600_by_path_and_checks_the_file() {
+    use crate::file::owner_only;
+    let dir = fresh("repair-by-path");
+    let at = dir.made_file(dir.join("index"));
+    let mode = |at: &Path| fs::symlink_metadata(at).expect("stat").permissions().mode() & 0o777;
+    let planted = |bits: u32| {
+        fs::File::create(&at).expect("make the file");
+        fs::set_permissions(&at, fs::Permissions::from_mode(bits)).expect("set the mode");
+        fs::symlink_metadata(&at).expect("read the file")
+    };
+    let refused = Err(OpenError::unsupported("check that the files write"));
+    for bits in [0o000, 0o200, 0o400] {
+        let found = planted(bits);
+        assert_eq!(owner_only(&at, &found), Ok(()), "{bits:03o}");
+        assert_eq!(mode(&at), 0o600, "{bits:03o}: 0600");
+        fs::remove_file(&at).expect("remove the file");
+    }
+    let found = planted(0o400);
+    fs::remove_file(&at).expect("remove the file");
+    assert_eq!(owner_only(&at, &found), Ok(()), "a vanished name passes");
+    assert!(!at.exists(), "the vanished name stays absent");
+    for bits in [0o400, 0o600] {
+        let found = planted(0o400);
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        fs::write(&at, b"index").expect("write bytes");
+        fs::set_permissions(&at, fs::Permissions::from_mode(bits)).expect("set the mode");
+        let expected = if bits == 0o600 {
+            Ok(())
+        } else {
+            refused.clone()
+        };
+        assert_eq!(owner_only(&at, &found), expected, "bytes at {bits:03o}");
+        assert_eq!(mode(&at), bits, "bytes at {bits:03o}: the mode stays");
+        assert_eq!(fs::read(&at).expect("read"), b"index", "the bytes stay");
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        fs::remove_file(&at).expect("remove the file");
+    }
+    let found = planted(0o400);
+    let other = dir.made_file(dir.join("other"));
+    fs::File::create(&other).expect("make another file");
+    fs::rename(&other, &at).expect("replace the file");
+    assert_ne!(fs::symlink_metadata(&at).expect("stat").ino(), found.ino());
+    assert_eq!(owner_only(&at, &found), refused, "a replaced file");
+    fs::remove_file(&at).expect("remove the file");
+    let found = planted(0o400);
+    let link = dir.made_file(dir.join("link"));
+    fs::hard_link(&at, &link).expect("link the file");
+    assert_eq!(owner_only(&at, &found), refused, "a second link");
+    assert_eq!(mode(&at), 0o400, "a linked file keeps its mode");
+    for name in [&at, &link] {
+        fs::remove_file(name).expect("remove the file");
+    }
+    dir.finish();
+}
+
+/// The lazy open and `adopt` set the engine's page limit at the length bound in pages, and an adopted
+/// connection keeps a lower limit of its own. Under a lowered limit a put that would grow the file past it
+/// fails as a full file ahead of its commit, and a new handle opens the compartment and reads the earlier
+/// payloads.
+#[test]
+fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
+    use crate::ErrorClass;
+    use crate::file::BOUND;
+    let bound = BOUND.pages(1024);
+    assert_eq!(
+        bound,
+        (1 << 31) - 1,
+        "the length bound in whole pages of 1,024 bytes"
+    );
+    let limit = |connection: &rusqlite::Connection| -> i64 {
+        connection
+            .query_row("PRAGMA max_page_count", [], |row| row.get(0))
+            .expect("read the page limit")
+    };
+    let home = compartment(42);
+    let dir = fresh("page-limit");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let (first, second) = (b"first".as_slice(), b"second".as_slice());
+    let large = vec![7_u8; 64 * 1024];
+    let made = created(&dir, &root, Durability::Full);
+    assert_eq!(made.put(home, first), Ok(ContentHash::of(first)));
+    assert_eq!(pragma(&made, home, "max_page_count"), bound, "a lazy open");
+    let path = made.path(home);
+    drop(made);
+    let store = open(&root);
+    let raised = open_file(&path).expect("open the file");
+    assert!(
+        limit(&raised) > bound,
+        "the engine's default limit passes the bound"
+    );
+    store.adopt(home, raised).expect("adopt a connection");
+    assert_eq!(store.put(home, b"between"), Ok(ContentHash::of(b"between")));
+    assert_eq!(
+        pragma(&store, home, "max_page_count"),
+        bound,
+        "adopt lowers it"
+    );
+    drop(store);
+    let store = open(&root);
+    let lowered = open_file(&path).expect("open the file");
+    let pages: i64 = lowered
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("count the file's pages");
+    lowered
+        .execute_batch(&format!("PRAGMA max_page_count = {}", pages + 2))
+        .expect("lower the page limit");
+    store.adopt(home, lowered).expect("adopt a connection");
+    assert_eq!(store.put(home, second), Ok(ContentHash::of(second)));
+    assert_eq!(
+        pragma(&store, home, "max_page_count"),
+        pages + 2,
+        "a put keeps the adopted connection's lower limit"
+    );
+    let refused = store
+        .put(home, &large)
+        .expect_err("a put past the limit fails");
+    assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+    assert!(
+        refused
+            .detail()
+            .contains("write the payload failed: full error"),
+        "{refused}"
+    );
+    let fault = store.fault().expect("a full file quarantines the handle");
+    assert_eq!(fault.class, ErrorClass::Full, "{fault}");
+    drop(store);
+    let reader = open(&root);
+    for bytes in [first, second] {
+        assert_eq!(
+            reader.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.to_vec())),
+            "an earlier payload"
+        );
+    }
+    assert_eq!(reader.get(home, &ContentHash::of(&large)), Ok(None));
+    assert_eq!(reader.put(home, &large), Ok(ContentHash::of(&large)));
+    drop(reader);
+    dir.finish();
+}
+
+/// `SMALL` scales down the production bound so the test can fill a compartment to its page cap.
+const SMALL: crate::file::Bound = crate::file::Bound {
+    longest: (256 << 10) - 512,
+    most: 256,
+};
+
+/// `bounded` opens the store at `root` with the small bound.
+fn bounded(root: &Path) -> FsBlobStore {
+    let mut store = open(root);
+    store.bound = SMALL;
+    store
+}
+
+/// A payload of `len` bytes that the counter `n` makes distinct.
+fn numbered(n: usize, len: usize) -> Vec<u8> {
+    let mut payload = vec![0x5A_u8; len];
+    payload[..8].copy_from_slice(&(n as u64).to_le_bytes());
+    payload
+}
+
+/// `filled` adopts a connection on the compartment's file at `path` whose chunk size is `chunk`, under the
+/// small bound, and puts payloads of 4,000 bytes until a put is refused at the page cap with the port's error
+/// for a full store; it adds each acknowledged payload to `acknowledged`. The adopted connection then
+/// checkpoints and the handle is dropped; `filled` finds the file's length equal to its page count times its
+/// page size, since the store clears the chunk size, and at or under the bound.
+fn filled(root: &Path, path: &Path, chunk: u64, acknowledged: &mut Vec<Vec<u8>>) {
+    let home = acknowledged_home();
+    let store = bounded(root);
+    store
+        .adopt(home, chunked(path, chunk))
+        .expect("adopt the chunked connection");
+    let refused = loop {
+        assert!(acknowledged.len() < 1024, "a put meets the cap");
+        let payload = numbered(acknowledged.len(), 4000);
+        match store.put(home, &payload) {
+            Ok(hash) => {
+                assert_eq!(hash, ContentHash::of(&payload));
+                acknowledged.push(payload);
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+    assert!(
+        refused
+            .detail()
+            .contains("write the payload failed: full error"),
+        "{refused}"
+    );
+    checkpoint(&store, home);
+    let used = pragma(&store, home, "page_count") * pragma(&store, home, "page_size");
+    drop(store);
+    let len = fs::metadata(path).expect("read the file's length").len();
+    assert_eq!(
+        Some(len),
+        u64::try_from(used).ok(),
+        "the store's connection rounds the file to no chunk"
+    );
+    assert!(
+        len <= SMALL.longest,
+        "the file stays at or under the bound: {len}"
+    );
+}
+
+/// `chunked` opens a connection on the compartment's file at `path` and sets its chunk size to `chunk` bytes.
+fn chunked(path: &Path, chunk: u64) -> rusqlite::Connection {
+    let connection = open_file(path).expect("open the file");
+    let mut size = i32::try_from(chunk).expect("a chunk size is a C int");
+    connection
+        .file_control(
+            Some(rusqlite::MAIN_DB),
+            rusqlite::FileControl::ChunkSize(&mut size),
+        )
+        .expect("set the chunk size");
+    connection
+}
+
+/// `checkpoint` copies the log of the handle's connection on `home` into the file and truncates the log.
+fn checkpoint(store: &FsBlobStore, home: CompartmentId) {
+    let busy: i64 = store.lock().open[&home]
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .expect("checkpoint through the handle's connection");
+    assert_eq!(busy, 0, "the checkpoint completes");
+}
+
+/// The compartment the cases of a chunked connection fill.
+fn acknowledged_home() -> CompartmentId {
+    compartment(43)
+}
+
+/// `reads_all` opens the compartment through a new handle's lazy open and through a second handle's `adopt`,
+/// under the small bound, and each reads every acknowledged payload byte for byte.
+fn reads_all(root: &Path, path: &Path, acknowledged: &[Vec<u8>]) {
+    let home = acknowledged_home();
+    let lazy = bounded(root);
+    let adopting = bounded(root);
+    adopting
+        .adopt(home, open_file(path).expect("open the file"))
+        .expect("adopt the filled file");
+    for reader in [&lazy, &adopting] {
+        for bytes in acknowledged {
+            assert_eq!(
+                reader.get(home, &ContentHash::of(bytes)),
+                Ok(Some(bytes.clone())),
+                "an acknowledged payload"
+            );
+        }
+    }
+}
+
+/// An adopted connection with a chunk size of 64 KiB puts payloads until a put is refused at the page cap,
+/// checkpoints, and is dropped; a new handle then opens the compartment lazily, and a second one adopts it,
+/// and each reads every acknowledged payload byte for byte. The store clears the chunk size, so the file at
+/// the cap is its pages alone and stays at or under the bound.
+#[test]
+fn a_file_filled_to_the_cap_through_a_chunked_connection_reopens() {
+    let home = acknowledged_home();
+    let dir = fresh("chunked-cap");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let first = b"first".to_vec();
+    let mut made = created(&dir, &root, Durability::Full);
+    made.bound = SMALL;
+    assert_eq!(made.put(home, &first), Ok(ContentHash::of(&first)));
+    let path = made.path(home);
+    drop(made);
+    let mut acknowledged = vec![first];
+    filled(&root, &path, 64 << 10, &mut acknowledged);
+    reads_all(&root, &path, &acknowledged);
+    dir.finish();
+}
+
+/// Connections whose chunk sizes differ fill the compartment in turn to the page cap, each on a new handle.
+/// The store clears each connection's chunk size, so no checkpoint leaves a rounded tail for the next
+/// connection to fill or to round up again, and the file stays at or under the bound.
+#[test]
+fn chunked_connections_in_turn_keep_the_file_under_the_bound() {
+    let home = acknowledged_home();
+    let dir = fresh("chunked-turns");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let first = b"first".to_vec();
+    let mut made = created(&dir, &root, Durability::Full);
+    made.bound = SMALL;
+    assert_eq!(made.put(home, &first), Ok(ContentHash::of(&first)));
+    let path = made.path(home);
+    drop(made);
+    let mut acknowledged = vec![first];
+    for chunk in [40 << 10, 64 << 10] {
+        filled(&root, &path, chunk, &mut acknowledged);
+    }
+    reads_all(&root, &path, &acknowledged);
+    dir.finish();
+}
+
+/// Two adopted connections in turn, the first with a chunk of 40 KiB and the second with a chunk of 64 KiB,
+/// which does not divide 204,800 bytes, the first's chunk rounding of a file past 160 pages. The first puts
+/// payloads of 4,000 bytes until the file passes 160 pages, then a small payload on a leaf page of its own,
+/// and checkpoints. The second acknowledges a distinct small payload that allocates no page and checkpoints.
+/// A connection that opens a file with an empty log takes the file's length as its size and commits it, so
+/// a chunk left on the store's connections rounds the first's padding up again, to 262,144 bytes past the
+/// bound. The store clears the chunk size on each connection it installs, so the file stays at or under the
+/// bound, and a lazy open and an `adopt` each read every acknowledged payload.
+#[test]
+fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound() {
+    let home = acknowledged_home();
+    let dir = fresh("chunked-no-page");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let first = b"first".to_vec();
+    let mut made = created(&dir, &root, Durability::Full);
+    made.bound = SMALL;
+    assert_eq!(made.put(home, &first), Ok(ContentHash::of(&first)));
+    let path = made.path(home);
+    drop(made);
+    let mut acknowledged = vec![first];
+    let store = bounded(&root);
+    store
+        .adopt(home, chunked(&path, 40 << 10))
+        .expect("adopt the first chunked connection");
+    while pragma(&store, home, "page_count") <= 160 {
+        let payload = numbered(acknowledged.len(), 4000);
+        assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
+        acknowledged.push(payload);
+    }
+    let small = numbered(acknowledged.len(), 16);
+    assert_eq!(store.put(home, &small), Ok(ContentHash::of(&small)));
+    acknowledged.push(small);
+    checkpoint(&store, home);
+    drop(store);
+    let store = bounded(&root);
+    store
+        .adopt(home, chunked(&path, 64 << 10))
+        .expect("adopt the second chunked connection");
+    let pages = pragma(&store, home, "page_count");
+    let small = numbered(acknowledged.len(), 16);
+    assert_eq!(store.put(home, &small), Ok(ContentHash::of(&small)));
+    acknowledged.push(small);
+    assert_eq!(
+        pragma(&store, home, "page_count"),
+        pages,
+        "the put allocates no page"
+    );
+    checkpoint(&store, home);
+    drop(store);
+    let len = fs::metadata(&path).expect("read the file's length").len();
+    assert!(
+        len <= SMALL.longest,
+        "the file stays at or under the bound: {len}"
+    );
+    reads_all(&root, &path, &acknowledged);
+    dir.finish();
+}
+
+/// The page cap follows the file's page size. A compartment's file of 4,096-byte pages, built through a plain
+/// connection, reads its cap at 63 pages of the small bound through a lazy open and through `adopt`, after a
+/// put that writes new bytes; a cap divided by 1,024 would read 255. The adopted connection then fills the
+/// file until a put is refused at the cap, and the checkpointed file stays at or under the bound.
+#[test]
+fn the_page_cap_follows_the_files_page_size() {
+    let home = compartment(45);
+    let dir = fresh("page-size-cap");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    drop(created(&dir, &root, Durability::Full));
+    let path = root.join(crate::hex(home) + ".db");
+    let plain = plain_file(&path, home, 4096);
+    plain.close().expect("close the plain connection");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set the file's mode");
+    let header = fs::read(&path).expect("read the file");
+    assert_eq!(
+        header[16..18],
+        [0x10, 0x00],
+        "the header names 4,096-byte pages"
+    );
+    let mut acknowledged = Vec::new();
+    for adopt in [false, true] {
+        let store = bounded(&root);
+        if adopt {
+            store
+                .adopt(home, open_file(&path).expect("open the file"))
+                .expect("adopt the file");
+        }
+        let payload = numbered(acknowledged.len(), 16);
+        assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
+        acknowledged.push(payload);
+        assert_eq!(pragma(&store, home, "page_size"), 4096);
+        assert_eq!(pragma(&store, home, "max_page_count"), 63, "adopt: {adopt}");
+        if adopt {
+            let refused = loop {
+                assert!(acknowledged.len() < 1024, "a put meets the cap");
+                let payload = numbered(acknowledged.len(), 4000);
+                match store.put(home, &payload) {
+                    Ok(_) => acknowledged.push(payload),
+                    Err(error) => break error,
+                }
+            };
+            assert!(
+                refused
+                    .detail()
+                    .contains("write the payload failed: full error"),
+                "{refused}"
+            );
+            checkpoint(&store, home);
+        }
+    }
+    let len = fs::metadata(&path).expect("read the file's length").len();
+    assert!(
+        len <= SMALL.longest,
+        "the file stays at or under the bound: {len}"
+    );
+    let reader = bounded(&root);
+    for bytes in &acknowledged {
+        assert_eq!(
+            reader.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.clone())),
+            "an acknowledged payload"
+        );
+    }
+    drop(reader);
+    dir.finish();
+}
+
+/// A put that would carry the file past the page cap gets the port's error for a full store, `Unavailable` of
+/// class full, and leaves the compartment's file and its log byte for byte as they were. The full error
+/// quarantines the handle, as the crate's error section states, so the handle refuses the next put; a new
+/// handle takes the next smaller put, which fits under the cap, and the file stays at or under the bound.
+#[test]
+fn a_put_refused_at_the_cap_leaves_the_compartment_and_a_smaller_put_fits() {
+    use crate::ErrorClass;
+    use crate::file::sidecar;
+    let home = compartment(44);
+    let dir = fresh("refused-at-cap");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    let mut store = created(&dir, &root, Durability::Full);
+    store.bound = SMALL;
+    let room = |store: &FsBlobStore| {
+        pragma(store, home, "max_page_count") - pragma(store, home, "page_count")
+    };
+    let mut acknowledged = Vec::new();
+    loop {
+        let payload = numbered(acknowledged.len(), 512);
+        assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
+        acknowledged.push(payload);
+        if room(&store) <= 12 {
+            break;
+        }
+        assert!(acknowledged.len() < 1024, "the puts reach the cap");
+    }
+    let path = store.path(home);
+    let files = || {
+        [path.clone(), sidecar(&path, "-wal")].map(|at| {
+            let bytes = fs::read(at).expect("read the file or its log");
+            (bytes.len(), ContentHash::of(&bytes))
+        })
+    };
+    let (before, pages) = (files(), pragma(&store, home, "page_count"));
+    let large = numbered(acknowledged.len(), 32 << 10);
+    let refused = store
+        .put(home, &large)
+        .expect_err("a put past the cap fails");
+    assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+    assert!(
+        refused
+            .detail()
+            .contains("write the payload failed: full error"),
+        "{refused}"
+    );
+    let fault = store.fault().expect("a full file quarantines the handle");
+    assert_eq!(fault.class, ErrorClass::Full, "{fault}");
+    assert_eq!(pragma(&store, home, "page_count"), pages, "no page added");
+    assert_eq!(files(), before, "the file and its log stay as they were");
+    let smaller = numbered(acknowledged.len(), 2 << 10);
+    let quarantined = store
+        .put(home, &smaller)
+        .expect_err("the handle is quarantined");
+    assert!(
+        quarantined.detail().contains("quarantined"),
+        "{quarantined}"
+    );
+    drop(store);
+    let next = bounded(&root);
+    assert_eq!(next.get(home, &ContentHash::of(&large)), Ok(None));
+    for bytes in &acknowledged {
+        assert_eq!(
+            next.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.clone())),
+            "an acknowledged payload"
+        );
+    }
+    assert_eq!(next.put(home, &smaller), Ok(ContentHash::of(&smaller)));
+    let used = pragma(&next, home, "page_count") * pragma(&next, home, "page_size");
+    let used = u64::try_from(used).expect("a page count is positive");
+    assert!(
+        used <= SMALL.longest,
+        "the file stays at or under the bound: {used} bytes"
+    );
+    assert_eq!(
+        next.get(home, &ContentHash::of(&smaller)),
+        Ok(Some(smaller))
+    );
+    drop(next);
+    dir.finish();
+}
+
+/// For each bound, the test checks the page cap and the longest file both limbs admit at page sizes of 512,
+/// 1,024, 4,096 and 65,536 bytes: a whole number of pages, since the engine counts a partial last page as a
+/// page, and a file one byte longer is refused. The byte limb binds from 1,024-byte pages on, and the page limb binds at
+/// 512-byte pages: at 2^31 pages, one tebibyte, for the production bound. The cap is `most - 1` pages where
+/// the page limb binds, the same cap the byte limb gives at 1,024-byte pages. Every cap falls below the
+/// engine's last page number, 0xFFFFFFFF.
+#[test]
+fn both_limbs_of_the_bound_at_four_page_sizes() {
+    use crate::file::BOUND;
+    let cases = [
+        (BOUND, 512, 2_147_483_647, 1_099_511_627_776),
+        (BOUND, 1024, 2_147_483_647, 2_199_023_254_528),
+        (BOUND, 4096, 536_870_911, 2_199_023_251_456),
+        (BOUND, 65_536, 33_554_431, 2_199_023_190_016),
+        (SMALL, 512, 255, 131_072),
+        (SMALL, 1024, 255, 261_120),
+        (SMALL, 4096, 63, 258_048),
+        (SMALL, 65_536, 3, 196_608),
+    ];
+    assert_eq!((BOUND.longest, BOUND.most), ((1 << 41) - 512, 1 << 31));
+    assert_eq!((SMALL.longest, SMALL.most), ((1 << 18) - 512, 1 << 8));
+    for (bound, page, cap, longest) in cases {
+        assert_eq!(bound.pages(page), cap, "{bound:?} at {page}");
+        let admitted = |len| bound.length(len).and(bound.holds(len, page));
+        assert_eq!(admitted(longest), Ok(()), "{bound:?} at {page}");
+        assert_eq!(
+            admitted(longest + 1),
+            Err(OpenError::Length { found: longest + 1 }),
+            "{bound:?} at {page}"
+        );
+    }
+}
+
+/// The compartment opens with 256 pages of 512 bytes each, the page limb of `SMALL`. Puts succeed until one
+/// needs page 257. A plain connection builds the file with one row, and the case then extends the file to
+/// 131,072 bytes, so the engine counts 256 pages, which both limbs pass, and at a read raises the
+/// connection's own limit to that count, past the cap of 255 pages. The put that needs page 257 fails before
+/// commit with a file-full error. A new handle reads every earlier payload.
+#[test]
+fn a_file_at_the_page_limb_refuses_the_next_allocating_put() {
+    use crate::ErrorClass;
+    const LIMB: i64 = 256;
+    let home = compartment(46);
+    let dir = fresh("page-limb");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    drop(created(&dir, &root, Durability::Full));
+    let path = root.join(crate::hex(home) + ".db");
+    let first = b"before the limb".to_vec();
+    let plain = plain_file(&path, home, 512);
+    plain
+        .execute(
+            "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+            rusqlite::params![&ContentHash::of(&first).as_bytes()[..], &first[..]],
+        )
+        .expect("store a payload");
+    plain.close().expect("close the plain connection");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set the file's mode");
+    let limb = u64::try_from(LIMB * 512).expect("a length is positive");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_len(limb))
+        .expect("extend the file to the page limb");
+    let store = bounded(&root);
+    let mut acknowledged = vec![first];
+    let refused = loop {
+        assert!(acknowledged.len() < 1024, "a put meets the limb");
+        let payload = numbered(acknowledged.len(), 400);
+        match store.put(home, &payload) {
+            Ok(hash) => {
+                assert_eq!(hash, ContentHash::of(&payload));
+                acknowledged.push(payload);
+            }
+            Err(error) => break (payload, error),
+        }
+    };
+    let (payload, refused) = refused;
+    assert_eq!(refused.kind(), PortErrorKind::Unavailable, "{refused}");
+    assert!(
+        refused
+            .detail()
+            .contains("write the payload failed: full error"),
+        "{refused}"
+    );
+    let fault = store.fault().expect("a full file quarantines the handle");
+    assert_eq!(fault.class, ErrorClass::Full, "{fault}");
+    let (count, limit) = (
+        pragma(&store, home, "page_count"),
+        pragma(&store, home, "max_page_count"),
+    );
+    // Each put inserts a blob row and an entry in the unique hash index.
+    const PUT_PAGES: i64 = 8;
+    assert_eq!(
+        limit, LIMB,
+        "the connection's limit stands at the page limb"
+    );
+    assert!(
+        count <= LIMB && LIMB - count < PUT_PAGES,
+        "the puts fill the file to within one put's pages of the page limb: {count} of {LIMB}"
+    );
+    drop(store);
+    let reader = bounded(&root);
+    for bytes in &acknowledged {
+        assert_eq!(
+            reader.get(home, &ContentHash::of(bytes)),
+            Ok(Some(bytes.clone())),
+            "an acknowledged payload"
+        );
+    }
+    assert_eq!(reader.get(home, &ContentHash::of(&payload)), Ok(None));
+    drop(reader);
+    let len = fs::metadata(&path).expect("read the file's length").len();
+    assert_eq!(len, limb, "the file stands at the page limb");
+    dir.finish();
+}
+
+/// `plain_file` builds the compartment's file of `home` at `path` through a plain connection, with pages of
+/// `page` bytes, the write-ahead log and the layout, and returns that connection open.
+fn plain_file(path: &Path, home: CompartmentId, page: i64) -> rusqlite::Connection {
+    use crate::file::{APPLICATION_ID, LAYOUT};
+    let plain = rusqlite::Connection::open(path).expect("create the file");
+    plain
+        .execute_batch(&format!("PRAGMA page_size = {page}"))
+        .expect("set the page size");
+    let mode: String = plain
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .expect("switch to the write-ahead log");
+    assert_eq!(mode, "wal");
+    plain
+        .execute_batch(&format!(
+            "BEGIN IMMEDIATE; PRAGMA application_id = {APPLICATION_ID}; {LAYOUT}\
+             INSERT INTO meta (id, compartment) VALUES (1, X'{}'); PRAGMA user_version = 1; COMMIT;",
+            crate::hex(home)
+        ))
+        .expect("write the layout");
+    plain
+}
+
+/// `owner_only_files` gives mode 0600 to the compartment's file at `path` and to each engine file beside it.
+fn owner_only_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let at = crate::file::sidecar(path, suffix);
+        if at.exists() {
+            fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).expect("set a file's mode");
+        }
+    }
+}
+
+/// `snapshot` reads the compartment's file at `path` and its log whole. An absent log reads as `None`; every
+/// other error fails the case.
+fn snapshot(path: &Path) -> [Option<Vec<u8>>; 2] {
+    [path.to_path_buf(), crate::file::sidecar(path, "-wal")].map(|at| match fs::read(&at) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && at != path => None,
+        Err(error) => panic!("read {at:?}: {error}"),
+    })
+}
+
+/// `refused_at_admission` opens the compartment `home` under the small bound through a new handle's lazy
+/// open, by a `get`, and then through a second handle's `adopt`. Each refuses the file with
+/// `Length { found }`, the `get` as `Refused`, quarantines nothing, and leaves the compartment's file and its
+/// log byte for byte as they were.
+fn refused_at_admission(root: &Path, home: CompartmentId, found: u64) {
+    let path = root.join(crate::hex(home) + ".db");
+    let before = snapshot(&path);
+    let lazy = bounded(root);
+    let refused = lazy
+        .get(home, &ContentHash::of(b"any payload"))
+        .expect_err("the lazy open refuses the file");
+    assert_eq!(refused.kind(), PortErrorKind::Refused, "{refused}");
+    let reason = format!("Length {{ found: {found} }}");
+    assert!(refused.detail().contains(&reason), "{refused}");
+    assert_eq!(
+        lazy.fault(),
+        None,
+        "a refused lazy open quarantines nothing"
+    );
+    drop(lazy);
+    assert!(snapshot(&path) == before, "the lazy open leaves the files");
+    let adopting = bounded(root);
+    let connection = open_file(&path).expect("open the file");
+    assert_eq!(
+        adopting.adopt(home, connection),
+        Err(OpenError::Length { found })
+    );
+    assert_eq!(
+        adopting.fault(),
+        None,
+        "a refused adopt quarantines nothing"
+    );
+    drop(adopting);
+    assert!(
+        snapshot(&path) == before,
+        "the refused adopt leaves the files"
+    );
+}
+
+/// `padded` makes a store and builds the compartment's file of `home` in it through a plain connection, with
+/// pages of `page` bytes, and then extends the file to `len` bytes.
+fn padded(name: &str, home: CompartmentId, page: i64, len: u64) -> (Scratch, PathBuf) {
+    let dir = fresh(name);
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    drop(created(&dir, &root, Durability::Full));
+    let path = root.join(crate::hex(home) + ".db");
+    plain_file(&path, home, page)
+        .close()
+        .expect("close the plain connection");
+    owner_only_files(&path);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_len(len))
+        .expect("extend the file");
+    (dir, root)
+}
+
+/// A compartment's file of 512-byte pages whose main file stands inside both limbs of the small bound, while
+/// the log's last commit counts more pages than the page limb of 256, is refused with `Length` through the
+/// lazy open and through `adopt`. Admission reads `max_page_count` back after the cap, and the engine raises
+/// that limit to the page count of the log's last commit, so the answer names the committed image. The
+/// image stands under the byte limb, so the page limb alone refuses it. Both refused closes keep the log's
+/// frames and copy none into the main file.
+#[test]
+fn committed_growth_in_the_log_past_the_page_limb_is_refused() {
+    use rusqlite::config::DbConfig;
+    let home = compartment(47);
+    let dir = fresh("log-past-the-limb");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[home]);
+    drop(created(&dir, &root, Durability::Full));
+    let path = root.join(crate::hex(home) + ".db");
+    let plain = plain_file(&path, home, 512);
+    let busy: i64 = plain
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .expect("copy the layout into the main file");
+    assert_eq!(busy, 0, "the checkpoint completes");
+    plain
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .expect("keep the log at the close");
+    let grown = numbered(0, 160_000);
+    plain
+        .execute(
+            "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+            rusqlite::params![&ContentHash::of(&grown).as_bytes()[..], &grown[..]],
+        )
+        .expect("commit the growth into the log");
+    let pages: i64 = plain
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .expect("read the committed page count");
+    let pages = pages.unsigned_abs();
+    plain.close().expect("close the plain connection");
+    owner_only_files(&path);
+    assert!(pages > SMALL.most, "the log's commit passes the page limb");
+    assert!(
+        pages * 512 <= SMALL.longest,
+        "it stands under the byte limb"
+    );
+    let len = fs::metadata(&path).expect("read the file's length").len();
+    assert_eq!(
+        SMALL.length(len).and(SMALL.holds(len, 512)),
+        Ok(()),
+        "the main file of {len} bytes stands inside both limbs"
+    );
+    assert!(
+        snapshot(&path)[1]
+            .as_ref()
+            .is_some_and(|log| !log.is_empty()),
+        "the log holds the commit"
+    );
+    refused_at_admission(&root, home, pages * 512);
+    dir.finish();
+}
+
+/// A file of 1,024-byte pages whose length, 261,632 bytes, is the byte limb of the small bound holds 255.5
+/// pages. The engine counts its partial last page as a page, so it counts 256 pages, past the byte limb's
+/// 255 whole pages, and admission refuses the file with `Length` through the lazy open and through `adopt`.
+#[test]
+fn a_partial_last_page_past_the_byte_limb_is_refused() {
+    let home = compartment(48);
+    let len = SMALL.longest;
+    let (dir, root) = padded("partial-last-page", home, 1024, len);
+    assert_eq!(len, 255 * 1024 + 512, "255.5 pages of 1,024 bytes");
+    refused_at_admission(&root, home, len);
+    dir.finish();
+}
+
+/// A file of 512-byte pages padded to 257 pages, one past the page limb of the small bound and far under its
+/// byte limb, is refused with `Length` through the lazy open and through `adopt`.
+#[test]
+fn a_file_past_the_page_limb_is_refused_at_admission() {
+    let home = compartment(49);
+    let len = 257 * 512;
+    let (dir, root) = padded("past-the-page-limb", home, 512, len);
+    assert!(len <= SMALL.longest, "the byte limb admits the file");
+    refused_at_admission(&root, home, len);
+    dir.finish();
+}
