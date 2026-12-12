@@ -517,7 +517,7 @@ fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() 
 }
 
 /// The stand-in that writes each stream with `%b`, so a case's text names a byte by its octal escape: `\0377`
-/// for the byte 255.
+/// for the byte 255, `\0000` for the byte 0.
 fn escaping_stand(name: &str) -> Stand {
     let stand = Stand::new(name);
     let script = STAND_IN
@@ -528,60 +528,103 @@ fn escaping_stand(name: &str) -> Stand {
     stand
 }
 
-/// The bytes the escaping stand-in writes for a text.
+/// The bytes the escaping stand-in writes for a text: `\0` and three octal digits as one byte.
 fn written(text: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for (i, part) in text.split("\\0377").enumerate() {
-        if i > 0 {
-            bytes.push(0xff);
-        }
-        bytes.extend_from_slice(part.as_bytes());
+    let mut parts = text.split("\\0");
+    let mut bytes = parts.next().unwrap().as_bytes().to_vec();
+    for part in parts {
+        let (octal, rest) = part.split_at(3);
+        bytes.push(u8::from_str_radix(octal, 8).unwrap());
+        bytes.extend_from_slice(rest.as_bytes());
     }
     bytes
 }
 
+/// Runs one case through the escaping stand and holds its exact line, its status 2 and its calls; a case that
+/// ran the command replays the run's bytes on standard error, and the probe's case replays nothing.
+fn assert_unrun_naming_the_stream(case: (&str, &str, (&str, &str, i32), &str, &[&str])) {
+    let (name, probe, run, cause, calls) = case;
+    let stand = escaping_stand(name);
+    let output = stand.run((probe, 0), run);
+    let line = format!("{PREFIX}UNRUN {cause}\n");
+    assert_eq!(output.stdout, line.as_bytes(), "{name}: {output:?}");
+    let replay = match calls {
+        [_] => Vec::new(),
+        _ => written(&format!("{PROBE}{}{}", run.0, run.1)),
+    };
+    assert_eq!(output.stderr, replay, "{name}");
+    assert_eq!(output.status.code(), Some(2), "{name}");
+    assert_eq!(stand.calls(), calls, "{name}");
+}
+
 /// A stream whose bytes are no valid UTF-8 reads `UNRUN` with the stream's name: the probe's ahead of rules 3
-/// and 4 with no command started and nothing replayed, the command's ahead of the reader with its run replayed.
-/// The byte stands in place of the `I` of the unwinding warning, which a lossy decode would let pass.
+/// and 4 with no command started, the command's ahead of the reader. The byte 255 stands in place of the `I`
+/// of the unwinding warning, which a lossy decode let pass.
 #[test]
 fn a_stream_that_is_no_valid_utf8_is_unrun_and_names_the_stream() {
     let warning =
         "**** WARN\\0377NG: Use --unwinding-assertions to obtain sound verification results\n";
-    let probe = format!("{PROBE}{warning}");
-    let out = format!("{PASS}{warning}");
-    for (name, probe, run, cause, calls) in [
+    let (probe, out) = (format!("{PROBE}{warning}"), format!("{PASS}{warning}"));
+    let (probe_only, both) = (&[PROBE_CALL][..], &[PROBE_CALL, HARNESS_CALL][..]);
+    for case in [
         (
             "probe-utf8",
-            probe.as_str(),
-            (PASS, ""),
+            &*probe,
+            (PASS, "", 0),
             "probe's standard output not UTF-8",
-            &[PROBE_CALL][..],
+            probe_only,
         ),
         (
             "out-utf8",
             PROBE,
-            (out.as_str(), ""),
+            (&*out, "", 0),
             "command's standard output not UTF-8",
-            &[PROBE_CALL, HARNESS_CALL],
+            both,
         ),
         (
             "err-utf8",
             PROBE,
-            (PASS, warning),
+            (PASS, warning, 0),
             "command's standard error not UTF-8",
-            &[PROBE_CALL, HARNESS_CALL],
+            both,
         ),
     ] {
-        let stand = escaping_stand(name);
-        let output = stand.run((probe, 0), (run.0, run.1, 0));
-        let line = format!("{PREFIX}UNRUN {cause}\n");
-        assert_eq!(String::from_utf8_lossy(&output.stdout), line, "{name}");
-        let replay = match calls.len() {
-            1 => Vec::new(),
-            _ => written(&format!("{PROBE}{}{}", run.0, run.1)),
-        };
-        assert_eq!(output.stderr, replay, "{name}");
-        assert_eq!(output.status.code(), Some(2), "{name}");
-        assert_eq!(stand.calls(), calls, "{name}");
+        assert_unrun_naming_the_stream(case);
+    }
+}
+
+/// A stream that holds a byte 0 reads `UNRUN` with the stream's name, so the lane's line holds no NUL: a
+/// failed check's detail with the byte on standard output, the byte on standard error behind a failed run,
+/// and the byte inside the probe's kani line.
+#[test]
+fn a_stream_that_holds_a_nul_byte_is_unrun_and_names_the_stream() {
+    let held = FAILED.replace("settled wait", "settled\\0000 wait");
+    let probe = PROBE.replace("(cargo plugin)", "(cargo\\0000 plugin)");
+    let err = "tool's standard error\\0000\n";
+    let (probe_only, both) = (&[PROBE_CALL][..], &[PROBE_CALL, HARNESS_CALL][..]);
+    for case in [
+        (
+            "probe-nul",
+            &*probe,
+            (PASS, "", 0),
+            "probe's standard output holds a NUL byte",
+            probe_only,
+        ),
+        (
+            "out-nul",
+            PROBE,
+            (&*held, "", 1),
+            "command's standard output holds a NUL byte",
+            both,
+        ),
+        (
+            "err-nul",
+            PROBE,
+            (FAILED, err, 1),
+            "command's standard error holds a NUL byte",
+            both,
+        ),
+    ] {
+        assert_unrun_naming_the_stream(case);
     }
 }

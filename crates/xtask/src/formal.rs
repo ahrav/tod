@@ -118,7 +118,7 @@ pub fn prefix(lane: &Lane, pins: &[(&str, &str)]) -> String {
 }
 
 /// The pins: the lines behind the line `tools:` while each starts `  - `, each split at its first space
-/// into a name and a version.
+/// into a name and a version; a version that is empty or holds a byte 0 gives no pin.
 pub fn pins(project: &str) -> Vec<(&str, &str)> {
     project
         .lines()
@@ -126,7 +126,7 @@ pub fn pins(project: &str) -> Vec<(&str, &str)> {
         .skip(1)
         .map_while(|line| line.strip_prefix("  - "))
         .filter_map(|pin| pin.split_once(' '))
-        .filter(|(_, version)| !version.is_empty())
+        .filter(|(_, version)| !version.is_empty() && !version.contains('\0'))
         .collect()
 }
 
@@ -201,8 +201,11 @@ pub fn read(lane: &Lane, pins: &[(&str, &str)], run: &Output) -> Verdict {
     }
 }
 
-/// A captured stream as text, or the `UNRUN` cause that names the stream where it is no valid UTF-8.
+/// A captured stream as text, or the `UNRUN` cause that names it: a byte 0 in it, or no valid UTF-8.
 fn text<'a>(bytes: &'a [u8], name: &str) -> Result<&'a str, String> {
+    if bytes.contains(&0) {
+        return Err(format!("{name} holds a NUL byte"));
+    }
     std::str::from_utf8(bytes).map_err(|_| format!("{name} not UTF-8"))
 }
 
@@ -718,6 +721,82 @@ mod tests {
         assert_eq!(read(&out, b""), on_out);
         assert_eq!(read(pass, &damaged), on_err);
         assert_eq!(read(&out, &damaged), on_out);
+    }
+
+    /// A failed check's detail that holds a byte 0 reads `UNRUN`, so the lane's line holds no NUL that a
+    /// shell's capture of the line drops.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_stream_that_holds_a_nul_byte_reads_unrun_where_its_fail_detail_would_carry_the_byte() {
+        use std::os::unix::process::ExitStatusExt;
+        let (lane, unrun) = (&LANES[1], |cause: &str| Verdict::Unrun(cause.to_string()));
+        let read_failed = |stdout: String, err: &str| {
+            let (status, stderr) = (ExitStatusExt::from_raw(256), err.as_bytes().to_vec());
+            read(
+                lane,
+                PINS,
+                &Output {
+                    status,
+                    stdout: stdout.into_bytes(),
+                    stderr,
+                },
+            )
+        };
+        let failed = |message: &str| {
+            format!(
+                "{PROBE}Failed Checks: \"{message}\"\nVERIFICATION:- FAILED\n\
+                 Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n"
+            )
+        };
+        let (message, held) = (
+            "i3: settled wait refuses every move",
+            "i3: settled wait\0 refuses every move",
+        );
+        let fail = Verdict::Fail(format!("\"{message}\""));
+        assert_eq!(read_failed(failed(message), ""), fail);
+        assert_eq!(
+            read_failed(failed(message), "tool's standard error\n"),
+            fail
+        );
+        let detail = kani::verdict(7, Some(1), &failed(held), "").text();
+        assert_eq!(detail, format!("FAIL \"{held}\""));
+        let on_out = unrun("command's standard output holds a NUL byte");
+        assert_eq!(read_failed(failed(held), ""), on_out);
+        let on_err = unrun("command's standard error holds a NUL byte");
+        assert_eq!(
+            read_failed(failed(message), "tool's\0 standard error\n"),
+            on_err
+        );
+        assert_eq!(read_failed(failed(held), "\0"), on_out);
+        let invalid = [failed(message).as_bytes(), b"\xff\0\n"].concat();
+        let output = Output {
+            status: ExitStatusExt::from_raw(256),
+            stdout: invalid,
+            stderr: vec![],
+        };
+        assert_eq!(read(lane, PINS, &output), on_out);
+    }
+
+    #[test]
+    fn a_pin_whose_value_holds_a_nul_byte_is_no_pin_and_the_lane_line_holds_no_nul() {
+        let held = pins("tools:\n  - kani 0.68\0.0\n  - cbmc 6.11.0\n");
+        assert_eq!(held, [("cbmc", "6.11.0")]);
+        let lane = &LANES[1];
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = crate_dir.parent().and_then(Path::parent).unwrap();
+        let (verdict, run) = run_lane(lane, root, &held);
+        assert_eq!(verdict, Verdict::Unrun("no pin for kani".to_string()));
+        assert!(run.is_none());
+        let line = prefix(lane, &held) + &verdict.text();
+        assert!(!line.contains('\0'), "{line:?}");
+        let end = "; 7 covers] kani unpinned cbmc 6.11.0: UNRUN no pin for kani";
+        assert!(line.ends_with(end), "{line}");
+        let cbmc = pins("tools:\n  - kani 0.68.0\n  - cbmc 6.11.0\0\n");
+        assert_eq!(
+            no_pin(lane.tools, &cbmc),
+            Some("no pin for cbmc".to_string())
+        );
+        assert!(!prefix(lane, &cbmc).contains('\0'));
     }
 
     #[test]

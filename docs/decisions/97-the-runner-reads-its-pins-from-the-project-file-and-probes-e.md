@@ -3,7 +3,8 @@ Area: Formal evidence
 
 The pins are the lines of `verification/project.yaml` behind the line `tools:` while each starts with two
 spaces, a hyphen and a space; behind that prefix each splits at its first space into a name and a version. A
-missing file or a line with no version gives no pin. A line scan reads them, and no YAML reader enters the
+missing file, a line with no version or a version that holds a byte 0 gives no pin, so the lane's line names
+the tool `<tool> unpinned` and holds no NUL (from round 2's C27 of the review, toward `UNRUN` alone). A line scan reads them, and no YAML reader enters the
 crate. Each lane names its pinned tools, `kani` and then `cbmc`, on its line, so a changed pin changes the
 claim prefix of exactly the lanes that pin the tool.
 
