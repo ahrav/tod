@@ -483,6 +483,49 @@ mod tests {
         }
     }
 
+    /// `enrolled_harness` returns the attribute run and body on success and reports an enrollment error on
+    /// failure.
+    fn enrolled_harness<'a>(
+        proofs: &'a str,
+        harness: &str,
+    ) -> Result<(Vec<&'a str>, &'a str), Vec<String>> {
+        let start = format!("\nfn {harness}() {{\n");
+        let headers = proofs.matches(&start).count();
+        if headers != 1 {
+            return Err(vec![format!("{harness}: {headers} headers")]);
+        }
+        let (before, body) = proofs.split_once(&start).unwrap();
+        let Some((body, _)) = body.split_once("\n}\n") else {
+            return Err(vec![format!("{harness}: no closing brace")]);
+        };
+        let mut run: Vec<&str> = before
+            .lines()
+            .rev()
+            .take_while(|line| line.starts_with("#["))
+            .collect();
+        run.reverse();
+        let proof = concat!("#[kani", "::proof]");
+        let mut refusals = Vec::new();
+        for line in &run {
+            if *line != proof && !line.starts_with("#[kani::unwind(") {
+                refusals.push(format!("{harness}: the attribute {line}"));
+            }
+        }
+        let proofs_in_run = run.iter().filter(|line| **line == proof).count();
+        if proofs_in_run != 1 {
+            refusals.push(format!("{harness}: {proofs_in_run} proof attributes"));
+        }
+        let named = proofs.matches(harness).count();
+        if named != 1 {
+            refusals.push(format!("{harness}: the name {named} times"));
+        }
+        if refusals.is_empty() {
+            Ok((run, body))
+        } else {
+            Err(refusals)
+        }
+    }
+
     /// Each lane records its harness's unwind setting and assumption count in `lane.bounds` and its cover
     /// count in `Tool::Kani::covers`. The test accepts the proof attribute and attributes starting with
     /// `#[kani::unwind(`. Each row's assertion message and contiguous statement block must each occur exactly
@@ -493,18 +536,14 @@ mod tests {
         let ledger = include_str!("../../../verification/ledger.json");
         for lane in LANES {
             let Tool::Kani { harness, covers } = lane.tool;
-            let start = format!("\nfn {harness}() {{\n");
-            assert_eq!(proofs.matches(&start).count(), 1, "{harness}");
-            let (before, body) = proofs.split_once(&start).unwrap();
-            let body = body.split_once("\n}\n").unwrap().0;
-            let attributes = before.rsplit_once("\n}\n").map_or(before, |(_, own)| own);
+            let (run, body) = enrolled_harness(proofs, harness).unwrap();
             assert_eq!(
                 body.matches("kani::cover!(").count(),
                 covers as usize,
                 "{harness}"
             );
-            let unwind = attributes
-                .lines()
+            let unwind = run
+                .iter()
                 .find_map(|line| line.strip_prefix("#[kani::unwind(")?.strip_suffix(")]"));
             let loops = unwind.map_or("no loop".to_string(), |n| format!("unwind {n}"));
             let assumptions = match body.matches("kani::assume(").count() {
@@ -515,20 +554,6 @@ mod tests {
             assert_eq!(lane.bounds.matches(&stated).count(), 1, "{harness}");
             assert_eq!(lane.bounds.matches("unwind ").count(), unwind.iter().len());
             assert_eq!(lane.bounds.matches("assumption").count(), 1, "{harness}");
-            let proof = concat!("#[kani", "::proof]");
-            let attribute = |line: &&str| line.starts_with("#[");
-            let known = |line: &&str| *line == proof || line.starts_with("#[kani::unwind(");
-            assert!(
-                attributes
-                    .lines()
-                    .filter(attribute)
-                    .all(|line| known(&line))
-            );
-            assert_eq!(
-                attributes.lines().filter(|line| *line == proof).count(),
-                1,
-                "{harness}"
-            );
             let held: Vec<&str> = body.lines().map(str::trim).collect();
             for id in lane.rows {
                 let row = ledger
@@ -555,6 +580,36 @@ mod tests {
                 let fixed: Vec<&str> = block.lines().map(str::trim).collect();
                 let places = held.windows(fixed.len()).filter(|lines| *lines == fixed);
                 assert_eq!(places.count(), 1, "the fixed block of {id} in {harness}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shadow_harness_or_a_commented_proof_attribute_is_refused() {
+        let proofs = include_str!("../../tod-core/src/proofs.rs");
+        let proof = concat!("#[kani", "::proof]");
+        for lane in LANES {
+            let Tool::Kani { harness, .. } = lane.tool;
+            assert!(enrolled_harness(proofs, harness).is_ok(), "{harness}");
+            let start = format!("\nfn {harness}() {{\n");
+            let (before, after) = proofs.split_once(&start).unwrap();
+            let (above, below) = before.rsplit_once(&format!("\n{proof}")).unwrap();
+            let shadow = format!("{proof}\nfn {harness}_shadow() {{\n}}");
+            let appended = format!("{above}{below}{start}{after}\n{shadow}\n");
+            let directly_above = format!("{above}\n{shadow}{below}{start}{after}");
+            let commented = format!("{above}\n/*\n{proof}\n*/{below}{start}{after}");
+            let none = format!("{harness}: 0 proof attributes");
+            let twice = format!("{harness}: the name 2 times");
+            for (text, refusals) in [
+                (appended, vec![none.clone(), twice.clone()]),
+                (directly_above, vec![none.clone(), twice]),
+                (commented, vec![none]),
+            ] {
+                assert_eq!(
+                    enrolled_harness(&text, harness).err(),
+                    Some(refusals),
+                    "{text}"
+                );
             }
         }
     }
