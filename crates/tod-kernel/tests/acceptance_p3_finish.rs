@@ -2551,8 +2551,9 @@ mod acceptance {
             assert_eq!(fx.rig.event_status(event), EventStatus::Handled);
         }
 
-        /// A step that names another task's wait is refused, and so is a registration of that wait by it; the
-        /// wait's own task commits the like step.
+        /// A step that names another task's wait is refused, and so is a registration of that wait by it. The
+        /// same step beside an intent commits, and the first applied commit that marks its event handled holds
+        /// the `Intended` operation; the wait's own task commits the like step.
         fn another_tasks_wait(n: u64) {
             let fx = Fx::new(n);
             let (lease, owner) = (fx.task(Serves::Goal), fx.task(Serves::Goal));
@@ -2595,7 +2596,34 @@ mod acceptance {
                 effects,
                 StepEnd::Continue,
             );
-            assert_eq!(fx.kernel().commit_step(&lease, beside), Ok(()));
+            let (kernel, hooked) = fx.hooked();
+            let commits = Arc::new(Mutex::new(vec![]));
+            let seen = commits.clone();
+            hooked.record_commits(move |transaction| {
+                let puts = transaction.puts().iter().map(|put| put.record().clone());
+                seen.lock().unwrap().push(puts.collect::<Vec<_>>());
+            });
+            assert_eq!(kernel.commit_step(&lease, beside), Ok(()));
+            let commits = commits.lock().unwrap();
+            let marking = commits.iter().find(|puts| {
+                puts.iter().any(|put| {
+                    matches!(put, Record::Event(event)
+                        if event.id == theirs && event.status == EventStatus::Handled)
+                })
+            });
+            let Some(marking) = marking else {
+                panic!("no applied commit marks the event handled")
+            };
+            let continued = marking.iter().any(|put| {
+                matches!(put, Record::Operation(stored)
+                    if stored.id == operation
+                        && stored.state == OperationState::Intended
+                        && stored.task == lease.task)
+            });
+            assert!(
+                continued,
+                "the commit that marks the event stores its continuation"
+            );
             assert_eq!(fx.rig.event_status(theirs), EventStatus::Handled);
             let stored = fx.observer().get(&Key::Operation(operation)).unwrap();
             let Some(Record::Operation(stored)) = stored.map(Versioned::into_record) else {
