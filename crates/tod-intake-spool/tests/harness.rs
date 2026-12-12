@@ -16,13 +16,15 @@ use scratch::Scratch;
 
 const TEST: &str = "a_seed_that_does_not_parse_fails_the_case";
 const CHILD: &str = "TOD_HARNESS_SEED_CHILD";
+/// A process with `CHILD` set exits with this status after it prints the seed, so an inherited `CHILD` fails the run.
+const HELPER: i32 = 67;
 
 /// The child reads the seed as a case does and prints it; the parent runs it once for each `TOD_SEED` text.
 #[test]
 fn a_seed_that_does_not_parse_fails_the_case() {
     if std::env::var_os(CHILD).is_some() {
         println!("seed {}", kill::seed());
-        return;
+        std::process::exit(HELPER);
     }
     let run = |text: Option<&str>| {
         let mut command = Command::new(std::env::current_exe().expect("the test binary's path"));
@@ -37,7 +39,7 @@ fn a_seed_that_does_not_parse_fails_the_case() {
         }
         let output = command.output().expect("run the child");
         let printed = String::from_utf8_lossy(&output.stdout).into_owned();
-        (output.status.success(), printed)
+        (output.status.code(), printed)
     };
     for (text, seed) in [
         (None, 0),
@@ -46,10 +48,10 @@ fn a_seed_that_does_not_parse_fails_the_case() {
         (Some("4294967296"), 1 << 32),
         (Some("18446744073709551615"), u64::MAX),
     ] {
-        let (passed, printed) = run(text);
+        let (status, printed) = run(text);
         assert!(
-            passed && printed.contains(&format!("seed {seed}\n")),
-            "TOD_SEED {text:?} reads as {seed}: {printed}"
+            status == Some(HELPER) && printed.contains(&format!("seed {seed}\n")),
+            "TOD_SEED {text:?} reads as {seed} in the helper, which exits {HELPER}: {status:?} {printed}"
         );
     }
     for text in [
@@ -62,10 +64,10 @@ fn a_seed_that_does_not_parse_fails_the_case() {
         "seven",
         "18446744073709551616",
     ] {
-        let (passed, printed) = run(Some(text));
+        let (status, printed) = run(Some(text));
         assert!(
-            !passed && !printed.contains("seed "),
-            "TOD_SEED {text:?} fails the case: {printed}"
+            !matches!(status, Some(0 | HELPER)) && !printed.contains("seed "),
+            "TOD_SEED {text:?} fails the case: {status:?} {printed}"
         );
     }
 }
