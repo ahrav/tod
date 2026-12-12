@@ -1,7 +1,7 @@
 # A file under the package tod's tests/ implements the destination port
-Area: Tasks, ledger and gate
+Area: File destination
 
-The contract's rule that the `tod` crate implements no port trait binds the crate's `src/`, which the grader
+The contract's rule that the `tod` crate implements no port trait (C2 of the M0 contract) binds the crate's `src/`, which the grader
 reads for the ports a crate implements. The wired test `crates/tod/tests/publisher.rs` implements the destination
 port in a test-side wrapper over the file destination: it logs each `deliver` and `lookup` with its handle's
 label and places the case's faults. That file is test code of its own target and adds no port to the package.
@@ -13,8 +13,9 @@ in the form of the sealed files (decimal, 0 when unset, any other text fails the
 SplitMix64 over the seed and its label, the order of two kill cuts. It reads `TOD_TEST_DESTINATION`: a set value
 names the file the grader made, which the case leaves in place; unset, the case makes a new directory under the
 target's temporary directory by a call that fails where the name exists, makes its file there, and removes the
-file and the directory by name after the run. A file that holds a line at the start and a set value that names
-no file each fail the case.
+file and the directory by name after the run. A file that holds any byte at the start and a set value that
+names no file each fail the case; a relative value resolves against the package's directory, where Cargo runs
+the case.
 
 Four operations of one task differ by destination text alone, so their keys differ; the scope grants all four.
 At each kill cut a holder requests and dispatches, and the wrapper arms the store handle's kill once the file's

@@ -60,19 +60,23 @@ fn unhex(text: &str) -> Vec<u8> {
     digits.collect()
 }
 
-/// The five field names of a line, in the order a line holds them.
-const FIELDS: [&str; 5] = ["key", "destination", "payload", "payload_hash", "receipt"];
+/// One line of the file, its hex decoded.
+struct Line {
+    key: String,
+    destination: Vec<u8>,
+    payload: Vec<u8>,
+}
 
-/// Each line of the file, parsed with `serde_json` and checked against the line's form: its five fields as
-/// text in their order, the payload's hash and the line's ordinal. The tuple holds the key, the decoded
-/// destination and the decoded payload.
-fn lines(path: &Path) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+/// Each line of the file, parsed with `serde_json` and checked against the line's form: the line the test
+/// builds from the parsed fields in their order equals the line's bytes, and the payload's hash and the line's
+/// ordinal hold.
+fn lines(path: &Path) -> Vec<Line> {
     let text = fs::read_to_string(path).expect("read the destination file");
     assert!(
         text.is_empty() || text.ends_with('\n'),
         "the file ends with a line end"
     );
-    let parsed = text.lines().enumerate().map(|(n, line)| {
+    let parsed = text.split_terminator('\n').enumerate().map(|(n, line)| {
         assert!(
             line.is_ascii() && !line.contains(' '),
             "ASCII with no space: {line}"
@@ -80,33 +84,31 @@ fn lines(path: &Path) -> Vec<(String, Vec<u8>, Vec<u8>)> {
         let value: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
         let object = value.as_object().expect("a JSON object");
         let field = |name: &str| {
-            object[name]
-                .as_str()
-                .unwrap_or_else(|| panic!("{name} is text"))
+            object
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("{name} is text: {line}"))
                 .to_owned()
         };
-        let mut names: Vec<&str> = object.keys().map(String::as_str).collect();
-        let mut want = FIELDS;
-        names.sort_unstable();
-        want.sort_unstable();
-        assert_eq!(names, want, "the five fields");
-        let at = FIELDS.map(|name| line.find(&format!(r#""{name}":"#)));
-        assert!(
-            at.is_sorted() && at[0] == Some(1),
-            "the fields in their order: {line}"
+        let [key, destination, payload, payload_hash, receipt] =
+            ["key", "destination", "payload", "payload_hash", "receipt"].map(field);
+        let built = format!(
+            r#"{{"key":"{key}","destination":"{destination}","payload":"{payload}","payload_hash":"{payload_hash}","receipt":"{receipt}"}}"#
         );
-        let key = field("key");
+        assert_eq!(line, built, "the five fields, each once, in their order");
         assert_eq!(unhex(&key).len(), 32, "the key is 64 hex digits");
-        let payload = unhex(&field("payload"));
-        let hash = unhex(&field("payload_hash"));
+        let payload = unhex(&payload);
         let want = tod_core::records::ContentHash::of(&payload);
-        assert_eq!(hash, want.as_bytes(), "the payload hash names the payload");
-        let receipt = field("receipt");
+        assert_eq!(unhex(&payload_hash), want.as_bytes(), "the payload hash names the payload");
         assert_eq!(receipt, format!("line-{}", n + 1), "the line's ordinal");
-        (key, unhex(&field("destination")), payload)
+        Line {
+            key,
+            destination: unhex(&destination),
+            payload,
+        }
     });
-    let lines: Vec<_> = parsed.collect();
-    let mut keys: Vec<&String> = lines.iter().map(|line| &line.0).collect();
+    let lines: Vec<Line> = parsed.collect();
+    let mut keys: Vec<&String> = lines.iter().map(|line| &line.key).collect();
     keys.sort_unstable();
     keys.dedup();
     assert_eq!(keys.len(), lines.len(), "no key stands twice");
@@ -116,8 +118,8 @@ fn lines(path: &Path) -> Vec<(String, Vec<u8>, Vec<u8>)> {
 /// The payloads the file holds under `id`.
 fn held(path: &Path, id: OperationId) -> Vec<Vec<u8>> {
     let key = hex(id.as_bytes());
-    let lines = lines(path).into_iter().filter(|line| line.0 == key);
-    lines.map(|line| line.2).collect()
+    let lines = lines(path).into_iter().filter(|line| line.key == key);
+    lines.map(|line| line.payload).collect()
 }
 
 mod conformance {
@@ -127,6 +129,7 @@ mod conformance {
         use std::sync::{Arc, mpsc};
         use std::time::Duration;
 
+        use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::destination::{Destination, conformance, conformance_shared};
         use tod_core::records::{
             CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
@@ -201,18 +204,16 @@ mod conformance {
                 fs::read_to_string(&scratch.file).expect("read the file"),
                 pinned
             );
-            let [(key, destination, payload)] = &lines(&scratch.file)[..] else {
+            let [line] = &lines(&scratch.file)[..] else {
                 panic!("one line");
             };
             assert_eq!(
-                *key,
+                line.key,
                 crate::hex(operation.id.as_bytes()),
                 "the key is the operation id"
             );
-            assert_eq!(
-                (&destination[..], &payload[..]),
-                (&b"file"[..], &b"pin"[..])
-            );
+            assert_eq!(line.destination, b"file", "the destination's text");
+            assert_eq!(line.payload, b"pin", "the payload");
             scratch.finish();
         }
 
@@ -299,14 +300,25 @@ mod conformance {
             answered
         }
 
-        /// A third open of the file takes its lock as another process would: under a shared lock a `lookup`
-        /// answers and a `deliver` waits, and under an exclusive one a `deliver` waits and then reads the line
-        /// appended under that lock, so it keeps that line and appends none of its own.
+        /// The verb a thread of the lock case calls.
+        #[derive(Clone, Copy)]
+        enum Call {
+            Deliver,
+            Lookup,
+        }
+
+        /// A third open of the file takes its lock as another process would. Under a shared lock a `lookup`
+        /// answers and a `deliver` is still waiting after the wait window; under an exclusive one a `deliver` and
+        /// a `lookup` on another handle are still waiting, and once the lock is released the `deliver` finds the
+        /// line appended under that lock and appends none of its own. A wait window that passes shows a waiting
+        /// call only where the call reached the file lock inside it, so a slow host can let a lock-free adapter
+        /// pass; a correct adapter passes on every schedule.
         #[test]
         fn the_file_lock_orders_the_check_and_the_append() {
             let scratch = Scratch::new("lock");
-            let destination = Arc::new(open(&scratch));
+            let (one, two) = (Arc::new(open(&scratch)), Arc::new(open(&scratch)));
             let other = OpenOptions::new()
+                .read(true)
                 .append(true)
                 .open(&scratch.file)
                 .expect("a third open of the file");
@@ -314,23 +326,20 @@ mod conformance {
                 operation("shared", PAYLOADS[0]),
                 operation("exclusive", PAYLOADS[0]),
             );
-            let call = |record: &Operation, deliver: bool| {
+            let call = |destination: &Arc<FileDestination>, record: &Operation, verb: Call| {
                 let (destination, record) = (destination.clone(), record.clone());
-                on_thread(move || {
-                    if deliver {
-                        destination.deliver(&record, PAYLOADS[0]).map(Some)
-                    } else {
-                        destination.lookup(&record)
-                    }
+                on_thread(move || match verb {
+                    Call::Deliver => destination.deliver(&record, PAYLOADS[0]).map(Some),
+                    Call::Lookup => destination.lookup(&record),
                 })
             };
             let (wait, answer) = (Duration::from_millis(300), Duration::from_secs(30));
             let waiting = Err(mpsc::RecvTimeoutError::Timeout);
 
             other.lock_shared().expect("a shared lock");
-            let looked = call(&first, false).recv_timeout(answer);
+            let looked = call(&one, &first, Call::Lookup).recv_timeout(answer);
             assert_eq!(looked, Ok(Ok(None)), "a lookup shares the lock");
-            let delivered = call(&first, true);
+            let delivered = call(&one, &first, Call::Deliver);
             assert_eq!(
                 delivered.recv_timeout(wait),
                 waiting,
@@ -341,13 +350,15 @@ mod conformance {
             assert_eq!(delivered.recv_timeout(answer), Ok(Ok(Some(line_1))));
 
             other.lock().expect("an exclusive lock");
-            let delivered = call(&second, true);
+            let delivered = call(&one, &second, Call::Deliver);
             assert_eq!(
                 delivered.recv_timeout(wait),
                 waiting,
                 "a deliver waits for an exclusive holder"
             );
-            let looked = call(&second, false);
+            // The lookup runs on the second handle, whose mutex no waiting deliver holds, so only the file
+            // lock holds it back.
+            let looked = call(&two, &second, Call::Lookup);
             assert_eq!(
                 looked.recv_timeout(wait),
                 waiting,
@@ -377,6 +388,108 @@ mod conformance {
                 "one line under the key"
             );
             assert_eq!(lines(&scratch.file).len(), 2, "two lines in all");
+            scratch.finish();
+        }
+
+        /// Appends `bytes` to the file by hand, as an append that stopped part way would leave them.
+        fn append_by_hand(scratch: &Scratch, bytes: &[u8]) {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&scratch.file)
+                .expect("an open for appending");
+            file.write_all(bytes).expect("the bytes by hand");
+        }
+
+        /// A partial last line holds no write. A key on a complete line keeps its receipt; a `deliver` of any
+        /// other key answers `Unavailable` and leaves the file's bytes; a `lookup` answers `Unavailable` where
+        /// the partial line opens with its own key and `None` where it opens with another's.
+        #[test]
+        fn a_partial_last_line_holds_no_write_and_takes_no_line() {
+            let unavailable =
+                |answer: Result<Option<Receipt>, PortError>| answer.map_err(|error| error.kind());
+            let scratch = Scratch::new("partial");
+            let destination = open(&scratch);
+            let first = operation("complete", PAYLOADS[0]);
+            let fresh = operation("fresh", PAYLOADS[0]);
+            let line_1 = destination
+                .deliver(&first, PAYLOADS[0])
+                .expect("deliver answers");
+            let torn = operation("torn", PAYLOADS[0]);
+            let fragment = format!(r#"{{"key":"{}","destin"#, crate::hex(torn.id.as_bytes()));
+            append_by_hand(&scratch, fragment.as_bytes());
+            let bytes = fs::read(&scratch.file).expect("read the file");
+            let reopened = open(&scratch);
+            for handle in [&destination, &reopened] {
+                assert_eq!(
+                    handle.deliver(&first, PAYLOADS[1]),
+                    Ok(line_1.clone()),
+                    "a complete line keeps its receipt"
+                );
+                assert_eq!(
+                    handle.lookup(&first),
+                    Ok(Some(line_1.clone())),
+                    "a complete line is found"
+                );
+                let answer = handle.deliver(&fresh, PAYLOADS[0]).map(Some);
+                assert_eq!(
+                    unavailable(answer),
+                    Err(PortErrorKind::Unavailable),
+                    "a fresh key takes no line after a partial one"
+                );
+                assert_eq!(
+                    handle.lookup(&fresh),
+                    Ok(None),
+                    "another key's partial line"
+                );
+                let answer = handle.deliver(&torn, PAYLOADS[0]).map(Some);
+                assert_eq!(
+                    unavailable(answer),
+                    Err(PortErrorKind::Unavailable),
+                    "a partial line under the key holds no write"
+                );
+                assert_eq!(
+                    unavailable(handle.lookup(&torn)),
+                    Err(PortErrorKind::Unavailable),
+                    "a partial line under the key has an unknown outcome"
+                );
+                assert_eq!(
+                    fs::read(&scratch.file).expect("read the file"),
+                    bytes,
+                    "the file keeps its bytes"
+                );
+            }
+            scratch.finish();
+        }
+
+        /// `open` takes a regular file, also through a link, and refuses a directory and a device.
+        #[test]
+        fn open_takes_a_regular_file_alone() {
+            let scratch = Scratch::new("regular");
+            let refused = |path: &std::path::Path| {
+                let error = FileDestination::open(path).expect_err("no destination over this path");
+                let cause = std::error::Error::source(&error)
+                    .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+                    .map(std::io::Error::kind);
+                assert!(cause.is_some(), "{error} carries its cause");
+                cause
+            };
+            refused(&scratch.dir);
+            #[cfg(unix)]
+            {
+                let device = std::path::Path::new("/dev/null");
+                assert_eq!(
+                    refused(device),
+                    Some(std::io::ErrorKind::InvalidInput),
+                    "a device is no regular file"
+                );
+                let link = scratch.dir.join("link.jsonl");
+                std::os::unix::fs::symlink(&scratch.file, &link).expect("a link to the file");
+                assert!(
+                    FileDestination::open(&link).is_ok(),
+                    "a link to a regular file opens"
+                );
+                fs::remove_file(&link).expect("remove the case's link");
+            }
             scratch.finish();
         }
     }

@@ -31,9 +31,9 @@ use tod_kernel::{Kernel, KernelError};
 /// The store clock's reading when the fixture is made.
 const START: u64 = 1_000_000;
 
-/// The fixture's own ids take the draws up to this one, the scope 1 and the placeholder task 2; each worker id
-/// takes the next draw.
-const FIXTURE_DRAWS: u128 = 2;
+/// The fixture's own ids take the draws up to this one, the scope 1; each worker id, the binder's first, takes
+/// the next draw.
+const FIXTURE_DRAWS: u128 = 1;
 
 /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset; any other text fails the case.
 fn tod_seed() -> u64 {
@@ -58,9 +58,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The destination file. With `TOD_TEST_DESTINATION` set, the file it names, which the case leaves in place;
-/// unset, a new file in a new directory under the target's temporary directory, which `finish` removes by
-/// name after the run.
+/// The destination file. With `TOD_TEST_DESTINATION` set, the file it names, which the case leaves in place; a
+/// relative value resolves against the package's directory, where Cargo runs the case. Unset, a new file in a
+/// new directory under the target's temporary directory, which `finish` removes by name after the run. Either
+/// file holds zero bytes at the start.
 struct Target {
     file: PathBuf,
     made: Option<PathBuf>,
@@ -73,7 +74,11 @@ impl Target {
                 let file = PathBuf::from(named);
                 let found = fs::metadata(&file).map(|found| found.is_file());
                 let rule = "TOD_TEST_DESTINATION names a file";
-                assert!(matches!(found, Ok(true)), "{rule}: {file:?} is no file");
+                let at = std::env::current_dir().expect("the case's working directory");
+                assert!(
+                    matches!(found, Ok(true)),
+                    "{rule}: {file:?} is no file, read from {at:?}"
+                );
                 Self { file, made: None }
             }
             None => {
@@ -95,7 +100,8 @@ impl Target {
             }
         };
         let rule = "the destination file holds no line at the start";
-        assert!(target.lines().is_empty(), "{rule}: {:?}", target.file);
+        let size = fs::metadata(&target.file).map(|found| found.len());
+        assert_eq!(size.ok(), Some(0), "{rule}: {:?}", target.file);
         target
     }
 
@@ -106,7 +112,7 @@ impl Target {
         }
     }
 
-    /// Each non-blank line of the file, parsed with `serde_json` as an object with a text `key` and `receipt`.
+    /// Each non-blank line of the file, parsed with `serde_json` as an object with its five text fields.
     fn lines(&self) -> Vec<Line> {
         let text = fs::read_to_string(&self.file).expect("read the destination file");
         let lines = text.lines().filter(|line| !line.trim().is_empty());
@@ -121,6 +127,9 @@ impl Target {
             };
             Line {
                 key: text("key").expect("a line with a text key"),
+                destination: text("destination").expect("a line with a text destination"),
+                payload: text("payload").expect("a line with a text payload"),
+                payload_hash: text("payload_hash").expect("a line with a text payload hash"),
                 receipt: text("receipt").expect("a line with a text receipt"),
             }
         });
@@ -130,6 +139,9 @@ impl Target {
 
 struct Line {
     key: String,
+    destination: String,
+    payload: String,
+    payload_hash: String,
     receipt: String,
 }
 
@@ -185,7 +197,11 @@ impl Destination for Wrapped {
         let delivered = self.file.deliver(operation, payload);
         match fault {
             Some(Fault::Kill) if delivered.is_ok() => self.store.kill_after(self.store.commits()),
-            Some(Fault::Lose) => return Err(unknown()),
+            Some(Fault::Lose) => {
+                let rule = "the file accepts the write whose response is lost";
+                assert!(delivered.is_ok(), "{rule}: {delivered:?}");
+                return Err(unknown());
+            }
             _ => {}
         }
         delivered
@@ -199,9 +215,7 @@ impl Destination for Wrapped {
 
 /// One worker: a kernel over a store handle and a file handle of its own.
 struct Handle {
-    label: &'static str,
     kernel: Kernel,
-    store: Arc<InMemoryRecordStore>,
     destination: Arc<Wrapped>,
 }
 
@@ -215,7 +229,7 @@ impl Handle {
         assert!(
             locked(&self.destination.fault).is_none(),
             "{} took its armed fault",
-            self.label
+            self.destination.label
         );
     }
 }
@@ -244,7 +258,6 @@ impl World {
         let ports = InMemoryPorts::new(seed);
         let at = Timestamp::from_millis(START);
         ports.record_store().set(at);
-        ports.clock().set(at);
         let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
         let compartment = CompartmentId::of(scope);
         let texts = [CUT_DISPATCH, CUT_RECONCILE, LOST, DROPPED];
@@ -256,55 +269,44 @@ impl World {
         );
         let budget = Budget::capped_at(Cost::from_billionths(1));
         let source = SourceId::new("ci").expect("a source name");
-        let mut world = Self {
-            ports,
-            target: Target::new(seed),
-            scope,
-            // A placeholder until `bind` below makes the task.
-            task: TaskId::mint(at, 2).expect("a time inside the id range"),
-            kind: EffectKind::new("comment").expect("a valid label"),
-            log: Arc::default(),
-            draws: Cell::new(FIXTURE_DRAWS),
-        };
-        world.put(Record::Scope(Scope::new(
-            scope,
-            authority,
-            budget,
-            compartment,
-            at,
-        )));
+        let scope_row = Scope::new(scope, authority, budget, compartment, at);
         let cursor = SourceCursor::new(source.clone(), 10_000, scope, compartment, at);
-        world.put(Record::SourceCursor(cursor));
-        let binder = world.handle("binder");
+        let setup = Transaction::new()
+            .put(Record::Scope(scope_row), Expect::Absent)
+            .put(Record::SourceCursor(cursor), Expect::Absent);
+        assert_eq!(
+            ports.record_store().commit(setup),
+            Ok(()),
+            "the fixture's rows"
+        );
+        let binder = WorkerId::mint(at, FIXTURE_DRAWS + 1).expect("a time inside the id range");
+        let binder = Kernel::new(ports.worker().ports(), binder);
         let kind = EventKind::new("build").expect("a valid label");
         let key = DeliveryKey::new("goal-1").expect("a delivery key");
-        world
-            .ports
+        ports
             .intake()
             .push(&source, Arrival::new(key, kind, vec![], b"goal".to_vec()));
-        let outcome = binder.kernel.intake(&source, 8).expect("intake answers");
+        let outcome = binder.intake(&source, 8).expect("intake answers");
         let [event] = outcome.stored[..] else {
             panic!("intake stored {:?} for one arrival", outcome.stored);
         };
-        world.task = binder
-            .kernel
+        let task = binder
             .bind(event)
             .expect("bind answers")
             .expect("a new task");
-        world
+        Self {
+            ports,
+            target: Target::new(seed),
+            scope,
+            task,
+            kind: EffectKind::new("comment").expect("a valid label"),
+            log: Arc::default(),
+            draws: Cell::new(FIXTURE_DRAWS + 1),
+        }
     }
 
     fn observer(&self) -> &InMemoryRecordStore {
         self.ports.record_store()
-    }
-
-    fn put(&self, record: Record) {
-        let expect = match self.observer().get(&record.key()).expect("a read") {
-            Some(row) => Expect::Version(row.version()),
-            None => Expect::Absent,
-        };
-        let put = Transaction::new().put(record, expect);
-        assert_eq!(self.observer().commit(put), Ok(()), "the fixture's put");
     }
 
     /// A worker with fresh handles: its own store handle, its own `open` of the file, and its own kernel.
@@ -326,9 +328,7 @@ impl World {
         let worker = WorkerId::mint(Timestamp::from_millis(START), draw)
             .expect("a time inside the id range");
         Handle {
-            label,
             kernel: Kernel::new(ports, worker),
-            store,
             destination,
         }
     }
@@ -445,11 +445,8 @@ impl Cut {
 }
 
 /// One kill cut: a holder whose store handle is killed once the file accepted its write, and a successor on
-/// fresh handles that confirms the write with no `deliver`. It returns the successor's lease.
-fn kill_cut(world: &World, cut: Cut, prior: Option<&Lease>) -> (OperationId, Lease) {
-    if let Some(prior) = prior {
-        world.expire(prior);
-    }
+/// fresh handles that confirms the write with no `deliver`. The store's clock ends past the successor's lease.
+fn kill_cut(world: &World, cut: Cut) -> OperationId {
     let (holder_label, successor_label) = cut.labels();
     let holder = world.handle(holder_label);
     let lease = world.claimed(&holder);
@@ -463,7 +460,7 @@ fn kill_cut(world: &World, cut: Cut, prior: Option<&Lease>) -> (OperationId, Lea
     );
     holder.fired();
     assert!(
-        holder.store.killed(),
+        holder.destination.store.killed(),
         "{cut:?}: the holder's store handle reads killed"
     );
     let stored = world.operation(id);
@@ -519,12 +516,12 @@ fn kill_cut(world: &World, cut: Cut, prior: Option<&Lease>) -> (OperationId, Lea
         "{cut:?}: {rule}: {calls:?}"
     );
     world.assert_confirmed(id);
-    (id, taken)
+    world.expire(&taken);
+    id
 }
 
 /// The lost response and the dropped request, on a worker that takes the task after the last successor.
-fn unknown_outcomes(world: &World, prior: &Lease) -> OperationId {
-    world.expire(prior);
+fn unknown_outcomes(world: &World) -> OperationId {
     let worker = world.handle("worker");
     let lease = world.claimed(&worker);
     let lost = world.request(&worker, &lease, LOST);
@@ -605,7 +602,11 @@ fn unknown_outcomes(world: &World, prior: &Lease) -> OperationId {
 mod publisher {
     use tod_core::ports::entropy::Entropy;
 
-    use super::{Cut, World, hex, kill_cut, stream, tod_seed, unknown_outcomes};
+    use std::fs;
+
+    use tod_core::records::ContentHash;
+
+    use super::{Cut, LOST, World, hex, kill_cut, stream, tod_seed, unknown_outcomes};
 
     #[test]
     fn uncertain_write() {
@@ -616,10 +617,19 @@ mod publisher {
             [Cut::Dispatch, Cut::Reconcile]
         };
         let world = World::new(seed);
-        let (first, taken) = kill_cut(&world, order[0], None);
-        let (second, taken) = kill_cut(&world, order[1], Some(&taken));
-        let lost = unknown_outcomes(&world, &taken);
+        let file = &world.target.file;
+        eprintln!("publisher::uncertain_write: TOD_SEED={seed}, cuts {order:?}, file {file:?}");
+        let first = kill_cut(&world, order[0]);
+        let second = kill_cut(&world, order[1]);
+        let lost = unknown_outcomes(&world);
+        for id in [first, second, lost] {
+            world.assert_confirmed(id);
+        }
 
+        let text = fs::read_to_string(file).expect("read the destination file");
+        let whole =
+            text.ends_with('\n') && text.split_terminator('\n').all(|line| !line.is_empty());
+        assert!(whole, "complete lines alone: {text:?}");
         let lines = world.target.lines();
         let keys: Vec<&str> = lines.iter().map(|line| line.key.as_str()).collect();
         let want = [first, second, lost].map(|id| hex(id.as_bytes()));
@@ -627,6 +637,18 @@ mod publisher {
             keys, want,
             "three lines of three distinct keys, in the drawn order of the cuts"
         );
+        let texts = [order[0].text(), order[1].text(), LOST];
+        for (line, text) in lines.iter().zip(texts) {
+            let payload = format!("the comment for {text}").into_bytes();
+            let fields = [&line.destination, &line.payload, &line.payload_hash];
+            let hash = ContentHash::of(&payload);
+            let want = [hex(text.as_bytes()), hex(&payload), hex(hash.as_bytes())];
+            assert_eq!(
+                fields,
+                want.each_ref(),
+                "the request's destination and payload: {text}"
+            );
+        }
         let receipts: Vec<&str> = lines.iter().map(|line| line.receipt.as_str()).collect();
         assert_eq!(
             receipts,
