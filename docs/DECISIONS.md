@@ -4137,10 +4137,12 @@ and no safety rule, since `settle_wait` judges each offer. The verb commits noth
 `claim` grants a lease and only a settlement or a registration settles a wait.
 
 **The wake context is a projection of the task record.** `wake_context(task)` makes one pass of reads with no
-attempt loop and never calls `read`. Directly ahead of its return it checks once, through `unchanged`, that every
-scope of the chain still holds the store version it read, and answers `Contended` with nothing served where one
-moved; the task's rows and the lists get no recheck. So the read sets that admit the call held together at one
-instant during it, and a grant moved between two scope loads cannot admit a read that no single instant allowed.
+attempt loop and never calls `read`. On the path that serves a context, after its three list reads and directly
+ahead of that return, it checks once, through `unchanged`, that every scope of the chain still holds the store
+version it read, and answers `Contended` with nothing served where one moved; the task's rows and the lists get no
+recheck. So the read sets that admit a served call held together at one instant during it, and a grant moved
+between two scope loads cannot admit a read that no single instant allowed. The three `Denied(Read)` answers below
+and a port error of a load or a list read return ahead of the check.
 This amends decision 3 of the specification and the ticket's "One pass" line, which said the verb makes no second
 check of versions, by the lead's ruling after the decision panel's vote. It returns the task; the goal version of
 each scope from the task's scope to the root, through `scope_chain`; every operation of the task through
@@ -4161,15 +4163,22 @@ was read `Cancelled` or `Done`, so a child that finishes between the walk's read
 `Done` and the walk descends. A wait that a timeout or a completion settled before the sweep keeps its settlement,
 and no operation changes. Every commit is idempotent: an error keeps the commits made, and a caller that met an
 interrupted walk (`Unavailable` or `Contended`) repeats the call on a usable handle, replacing a killed one, until
-it returns `Ok`, when every task of the subtree is `Cancelled` or `Done` and no wait of a cancelled task is `Open`.
+it returns `Ok`, under the bound on automatic repeats stated below, when every task of the subtree is `Cancelled`
+or `Done` and no wait of a cancelled task is `Open`.
 That guarantee holds while every writer of a parent link attaches a child under a check of a `Running` parent's
 version in the same commit and no writer moves a parent link; a direct store write that attaches or moves a child
 during a walk stands outside it. An absent root (`NotFound`) and a `Done` root (`IllegalTransition`, as before)
 are refused before any commit, and a repeat answers them the same way. A live node whose token already stands at
 the largest value answers `OutOfRange`: that node is left unchanged, the walk stops there, the commits already
-made stand, and a repeat gives the same answer until the row is repaired. A task row whose store version has no
-successor in the adapter (`u64::MAX` in memory, `i64::MAX` in SQLite) cannot take the cancel's put and answers
-`Contended` on each repeat; the token reservation keeps a token free and keeps no store version free. No verb can
+made stand, and a repeat gives the same answer until the row is repaired. A row the walk must put whose store
+version has no successor in the adapter (`u64::MAX` in memory, `i64::MAX` in SQLite) cannot take its put, and
+every repeat answers `Contended` until the row is repaired: a live task row that takes the cancel's put, and each
+`Open` wait row of a node the walk reaches, including a node read `Cancelled`, which takes no task put while its
+`Open` waits still take theirs. The token reservation keeps a token free and keeps no store version free, and a
+fresh handle frees none either. `Contended` names both causes, since `attempt` treats the `Conflict` of a put at
+the last version as it treats a peer's commit. So a host bounds its automatic repeats of `Contended`, keeps the root ID, and leaves
+the command unacknowledged until `cancel_task` returns `Ok`; `Unavailable`, and a `Contended` that a peer's commit
+caused, stay retryable on a usable handle. No verb can
 make a parent cycle, so the walk keeps no visited set; the verb that creates a child task brings one, and it
 creates the child under a check of a `Running` parent's version in the same commit, since the walk writes no task
 row at a node it reads `Cancelled` or `Done`, so that node's version does not move, and reads each node's children
@@ -4239,16 +4248,31 @@ event bound to the task, whatever the event's compartment. Intake stores the sou
 event, a listed id grants no read, and `read` judges the event when the run asks for it. The check of a binding
 against the task's compartment belongs to package 2's durable intake, which issue 52 places out of this
 increment's scope, so `wake_context` keeps the three causes of `Denied(Read)` and a binding fault leaves the task
-wakeable. Second, the one version check ahead of the return also covers the task row whose scope chose the chain,
-as `read`'s check covers its actor's task row. A commit to the task row during the call (a renewal, a claim, a
-step, or a write that moves the task to another scope) answers `Contended` with nothing served, and the caller
-repeats the call. The earlier entry's words "the task's rows and the lists get no recheck" now read "the lists get
-no recheck".
+wakeable. Second, the one version check also covers the task row whose scope chose the chain, as `read`'s check
+covers its actor's task row.
+
+The check runs on one path, the one that serves a context, and stands after the three list reads. The code's
+order is: the task's load, which answers `Denied(Read)` for an absent task; the scope chain's loads, which answer
+`Denied(Read)` for a chain that cannot be resolved; the grant check over the loaded chain, which answers
+`Denied(Read)` for a scope whose read set lacks the task's compartment; the operation, wait and pending-event
+lists through `IndexEntry::OperationTask`, `IndexEntry::WaitTask` and `IndexEntry::PendingEventTask`; then one
+pass of `unchanged` over the task row and each scope of the chain, which answers `Contended` where a version
+moved; then the served context. A port error of a load or a list read returns where it meets the call. So the
+three `Denied(Read)` answers and every port error return ahead of the check: a denial rests on the rows as each
+load read them, and a repeat judges the rows as they then stand. On the serving path, a commit to the task row or
+to a scope of the chain that lands between that row's load and its recheck (a renewal, a claim, a step, a write
+that moves the task to another scope, or a put that only raises the store version) answers `Contended` with
+nothing served, and the caller repeats the call. Matching versions show that those rows held their loaded
+versions together at one instant during the call, since every load precedes every recheck; a commit that lands
+after a row's recheck stays outside the answer, and the lists get no recheck. This entry holds the rule in full,
+since the method's rustdoc is withdrawn. The earlier entry's words "the task's rows and the lists get no recheck" now read "the lists get no recheck".
 
 The same entry's cancellation guarantee requires the caller to retain the root ID and replay the command after an
 interruption. `next_work` reports claimable tasks and due waits; it does not discover unfinished cancellation
 commands. A host that acknowledges durable cancellation requests must retain the command until `cancel_task`
-returns `Ok`. Resuming from the ordinary work queue alone does not provide that guarantee.
+returns `Ok`, and keeps it retained and unacknowledged when its automatic repeats stop at their bound, as for an
+`Open` wait row or a task row at the store's last version. Resuming from the ordinary work queue alone does not
+provide that guarantee.
 
 The tree case supersedes the earlier fixture description: it finishes the task under its lease, then places the
 open wait directly in the store. The case checks how cancellation treats that stored state without requiring two

@@ -19,11 +19,6 @@ const fn rank(state: OperationState) -> u8 {
 }
 
 impl Kernel {
-    /// `Denied(Read)` answers an absent task, an unresolved scope chain, and a chain with a scope whose read set
-    /// lacks the task's compartment. The pending list holds the id of each pending event bound to the task,
-    /// whatever its compartment, and a listed id grants no read. Directly ahead of its return the call compares
-    /// the task row and each scope of the chain with its version as loaded, once, and answers `Contended` where
-    /// one moved.
     pub fn wake_context(&self, task: TaskId) -> Result<WakeContext, KernelError> {
         let key = Key::Task(task);
         let (task, version) = self.load::<Task>(&key)?.ok_or(DENIED)?;

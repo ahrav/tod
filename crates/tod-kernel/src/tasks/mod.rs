@@ -327,7 +327,7 @@ impl Kernel {
     }
 
     /// Cancellation visits `task` and its descendants in parent-first order through `IndexEntry::ChildOf`, and
-    /// reads a node's children after that node's own commits. A repeated cancel finishes what a crash left.
+    /// reads a node's children after processing that node.
     pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
         let mut nodes = vec![(task, true)];
         while let Some((node, root)) = nodes.pop() {
