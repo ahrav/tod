@@ -1569,7 +1569,7 @@ fn a_refused_commit_of_the_log_switch_fails_create_at_that_step() {
         .expect("install the commit hook");
     let base = i64::try_from(BASE).expect("fits");
     let failed =
-        IntakeSpool::lay(connection, &dir, base, super::sync_dir, None).expect_err("refused");
+        IntakeSpool::lay(connection, &dir, base, super::sync_dir, None, None).expect_err("refused");
     let step = "switch to the write-ahead log";
     assert_eq!(
         failed,
@@ -1623,7 +1623,7 @@ fn create_syncs_the_directory_and_its_parent_between_the_log_switch_and_the_layo
         super::sync_dir(path, step)
     };
     let base = i64::try_from(BASE).expect("fits");
-    let handle = IntakeSpool::lay(connection, &dir, base, sync, None).expect("lay the spool");
+    let handle = IntakeSpool::lay(connection, &dir, base, sync, None, None).expect("lay the spool");
     assert_eq!(
         *events.lock().expect("the events"),
         [
@@ -1663,7 +1663,7 @@ fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_com
             super::sync_dir(path, step)
         };
         let failed =
-            IntakeSpool::lay(connection, &dir, base, sync, None).expect_err("the sync fails");
+            IntakeSpool::lay(connection, &dir, base, sync, None, None).expect_err("the sync fails");
         let step = [super::DIR_SYNC, super::PARENT_SYNC, super::DIR_SYNC][failing as usize];
         assert_eq!(
             (failed, calls.load(Ordering::Relaxed)),
@@ -1699,7 +1699,7 @@ fn create_syncs_its_kept_directory_handle_before_the_layout_commits() {
     let (kept, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
     let kept = File::from(std::os::fd::OwnedFd::from(kept));
     let base = i64::try_from(BASE).expect("fits");
-    let failed = IntakeSpool::lay(connection, &dir, base, sync, Some(kept)).map(drop);
+    let failed = IntakeSpool::lay(connection, &dir, base, sync, Some(kept), None).map(drop);
     assert_eq!(
         (failed, steps.into_inner().expect("the steps")),
         (
@@ -1710,6 +1710,44 @@ fn create_syncs_its_kept_directory_handle_before_the_layout_commits() {
             vec![super::DIR_SYNC]
         ),
         "create stops at the kept handle's sync, after the directory's sync by path and before its parent's"
+    );
+    assert_eq!(header(&dir), (0, 0, 0), "the file holds no layout");
+    assert_eq!(
+        IntakeSpool::open(&dir).map(drop),
+        Err(OpenError::ApplicationId { found: 0 }),
+        "open refuses what create left"
+    );
+    case.remove();
+}
+
+/// `create` opens its handle on the spool directory's parent before the directory exists and syncs that handle
+/// ahead of the layout's commit: where the handle's sync fails and every sync by path passes, `create` stops at
+/// the parent's sync and leaves a spool that `open` refuses. The socket makes the handle's sync return EINVAL.
+#[test]
+fn create_syncs_the_parent_handle_it_opened_before_the_directory_existed() {
+    use std::cell::Cell;
+    let mut case = case("parent-handle-sync");
+    let dir = case.spool("spool");
+    let opened = Cell::new(None);
+    let (kept, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+    let failed = IntakeSpool::make(&dir, Timestamp::from_millis(NOW), |parent: &Path| {
+        opened.set(Some((parent.to_path_buf(), super::absent(&dir))));
+        Ok(File::from(std::os::fd::OwnedFd::from(kept)))
+    })
+    .map(drop);
+    let parent = std::fs::canonicalize(case.path()).expect("the parent's path");
+    assert_eq!(
+        opened.take(),
+        Some((parent, true)),
+        "create opens the parent's handle while the directory is absent"
+    );
+    assert_eq!(
+        failed,
+        Err(OpenError::Failed {
+            step: super::PARENT_SYNC,
+            code: 22
+        }),
+        "create stops at the parent handle's sync"
     );
     assert_eq!(header(&dir), (0, 0, 0), "the file holds no layout");
     assert_eq!(
@@ -2808,7 +2846,7 @@ fn paged_at(dir: PathBuf, page: u32) -> (PathBuf, IntakeSpool) {
         .execute_batch(&format!("PRAGMA page_size = {page}"))
         .expect("set the page size");
     let base = i64::try_from(BASE).expect("fits");
-    let handle = IntakeSpool::lay(connection, &dir, base, super::sync_dir, None).expect("lay");
+    let handle = IntakeSpool::lay(connection, &dir, base, super::sync_dir, None, None).expect("lay");
     (dir, handle)
 }
 
@@ -3695,7 +3733,7 @@ fn later_small(dir: &Path, now: u64) {
         .execute_batch("PRAGMA page_size = 512")
         .expect("set 512-byte pages");
     let base = i64::try_from(now << 20).expect("fits");
-    let handle = IntakeSpool::lay(connection, dir, base, super::sync_dir, None).expect("lay");
+    let handle = IntakeSpool::lay(connection, dir, base, super::sync_dir, None, None).expect("lay");
     handle
         .lock()
         .as_ref()

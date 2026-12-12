@@ -148,8 +148,9 @@ impl IntakeSpool {
     /// with mode 0700 and `spool.db` empty with mode 0600, whatever the umask, and syncs the file. On the
     /// engine's connection it sets and reads back `synchronous=FULL`, switches to the write-ahead log and reads
     /// once, which makes the log and its index, then syncs `dir` by path, the handle on `dir` it opened before
-    /// `spool.db` existed, and `dir`'s parent, before the layout transaction commits. The handle's sync reports a
-    /// writeback error of `dir` recorded since that open. One transaction writes
+    /// `spool.db` existed, `dir`'s parent by path and the handle on the parent it opened before `dir` existed,
+    /// before the layout transaction commits. Each handle's sync reports a writeback error of its directory
+    /// recorded since that handle's open. One transaction writes
     /// the application id, the layout step's tables, the base row and the layout number, and a last sync of `dir`
     /// follows it. `create` holds `dir`'s advisory lock exclusively from its first entry to that last sync.
     ///
@@ -171,11 +172,29 @@ impl IntakeSpool {
     /// rejects the incomplete spool; after that commit `open` accepts it, and producers may have appended to
     /// it. The operator removes the directory only where `open` rejects it and no producer has had its path.
     pub fn create(dir: &Path, now: Timestamp) -> Result<Self, OpenError> {
+        Self::make(dir, now, |parent: &Path| File::open(parent))
+    }
+
+    /// `make` runs `create` with the function that opens the handle on `dir`'s parent as an argument, so the
+    /// unit tests reach that handle's sync.
+    fn make(
+        dir: &Path,
+        now: Timestamp,
+        above: impl FnOnce(&Path) -> std::io::Result<File>,
+    ) -> Result<Self, OpenError> {
         let millis = now.as_millis();
         if millis == 0 || millis >= NOW_LIMIT {
             return Err(OpenError::NowOutOfRange);
         }
         let dir = &resolve(dir).map_err(OpenError::io(RESOLVE))?;
+        // The parent's handle opens before `dir` exists, so its sync reports a writeback error of `dir`'s entry;
+        // its error waits for the directory's making, which answers an existing path first.
+        let parent = dir.parent().unwrap_or(dir);
+        let above = match fs::symlink_metadata(parent) {
+            Ok(found) if found.is_dir() => above(parent),
+            Ok(_) => Err(ErrorKind::NotADirectory.into()),
+            Err(error) => Err(error),
+        };
         DirBuilder::new()
             .mode(OWNER_DIR)
             .create(dir)
@@ -183,6 +202,7 @@ impl IntakeSpool {
                 ErrorKind::AlreadyExists => OpenError::PathExists,
                 _ => OpenError::io("make the spool directory")(error),
             })?;
+        let above = above.map_err(OpenError::io("open the spool directory's parent"))?;
         fs::set_permissions(dir, Permissions::from_mode(OWNER_DIR))
             .map_err(OpenError::io("set the spool directory's mode"))?;
         let live = File::open(dir).map_err(OpenError::io("open the spool directory"))?;
@@ -201,13 +221,13 @@ impl IntakeSpool {
             .map_err(OpenError::io("sync the spool file"))?;
         drop(file);
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
-        Self::lay(connect(&path)?, dir, base, sync_dir, Some(live))
+        Self::lay(connect(&path)?, dir, base, sync_dir, Some(live), Some(above))
     }
 
     /// `lay` runs `create`'s steps on the engine's connection to the empty file: `synchronous=FULL`, the switch
     /// to the write-ahead log, a call to `sync` for `dir`, a sync of the directory handle when `live` is `Some`, a
-    /// call to `sync` for `dir`'s parent, the layout transaction, a last
-    /// sync of `dir`, and `adopt`. It keeps the connection's hooks and takes `sync` as an argument, so the unit
+    /// call to `sync` for `dir`'s parent, a sync of the parent's handle when `above` is `Some`, the layout
+    /// transaction, a last sync of `dir`, and `adopt`. It keeps the connection's hooks and takes `sync` as an argument, so the unit
     /// tests reach a refused commit of the switch and the order of the syncs around the layout's commit.
     fn lay(
         connection: Connection,
@@ -215,6 +235,7 @@ impl IntakeSpool {
         base: i64,
         sync: impl Fn(&Path, &'static str) -> Result<(), OpenError>,
         live: Option<File>,
+        above: Option<File>,
     ) -> Result<Self, OpenError> {
         const WAL: &str = "switch to the write-ahead log";
         const LAYOUT: &str = "write the first layout";
@@ -238,6 +259,9 @@ impl IntakeSpool {
             live.sync_all().map_err(OpenError::io(DIR_SYNC))?;
         }
         sync(dir.parent().unwrap_or(dir), PARENT_SYNC)?;
+        if let Some(above) = above {
+            above.sync_all().map_err(OpenError::io(PARENT_SYNC))?;
+        }
         write_layout(&connection, base).map_err(OpenError::engine(LAYOUT))?;
         sync(dir, DIR_SYNC)?;
         Self::adopt(connection, &dir.join(FILE_NAME), live, Some(base), &|_| {
