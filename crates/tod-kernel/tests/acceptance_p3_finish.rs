@@ -1180,6 +1180,82 @@ mod acceptance {
             assert!(hooked.ran().before_read >= 5, "the peer's commit ran");
         }
 
+        /// Two owner `judges` links stand on the finding, each with a `Verified` result on its own copy; where
+        /// `both_pass` is false the first link's result is `Claimed`. Between the finish's walk of the links and
+        /// its read of the results, one peer commit turns the first link into a `cites` link and its result
+        /// `Disputed`, and where `both_pass` is false also the second link's result. With `both_pass` each
+        /// committed state passes and the finish commits `Done`; otherwise each fails and the finish fails
+        /// `ProtectedCheck`. Both finishes read the results twice.
+        fn refusal_rechecks(n: u64, both_pass: bool) {
+            let fx = Fx::new(n);
+            let finding = fx.subject("finding");
+            let lease = fx.task(Serves::Finding(finding));
+            let verifier = fx.verifier();
+            let (first, second) = (fx.bytes("the first copy"), fx.bytes("the second copy"));
+            let evidence = vec![EvidenceRef::Blob(ContentHash::of(&first))];
+            let mut turned = fx.new_link(finding, Origin::Owner, "judges", evidence, fx.home());
+            fx.rig.put(Record::Link(turned.clone()));
+            fx.link(finding, Origin::Owner, &second, fx.home());
+            let state = if both_pass {
+                ClaimState::Verified
+            } else {
+                ClaimState::Claimed
+            };
+            let mut early = fx.result(finding, verifier, state, &[&first]);
+            let mut late = fx.result(finding, verifier, ClaimState::Verified, &[&second]);
+            turned.kind = LinkKind::new("cites").unwrap();
+            early.state = ClaimState::Disputed;
+            late.state = ClaimState::Disputed;
+            let mut moved = vec![Record::Link(turned), Record::Claim(early)];
+            if !both_pass {
+                moved.push(Record::Claim(late));
+            }
+            let (kernel, probe, hooked) = fx.probed(false);
+            let (handoff, store) = (Handoff::new(), fx.rig.worker_store());
+            let observer = fx.rig.worker_store();
+            let peer = Arc::new(Mutex::new(Some((moved, handoff.clone(), observer, store))));
+            let result_of = IndexEntry::ResultOf(finding);
+            for _ in 0..16 {
+                let (peer, probe, result_of) = (peer.clone(), probe.clone(), result_of.clone());
+                hooked.before_read(move || {
+                    // The probe logs a read before this hook runs, so 1 names the first read of the results.
+                    if probe.reads_of(&result_of) != 1 {
+                        return;
+                    }
+                    let Some((moved, handed, observer, store)) = peer.lock().unwrap().take() else {
+                        return;
+                    };
+                    let mut transaction = Transaction::new();
+                    for record in moved {
+                        let version = store.get(&record.key()).unwrap().unwrap().version();
+                        transaction = transaction.put(record, Expect::Version(version));
+                    }
+                    assert_eq!(store.commit(transaction), Ok(()));
+                    handed.hand(&observer);
+                });
+            }
+            let records = hooked.records();
+            let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
+            if both_pass {
+                assert_eq!(commit(), Ok(()), "each committed state passes");
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
+            } else {
+                let destination = &fx.rig.destination;
+                let observer = fx.observer();
+                assert_refused_after_hook(
+                    observer,
+                    records,
+                    destination,
+                    &handoff,
+                    UNPROVEN,
+                    commit,
+                );
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Running);
+            }
+            assert!(peer.lock().unwrap().is_none(), "the peer's commit ran");
+            assert_eq!(probe.reads_of(&result_of), 2, "the finish planned again");
+        }
+
         /// A cancel lands after the finish reads its task, and the finish returns `LeaseLost`: where its
         /// commit exceeds the transaction bound over 40 verified links, and where its one link has no result
         /// and the verdict is `Unproven(ProtectedCheck)`. The finish's first read of the task returns the row
@@ -1290,6 +1366,9 @@ mod acceptance {
             link_arrives(n);
             links_swap_across_page(n);
             dispute_across_page(n);
+            for both_pass in [true, false] {
+                refusal_rechecks(n, both_pass);
+            }
             moved_result(n);
             // A chain of one scope spends 3 of the bound of 64 and each link 2, so 31 links pass it.
             let links = stream.between(31, 40) as usize;

@@ -30,7 +30,7 @@ impl Kernel {
     /// link and the result it counted, or `None` where a second walk yields a different sequence of (id, store
     /// version) pairs, so the step plans again. The links are walked again where a link counts or where the
     /// links fill one page or more, and the results where they fill one page or more. A stage that fails
-    /// returns `Unproven` with its name.
+    /// returns `Unproven` with its name; a refusal over the results runs the same second walks first.
     pub(super) fn judge_finish<'a>(
         &self,
         task: &Task,
@@ -119,6 +119,14 @@ impl Kernel {
                 cited.push((*first, claim.state, claim.id, version));
             }
         })?;
+        // A refusal, like a pass, stands only where the second walks find the rows the verdict read.
+        let claim_id = |claim: &Claim| claim.id;
+        let coherent = self.unmoved(&owner_links, &walked, link_id)?
+            && (results.len() < PageLimit::MAX.get()
+                || self.unmoved(&result_of, &results, claim_id)?);
+        if !coherent {
+            return Ok(None);
+        }
         for &(link, version, copy) in &counted {
             let on_copy = || cited.iter().filter(|&&(first, ..)| first == copy);
             if on_copy().any(|&(_, state, ..)| state == ClaimState::Disputed) {
@@ -130,11 +138,7 @@ impl Kernel {
             guards.push((Key::Link(link), version));
             guards.push((Key::Claim(result), result_version));
         }
-        let claim_id = |claim: &Claim| claim.id;
-        let coherent = self.unmoved(&owner_links, &walked, link_id)?
-            && (results.len() < PageLimit::MAX.get()
-                || self.unmoved(&result_of, &results, claim_id)?);
-        Ok(coherent.then_some(guards))
+        Ok(Some(guards))
     }
 
     /// `unmoved` returns `Ok(true)` exactly when a second walk of `entry` yields the sequence of (id, store
