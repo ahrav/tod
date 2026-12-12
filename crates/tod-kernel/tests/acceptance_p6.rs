@@ -643,7 +643,13 @@ mod acceptance {
             clean("a park");
             let done =
                 rig.take_in(arrival(&format!("plain-{}", rig.draw())).with_correlation_id(wake));
+            let parked = rig.row(&Key::Task(plain));
             assert_eq!(rig.kernel.bind(done), Ok(Some(plain)), "{run}");
+            assert_eq!(
+                rig.row(&Key::Task(plain)),
+                parked,
+                "{run}: the bind of a completion leaves the task row"
+            );
             clean("the bind of its completion");
             let settled = rig.kernel.settle_wait(wake, Settlement::Completion(done));
             assert_eq!(settled, Ok(SettleOutcome::Settled), "{run}");
@@ -725,7 +731,10 @@ mod acceptance {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, "every_other_compartment_is_private");
             let run = format!("every_other_compartment_is_private at TOD_SEED={seed}");
-            let (rig, store) = Rig::over(NoScan::over);
+            let (rig, store) = Rig::over(Hooked::over);
+            let applied: Arc<Mutex<Vec<Transaction>>> = Arc::default();
+            let log = applied.clone();
+            store.record_commits(move |transaction| locked(&log).push(transaction.clone()));
             let observer = rig.observer();
             let root = CompartmentId::of(rig.scope);
             let mint = || ScopeId::mint(rig.at(), rig.draw()).unwrap();
@@ -844,6 +853,10 @@ mod acceptance {
                 );
                 assert_eq!(store.records().commits(), commits, "{run}");
                 assert_eq!(facts(&rig, task), (false, false), "{run}");
+                let (mut owing, version) = rig.task(task);
+                (owing.exposed, owing.read_private) = *owed;
+                let fact_put = Record::Task(owing);
+                locked(&applied).clear();
                 let served = rig.kernel.read(task, private);
                 assert_eq!(served, Ok(rig.row(private).into_record()), "{run}: {what}");
                 assert_eq!(facts(&rig, task), *owed, "{run}: the facts {what} owes");
@@ -851,6 +864,11 @@ mod acceptance {
                     store.records().commits(),
                     commits + 1,
                     "{run}: one fact commit"
+                );
+                assert_eq!(
+                    *locked(&applied),
+                    vec![Transaction::new().put(fact_put, Expect::Version(version))],
+                    "{run}: {what}: the fact commit puts the actor's task alone, with no guard"
                 );
                 let (stored, commits) = (snapshot(observer), store.records().commits());
                 let again = rig.kernel.read(task, private);
