@@ -57,6 +57,12 @@ mod tree {
         fs::remove_file(&legacy).unwrap();
         fs::remove_dir(&docs).unwrap();
         fs::remove_dir(&scratch).unwrap();
+        let name = scratch.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            scratch.parent(),
+            Some(Path::new(env!("CARGO_TARGET_TMPDIR")))
+        );
+        assert!(name.starts_with(&format!("decisions-walk-{}-", std::process::id())));
         assert_eq!(
             report,
             [
