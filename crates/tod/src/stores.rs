@@ -48,6 +48,10 @@ pub enum Error {
     /// Resolving the root, reading the metadata of the root or of either store entry, making the root or setting commentlint: allow(JUDGE)
     /// its mode, syncing the root's parent or the blob store's directory, or opening or syncing the held handle
     /// on the record store's directory failed with this kind.
+    ///
+    /// After `open` answers `Root` from the held handle's open or sync, the log's directory entry is unproven:
+    /// the caller closes every handle on the pair, in every process, and confirms that the log is gone before
+    /// any worker opens the pair again.
     Root(ErrorKind),
 }
 
@@ -119,6 +123,10 @@ pub fn create(root: &Path) -> Result<(SqliteStore, FsBlobStore), Error> {
 ///
 /// `open` is for a pair whose `create` returned both handles; after a `create` error, the caller creates the
 /// pair again in a fresh root.
+///
+/// After `open` answers `Root` from the held handle's open or sync, the log's directory entry is unproven: the
+/// caller closes every handle on the pair, in every process, and confirms that the log is gone before any worker
+/// opens the pair again.
 ///
 /// # Errors
 ///
@@ -308,7 +316,8 @@ mod tests {
     }
 
     /// When the held handle's sync returns `StorageFull`, `open` returns `Err(Error::Root(StorageFull))`.
-    /// A second `open` with the system's sync returns both stores.
+    /// With no peer, the log is gone after the refusal, and a second `open` with the system's sync returns both
+    /// stores.
     #[test]
     fn open_answers_root_where_the_held_handle_fails_its_sync() {
         let dir = closed_pair("held-sync");
@@ -321,6 +330,11 @@ mod tests {
         assert!(
             matches!(refused, Err(Error::Root(ErrorKind::StorageFull))),
             "{refused:?}"
+        );
+        let log = dir.join(RECORDS).join(format!("{FILE_NAME}-wal"));
+        assert!(
+            fs::symlink_metadata(&log).is_err_and(|error| error.kind() == ErrorKind::NotFound),
+            "with no peer, the refused open's close removed the log before the retry"
         );
         drop(open(&dir).expect("both stores open with the system's sync"));
         remove_pair(&dir);
