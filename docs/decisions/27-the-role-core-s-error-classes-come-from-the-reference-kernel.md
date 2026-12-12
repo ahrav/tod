@@ -24,4 +24,6 @@ enters `Moved` only where the caller read, after the call, that the record it ne
 claim reads that its task is no longer `Pending` or `Running`, a finish that its task is no longer `Running`.
 Every other value, `Contended`, `WrongTask`, `NotCorrelated`, `PayloadMissing`, `TooLarge`, `NotLeased`,
 `Unproven(_)`, `Trace(_)`, `NotBuilt` and any value a later kernel adds to the `#[non_exhaustive]` enum, takes
-the wildcard arm.
+the wildcard arm. `Contended` is the one of these that
+a correct kernel can return under the rig's nested steps, when every plan of one transaction meets another
+slot's commit; the class stays as the ticket lists it until the lead rules on request `27-contended-class`.

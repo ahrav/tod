@@ -15,8 +15,9 @@ module list gives the pump and the probe.
   its operation, the first of the task's at the row's destination in key order, is `Confirmed`. A row whose
   operation is `Unknown` with no write held is passed: it counts as passed for the next row and bars the
   finish.
-- **Choices** order by slot, source, task and row ordinal: a step lists its candidates in plan order and draws
-  one from the slot's stream. No choice reads a minted id or the order of a `scan`.
+- **Choices** order by slot, source, task and row ordinal: a step lists its candidates in plan order and
+  `SlotContext::pick` draws one from the slot's stream, and draws nothing where no candidate stands. No choice
+  reads a minted id or the order of a `scan`.
 - **The lease value.** A run step keeps its lease value until it parks, finishes, or a verb returns `LeaseLost`
   or `TaskCancelled`; `fenced` drops it on either. No step tests a token or an expiry itself: the kernel judges,
   so a stale holder calls whichever fenced verb its row needs next.
@@ -26,13 +27,17 @@ module list gives the pump and the probe.
   closed are all passed. The claim accepts every classified result, since the contract leaves a claim by the
   current holder open.
 - **Finishes.** No task is finished over open work: `finish` commits the finishing step only while every row is
-  closed and the task is `Running`, so a task is finished once. A slot whose stored task is already `Done` drops
-  its lease value.
+  closed and the task is `Running`, so a task is finished once. A slot whose stored task is already `Done` or
+  `Cancelled` drops its lease value.
+- **Marks of a step.** `step_verb(&step)` builds a `commit_step`'s start mark from the `Step` value itself (its
+  handled events, its waits' correlation ids, its intents' destinations), so the mark the call rule reads is
+  the step the kernel commits.
 - **Unchanged state.** An attempt that changed nothing is held in the slot's memory and not made again on
   unchanged state, and the slot reports nothing enabled. Without this rule the liveness phase never ends.
 - **A refused park.** A park that the kernel refuses because a nested settlement closed its wait is a classified
   outcome (see the error classes).
 - **The pump step.** `Pump` calls `intake` on a source that is unread (the pushes pass the stored length),
   unacknowledged (the acknowledged length is below the stored one) or failed (the cursor holds a failure). Its
-  batch size is drawn from its range in the slot's stream, and it rests while its hold holds. The `burst`
+  batch size is drawn from its range in the slot's stream, at least 1 so that every intake can consume a
+  delivery, and it rests while its hold holds. The `burst`
   profiles set both.

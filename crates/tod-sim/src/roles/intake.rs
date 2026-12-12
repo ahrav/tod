@@ -7,8 +7,8 @@ use crate::report::Failure;
 use crate::roles::{Did, Role, attempt, classify};
 use crate::slot::{Attempt, SlotContext};
 
-/// `intake` on a source that is unread, unacknowledged or failed, for a batch size drawn from `batch`. The step
-/// rests while `hold` holds.
+/// `intake` on a source that is unread, unacknowledged or failed, for a batch size drawn from `batch`, at least 1
+/// and at least the range's start. The step rests while `hold` holds.
 pub struct Pump {
     pub batch: RangeInclusive<usize>,
     pub hold: Box<dyn Fn(&SlotContext) -> bool + Send>,
@@ -22,7 +22,7 @@ impl Role for Pump {
         let snapshot = ctx.world().snapshot();
         let mut candidates = Vec::new();
         for (ordinal, plan) in ctx.world().fixture().sources.iter().enumerate() {
-            let key = Attempt::new("pump", ordinal, 0);
+            let key = Attempt("pump", ordinal, 0);
             let log = &snapshot.sources()[&plan.source];
             let cursor = snapshot.cursor(plan.source.clone());
             let failed = cursor.is_some_and(|cursor| cursor.last_failure.is_some());
@@ -31,16 +31,12 @@ impl Role for Pump {
                 candidates.push((key, plan.source.clone()));
             }
         }
-        let Some(count) = u64::try_from(candidates.len())
-            .ok()
-            .filter(|&count| count > 0)
-        else {
+        let Some((key, source)) = ctx.pick(candidates) else {
             return Ok(Did::Idle);
         };
-        let pick = usize::try_from(ctx.draw(count)).expect("a draw below the count fits");
-        let (key, source) = candidates.swap_remove(pick);
-        let (low, high) = (*self.batch.start(), *self.batch.end());
-        let span = u64::try_from(high - low).expect("a batch range fits in u64");
+        let low = (*self.batch.start()).max(1);
+        let span =
+            u64::try_from(self.batch.end().saturating_sub(low)).expect("a batch fits in u64");
         let extra = usize::try_from(ctx.draw(span + 1)).expect("a draw inside the range fits");
         let max = low + extra;
         attempt(ctx, key, |ctx| {
@@ -57,6 +53,10 @@ impl Role for Pump {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{IntakeFailure, Key, Position, SourceCursor};
 
     use super::Pump;
     use crate::ports::Verb;
@@ -95,10 +95,72 @@ mod tests {
             assert!(steps <= 3, "each step takes one delivery at least");
         }
         assert_eq!(intakes(), steps);
+        assert!(
+            steps >= 2,
+            "a batch of at most two takes three deliveries in two intakes"
+        );
         let snapshot = rig.shared.world.snapshot();
         let log = &snapshot.sources()[&source(0)];
         assert_eq!((log.pushed.len(), log.stored, log.acked), (3, 3, 3));
         assert_eq!(snapshot.events().count(), 3);
+        assert_eq!(pump.step(&mut slot), Ok(Did::Idle));
+    }
+
+    fn cursor(world: &crate::world::World, change: impl FnOnce(&mut SourceCursor)) {
+        let store = world.host().record_store();
+        let key = Key::SourceCursor(source(0));
+        let row = store.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(mut cursor) = row.record().clone() else {
+            panic!("a cursor under its key");
+        };
+        change(&mut cursor);
+        let put =
+            Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(row.version()));
+        store.commit(put).expect("the cursor changes");
+    }
+
+    fn always() -> Pump {
+        Pump {
+            batch: 0..=0,
+            hold: Box::new(|_| false),
+        }
+    }
+
+    #[test]
+    fn the_pump_takes_up_a_failed_or_an_unacknowledged_source() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let mut pump = always();
+        assert_eq!(
+            pump.step(&mut slot),
+            Ok(Did::Idle),
+            "a source with nothing to do"
+        );
+        let reason = PortError::new(PortErrorKind::Unavailable, "a failed read");
+        let at = rig.shared.world.store_time();
+        cursor(&rig.shared.world, |cursor| {
+            cursor.last_failure = Some(IntakeFailure::new(at, reason))
+        });
+        assert_eq!(pump.step(&mut slot), Ok(Did::Acted), "a failed source");
+        assert_eq!(
+            pump.step(&mut slot),
+            Ok(Did::Idle),
+            "a good read clears the failure"
+        );
+        rig.shared.world.push(0, arrival("k1"));
+        cursor(&rig.shared.world, |cursor| {
+            cursor.position = Position::new(1).expect("a position")
+        });
+        let log = |rig: &crate::world::testing::Rig| {
+            rig.shared.world.snapshot().sources()[&source(0)].clone()
+        };
+        assert_eq!((log(&rig).stored, log(&rig).acked), (1, 0));
+        assert_eq!(
+            pump.step(&mut slot),
+            Ok(Did::Acted),
+            "an unacknowledged source, with a batch of at least one"
+        );
+        assert_eq!((log(&rig).stored, log(&rig).acked), (1, 1));
         assert_eq!(pump.step(&mut slot), Ok(Did::Idle));
     }
 }

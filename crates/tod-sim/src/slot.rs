@@ -17,7 +17,7 @@ use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, World};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Fault,
     Liveness,
@@ -31,20 +31,9 @@ pub struct Stamp {
     phase: Phase,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Attempt {
-    pub action: &'static str,
-    pub ordinals: (usize, usize),
-}
-
-impl Attempt {
-    pub const fn new(action: &'static str, first: usize, second: usize) -> Self {
-        Self {
-            action,
-            ordinals: (first, second),
-        }
-    }
-}
+/// An attempt's key in the memory: an action name, which carries its role, and two plan ordinals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Attempt(pub &'static str, pub usize, pub usize);
 
 #[derive(Clone)]
 pub struct Shared {
@@ -91,10 +80,6 @@ impl SlotContext {
         self.lease = None;
     }
 
-    pub const fn slot(&self) -> SlotId {
-        self.slot
-    }
-
     pub const fn worker(&self) -> WorkerId {
         self.filled.worker
     }
@@ -121,7 +106,7 @@ impl SlotContext {
     ) -> Result<T, KernelError> {
         let probe = matches!(verb, Verb::IntakeHealth(_));
         assert!(!probe, "intake_health goes through SlotContext::probe");
-        let engine = Arc::clone(&self.shared.engine);
+        let engine = &self.shared.engine;
         engine.start(self.slot, &verb, lease);
         let result = run(&self.filled.kernel);
         engine.end(self.slot, &verb, None);
@@ -133,17 +118,25 @@ impl SlotContext {
     /// probe also returns.
     pub fn probe(&mut self, source: &SourceId) -> Result<(IntakeHealth, bool), KernelError> {
         let verb = Verb::IntakeHealth(source.clone());
-        let engine = Arc::clone(&self.shared.engine);
+        let engine = &self.shared.engine;
         engine.start(self.slot, &verb, None);
         let before = (self.applied(), self.shared.world.store_time());
         let result = self.filled.kernel.intake_health(source);
         let judged = before == (self.applied(), self.shared.world.store_time());
-        let probe = result.as_ref().ok().map(|answer| Probe {
-            answer: answer.clone(),
-            judged,
-        });
+        let answer = result.as_ref().ok().cloned();
+        let probe = answer.map(|answer| Probe { answer, judged });
         engine.end(self.slot, &verb, probe.as_ref());
         result.map(|answer| (answer, judged))
+    }
+
+    /// Takes one of `candidates` by a draw from the slot's stream, and draws nothing where none stands.
+    pub fn pick<T>(&self, mut candidates: Vec<T>) -> Option<T> {
+        let count = u64::try_from(candidates.len()).ok()?;
+        if count == 0 {
+            return None;
+        }
+        let at = usize::try_from(self.draw(count)).expect("a draw below the count fits");
+        Some(candidates.swap_remove(at))
     }
 
     /// Draws below `bound` from the slot's workload stream.
@@ -321,6 +314,10 @@ mod tests {
 
     fn send<T: Send>() {}
 
+    fn task_id() -> tod_core::records::TaskId {
+        tod_core::records::TaskId::mint(START, 2).expect("a time inside the id range")
+    }
+
     #[test]
     fn every_type_the_engine_owns_is_send() {
         send::<World>();
@@ -435,7 +432,16 @@ mod tests {
         })
         .expect("an intake");
         let first = (slot.worker(), slot.draw(u64::MAX));
+        let key = super::Attempt("test", 0, 0);
+        slot.remember(key, slot.stamp());
+        let lease =
+            tod_core::verbs::Lease::new(task_id(), tod_core::records::FencingToken::INITIAL, START);
+        slot.keep_lease(lease);
         slot.refill(0);
+        assert!(
+            slot.lease().is_none() && !slot.tried(key),
+            "a fresh worker has no lease and no memory"
+        );
         assert_ne!(slot.worker(), first.0);
         let event = rig
             .shared
@@ -460,11 +466,11 @@ mod tests {
 
     mod rules {
         use tod_core::ports::record_store::{Record, Versioned};
-        use tod_core::predicates::{Snapshot, Tally};
+        use tod_core::predicates::{Concern, Snapshot, Tally};
         use tod_core::records::{
             CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-            EventId, EventKind, EventStatus, FencingToken, Operation, OperationId, ScopeId, Serves,
-            SourceId, TaskId, Trigger, Wait, WaitState,
+            EventId, EventKind, EventStatus, FencingToken, Key, Operation, OperationId, ScopeId,
+            Serves, SourceId, TaskId, Trigger, Wait, WaitState,
         };
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
@@ -549,9 +555,9 @@ mod tests {
                 .collect()
         }
 
-        fn step_mark(handled: EventId) -> Mark {
+        fn step_mark(handled: &[EventId]) -> Mark {
             let verb = Verb::CommitStep {
-                handled: vec![handled],
+                handled: handled.to_vec(),
                 waits: vec![correlation()],
                 destinations: vec![to(0)],
             };
@@ -563,14 +569,24 @@ mod tests {
             }
         }
 
+        fn concerns(tally: &Tally) -> Vec<(&'static str, Concern)> {
+            let found = tally.violations.iter();
+            found
+                .map(|violation| (violation.clause, violation.concern.clone()))
+                .collect()
+        }
+
         #[test]
         fn commit_step_rejects_each_edit_by_exactly_its_clause() {
-            let mut handled = event(4, "k1");
-            handled.status = EventStatus::Handled;
-            let mark = step_mark(handled.id);
+            let mut first = event(4, "k1");
+            first.status = EventStatus::Handled;
+            let mut second = event(6, "k2");
+            second.status = EventStatus::Handled;
+            let mark = step_mark(&[first.id, second.id]);
             let whole = || {
                 vec![
-                    Record::Event(handled.clone()),
+                    Record::Event(first.clone()),
+                    Record::Event(second.clone()),
                     Record::Wait(wait(WaitState::Open)),
                     Record::Operation(operation()),
                 ]
@@ -579,14 +595,47 @@ mod tests {
             assert!(passing.is_clean());
             assert_eq!(passing.premise_count("commit_step"), 1);
             let mut pending = whole();
-            pending[0] = Record::Event(event(4, "k1"));
-            assert_eq!(clauses(&commit_step(&mark, &snapshot(pending))), ["I1.f"]);
+            pending[1] = Record::Event(event(6, "k2"));
+            let failing = commit_step(&mark, &snapshot(pending));
+            assert_eq!(
+                concerns(&failing),
+                [("I1.f", Concern::Key(Key::Event(second.id)))]
+            );
             let mut no_wait = whole();
-            no_wait.remove(1);
-            assert_eq!(clauses(&commit_step(&mark, &snapshot(no_wait))), ["I6.g"]);
+            no_wait.remove(2);
+            let failing = commit_step(&mark, &snapshot(no_wait));
+            assert_eq!(
+                concerns(&failing),
+                [("I6.g", Concern::Key(Key::Wait(correlation())))]
+            );
+            let intent = ("I6.g", Concern::Key(Key::Task(task())));
             let mut no_intent = whole();
-            no_intent.remove(2);
-            assert_eq!(clauses(&commit_step(&mark, &snapshot(no_intent))), ["I6.g"]);
+            no_intent.remove(3);
+            assert_eq!(
+                concerns(&commit_step(&mark, &snapshot(no_intent))),
+                std::slice::from_ref(&intent)
+            );
+            let mut elsewhere = operation();
+            elsewhere.destination = to(1);
+            let mut moved = whole();
+            moved[3] = Record::Operation(elsewhere);
+            assert_eq!(
+                concerns(&commit_step(&mark, &snapshot(moved))),
+                std::slice::from_ref(&intent)
+            );
+            let mut another = operation();
+            another.task = TaskId::mint(START, 7).expect("a time inside the id range");
+            let mut theirs = whole();
+            theirs[3] = Record::Operation(another);
+            assert_eq!(concerns(&commit_step(&mark, &snapshot(theirs))), [intent]);
+            let unleased = Mark {
+                lease: None,
+                ..mark.clone()
+            };
+            assert_eq!(
+                commit_step(&unleased, &snapshot(Vec::new())).premise_count("commit_step"),
+                0
+            );
             let other = Mark {
                 verb: Verb::Claim(task()),
                 ..mark
@@ -604,21 +653,38 @@ mod tests {
             let start = snapshot(vec![Record::Event(completion.clone())]);
             let mut handled = completion.clone();
             handled.status = EventStatus::Handled;
-            let completed = vec![
-                Record::Event(handled),
-                Record::Wait(wait(WaitState::Completed)),
-            ];
-            let passing = registration(correlation(), &start, &snapshot(completed));
+            let after = |state| {
+                snapshot(vec![
+                    Record::Event(handled.clone()),
+                    Record::Wait(wait(state)),
+                ])
+            };
+            let passing = registration(correlation(), &start, &after(WaitState::Completed));
             assert!(passing.is_clean());
             assert_eq!(passing.premise_count("registration"), 1);
-            let open = vec![
-                Record::Event(completion),
+            let failing = registration(correlation(), &start, &after(WaitState::Open));
+            assert_eq!(clauses(&failing), ["I3.b"]);
+            assert_eq!(failing.premise_count("registration"), 1);
+            let open = after(WaitState::Open);
+            let unjudged = |start: Vec<Record>| {
+                let tally = registration(correlation(), &snapshot(start), &open);
+                assert!(tally.is_clean());
+                assert_eq!(tally.premise_count("registration"), 0);
+            };
+            let registered = vec![
+                Record::Event(completion.clone()),
                 Record::Wait(wait(WaitState::Open)),
             ];
-            let failing = registration(correlation(), &start, &snapshot(open.clone()));
-            assert_eq!(clauses(&failing), ["I3.b"]);
-            let unjudged = registration(correlation(), &snapshot(Vec::new()), &snapshot(open));
-            assert_eq!(unjudged.premise_count("registration"), 0);
+            unjudged(registered);
+            let mut other = completion.clone();
+            other.correlation_id = Some(CorrelationId::mint(START, 8).expect("an id"));
+            unjudged(vec![Record::Event(other)]);
+            let mut bound = completion.clone();
+            bound.task = Some(TaskId::mint(START, 7).expect("an id"));
+            unjudged(vec![Record::Event(bound)]);
+            let mut settled = completion;
+            settled.status = EventStatus::Handled;
+            unjudged(vec![Record::Event(settled)]);
         }
     }
 }

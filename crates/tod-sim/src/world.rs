@@ -57,6 +57,10 @@ fn checked<T>(minted: Option<T>) -> T {
     minted.expect("the store clock lies inside the time range of an id")
 }
 
+fn length(position: Position) -> usize {
+    usize::try_from(position.get()).expect("a push ordinal fits in usize")
+}
+
 fn stored<T>(read: Result<T, tod_core::port_error::PortError>) -> T {
     read.expect("the in-memory store answers every read")
 }
@@ -74,11 +78,8 @@ impl World {
         let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| scope()).collect();
         let compartments = scopes.iter().copied().chain([root]).map(CompartmentId::of);
         let authority = compartments.fold(Authority::empty(), Authority::with_read);
-        let authority = fixture
-            .destinations
-            .iter()
-            .cloned()
-            .fold(authority, Authority::with_publish);
+        let publish = fixture.destinations.iter().cloned();
+        let authority = publish.fold(authority, Authority::with_publish);
         let budget = Budget::capped_at(Cost::from_billionths(0));
         let grant =
             |id: ScopeId| Scope::new(id, authority.clone(), budget, CompartmentId::of(id), start);
@@ -87,10 +88,8 @@ impl World {
             let compartment = CompartmentId::of(id);
             let bound = plan.stale_after_ms;
             let cursor = SourceCursor::new(plan.source.clone(), bound, id, compartment, start);
-            let delegated = Scope {
-                parent: Some(root),
-                ..grant(id)
-            };
+            let mut delegated = grant(id);
+            delegated.parent = Some(root);
             records.extend([Record::Scope(delegated), Record::SourceCursor(cursor)]);
         }
         let finding = SubjectKind::new("finding").expect("a valid label");
@@ -193,8 +192,9 @@ impl World {
         tod_core::ports::clock::Clock::now(seat.adapters.clock())
     }
 
-    /// Each source's pushed keys come from the world's own log of its pushes; the intake resolves the stored
-    /// and the acknowledged position to the count of pushes each covers.
+    /// Each source's pushed keys come from the world's own log of its pushes. A position of the in-memory intake
+    /// is the ordinal of its push, so the stored and the acknowledged length are the ordinals of the cursor's
+    /// position and of the intake's `acked`, also past the last push.
     pub fn snapshot(&self) -> Snapshot {
         let store = self.host.record_store();
         let at = self.store_time();
@@ -202,7 +202,7 @@ impl World {
             .into_iter()
             .flat_map(|kind| stored(store.scan(kind)));
         let (intake, to) = (self.host.intake(), self.host.destination());
-        let pushes = hold(&self.pushes, "the world's pushes").clone();
+        let pushes = hold(&self.pushes, "the world's pushes");
         let sources = self.fixture.sources.iter().map(|plan| {
             let source = &plan.source;
             let cursor = stored(store.get(&Key::SourceCursor(source.clone())));
@@ -210,8 +210,8 @@ impl World {
                 Some(Record::SourceCursor(cursor)) => cursor.position,
                 _ => Position::START,
             };
-            let stored = intake.delivered_through(source, position).len();
-            let acked = intake.delivered_through(source, intake.acked(source)).len();
+            let stored = length(position);
+            let acked = length(intake.acked(source));
             let pushed = pushes.get(source).cloned().unwrap_or_default();
             SourceLog::new(source.clone(), pushed, stored, acked)
         });
@@ -435,5 +435,21 @@ mod tests {
         world.move_store(at(1));
         assert_eq!(world.store_time(), at(10_000));
         drop((ahead, behind));
+    }
+
+    #[test]
+    fn a_position_past_the_last_push_keeps_its_ordinal_and_each_subject_is_stored() {
+        let world = World::new(5, START, fixture());
+        world.push(0, arrival("k1"));
+        let past = Position::new(4).expect("a position");
+        world.host().intake().ack(&source(0), past).expect("an ack");
+        let snapshot = world.snapshot();
+        let log = &snapshot.sources()[&source(0)];
+        assert_eq!((log.pushed.len(), log.stored, log.acked), (1, 0, 4));
+        for ordinal in 0..2 {
+            let key = Key::Subject(world.subject(ordinal));
+            assert!(snapshot.records().contains_key(&key));
+        }
+        assert_ne!(world.subject(0), world.subject(1));
     }
 }

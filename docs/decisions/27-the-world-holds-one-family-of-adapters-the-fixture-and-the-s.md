@@ -1,7 +1,7 @@
 # The world holds one family of adapters, the fixture and the snapshot builder
 Area: Simulation rig
 
-This entry and the next four stand under "World, slots and roles" (`25-world-slots-and-roles.md`), the
+The five entries of ticket 27 stand under "World, slots and roles" (`25-world-slots-and-roles.md`), the
 heading of the world and slot unit.
 
 - **One family of adapters.** `World::new(seed, start, fixture)` builds the host handle as the first `worker()`
@@ -28,9 +28,12 @@ heading of the world and slot unit.
   every move.
 - **The snapshot.** `World::snapshot` scans every record kind through the host handle and reads, for each
   source of the fixture, the pushed delivery keys from the world's own log of `World::push`, and for each
-  destination its `writes` and `sends`. The intake's controls only resolve positions to lengths: the stored
-  length is the count of `delivered_through` the cursor's stored position, the acknowledged length the count of
-  `delivered_through` the position `acked` returns.
+  destination its `writes` and `sends`. The intake's control `acked` and the cursor only give positions, which
+  the snapshot resolves to lengths: a position of the in-memory intake is the ordinal of its push, so the stored
+  length is the ordinal of the cursor's position and the acknowledged length the ordinal of `acked`. A position
+  past the last push keeps its ordinal, as the core's `SourceLog` states, so I1.a and I1.b see a cursor or an
+  acknowledgement that runs past the pushes; a count of `delivered_through` would cap both at the pushes and hide
+  that.
 - **Shared by reference.** Every method of the world takes `&self`, and the world guards its log of pushes and
   its slots' clocks with locks that `ports::hold` takes and releases inside one method, so the engine and each
   role step on the stack share one `Arc<World>`.
