@@ -4,14 +4,17 @@
 //! of the launcher, and `b`, whose `verification` is a directory link into `a`. The stand-in records the
 //! physical directory it starts in and its arguments, prints the line it is given and ends with the status it
 //! is given. The cases hold the launcher's answers that the decision panel's rounds on its text named.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const STAND_IN: &str = "#!/bin/sh\npwd -P > \"$STAND_DIR/cwd\"\nprintf '%s\\n' \"$*\" > \"$STAND_DIR/args\"\n\
-[ -z \"$STAND_LINE\" ] || printf '%s\\n' \"$STAND_LINE\"\nexit \"$STAND_STATUS\"\n";
+const STAND_IN: &str = "#!/bin/sh\npwd -P > \"$STAND_DIR/cwd\"\nprintf '%s\\n' \"$#\" \"$@\" > \"$STAND_DIR/args\"\n\
+[ -z \"$STAND_LINE\" ] || printf '%s\\n' \"$STAND_LINE\"\nprintf '%s' \"$STAND_ERR\" >&2\n\
+exit \"$STAND_STATUS\"\n";
 
 const PASS: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
 kani 0.68.0 cbmc 6.11.0: pass";
@@ -27,9 +30,15 @@ struct Layout {
 
 impl Layout {
     fn new(name: &str) -> Layout {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("launcher-{name}-{}", std::process::id()));
+            .join(format!("launcher-{name}-{}-{nanos}", std::process::id()));
         fs::create_dir(&dir).expect("a new directory for the layout");
+        let layout = Layout { dir };
+        let dir = &layout.dir;
         let judges = dir.join("a/verification/judges");
         fs::create_dir_all(&judges).unwrap();
         let launcher =
@@ -41,7 +50,7 @@ impl Layout {
         let stand_in = dir.join("stand/cargo");
         fs::write(&stand_in, STAND_IN).unwrap();
         fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
-        Layout { dir }
+        layout
     }
 
     /// `sh <shell_flags> <script> <args>` in `cwd` with the stand-in ahead on `PATH`.
@@ -71,7 +80,8 @@ impl Layout {
             .env_remove("CDPATH")
             .env("STAND_DIR", self.dir.join("stand"))
             .env("STAND_LINE", line)
-            .env("STAND_STATUS", status.to_string());
+            .env("STAND_STATUS", status.to_string())
+            .env("STAND_ERR", "");
         command
     }
 
@@ -116,7 +126,7 @@ fn a_call_through_a_directory_link_starts_the_runner_in_the_launchers_own_checko
     assert_eq!(run.status.code(), Some(0));
     assert_eq!(layout.stand_in_cwd(), Some(a.clone()));
     let args = fs::read_to_string(layout.dir.join("stand/args")).unwrap();
-    assert_eq!(args, "xtask formal --row i3-wait-settles-once\n");
+    assert_eq!(args, "4\nxtask\nformal\n--row\ni3-wait-settles-once\n");
     assert_eq!(String::from_utf8(run.stdout).unwrap(), format!("{PASS}\n"));
 
     let judges = layout.dir.join("b/verification/judges");
@@ -202,6 +212,7 @@ fn the_launcher_refuses_a_bad_call_without_starting_the_runner() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_launcher_answers_2_where_its_line_cannot_reach_standard_output() {
     let layout = Layout::new("full");
@@ -251,4 +262,53 @@ fn the_launcher_answers_1_or_0_only_for_the_one_line_of_the_requested_rows_lane(
         layout.stand_in_cwd().is_some(),
         "the runner started for model-code-link"
     );
+}
+
+#[test]
+fn the_launcher_keeps_the_runners_standard_error_apart_from_its_line() {
+    let layout = Layout::new("replay");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let replay = "Failed Checks: \"i3: settled wait refuses every move\"\nVERIFICATION:- FAILED\n";
+    for shell in [&[][..], &["-e"][..]] {
+        for (line, status, expected) in [(FAIL, 1, 1), (PASS, 0, 0)] {
+            let mut command = layout.command(
+                shell,
+                &layout.dir,
+                script.to_str().unwrap(),
+                &["i3-wait-settles-once"],
+                line,
+                status,
+            );
+            let run = command
+                .env("STAND_ERR", replay)
+                .output()
+                .expect("sh starts");
+            assert_eq!(run.status.code(), Some(expected), "sh {shell:?}, {line:?}");
+            assert_eq!(String::from_utf8(run.stdout).unwrap(), format!("{line}\n"));
+            assert_eq!(String::from_utf8(run.stderr).unwrap(), replay);
+        }
+    }
+}
+
+#[test]
+fn the_launcher_answers_2_for_a_second_line_and_names_kani_i6_for_its_row() {
+    let layout = Layout::new("lines");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    let run = |row: &str, line: &str, status: i32| {
+        layout
+            .run(&[], &layout.dir, script, &[row], line, status)
+            .status
+            .code()
+    };
+    assert_eq!(run("i3-wait-settles-once", FAIL, 1), Some(1));
+    let second = format!("{FAIL}\nformal: kani-i3 kani x [y] z: FAIL other");
+    assert_eq!(run("i3-wait-settles-once", &second, 1), Some(2));
+    let i6_fail = FAIL.replace("kani-i3", "kani-i6");
+    assert_eq!(run("i6-fencing", &i6_fail, 1), Some(1));
+    assert_eq!(
+        run("i6-fencing", &PASS.replace("kani-i3", "kani-i6"), 0),
+        Some(0)
+    );
+    assert_eq!(run("i6-fencing", FAIL, 1), Some(2));
 }

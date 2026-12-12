@@ -7,8 +7,9 @@ on the first ticket's launcher found three defects that only a running runner re
 `..` logically, so a call through a directory link from a second checkout started the runner in that checkout.
 C3: under `sh -e` or `SHELLOPTS=errexit` a nonzero status of cargo ended the launcher before its `case`, so a
 status such as 101 passed through. C1: a status 1 of cargo or of the toolchain proxy, with no line of the
-runner, read as a failed row. A local review added that a row id that begins with a dash reached the runner's
-parser as an option.
+runner, read as a failed row. A local review asked that the launcher refuse a row id that begins with a dash
+as an input rule, as the plan's entry has it; the earlier launcher passed such an id to the runner, which
+read it as a row id behind `--row` and refused it as a row no lane judges, with status 2.
 
 By the decision panel's ruling `ask:c9-launcher-bytes` of 2026-12-12 (its fifth round, two seats of three),
 which the campaign's lead carried, the launcher takes a text of 19 lines. It refuses a row id that begins with
@@ -34,7 +35,10 @@ lane's FAIL line gives 2 and the shared `kani-i2` line serves both i2 rows; a li
 gives 2 at status 0 and 1 at status 1; a pass line followed by a blank line gives 2; and `model-code-link` with
 the line `formal:  x [y] z: pass` gives 2 with the runner started. The same test fails on the earlier text.
 
-Four limits stand. The judge's host runs the launcher in a checkout whose own alias names the runner, with no
+Six limits stand. A link to the launcher file itself, with real directories around it, judges the checkout
+that holds the link, since `dirname` reads the link's path; a link to a directory above it resolves, as the
+retained test holds. Two runs that share a target directory share the prover's files, so a caller starts one
+row's launcher at a time for a target directory, as the runner's decision file says. The judge's host runs the launcher in a checkout whose own alias names the runner, with no
 foreign `cargo-xtask` ahead of it on `PATH` (C4). A caller that ends a lane signals the process group, since
 the launcher runs the runner as a child (C5). A caller keeps the launcher's standard output open until it ends,
 since under `sh -e` a closed pipe ends the shell by the signal. The print's failure is seen where the shell's

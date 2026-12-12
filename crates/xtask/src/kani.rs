@@ -45,7 +45,8 @@ pub fn table(root: &Path) -> Option<String> {
 /// (`\u`, `\U` or `\x`) in a quoted key can spell `kani` without the text.
 pub fn table_cause(root: &str, core: &str) -> Option<String> {
     let cause = |path: &str, index: usize| Some(format!("kani table: {path} line {}", index + 1));
-    let escape = |line: &str| line.contains('\\');
+    let escape =
+        |line: &str| line.contains('\\') || line.contains("\"\"\"") || line.contains("'''");
     let (mut package_next, mut in_table, mut scoped) = (false, false, false);
     for (i, line) in root.lines().enumerate() {
         if std::mem::take(&mut package_next) {
@@ -294,6 +295,21 @@ mod tests {
         assert_eq!(verdict(7, Some(0), &trailing, ""), incomplete);
         let failed_count = format!(" ** 0 of 12 failed\n{PASS}");
         assert_eq!(verdict(7, Some(0), &failed_count, ""), Verdict::Pass);
+        let success = "VERIFICATION:- SUCCESSFUL\n";
+        assert_eq!(
+            verdict(7, Some(0), &PASS.replace(success, ""), success),
+            incomplete
+        );
+        let summary = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
+        assert_eq!(
+            verdict(7, Some(0), &PASS.replace(summary, ""), summary),
+            incomplete
+        );
+        let suffixed = PASS.replace("satisfied\n", "satisfied (7 reached)\n");
+        assert_eq!(
+            verdict(7, Some(0), &suffixed, ""),
+            fail("covers 7 of 7, pinned 7")
+        );
         let cover = " ** 7 of 7 cover properties satisfied\n";
         let cover_on_err = PASS.replace(cover, "");
         assert_eq!(
@@ -420,6 +436,16 @@ mod tests {
     const CORE: &str = include_str!("../../tod-core/Cargo.toml");
 
     #[test]
+    fn every_assertion_message_of_the_harness_file_stands_on_one_line() {
+        let proofs = include_str!("../../tod-core/src/proofs.rs");
+        assert!(!proofs.contains("\\n") && !proofs.contains("r#\""));
+        for (n, line) in proofs.lines().enumerate() {
+            let quotes = line.matches('"').count() - line.matches("\\\"").count();
+            assert_eq!(quotes % 2, 0, "line {}: {line}", n + 1);
+        }
+    }
+
+    #[test]
     fn the_two_manifests_keep_the_text_rule() {
         assert_eq!(table_cause(ROOT, CORE), None);
     }
@@ -542,6 +568,21 @@ mod tests {
                 "{table:?}"
             );
         }
+        let triple =
+            "\nnote = \"\"\"\n[workspace.metadata.kani.flags]\npackage = [\"tod-core\"]\n\"\"\"\n";
+        let quoted = format!("{unscoped}{triple}");
+        let quote_line = unscoped.lines().count() + 2;
+        assert_eq!(table_cause(&quoted, CORE), cause("Cargo.toml", quote_line));
+        let literal = format!("{unscoped}{}", triple.replace("\"\"\"", "'''"));
+        assert_eq!(table_cause(&literal, CORE), cause("Cargo.toml", quote_line));
+        let in_string = format!(
+            "{CORE}\n[package.metadata.other]\nnote = '''\n[lints.rust]\n'''\nunexpected_cfgs = \"kani\"\n"
+        );
+        let string_line = CORE.lines().count() + 3;
+        assert_eq!(
+            table_cause(ROOT, &in_string),
+            cause("crates/tod-core/Cargo.toml", string_line)
+        );
         let dependency_line = CORE.lines().position(|l| l == "[dependencies]").unwrap() + 2;
         let dependency = CORE.replace("[dependencies]\n", "[dependencies]\nkani = \"0.68\"\n");
         assert_eq!(

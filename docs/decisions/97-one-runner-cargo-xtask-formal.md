@@ -18,12 +18,16 @@ holds its own and a later ticket changes no line of these three. A lane's comman
 directory, fixed at build time, so a run started in a crate's directory reads the root's scoping table.
 Cargo reuses one build of the script crate across checkouts that share a target directory: a measured run
 from a second checkout `b` with the target directory of `a` ran `a`'s binary, whose build-time directory names
-`a`. The runner therefore refuses, with `formal: built in <dir>, run in "<dir>"` on standard error and status
-2 before any probe, a run whose `CARGO_MANIFEST_DIR`, which `cargo run` sets to the invoking checkout's
-script crate, differs from the build's; a rebuild in the second checkout (`touch` of a source of the crate)
-cures it. The command runs with `PWD` set to the root, because the worker's `cargo-kani` wrapper starts its
-container in `PWD`, with `CLICOLOR_FORCE` set to `0`, so a caller's forced colour cannot put escape bytes into
-the lines the reader compares, and without the variables that `cargo run` sets for the script crate's binary
+`a`. The runner therefore refuses, with `formal: built in "<dir>", run in "<dir>"` (both in Rust's debug
+escape) on standard error and status 2 before it reads its command line or starts any probe, a run whose
+`CARGO_MANIFEST_DIR`, which `cargo run` sets to the invoking checkout's script crate, differs from the
+build's as text; a rebuild of the script crate in the second checkout cures that refusal. A shared target
+directory also shares the prover's build of the core and its model files, which the refusal does not
+cover: a checkout whose verdict is to be trusted runs with a target directory of its own, for the runner
+and for the bare command alike. A run of the binary itself, without `cargo run`, sets no `CARGO_MANIFEST_DIR`
+and judges the checkout that built it, as the build-time root says. The command runs with `PWD` set to the
+root, because the worker's `cargo-kani` wrapper starts its container in `PWD`, without `CLICOLOR_FORCE`, so a
+caller's forced colour cannot put escape bytes into the lines the reader compares, and without the variables that `cargo run` sets for the script crate's binary
 (`CARGO`, `CARGO_MANIFEST_*`, `CARGO_PKG_*`, measured on this toolchain) and that the toolchain proxy sets for
 the `cargo xtask` call (`RUSTUP_TOOLCHAIN*`, `RUST_RECURSION_COUNT`), so the root's own toolchain file chooses
 the toolchain, as for the bare command in a shell. The rest of the caller's environment stays, among it
@@ -54,10 +58,10 @@ file's end, since TOML keeps a key behind a blank line in the same table; a root
 gives the line after its last; in the core's manifest such a line is the key `unexpected_cfgs` (spaces or
 tabs around it) of the table `[lints.rust]`; a line of either manifest that holds a backslash
 breaks the rule, since an escape in a quoted key (`\u`, `\U` or TOML 1.1's `\x`) spells `kani` without the
-text; (2) a pinned tool has no pin line, `UNRUN no pin for <tool>`; (3) the
+text, and so does a line that holds `"""` or `'''`, since a multi-line string can hold a header's text; (2) a pinned tool has no pin line, `UNRUN no pin for <tool>`; (3) the
 probe cannot start, ends nonzero or prints no version line of the tool, `UNRUN <tool> absent`; (4) the version
-line holds no whole token of the pinned version (the characters on both sides of it, where there are any,
-are no digit, no letter, no dot, no `-` and no `+`), `UNRUN <tool> <the line>, pinned <version>`. After it, a pure
+line's version field, the first word behind the line's start and an optional `version `, is not the
+pinned version, `UNRUN <tool> <the line>, pinned <version>`. After it, a pure
 function of the pinned count, the exit status and the two streams: (5) a line that starts `CBMC appears to
 have run out of memory`, `UNRUN` and that line up to its first full stop; (6) the command did not start, there
 is not exactly one summary line `Complete - V successfully verified harnesses, F failures, T total.` with V, F
@@ -86,12 +90,20 @@ for a failure with no failed check listed, which the pinned Kani prints where th
 result (`CBMC failed with status <n>`). The review of the pull request added five more, each toward `UNRUN`
 and each with the lead's request `97-review-stricter-rules`: rule 1 requires the scoping table and grants
 the core's exception to the key `unexpected_cfgs` of `[lints.rust]` alone; rule 4 counts `-` and `+` beside
-the pin, so `0.68.0-rc.1`, `0.68.0-dirty` and `6.11.0+local` are off their pins; rule 6 reads the summary's
+the pin, so `0.68.0-rc.1`, `0.68.0-dirty` and `6.11.0+local` are off their pins, and round 2 of the review
+narrowed it to the version field, so `CBMC 6.12.0 (expected 6.11.0)` is off its pin too (request
+`97-review-round-2`), and round 2 added the refusal of a multi-line string delimiter in rule 1; rule 6 reads the summary's
 counts only in their canonical decimal form; and the refusal of a binary another checkout built. Rule 1 reads
 a table header after leading spaces or tabs as a table header in both manifests, as TOML does, so an indented
 header ends the core's `[lints.rust]` too (the second round of the panel's ruling
-`ask:c9-runner-stricter-rules`, which held the five clauses with every seat). A row id that holds a line break is printed with
-its control characters escaped, so the refusal stays one line.
+`ask:c9-runner-stricter-rules`, which held the five clauses with every seat). A row id that no lane lists is printed in Rust's
+debug escape (control characters as `\n`, `\r` or `\u{..}`, and `"`, `\` and `'` with a backslash), so the
+refusal stays one line.
+
+Rules 9 and 10 read check blocks line by line, so a check message that spans lines could end a block early.
+Every assertion and cover message of the harness file stands on one line, and a unit test of the crate reads
+the harness file and fails a string that spans lines or holds a `\n` escape; messages of the code the
+harnesses call stand outside that test.
 
 A `FAIL` says that the run completed and its result differs from a pass. It decides the row's property only
 where it is rule 7's and its detail holds the row's assertion message, from the `Failed Checks:` line, as
@@ -106,8 +118,10 @@ with no id, no `formal`) prints `usage: cargo xtask formal [--row <ledger row id
 PR1b's records ticket admits `--record` and adds each lane's file set with the digest record.
 
 **No time limit.** The runner sets none: a hung tool holds its caller, and a caller that ends a lane signals
-its process group. **One run at a root at a time.** Two runs at one root share the prover's build and model
-files under `target/`, so two calls of the launcher for the two `i2` rows at once can read each other's
-files; a caller starts one run at a root at a time, and the runner takes no lock. The results keep the labels, bounds, assumptions and limits of "Results of the four Kani
+its process group. **One run at a target directory at a time.** Two runs that resolve to one target
+directory share the prover's build and model files under it: two calls of the launcher for the two `i2` rows
+at one root, or two checkouts under one `CARGO_TARGET_DIR` or `build.target-dir`, and a bare `cargo kani` in
+either. A caller starts one run at a target directory at a time, and keeps the prover's outputs of one
+checkout apart from another's; the runner takes no lock. The results keep the labels, bounds, assumptions and limits of "Results of the four Kani
 rows": every lane's pass is `exhaustive-within-bounds` within its row's bounds and under its row's assumptions,
 and none is a proof of the property in general.

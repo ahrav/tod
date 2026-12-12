@@ -1,17 +1,21 @@
 //! The tests invoke the built `xtask` binary and intercept its `cargo` calls through `PATH`.
 //!
 //! The stand-in answers `cargo kani --version` and `cargo kani --harness <name>` with the output and status a
-//! case gives, and appends one line per call to a log: its arguments, its physical directory, and the values
-//! of `PWD`, `CLICOLOR_FORCE`, `CARGO_PKG_NAME`, `CARGO_MANIFEST_DIR`, `RUSTUP_TOOLCHAIN` and `CARGO_HOME`.
+//! case gives, and appends one line per call to a log: its argument count and arguments, its physical
+//! directory, and the values of `PWD`, `CLICOLOR_FORCE`, `CARGO_PKG_NAME`, `CARGO_MANIFEST_DIR`,
+//! `RUSTUP_TOOLCHAIN`, `CARGO`, `RUST_RECURSION_COUNT` and `CARGO_HOME`.
+#![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const STAND_IN: &str = "#!/bin/sh\n\
-printf '%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$*\" \"$(pwd -P)\" \"$PWD\" \"${CLICOLOR_FORCE-unset}\" \
-\"${CARGO_PKG_NAME-unset}\" \"${CARGO_MANIFEST_DIR-unset}\" \"${RUSTUP_TOOLCHAIN-unset}\" \
+printf '%s:%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$#\" \"$*\" \"$(pwd -P)\" \"$PWD\" \
+\"${CLICOLOR_FORCE-unset}\" \"${CARGO_PKG_NAME-unset}\" \"${CARGO_MANIFEST_DIR-unset}\" \
+\"${RUSTUP_TOOLCHAIN-unset}\" \"${CARGO-unset}\" \"${RUST_RECURSION_COUNT-unset}\" \
 \"${CARGO_HOME-unset}\" >> \"$STAND_DIR/calls\"\n\
 case \"$2\" in --version) printf '%s' \"$STAND_PROBE\"; exit \"$STAND_PROBE_STATUS\" ;; esac\n\
 printf '%s' \"$STAND_OUT\"; printf '%s' \"$STAND_ERR\" >&2; exit \"$STAND_STATUS\"\n";
@@ -23,6 +27,8 @@ const FAILED: &str = "Failed Checks: \"i3: settled wait refuses every move\"\nVE
 Complete - 0 successfully verified harnesses, 1 failures, 1 total.\n";
 const PREFIX: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 \
 covers] kani 0.68.0 cbmc 6.11.0: ";
+const PROBE_CALL: &str = "2:kani --version";
+const HARNESS_CALL: &str = "3:kani --harness kani_i3_wait_settles_once";
 
 fn root() -> PathBuf {
     fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
@@ -34,28 +40,36 @@ struct Stand {
 
 impl Stand {
     fn new(name: &str) -> Stand {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("runner-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("cargo"), STAND_IN).unwrap();
-        fs::set_permissions(dir.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
-        Stand { dir }
+            .join(format!("runner-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir(&dir).expect("a new directory for the stand-in");
+        let stand = Stand { dir };
+        fs::write(stand.dir.join("cargo"), STAND_IN).unwrap();
+        fs::set_permissions(stand.dir.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(root(), stand.dir.join("root-link")).unwrap();
+        stand
     }
 
+    /// The caller's `PWD` names the root through a link while its directory is the script crate's, so a
+    /// child that inherits `PWD` logs the link.
     fn command(&self, probe: (&str, i32), run: (&str, &str, i32)) -> Command {
         let path = format!("{}:{}", self.dir.display(), std::env::var("PATH").unwrap());
-        let crate_dir = root().join("crates/xtask");
         let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
         command
             .args(["formal", "--row", "i3-wait-settles-once"])
-            .current_dir(&crate_dir)
-            .env("PWD", &crate_dir)
+            .current_dir(root().join("crates/xtask"))
+            .env("PWD", self.dir.join("root-link"))
             .env("PATH", path)
             .env("CLICOLOR_FORCE", "1")
             .env("CARGO_PKG_NAME", "xtask")
             .env("CARGO_MANIFEST_DIR", env!("CARGO_MANIFEST_DIR"))
             .env("RUSTUP_TOOLCHAIN", "stand-in")
+            .env("CARGO", "/stand-in/cargo")
+            .env("RUST_RECURSION_COUNT", "1")
             .env("CARGO_HOME", "kept-home")
             .env("STAND_DIR", &self.dir)
             .env("STAND_PROBE", probe.0)
@@ -98,16 +112,24 @@ fn a_pass_runs_the_probe_and_the_command_at_the_root_with_the_childs_environment
     );
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        stand.calls(),
-        ["kani --version", "kani --harness kani_i3_wait_settles_once"]
-    );
+    assert_eq!(stand.calls(), [PROBE_CALL, HARNESS_CALL]);
     let root = root().display().to_string();
+    let unset = "unset";
     for line in stand.log().lines() {
         let fields: Vec<&str> = line.split('|').collect();
         assert_eq!(
             fields[1..],
-            [&*root, &*root, "0", "unset", "unset", "unset", "kept-home"],
+            [
+                &*root,
+                &*root,
+                unset,
+                unset,
+                unset,
+                unset,
+                unset,
+                unset,
+                "kept-home"
+            ],
             "{line}"
         );
     }
@@ -125,49 +147,81 @@ fn a_failed_check_replays_the_run_on_standard_error_behind_its_line() {
 }
 
 #[test]
+fn an_incomplete_command_is_unrun_and_replays_its_run() {
+    let stand = Stand::new("incomplete");
+    let build = "error: could not compile `tod-core`\n";
+    let output = stand.run((PROBE, 0), ("Compiling tod-core\n", build, 1));
+    let line = format!("{PREFIX}UNRUN no complete run, exit 1\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), line);
+    let replay = format!("Compiling tod-core\n{build}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), replay);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stand.calls(), [PROBE_CALL, HARNESS_CALL]);
+}
+
+#[test]
 fn a_probe_that_ends_nonzero_or_off_its_pin_is_unrun_and_starts_no_command() {
+    let kani = "Kani Rust Verifier 0.68.0 (cargo plugin)";
     for (name, probe, status, cause) in [
-        ("nonzero", PROBE, 1, "kani absent"),
-        ("empty", "", 0, "kani absent"),
+        ("nonzero", PROBE.to_string(), 1, "kani absent".to_string()),
+        ("empty", String::new(), 0, "kani absent".to_string()),
         (
             "off",
-            "Kani Rust Verifier 0.69.0 (cargo plugin)\nCBMC 6.11.0\n",
+            "Kani Rust Verifier 0.69.0 (cargo plugin)\nCBMC 6.11.0\n".to_string(),
             0,
-            "kani Kani Rust Verifier 0.69.0 (cargo plugin), pinned 0.68.0",
+            "kani Kani Rust Verifier 0.69.0 (cargo plugin), pinned 0.68.0".to_string(),
         ),
         (
             "suffix",
-            "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0-rc.1\n",
+            format!("{kani}\nCBMC 6.11.0-rc.1\n"),
             0,
-            "cbmc CBMC 6.11.0-rc.1, pinned 6.11.0",
+            "cbmc CBMC 6.11.0-rc.1, pinned 6.11.0".to_string(),
+        ),
+        (
+            "annotated",
+            format!("{kani}\nCBMC 6.12.0 (expected 6.11.0)\n"),
+            0,
+            "cbmc CBMC 6.12.0 (expected 6.11.0), pinned 6.11.0".to_string(),
+        ),
+        (
+            "annotated-kani",
+            "Kani Rust Verifier 0.68.0-rc.1 (based on 0.68.0)\nCBMC 6.11.0\n".to_string(),
+            0,
+            "kani Kani Rust Verifier 0.68.0-rc.1 (based on 0.68.0), pinned 0.68.0".to_string(),
         ),
     ] {
         let stand = Stand::new(name);
-        let output = stand.run((probe, status), (PASS, "", 0));
+        let output = stand.run((&probe, status), (PASS, "", 0));
         let line = format!("{PREFIX}UNRUN {cause}\n");
         assert_eq!(String::from_utf8_lossy(&output.stdout), line, "{name}");
         assert!(output.stderr.is_empty(), "{name}: {output:?}");
         assert_eq!(output.status.code(), Some(2), "{name}");
-        assert_eq!(stand.calls(), ["kani --version"], "{name}");
+        assert_eq!(stand.calls(), [PROBE_CALL], "{name}");
     }
 }
 
 #[test]
 fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
     let stand = Stand::new("elsewhere");
-    let mut command = stand.command((PROBE, 0), (PASS, "", 0));
-    let output = command
-        .env("CARGO_MANIFEST_DIR", "/elsewhere/crates/xtask")
-        .output()
-        .unwrap();
     let refusal = format!(
-        "formal: built in {}, run in \"/elsewhere/crates/xtask\"\n",
+        "formal: built in {:?}, run in \"/elsewhere/crates/xtask\"\n",
         env!("CARGO_MANIFEST_DIR")
     );
-    assert_eq!(String::from_utf8_lossy(&output.stderr), refusal);
-    assert!(output.stdout.is_empty());
-    assert_eq!(output.status.code(), Some(2));
-    assert!(stand.calls().is_empty());
+    for args in [
+        &["formal", "--row", "i3-wait-settles-once"][..],
+        &["formal", "--record"],
+    ] {
+        let mut command = stand.command((PROBE, 0), (PASS, "", 0));
+        let output = command
+            .args(&args[1..])
+            .env("CARGO_MANIFEST_DIR", "/elsewhere/crates/xtask")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stderr), refusal, "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stand.calls().is_empty());
+    }
     let mut direct = stand.command(("", 1), (PASS, "", 0));
     let output = direct.env_remove("CARGO_MANIFEST_DIR").output().unwrap();
     assert_eq!(
@@ -182,14 +236,11 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
         &["formal", "--record"][..],
         &["formal", "--row", "model-i2"],
     ] {
-        let full = fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .unwrap();
+        let read_only = fs::File::open(root().join("Cargo.toml")).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
             .args(args)
             .stdout(Stdio::null())
-            .stderr(full)
+            .stderr(read_only)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
