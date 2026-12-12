@@ -11,3 +11,6 @@ pub mod predicates;
 pub mod records;
 pub mod trace;
 pub mod verbs;
+
+#[cfg(kani)]
+mod proofs;
