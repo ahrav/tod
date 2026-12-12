@@ -1,19 +1,16 @@
 # Decisions
 
-Each design decision of Tod's workspace is one file of this directory, written with its reason in the commit
-that makes it. Two branches that add differently named files under listed areas can merge those additions
-without conflict. A later change to a recorded decision adds a new file that names the file it
-replaces and says why.
-
-A file's name is `<ticket>-<slug>.md`. `<ticket>` is the issue number of the ticket that made the decision, in
-decimal with no leading zero. `<slug>` is the title with ASCII letters in lower case and every run of
-characters other than `a` to `z` and `0` to `9` as one hyphen, with no hyphen at either end, cut to its first
-60 bytes; a hyphen that the cut leaves at the end is dropped. Where two decisions of one ticket would take one
-name, the later one appends `-2`, or the least available numbered suffix from `-3` on. For each candidate,
-shorten the stem to fit the whole suffix in 60 bytes and drop any trailing hyphen from the stem. A file keeps
-its name when its title is corrected, since later files cite that name. Line 1 is `# ` and the title. Line 2
-is `Area: ` and one area from the list below. Line 3 is empty. The text follows and ends with one line end.
-Each line of this file that opens with `- ` is an area:
+Each design decision is one file of this directory, written with its reason in the commit that makes it, so
+two branches that add differently named files under listed areas merge without conflict. A later change to a
+recorded decision adds a new file that names the file it replaces and says why. A file's name is
+`<ticket>-<slug>.md`. `<ticket>` is the issue number of the ticket that made the decision, in decimal with no
+leading zero. `<slug>` is the title with ASCII letters in lower case and every run of characters other than
+`a` to `z` and `0` to `9` as one hyphen, with no hyphen at either end, cut to its first 60 bytes; a hyphen
+that the cut leaves at the end is dropped. Where two decisions of one ticket would take one name, the later
+one appends `-2`, or the least free suffix from `-3` on, its stem cut so the name's slug fits 60 bytes, a
+hyphen at the stem's end dropped. A file keeps its name when its title is corrected, since later files cite
+that name. Line 1 is `# ` and the title, line 2 `Area: ` and a listed area, line 3 empty, and the text ends
+with one line end. Each line of this file that opens with `- ` is an area:
 
 - Workspace
 - Records
@@ -25,11 +22,14 @@ Each line of this file that opens with `- ` is an area:
 - SQLite record store
 - Measures
 - Formal evidence
+- Simulation rig
 
-An area is added as one line of this list, in the commit that adds the first decision under it. The test
-`decisions` of the package `tod` reads its areas from this list and fails a file whose name, line 1 or line 2
-is out of form, and a tree that holds a `docs/DECISIONS.md`. Formal evidence holds the decisions of the first
-formal enrollment; its model's link to the code is a later ticket's, by the decision panel's ruling
-`ask:c9-link-later`. A reference to `docs/DECISIONS.md` without a commit means this directory. In an entry
-from before the cut-over, "this file" and "here" refer to this directory. "Above", "below" and "next" refer
-to another entry in the same area, in the order in `docs/DECISIONS.md` immediately before its removal.
+An area is added as one line of this list, in the commit that adds its first decision; the test `decisions` of
+the package `tod` reads the areas from this list. Formal evidence holds the decisions of the first formal
+enrollment, which covers invariants 2, 3 and 6 with bounded proofs and a model; the model's link to the code
+is a later ticket's, by the decision panel's ruling `ask:c9-link-later`, and its ledger row stays open.
+Simulation rig holds the decisions of `tod-sim`, the deterministic simulation rig of milestone M1, where a
+slot is one simulated worker: its own `Kernel` handle over its own `Ports` value. A mention of
+`docs/DECISIONS.md` with no commit means this directory. In an entry from before the cut-over, "this file" and
+"here", where they name the decision file, mean this directory; "above", "below" and "next" name an earlier, a
+later and the following entry of its area in that file's last order.

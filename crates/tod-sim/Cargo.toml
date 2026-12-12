@@ -3,7 +3,13 @@ name = "tod-sim"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's deterministic simulation rig, empty today."
+description = "Tod's deterministic simulation rig: port wrappers that inject faults for each simulated worker, and the trace and report of a run."
 
 [package.metadata.tod]
 layer = "tool"
+
+[lib]
+doctest = false
+
+[dependencies]
+tod-core = { path = "../tod-core" }
