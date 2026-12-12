@@ -364,10 +364,18 @@ impl IntakeSpool {
             )
             .map_err(OpenError::engine("register delivery size check"))?;
         full(&connection)?;
-        // `live` opened before the engine's first connection, so its sync reports an error that the engine's own
-        // sync of the directory met and discarded when it made the log again.
-        if let Some(live) = &live {
-            sync(live).map_err(OpenError::io(DIR_SYNC))?;
+        if let Some(live) = &live
+            && let Err(error) = sync(live)
+        {
+            let log = connection
+                .path()
+                .map(|path| sidecar(Path::new(path), "-wal"));
+            if log.is_some_and(|log| fs::symlink_metadata(log).is_ok_and(|log| log.len() == 0)) {
+                connection
+                    .set_db_config(HOLD, false)
+                    .map_err(OpenError::engine(HOLD_STEP))?;
+            }
+            return Err(OpenError::io(DIR_SYNC)(error));
         }
         connection
             .set_db_config(HOLD, false)

@@ -3718,6 +3718,72 @@ fn a_failed_sync_of_the_directory_handle_refuses_open() {
     case.remove();
 }
 
+/// If a first open makes the log and its directory sync fails, closing the connection removes the log, and the
+/// next open recreates the log and syncs the directory. If the log holds frames, the refused open keeps the
+/// file and its log byte for byte.
+#[test]
+fn a_failed_sync_on_a_first_open_takes_the_log_it_made_away() {
+    use std::cell::Cell;
+    let mut case = case("held-sync-fresh-log");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    assert!(super::absent(&log), "a clean close removes the log");
+    let failed = |_: &File| Err(std::io::Error::from_raw_os_error(5));
+    let sync_error = Err(OpenError::Failed {
+        step: super::DIR_SYNC,
+        code: 5,
+    });
+    let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failed);
+    assert_eq!(refused.map(drop), sync_error, "the first open refuses");
+    assert!(
+        super::absent(&log),
+        "the log the refused open made leaves with its connection"
+    );
+    let made = Cell::new(None);
+    let sync = |handle: &File| {
+        made.set(Some(!super::absent(&log)));
+        handle.sync_all()
+    };
+    let opened = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &sync)
+        .expect("the next open");
+    assert_eq!(
+        made.get(),
+        Some(true),
+        "the next open makes the log again and syncs the directory"
+    );
+    assert_eq!(opened.last(&name), Ok(at(BASE + 1)), "the delivery stands");
+    drop(opened);
+    case.remove();
+
+    let mut case = self::case("held-sync-framed-log");
+    let (dir, log) = logged(&mut case, 512, &[arrival("a")]);
+    let main = dir.join(FILE_NAME);
+    let (file, frames) = (
+        std::fs::read(&main).expect("read"),
+        std::fs::read(&log).expect("read"),
+    );
+    assert!(frames.len() > 32, "the log holds the delivery's frames");
+    let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failed);
+    assert_eq!(refused.map(drop), sync_error, "the first open refuses");
+    assert_eq!(
+        std::fs::read(&main).expect("read"),
+        file,
+        "the file keeps its bytes"
+    );
+    assert_eq!(
+        std::fs::read(&log).expect("read"),
+        frames,
+        "the log keeps its bytes"
+    );
+    let opened = IntakeSpool::open(&dir).expect("open");
+    assert_eq!(opened.last(&name), Ok(at(BASE + 1)), "the delivery stands");
+    drop(opened);
+    case.remove();
+}
+
 /// Three or more openers of a refused file with no live handle leave its names and bytes: no opener creates the
 /// log's index or changes the file or its log, whatever order their locks and checks take.
 #[test]

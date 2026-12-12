@@ -5231,6 +5231,19 @@ the one-user rule. The case `a_long_log_is_counted_by_the_page_size_its_valid_he
 builds its logs as sparse files of 1,024-byte pages, so the longest, about 4.5 TB, stays under the file limit
 of ext4 with 4 KiB blocks.
 
+### A failed directory sync takes away the empty log that open made
+
+This adds to the sentence of "What the spool defends" on the directory handle's sync. Where that sync fails, a
+later sync of the directory can succeed though the entry that the failed one covered never reached storage, so a
+retried open that finds the log in place has no evidence that the log's name is durable. `adopt` therefore
+releases the close checkpoint when the sync fails and the log holds no bytes: the last connection's close removes
+the log, and the next open makes its name again and syncs the directory under its own checked sync. A log that
+holds frames keeps its bytes and its held checkpoint, so a refused open changes neither the file nor its log, and
+a log that another connection shares stays, since the engine removes a log only at the last connection's close.
+The case `a_failed_sync_on_a_first_open_takes_the_log_it_made_away` failed on the parent, where the empty log
+stood after the refusal. It checks the order of the calls and the files' names and bytes; it is no evidence of a
+power loss.
+
 ### What the spool defends
 
 This states once what the entries above add up to. At admission `open` refuses a directory or `spool.db` that is
