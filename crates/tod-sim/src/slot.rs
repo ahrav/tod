@@ -346,18 +346,26 @@ pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
-    use tod_core::records::Timestamp;
-    use tod_core::verbs::{HealthState, Step, StepEnd};
+    use tod_core::predicates::Concern;
+    use tod_core::records::{
+        CancelRule, CorrelationId, EffectKind, Key, Timestamp, Trigger, WaitState,
+    };
+    use tod_core::verbs::{EffectRequest, HealthState, Step, StepEnd, WaitRequest};
+    use tod_kernel::KernelError;
 
-    use super::{Mark, Shared, SlotContext};
+    use super::{Mark, Phase, Shared, SlotContext, commit_step, registration};
     use crate::ports::scripted::Seen;
-    use crate::ports::{Probe, Verb};
+    use crate::ports::{Grant, Probe, Verb};
+    use crate::report::Word;
     use crate::roles::intake::Pump;
+    use crate::roles::step_verb;
+    use crate::seed::below;
     use crate::world::World;
-    use crate::world::testing::{A, B, START, arrival, rig, source};
+    use crate::world::testing::{A, B, START, arrival, rig, source, to};
 
     fn send<T: Send>() {}
 
@@ -387,6 +395,150 @@ mod tests {
     fn marks(seen: &[Seen]) -> Vec<Seen> {
         let mark = |entry: &&Seen| matches!(entry, Seen::Start(..) | Seen::End(..));
         seen.iter().filter(mark).cloned().collect()
+    }
+
+    /// Asserts that every port call stands between a start mark and its end mark, and that each pair of marks
+    /// holds one port call at least.
+    fn assert_calls_stand_inside_marks(seen: &[Seen]) {
+        let mut inside = None;
+        for entry in seen {
+            match entry {
+                Seen::Start(..) => {
+                    assert_eq!(inside, None, "a start mark inside an open verb");
+                    inside = Some(0);
+                }
+                Seen::End(..) => {
+                    let calls = inside.take().expect("an end mark behind its start mark");
+                    assert!(calls > 0, "the verb's port calls stand between its marks");
+                }
+                Seen::Before(..) | Seen::After(..) => {
+                    let calls = inside.as_mut().expect("a port call inside a marked verb");
+                    *calls += 1;
+                }
+            }
+        }
+        assert_eq!(inside, None, "the last verb has its end mark");
+    }
+
+    #[test]
+    #[should_panic(expected = "a lease marks a fenced verb")]
+    fn call_refuses_an_unfenced_verb_with_a_lease() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let lease =
+            tod_core::verbs::Lease::new(task_id(), tod_core::records::FencingToken::INITIAL, START);
+        let _ = slot.call(Verb::Claim(task_id()), Some(&lease), |kernel| {
+            kernel.claim(task_id())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "a draw's bound is at least 1")]
+    fn a_draw_below_zero_panics() {
+        let rig = rig();
+        let _ = rig.slot(A, 0).draw(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "a plan ordinal fits in u32")]
+    fn a_pick_whose_plan_ordinal_passes_32_bits_panics() {
+        let rig = rig();
+        let past = usize::try_from(u64::from(u32::MAX) + 1).expect("a 64-bit host");
+        let _ = rig.slot(A, 0).pick(7, vec![(past, 'a')]);
+    }
+
+    #[test]
+    #[should_panic(expected = "intake_health goes through probe")]
+    fn call_refuses_intake_health() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let _ = slot.call(Verb::IntakeHealth(source(0)), None, |kernel| {
+            kernel.intake_health(&source(0))
+        });
+    }
+
+    #[test]
+    fn a_pick_draws_once_for_any_count_and_takes_the_candidate_at_the_draw() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let reference = InMemoryEntropy::new(0);
+        assert_eq!(slot.pick::<char>(7, Vec::new()), None);
+        assert!(rig.decisions().is_empty(), "no candidate, no record");
+        assert_eq!(slot.pick(7, vec![(4, 'a')]), Some('a'));
+        let _ = reference.next_u128();
+        let candidates = vec![(10, 'a'), (20, 'b'), (30, 'c')];
+        let at = usize::try_from(below(&reference, 3)).expect("a small draw");
+        let (ordinal, chosen) = candidates[at];
+        let ordinal = u64::try_from(ordinal).expect("a small ordinal");
+        assert_eq!(slot.pick(7, candidates), Some(chosen));
+        assert_eq!(
+            rig.decisions(),
+            [(A, 7, (1 << 32) | 4), (A, 7, (3 << 32) | ordinal)],
+            "each record holds the count and the chosen plan ordinal"
+        );
+        assert_eq!(
+            u128::from(slot.draw(u64::MAX)),
+            reference.next_u128() % u128::from(u64::MAX),
+            "one draw for the lone candidate, one for the three, none for the empty list"
+        );
+    }
+
+    #[test]
+    fn a_word_is_enabled_in_the_fault_phase_alone_and_a_changed_word_is_taken_once() {
+        let rig = rig();
+        let mut shared = rig.shared.clone();
+        shared.words.insert(Word::Delay);
+        let mut slot = SlotContext::new(A, shared, InMemoryEntropy::new(0), 0);
+        assert_eq!(slot.phase(), Phase::Fault);
+        assert!(slot.enabled(Word::Delay));
+        assert!(!slot.enabled(Word::Crash), "a word the run does not enable");
+        assert!(slot.take_changed().is_empty());
+        for word in [Word::Delay, Word::Crash, Word::Delay] {
+            slot.changed(word);
+        }
+        slot.set_phase(Phase::Liveness);
+        assert_eq!(slot.phase(), Phase::Liveness);
+        assert!(!slot.enabled(Word::Delay), "no fault in the liveness phase");
+        slot.refill(0);
+        assert_eq!(slot.phase(), Phase::Liveness, "a refill keeps the phase");
+        assert!(!slot.enabled(Word::Delay));
+        assert_eq!(
+            slot.take_changed(),
+            BTreeSet::from([Word::Crash, Word::Delay]),
+            "a refill keeps the reported words"
+        );
+        assert!(slot.take_changed().is_empty(), "a word is taken once");
+    }
+
+    #[test]
+    fn a_slot_reads_its_own_clock_and_a_crash_marks_it_dead_until_its_refill() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 5_000);
+        let at = |offset: i64| {
+            let shifted = START.as_millis().checked_add_signed(offset);
+            Timestamp::from_millis(shifted.expect("a time in range"))
+        };
+        assert_eq!(slot.clock(), at(5_000));
+        assert!(!slot.is_dead());
+        rig.engine.grant(A, 0, Grant::Crash);
+        let crashed = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        assert!(matches!(crashed, Err(KernelError::Unavailable)));
+        assert!(slot.is_dead());
+        let verb = Verb::Intake(source(0));
+        assert_eq!(
+            marks(&rig.engine.seen()),
+            [Seen::Start(A, verb.clone(), None), Seen::End(A, verb, None)],
+            "a verb that returns an error has its end mark"
+        );
+        slot.refill(-2_000);
+        assert!(!slot.is_dead(), "a fresh worker lives");
+        assert_eq!(
+            slot.clock(),
+            at(-2_000),
+            "the refill takes the offset it is given"
+        );
     }
 
     #[test]
@@ -432,6 +584,7 @@ mod tests {
             Seen::End(A, verb, None),
         ];
         assert_eq!(marks(&rig.engine.seen()), expected);
+        assert_calls_stand_inside_marks(&rig.engine.seen());
     }
 
     #[test]
@@ -442,13 +595,31 @@ mod tests {
         assert_eq!((answer.state, judged), (HealthState::Quiet, true));
         let verb = Verb::IntakeHealth(source(0));
         let end = Seen::End(A, verb.clone(), Some(Probe { answer, judged }));
-        assert_eq!(marks(&rig.engine.seen()).last(), Some(&end));
+        assert_eq!(
+            marks(&rig.engine.seen()),
+            [Seen::Start(A, verb.clone(), None), end]
+        );
+        assert_calls_stand_inside_marks(&rig.engine.seen());
+        let mut skewed = rig.slot(crate::ports::SlotId(2), 5_000);
+        let (_, judged) = skewed.probe(&source(0)).expect("an answer");
+        assert!(
+            judged,
+            "a slot whose clock runs ahead reads the store's time"
+        );
 
         let calls = |seen: &[Seen]| {
             seen.iter()
                 .filter(|entry| matches!(entry, Seen::Before(A, _)))
                 .count()
         };
+        let world = Arc::clone(&rig.shared.world);
+        let nth = u32::try_from(calls(&rig.engine.seen())).expect("a small count");
+        rig.engine.nest(A, nth, move || {
+            world.push(1, arrival("b1"));
+        });
+        let (_, judged) = slot.probe(&source(0)).expect("an answer");
+        assert!(judged, "a push inside the call applies no commit");
+        assert!(rig.engine.unused().is_empty(), "the nested push ran");
         let world = Arc::clone(&rig.shared.world);
         let nth = u32::try_from(calls(&rig.engine.seen())).expect("a small count");
         let later = START.as_millis() + 1;
@@ -479,6 +650,134 @@ mod tests {
         rig.engine.release();
     }
 
+    /// The reference kernel's registration with its completion pending, and its parking step with a handled
+    /// event, a wait and an intent, each read through the slot's mark and the world's snapshots. The snapshot
+    /// ahead of the step's one commit is the failing control.
+    #[test]
+    fn the_call_rules_pass_the_reference_kernel_and_fail_the_snapshot_before_its_step() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        world.push(0, arrival("k1"));
+        let intake = |slot: &mut SlotContext| {
+            let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+                kernel.intake(&source(0), 1)
+            });
+            taken.expect("an intake").stored[0]
+        };
+        let event = intake(&mut slot);
+        let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+        let task = bound.expect("a bind").expect("a new task");
+        let lease = slot.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+        let lease = lease.expect("a claim");
+        let [early, open] = [8, 9].map(|draw| CorrelationId::mint(START, draw).expect("an id"));
+        world.push(0, arrival("c1").with_correlation_id(early));
+        let completion = intake(&mut slot);
+        let deadline = Timestamp::from_millis(START.as_millis() + 600_000);
+        let request =
+            |id| WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask);
+
+        let start = world.snapshot();
+        let verb = Verb::RegisterWait(early);
+        let registered = slot.call(verb.clone(), Some(&lease), |kernel| {
+            kernel.register_wait(&lease, request(early))
+        });
+        assert_eq!(registered, Ok(WaitState::Completed));
+        let before = world.snapshot();
+        let mark = Mark {
+            slot: A,
+            verb,
+            lease: Some(lease.clone()),
+        };
+        let tally = registration(&mark, &start, &before);
+        assert!(tally.is_clean(), "{:?}", tally.violations);
+        assert_eq!(tally.premise_count("registration"), 1);
+        let handled = before.event(completion).map(|event| event.status);
+        assert_eq!(handled, Some(tod_core::records::EventStatus::Handled));
+
+        let kind = EffectKind::new("send").expect("a label");
+        let effect = EffectRequest::new(kind, to(0), b"x".to_vec());
+        let step = Step::new(
+            vec![event],
+            vec![request(open)],
+            vec![effect],
+            StepEnd::Park,
+        );
+        let verb = step_verb(&step);
+        let commits = slot.applied();
+        let stepped = slot.call(verb.clone(), Some(&lease), |kernel| {
+            kernel.commit_step(&lease, step)
+        });
+        assert_eq!(stepped, Ok(()));
+        assert_eq!(slot.applied(), commits + 1, "the step is one commit");
+        let mark = Mark {
+            slot: A,
+            verb,
+            lease: Some(lease),
+        };
+        let tally = commit_step(&mark, &world.snapshot());
+        assert!(tally.is_clean(), "{:?}", tally.violations);
+        assert_eq!(tally.premise_count("commit_step"), 1);
+        let found = commit_step(&mark, &before).violations;
+        let found: Vec<(&str, Concern)> = found
+            .into_iter()
+            .map(|violation| (violation.clause, violation.concern))
+            .collect();
+        let expected = [
+            ("I1.f", Concern::Key(Key::Event(event))),
+            ("I6.g", Concern::Key(Key::Wait(open))),
+            ("I6.g", Concern::Key(Key::Task(task))),
+        ];
+        assert_eq!(found, expected, "the state before the step's commit");
+    }
+
+    #[test]
+    fn a_probe_asks_the_kernel_about_its_source_and_marks_that_source() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        rig.shared.world.push(0, arrival("k1"));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        assert_eq!(taken.expect("an intake").stored.len(), 1);
+        let (busy, _) = slot.probe(&source(0)).expect("an answer");
+        let lease =
+            tod_core::verbs::Lease::new(task_id(), tod_core::records::FencingToken::INITIAL, START);
+        slot.keep_lease(lease);
+        let (quiet, judged) = slot.probe(&source(1)).expect("an answer");
+        assert_eq!(
+            (busy.state, quiet.state),
+            (HealthState::Busy, HealthState::Quiet),
+            "the first source holds a pending event, the second none"
+        );
+        let verb = Verb::IntakeHealth(source(1));
+        let answer = quiet;
+        let expected = [
+            Seen::Start(A, verb.clone(), None),
+            Seen::End(A, verb, Some(Probe { answer, judged })),
+        ];
+        let seen = marks(&rig.engine.seen());
+        assert_eq!(
+            seen[seen.len() - 2..],
+            expected,
+            "a probe's marks carry no lease"
+        );
+        let calls = rig.engine.seen();
+        let calls = calls
+            .iter()
+            .filter(|entry| matches!(entry, Seen::Before(A, _)));
+        let next = u32::try_from(calls.count()).expect("a small count");
+        rig.engine.grant(A, next, Grant::FailBefore);
+        let failed = slot.probe(&source(1));
+        assert_eq!(failed, Err(KernelError::Unavailable));
+        let verb = Verb::IntakeHealth(source(1));
+        assert_eq!(
+            marks(&rig.engine.seen()).last(),
+            Some(&Seen::End(A, verb, None)),
+            "a probe that returns an error has its end mark, with no answer"
+        );
+    }
+
     #[test]
     fn a_refilled_slot_has_a_new_worker_reads_the_store_and_continues_its_stream() {
         let rig = rig();
@@ -489,6 +788,9 @@ mod tests {
         })
         .expect("an intake");
         let first = (slot.worker(), slot.draw(u64::MAX));
+        slot.count("seen");
+        slot.count("seen");
+        slot.count("other");
         let key = super::Attempt("test", 0, 0);
         slot.remember(key, slot.stamp());
         let lease =
@@ -500,6 +802,17 @@ mod tests {
             "a fresh worker has no lease and no memory"
         );
         assert_ne!(slot.worker(), first.0);
+        slot.count("seen");
+        let counted: Vec<(&str, u64)> = slot
+            .counters()
+            .iter()
+            .map(|(&name, &count)| (name, count))
+            .collect();
+        assert_eq!(
+            counted,
+            [("other", 1), ("seen", 3)],
+            "a refill keeps the slot's counters"
+        );
         let event = rig
             .shared
             .world
@@ -691,6 +1004,16 @@ mod tests {
                 ],
                 "a mark with no lease fails each event it names"
             );
+            let mut waitless = whole();
+            waitless.remove(2);
+            let found = commit_step(&unleased, &snapshot(waitless));
+            assert_eq!(
+                concerns(&found)[2..],
+                [("I6.g", Concern::Key(Key::Wait(correlation())))],
+                "a mark with no lease is judged for its waits"
+            );
+            let named = found.violations.iter().map(|violation| violation.function);
+            assert_eq!(named.collect::<Vec<_>>(), ["commit_step"; 3]);
             let mut unbound = first.clone();
             unbound.task = None;
             let lone = Mark {
@@ -717,11 +1040,70 @@ mod tests {
             );
             let other = Mark {
                 verb: Verb::Claim(task()),
-                ..mark
+                ..mark.clone()
             };
             let unjudged = commit_step(&other, &snapshot(Vec::new()));
             assert!(unjudged.is_clean());
             assert_eq!(unjudged.premise_count("commit_step"), 0);
+            assert_eq!(
+                unjudged.premises.get("commit_step"),
+                Some(&0),
+                "the rule names its premise also where it judged nothing"
+            );
+            let gone = commit_step(&mark, &snapshot(whole().split_off(1)));
+            assert_eq!(
+                concerns(&gone),
+                [("I1.f", Concern::Key(Key::Event(first.id)))],
+                "a handled event that the snapshot does not hold"
+            );
+            let mut settled = whole();
+            settled[2] = Record::Wait(wait(WaitState::Completed));
+            assert!(
+                commit_step(&mark, &snapshot(settled)).is_clean(),
+                "a wait that the step stored settled by its early completion is stored"
+            );
+        }
+
+        /// A step of two waits and two intents: the second of each is judged as the first.
+        #[test]
+        fn commit_step_judges_every_wait_and_every_intent_of_the_step() {
+            let second = CorrelationId::mint(START, 8).expect("a time inside the id range");
+            let mut later = wait(WaitState::Open);
+            later.correlation_id = second;
+            let mut elsewhere = operation();
+            elsewhere.destination = to(1);
+            let kind = EffectKind::new("send").expect("a valid label");
+            let compartment = CompartmentId::of(scope());
+            elsewhere.id = OperationId::derive(compartment, task(), Serves::Goal, &kind, &to(1));
+            let whole = || {
+                vec![
+                    Record::Wait(wait(WaitState::Open)),
+                    Record::Wait(later.clone()),
+                    Record::Operation(operation()),
+                    Record::Operation(elsewhere.clone()),
+                ]
+            };
+            let mut mark = step_mark(&[]);
+            mark.verb = Verb::CommitStep {
+                handled: Vec::new(),
+                waits: vec![correlation(), second],
+                destinations: vec![to(0), to(1)],
+            };
+            let passing = commit_step(&mark, &snapshot(whole()));
+            assert!(passing.is_clean());
+            assert_eq!(passing.premise_count("commit_step"), 1);
+            let mut no_wait = whole();
+            no_wait.remove(1);
+            assert_eq!(
+                concerns(&commit_step(&mark, &snapshot(no_wait))),
+                [("I6.g", Concern::Key(Key::Wait(second)))]
+            );
+            let mut no_intent = whole();
+            no_intent.remove(3);
+            assert_eq!(
+                concerns(&commit_step(&mark, &snapshot(no_intent))),
+                [("I6.g", Concern::Key(Key::Task(task())))]
+            );
         }
 
         fn wait_mark() -> Mark {
@@ -756,6 +1138,26 @@ mod tests {
             let failing = registration(&mark, &start, &after(WaitState::Open));
             assert_eq!(concerns(&failing), i3_b);
             assert_eq!(failing.premise_count("registration"), 1);
+            assert_eq!(failing.violations[0].function, "registration");
+            let later = tod_core::records::Timestamp::from_millis(START.as_millis() + 1);
+            let moved = registration(&mark, &start, &after(WaitState::Open).stamped(later));
+            assert_eq!(
+                concerns(&moved),
+                i3_b,
+                "a move of the store's time inside the call"
+            );
+            for closed in [WaitState::TimedOut, WaitState::Cancelled] {
+                let judged = registration(&mark, &start, &after(closed));
+                assert!(judged.is_clean(), "{closed:?} is not Open");
+                assert_eq!(judged.premise_count("registration"), 1);
+            }
+            let mut another = wait(WaitState::Open);
+            another.correlation_id = CorrelationId::mint(START, 8).expect("an id");
+            let absent = snapshot(vec![Record::Event(handled.clone()), Record::Wait(another)]);
+            let unstored = registration(&mark, &start, &absent);
+            assert!(unstored.is_clean(), "another id's wait is not this call's");
+            assert_eq!(unstored.premise_count("registration"), 0);
+            assert_eq!(unstored.premises.get("registration"), Some(&0));
             let mut bound = completion.clone();
             bound.task = Some(task());
             for early in [completion.clone(), bound] {
@@ -804,6 +1206,11 @@ mod tests {
             let mut bound = completion.clone();
             bound.task = Some(TaskId::mint(START, 7).expect("an id"));
             unjudged(vec![Record::Event(bound)]);
+            let lost = vec![
+                Record::Event(completion.clone()),
+                Record::Wait(wait(WaitState::TimedOut)),
+            ];
+            unjudged(lost);
             let mut settled = completion;
             settled.status = EventStatus::Handled;
             unjudged(vec![Record::Event(settled)]);

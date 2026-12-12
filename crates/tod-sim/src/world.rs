@@ -249,7 +249,8 @@ pub(crate) mod testing {
 
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::intake::Arrival;
-    use tod_core::records::{DeliveryKey, DestinationId, EventKind, SourceId, Timestamp};
+    use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
+    use tod_core::records::{DeliveryKey, DestinationId, EventKind, Key, SourceId, Timestamp};
 
     use super::{Fixture, FixtureSource, World};
     use crate::ports::scripted::Scripted;
@@ -284,6 +285,16 @@ pub(crate) mod testing {
         let kind = EventKind::new("request").expect("a valid label");
         let key = DeliveryKey::new(key).expect("a valid key");
         Arrival::new(key, kind, Vec::new(), b"payload".to_vec())
+    }
+
+    /// Puts the record under `key` again through the host handle, so its store version rises and a commit
+    /// planned over the earlier version meets `Conflict`. The host handle's commit raises no count of the run.
+    pub(crate) fn put_again(world: &World, key: &Key) {
+        let store = world.host().record_store();
+        let row = store.get(key).expect("a read").expect("the record");
+        let record = row.record().clone();
+        let put = Transaction::new().put(record, Expect::Version(row.version()));
+        store.commit(put).expect("the record is put again");
     }
 
     pub(crate) struct Rig {
@@ -337,17 +348,20 @@ mod tests {
 
     use tod_core::ports::destination::Destination;
     use tod_core::ports::intake::Intake;
-    use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+    use tod_core::ports::record_store::{
+        Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+    };
     use tod_core::ports::wiring::InMemoryPorts;
     use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
     use tod_core::records::{
-        CompartmentId, ContentHash, EffectKind, Key, Operation, OperationId, Position, ScopeId,
-        Serves, Task, TaskId, Timestamp,
+        Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+        EffectKind, Event, EventId, Key, Operation, OperationId, Position, Scope, ScopeId, Serves,
+        SourceCursor, Subject, SubjectId, SubjectKind, Task, TaskId, Timestamp, Trigger, Wait,
     };
 
     use super::World;
     use super::testing::{A, B, START, arrival, fixture, rig, source, to};
-    use crate::ports::scripted::Scripted;
+    use crate::ports::scripted::{Scripted, Seen};
 
     fn count(snapshot: &Snapshot, kind: RecordKind) -> usize {
         let rows = snapshot.records().values();
@@ -364,9 +378,12 @@ mod tests {
         let held = Task::new(task, Serves::Goal, scope, compartment, START);
         let put = Transaction::new().put(Record::Task(held.clone()), Expect::Absent);
         store.commit(put).expect("the store takes a new task");
-        for key in ["k1", "k2", "k3"] {
-            world.push(0, arrival(key));
+        for (ordinal, key) in (1..).zip(["k1", "k2", "k3", "k2"]) {
+            let at = world.push(0, arrival(key));
+            assert_eq!(at.get(), ordinal, "a push answers the intake's position");
         }
+        world.push(1, arrival("b1"));
+        assert_eq!(world.pushed(), 5, "the pushes of every source count");
         let cursor_key = Key::SourceCursor(source(0));
         let row = store.get(&cursor_key).expect("a read").expect("the cursor");
         let Record::SourceCursor(mut cursor) = row.record().clone() else {
@@ -396,8 +413,47 @@ mod tests {
             .destination()
             .deliver(&operation, b"x")
             .expect("a write");
+        let other = TaskId::mint(START, 3).expect("a time inside the id range");
+        let second = OperationId::derive(compartment, other, Serves::Goal, &kind(), &to(0));
+        let mut later = operation.clone();
+        (later.id, later.task) = (second, other);
+        let to_mail = world.host().destination();
+        let second_receipt = to_mail.deliver(&later, b"y").expect("a second write");
+        let correlation = CorrelationId::mint(START, 4).expect("a time inside the id range");
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(
+            correlation,
+            task,
+            trigger,
+            START,
+            rule,
+            scope,
+            compartment,
+            START,
+        );
+        let event_id = EventId::mint(START, 5).expect("a time inside the id range");
+        let delivery = DeliveryId::new(source(0), arrival("k1").key().clone());
+        let event = Event::new(
+            event_id,
+            delivery,
+            arrival("k1").kind().clone(),
+            ContentHash::of(b"payload"),
+            scope,
+            compartment,
+            START,
+        );
+        let oracle_reads = Transaction::new()
+            .put(Record::Wait(wait.clone()), Expect::Absent)
+            .put(Record::Event(event.clone()), Expect::Absent)
+            .put(Record::Operation(operation.clone()), Expect::Absent);
+        store
+            .commit(oracle_reads)
+            .expect("the store takes the records");
 
         let snapshot = world.snapshot();
+        assert_eq!(snapshot.wait(correlation), Some(&wait));
+        assert_eq!(snapshot.event(event_id), Some(&event));
+        assert_eq!(snapshot.operation(id), Some(&operation));
         assert_eq!(snapshot.at(), START);
         assert_eq!(snapshot.task(task), Some(&held));
         assert_eq!(snapshot.records()[&Key::Task(task)].version(), 1);
@@ -405,15 +461,19 @@ mod tests {
         assert_eq!(count(&snapshot, RecordKind::Scope), 3);
         assert_eq!(count(&snapshot, RecordKind::SourceCursor), 2);
         assert_eq!(count(&snapshot, RecordKind::Subject), 2);
-        assert_eq!(snapshot.records().len(), 8);
-        let keys = ["k1", "k2", "k3"]
+        assert_eq!(snapshot.records().len(), 11);
+        let keys = ["k1", "k2", "k3", "k2"]
             .map(|key| arrival(key).key().clone())
             .to_vec();
         let alpha = SourceLog::new(source(0), keys, 2, 1);
-        let beta = SourceLog::new(source(1), Vec::new(), 0, 0);
+        let beta = SourceLog::new(source(1), vec![arrival("b1").key().clone()], 0, 0);
         let sources: Vec<&SourceLog> = snapshot.sources().values().collect();
         assert_eq!(sources, [&alpha, &beta]);
-        let mail = DestinationLog::new(to(0), vec![HeldWrite::new(id, receipt)], vec![id]);
+        let writes = vec![
+            HeldWrite::new(id, receipt),
+            HeldWrite::new(second, second_receipt),
+        ];
+        let mail = DestinationLog::new(to(0), writes, vec![id, second]);
         let tracker = DestinationLog::new(to(1), Vec::new(), Vec::new());
         let destinations: Vec<&DestinationLog> = snapshot.destinations().values().collect();
         assert_eq!(destinations, [&mail, &tracker]);
@@ -428,6 +488,15 @@ mod tests {
         let world = World::new(5, START, fixture());
         let engine = Arc::new(Scripted::default());
         let first = world.fill(A, 0, engine.clone());
+        world.push(0, arrival("k1"));
+        world.move_store(Timestamp::from_millis(START.as_millis() + 1));
+        let _ = (world.snapshot(), world.store_time(), world.slot_time(A));
+        let _ = (
+            world.pushed(),
+            world.subject(0),
+            world.fixture(),
+            world.host(),
+        );
         let second = world.fill(B, 0, engine);
         let family = InMemoryPorts::new(5);
         let (host, fill_a, fill_b) = (family.worker(), family.worker(), family.worker());
@@ -460,7 +529,43 @@ mod tests {
         assert_eq!(world.slot_time(B), at(7_000));
         world.move_store(at(1));
         assert_eq!(world.store_time(), at(10_000));
+        assert_eq!(
+            (world.slot_time(A), world.slot_time(B)),
+            (at(15_000), at(7_000)),
+            "a move to a time behind the store's moves no slot"
+        );
         drop((ahead, behind));
+    }
+
+    #[test]
+    fn a_fill_s_ports_ask_the_engine_under_the_fill_s_slot() {
+        let rig = rig();
+        let filled = rig.shared.world.fill(B, 0, rig.engine.clone());
+        let answer = filled.kernel.intake_health(&source(0));
+        assert!(answer.is_ok());
+        let seen = rig.engine.seen();
+        assert!(!seen.is_empty(), "the probe reads the store");
+        for entry in seen {
+            assert!(
+                matches!(entry, Seen::Before(B, _) | Seen::After(B, ..)),
+                "a port call of slot 1 under another slot: {entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a fresh store takes the fixture's records, each source named once")]
+    fn a_fixture_that_names_a_source_twice_panics() {
+        let mut twice = fixture();
+        twice.sources[1] = twice.sources[0].clone();
+        let _ = World::new(5, START, twice);
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn a_subject_past_the_fixture_panics() {
+        let world = World::new(5, START, fixture());
+        let _ = world.subject(2);
     }
 
     #[test]
@@ -485,5 +590,68 @@ mod tests {
             assert!(snapshot.records().contains_key(&key));
         }
         assert_ne!(world.subject(0), world.subject(1));
+    }
+
+    /// The host stream gives the root scope's id, each source's scope id in fixture order, then each subject's
+    /// id by its ordinal.
+    #[test]
+    fn the_fixture_gives_each_source_its_scope_and_cursor_and_grants_every_read_and_publish() {
+        let world = World::new(5, START, fixture());
+        let reference = InMemoryPorts::new(5).worker();
+        let draw = || reference.ports().entropy.next_u128();
+        let scope = || ScopeId::mint(START, draw()).expect("a time inside the id range");
+        let (root, delegated) = (scope(), [scope(), scope()]);
+        let snapshot = world.snapshot();
+        let finding = SubjectKind::new("finding").expect("a valid label");
+        for ordinal in 0..2 {
+            let id = SubjectId::mint(START, draw()).expect("a time inside the id range");
+            assert_eq!(world.subject(ordinal), id, "subject {ordinal}");
+            let held = Subject::new(id, finding.clone(), root, CompartmentId::of(root), START);
+            let stored = snapshot.records().get(&Key::Subject(id));
+            assert_eq!(
+                stored.map(Versioned::record),
+                Some(&Record::Subject(held)),
+                "a finding subject of the root scope"
+            );
+        }
+        let scopes = snapshot.records().values();
+        let scopes = scopes.filter_map(|held| match held.record() {
+            Record::Scope(scope) => Some(scope),
+            _ => None,
+        });
+        let ids = [root, delegated[0], delegated[1]];
+        let authority = ids.map(CompartmentId::of).into_iter();
+        let authority = authority.fold(Authority::empty(), Authority::with_read);
+        let authority = [to(0), to(1)]
+            .into_iter()
+            .fold(authority, Authority::with_publish);
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        let mut expected: Vec<Scope> = ids
+            .iter()
+            .map(|&id| {
+                let compartment = CompartmentId::of(id);
+                let mut scope = Scope::new(id, authority.clone(), budget, compartment, START);
+                scope.parent = (id != root).then_some(root);
+                scope
+            })
+            .collect();
+        expected.sort_by_key(|scope| scope.id);
+        assert_eq!(scopes.cloned().collect::<Vec<_>>(), expected);
+        for held in &expected {
+            for id in ids {
+                let compartment = CompartmentId::of(id);
+                assert!(held.authority.can_read(compartment), "a read in {id:?}");
+            }
+            for ordinal in 0..2 {
+                assert!(held.authority.can_publish(&to(ordinal)), "to {ordinal}");
+            }
+        }
+        for (ordinal, &scope) in delegated.iter().enumerate() {
+            let bound = fixture().sources[ordinal].stale_after_ms;
+            let compartment = CompartmentId::of(scope);
+            let cursor = SourceCursor::new(source(ordinal), bound, scope, compartment, START);
+            assert_eq!(snapshot.cursor(source(ordinal)), Some(&cursor));
+            assert_eq!(cursor.stale_after_ms, 60_000);
+        }
     }
 }

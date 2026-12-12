@@ -304,12 +304,18 @@ mod tests {
     use tod_core::verbs::{EffectRequest, Step, StepEnd, WaitRequest};
     use tod_kernel::{CheckStage, DenialKind, KernelError};
 
-    use super::{Class, Did, attempt, claim, classify, fenced, finish, step_verb};
+    use tod_core::ports::entropy::InMemoryEntropy;
+    use tod_core::ports::record_store::{Record, Versioned};
+    use tod_core::predicates::Snapshot;
+    use tod_core::records::{EventId, OperationId, WaitState};
+
+    use super::{Class, Did, RowState, attempt, claim, classify, fenced, finish, rows, step_verb};
     use crate::ports::scripted::Seen;
-    use crate::ports::{Grant, Verb};
+    use crate::ports::{Grant, SlotId, Verb};
     use crate::report::FailureId;
+    use crate::seed::below;
     use crate::slot::{Attempt, Phase, SlotContext};
-    use crate::world::testing::{A, B, Rig, START, arrival, rig, source, to};
+    use crate::world::testing::{A, B, Rig, START, arrival, put_again, rig, source, to};
 
     /// One planned task of one effect row at the first destination, its event stored and bound by slot `A`.
     fn planned(rig: &Rig, slot: &mut SlotContext) -> (ExpectedWork, TaskId) {
@@ -339,17 +345,47 @@ mod tests {
         matches!(verb, Verb::Claim(_))
     }
 
-    /// The step that handles the row's event with its intent, and the dispatch of that intent.
+    /// A further planned task of one effect row at destination `ordinal`, its event of delivery `key` stored
+    /// and bound by `slot`.
+    fn another(
+        rig: &Rig,
+        slot: &mut SlotContext,
+        key: &str,
+        ordinal: usize,
+    ) -> (PlannedTask, TaskId) {
+        rig.shared.world.push(0, arrival(key));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let event = taken.expect("an intake").stored[0];
+        let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+        let task = bound.expect("a bind").expect("a new task");
+        let delivery = DeliveryId::new(source(0), DeliveryKey::new(key).expect("a valid key"));
+        let row = Row::new(delivery, RowKind::Effect(to(ordinal)));
+        (PlannedTask::new(vec![row], false), task)
+    }
+
     fn step_and_dispatch(rig: &Rig, slot: &mut SlotContext, task: TaskId) -> OperationState {
+        step_and_dispatch_to(rig, slot, task, 0)
+    }
+
+    /// The step that handles the row's event with its intent at destination `ordinal`, and the dispatch of
+    /// that intent.
+    fn step_and_dispatch_to(
+        rig: &Rig,
+        slot: &mut SlotContext,
+        task: TaskId,
+        ordinal: usize,
+    ) -> OperationState {
         let snapshot = rig.shared.world.snapshot();
         let mut events = snapshot.events();
-        let event = events
-            .find(|event| event.task == Some(task))
-            .expect("an event")
-            .id;
+        let unhandled = |event: &&tod_core::records::Event| {
+            event.task == Some(task) && event.status == tod_core::records::EventStatus::Pending
+        };
+        let event = events.find(unhandled).expect("an event").id;
         let request = EffectRequest::new(
             EffectKind::new("send").expect("a label"),
-            to(0),
+            to(ordinal),
             b"x".to_vec(),
         );
         let step = Step::new(vec![event], Vec::new(), vec![request], StepEnd::Continue);
@@ -359,7 +395,7 @@ mod tests {
         let snapshot = rig.shared.world.snapshot();
         let operation = snapshot
             .operations()
-            .find(|held| held.task == task)
+            .find(|held| held.task == task && held.destination == to(ordinal))
             .expect("the intent")
             .id;
         let sent = fenced(slot, Verb::Dispatch(operation), |kernel, lease| {
@@ -368,7 +404,7 @@ mod tests {
         let snapshot = rig.shared.world.snapshot();
         let stored = snapshot.operations().find(|held| held.id == operation);
         let state = stored.expect("the stored operation").state;
-        let held = &snapshot.destinations()[&to(0)].writes;
+        let held = &snapshot.destinations()[&to(ordinal)].writes;
         let written = held.iter().any(|write| write.operation == operation);
         match state {
             OperationState::Confirmed => {
@@ -605,6 +641,14 @@ mod tests {
         rig.shared.world.push(0, arrival("k1"));
         assert_eq!(attempt(&mut slot, key, &mut act), Ok(Did::Acted));
         assert_eq!(runs, 2);
+        let (held, other) = (Attempt("test", 1, 2), Attempt("test", 2, 1));
+        assert_eq!(attempt(&mut slot, held, |_| Ok(None)), Ok(Did::Acted));
+        assert_eq!(attempt(&mut slot, held, |_| Ok(None)), Ok(Did::Idle));
+        assert_eq!(
+            attempt(&mut slot, other, |_| Ok(None)),
+            Ok(Did::Acted),
+            "each attempt is held under its own ordinals"
+        );
     }
 
     #[test]
@@ -755,6 +799,15 @@ mod tests {
             snapshot.destinations()[&to(0)].writes.len(),
             1,
             "a lost answer"
+        );
+        let operation = snapshot.operations().next().expect("the operation").id;
+        let again = fenced(&mut slot, Verb::Dispatch(operation), |kernel, lease| {
+            kernel.dispatch(lease, operation)
+        });
+        assert_eq!(again, Some(Err(KernelError::OutcomeUnknown)));
+        assert!(
+            slot.lease().is_some(),
+            "OutcomeUnknown keeps the lease value"
         );
         let expiry = slot.lease().expect("a lease").expires_at;
         rig.shared.world.move_store(past(expiry));
@@ -991,6 +1044,564 @@ mod tests {
         assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
         assert!(slot.lease().is_none());
         assert_eq!(finish(&mut slot, &work), Ok(Did::Idle));
+    }
+
+    #[test]
+    fn a_claim_draws_among_the_tasks_in_plan_order_and_leaves_a_held_attempt_out() {
+        let rig = rig();
+        let mut first = rig.slot(A, 0);
+        let (one, held) = planned(&rig, &mut first);
+        let (other, free) = another(&rig, &mut first, "k2", 1);
+        let work = ExpectedWork::new(vec![one.tasks[0].clone(), other]);
+        assert_eq!(claim(&mut first, &one), Ok(Did::Acted));
+        assert_eq!(first.lease().map(|lease| lease.task), Some(held));
+        let lands_on_the_first = |slot: &SlotId| {
+            let stream = InMemoryEntropy::new(u64::from(slot.0));
+            below(&stream, 2) == 0
+        };
+        let id = (1..16).map(SlotId).find(lands_on_the_first);
+        let id = id.expect("a slot stream whose first draw below 2 is 0");
+        let mut second = rig.slot(id, 0);
+        assert_eq!(claim(&mut second, &work), Ok(Did::Acted));
+        assert!(
+            second.lease().is_none(),
+            "draw 0 of two takes plan ordinal 0, which the first slot holds"
+        );
+        assert_eq!(claim(&mut second, &work), Ok(Did::Acted));
+        assert_eq!(second.lease().map(|lease| lease.task), Some(free));
+        assert_eq!(
+            rig.decisions()[1..],
+            [
+                (id, super::CLAIM, 2 << 32),
+                (id, super::CLAIM, (1 << 32) | 1)
+            ],
+            "the refused claim is held, so the other task is the one candidate"
+        );
+    }
+
+    #[test]
+    fn a_task_left_with_every_row_closed_is_claimed_and_finished_by_another_slot() {
+        let rig = rig();
+        let (mut first, mut second) = (rig.slot(A, 0), rig.slot(B, 0));
+        let (work, task) = planned(&rig, &mut first);
+        claim(&mut first, &work).expect("a claim");
+        assert_eq!(
+            step_and_dispatch(&rig, &mut first, task),
+            OperationState::Confirmed
+        );
+        let expiry = first.lease().expect("a lease").expires_at;
+        rig.shared.world.move_store(past(expiry));
+        assert_eq!(claim(&mut second, &work), Ok(Did::Acted));
+        assert_eq!(second.lease().map(|lease| lease.task), Some(task));
+        assert_eq!(finish(&mut second, &work), Ok(Did::Acted));
+        let state = |rig: &Rig| {
+            let snapshot = rig.shared.world.snapshot();
+            snapshot.task(task).map(|held| held.state)
+        };
+        assert_eq!(state(&rig), Some(TaskState::Done));
+        let mut third = rig.slot(SlotId(2), 0);
+        assert_eq!(claim(&mut third, &work), Ok(Did::Idle));
+        assert_eq!(
+            starts(&rig, SlotId(2), claims),
+            0,
+            "a done task is no candidate of a slot that never held it"
+        );
+    }
+
+    #[test]
+    fn a_task_with_a_passed_row_and_an_open_row_stays_claimable_by_its_first_row() {
+        let rig = rig();
+        let (mut first, mut second) = (rig.slot(A, 0), rig.slot(B, 0));
+        let (one, task) = planned(&rig, &mut first);
+        let unread = DeliveryId::new(source(0), DeliveryKey::new("k9").expect("a valid key"));
+        let mut both = one.tasks[0].rows.clone();
+        both.push(Row::new(unread, RowKind::Effect(to(1))));
+        let work = ExpectedWork::new(vec![PlannedTask::new(both, false)]);
+        claim(&mut first, &work).expect("a claim");
+        rig.shared.world.host().destination().drop_next_request();
+        assert_eq!(
+            step_and_dispatch(&rig, &mut first, task),
+            OperationState::Unknown
+        );
+        let snapshot = rig.shared.world.snapshot();
+        let held = snapshot.task(task).expect("the task");
+        assert_eq!(
+            rows(&snapshot, held, &work.tasks[0]),
+            [RowState::Passed, RowState::Open]
+        );
+        assert_eq!(
+            finish(&mut first, &work),
+            Ok(Did::Idle),
+            "an open row: the task is neither finished nor set aside"
+        );
+        assert!(first.lease().is_some());
+        let expiry = first.lease().expect("a lease").expires_at;
+        rig.shared.world.move_store(past(expiry));
+        assert_eq!(claim(&mut second, &work), Ok(Did::Acted));
+        assert_eq!(second.lease().map(|lease| lease.task), Some(task));
+    }
+
+    /// A task of two rows, the second arrival naming the task: the first row closes, the second passes behind
+    /// a dropped request. The holder sets the task aside, and no slot claims it.
+    #[test]
+    fn a_two_row_task_whose_open_row_is_passed_is_set_aside_and_not_claimed() {
+        let rig = rig();
+        let (mut first, mut second) = (rig.slot(A, 0), rig.slot(B, 0));
+        let (one, task) = planned(&rig, &mut first);
+        rig.shared.world.push(0, arrival("k2").with_task(task));
+        let taken = first.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        assert_eq!(taken.expect("an intake").stored.len(), 1);
+        let delivery = DeliveryId::new(source(0), DeliveryKey::new("k2").expect("a valid key"));
+        let mut both = one.tasks[0].rows.clone();
+        both.push(Row::new(delivery, RowKind::Effect(to(1))));
+        let work = ExpectedWork::new(vec![PlannedTask::new(both, false)]);
+        claim(&mut first, &work).expect("a claim");
+        let expiry = first.lease().expect("a lease").expires_at;
+        assert_eq!(
+            step_and_dispatch(&rig, &mut first, task),
+            OperationState::Confirmed
+        );
+        let snapshot = rig.shared.world.snapshot();
+        let held = snapshot.task(task).expect("the task");
+        assert_eq!(
+            rows(&snapshot, held, &work.tasks[0]),
+            [RowState::Closed, RowState::Open]
+        );
+        assert_eq!(
+            finish(&mut first, &work),
+            Ok(Did::Idle),
+            "no finish over the open second row"
+        );
+        assert!(first.lease().is_some());
+        rig.shared.world.host().destination().drop_next_request();
+        assert_eq!(
+            step_and_dispatch_to(&rig, &mut first, task, 1),
+            OperationState::Unknown
+        );
+        let snapshot = rig.shared.world.snapshot();
+        let held = snapshot.task(task).expect("the task");
+        assert_eq!(
+            rows(&snapshot, held, &work.tasks[0]),
+            [RowState::Closed, RowState::Passed]
+        );
+        assert_eq!(finish(&mut first, &work), Ok(Did::Acted), "set aside");
+        assert!(first.lease().is_none());
+        rig.shared.world.move_store(past(expiry));
+        assert_eq!(claim(&mut second, &work), Ok(Did::Idle));
+        assert_eq!(claim(&mut first, &work), Ok(Did::Idle));
+        assert_eq!(starts(&rig, A, claims) + starts(&rig, B, claims), 1);
+        let state = rig
+            .shared
+            .world
+            .snapshot()
+            .task(task)
+            .map(|held| held.state);
+        assert_eq!(state, Some(TaskState::Running), "the task is not finished");
+    }
+
+    /// The lease term is 30 seconds. A slot whose clock runs a minute ahead leaves its own live lease alone,
+    /// and a slot whose clock runs a minute behind claims its own task once the store's time passed the expiry.
+    #[test]
+    fn a_skewed_slot_reads_its_own_lease_by_the_store_s_time() {
+        for offset in [60_000, -60_000] {
+            let rig = rig();
+            let mut slot = rig.slot(A, offset);
+            let (work, _) = planned(&rig, &mut slot);
+            claim(&mut slot, &work).expect("a claim");
+            let expiry = slot.lease().expect("a lease").expires_at;
+            slot.drop_lease();
+            assert_eq!(claim(&mut slot, &work), Ok(Did::Idle), "offset {offset}");
+            assert_eq!(starts(&rig, A, claims), 1, "offset {offset}");
+            rig.shared.world.move_store(past(expiry));
+            assert_eq!(claim(&mut slot, &work), Ok(Did::Acted), "offset {offset}");
+            assert_eq!(starts(&rig, A, claims), 2, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn a_row_reads_the_held_write_of_its_own_destination() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (other, task) = another(&rig, &mut slot, "k2", 1);
+        let work = ExpectedWork::new(vec![other]);
+        claim(&mut slot, &work).expect("a claim");
+        rig.shared.world.host().destination().lose_next_response();
+        assert_eq!(
+            step_and_dispatch_to(&rig, &mut slot, task, 1),
+            OperationState::Unknown
+        );
+        let snapshot = rig.shared.world.snapshot();
+        let writes = [0, 1].map(|ordinal| snapshot.destinations()[&to(ordinal)].writes.len());
+        assert_eq!(writes, [0, 1], "the second destination holds the write");
+        let held = snapshot.task(task).expect("the task");
+        assert_eq!(rows(&snapshot, held, &work.tasks[0]), [RowState::Open]);
+    }
+
+    /// The finish's first port call fails before it takes effect, so the finish changed nothing.
+    #[test]
+    fn a_finish_answered_unavailable_is_held_until_the_state_moves() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (work, task) = planned(&rig, &mut slot);
+        claim(&mut slot, &work).expect("a claim");
+        assert_eq!(
+            step_and_dispatch(&rig, &mut slot, task),
+            OperationState::Confirmed
+        );
+        rig.engine
+            .grant(A, before_calls(&rig, A), Grant::FailBefore);
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Acted), "Unavailable");
+        assert!(rig.engine.unused().is_empty(), "the finish met its grant");
+        assert!(slot.lease().is_some());
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Idle), "held");
+        let finishes =
+            |verb: &Verb| matches!(verb, Verb::CommitStep { handled, .. } if handled.is_empty());
+        assert_eq!(starts(&rig, A, finishes), 1);
+        let later = past(rig.shared.world.store_time());
+        rig.shared.world.move_store(later);
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
+        let state = rig
+            .shared
+            .world
+            .snapshot()
+            .task(task)
+            .map(|held| held.state);
+        assert_eq!(state, Some(TaskState::Done));
+        assert_eq!(starts(&rig, A, finishes), 2);
+    }
+
+    #[test]
+    fn a_stale_holder_s_finish_is_refused_and_drops_its_lease_value() {
+        let rig = rig();
+        let (mut first, mut second) = (rig.slot(A, 0), rig.slot(B, 0));
+        let (work, task) = planned(&rig, &mut first);
+        claim(&mut first, &work).expect("a claim");
+        assert_eq!(
+            step_and_dispatch(&rig, &mut first, task),
+            OperationState::Confirmed
+        );
+        let expiry = first.lease().expect("a lease").expires_at;
+        rig.shared.world.move_store(past(expiry));
+        assert_eq!(claim(&mut second, &work), Ok(Did::Acted));
+        assert_eq!(second.lease().map(|lease| lease.task), Some(task));
+        assert_eq!(
+            finish(&mut first, &work),
+            Ok(Did::Acted),
+            "LeaseLost is a refusal, not a failure of the case"
+        );
+        assert!(first.lease().is_none());
+        let state = |rig: &Rig| {
+            let snapshot = rig.shared.world.snapshot();
+            snapshot.task(task).map(|held| held.state)
+        };
+        assert_eq!(state(&rig), Some(TaskState::Running));
+        assert_eq!(finish(&mut second, &work), Ok(Did::Acted));
+        assert_eq!(state(&rig), Some(TaskState::Done));
+    }
+
+    /// The holder's finish runs as a nested step ahead of the claim's first port call.
+    #[test]
+    fn a_claim_whose_task_a_nested_finish_ended_is_a_moved_outcome() {
+        let rig = rig();
+        let (mut first, mut second) = (rig.slot(A, 0), rig.slot(B, 0));
+        let (work, task) = planned(&rig, &mut second);
+        claim(&mut second, &work).expect("a claim");
+        assert_eq!(
+            step_and_dispatch(&rig, &mut second, task),
+            OperationState::Confirmed
+        );
+        let plan = work.clone();
+        rig.engine.nest(A, before_calls(&rig, A), move || {
+            assert_eq!(finish(&mut second, &plan), Ok(Did::Acted));
+        });
+        assert_eq!(
+            claim(&mut first, &work),
+            Ok(Did::Acted),
+            "Moved, not a failure"
+        );
+        assert!(first.lease().is_none());
+        assert!(rig.engine.unused().is_empty(), "the nested finish ran");
+        let state = rig
+            .shared
+            .world
+            .snapshot()
+            .task(task)
+            .map(|held| held.state);
+        assert_eq!(state, Some(TaskState::Done));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn finish_finds_the_task_of_the_lease_among_the_planned_tasks() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (one, open) = planned(&rig, &mut slot);
+        let (other, task) = another(&rig, &mut slot, "k2", 1);
+        let alone = ExpectedWork::new(vec![other.clone()]);
+        let work = ExpectedWork::new(vec![one.tasks[0].clone(), other]);
+        assert_eq!(claim(&mut slot, &alone), Ok(Did::Acted));
+        assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
+        assert_eq!(
+            step_and_dispatch_to(&rig, &mut slot, task, 1),
+            OperationState::Confirmed
+        );
+        let unplanned = ExpectedWork::new(vec![one.tasks[0].clone()]);
+        assert_eq!(finish(&mut slot, &unplanned), Ok(Did::Idle));
+        assert!(
+            slot.lease().is_some(),
+            "a plan that lacks the lease's task changes nothing"
+        );
+        assert_eq!(finish(&mut slot, &work), Ok(Did::Acted));
+        let snapshot = rig.shared.world.snapshot();
+        let state = |id| snapshot.task(id).map(|held| held.state);
+        assert_eq!(
+            (state(open), state(task)),
+            (Some(TaskState::Pending), Some(TaskState::Done))
+        );
+    }
+
+    /// `base` with `records` in place of its own, each at store version 1, and with every held write dropped
+    /// where `writes` is false.
+    fn with_records(base: &Snapshot, records: Vec<Record>, writes: bool) -> Snapshot {
+        let held = records.into_iter().map(|record| Versioned::new(record, 1));
+        let mut logs: Vec<_> = base.destinations().values().cloned().collect();
+        if !writes {
+            logs.iter_mut().for_each(|log| log.writes.clear());
+        }
+        Snapshot::new(base.at(), held, base.sources().values().cloned(), logs)
+    }
+
+    fn records(base: &Snapshot) -> Vec<Record> {
+        let held = base.records().values();
+        held.map(|held| held.record().clone()).collect()
+    }
+
+    /// The rows of the one planned task in `base` after `edit` changed each of its records.
+    fn rows_after(
+        base: &Snapshot,
+        task: TaskId,
+        planned: &PlannedTask,
+        writes: bool,
+        edit: impl Fn(&mut Record),
+    ) -> Vec<RowState> {
+        let mut all = records(base);
+        all.iter_mut().for_each(edit);
+        let snapshot = with_records(base, all, writes);
+        rows(&snapshot, snapshot.task(task).expect("the task"), planned)
+    }
+
+    #[test]
+    fn an_effect_row_closes_on_its_one_handled_event_and_its_one_confirmed_operation() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (work, task) = planned(&rig, &mut slot);
+        claim(&mut slot, &work).expect("a claim");
+        assert_eq!(
+            step_and_dispatch(&rig, &mut slot, task),
+            OperationState::Confirmed
+        );
+        let base = rig.shared.world.snapshot();
+        let planned = &work.tasks[0];
+        let after = |writes: bool, edit: &dyn Fn(&mut Record)| {
+            rows_after(&base, task, planned, writes, edit)
+        };
+        assert_eq!(after(true, &|_| ()), [RowState::Closed], "the history");
+        let stranger = TaskId::mint(START, 77).expect("an id");
+        let rebound = |record: &mut Record| {
+            if let Record::Event(event) = record {
+                event.task = Some(stranger);
+            }
+        };
+        assert_eq!(
+            after(true, &rebound),
+            [RowState::Open],
+            "an event handled under another task"
+        );
+        let correlated = |record: &mut Record| {
+            if let Record::Event(event) = record {
+                event.correlation_id = Some(CorrelationId::mint(START, 9).expect("an id"));
+            }
+        };
+        assert_eq!(after(true, &correlated), [RowState::Open], "a completion");
+        let state = |to: OperationState| {
+            move |record: &mut Record| {
+                if let Record::Operation(operation) = record {
+                    operation.state = to;
+                }
+            }
+        };
+        for open in [
+            OperationState::Intended,
+            OperationState::Dispatched,
+            OperationState::Unknown,
+        ] {
+            assert_eq!(
+                after(true, &state(open)),
+                [RowState::Open],
+                "{open:?} with its write held"
+            );
+        }
+        assert_eq!(
+            after(false, &state(OperationState::Unknown)),
+            [RowState::Passed],
+            "Unknown with no write held"
+        );
+        assert_eq!(
+            after(false, &state(OperationState::Dispatched)),
+            [RowState::Open],
+            "Dispatched with no write held"
+        );
+        let requested_ahead = |record: &mut Record| match record {
+            Record::Event(event) => event.status = tod_core::records::EventStatus::Pending,
+            Record::Operation(operation) => operation.state = OperationState::Unknown,
+            _ => {}
+        };
+        assert_eq!(
+            after(false, &requested_ahead),
+            [RowState::Passed],
+            "a passed row reads the operation alone, also behind a Pending event"
+        );
+
+        let mut twice = records(&base);
+        let event = base.events().next().expect("the event").clone();
+        let mut again = event.clone();
+        again.id = EventId::mint(START, 78).expect("an id");
+        let key = event.delivery_id.key().clone();
+        again.delivery_id = DeliveryId::new(source(1), key);
+        twice.push(Record::Event(again.clone()));
+        let elsewhere = with_records(&base, twice.clone(), true);
+        let held = elsewhere.task(task).expect("the task");
+        assert_eq!(
+            rows(&elsewhere, held, planned),
+            [RowState::Closed],
+            "another source's delivery of the same key is not the row's"
+        );
+        twice.pop();
+        again.delivery_id = event.delivery_id.clone();
+        twice.push(Record::Event(again));
+        let doubled = with_records(&base, twice, true);
+        let held = doubled.task(task).expect("the task");
+        assert_eq!(
+            rows(&doubled, held, planned),
+            [RowState::Open],
+            "two events of the row's delivery"
+        );
+        let mut twice = records(&base);
+        let operation = base.operations().next().expect("the operation").clone();
+        let mut again = operation.clone();
+        let kind = EffectKind::new("other").expect("a label");
+        again.id = OperationId::derive(
+            operation.compartment,
+            task,
+            tod_core::records::Serves::Goal,
+            &kind,
+            &to(0),
+        );
+        assert_ne!(again.id, operation.id);
+        twice.push(Record::Operation(again));
+        let doubled = with_records(&base, twice, true);
+        let held = doubled.task(task).expect("the task");
+        assert_eq!(
+            rows(&doubled, held, planned),
+            [RowState::Open],
+            "two operations of the task at the row's destination"
+        );
+    }
+
+    #[test]
+    fn a_wait_row_closes_on_its_task_s_settled_wait() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (_, task) = planned(&rig, &mut slot);
+        let correlation = CorrelationId::mint(START, 9).expect("an id");
+        let delivery = DeliveryId::new(source(0), DeliveryKey::new("k1").expect("a valid key"));
+        let row = Row::new(delivery, RowKind::Wait(correlation));
+        let work = ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]);
+        claim(&mut slot, &work).expect("a claim");
+        let event = rig.shared.world.snapshot().events().next().map(|e| e.id);
+        let deadline = Timestamp::from_millis(START.as_millis() + 600_000);
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = WaitRequest::new(correlation, trigger, deadline, rule);
+        let handled = vec![event.expect("an event")];
+        let step = Step::new(handled, vec![wait], Vec::new(), StepEnd::Park);
+        let parked = fenced(&mut slot, step_verb(&step), |kernel, lease| {
+            kernel.commit_step(lease, step)
+        });
+        assert_eq!(parked, Some(Ok(())));
+        let base = rig.shared.world.snapshot();
+        let planned = &work.tasks[0];
+        let settle = |to: WaitState, of: Option<TaskId>| {
+            move |record: &mut Record| {
+                if let Record::Wait(wait) = record {
+                    wait.state = to;
+                    wait.task = of.unwrap_or(wait.task);
+                }
+            }
+        };
+        let after = |edit: &dyn Fn(&mut Record)| rows_after(&base, task, planned, true, edit);
+        assert_eq!(after(&|_| ()), [RowState::Open], "the wait is Open");
+        for settled in [
+            WaitState::Completed,
+            WaitState::TimedOut,
+            WaitState::Cancelled,
+        ] {
+            assert_eq!(
+                after(&settle(settled, None)),
+                [RowState::Closed],
+                "{settled:?}"
+            );
+        }
+        let stranger = TaskId::mint(START, 77).expect("an id");
+        assert_eq!(
+            after(&settle(WaitState::Completed, Some(stranger))),
+            [RowState::Open],
+            "another task's wait"
+        );
+        let unstored = |record: &mut Record| {
+            if let Record::Wait(wait) = record {
+                wait.correlation_id = CorrelationId::mint(START, 10).expect("an id");
+            }
+        };
+        assert_eq!(after(&unstored), [RowState::Open], "no wait under the id");
+    }
+
+    /// Each plan of a claim makes three port calls: the task's read, the store's time and the commit. A nested
+    /// step ahead of each of the eight commits puts the task again and moves the store clock, so the claim
+    /// answers `Contended` over a state that moved.
+    #[test]
+    fn a_contended_claim_is_held_on_the_state_it_ended_on() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (work, task) = planned(&rig, &mut slot);
+        let first = before_calls(&rig, A);
+        for plan in 0..8 {
+            let world = std::sync::Arc::clone(&rig.shared.world);
+            rig.engine.nest(A, first + 3 * plan + 2, move || {
+                put_again(&world, &Key::Task(task));
+                world.move_store(past(world.store_time()));
+            });
+        }
+        let began = slot.stamp();
+        assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
+        assert!(slot.lease().is_none());
+        assert!(
+            rig.engine.unused().is_empty(),
+            "each of the eight plans met its conflict"
+        );
+        assert_ne!(slot.stamp(), began, "the state moved under the claim");
+        assert_eq!(
+            claim(&mut slot, &work),
+            Ok(Did::Idle),
+            "the Contended claim waits for another change"
+        );
+        assert_eq!(starts(&rig, A, claims), 1);
+        let later = past(rig.shared.world.store_time());
+        rig.shared.world.move_store(later);
+        assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
+        assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
+        rig.engine.release();
     }
 
     #[test]
