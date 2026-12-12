@@ -2656,6 +2656,196 @@ the reference kernel removes the `invariants` term as issue 11 orders. `.config/
 `invariants` binary, and it still skips the first integrity binary, whose four cases fail while `propose_change`
 and the gate's refusals stay unbuilt. The cycle that makes invariants 7 and 8 pass removes that last term.
 
+### The oracle's predicates and end conditions
+
+Decision numbers in this entry and the three after it are those of the simulation rig's specification (#17).
+
+The simulation rig judges its runs with pure functions of `tod-core`, in the module `predicates`
+(`crates/tod-core/src/predicates`). They read values alone and call no port, no kernel transition and no
+operation id derivation, so they stand independent of the kernel they judge. Every function returns a `Tally`:
+its violations, each with the function's name, exactly one clause id as text and the key, source, delivery or
+planned task it concerns, and a count, by the function's name, of the instances whose premise held. An end
+condition also counts, by name, each accepted state below. `check_state` runs `i1_a`, `i1_b` and `i3_a`;
+`check_step` runs `i3_c`, `i3_d`, `i6_h` and `i2_a`; `check_end` runs `end_intake`, `end_operations`,
+`end_waits` and `end_work`; each joins the results in that order. `i5_e` and `i6_c` take further values and the
+caller runs them beside those entries. `Tally` carries `#[must_use]`, so every function that returns one warns
+when its result is dropped.
+
+A `Snapshot` holds the store's time, every record with its store version in key order, each source's pushed
+delivery keys in push order with the push ordinals of the stored and the acknowledged position (0 for the start,
+`n` for a position at the `n`th push, and a position past the last push keeps its own ordinal, so an
+acknowledgement ahead of the stored position fails I1.b also where no push lies between them), and each
+destination's held writes and `sends`. `Snapshot::new` keeps the last input under a repeated key or name. `stamped` copies it with another time, since the caller of `i5_e`
+stamps the store's time at the probe. A `RecordDiff` holds the keys whose store version differs between two
+snapshots, in key order: a new key, a key one snapshot lacks, and an equal record put again under a higher
+version all count. State functions read one snapshot; step functions read two consecutive snapshots and the
+later one's time, since a clock move takes no snapshot of its own.
+
+| Function | Kind | Clause and condition | Premise counted |
+|---|---|---|---|
+| `i1_a` | state | I1.a: each push at or before the stored position has a stored event with its delivery id, and the stored position lies at or before the last push | each push at or before the stored position |
+| `i1_b` | state | I1.b: the acknowledged position never passes the stored one, both read as push ordinals | each source acknowledged past 0 |
+| `i3_a` | state | I3.a: a `Handled` event with a correlation id has its wait stored and not `Open` | each such event |
+| `i5_e` | state, with a source and the probe's answer | I5.e with I5.f: the answer's state is one the snapshot allows (below) | each call |
+| `i3_c` | step | I3.c: a wait that is not `Open` before the step is equal after it, store version included | each such wait |
+| `i3_d` | step | I3.d: a wait enters `TimedOut` only where the later time is at or past its deadline: the deadline the earlier snapshot stores for the `Open` wait, or the wait's own stored deadline where it is first stored as `TimedOut` | each wait `TimedOut` after and `Open` or absent before |
+| `i6_h` | step | I6.h: a task that enters `Cancelled` stores a higher fencing token than the earlier snapshot stores for it; a task first stored as `Cancelled` fails, since only a cancel of a stored task stores `Cancelled` | each such task |
+| `i6_c` | step, with the task and the token of the lease of the verb in flight | I6.c and I6.d as one id, `I6.c, I6.d`: the snapshot before the difference stores the lease's token for the lease's task; I6.h: that task is not `Cancelled`. A token mismatch reports `I6.c, I6.d` alone, and I6.h stands where the token matches | each difference that is not empty and not exempt |
+| `i2_a` | step | I2.a: an operation stored before the step stands after it under the same id with the same task, destination and compartment, its task's `serves` and compartment unchanged where both store the task; an operation `Intended` in both snapshots may pass to another task that serves the same finding, both tasks in the operation's compartment in the earlier snapshot and the receiving one also in the later; a return to `Intended` fails | each operation stored before |
+
+`i6_c` reads no expiry and no time. The caller decides which differences belong to a fenced verb; the function
+judges the one it is given.
+
+### The oracle stays neutral where the contract is open
+
+- `i5_e` reads the last good check, or the cursor's creation before any check, and never the time of a stored
+  failure. Within `stale_after_ms` of it the one allowed state is `Unreadable` where a failure is stored, else
+  `Busy` where the source has a `Pending` event, else `Quiet`. Past it `Stale` is allowed where no failure is
+  stored, and `Stale` or `Unreadable` where one is: the kernel's choice, which the oracle does not judge. A wrong
+  answer is I5.f where a failure is stored within the bound, and I5.e everywhere else. A source with no cursor
+  allows no state. The caller judges a probe only where no commit applied and the store's time did not move
+  inside the call.
+- `i3_a` says nothing of a completion whose wait is already settled: one that lost to an earlier settlement may
+  stay `Pending`.
+- `i6_c` exempts a difference that changes exactly one record, an operation that the snapshot before holds as
+  `Dispatched` or `Unknown` with no receipt and that the later one stores in another state. That commit
+  records what the
+  destination answered and carries no fence, as decided for the reference kernel, so the exemption lifts both
+  the token and the cancel half. The exempt operation belongs to the lease's task: an outcome put on another
+  task's operation is judged like any other difference. What the destination answered is an outcome, so the
+  exempt commit moves the operation to `Confirmed`, `Failed` or `Unknown`, holds a receipt exactly where it
+  moves to `Confirmed`, and changes no field but the state and the receipt: the
+  reference kernel's outcome commit does exactly that, and a single-record commit that marks a send, rewrites
+  the payload's hash, puts a `Confirmed` outcome with no receipt or a `Failed` or `Unknown` one with a receipt,
+  answers an operation that already held a receipt, or puts the record again unchanged is judged like any
+  other. Before the exemption is granted, the earlier snapshot's log of the operation's own destination holds a
+  send of the operation's id, and for a `Confirmed` put a held write of that id with the put's receipt, as the
+  lead ruled on the fourth round's C7. For a `Failed` put the log holds no write of that id: a refusal leaves
+  nothing written, so a held write contradicts it (the delta round on pull request 92's head `21e7f7f`, C1). An
+  `Unknown` put stays exempt beside a held write, since a lost response leaves the write held. A put that this
+  evidence contradicts, such as a `Failed` put with no send or beside a held write, or a `Confirmed` put whose
+  receipt differs from the held write's, is judged like any other difference. The
+  snapshots and the lease are the exemption's inputs (decision 7); the logs are cumulative, so the send and the
+  write may come from any earlier call, and the evidence shows a possible outcome without naming the send that
+  answered.
+- `i6_h` judges the commit in which a task enters `Cancelled`, and no change of the holder or the expiry, so a
+  finish that clears the holder and keeps the token passes.
+- No rule reads what the first `dispatch` that meets an unknown outcome returns, the order of `dispatch`'s
+  refusals, or the result of a claim by the current holder or at the exact instant of expiry.
+
+### The end conditions, and how a row and a task are found
+
+The end conditions take the final snapshot and the plan's `ExpectedWork`: for each planned task its rows in
+order and whether the plan cancels it, and for each row the delivery id of its own arrival and its kind, a wait
+row with its correlation id or an effect row with its destination. `end_work` and `end_operations` read the
+expected work; `end_intake` and `end_waits` read the snapshot alone.
+
+A row's event is the stored event with the row's delivery id that carries no correlation id: a completion is no
+row's event, also in place of the first row's arrival. A planned task's stored task is the task that its first
+row's event is bound to, for every task, since a task that serves the goal has no finding to match on; a planned
+task with no such task counts as not `Done`, and so does a later plan entry whose first row's event is bound to
+a task that an earlier entry already matched, so one stored task and its writes stand for one plan entry. A
+row's operations are the stored operations of that task at the row's destination, and its operation is the
+first of them in key order; the effect rows of one planned task name distinct destinations, a rule of the plan,
+while the kernel may store operations of two effect kinds at one task and destination. A row's wait is the
+stored wait under the row's correlation id. A wait row is closed when its event is `Handled` and bound to the
+task and its wait is stored, belongs to the task and is not `Open`; an effect row is closed when its event is
+`Handled` and bound to the task and its operation is `Confirmed`.
+
+| End condition | Checks, each under one clause id | Premise counted |
+|---|---|---|
+| `end_intake` | I1.e: each distinct pushed delivery id has a stored event; the stored and the acknowledged length each cover every push | each distinct pushed delivery id |
+| `end_operations` | I2.i: each held write names a stored operation at the destination that holds it, `Confirmed` with that write's receipt, every held write included. I2.e: a `Confirmed` operation has its write held. I2.m: no operation of a task whose stored state is neither `Cancelled` nor blocked is `Intended` or `Dispatched`, and an `Unknown` operation with no write held has its id in its destination's `sends` | each stored operation |
+| `end_waits` | No wait is `Open`, and a `Completed` wait has a `Handled` event with its correlation id bound to the wait's task; it has no clause and reports its own name | each stored wait |
+| `end_work` | I6.i: each planned task is `Done`, or `Cancelled` where the plan cancels it, or blocked. I6.g: each row of a `Done` task is closed. I2.c: no row of any planned task has two operations | each planned task |
+
+A write is matched to an operation by the operation's stored id, at the operation's own destination. Blocked
+means that the task is neither `Done` nor `Cancelled` and one row's operation is `Unknown` with no write held. A
+blocked task need not close its other rows under I6.g, while I2.c still judges each of its effect rows. Each
+blocked task counts once as `blocked_task`, also where the plan cancels it and it has yet to reach `Cancelled`.
+A task that the plan cancels and that ends `Cancelled` with one row's operation `Unknown` and no write held
+also counts once as `blocked_task`, in a count beside the cancel that passes I6.i, as the lead ruled on round
+1's C12; its other rows are judged as any cancelled task's.
+The ticket says "not `Done`"; the specification
+says "left unfinished", and a `Cancelled` task is finished, so a task that the plan does not cancel and that
+ends `Cancelled` fails I6.i whatever its operations hold. Only a planned cancel stores `Cancelled`, so a correct
+kernel meets the stricter reading. Where the specification names two ids for one check, one is reported: I1.e for a
+pushed id with no event, I2.c for two operations of one task at one destination.
+
+Four states are accepted and counted by name. Decision 9 of the simulation rig's specification (#17) names
+three, because the contract has no rule for them yet, and the fourth, `operation_of_blocked_task` (by
+`end_operations`, one count for each exempted operation), comes from the lead's answer below:
+`lost_completion_pending` (by `end_waits`: a `Pending` event whose correlated wait is stored and settled, unbound
+or bound to the wait's task; a `Completed` wait counts as settled only beside a `Handled` completion bound to
+the wait's task, which the kernel stores in the commit that completes the wait; the final snapshot shows that
+such a completion exists, and says nothing on which event won), `pending_event_of_stopped_task` (by `end_work`: a
+`Pending` event bound to a task that is `Cancelled` or blocked) and `blocked_task` (by `end_work`: a blocked
+task, or a planned cancel behind an `Unknown` operation with no write held).
+
+I2.m and the other rows of a blocked task (the lead's answer to request `24-blocked-task-i2m`): for a blocked
+task "nothing is asserted on that task's other rows", and that sentence governs I2.m too, so an `Intended` or
+`Dispatched` operation on a planned effect row of a blocked task is no failure of I2.m. `end_operations` takes
+the expected work and reads the blocked tasks as `end_work` classifies them, through the same plan-entry match
+and the same rows: the exempt operations are those of a blocked planned task at the destination of one of its
+effect rows. Each operation exempted this way counts as the accepted state `operation_of_blocked_task`, so a
+run in which the exemption carried many rows shows it. An `Intended` or `Dispatched` operation of a task that no
+plan entry matches, of a task that holds no unanswered `Unknown` operation on a planned row, or at a destination
+that none of its rows names, fails I2.m unless the task is stored as `Cancelled`.
+
+### An operation keeps its id between two states
+
+The sealed cases judge a stored operation at a kill cut by its destination, task, compartment and hash, so a
+kernel that commits two intents with their ids swapped between destinations, and corrects them in a later
+commit, passes them. The oracle closes that gap with a step function, `i2_a`: an operation stored in the earlier
+of two snapshots stands in the later one under the same id, with the same task, destination and compartment,
+and a change fails under I2.a. The one change of task it allows is the replace rule of "The operation id hashes
+four inputs and nothing else": while an operation is `Intended`, a later request replaces its task, so an
+operation `Intended` in both snapshots may pass to another task that serves the same finding in the same
+compartment. Both tasks qualify in the earlier snapshot, and the receiving task still qualifies in the later
+one, so a commit that rewrites the receiving task's finding or compartment beside the transfer fails. A
+goal-serving task's operation id takes the task's id, so a goal-serving operation keeps its task, and from the
+dispatch mark on the task is fixed: a pair in which an operation returns to `Intended` from any other state
+fails I2.a. Where both snapshots store the task that keeps an operation, its `serves` and its compartment are
+equal in both, and a difference fails I2.a as a changed action under a kept id. The check compares those two
+stored fields and derives no id; the kernel test of issue #61 compares the derived id with the stored one
+(`24-operation-id-limits`). An operation's id at one task, effect kind and destination never changes, and two
+kinds at one task and destination are two ids. The operation record stores no effect kind, so the rule keys on
+the stored id, which the kind enters, and holds each id to its task and destination; a new id at a task and
+destination that already hold one may be another kind's, and `end_work`'s I2.c judges a row with two at the end.
+`check_step` runs `i2_a` after the three step functions of the table, so the engine's check after each change
+applies it to the state before and the state after. I2.a is the clause of invariant 2 that one logical action
+keeps one identity across attempts.
+
+### The oracle's value types
+
+The module's public structs take names other than the nine record names (`Snapshot`, `SourceLog`,
+`DestinationLog`, `HeldWrite`, `RecordDiff`, `ExpectedWork`, `PlannedTask`, `Row`, `Tally`, `Violation`), since
+the grader reads every `pub struct` of the core. `HeldWrite` stands beside the destination port's `Write`, whose
+fields a caller outside the port cannot set, so a test builds a held write by hand. The unit tests stand in the
+module's files and build every fixture by hand from the records' constructors; none runs the kernel.
+
+The plain values (`SourceLog`, `HeldWrite`, `DestinationLog`, `Row`, `PlannedTask`, `ExpectedWork`,
+`Violation`, `Tally`) keep public fields beside a constructor, in the records' own style, so the snapshot
+builder and an integration test that edits a snapshot reach every part. `Snapshot` keeps its maps private, so
+each record stands under its own key, and reads them through accessors and one method a record kind for the
+records of the kind (`events`, `tasks`, `waits`, `operations`, `cursors`) and one for a lookup by key.
+
+### The oracle's unit tests run each function over a table of its inputs
+
+A probe planted defects in the oracle, one at a time, and ran the unit tests against each. One edit of one
+passing history for each check left about half of the hand-written defects unseen: a defect that makes a check
+depend on one more input (the state of the wait's task, a second event, the binding of an event, a destination
+with no log) passes every single edit that keeps that input fixed. So each function also runs over every
+combination of the inputs its clause names, and each case compares the clauses and the counts with a table
+written from the decision text above: positions and event sets for `i1_a`, `i1_b` and `end_intake`; event and
+wait for `i3_a`; cursor, stored failure, pending event, age and answer for `i5_e`; wait states, times and
+deadlines for `i3_c` and `i3_d`; task states and tokens for `i6_h`; state pairs and changes for `i2_a`; lease
+task, token, difference, send and held write for `i6_c`; operation, task, receipt, write and send for `end_operations`; wait and
+completion for `end_waits`; task, plan and a pair of rows for `end_work`. One case a kind strips every record
+kind its functions do not name and compares the whole result with the full history's. The single edits stay,
+since each names the check it breaks. A table covers the inputs it lists and no others: a defect that reads an
+input outside every table still passes, and the pull request of the probe states the measured share.
+
 ## Local blob store
 
 ### A payload is a row of its compartment's file
@@ -3433,196 +3623,6 @@ narrows that sentence to the case's own directories. One helper, `tests/support/
 test binary, and its own tests show a link's target, a linked ancestor's other entries, and the contents of a
 bind mount, a link or another directory put at a recorded directory's name left whole, a store root reserved
 before `create` included.
-
-### The oracle's predicates and end conditions
-
-Decision numbers in this entry and the three after it are those of the simulation rig's specification (#17).
-
-The simulation rig judges its runs with pure functions of `tod-core`, in the module `predicates`
-(`crates/tod-core/src/predicates`). They read values alone and call no port, no kernel transition and no
-operation id derivation, so they stand independent of the kernel they judge. Every function returns a `Tally`:
-its violations, each with the function's name, exactly one clause id as text and the key, source, delivery or
-planned task it concerns, and a count, by the function's name, of the instances whose premise held. An end
-condition also counts, by name, each accepted state below. `check_state` runs `i1_a`, `i1_b` and `i3_a`;
-`check_step` runs `i3_c`, `i3_d`, `i6_h` and `i2_a`; `check_end` runs `end_intake`, `end_operations`,
-`end_waits` and `end_work`; each joins the results in that order. `i5_e` and `i6_c` take further values and the
-caller runs them beside those entries. `Tally` carries `#[must_use]`, so every function that returns one warns
-when its result is dropped.
-
-A `Snapshot` holds the store's time, every record with its store version in key order, each source's pushed
-delivery keys in push order with the push ordinals of the stored and the acknowledged position (0 for the start,
-`n` for a position at the `n`th push, and a position past the last push keeps its own ordinal, so an
-acknowledgement ahead of the stored position fails I1.b also where no push lies between them), and each
-destination's held writes and `sends`. `Snapshot::new` keeps the last input under a repeated key or name. `stamped` copies it with another time, since the caller of `i5_e`
-stamps the store's time at the probe. A `RecordDiff` holds the keys whose store version differs between two
-snapshots, in key order: a new key, a key one snapshot lacks, and an equal record put again under a higher
-version all count. State functions read one snapshot; step functions read two consecutive snapshots and the
-later one's time, since a clock move takes no snapshot of its own.
-
-| Function | Kind | Clause and condition | Premise counted |
-|---|---|---|---|
-| `i1_a` | state | I1.a: each push at or before the stored position has a stored event with its delivery id, and the stored position lies at or before the last push | each push at or before the stored position |
-| `i1_b` | state | I1.b: the acknowledged position never passes the stored one, both read as push ordinals | each source acknowledged past 0 |
-| `i3_a` | state | I3.a: a `Handled` event with a correlation id has its wait stored and not `Open` | each such event |
-| `i5_e` | state, with a source and the probe's answer | I5.e with I5.f: the answer's state is one the snapshot allows (below) | each call |
-| `i3_c` | step | I3.c: a wait that is not `Open` before the step is equal after it, store version included | each such wait |
-| `i3_d` | step | I3.d: a wait enters `TimedOut` only where the later time is at or past its deadline: the deadline the earlier snapshot stores for the `Open` wait, or the wait's own stored deadline where it is first stored as `TimedOut` | each wait `TimedOut` after and `Open` or absent before |
-| `i6_h` | step | I6.h: a task that enters `Cancelled` stores a higher fencing token than the earlier snapshot stores for it; a task first stored as `Cancelled` fails, since only a cancel of a stored task stores `Cancelled` | each such task |
-| `i6_c` | step, with the task and the token of the lease of the verb in flight | I6.c and I6.d as one id, `I6.c, I6.d`: the snapshot before the difference stores the lease's token for the lease's task; I6.h: that task is not `Cancelled`. A token mismatch reports `I6.c, I6.d` alone, and I6.h stands where the token matches | each difference that is not empty and not exempt |
-| `i2_a` | step | I2.a: an operation stored before the step stands after it under the same id with the same task, destination and compartment, its task's `serves` and compartment unchanged where both store the task; an operation `Intended` in both snapshots may pass to another task that serves the same finding, both tasks in the operation's compartment in the earlier snapshot and the receiving one also in the later; a return to `Intended` fails | each operation stored before |
-
-`i6_c` reads no expiry and no time. The caller decides which differences belong to a fenced verb; the function
-judges the one it is given.
-
-### The oracle stays neutral where the contract is open
-
-- `i5_e` reads the last good check, or the cursor's creation before any check, and never the time of a stored
-  failure. Within `stale_after_ms` of it the one allowed state is `Unreadable` where a failure is stored, else
-  `Busy` where the source has a `Pending` event, else `Quiet`. Past it `Stale` is allowed where no failure is
-  stored, and `Stale` or `Unreadable` where one is: the kernel's choice, which the oracle does not judge. A wrong
-  answer is I5.f where a failure is stored within the bound, and I5.e everywhere else. A source with no cursor
-  allows no state. The caller judges a probe only where no commit applied and the store's time did not move
-  inside the call.
-- `i3_a` says nothing of a completion whose wait is already settled: one that lost to an earlier settlement may
-  stay `Pending`.
-- `i6_c` exempts a difference that changes exactly one record, an operation that the snapshot before holds as
-  `Dispatched` or `Unknown` with no receipt and that the later one stores in another state. That commit
-  records what the
-  destination answered and carries no fence, as decided for the reference kernel, so the exemption lifts both
-  the token and the cancel half. The exempt operation belongs to the lease's task: an outcome put on another
-  task's operation is judged like any other difference. What the destination answered is an outcome, so the
-  exempt commit moves the operation to `Confirmed`, `Failed` or `Unknown`, holds a receipt exactly where it
-  moves to `Confirmed`, and changes no field but the state and the receipt: the
-  reference kernel's outcome commit does exactly that, and a single-record commit that marks a send, rewrites
-  the payload's hash, puts a `Confirmed` outcome with no receipt or a `Failed` or `Unknown` one with a receipt,
-  answers an operation that already held a receipt, or puts the record again unchanged is judged like any
-  other. Before the exemption is granted, the earlier snapshot's log of the operation's own destination holds a
-  send of the operation's id, and for a `Confirmed` put a held write of that id with the put's receipt, as the
-  lead ruled on the fourth round's C7. For a `Failed` put the log holds no write of that id: a refusal leaves
-  nothing written, so a held write contradicts it (the delta round on pull request 92's head `21e7f7f`, C1). An
-  `Unknown` put stays exempt beside a held write, since a lost response leaves the write held. A put that this
-  evidence contradicts, such as a `Failed` put with no send or beside a held write, or a `Confirmed` put whose
-  receipt differs from the held write's, is judged like any other difference. The
-  snapshots and the lease are the exemption's inputs (decision 7); the logs are cumulative, so the send and the
-  write may come from any earlier call, and the evidence shows a possible outcome without naming the send that
-  answered.
-- `i6_h` judges the commit in which a task enters `Cancelled`, and no change of the holder or the expiry, so a
-  finish that clears the holder and keeps the token passes.
-- No rule reads what the first `dispatch` that meets an unknown outcome returns, the order of `dispatch`'s
-  refusals, or the result of a claim by the current holder or at the exact instant of expiry.
-
-### The end conditions, and how a row and a task are found
-
-The end conditions take the final snapshot and the plan's `ExpectedWork`: for each planned task its rows in
-order and whether the plan cancels it, and for each row the delivery id of its own arrival and its kind, a wait
-row with its correlation id or an effect row with its destination. `end_work` and `end_operations` read the
-expected work; `end_intake` and `end_waits` read the snapshot alone.
-
-A row's event is the stored event with the row's delivery id that carries no correlation id: a completion is no
-row's event, also in place of the first row's arrival. A planned task's stored task is the task that its first
-row's event is bound to, for every task, since a task that serves the goal has no finding to match on; a planned
-task with no such task counts as not `Done`, and so does a later plan entry whose first row's event is bound to
-a task that an earlier entry already matched, so one stored task and its writes stand for one plan entry. A
-row's operations are the stored operations of that task at the row's destination, and its operation is the
-first of them in key order; the effect rows of one planned task name distinct destinations, a rule of the plan,
-while the kernel may store operations of two effect kinds at one task and destination. A row's wait is the
-stored wait under the row's correlation id. A wait row is closed when its event is `Handled` and bound to the
-task and its wait is stored, belongs to the task and is not `Open`; an effect row is closed when its event is
-`Handled` and bound to the task and its operation is `Confirmed`.
-
-| End condition | Checks, each under one clause id | Premise counted |
-|---|---|---|
-| `end_intake` | I1.e: each distinct pushed delivery id has a stored event; the stored and the acknowledged length each cover every push | each distinct pushed delivery id |
-| `end_operations` | I2.i: each held write names a stored operation at the destination that holds it, `Confirmed` with that write's receipt, every held write included. I2.e: a `Confirmed` operation has its write held. I2.m: no operation of a task whose stored state is neither `Cancelled` nor blocked is `Intended` or `Dispatched`, and an `Unknown` operation with no write held has its id in its destination's `sends` | each stored operation |
-| `end_waits` | No wait is `Open`, and a `Completed` wait has a `Handled` event with its correlation id bound to the wait's task; it has no clause and reports its own name | each stored wait |
-| `end_work` | I6.i: each planned task is `Done`, or `Cancelled` where the plan cancels it, or blocked. I6.g: each row of a `Done` task is closed. I2.c: no row of any planned task has two operations | each planned task |
-
-A write is matched to an operation by the operation's stored id, at the operation's own destination. Blocked
-means that the task is neither `Done` nor `Cancelled` and one row's operation is `Unknown` with no write held. A
-blocked task need not close its other rows under I6.g, while I2.c still judges each of its effect rows. Each
-blocked task counts once as `blocked_task`, also where the plan cancels it and it has yet to reach `Cancelled`.
-A task that the plan cancels and that ends `Cancelled` with one row's operation `Unknown` and no write held
-also counts once as `blocked_task`, in a count beside the cancel that passes I6.i, as the lead ruled on round
-1's C12; its other rows are judged as any cancelled task's.
-The ticket says "not `Done`"; the specification
-says "left unfinished", and a `Cancelled` task is finished, so a task that the plan does not cancel and that
-ends `Cancelled` fails I6.i whatever its operations hold. Only a planned cancel stores `Cancelled`, so a correct
-kernel meets the stricter reading. Where the specification names two ids for one check, one is reported: I1.e for a
-pushed id with no event, I2.c for two operations of one task at one destination.
-
-Four states are accepted and counted by name. Decision 9 of the simulation rig's specification (#17) names
-three, because the contract has no rule for them yet, and the fourth, `operation_of_blocked_task` (by
-`end_operations`, one count for each exempted operation), comes from the lead's answer below:
-`lost_completion_pending` (by `end_waits`: a `Pending` event whose correlated wait is stored and settled, unbound
-or bound to the wait's task; a `Completed` wait counts as settled only beside a `Handled` completion bound to
-the wait's task, which the kernel stores in the commit that completes the wait; the final snapshot shows that
-such a completion exists, and says nothing on which event won), `pending_event_of_stopped_task` (by `end_work`: a
-`Pending` event bound to a task that is `Cancelled` or blocked) and `blocked_task` (by `end_work`: a blocked
-task, or a planned cancel behind an `Unknown` operation with no write held).
-
-I2.m and the other rows of a blocked task (the lead's answer to request `24-blocked-task-i2m`): for a blocked
-task "nothing is asserted on that task's other rows", and that sentence governs I2.m too, so an `Intended` or
-`Dispatched` operation on a planned effect row of a blocked task is no failure of I2.m. `end_operations` takes
-the expected work and reads the blocked tasks as `end_work` classifies them, through the same plan-entry match
-and the same rows: the exempt operations are those of a blocked planned task at the destination of one of its
-effect rows. Each operation exempted this way counts as the accepted state `operation_of_blocked_task`, so a
-run in which the exemption carried many rows shows it. An `Intended` or `Dispatched` operation of a task that no
-plan entry matches, of a task that holds no unanswered `Unknown` operation on a planned row, or at a destination
-that none of its rows names, fails I2.m unless the task is stored as `Cancelled`.
-
-### An operation keeps its id between two states
-
-The sealed cases judge a stored operation at a kill cut by its destination, task, compartment and hash, so a
-kernel that commits two intents with their ids swapped between destinations, and corrects them in a later
-commit, passes them. The oracle closes that gap with a step function, `i2_a`: an operation stored in the earlier
-of two snapshots stands in the later one under the same id, with the same task, destination and compartment,
-and a change fails under I2.a. The one change of task it allows is the replace rule of "The operation id hashes
-four inputs and nothing else": while an operation is `Intended`, a later request replaces its task, so an
-operation `Intended` in both snapshots may pass to another task that serves the same finding in the same
-compartment. Both tasks qualify in the earlier snapshot, and the receiving task still qualifies in the later
-one, so a commit that rewrites the receiving task's finding or compartment beside the transfer fails. A
-goal-serving task's operation id takes the task's id, so a goal-serving operation keeps its task, and from the
-dispatch mark on the task is fixed: a pair in which an operation returns to `Intended` from any other state
-fails I2.a. Where both snapshots store the task that keeps an operation, its `serves` and its compartment are
-equal in both, and a difference fails I2.a as a changed action under a kept id. The check compares those two
-stored fields and derives no id; the kernel test of issue #61 compares the derived id with the stored one
-(`24-operation-id-limits`). An operation's id at one task, effect kind and destination never changes, and two
-kinds at one task and destination are two ids. The operation record stores no effect kind, so the rule keys on
-the stored id, which the kind enters, and holds each id to its task and destination; a new id at a task and
-destination that already hold one may be another kind's, and `end_work`'s I2.c judges a row with two at the end.
-`check_step` runs `i2_a` after the three step functions of the table, so the engine's check after each change
-applies it to the state before and the state after. I2.a is the clause of invariant 2 that one logical action
-keeps one identity across attempts.
-
-### The oracle's value types
-
-The module's public structs take names other than the nine record names (`Snapshot`, `SourceLog`,
-`DestinationLog`, `HeldWrite`, `RecordDiff`, `ExpectedWork`, `PlannedTask`, `Row`, `Tally`, `Violation`), since
-the grader reads every `pub struct` of the core. `HeldWrite` stands beside the destination port's `Write`, whose
-fields a caller outside the port cannot set, so a test builds a held write by hand. The unit tests stand in the
-module's files and build every fixture by hand from the records' constructors; none runs the kernel.
-
-The plain values (`SourceLog`, `HeldWrite`, `DestinationLog`, `Row`, `PlannedTask`, `ExpectedWork`,
-`Violation`, `Tally`) keep public fields beside a constructor, in the records' own style, so the snapshot
-builder and an integration test that edits a snapshot reach every part. `Snapshot` keeps its maps private, so
-each record stands under its own key, and reads them through accessors and one method a record kind for the
-records of the kind (`events`, `tasks`, `waits`, `operations`, `cursors`) and one for a lookup by key.
-
-### The oracle's unit tests run each function over a table of its inputs
-
-A probe planted defects in the oracle, one at a time, and ran the unit tests against each. One edit of one
-passing history for each check left about half of the hand-written defects unseen: a defect that makes a check
-depend on one more input (the state of the wait's task, a second event, the binding of an event, a destination
-with no log) passes every single edit that keeps that input fixed. So each function also runs over every
-combination of the inputs its clause names, and each case compares the clauses and the counts with a table
-written from the decision text above: positions and event sets for `i1_a`, `i1_b` and `end_intake`; event and
-wait for `i3_a`; cursor, stored failure, pending event, age and answer for `i5_e`; wait states, times and
-deadlines for `i3_c` and `i3_d`; task states and tokens for `i6_h`; state pairs and changes for `i2_a`; lease
-task, token, difference, send and held write for `i6_c`; operation, task, receipt, write and send for `end_operations`; wait and
-completion for `end_waits`; task, plan and a pair of rows for `end_work`. One case a kind strips every record
-kind its functions do not name and compares the whole result with the full history's. The single edits stay,
-since each names the check it breaks. A table covers the inputs it lists and no others: a defect that reads an
-input outside every table still passes, and the pull request of the probe states the measured share.
 
 ## SQLite record store
 
