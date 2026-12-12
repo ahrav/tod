@@ -27,10 +27,11 @@ fn only_blob(evidence: &[EvidenceRef]) -> Option<ContentHash> {
 impl Kernel {
     /// Judges `Evidence` and then `ProtectedCheck` for `task`, whose step names the operations `requested`, and
     /// returns the keys and store versions the finishing commit checks: each scope of the chain, each counted
-    /// link and the result it counted, or `None` where a second walk yields a different sequence of (id, store
-    /// version) pairs, so the step plans again. The links are walked again where a link counts or where the
-    /// links fill one page or more, and the results where they fill one page or more. A stage that fails
-    /// returns `Unproven` with its name; a refusal over the results runs the same second walks first.
+    /// link and the result it counted. `judge_finish` returns `None` when the two walks yield different sequences
+    /// of (id, store version) pairs or a refusal finds a moved scope row.
+    /// `judge_finish` walks the links again if any link counts or the links fill at least one page. It walks the
+    /// results again if they fill at least one page. A stage that fails returns `Unproven` with its name; a
+    /// refusal over the results runs the same second walks first.
     pub(super) fn judge_finish<'a>(
         &self,
         task: &Task,
@@ -136,7 +137,6 @@ impl Kernel {
                 cited.push((*first, claim.state, claim.id, version));
             }
         })?;
-        // A refusal, like a pass, stands only where the second walks find the rows the verdict read.
         let claim_id = |claim: &Claim| claim.id;
         let coherent = self.unmoved(&owner_links, &walked, link_id)?
             && (results.len() < PageLimit::MAX.get()

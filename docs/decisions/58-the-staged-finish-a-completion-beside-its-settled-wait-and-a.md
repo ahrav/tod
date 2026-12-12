@@ -61,23 +61,26 @@ stays `Running` and a later finish is judged afresh.
   the rustdoc of `Claim.evidence` in the sealed record file states it at the contract's next freeze.
 - The finish reads through indexed entries with the host's own reach, never through `read`. Its commit puts the
   task under the version read first, which guards the set of the task's operations, and checks each scope of the
-  chain and each counted link with its counted claim. A moved guard starts a fresh judgment, so a result that turns
-  `Disputed` under the finish gives `Unproven(ProtectedCheck)`. Before a passing verdict stands, and before a
+  chain and each counted link with its counted claim. A moved guard starts a fresh judgment, so a counted result that
+  turns `Disputed` under the finish gives `Unproven(ProtectedCheck)`. Before a passing verdict stands, and before a
   refusal over the results stands, the finish walks `OwnerLinkTo` again where a link counts or where the links
   filled a page or more, and `ResultOf` again where the results filled a page or more; where either walk returns
   other ids or versions, the step plans again, within the bound on attempts that every plan has; a state that
   fails in both readings is still refused. Each refusal of the stage, over an unresolved chain, a malformed counted
   link, a `Disputed` result or a link with no `Verified` one, first reads again each scope row the chain read,
-  absent keys included, and the step plans again where one moved, so a peer commit confined to scope rows, such as
-  a grant swapped between a child and its parent, refuses no finish that each committed state passes. A counted
-  link whose evidence holds other than one blob is refused from the page that holds it. A walk shorter than one
-  page is one read. The second walk compares (id, store version) pairs as each page is read and keeps no second
-  copy of the records. As "What waits" below says, the second walks make the step plan again on a change, between
-  the first read and the second walk, to a row the first walk returned, and on a row that entered the entry in that
-  span and that the second walk returns; a row that enters and leaves between the walks, a judging row that enters
-  behind both walks' cursors and stays through the commit, and the other rows that paragraph names escape them, and
-  only a revision of the finding that every link and result writer advances closes those cases. A verdict over
-  more links than the transaction bound holds, about thirty under a chain of two, is refused `TooLarge`.
+  absent keys included, and the step plans again where one moved. A finishing commit past the transaction bound
+  reads those scope rows again in the same way before it goes to the store. So a peer commit confined to scope
+  rows, such as a grant swapped between a child and its parent, refuses no finish that each committed state passes,
+  with `Unproven(ProtectedCheck)` or with `TooLarge`. A counted link whose evidence holds other than one blob is
+  refused from the page that holds it. A walk shorter than one page is one read. The second walk compares (id, store
+  version) pairs as each page is read and keeps no second copy of the records. As "What waits" below says, the
+  second walks make the step plan again on a change, made before the second walk read its page, to a row the first
+  walk returned, and on a row that entered the entry in that span and that the second walk returns; a change to a
+  row the commit does not check after that row's last read, a row that enters and leaves between the walks, a
+  judging row that enters behind both walks' cursors and stays through the commit, and the other rows that
+  paragraph names escape them, and only a revision of the finding that every link and result writer advances
+  closes those cases. A verdict over more links than the transaction bound holds, about thirty under a chain of
+  two, is refused `TooLarge` where the chain's scope rows still hold the versions the finish read.
 
 This answers, for this package, the sentence of the integrity specification (#23) that left several results on
 one judge link to the checker's package: a `Disputed` result on a link's copy fails the link whatever stands beside
@@ -131,16 +134,19 @@ an open wait of the task after its commit, and a finishing step with a bare mark
 What waits: a registration that overlaps a finish under one lease is not seen by that finish, since a
 registration puts no task row. The finish's reads span two entries and their pages with no shared snapshot. Its
 commit checks each scope of the chain, each counted link and its counted claim, so a change to one of those rows
-stops that attempt. The second walks above make the step plan again on a change, between the first read and the
-second walk, to a row the first walk returned, and on a row that entered the entry in that span. A change after the
-second walk to a row the commit does not check, a row that enters and leaves between the walks, a link first
-committed after a single-read walk of links of which none counts, and a result first committed after a
-single-read walk of results escape these walks. Two walks can also return equal sequences of a paged entry while
-its rows moved between their pages: a judging row that enters behind both walks' cursors and stays through the
-commit escapes the two equal walks, so `Done` can commit where no committed state passed `ProtectedCheck`. The
-closure is a revision for each finding that every link and result writer advances in its own commit, read ahead
-of both walks and guarded by the finishing commit. The kernel has no writer of links or results yet, and the first
-ticket that adds one owes that revision.
+stops that attempt. The second walks make the step plan again where the second walk returns other ids or versions
+than the first: on a change, made before the second walk read its page, to a row the first walk returned, and on a
+row that entered the entry in that span and that the second walk returns. A change to a row the commit does not
+check, made after that row's last read, escapes these walks: a second result on a counted link's copy that turns
+`Disputed` after a single-read walk of results, a `cites` link retyped to `judges` after a single-read walk of
+links of which none counts, and a change made during a second walk of several pages to a row whose page that walk
+has read. A row that enters and leaves between the walks, a link first committed after a single-read walk of links
+of which none counts, and a result first committed after a single-read walk of results escape as well. Two walks
+can also return equal sequences of a paged entry while its rows moved between their pages: a judging row that
+enters behind both walks' cursors and stays through the commit escapes the two equal walks, so `Done` can commit
+where no committed state passed `ProtectedCheck`. The closure is a revision for each finding that every link and
+result writer advances in its own commit, read ahead of both walks and guarded by the finishing commit. The kernel
+has no writer of links or results yet, and the first ticket that adds one owes that revision.
 
 **What the mutation runs added.** cargo-mutants over `tod-kernel` and `crates/tod-core/src/machines.rs` left ten
 mutants alive. Five get rows in the three graded cases of `crates/tod-kernel/tests/acceptance_p3_finish.rs`.
