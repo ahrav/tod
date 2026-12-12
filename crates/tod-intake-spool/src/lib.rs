@@ -235,7 +235,9 @@ impl IntakeSpool {
         if let Some(live) = &live {
             share(live, std::time::Instant::now())?;
         }
-        Self::adopt(connection, live, Some(base), &|_| Ok(()))
+        Self::adopt(connection, &dir.join(FILE_NAME), live, Some(base), &|_| {
+            Ok(())
+        })
     }
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
@@ -300,13 +302,14 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) => {
                         share(&live, started)?;
-                        return Self::adopt(kept(&connect, &path)?, Some(live), Some(base), sync);
+                        let kept = kept(&connect, &path)?;
+                        return Self::adopt(kept, &path, Some(live), Some(base), sync);
                     }
                     // An engine connection holds the file: beside live handles it is theirs.
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive && code & 0xff == 5 =>
                     {
-                        return Self::adopt(kept(&connect, &path)?, Some(live), None, sync);
+                        return Self::adopt(kept(&connect, &path)?, &path, Some(live), None, sync);
                     }
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive || code & 0xff == 5 =>
@@ -325,9 +328,11 @@ impl IntakeSpool {
     }
 
     /// `adopt` ends `create` and `open`. With the close checkpoint held, it checks the file on `connection`
-    /// again, registers the size check, sets `synchronous=FULL` and syncs `live` through `sync`.
+    /// again, registers the size check, sets `synchronous=FULL` and syncs `live` through `sync`. `path`
+    /// identifies the main database file.
     fn adopt(
         connection: Connection,
+        path: &Path,
         live: Option<File>,
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -370,10 +375,7 @@ impl IntakeSpool {
         if let Some(live) = &live
             && let Err(error) = sync(live)
         {
-            let log = connection
-                .path()
-                .map(|path| sidecar(Path::new(path), "-wal"));
-            if log.is_some_and(|log| fs::symlink_metadata(log).is_ok_and(|log| log.len() == 0)) {
+            if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
                 connection
                     .set_db_config(HOLD, false)
                     .map_err(OpenError::engine(HOLD_STEP))?;

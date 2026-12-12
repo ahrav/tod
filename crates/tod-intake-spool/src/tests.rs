@@ -88,6 +88,7 @@ fn other(dir: &Path, wait: Duration) -> Connection {
 fn short(dir: &Path) -> IntakeSpool {
     IntakeSpool::adopt(
         other(dir, Duration::from_millis(20)),
+        &dir.join(FILE_NAME),
         None,
         None,
         &File::sync_all,
@@ -850,7 +851,8 @@ fn adopt_raises_a_lowered_synchronous_to_full() {
     lowered
         .execute_batch("PRAGMA synchronous = OFF")
         .expect("lower the level");
-    let handle = IntakeSpool::adopt(lowered, None, None, &File::sync_all).expect("adopt");
+    let handle = IntakeSpool::adopt(lowered, &dir.join(FILE_NAME), None, None, &File::sync_all)
+        .expect("adopt");
     let level: i64 = handle
         .lock()
         .as_ref()
@@ -883,7 +885,14 @@ fn a_refusal_whose_rollback_fails_closes_the_handle() {
             _ => Authorization::Allow,
         }))
         .expect("install the authorizer");
-    let handle = IntakeSpool::adopt(connection, None, None, &File::sync_all).expect("adopt");
+    let handle = IntakeSpool::adopt(
+        connection,
+        &dir.join(FILE_NAME),
+        None,
+        None,
+        &File::sync_all,
+    )
+    .expect("adopt");
     let refused = handle.append(&name, &arrival("b")).expect_err("refused");
     assert_eq!(
         refused.kind(),
@@ -1053,7 +1062,14 @@ fn hooked(
             Authorization::Allow
         }))
         .expect("install the authorizer");
-    IntakeSpool::adopt(connection, None, None, &File::sync_all).expect("adopt the connection")
+    IntakeSpool::adopt(
+        connection,
+        &dir.join(FILE_NAME),
+        None,
+        None,
+        &File::sync_all,
+    )
+    .expect("adopt the connection")
 }
 
 #[test]
@@ -1939,7 +1955,14 @@ fn header_refusal_precedes_schema_settings_or_writing_statements() {
             }))
             .unwrap();
         assert_eq!(
-            IntakeSpool::adopt(connection, None, None, &File::sync_all).unwrap_err(),
+            IntakeSpool::adopt(
+                connection,
+                &dir.join(FILE_NAME),
+                None,
+                None,
+                &File::sync_all
+            )
+            .unwrap_err(),
             reason
         );
         assert!(!denied.load(Ordering::Relaxed));
@@ -3808,41 +3831,51 @@ fn a_failed_sync_of_the_directory_handle_refuses_open() {
 #[test]
 fn a_failed_sync_on_a_first_open_takes_the_log_it_made_away() {
     use std::cell::Cell;
-    let mut case = case("held-sync-fresh-log");
-    let (dir, created) = spool(&mut case);
-    let name = source("producer");
-    created.append(&name, &arrival("a")).expect("append");
-    drop(created);
-    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
-    assert!(super::absent(&log), "a clean close removes the log");
+    use std::os::unix::ffi::OsStrExt;
     let failed = |_: &File| Err(std::io::Error::from_raw_os_error(5));
     let sync_error = Err(OpenError::Failed {
         step: super::DIR_SYNC,
         code: 5,
     });
-    let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failed);
-    assert_eq!(refused.map(drop), sync_error, "the first open refuses");
-    assert!(
-        super::absent(&log),
-        "the log the refused open made leaves with its connection"
-    );
-    let made = Cell::new(None);
-    let sync = |handle: &File| {
-        made.set(Some(!super::absent(&log)));
-        handle.sync_all()
-    };
-    let opened = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &sync)
-        .expect("the next open");
-    assert_eq!(
-        made.get(),
-        Some(true),
-        "the next open makes the log again and syncs the directory"
-    );
-    assert_eq!(opened.last(&name), Ok(at(BASE + 1)), "the delivery stands");
-    drop(opened);
-    case.remove();
-
-    let mut case = self::case("held-sync-framed-log");
+    for name in [&b"spool"[..], b"spool-\xff"] {
+        let mut case = case("held-sync-fresh-log");
+        let dir = case.dir(case.path().join(std::ffi::OsStr::from_bytes(name)));
+        case.database(dir.join(FILE_NAME));
+        let created = IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create");
+        let source = source("producer");
+        created.append(&source, &arrival("a")).expect("append");
+        drop(created);
+        let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+        assert!(super::absent(&log), "a clean close removes the log");
+        let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failed);
+        assert_eq!(refused.map(drop), sync_error, "the first open refuses");
+        assert!(
+            super::absent(&log),
+            "the log the refused open made leaves with its connection, also where the directory's name is no UTF-8: {}",
+            dir.display()
+        );
+        let made = Cell::new(None);
+        let sync = |handle: &File| {
+            made.set(Some(!super::absent(&log)));
+            handle.sync_all()
+        };
+        let opened = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &sync)
+            .expect("the next open");
+        assert_eq!(
+            made.get(),
+            Some(true),
+            "the next open makes the log again and syncs the directory"
+        );
+        assert_eq!(
+            opened.last(&source),
+            Ok(at(BASE + 1)),
+            "the delivery stands"
+        );
+        drop(opened);
+        case.remove();
+    }
+    let name = source("producer");
+    let mut case = case("held-sync-framed-log");
     let (dir, log) = logged(&mut case, 512, &[arrival("a")]);
     let main = dir.join(FILE_NAME);
     let (file, frames) = (

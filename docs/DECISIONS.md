@@ -5246,7 +5246,9 @@ holds frames keeps its bytes and its held checkpoint, so a refused open changes 
 a log that another connection shares stays, since the engine removes a log only at the last connection's close.
 The case `a_failed_sync_on_a_first_open_takes_the_log_it_made_away` failed on the parent, where the empty log
 stood after the refusal. It checks the order of the calls and the files' names and bytes; it is no evidence of a
-power loss.
+power loss. `adopt` finds the log by the native path of `spool.db` that `open` and `create` pass it, since the
+engine's text name of the file is none where a component of the path is no UTF-8; the case's row beneath a
+directory whose name holds the byte 0xff failed while the log was found through the engine's name.
 
 ### The spool's writes keep the log within the frame bound
 
