@@ -503,6 +503,8 @@ enum Fault {
     AnswersTheLatestAsker,
     /// When the named run has request `seq` outstanding, every such run in `Seen::runs` receives the reply.
     AnswersEveryAsker,
+    /// A repeated `stop` of one id returns `Ok` and keeps the run's state.
+    RepeatedStopKeepsTheRun,
 }
 
 /// The in-memory runner with the rule `fault` broken; with `None` it passes every call through.
@@ -651,6 +653,9 @@ impl Runner for Wrong {
                 seen.runs.iter().map(|(_, inner)| *inner).collect(),
             )
         };
+        if repeated && self.fault == Some(Fault::RepeatedStopKeepsTheRun) {
+            return Ok(());
+        }
         let every = match self.fault {
             Some(Fault::StopsEveryRun) => true,
             Some(Fault::SecondStopStopsEveryRun) => repeated,
@@ -779,6 +784,14 @@ fn the_poll_suite_fails_an_answer_that_reaches_every_asking_run() {
     the_poll_suite_fails(
         Fault::AnswersEveryAsker,
         "an answer to one run leaves another run's request outstanding",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_stop_that_keeps_the_run_after_a_refused_stop() {
+    the_poll_suite_fails(
+        Fault::RepeatedStopKeepsTheRun,
+        "a stop under an id that an earlier stop was refused for ends its run",
     );
 }
 

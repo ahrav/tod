@@ -688,6 +688,11 @@ pub fn conformance_polls(
         "the refused calls left the id free: its run hands over request 1"
     );
     assert_eq!(runner.stop(fresh), Ok(()), "stop on a live run is Ok");
+    assert_eq!(
+        runner.poll(fresh),
+        Ok(stopped_end),
+        "a stop under an id that an earlier stop was refused for ends its run"
+    );
 }
 
 /// Panics unless `result` is an error of kind `Refused`; the message names `why` and the result.
