@@ -1529,8 +1529,12 @@ fn a_read_returns_the_lesser_of_max_and_the_deliveries_after_its_start() {
 /// A spool directory as `create` leaves it before the engine opens the file: mode 0700, with an empty
 /// `spool.db` of mode 0600. Returns the directory.
 fn unlaid(case: &mut Scratch) -> PathBuf {
+    unlaid_at(case.spool("spool"))
+}
+
+/// `unlaid` at `dir`, a recorded spool directory whose parent exists.
+fn unlaid_at(dir: PathBuf) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let dir = case.spool("spool");
     std::fs::create_dir(&dir).expect("make the directory");
     std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).expect("set 0700");
     let path = dir.join(FILE_NAME);
@@ -2794,7 +2798,11 @@ fn small_pages(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
 
 /// A laid spool whose main file has pages of `page` bytes.
 fn paged(case: &mut Scratch, page: u32) -> (PathBuf, IntakeSpool) {
-    let dir = unlaid(case);
+    paged_at(unlaid(case), page)
+}
+
+/// `paged` at `dir`, a directory that `unlaid_at` made.
+fn paged_at(dir: PathBuf, page: u32) -> (PathBuf, IntakeSpool) {
     let connection = connect(&dir.join(FILE_NAME)).expect("connect");
     connection
         .execute_batch(&format!("PRAGMA page_size = {page}"))
@@ -3135,7 +3143,11 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
 /// `paged` with the layout folded into `spool.db`, the handle's automatic and close checkpoints off, and
 /// `arrivals` appended into the log; returns the directory and the log's path.
 fn logged(case: &mut Scratch, page: u32, arrivals: &[Arrival]) -> (PathBuf, PathBuf) {
-    let (dir, handle) = paged(case, page);
+    logged_at(paged(case, page), arrivals)
+}
+
+/// `logged` on the directory and handle that `paged` or `paged_at` returned.
+fn logged_at((dir, handle): (PathBuf, IntakeSpool), arrivals: &[Arrival]) -> (PathBuf, PathBuf) {
     {
         let kept = handle.lock();
         let connection = kept.as_ref().expect("a live connection");
@@ -3388,12 +3400,35 @@ fn a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_
 /// `a_long_log_is_counted_by_the_page_size_its_valid_header_shares_with_the_main_file`, with no bytes written.
 #[test]
 fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes() {
-    let mut case = case("log-room");
-    let (dir, log) = logged(&mut case, 1_024, &[arrival("a")]);
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+    for parent in [None, Some(std::ffi::OsStr::from_bytes(b"\xff"))] {
+        let mut case = case("log-room");
+        let (dir, log) = match parent {
+            None => logged(&mut case, 1_024, &[arrival("a")]),
+            Some(name) => {
+                // A parent whose name holds a byte that is no UTF-8.
+                let parent = case.dir(case.path().join(name));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&parent)
+                    .expect("make the parent");
+                let dir = case.dir(parent.join("spool"));
+                case.database(dir.join(FILE_NAME));
+                logged_at(paged_at(unlaid_at(dir), 1_024), &[arrival("a")])
+            }
+        };
+        log_room(&dir, &log);
+        case.remove();
+    }
+}
+
+/// The checks of the test above on the spool at `dir`, whose log is `log`.
+fn log_room(dir: &Path, log: &Path) {
     let frame = 1_024 + 24;
     let length = |frames: u64| 32 + frames * frame + frame - 1;
-    set_len(&log, length(super::MAX_FRAMES));
-    let handle = IntakeSpool::open(&dir).expect("a log at the bound opens");
+    set_len(log, length(super::MAX_FRAMES));
+    let handle = IntakeSpool::open(dir).expect("a log at the bound opens");
     let room = |handle: &IntakeSpool| {
         let kept = handle.lock();
         let connection = kept.as_ref().expect("a live connection");
@@ -3408,7 +3443,7 @@ fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes()
         (super::MAX_FRAMES, "at the bound"),
         (room(&handle) + 1, "one frame short of room"),
     ] {
-        set_len(&log, length(frames));
+        set_len(log, length(frames));
         assert_eq!(
             handle.append(&name, &arrival("b")),
             Err(full.clone()),
@@ -3419,7 +3454,7 @@ fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes()
             Err(full.clone()),
             "ack {what}"
         );
-        let kept = std::fs::metadata(&log).expect("metadata").len();
+        let kept = std::fs::metadata(log).expect("metadata").len();
         assert_eq!(
             kept,
             length(frames),
@@ -3436,11 +3471,11 @@ fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes()
             "no acknowledgement {what}"
         );
     }
-    set_len(&log, length(room(&handle)));
+    set_len(log, length(room(&handle)));
     handle
         .ack(&name, at(BASE + 1))
         .expect("an ack one write under the bound");
-    set_len(&log, length(room(&handle)));
+    set_len(log, length(room(&handle)));
     let taken = handle
         .append(&name, &arrival("b"))
         .expect("an append one write under the bound");
@@ -3452,7 +3487,6 @@ fn a_write_that_could_carry_the_log_past_the_bound_is_refused_before_it_writes()
         "the taken writes are read"
     );
     drop(handle);
-    case.remove();
 }
 
 /// `header_page` reads the page size of a header in either byte order, refuses a log whose length changed

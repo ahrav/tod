@@ -78,6 +78,8 @@ const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
     base: i64,
+    // The native path of `spool.db`, through which `room` finds the log.
+    path: PathBuf,
 }
 
 struct LiveConnection {
@@ -399,6 +401,7 @@ impl IntakeSpool {
         Ok(Self {
             base,
             connection: Mutex::new(Some(connection)),
+            path: path.to_owned(),
         })
     }
 
@@ -436,7 +439,7 @@ impl IntakeSpool {
                 return Err(Fault::Refused(EXHAUSTED));
             }
             let (name, last) = (source.as_str().as_bytes(), last + 1);
-            room(&write)?;
+            room(&write, &self.path)?;
             write
                 .execute(
                     "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?3)
@@ -633,7 +636,7 @@ impl Intake for IntakeSpool {
                 return Ok(());
             }
             let name = source.as_str().as_bytes();
-            room(&write)?;
+            room(&write, &self.path)?;
             write
                 .execute(
                     "UPDATE source SET acked = ?2 WHERE name = ?1",
@@ -909,13 +912,14 @@ fn within(path: &Path, page: u64, log: u64, more: u64) -> Result<bool, OpenError
         }))
 }
 
-fn room(write: &Connection) -> Result<(), Fault> {
+/// `room` checks that a write on `write` leaves the log beside `path`, the native path of `spool.db`, within
+/// the bound.
+fn room(write: &Connection, path: &Path) -> Result<(), Fault> {
     let number = |sql| {
         let found = write.query_row(sql, [], |row| row.get::<_, i64>(0));
         Ok(u64::try_from(found.map_err(Fault::engine("check the log's room"))?).unwrap_or(0))
     };
     let (page, pages) = (number("PRAGMA page_size")?, number("PRAGMA page_count")?);
-    let path = Path::new(write.path().unwrap_or_default());
     let log = optional_metadata(&sidecar(path, "-wal")).map_err(Fault::Open)?;
     let log = log.map_or(0, |log| log.len());
     if within(path, page, log, pages.saturating_add(GROWTH)).map_err(Fault::Open)? {
