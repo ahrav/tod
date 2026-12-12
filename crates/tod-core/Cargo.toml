@@ -8,6 +8,9 @@ description = "Tod's core: the record types and their supporting values, and the
 [package.metadata.tod]
 layer = "core"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }

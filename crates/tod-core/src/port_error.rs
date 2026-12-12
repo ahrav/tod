@@ -9,7 +9,7 @@ use std::fmt;
 /// The set is open, so the core can add a kind without breaking a match in another crate. A caller outside
 /// this crate that acts on a failed call must treat a kind it does not know as `OutcomeUnknown` on a call that
 /// writes, and as a failed read on a read. The stored form holds a kind as its variant's number in declaration
-/// order, and a stored number past the last variant is refused at decode; `docs/DECISIONS.md` records the rule
+/// order, and a stored number past the last variant is refused at decode; `docs/decisions/` records the rule
 /// under "Stored form".
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -159,7 +159,7 @@ impl std::error::Error for PortError {}
 mod tests {
     use super::{PortError, PortErrorKind};
 
-    /// The bound recorded in docs/DECISIONS.md.
+    /// The bound recorded in docs/decisions/.
     const BOUND: usize = 1024;
 
     const KINDS: [(PortErrorKind, &str); 3] = [

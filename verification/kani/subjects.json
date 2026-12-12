@@ -1,0 +1,5 @@
+{"harnesses": {"crates/tod-core/src/proofs.rs": {
+"kani_i2_operation_identity": ["crates/tod-core/src/machines.rs", "crates/tod-core/src/records/ids.rs", "crates/tod-core/src/records/operation.rs", "crates/tod-core/src/records/refs.rs", "crates/tod-core/src/records/states.rs", "crates/tod-core/src/records/values.rs"],
+"kani_i3_wait_settles_once": ["crates/tod-core/src/machines.rs", "crates/tod-core/src/records/states.rs"],
+"kani_i6_fencing": ["crates/tod-core/src/records/values.rs"]
+}}}

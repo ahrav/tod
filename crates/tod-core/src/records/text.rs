@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn each_type_holds_its_recorded_bound() {
-        // The bounds of docs/DECISIONS.md, written out here so a changed bound fails.
+        // The bounds of docs/decisions/, written out here so a changed bound fails.
         macro_rules! holds {
             ($($name:ident = $max:literal),+) => {$(
                 assert_eq!($name::MAX_LEN, $max);

@@ -3,7 +3,14 @@ name = "tod-sim"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's deterministic simulation rig, empty today."
+description = "Tod's deterministic simulation rig: port wrappers that inject faults for each simulated worker, the trace and report of a run, and the benchmark harnesses with the score line they print."
 
 [package.metadata.tod]
 layer = "tool"
+
+[dependencies]
+tod-core = { path = "../tod-core" }
+tod-kernel = { path = "../tod-kernel" }
+
+[dev-dependencies]
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }

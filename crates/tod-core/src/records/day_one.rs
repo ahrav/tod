@@ -1,12 +1,12 @@
 //! The nine day-one records and their constructors.
 //!
-//! Each struct body holds field lines alone, in the plain form that `docs/DECISIONS.md` records under "The nine
+//! Each struct body holds field lines alone, in the plain form that `docs/decisions/` records under "The nine
 //! records keep one plain form, frozen at the seal": the words on a struct's fields stand in the doc above its
 //! derive line, and the field names and type texts freeze at the seal. At stored-form level 1 every record ends
 //! with the four common fields: `scope` and `compartment` place it, `created_at` is the store's time of its first
 //! write, and `schema_version` is the version of its form. A field added at a later level stands after
-//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/DECISIONS.md` has it. Each `new` follows the rule under "What a record's constructor
-//! takes" in `docs/DECISIONS.md`.
+//! `schema_version`, as "The rules that keep stored bytes stable" in `docs/decisions/` has it. Each `new` follows the rule under "What a record's constructor
+//! takes" in `docs/decisions/`.
 
 use super::{
     Alias, Authority, Budget, CancelRule, ClaimId, ClaimState, CommitId, CompartmentId,

@@ -1,0 +1,270 @@
+//! The base fixture: one scope that reads its own compartment and publishes to `tracker`, one registered
+//! source, a kernel over the store a case passes in, and an observer handle that no case kills.
+
+use std::cell::Cell;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tod_core::ports::destination::Destination;
+use tod_core::ports::intake::Arrival;
+use tod_core::ports::record_store::{
+    Expect, InMemoryRecordStore, Record, RecordStore, Transaction, Versioned,
+};
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
+use tod_core::records::{
+    Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryKey,
+    DestinationId, Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation,
+    OperationId, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId, Timestamp, Trigger, Wait,
+    WorkerId,
+};
+use tod_core::verbs::{Lease, WaitRequest};
+use tod_kernel::Kernel;
+
+use super::destination::Scripted;
+use super::store::{Hooked, NoScan};
+
+pub const START: u64 = 1_000_000;
+pub const STALE_AFTER_MS: u64 = 10_000;
+
+/// A step that runs inside another port call, so a test places a peer's write between a verb's reads and its
+/// commit or its destination call.
+pub type Hook = Box<dyn FnOnce() + Send>;
+
+pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The rig's kernel runs over the first worker's ports with the case's store and the rig's scripted
+/// destination, labelled `rig`. `ports.record_store()` is the observer handle: the rig's own puts and reads
+/// go through it, and the kernel's store wraps a further handle.
+pub struct Rig {
+    pub ports: InMemoryPorts,
+    pub kernel: Kernel,
+    pub destination: Arc<Scripted>,
+    pub scope: ScopeId,
+    pub source: SourceId,
+    draws: Cell<u128>,
+}
+
+pub fn arrival(key: &str) -> Arrival {
+    let kind = EventKind::new("build").unwrap();
+    Arrival::new(DeliveryKey::new(key).unwrap(), kind, vec![], key.into())
+}
+
+pub fn wait_on(correlation: CorrelationId, deadline: u64) -> WaitRequest {
+    let deadline = Timestamp::from_millis(deadline);
+    WaitRequest::new(
+        correlation,
+        Trigger::CompletionEvent,
+        deadline,
+        CancelRule::WithTask,
+    )
+}
+
+pub fn tracker() -> DestinationId {
+    DestinationId::new("tracker").unwrap()
+}
+
+impl Rig {
+    /// The rig with its kernel over the wrapper whose `scan` panics, so each case fails a verb that scans.
+    pub fn new() -> Self {
+        Self::over(NoScan::over).0
+    }
+
+    /// The rig with its kernel over the store `store` builds from a fresh handle of the rig's records, and that
+    /// store, so the case arms its hooks and reads its handle.
+    pub fn over<S: RecordStore + 'static>(
+        store: impl FnOnce(InMemoryRecordStore) -> Arc<S>,
+    ) -> (Self, Arc<S>) {
+        let ports = InMemoryPorts::new(7);
+        let at = Timestamp::from_millis(START);
+        ports.record_store().set(at);
+        ports.clock().set(at);
+        let scope = ScopeId::mint(at, 1).unwrap();
+        let store = store(ports.record_store().worker());
+        let mut wired: Ports = ports.ports();
+        let destination = Scripted::named("rig", wired.destination.clone(), vec![]);
+        wired.record_store = store.clone();
+        wired.destination = destination.clone();
+        let kernel = Kernel::new(wired, WorkerId::mint(at, 2).unwrap());
+        let source = SourceId::new("ci").unwrap();
+        let rig = Self {
+            ports,
+            kernel,
+            destination,
+            scope,
+            source,
+            draws: Cell::new(3),
+        };
+        rig.put(Record::Scope(rig.scope_record(scope, None, &[scope])));
+        let compartment = CompartmentId::of(scope);
+        let cursor = SourceCursor::new(rig.source.clone(), STALE_AFTER_MS, scope, compartment, at);
+        rig.put(Record::SourceCursor(cursor));
+        (rig, store)
+    }
+
+    /// The handle the rig reads and writes through. No kernel runs over it, so no case kills it.
+    pub fn observer(&self) -> &InMemoryRecordStore {
+        self.ports.record_store()
+    }
+
+    /// A further handle over the rig's records, with its own commit count and kill.
+    pub fn worker_store(&self) -> InMemoryRecordStore {
+        self.ports.record_store().worker()
+    }
+
+    pub fn at(&self) -> Timestamp {
+        Timestamp::from_millis(START)
+    }
+
+    pub fn draw(&self) -> u128 {
+        let n = self.draws.get();
+        self.draws.set(n + 1);
+        n
+    }
+
+    pub fn scope_record(&self, id: ScopeId, parent: Option<ScopeId>, reads: &[ScopeId]) -> Scope {
+        let authority = reads.iter().fold(Authority::empty(), |authority, &scope| {
+            authority.with_read(CompartmentId::of(scope))
+        });
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let authority = authority.with_publish(tracker());
+        let mut scope = Scope::new(id, authority, budget, CompartmentId::of(id), self.at());
+        scope.parent = parent;
+        scope
+    }
+
+    /// Commits `record` under its next version through the observer handle.
+    pub fn put(&self, record: Record) {
+        let store = self.observer();
+        let expect = match store.get(&record.key()).unwrap() {
+            Some(row) => Expect::Version(row.version()),
+            None => Expect::Absent,
+        };
+        assert_eq!(store.commit(Transaction::new().put(record, expect)), Ok(()));
+    }
+
+    pub fn row(&self, key: &Key) -> Versioned {
+        self.observer().get(key).unwrap().expect("a stored record")
+    }
+
+    pub fn take_in(&self, arrival: Arrival) -> EventId {
+        self.ports.intake().push(&self.source, arrival);
+        let outcome = self.kernel.intake(&self.source, 8).unwrap();
+        let [event] = outcome.stored[..] else {
+            panic!("intake stored {:?} for one arrival", outcome.stored);
+        };
+        event
+    }
+
+    /// A task that `bind` makes for a new goal event, leased by the rig's kernel.
+    pub fn leased_task(&self, key: &str) -> Lease {
+        let event = self.take_in(arrival(key));
+        let task = self.kernel.bind(event).unwrap().expect("a new task");
+        self.kernel.claim(task).unwrap()
+    }
+
+    pub fn correlation(&self) -> CorrelationId {
+        CorrelationId::mint(self.at(), self.draw()).unwrap()
+    }
+
+    pub fn task(&self, id: TaskId) -> (Task, u64) {
+        let row = self.row(&Key::Task(id));
+        let version = row.version();
+        match row.into_record() {
+            Record::Task(task) => (task, version),
+            other => panic!("{other:?} under a task key"),
+        }
+    }
+
+    pub fn operation(&self, id: OperationId) -> Operation {
+        match self.row(&Key::Operation(id)).into_record() {
+            Record::Operation(operation) => operation,
+            other => panic!("{other:?} under an operation key"),
+        }
+    }
+
+    pub fn event(&self, id: EventId) -> Event {
+        match self.row(&Key::Event(id)).into_record() {
+            Record::Event(event) => event,
+            other => panic!("{other:?} under an event key"),
+        }
+    }
+
+    pub fn event_status(&self, id: EventId) -> EventStatus {
+        self.event(id).status
+    }
+
+    pub fn wait(&self, id: CorrelationId) -> Wait {
+        match self.row(&Key::Wait(id)).into_record() {
+            Record::Wait(wait) => wait,
+            other => panic!("{other:?} under a wait key"),
+        }
+    }
+
+    /// A further worker's ports over the rig's records, with its record store behind `NoScan`, and that store,
+    /// so a case kills its handle through `NoScan::records`. A kernel a case builds over a worker's own store
+    /// takes its ports here, so a verb that scans fails on every worker.
+    pub fn worker_ports(&self) -> (Ports, Arc<NoScan>) {
+        let store = NoScan::over(self.worker_store());
+        let mut ports: Ports = self.ports.worker().ports();
+        ports.record_store = store.clone();
+        (ports, store)
+    }
+
+    /// A further worker over the same records, with its own kernel handle over a `NoScan` store.
+    pub fn other_worker(&self) -> Kernel {
+        let (ports, _) = self.worker_ports();
+        Kernel::new(ports, WorkerId::mint(self.at(), self.draw()).unwrap())
+    }
+
+    pub fn note(&self, sources: Vec<Key>) -> Key {
+        let id = NoteId::mint(self.at(), self.draw()).unwrap();
+        let body = ContentHash::of(b"a derived note");
+        let compartment = CompartmentId::of(self.scope);
+        let mut note = Note::new(id, body, self.scope, compartment, self.at());
+        note.sources = sources;
+        self.put(Record::Note(note));
+        Key::Note(id)
+    }
+}
+
+/// A kernel of a further worker over a `NoScan` store whose destination is `destination`.
+pub fn kernel_with(
+    rig: &Rig,
+    destination: Arc<dyn tod_core::ports::destination::Destination>,
+) -> Kernel {
+    let (mut ports, _) = rig.worker_ports();
+    ports.destination = destination;
+    Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap())
+}
+
+/// A kernel of a further worker whose record store is `store`.
+pub fn kernel_on(rig: &Rig, store: Arc<Hooked>) -> Kernel {
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.record_store = store;
+    Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap())
+}
+
+/// A kernel of a further worker whose record store is `store` and whose destination is `destination`.
+pub fn kernel_of(
+    rig: &Rig,
+    store: Arc<dyn RecordStore>,
+    destination: Arc<dyn Destination>,
+) -> Kernel {
+    let mut ports: Ports = rig.ports.worker().ports();
+    ports.record_store = store;
+    ports.destination = destination;
+    Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap())
+}
+
+/// A peer's write of `record` under its stored version, through a handle of its own.
+pub fn peer_put(rig: &Rig, record: Record) -> impl FnOnce() + Send + 'static {
+    let store = rig.worker_store();
+    move || {
+        let expect = match store.get(&record.key()).unwrap() {
+            Some(row) => Expect::Version(row.version()),
+            None => Expect::Absent,
+        };
+        assert_eq!(store.commit(Transaction::new().put(record, expect)), Ok(()));
+    }
+}

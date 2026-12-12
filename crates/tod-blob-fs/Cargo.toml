@@ -1,0 +1,16 @@
+[package]
+name = "tod-blob-fs"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's local blob store: a root directory that keeps every payload once in its compartment, as one row of a SQLite file of that compartment."
+
+[package.metadata.tod]
+layer = "adapter"
+
+[dependencies]
+rusqlite.workspace = true
+tod-core = { path = "../tod-core" }
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks", "limits"] }

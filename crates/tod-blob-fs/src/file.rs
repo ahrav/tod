@@ -1,0 +1,604 @@
+use std::ffi::OsStr;
+use std::fs::{self, Metadata, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::config::DbConfig;
+use rusqlite::types::{FromSql, ValueRef};
+use rusqlite::{
+    Connection, FileControl, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
+use tod_core::records::CompartmentId;
+
+use crate::root::OWNER_FILE;
+use crate::{Compartment, FsBlobStore, OpenError, State};
+
+pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
+
+pub(crate) const LAYOUT: &str = "\
+CREATE TABLE blob (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE CHECK (length(hash) = 32), data BLOB NOT NULL) STRICT;
+CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), compartment BLOB NOT NULL CHECK (length(compartment) = 16)) STRICT;
+";
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The engine files beside a compartment's file: the log, its shared-memory index and a rollback journal.
+pub(crate) const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+/// The longest expected schema cell is the `blob` table definition, so a cell longer than `CELL_BOUND`
+/// indicates a schema mismatch.
+const CELL_BOUND: usize = 1024;
+const WRITABLE: &str = "check that the connection writes";
+const LOCKING: &str = "check the locking mode";
+const TEMP: &str = "check the temporary schema";
+const CHECKS: &str = "begin the checks";
+const SCHEMA: &str = "read the schema";
+const GUARD: &str = "turn off the checkpoint on close";
+const METADATA: &str = "read a compartment file's metadata";
+const ORPHANS: &str = "refuse engine files beside no file";
+const WRITES: &str = "check that the files write";
+const CAP: &str = "bound the file's pages";
+const CHUNK: &str = "clear the chunk size";
+const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+
+impl FsBlobStore {
+    /// `adopt` runs the checks of a compartment's file on a connection the caller opened on commentlint: allow(JUDGE)
+    /// `<root>/<compartment, 32 hex>.db`, and installs it as the compartment's connection. `adopt` turns off commentlint: allow(JUDGE)
+    /// the connection's checkpoint on close first and restores the caller's setting only on success, so a commentlint: allow(JUDGE)
+    /// refused connection, which `adopt` drops, leaves the log it found as it was and copies no frame into the commentlint: allow(JUDGE)
+    /// file; where `adopt` found no log, index or journal before its first read, the close removes an idle
+    /// log and index that read made; under the engine's persistent log (`SQLITE_FCNTL_PERSIST_WAL`), which
+    /// the caller can set on the connection, and on a connection the engine opened read-only, which the write
+    /// check refuses, the close leaves both. A failed put that leaves the
+    /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and commentlint: allow(JUDGE)
+    /// the next call on the compartment opens the file through the lazy open. commentlint: allow(JUDGE)
+    ///
+    /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint commentlint: allow(JUDGE)
+    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back, commentlint: allow(JUDGE)
+    /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to commentlint: allow(JUDGE)
+    /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so commentlint: allow(JUDGE)
+    /// a put past the cap fails as a full file. The cap is set once at admission, and the engine raises a
+    /// connection's limit at a read to the file's page count, so after `adopt` returns, the connection's own
+    /// lower limit can remain raised after either of two reads: a read after a peer grew the file's image and
+    /// shrank it again, and a read that counts a padded tail past the image's last page. The store's bound
+    /// holds, since `admit` refuses with `Length` a connection whose committed page count, read back after the
+    /// cap, passes the bound in whole pages. An accepted `adopt` leaves these settings
+    /// changed and gives the caller's checkpoint on close back. A refused `adopt` drops the connection with its commentlint: allow(JUDGE)
+    /// checkpoint on close held, or interrupted and given back as `release` states, and with the settings its commentlint: allow(JUDGE)
+    /// checks reached. The transaction and attachment checks inspect the connection. The file check reads the
+    /// main database's name and the length check reads the file's metadata. All four checks preserve the
+    /// connection's settings. `admit` clears the chunk size and sets `mmap_size` to 0 after these four
+    /// checks, so from there on the close's
+    /// checkpoint writes whole pages alone, and from the synchronous level on `synchronous` and commentlint: allow(JUDGE)
+    /// `read_uncommitted` are set too. commentlint: allow(JUDGE)
+    /// The caller opens the connection on a private cache and the engine's default file system, finalizes commentlint: allow(JUDGE)
+    /// every statement, blob handle and backup of it, and runs the lazy open's checks of the path, the modes, commentlint: allow(JUDGE)
+    /// the file's length, the engine files and their link counts before the engine opens the file. A commentlint: allow(JUDGE)
+    /// statement that loads the schema, such as `PRAGMA cache_size` or `PRAGMA synchronous`, deletes the log commentlint: allow(JUDGE)
+    /// beside a file of 0 or 1 bytes, so a caller that configures its connection with such a statement before commentlint: allow(JUDGE)
+    /// `adopt` checks the file's length first; `adopt`'s own length check keeps the log as it receives it. commentlint: allow(JUDGE)
+    /// The caller's duties have these reasons: a peer on a shared cache can commentlint: allow(JUDGE)
+    /// lower the pager's synchronous level after `adopt` reads it back, a file system that holds the file commentlint: allow(JUDGE)
+    /// locked reads as locking mode normal, and an unfinalized statement keeps a closed connection's commentlint: allow(JUDGE)
+    /// transaction alive. The connection owns its native handle, so closing a stuck connection releases its commentlint: allow(JUDGE)
+    /// transaction and its write lock; a wrapper from `Connection::from_handle` releases neither when the commentlint: allow(JUDGE)
+    /// handle closes it. The caller keeps the root, its ancestors, the compartment's file and its engine files commentlint: allow(JUDGE)
+    /// in place, and mounts nothing over any of them, from the connection's open until `adopt` returns: the commentlint: allow(JUDGE)
+    /// engine's moved-file check compares the inode number at the file's name with the open file's and leaves commentlint: allow(JUDGE)
+    /// the device out, so a replacement on another file system whose file has the same inode number passes it. commentlint: allow(JUDGE)
+    /// The caller hands the connection over configured and unused: a write or a checkpoint made through it commentlint: allow(JUDGE)
+    /// before `adopt` at a lower `synchronous` level can leave rows in the compartment's file that no sync commentlint: allow(JUDGE)
+    /// covers, and the sync before a handle's first put covers the log alone; every other connection that commentlint: allow(JUDGE)
+    /// writes or checkpoints the file runs at the store's `synchronous` level too, as the crate's commentlint: allow(JUDGE)
+    /// durability section states. A connection that the store did not open or adopt, another program's or a commentlint: allow(JUDGE)
+    /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and commentlint: allow(JUDGE)
+    /// chunk clear, and its owner keeps the duties the crate's durability section states for such a writer:
+    /// the file's length and its log's committed size within both limbs of the bound, in whole pages. A
+    /// restore copies one snapshot into a new directory, places the marker last and must close every
+    /// descriptor it opened on a restored file before any
+    /// connection opens that file; under `Full` it syncs the restored files, any
+    /// log beside them and the root, then syncs the marker under a private name, renames it into place last commentlint: allow(JUDGE)
+    /// and syncs the root again, with no marker where a sync failed before the rename, all before any commentlint: allow(JUDGE)
+    /// connection opens a restored file, the connection handed to `adopt` included, as the crate's restore commentlint: allow(JUDGE)
+    /// paragraph states. The caller hands over a commentlint: allow(JUDGE)
+    /// connection with no authorizer of its own: an authorizer that ignores a read of any column reads that commentlint: allow(JUDGE)
+    /// column as NULL, and one that ignores a `SELECT` makes the statement return no row, so under an ignored commentlint: allow(JUDGE)
+    /// `SELECT` or an ignored read of `blob.hash`, `get` answers none for a stored payload. Under an ignored commentlint: allow(JUDGE)
+    /// read of `blob.hash` the engine refuses the upsert, whose conflict target names that column, so a `put` commentlint: allow(JUDGE)
+    /// fails at the step "write the payload" inside its transaction and quarantines the handle. The commentlint: allow(JUDGE)
+    /// connection's hooks run commentlint: allow(JUDGE)
+    /// while the handle's lock is held, during the checks and during each later `put` and `get`; a hook that commentlint: allow(JUDGE)
+    /// calls or waits on any method of the same handle, `fault` included and in any compartment, deadlocks, commentlint: allow(JUDGE)
+    /// and hooks on two handles that call each other can form a lock cycle. commentlint: allow(JUDGE)
+    ///
+    /// # Errors
+    ///
+    /// The refusals, in the order the code runs them: `AlreadyOpen`; `InTransaction` for a connection commentlint: allow(JUDGE)
+    /// inside a transaction or with an active statement; `Unsupported` for an attached database; `OtherFile`
+    /// for a connection whose main database is
+    /// a file other than the compartment's file under this root, or whose moved-file check fails or reports commentlint: allow(JUDGE)
+    /// a move, which refuses it before any statement runs, or whose file name is no UTF-8 while the engine commentlint: allow(JUDGE)
+    /// reads it back as UTF-8, which a connection whose text is UTF-16 does; `ApplicationId { found: 0 }` commentlint: allow(JUDGE)
+    /// for a compartment's file of 0 or 1 bytes and `Length` for one longer than 2^41 - 512 bytes, by its commentlint: allow(JUDGE)
+    /// metadata, before the first statement that loads the schema, since that load deletes the log beside a commentlint: allow(JUDGE)
+    /// file the engine reads as empty; `Unsupported` for a setting commentlint: allow(JUDGE)
+    /// whose read-back value differs from the value set, a read-only or `query_only` connection, an
+    /// exclusive locking mode, an object in the `temp` schema, and a check transaction that does not start or
+    /// does not end; then the file checks, `ApplicationId` through `Meta`; then `Length` for a file whose
+    /// length in whole pages, a partial last page counted, passes 2^31 pages or the byte limit in whole pages;
+    /// then a page cap the engine answers below the cap set or with no row, as an authorizer that ignores the
+    /// assignment of `max_page_count` makes it answer; then `Length` where the engine's committed page count,
+    /// which a read of `max_page_count` after the cap gives, passes that bound. The file-name read loads no
+    /// schema, and an engine error there is `Failed`. An engine error at any step from the first setting on commentlint: allow(JUDGE)
+    /// is `Damaged` where the engine reads the file as damaged and `Failed` otherwise. commentlint: allow(JUDGE)
+    pub fn adopt(
+        &self,
+        compartment: CompartmentId,
+        connection: Connection,
+    ) -> Result<(), OpenError> {
+        let saved = connection
+            .db_config(NO_CHECKPOINT_ON_CLOSE)
+            .map_err(OpenError::engine(GUARD))?;
+        connection
+            .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
+            .map_err(OpenError::engine(GUARD))?;
+        let mut state = self.lock();
+        if state.open.contains_key(&compartment) {
+            return Err(OpenError::AlreadyOpen);
+        }
+        self.install(&mut state, compartment, connection, Some(saved))
+    }
+
+    /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside commentlint: allow(JUDGE)
+    /// no file (`Unsupported`), an entry that is commentlint: allow(JUDGE)
+    /// no regular file at the file's name or at an engine file's name (`NotRegularFile`), a group or other
+    /// mode bit on any of them (`ModeBits`), a file of 0 or 1 bytes (`ApplicationId { found: 0 }`), a file
+    /// longer than 2^41 - 512 bytes (`Length`), a rollback journal, and an engine file that holds bytes
+    /// without its owner's write bit (both `Unsupported`); then it gives 0600 by path to an empty log or index at commentlint: allow(JUDGE)
+    /// another mode through `owner_only`.
+    pub(crate) fn opened<'s>(
+        &self,
+        state: &'s mut State,
+        compartment: CompartmentId,
+    ) -> Result<Option<&'s mut Compartment>, OpenError> {
+        if !state.open.contains_key(&compartment) {
+            let path = self.path(compartment);
+            let file = match regular(&path)? {
+                Some(file) => file,
+                None if !orphaned(&path).map_err(OpenError::io(METADATA))? => return Ok(None),
+                None => regular(&path)?.ok_or(OpenError::unsupported(ORPHANS))?,
+            };
+            let mut mode = file.permissions().mode();
+            let (mut journal, mut protected, mut linked) = (false, mode & 0o200 == 0, false);
+            let mut masked = Vec::new();
+            for suffix in ENGINE_FILES {
+                if let Some(found) = regular(&sidecar(&path, suffix))? {
+                    let bits = found.permissions().mode();
+                    mode |= bits;
+                    linked |= found.nlink() > 1;
+                    journal |= suffix == "-journal";
+                    if found.len() == 0 && bits & 0o777 != OWNER_FILE {
+                        masked.push((sidecar(&path, suffix), found));
+                    } else {
+                        protected |= bits & 0o200 == 0;
+                    }
+                }
+            }
+            if mode & 0o077 != 0 {
+                return Err(OpenError::ModeBits);
+            }
+            self.bound.length(file.len())?;
+            if journal {
+                return Err(OpenError::unsupported("refuse a rollback journal"));
+            }
+            if protected {
+                return Err(OpenError::unsupported(WRITES));
+            }
+            if linked {
+                return Err(OpenError::unsupported("refuse a linked engine file"));
+            }
+            for (at, found) in masked {
+                owner_only(&at, &found)?;
+            }
+            let connection = open_file(&path)?;
+            connection
+                .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
+                .map_err(OpenError::engine(GUARD))?;
+            self.install(state, compartment, connection, None)?;
+        }
+        Ok(state.open.get_mut(&compartment))
+    }
+
+    /// `install` admits the connection, which holds its close checkpoint, and then restores `saved`, or the
+    /// engine's default for the lazy open. A refused connection closes with its close checkpoint held, so the
+    /// refused file keeps its bytes. `admit` refuses an attached database before its first statement, so
+    /// every connection that reaches `release` holds the main file alone. `admit` clears the chunk size and
+    /// the memory map and then reads whether a log, an index or a journal stands beside the file (`made`);
+    /// where none does, `release` lets the close remove the log and index that the first read made, on a
+    /// connection that writes and holds no persistent log.
+    fn install(
+        &self,
+        state: &mut State,
+        compartment: CompartmentId,
+        connection: Connection,
+        saved: Option<bool>,
+    ) -> Result<(), OpenError> {
+        let mut made = false;
+        let checked = self.admit(&connection, compartment, saved.is_some(), &mut made);
+        if checked.is_err() && made {
+            release(&connection);
+        }
+        checked?;
+        connection
+            .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved.unwrap_or(false))
+            .map_err(OpenError::engine(GUARD))?;
+        state.open.insert(
+            compartment,
+            Compartment {
+                connection,
+                synced: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn admit(
+        &self,
+        connection: &Connection,
+        compartment: CompartmentId,
+        adopted: bool,
+        made: &mut bool,
+    ) -> Result<(), OpenError> {
+        if !connection.is_autocommit() || connection.is_busy() {
+            return Err(OpenError::InTransaction);
+        }
+        if !matches!(
+            connection.db_name(2),
+            Err(rusqlite::Error::InvalidDatabaseIndex(_))
+        ) {
+            return Err(OpenError::unsupported("check for attached databases"));
+        }
+        if adopted && !names_file(connection, &self.path(compartment))? {
+            return Err(OpenError::OtherFile);
+        }
+        if adopted {
+            self.bound.length(
+                fs::symlink_metadata(self.path(compartment))
+                    .map_err(OpenError::io(METADATA))?
+                    .len(),
+            )?;
+        }
+        connection
+            .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
+            .map_err(OpenError::engine(CHUNK))?;
+        set(connection, "mmap_size", 0, "turn off the memory map")?;
+        *made = !orphaned(&self.path(compartment)).map_err(OpenError::io(METADATA))?;
+        set(
+            connection,
+            "synchronous",
+            self.durability.synchronous(),
+            "set the synchronous level",
+        )?;
+        set(
+            connection,
+            "read_uncommitted",
+            0,
+            "turn off uncommitted reads",
+        )?;
+        let read_only = connection
+            .is_readonly(rusqlite::MAIN_DB)
+            .map_err(OpenError::engine(WRITABLE))?;
+        if read_only || scalar::<bool>(connection, "PRAGMA query_only", WRITABLE)? {
+            return Err(OpenError::unsupported(WRITABLE));
+        }
+        let locking: String = scalar(connection, "PRAGMA main.locking_mode", LOCKING)?;
+        if !locking.eq_ignore_ascii_case("normal") {
+            return Err(OpenError::unsupported(LOCKING));
+        }
+        if scalar::<bool>(
+            connection,
+            "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema)",
+            TEMP,
+        )? {
+            return Err(OpenError::unsupported(TEMP));
+        }
+        let guard = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
+            .map_err(OpenError::engine(CHECKS))?;
+        if connection.is_autocommit() {
+            return Err(OpenError::unsupported(CHECKS));
+        }
+        check(&guard, compartment)?;
+        drop(guard);
+        if !connection.is_autocommit() {
+            return Err(OpenError::unsupported("end the checks"));
+        }
+        let page: i64 = scalar(connection, "PRAGMA main.page_size", CAP)?;
+        self.bound.holds(
+            fs::symlink_metadata(self.path(compartment))
+                .map_err(OpenError::io(METADATA))?
+                .len(),
+            page,
+        )?;
+        let own: i64 = scalar(connection, "PRAGMA main.max_page_count", CAP)?;
+        let cap = self.bound.pages(page).min(own);
+        let set: Option<i64> = connection
+            .query_row(&format!("PRAGMA main.max_page_count = {cap}"), [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(OpenError::engine(CAP))?;
+        if set.is_none_or(|set| set < cap) {
+            return Err(OpenError::unsupported(CAP));
+        }
+        let held: i64 = scalar(connection, "PRAGMA main.max_page_count", CAP)?;
+        self.bound.holds(
+            held.unsigned_abs().saturating_mul(page.unsigned_abs()),
+            page,
+        )
+    }
+}
+
+/// `Bound` holds the largest compartment's file the checks pass, in two limbs: its length in bytes and its
+/// count of pages of its own page size. A handle carries `BOUND`; a unit test gives a handle a smaller pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Bound {
+    /// The longest file the checks pass, in bytes.
+    pub(crate) longest: u64,
+    /// The most pages of the file's own page size that the checks pass, the length rounded up to a page.
+    pub(crate) most: u64,
+}
+
+/// 2^32 - 1 pages of 512 bytes, the smallest page the engine takes, and 2^31 pages of any page size, half
+/// the engine's 32-bit page numbers.
+pub(crate) const BOUND: Bound = Bound {
+    longest: 512 * 0xFFFF_FFFF,
+    most: 1 << 31,
+};
+
+impl Bound {
+    /// `length` refuses, by metadata, a file the engine can read as empty, before the first schema load: that
+    /// load deletes the log beside such a file. The engine reads a file of 1 byte as empty, and it counts a
+    /// file's pages in 32 bits, rounded up, so at 512-byte pages a file longer than `BOUND.longest` can count
+    /// 0 pages.
+    pub(crate) const fn length(self, len: u64) -> Result<(), OpenError> {
+        if len <= 1 {
+            return Err(OpenError::ApplicationId { found: 0 });
+        }
+        if len > self.longest {
+            return Err(OpenError::Length { found: len });
+        }
+        Ok(())
+    }
+
+    /// `holds` refuses `len` bytes where they count more whole pages of `page` bytes, a partial last page
+    /// counted as a page, than the lower of `most` and `longest` in whole pages. Admission calls it on the
+    /// file's length by metadata and on the engine's committed page count times the page size.
+    pub(crate) fn holds(self, len: u64, page: i64) -> Result<(), OpenError> {
+        let page = page.max(512).unsigned_abs();
+        if len.div_ceil(page) > self.most.min(self.longest / page) {
+            return Err(OpenError::Length { found: len });
+        }
+        Ok(())
+    }
+
+    /// The page cap is the smaller of `longest / page`, rounded down, and `most - 1`. At 1,024 bytes per page,
+    /// both terms give a cap of `BOUND.most - 1` pages. With the chunk size cleared, a store connection's file
+    /// is its pages alone, so a file at the cap passes both limbs.
+    pub(crate) fn pages(self, page: i64) -> i64 {
+        let pages = (self.longest / page.max(512).unsigned_abs()).min(self.most.saturating_sub(1));
+        i64::try_from(pages).unwrap_or(i64::MAX)
+    }
+}
+
+/// An attachment refusal returns before `admit` reads `made`, so it reaches no `release`, and its close, with
+/// the checkpoint held, checkpoints no database; every connection `release` receives holds the main file
+/// alone. Before `admit` reads `made`, the main file's chunk size is cleared and `mmap_size` is 0, so the
+/// close checkpoint's size hint leaves the file's length unchanged before the checkpoint reads the
+/// interrupt. The interrupt stays set until a statement starts, and none runs before the close, so the
+/// close's checkpoint stops before it copies a frame's first page: where frames wait in the log, the close
+/// fails its checkpoint and keeps the log and index. With zero pending frames, the engine identifies the
+/// last connection by acquiring an exclusive lock on the file, then removes the log and index unless
+/// `SQLITE_FCNTL_PERSIST_WAL` is enabled or the engine opened the connection read-only.
+pub(crate) fn release(connection: &Connection) {
+    connection.get_interrupt_handle().interrupt();
+    drop(connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, false));
+}
+
+fn check(connection: &Connection, compartment: CompartmentId) -> Result<(), OpenError> {
+    let scratch = Connection::open_in_memory()
+        .and_then(|scratch| {
+            scratch.execute_batch(LAYOUT)?;
+            schema(&scratch, i64::MAX)
+        })
+        .map_err(OpenError::engine("build the scratch layout"))?;
+    let limit = i64::try_from(scratch.len() + 1).unwrap_or(i64::MAX);
+    let rows = schema(connection, limit).map_err(OpenError::engine(SCHEMA))?;
+    let found: i64 = scalar(
+        connection,
+        "PRAGMA main.application_id",
+        "read the application id",
+    )?;
+    if found != APPLICATION_ID {
+        return Err(OpenError::ApplicationId { found });
+    }
+    let layout: i64 = scalar(
+        connection,
+        "PRAGMA main.user_version",
+        "read the layout number",
+    )?;
+    if layout <= 0 {
+        return Err(OpenError::NoLayout);
+    }
+    if layout > 1 {
+        return Err(OpenError::NewerLayout { found: layout });
+    }
+    let mode: String = scalar(
+        connection,
+        "PRAGMA main.journal_mode",
+        "read the journal mode",
+    )?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(OpenError::JournalMode);
+    }
+    if rows != scratch {
+        return Err(OpenError::Schema);
+    }
+    let meta: Option<bool> = connection
+        .query_row(
+            "SELECT count(*) = 1 AND sum(id = 1 AND compartment = ?1) = 1 FROM main.meta",
+            [&compartment.scope().to_bytes()[..]],
+            |row| row.get(0),
+        )
+        .map_err(OpenError::engine("read the meta row"))?;
+    if meta != Some(true) {
+        return Err(OpenError::Meta);
+    }
+    Ok(())
+}
+
+fn schema(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
+    )?;
+    let rows = statement.query_map([limit], |row| {
+        let cells = [
+            row.get_ref(0)?,
+            row.get_ref(1)?,
+            row.get_ref(2)?,
+            row.get_ref(3)?,
+        ];
+        let long = cells.iter().any(|cell| {
+            matches!(cell, ValueRef::Text(bytes) | ValueRef::Blob(bytes) if bytes.len() > CELL_BOUND)
+        });
+        Ok(if long { String::new() } else { format!("{cells:?}") })
+    })?;
+    rows.collect()
+}
+
+pub(crate) fn open_file(path: &Path) -> Result<Connection, OpenError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+    let connection = Connection::open_with_flags(path, flags)
+        .map_err(OpenError::engine("open a compartment's file"))?;
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(OpenError::engine("set the busy timeout"))?;
+    Ok(connection)
+}
+
+pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() => Ok(Some(found)),
+        Ok(_) => Err(OpenError::NotRegularFile),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(OpenError::io(METADATA)(error)),
+    }
+}
+
+/// `owner_only` sets 0600 by path when a second metadata read finds an empty, singly linked file with commentlint: allow(JUDGE)
+/// `found`'s device and inode. The engine sets 0600 on a log or index right after it creates one under the commentlint: allow(JUDGE)
+/// umask, so this repairs the mode where a process died between the create and the mode change. The change commentlint: allow(JUDGE)
+/// by path keeps the process's POSIX locks on the file, which a close of any descriptor of it releases; the commentlint: allow(JUDGE)
+/// engine holds its log locks on the index. A mode change by path needs no read or write permission, so a commentlint: allow(JUDGE)
+/// file at 0000 is repaired too. A name that vanished between the reads passes, and the engine creates it commentlint: allow(JUDGE)
+/// again. Another file, and one that meanwhile holds bytes at a mode other than 0600, are `Unsupported`. commentlint: allow(JUDGE)
+pub(crate) fn owner_only(path: &Path, found: &Metadata) -> Result<(), OpenError> {
+    let Some(held) = regular(path)? else {
+        return Ok(());
+    };
+    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
+    if same && held.len() == 0 {
+        fs::set_permissions(path, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io("set an engine file's mode"))?;
+    } else if !same || held.permissions().mode() & 0o777 != OWNER_FILE {
+        return Err(OpenError::unsupported(WRITES));
+    }
+    Ok(())
+}
+
+fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+fn names_file(connection: &Connection, expected: &Path) -> Result<bool, OpenError> {
+    let mut moved = 0;
+    let checked =
+        connection.file_control(Some(rusqlite::MAIN_DB), FileControl::HasMoved(&mut moved));
+    if checked.is_err() || moved != 0 {
+        return Ok(false);
+    }
+    let step = "read the connection's file name";
+    let name = match connection.path() {
+        Some(path) => path.as_bytes().to_vec(),
+        None => {
+            let mut statement = connection
+                .prepare("PRAGMA database_list")
+                .map_err(OpenError::engine(step))?;
+            let mut rows = statement.query([]).map_err(OpenError::engine(step))?;
+            let mut name = Vec::new();
+            while let Some(row) = rows.next().map_err(OpenError::engine(step))? {
+                if row.get::<_, i64>(0).map_err(OpenError::engine(step))? == 0 {
+                    let file = row.get_ref(2).map_err(OpenError::engine(step))?;
+                    name = file.as_bytes().map(<[u8]>::to_vec).unwrap_or_default();
+                }
+            }
+            // `path` is none for a native name that is no UTF-8, and a name the engine converted commentlint: allow(JUDGE)
+            // through UTF-16 reads back as UTF-8, which can spell another root's name. commentlint: allow(JUDGE)
+            if std::str::from_utf8(&name).is_ok() {
+                return Ok(false);
+            }
+            name
+        }
+    };
+    let expected = resolved(expected).map_err(OpenError::io("resolve the root"))?;
+    let found = resolved(Path::new(OsStr::from_bytes(&name)));
+    Ok(found.is_ok_and(|found| found == expected))
+}
+
+pub(crate) fn orphaned(path: &Path) -> std::io::Result<bool> {
+    for suffix in ENGINE_FILES {
+        match fs::symlink_metadata(sidecar(path, suffix)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+fn set(
+    connection: &Connection,
+    name: &str,
+    value: i64,
+    step: &'static str,
+) -> Result<(), OpenError> {
+    connection
+        .execute_batch(&format!("PRAGMA {name} = {value}"))
+        .map_err(OpenError::engine(step))?;
+    if scalar::<i64>(connection, &format!("PRAGMA {name}"), step)? == value {
+        Ok(())
+    } else {
+        Err(OpenError::unsupported(step))
+    }
+}
+
+pub(crate) fn scalar<T: FromSql>(
+    connection: &Connection,
+    sql: &str,
+    step: &'static str,
+) -> Result<T, OpenError> {
+    connection
+        .query_row(sql, [], |row| row.get(0))
+        .map_err(OpenError::engine(step))
+}

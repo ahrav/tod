@@ -1,4 +1,4 @@
-//! The goldens pin the level 1 stored-form bytes. A golden changes only beside an entry of `docs/DECISIONS.md`
+//! The goldens pin the level 1 stored-form bytes. A golden changes only beside an entry of `docs/decisions/`
 //! that says why.
 
 use super::{FormError, decode, encode, whole};

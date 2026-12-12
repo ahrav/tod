@@ -59,7 +59,10 @@ mod conformance {
     }
 
     mod compute {
-        use tod_core::ports::compute::{Compute, InMemoryCompute, Instance, conformance};
+        use tod_core::port_error::PortErrorKind;
+        use tod_core::ports::compute::{
+            Compute, InMemoryCompute, Instance, LiveInstance, conformance,
+        };
         use tod_core::records::{TaskId, Timestamp};
 
         #[test]
@@ -82,12 +85,143 @@ mod conformance {
             assert_eq!(compute.release(next), Ok(()), "release answers");
             conformance(&compute, [a, b], until);
             conformance(&compute, [c, d], until);
+
+            let instance = compute.provision(a, until).expect("provision answers");
+            let live = LiveInstance { instance, until };
+            assert_eq!(compute.held(a), Ok(vec![live]), "held lists the instance");
+            assert_eq!(compute.held(b), Ok(vec![]), "held lists only the owner's");
+            assert_eq!(
+                compute.live(),
+                vec![(a, live)],
+                "live lists it with its owner"
+            );
+            compute.reap(Timestamp::from_millis(59_999));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![live]),
+                "reap before until ends nothing"
+            );
+            assert_eq!(
+                compute.live(),
+                vec![(a, live)],
+                "reap before until ends nothing"
+            );
+            compute.reap(until);
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![]),
+                "reap at until ends the instance"
+            );
+            assert_eq!(compute.live(), vec![], "reap at until ends the instance");
+            assert_eq!(
+                compute.release(instance),
+                Ok(()),
+                "releasing an ended instance answers Ok"
+            );
+
+            let inside = Timestamp::from_millis(60_500);
+            let instance = compute.provision(a, inside).expect("provision answers");
+            let live = LiveInstance {
+                instance,
+                until: inside,
+            };
+            compute.reap(Timestamp::from_millis(60_499));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![live]),
+                "reap one millisecond before a limit inside a second ends nothing"
+            );
+            compute.reap(inside);
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![]),
+                "reap at a limit inside a second ends the instance"
+            );
+
+            let [late, early, other] =
+                [(a, 90_000), (a, 40_000), (b, 50_000)].map(|(owner, until)| {
+                    let until = Timestamp::from_millis(until);
+                    let instance = compute.provision(owner, until).expect("provision answers");
+                    LiveInstance { instance, until }
+                });
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![late, early]),
+                "held lists each instance with its own limit, in handle order"
+            );
+            assert_eq!(
+                compute.live(),
+                vec![(a, late), (a, early), (b, other)],
+                "live lists every instance with its owner and limit, in handle order"
+            );
+            compute.reap(Timestamp::from_millis(39_999));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![late, early]),
+                "reap reads the time it is given, after a reap at a later time too"
+            );
+            assert_eq!(
+                format!("{compute:?}"),
+                "InMemoryCompute { .. }",
+                "Debug formats no field"
+            );
+            compute.reap(Timestamp::from_millis(60_001));
+            assert_eq!(
+                compute.held(a),
+                Ok(vec![late]),
+                "reap past an instance's until ends it and leaves one whose until is later"
+            );
+            assert_eq!(compute.live(), vec![(a, late)], "only the later one lives");
+            assert_eq!(compute.release(late.instance), Ok(()), "release answers");
+            let mark = other.instance;
+
+            compute.answer_unknown_once();
+            compute.answer_unknown_once();
+            assert_eq!(compute.held(a), Ok(vec![]), "the owner holds nothing");
+            assert_eq!(
+                compute.release(Instance::new(u64::MAX)),
+                Ok(()),
+                "release answers"
+            );
+            compute.reap(Timestamp::from_millis(0));
+            assert_eq!(compute.live(), vec![], "no instance is live");
+            assert_eq!(
+                compute.provision(a, until).map_err(|error| error.kind()),
+                Err(PortErrorKind::OutcomeUnknown),
+                "the arm waits for the next provision behind a held read, a release, a reap and a live read"
+            );
+            let lost = compute.held(a).expect("held answers");
+            assert_eq!(
+                lost.len(),
+                1,
+                "the instance of the unknown provision stands"
+            );
+            assert_eq!(lost[0].until, until, "it carries the requested limit");
+            assert!(
+                lost[0].instance > mark,
+                "it takes a handle above every handle issued before it"
+            );
+            let next = compute
+                .provision(a, until)
+                .expect("the next provision answers, after two calls of the control too");
+            assert!(
+                next > lost[0].instance,
+                "the next provision takes another handle"
+            );
+            for instance in [lost[0].instance, next] {
+                assert_eq!(compute.release(instance), Ok(()), "release answers");
+            }
+            assert_eq!(compute.live(), vec![], "every instance is released");
         }
     }
 
     mod destination {
-        use tod_core::port_error::PortErrorKind;
-        use tod_core::ports::destination::{Destination, InMemoryDestination, conformance};
+        use std::sync::Mutex;
+
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::destination::{
+            Destination, InMemoryDestination, conformance, conformance_shared,
+        };
         use tod_core::records::{
             CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId,
             OperationState, Receipt, ScopeId, Serves, SubjectId, TaskId, Timestamp,
@@ -99,13 +233,34 @@ mod conformance {
             let tracker = DestinationId::new("tracker").expect("a valid destination");
             let mail = DestinationId::new("mail").expect("a valid destination");
             let payloads: [&[u8]; 2] = [b"first\0\xff wording\r\n", b"second wording"];
-            for (to, run) in [(&tracker, 1), (&mail, 2)] {
+            // The third pass runs both suites again over the tracker's held writes, each under a run of its own.
+            for (to, run, shared_run) in [(&tracker, 1, 3), (&mail, 2, 4), (&tracker, 5, 6)] {
                 let observe = |id: OperationId| -> Vec<Vec<u8>> {
                     let writes = destination.writes(to);
                     let held = writes.iter().filter(|write| write.operation_id() == id);
                     held.map(|write| write.payload().to_vec()).collect()
                 };
                 conformance(&destination, to, payloads, &observe, run);
+                // In-memory workers share one destination value, so its two handles are that value twice.
+                conformance_shared(
+                    &destination,
+                    &destination,
+                    to,
+                    payloads,
+                    &observe,
+                    shared_run,
+                );
+            }
+
+            // `alone` isolates the sends and writes that the checks below expect from `conformance`.
+            let alone = InMemoryDestination::new();
+            for (to, run) in [(&tracker, 1), (&mail, 2)] {
+                let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                    let writes = alone.writes(to);
+                    let held = writes.iter().filter(|write| write.operation_id() == id);
+                    held.map(|write| write.payload().to_vec()).collect()
+                };
+                conformance(&alone, to, payloads, &observe, run);
             }
 
             let at = Timestamp::from_millis(9);
@@ -137,6 +292,27 @@ mod conformance {
                 });
                 held.collect::<Vec<_>>()
             };
+
+            for (to, [early, late]) in [(&tracker, [1, 2]), (&mail, [3, 4])] {
+                let sends = alone.sends(to);
+                let first = *sends.first().expect("the suite sends to each destination");
+                let second = *sends.last().expect("the suite sends to each destination");
+                assert_eq!(
+                    sends,
+                    [first, first, second],
+                    "sends at {to:?} holds the suite's first id twice and its second once, in call order"
+                );
+                assert_ne!(first, second, "the suite sends two operation ids to {to:?}");
+                assert_eq!(
+                    held(&alone, to),
+                    [
+                        (first, payloads[0].to_vec(), receipt(early)),
+                        (second, payloads[0].to_vec(), receipt(late)),
+                    ],
+                    "writes at {to:?} holds one write for each id the suite sent, with the first payload and a receipt counted across destinations"
+                );
+            }
+
             let fresh = InMemoryDestination::new();
             let (lost, dropped, both) = (
                 operation(1, &tracker, b"lost"),
@@ -323,6 +499,415 @@ mod conformance {
                 Ok(receipt(1)),
                 "the misfiled call consumed the drop, and a retry at the held write's own destination returns its receipt"
             );
+        }
+
+        #[test]
+        #[should_panic(expected = "the other handle finds the write")]
+        fn shared_suite_refuses_two_separate_stores() {
+            let (first, second) = (InMemoryDestination::new(), InMemoryDestination::new());
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                let writes = first.writes(&tracker);
+                let held = writes.iter().filter(|write| write.operation_id() == id);
+                held.map(|write| write.payload().to_vec()).collect()
+            };
+            conformance_shared(&first, &second, &tracker, [b"one", b"two"], &observe, 5);
+        }
+
+        /// `OwnSight::lookup` consults the shared store only for ids passed to this handle's `deliver`.
+        struct OwnSight<'a> {
+            store: &'a InMemoryDestination,
+            delivered: Mutex<Vec<OperationId>>,
+        }
+
+        impl Destination for OwnSight<'_> {
+            fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+                let mut delivered = self.delivered.lock().expect("no holder panicked");
+                delivered.push(operation.id);
+                self.store.deliver(operation, payload)
+            }
+
+            fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+                let delivered = self.delivered.lock().expect("no holder panicked");
+                if !delivered.contains(&operation.id) {
+                    return Ok(None);
+                }
+                self.store.lookup(operation)
+            }
+        }
+
+        #[test]
+        #[should_panic(expected = "the first handle finds the other's write")]
+        fn shared_suite_refuses_a_first_handle_that_sees_only_its_own_writes() {
+            let store = InMemoryDestination::new();
+            let first = OwnSight {
+                store: &store,
+                delivered: Mutex::new(Vec::new()),
+            };
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                let writes = store.writes(&tracker);
+                let held = writes.iter().filter(|write| write.operation_id() == id);
+                held.map(|write| write.payload().to_vec()).collect()
+            };
+            conformance_shared(&first, &store, &tracker, [b"one", b"two"], &observe, 9);
+        }
+
+        /// Race faults act on ids a worker thread wrote first.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Fault {
+            None,
+            /// The first `lookup` call behind the destination's first delivery answers `None` when it asks for
+            /// the delivered id. Every other `lookup` answers from the held writes.
+            LookupFindsNone,
+            /// A `deliver` under a held id stores a second write and returns the first write's receipt.
+            SecondWrite,
+            /// A `deliver` under a held id from a thread other than the id's writer replaces the held payload
+            /// and returns the held receipt.
+            OverwriteOnRetry,
+            /// A `deliver` from another thread under a worker's write stores a second write and returns the
+            /// held receipt.
+            SecondWriteInRace,
+            /// A `deliver` from another thread under a worker's write returns a receipt of its own.
+            OwnReceiptInRace,
+            /// A worker's `deliver` under the building thread's write returns another receipt.
+            OtherReceiptOnRetry,
+            /// `lookup` answers `None` for a worker's write.
+            LookupMissesRaced,
+        }
+
+        struct ControlWrite {
+            id: OperationId,
+            payload: Vec<u8>,
+            receipt: Receipt,
+            writer: std::thread::ThreadId,
+        }
+
+        /// `Faulty` uses `fault` to select the `Destination` behavior under test.
+        struct Faulty {
+            fault: Fault,
+            maker: std::thread::ThreadId,
+            writes: Mutex<Vec<ControlWrite>>,
+            /// The id of the destination's first delivery until the next `lookup` call takes it.
+            missing: Mutex<Option<OperationId>>,
+        }
+
+        impl Faulty {
+            fn judged(fault: Fault) {
+                let destination = Self {
+                    fault,
+                    maker: std::thread::current().id(),
+                    writes: Mutex::new(Vec::new()),
+                    missing: Mutex::new(None),
+                };
+                let tracker = DestinationId::new("tracker").expect("a valid destination");
+                let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                    let writes = destination.writes.lock().expect("no holder panicked");
+                    let held = writes.iter().filter(|write| write.id == id);
+                    held.map(|write| write.payload.clone()).collect()
+                };
+                let payloads: [&[u8]; 2] = [b"one", b"two"];
+                let shared = |run| {
+                    conformance_shared(
+                        &destination,
+                        &destination,
+                        &tracker,
+                        payloads,
+                        &observe,
+                        run,
+                    );
+                };
+                match fault {
+                    Fault::None => {
+                        conformance(&destination, &tracker, payloads, &observe, 7);
+                        shared(8);
+                    }
+                    Fault::LookupFindsNone | Fault::SecondWrite => {
+                        conformance(&destination, &tracker, payloads, &observe, 7);
+                    }
+                    _ => shared(7),
+                }
+            }
+        }
+
+        impl Destination for Faulty {
+            fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+                let mut writes = self.writes.lock().expect("no holder panicked");
+                let caller = std::thread::current().id();
+                let text = format!("receipt-{}", writes.len() + 1);
+                let fresh = Receipt::new(&text).expect("a valid receipt");
+                let write = |receipt: &Receipt| ControlWrite {
+                    id: operation.id,
+                    payload: payload.to_vec(),
+                    receipt: receipt.clone(),
+                    writer: caller,
+                };
+                let Some(at) = writes.iter().position(|write| write.id == operation.id) else {
+                    if self.fault == Fault::LookupFindsNone && writes.is_empty() {
+                        *self.missing.lock().expect("no holder panicked") = Some(operation.id);
+                    }
+                    writes.push(write(&fresh));
+                    return Ok(fresh);
+                };
+                let (writer, held) = (writes[at].writer, writes[at].receipt.clone());
+                let raced = writer != self.maker && caller != writer;
+                let retried = writer == self.maker && caller != self.maker;
+                match self.fault {
+                    Fault::OverwriteOnRetry if caller != writer => {
+                        writes[at].payload = payload.to_vec();
+                    }
+                    Fault::SecondWrite => writes.push(write(&held)),
+                    Fault::SecondWriteInRace if raced => writes.push(write(&held)),
+                    Fault::OwnReceiptInRace if raced => return Ok(fresh),
+                    Fault::OtherReceiptOnRetry if retried => {
+                        return Ok(Receipt::new("retry").expect("a valid receipt"));
+                    }
+                    _ => {}
+                }
+                Ok(held)
+            }
+
+            fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+                let missing = self.missing.lock().expect("no holder panicked").take();
+                if missing == Some(operation.id) {
+                    return Ok(None);
+                }
+                let writes = self.writes.lock().expect("no holder panicked");
+                let held = writes.iter().find(|write| write.id == operation.id);
+                let missed = |write: &&ControlWrite| {
+                    self.fault == Fault::LookupMissesRaced && write.writer != self.maker
+                };
+                Ok(held
+                    .filter(|write| !missed(write))
+                    .map(|write| write.receipt.clone()))
+            }
+        }
+
+        #[test]
+        fn suite_passes_the_control_destination_with_no_fault() {
+            Faulty::judged(Fault::None);
+        }
+
+        #[test]
+        #[should_panic(expected = "lookup finds the write")]
+        fn suite_refuses_a_lookup_that_finds_no_write() {
+            Faulty::judged(Fault::LookupFindsNone);
+        }
+
+        #[test]
+        #[should_panic(expected = "a second delivery keeps the first write")]
+        fn suite_refuses_a_second_write_under_one_id() {
+            Faulty::judged(Fault::SecondWrite);
+        }
+
+        #[test]
+        #[should_panic(expected = "concurrent retries keep the original payload")]
+        fn shared_suite_refuses_overwrite_on_concurrent_retry() {
+            Faulty::judged(Fault::OverwriteOnRetry);
+        }
+
+        #[test]
+        #[should_panic(expected = "concurrent retries return the original receipt")]
+        fn shared_suite_refuses_another_receipt_on_retry() {
+            Faulty::judged(Fault::OtherReceiptOnRetry);
+        }
+
+        #[test]
+        #[should_panic(expected = "of round 1 get one receipt")]
+        fn shared_suite_refuses_two_receipts_in_a_race() {
+            Faulty::judged(Fault::OwnReceiptInRace);
+        }
+
+        #[test]
+        #[should_panic(expected = "of round 1 hold one write of one payload")]
+        fn shared_suite_refuses_a_second_write_in_a_race() {
+            Faulty::judged(Fault::SecondWriteInRace);
+        }
+
+        #[test]
+        #[should_panic(expected = "each handle finds the one write of round 1")]
+        fn shared_suite_refuses_a_lookup_that_misses_a_raced_write() {
+            Faulty::judged(Fault::LookupMissesRaced);
+        }
+
+        /// One `deliver` or `lookup` call as a `Recording` handle received it. For `lookup`, `payload` is empty.
+        struct Call {
+            verb: &'static str,
+            side: usize,
+            id: OperationId,
+            task: TaskId,
+            hash: ContentHash,
+            payload: Vec<u8>,
+        }
+
+        /// `Recording` logs each `deliver` and `lookup` before forwarding the call to `store`.
+        struct Recording<'a> {
+            side: usize,
+            store: &'a InMemoryDestination,
+            calls: &'a Mutex<Vec<Call>>,
+        }
+
+        impl Recording<'_> {
+            fn note(&self, verb: &'static str, operation: &Operation, payload: &[u8]) {
+                self.calls.lock().expect("no holder panicked").push(Call {
+                    verb,
+                    side: self.side,
+                    id: operation.id,
+                    task: operation.task,
+                    hash: operation.payload_hash,
+                    payload: payload.to_vec(),
+                });
+            }
+        }
+
+        impl Destination for Recording<'_> {
+            fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+                self.note("deliver", operation, payload);
+                self.store.deliver(operation, payload)
+            }
+
+            fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+                self.note("lookup", operation, &[]);
+                self.store.lookup(operation)
+            }
+        }
+
+        #[test]
+        fn shared_suite_delivers_the_calls_its_rules_name() {
+            let store = InMemoryDestination::new();
+            let calls = Mutex::new(Vec::new());
+            let handle = |side| Recording {
+                side,
+                store: &store,
+                calls: &calls,
+            };
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let payloads: [&[u8]; 2] = [b"one", b"two"];
+            let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                let writes = store.writes(&tracker);
+                let held = writes.iter().filter(|write| write.operation_id() == id);
+                held.map(|write| write.payload().to_vec()).collect()
+            };
+            conformance_shared(&handle(0), &handle(1), &tracker, payloads, &observe, 8);
+
+            let calls = calls.into_inner().expect("no holder panicked");
+            let step = |call: &Call| (call.verb, call.side, call.id);
+            let (prefix, rounds) = calls.split_at(7);
+            let (first, reverse) = (prefix[1].id, prefix[5].id);
+            assert_eq!(
+                prefix.iter().map(step).collect::<Vec<_>>(),
+                [
+                    ("lookup", 1, first),
+                    ("deliver", 0, first),
+                    ("lookup", 1, first),
+                    ("deliver", 1, first),
+                    ("lookup", 0, reverse),
+                    ("deliver", 1, reverse),
+                    ("lookup", 0, reverse)
+                ],
+                "in sequence, each lookup of an id comes once before its first delivery and once after it"
+            );
+            assert_eq!(
+                rounds.len(),
+                33 * 10,
+                "33 rounds of eight deliveries and two lookups"
+            );
+            for round in rounds.chunks(10) {
+                let id = round[0].id;
+                assert!(
+                    round[..8].iter().all(|call| call.verb == "deliver"),
+                    "a round starts with its eight deliveries"
+                );
+                assert_eq!(
+                    round[8..].iter().map(step).collect::<Vec<_>>(),
+                    [("lookup", 0, id), ("lookup", 1, id)],
+                    "each handle looks the round's id up after the race"
+                );
+            }
+            let delivered: Vec<&Call> =
+                calls.iter().filter(|call| call.verb == "deliver").collect();
+            let (sequential, concurrent) = delivered.split_at(3);
+            let (retries, raced) = concurrent.split_at(8);
+            let sent = |call: &&Call| (call.side, call.id, call.payload.clone());
+            assert_eq!(
+                sequential.iter().map(sent).collect::<Vec<_>>(),
+                [
+                    (0, first, b"one".to_vec()),
+                    (1, first, b"two".to_vec()),
+                    (1, reverse, b"one".to_vec())
+                ],
+                "in sequence, each handle delivers once under one id with a payload of its own, then the other handle alone writes a second id"
+            );
+            assert_ne!(
+                first, reverse,
+                "the second sequential id is an id of its own"
+            );
+            let tasks = [sequential[0].task, sequential[1].task];
+            assert_ne!(tasks[0], tasks[1], "the two handles deliver for two tasks");
+            for side in [0, 1] {
+                assert_eq!(
+                    retries.iter().filter(|call| call.side == side).count(),
+                    4,
+                    "each handle retries the held write four times"
+                );
+            }
+            assert!(
+                retries
+                    .iter()
+                    .all(|call| call.id == first && call.payload == b"two"),
+                "both handles retry the known write with different bytes from the original"
+            );
+            for call in &delivered {
+                assert_eq!(
+                    call.task, tasks[call.side],
+                    "each handle delivers records of one task"
+                );
+                assert_eq!(
+                    call.hash,
+                    ContentHash::of(&call.payload),
+                    "each record names the payload it is delivered with"
+                );
+            }
+
+            assert_eq!(raced.len(), 32 * 8, "32 ids take eight deliveries each");
+            let mut ids = vec![first, reverse];
+            let mut earlier: Option<[Vec<u8>; 2]> = None;
+            for round in raced.chunks(8) {
+                let id = round[0].id;
+                assert!(
+                    round.iter().all(|call| call.id == id),
+                    "the eight deliveries of a round share one id"
+                );
+                assert!(!ids.contains(&id), "each round has an id of its own");
+                ids.push(id);
+                let sent = [0, 1].map(|side| {
+                    let mut own = round.iter().filter(|call| call.side == side);
+                    let payload = &own.next().expect("a handle delivers in each round").payload;
+                    assert!(
+                        own.clone().all(|call| call.payload == *payload),
+                        "a handle's deliveries of one round carry one payload"
+                    );
+                    assert_eq!(own.count(), 3, "a handle delivers four times in a round");
+                    payload.clone()
+                });
+                assert!(
+                    sent.iter()
+                        .all(|payload| payloads.contains(&payload.as_slice())),
+                    "the deliveries carry the caller's payloads"
+                );
+                assert_ne!(
+                    sent[0], sent[1],
+                    "the two handles deliver different payloads under one id"
+                );
+                if let Some(earlier) = earlier {
+                    assert_eq!(
+                        [&earlier[1], &earlier[0]],
+                        [&sent[0], &sent[1]],
+                        "the handles' payloads swap from one id to the next"
+                    );
+                }
+                earlier = Some(sent);
+            }
         }
     }
 
@@ -805,21 +1390,216 @@ mod conformance {
     }
 
     mod model_access {
-        use tod_core::ports::model_access::{InMemoryModelAccess, conformance};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use tod_core::ports::model_access::{
+            InMemoryModelAccess, ModelAccess, ModelError, ModelFault, ModelRequest, Sent,
+            conformance, conformance_calls,
+        };
+        use tod_core::records::{CorrelationId, InstructionVersion, ModelVersion, Timestamp};
 
         #[test]
         fn in_memory() {
+            // Each adapter value keeps its own acceptance history, so `fresh` can reuse run 1.
             let model = InMemoryModelAccess::default();
             conformance(&model, [b"first\0\xff request", b"second request"], 1);
             conformance(&model, [b"first\0\xff request", b"second request"], 2);
+            let fresh = InMemoryModelAccess::default();
+            conformance(&fresh, [b"first\0\xff request", b"second request"], 1);
+
+            let models = ["model-1", "model-2"].map(|text| ModelVersion::new(text).unwrap());
+            let instructions = InstructionVersion::new("instructions-1").unwrap();
+            let first = ModelRequest {
+                prompt: b"first\0\xff request",
+                breakpoints: &[5, 10],
+                model: &models[0],
+                instructions: &instructions,
+                max_output: 8,
+            };
+            let second = ModelRequest {
+                prompt: b"second request",
+                breakpoints: &[6, 13],
+                model: &models[1],
+                instructions: &instructions,
+                max_output: 64,
+            };
+            conformance_calls(&model, [&first, &second], 3);
+            conformance_calls(&model, [&first, &second], 4);
+
+            let sent = |correlation, request: &ModelRequest<'_>| Sent {
+                correlation,
+                prompt: request.prompt.to_vec(),
+                breakpoints: request.breakpoints.to_vec(),
+                model: request.model.clone(),
+                instructions: request.instructions.clone(),
+                max_output: request.max_output,
+            };
+            let suite_id = |run: u128, draw| {
+                CorrelationId::mint(Timestamp::from_millis(0), (run << 16) | draw).unwrap()
+            };
+            let expected: Vec<Sent> = [3, 4]
+                .into_iter()
+                .flat_map(|run| {
+                    [
+                        sent(suite_id(run, 0x8001), &second),
+                        sent(suite_id(run, 0x8000), &first),
+                        sent(suite_id(run, 0x8002), &first),
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                model.calls(),
+                expected,
+                "the log holds each sent call in order, and no spent call"
+            );
+
+            let mut draw = 0;
+            let mut fresh_id = || {
+                draw += 1;
+                CorrelationId::mint(Timestamp::from_millis(1), draw).unwrap()
+            };
+            let spent = suite_id(3, 0x8000);
+            let quote = model.quote(first.model, first.prompt.len() as u64, first.max_output);
+            // The fresh stand-in supplies the expected answer for `first` when `model` repeats the call after
+            // scripted faults and spent calls.
+            let unused = InMemoryModelAccess::default()
+                .call(fresh_id(), &first)
+                .expect("a fresh call answers");
+            for fault in ModelFault::ALL {
+                let scripted = ModelError::new(fault, &format!("scripted {}", fault.as_str()));
+                let superseded = if fault == ModelFault::Server {
+                    ModelFault::Unknown
+                } else {
+                    ModelFault::Server
+                };
+                model.fail_next(ModelError::new(superseded, "superseded"));
+                model.fail_next(scripted.clone());
+                assert_eq!(
+                    model.quote(first.model, first.prompt.len() as u64, first.max_output),
+                    quote
+                );
+                let logged = model.calls().len();
+                let refused = model.call(spent, &second).unwrap_err();
+                assert_eq!(refused.fault(), ModelFault::Invalid);
+                assert_eq!(model.calls().len(), logged);
+                let correlation = fresh_id();
+                assert_eq!(
+                    model.call(correlation, &first),
+                    Err(scripted),
+                    "quoting and rejecting a spent id leave the scripted fault armed"
+                );
+                let log = model.calls();
+                assert_eq!(log.len(), logged + 1);
+                assert_eq!(log.last(), Some(&sent(correlation, &first)));
+                for request in [&first, &second] {
+                    let repeat = model.call(correlation, request).unwrap_err();
+                    assert_eq!(repeat.fault(), ModelFault::Invalid);
+                }
+                assert_eq!(model.calls().len(), logged + 1);
+                assert_eq!(
+                    model.call(fresh_id(), &first),
+                    Ok(unused.clone()),
+                    "the answer reads no earlier call, scripted fault or spent call"
+                );
+            }
+
+            for seed in [0, 1, 63, u64::MAX] {
+                let one = InMemoryModelAccess::new(seed)
+                    .call(fresh_id(), &second)
+                    .expect("a fresh call answers");
+                let two = InMemoryModelAccess::new(seed)
+                    .call(fresh_id(), &second)
+                    .expect("a fresh call answers");
+                assert_eq!(one, two, "seed {seed}: the answer reads no correlation id");
+            }
+            assert_eq!(
+                InMemoryModelAccess::default()
+                    .call(fresh_id(), &first)
+                    .expect("a fresh call answers"),
+                InMemoryModelAccess::new(0)
+                    .call(fresh_id(), &first)
+                    .expect("a fresh call answers")
+            );
+            let mut output = |seed| {
+                InMemoryModelAccess::new(seed)
+                    .call(fresh_id(), &second)
+                    .unwrap()
+                    .output
+            };
+            assert_ne!(output(0), output(1));
+
+            let forward = InMemoryModelAccess::new(7);
+            let backward = InMemoryModelAccess::new(7);
+            let mut answer = |stand_in: &InMemoryModelAccess, request| {
+                stand_in
+                    .call(fresh_id(), request)
+                    .expect("a fresh call answers")
+            };
+            let forward_first = answer(&forward, &first);
+            let forward_second = answer(&forward, &second);
+            let backward_second = answer(&backward, &second);
+            let backward_first = answer(&backward, &first);
+            assert_eq!(
+                forward_first, backward_first,
+                "the answer reads no call order"
+            );
+            assert_eq!(
+                forward_second, backward_second,
+                "the answer reads no call order"
+            );
+
+            // The adapter releases its lock before it runs the hook, so the hook's `calls` returns.
+            let hooked = Arc::new(InMemoryModelAccess::default());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (weak, observed) = (Arc::downgrade(&hooked), seen.clone());
+            let (asked, len, limit) = (
+                first.model.clone(),
+                first.prompt.len() as u64,
+                first.max_output,
+            );
+            hooked.on_call(Box::new(move || {
+                let adapter = weak.upgrade().unwrap();
+                let last = adapter.calls().last().map(|entry| entry.correlation);
+                let quote = adapter.quote(&asked, len, limit);
+                observed.lock().unwrap().push((last, quote));
+            }));
+            let in_flight = fresh_id();
+            assert!(hooked.call(in_flight, &first).is_ok());
+            let quote = hooked.quote(first.model, first.prompt.len() as u64, first.max_output);
+            assert_eq!(*seen.lock().unwrap(), [(Some(in_flight), quote)]);
+            assert!(hooked.call(in_flight, &first).is_err());
+            assert_eq!(seen.lock().unwrap().len(), 1, "a spent call runs no hook");
+            let again = fresh_id();
+            assert!(hooked.call(again, &first).is_ok());
+            let faulted = fresh_id();
+            let scripted = ModelError::new(ModelFault::Server, "scripted for the hook");
+            hooked.fail_next(scripted.clone());
+            assert_eq!(hooked.call(faulted, &first), Err(scripted));
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [in_flight, again, faulted].map(|id| (Some(id), quote)),
+                "the hook runs in each sent call, a faulted one among them"
+            );
+            let later = Arc::new(AtomicUsize::new(0));
+            let counted_later = later.clone();
+            hooked.on_call(Box::new(move || {
+                counted_later.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert!(hooked.call(fresh_id(), &second).is_ok());
+            assert_eq!(
+                (seen.lock().unwrap().len(), later.load(Ordering::SeqCst)),
+                (3, 1),
+                "a later hook replaces the first"
+            );
         }
     }
 
     mod record_store {
         use tod_core::ports::record_store::{
-            CommitError, Expect, Guard, InMemoryRecordStore, PageLimit, PendingSummary, Record,
-            RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned, conformance,
-            conformance_indexed,
+            CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
+            PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction,
+            Versioned, conformance, conformance_indexed,
         };
         use tod_core::records::{
             Alias, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
@@ -1392,6 +2172,8 @@ mod conformance {
                         handle.pending_event_summary(&source),
                         handle.pending_events_by_correlation(correlation, None, limit),
                         handle.open_waits_of_task(task, None, limit),
+                        handle.records_with(&IndexEntry::WaitTask(task), None, limit),
+                        handle.records_due(DueIndex::OpenWaitDeadline, later, None, limit),
                     )
                 };
                 let one = PendingSummary::new(1, Some(later)).expect("a valid summary");
@@ -1399,21 +2181,24 @@ mod conformance {
                     Ok(Some(Versioned::new(pending.clone(), 1))),
                     Ok(one),
                     Ok(vec![Versioned::new(pending, 1)]),
+                    Ok(vec![Versioned::new(open.clone(), 1)]),
+                    Ok(vec![Versioned::new(open.clone(), 1)]),
                     Ok(vec![Versioned::new(open, 1)]),
                 );
                 assert_eq!(
                     reads(&worker),
                     expected,
-                    "a killed handle still answers the four reads"
+                    "a killed handle still answers the six indexed reads"
                 );
                 let mut handled = event;
                 handled.status = EventStatus::Handled;
                 let mut settled = wait;
                 settled.state = WaitState::Cancelled;
                 let handled = Record::Event(handled);
+                let settled = Record::Wait(settled);
                 let settle = Transaction::new()
                     .put(handled.clone(), Expect::Version(1))
-                    .put(Record::Wait(settled), Expect::Version(1));
+                    .put(settled.clone(), Expect::Version(1));
                 assert_eq!(
                     observer.commit(settle),
                     Ok(()),
@@ -1425,8 +2210,11 @@ mod conformance {
                     Ok(none),
                     Ok(Vec::new()),
                     Ok(Vec::new()),
+                    Ok(vec![Versioned::new(settled, 2)]),
+                    Ok(Vec::new()),
                 );
-                let rule = "a killed handle answers the four reads after another handle's commit";
+                let rule =
+                    "a killed handle answers the six indexed reads after another handle's commit";
                 assert_eq!(reads(&worker), expected, "{rule}");
             }
         }
@@ -1462,6 +2250,27 @@ mod conformance {
             let task = TaskId::mint(at, 1).expect(mint);
             let correlation = CorrelationId::mint(at, 1).expect(mint);
             conformance(&router, &unbound, task, correlation);
+
+            // The router must return `New` for `other` after routing `unbound` and again after routing `other`'s
+            // bound copy.
+            let other_scope = ScopeId::mint(at, 2).expect(mint);
+            let mut other = Event::new(
+                EventId::mint(at, 2).expect(mint),
+                DeliveryId::new(
+                    SourceId::new("conformance-other").expect("a valid source"),
+                    DeliveryKey::new("router-2").expect("a valid key"),
+                ),
+                unbound.kind.clone(),
+                ContentHash::of(b"other router event"),
+                other_scope,
+                CompartmentId::of(other_scope),
+                unbound.created_at,
+            );
+            other.subjects.push(SubjectId::mint(at, 2).expect(mint));
+            let other_task = TaskId::mint(at, 2).expect(mint);
+            let other_correlation = CorrelationId::mint(at, 2).expect(mint);
+            conformance(&router, &other, other_task, other_correlation);
+            conformance(&router, &other, other_task, other_correlation);
         }
     }
 
@@ -1481,13 +2290,772 @@ mod conformance {
     }
 
     mod sandbox {
-        use tod_core::ports::sandbox::{InMemorySandbox, conformance};
+        use std::sync::Arc;
+
+        use tod_core::port_error::{PortError, PortErrorKind};
+        use tod_core::ports::compute::{Compute, InMemoryCompute, Instance};
+        use tod_core::ports::intake::Arrival;
+        use tod_core::ports::sandbox::{
+            InMemorySandbox, JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox,
+            Submission, Submitted, conformance, conformance_recovery,
+        };
+        use tod_core::records::{CorrelationId, DeliveryKey, EventKind, TaskId, Timestamp};
+
+        const COMMANDS: [&[u8]; 2] = [b"\x01first\0\xff request", b"\x01second request"];
+
+        /// The 7 ms timestamp distinguishes these job ids from suite ids minted at 0 ms.
+        fn job(draw: u128) -> CorrelationId {
+            CorrelationId::mint(Timestamp::from_millis(7), draw)
+                .expect("a time inside the id range")
+        }
+
+        fn ended_job() -> InMemorySandbox {
+            let compute = Arc::new(InMemoryCompute::default());
+            let sandbox = InMemorySandbox::new(Arc::clone(&compute));
+            let owner =
+                TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+            let instance = compute
+                .provision(owner, Timestamp::from_millis(60_000))
+                .expect("provision answers");
+            let submitted = sandbox.submit(instance, job(1), b"\x01ended");
+            assert_eq!(submitted, Ok(Submitted::New), "submit answers");
+            assert_eq!(
+                sandbox.submitted(),
+                [Submission {
+                    instance: Instance::new(1),
+                    correlation: job(1),
+                    answer: Ok(Submitted::New),
+                }],
+                "submitted holds the one call of a fresh sandbox"
+            );
+            assert_eq!(compute.release(instance), Ok(()), "release answers");
+            sandbox
+        }
 
         #[test]
         fn in_memory() {
-            let sandbox = InMemorySandbox::default();
-            conformance(&sandbox, [b"first\0\xff request", b"second request"], 1);
-            conformance(&sandbox, [b"first\0\xff request", b"second request"], 2);
+            #[track_caller]
+            fn read(
+                sandbox: &InMemorySandbox,
+                job: CorrelationId,
+                from: u64,
+                max: usize,
+            ) -> JobLog {
+                sandbox.log(job, from, max).expect("the log reads")
+            }
+            fn logged(bytes: &[u8], next: u64) -> JobLog {
+                JobLog {
+                    bytes: bytes.to_vec(),
+                    next,
+                }
+            }
+            fn kind_of<T>(answer: Result<T, PortError>) -> Result<T, PortErrorKind> {
+                answer.map_err(|error| error.kind())
+            }
+
+            let compute = Arc::new(InMemoryCompute::default());
+            let sandbox = InMemorySandbox::new(Arc::clone(&compute));
+            let owner =
+                TaskId::mint(Timestamp::from_millis(5), 1).expect("a time inside the id range");
+            let until = Timestamp::from_millis(60_000);
+            let provision = |until| compute.provision(owner, until).expect("provision answers");
+            let probe = |handle| sandbox.probe(handle);
+
+            assert_eq!(
+                ResourceKind::ALL,
+                [
+                    ResourceKind::Job,
+                    ResourceKind::Workspace,
+                    ResourceKind::Cache
+                ],
+                "ALL holds each kind once, in declaration order"
+            );
+            let mut order = [Presence::Live, Presence::Unknown, Presence::Gone];
+            order.sort();
+            assert_eq!(
+                order,
+                [Presence::Unknown, Presence::Gone, Presence::Live],
+                "presence orders unknown before gone before live"
+            );
+            let first = Instance::new(1);
+            let unissued = [
+                ResourceHandle::Workspace(first),
+                ResourceHandle::Cache(first),
+            ];
+            assert_eq!(
+                unissued.map(probe),
+                [Presence::Gone; 2],
+                "the workspace and the cache of an instance not yet issued are gone"
+            );
+            let instance = provision(until);
+            assert_eq!(instance, first, "handles are numbered from 1");
+            assert_eq!(
+                unissued.map(probe),
+                [Presence::Live; 2],
+                "the workspace and the cache of a live instance with no job are live, after a gone answer too"
+            );
+            let logged_job = job(1);
+            let handles = [
+                ResourceHandle::Job(logged_job),
+                ResourceHandle::Workspace(instance),
+                ResourceHandle::Cache(instance),
+            ];
+            assert_eq!(
+                handles.map(ResourceHandle::kind),
+                [
+                    ResourceKind::Job,
+                    ResourceKind::Workspace,
+                    ResourceKind::Cache
+                ],
+                "each handle names its kind"
+            );
+            let never = Instance::new(u64::MAX);
+            let never_handles = [
+                ResourceHandle::Workspace(never),
+                ResourceHandle::Cache(never),
+            ];
+            assert_eq!(
+                never_handles.map(probe),
+                [Presence::Gone; 2],
+                "never issued"
+            );
+            let zero = Instance::new(0);
+            assert_eq!(
+                [ResourceHandle::Workspace(zero), ResourceHandle::Cache(zero)].map(probe),
+                [Presence::Gone; 2],
+                "the handle 0 is never issued"
+            );
+            assert_eq!(
+                sandbox
+                    .submit(zero, job(60), b"\x01zero")
+                    .map_err(|error| error.kind()),
+                Err(PortErrorKind::Refused),
+                "a submit on the handle 0 is refused"
+            );
+
+            conformance(&sandbox, instance, COMMANDS, 1);
+            conformance(&sandbox, instance, COMMANDS, 2);
+            let fresh = InMemorySandbox::new(Arc::clone(&compute));
+            conformance(&fresh, instance, COMMANDS, 1);
+
+            let reach = |reached| {
+                if reached {
+                    sandbox.restore();
+                } else {
+                    sandbox.sever();
+                }
+            };
+            let release = |ended| assert_eq!(compute.release(ended), Ok(()), "release answers");
+            conformance_recovery(&sandbox, provision(until), &release, &reach, 3);
+            let short = Timestamp::from_millis(30_000);
+            let reap = |_: Instance| compute.reap(short);
+            let reaped = provision(short);
+            conformance_recovery(&sandbox, reaped, &reap, &reach, 4);
+            assert_eq!(sandbox.recovery(ResourceKind::Workspace), Recovery::Rebuild);
+            assert_eq!(sandbox.recovery(ResourceKind::Cache), Recovery::Recompute);
+
+            let other = provision(until);
+            assert_ne!(other, reaped, "a reaped handle is never issued again");
+            assert_eq!(
+                [
+                    ResourceHandle::Workspace(reaped),
+                    ResourceHandle::Cache(reaped)
+                ]
+                .map(probe),
+                [Presence::Gone; 2],
+                "the resources of a reaped instance stay gone after a later provision"
+            );
+            assert_eq!(compute.release(reaped), Ok(()), "a late release answers Ok");
+            assert_eq!(
+                probe(ResourceHandle::Workspace(other)),
+                Presence::Live,
+                "a late release of a reaped handle ends no other instance"
+            );
+
+            let submit = |id, command: &[u8]| kind_of(sandbox.submit(instance, id, command));
+            let calls_before = sandbox.submitted().len();
+            let mut calls = Vec::new();
+            let mut check = |on: Instance,
+                             id: CorrelationId,
+                             command: &[u8],
+                             expected: Result<Submitted, PortErrorKind>,
+                             rule: &str| {
+                assert_eq!(kind_of(sandbox.submit(on, id, command)), expected, "{rule}");
+                calls.push(Submission {
+                    instance: on,
+                    correlation: id,
+                    answer: expected,
+                });
+            };
+            let accepted = Ok(Submitted::New);
+            let repeated = Ok(Submitted::Duplicate);
+            let refused = Err(PortErrorKind::Refused);
+            let unavailable = Err(PortErrorKind::Unavailable);
+            let unknown = Err(PortErrorKind::OutcomeUnknown);
+
+            check(
+                instance,
+                logged_job,
+                b"\x01log",
+                accepted,
+                "a version 1 command is accepted",
+            );
+            sandbox.append(logged_job, b"ab");
+            assert_eq!(read(&sandbox, logged_job, 0, 1), logged(b"a", 1));
+            sandbox.append(logged_job, b"cd");
+            assert_eq!(read(&sandbox, logged_job, 1, 16), logged(b"bcd", 4));
+            assert_eq!(
+                read(&sandbox, logged_job, 1, usize::MAX),
+                logged(b"bcd", 4),
+                "a max whose sum with the offset passes usize::MAX reads the rest"
+            );
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+            sandbox.append(logged_job, b"");
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "an append of no bytes leaves the log"
+            );
+            assert_eq!(
+                read(&sandbox, logged_job, 1, 2),
+                logged(b"bc", 3),
+                "max counts bytes from the offset"
+            );
+            assert_eq!(read(&sandbox, logged_job, 2, 1), logged(b"c", 3));
+            assert_eq!(
+                read(&sandbox, logged_job, 4, 16),
+                logged(b"", 4),
+                "at the end"
+            );
+            assert_eq!(read(&sandbox, logged_job, 2, 0), logged(b"", 2), "max 0");
+            assert_eq!(
+                read(&sandbox, logged_job, 4, 0),
+                logged(b"", 4),
+                "max 0 at the end"
+            );
+            assert_eq!(
+                kind_of(sandbox.log(logged_job, 5, 1)),
+                Err(PortErrorKind::Refused),
+                "a read past the end is refused"
+            );
+            assert_eq!(
+                kind_of(sandbox.log(logged_job, 5, 0)),
+                Err(PortErrorKind::Refused),
+                "a read past the end is refused before a max of 0 returns nothing"
+            );
+            for from in [1 << 32, (1 << 32) + 1, u64::MAX] {
+                assert_eq!(
+                    kind_of(sandbox.log(logged_job, from, 1)),
+                    Err(PortErrorKind::Refused),
+                    "a read past the end is refused at every width of the offset"
+                );
+            }
+
+            for command in [&b""[..], &[0], &[2]] {
+                let rule = "a repeat answers Duplicate before its command is judged";
+                check(instance, logged_job, command, repeated, rule);
+            }
+            let rule = "the key is the correlation id alone, across instances";
+            check(other, logged_job, b"\x01log elsewhere", repeated, rule);
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "a repeat changes no job"
+            );
+
+            let free = job(2);
+            for (on, command) in [
+                (instance, &b""[..]),
+                (instance, &[2, 1][..]),
+                (never, &b"\x01never"[..]),
+            ] {
+                let rule = "an empty command, a byte 0 of another version and a never-issued instance are refused";
+                check(on, free, command, refused, rule);
+            }
+            assert_eq!(
+                probe(ResourceHandle::Job(free)),
+                Presence::Gone,
+                "a refused submit accepts nothing"
+            );
+            check(instance, free, b"\x01free", accepted, "the id stays free");
+            sandbox.append(free, b"0123456789");
+            sandbox.append(free, b"abcdefgh");
+            assert_eq!(
+                read(&sandbox, free, 0, 64),
+                logged(b"0123456789abcdefgh", 18),
+                "a later append follows the earlier one whole"
+            );
+            sandbox.append(free, b"\xff\0");
+            assert_eq!(
+                read(&sandbox, free, 16, 64),
+                logged(b"gh\xff\0", 20),
+                "a log keeps the bytes of an append as they are, a NUL and a byte that is no text among them"
+            );
+            assert_eq!(
+                read(&sandbox, free, 9, 3),
+                logged(b"9ab", 12),
+                "a read crosses two appends"
+            );
+
+            let ending = provision(until);
+            let stranded = job(40);
+            check(
+                ending,
+                stranded,
+                b"\x01ending",
+                accepted,
+                "a submit on a second instance",
+            );
+            assert_eq!(compute.release(ending), Ok(()), "release answers");
+            assert_eq!(
+                probe(ResourceHandle::Job(stranded)),
+                Presence::Gone,
+                "the job of a released instance is gone"
+            );
+            let rule = "a repeat on a live instance answers Duplicate";
+            check(instance, stranded, b"", repeated, rule);
+            assert_eq!(
+                probe(ResourceHandle::Job(stranded)),
+                Presence::Gone,
+                "a repeat moves no job to its instance"
+            );
+            let late = job(41);
+            let rule = "a submit on a released instance is refused";
+            check(ending, late, b"\x01late", refused, rule);
+            check(
+                instance,
+                late,
+                b"\x01late",
+                accepted,
+                "the refusal left the id free",
+            );
+            assert_eq!(probe(ResourceHandle::Job(late)), Presence::Live);
+            assert_eq!(compute.release(other), Ok(()), "release answers");
+            assert_eq!(
+                probe(ResourceHandle::Job(logged_job)),
+                Presence::Live,
+                "ending the instance a repeat named leaves the job on its own instance"
+            );
+            let rule = "a late repeat on a released instance answers Duplicate";
+            check(other, logged_job, b"", repeated, rule);
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+
+            sandbox.sever();
+            for (id, from) in [(stranded, 0), (job(3), 0), (logged_job, 99)] {
+                assert_eq!(
+                    kind_of(sandbox.log(id, from, 1)),
+                    Err(PortErrorKind::Unavailable),
+                    "a severed log read is unavailable before it is refused"
+                );
+            }
+            let severed = job(42);
+            for (on, id, command) in [
+                (ending, severed, &b"\x01ended"[..]),
+                (instance, severed, &b""[..]),
+                (instance, logged_job, &b"\x01log"[..]),
+            ] {
+                let rule =
+                    "a severed submit is unavailable before it is refused or answered Duplicate";
+                check(on, id, command, unavailable, rule);
+            }
+            sandbox.restore();
+            assert_eq!(
+                probe(ResourceHandle::Job(severed)),
+                Presence::Gone,
+                "a severed submit accepts nothing"
+            );
+
+            for (draw, kind) in (10..).zip([
+                PortErrorKind::Unavailable,
+                PortErrorKind::Refused,
+                PortErrorKind::OutcomeUnknown,
+            ]) {
+                let id = job(draw);
+                sandbox.fail_next_submit(kind);
+                sandbox.append(logged_job, b"");
+                assert_eq!(
+                    read(&sandbox, logged_job, 0, 16),
+                    logged(b"abcd", 4),
+                    "an append and a log read leave the armed fault for the next submit"
+                );
+                assert_eq!(
+                    probe(ResourceHandle::Job(logged_job)),
+                    Presence::Live,
+                    "a probe leaves the armed fault for the next submit"
+                );
+                check(
+                    instance,
+                    id,
+                    b"\x01failed",
+                    Err(kind),
+                    "the armed fault fires",
+                );
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "a failed submit accepts nothing"
+                );
+                check(instance, id, b"\x01failed", accepted, "the id stays free");
+            }
+
+            let spare = provision(until);
+            let lost = job(20);
+            sandbox.lose_next_submit_response();
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "a log read leaves the armed lost response for the next submit"
+            );
+            assert_eq!(
+                probe(ResourceHandle::Job(logged_job)),
+                Presence::Live,
+                "a probe leaves the armed lost response for the next submit"
+            );
+            let rule = "the lost response answers OutcomeUnknown";
+            check(spare, lost, b"\x01lost", unknown, rule);
+            assert_eq!(
+                probe(ResourceHandle::Job(lost)),
+                Presence::Live,
+                "the submit whose response was lost accepted its job"
+            );
+            assert_eq!(
+                read(&sandbox, lost, 0, 16),
+                logged(b"", 0),
+                "the job accepted behind a lost response starts with an empty log"
+            );
+            check(
+                spare,
+                lost,
+                b"\x01lost",
+                repeated,
+                "a retry answers Duplicate",
+            );
+            assert_eq!(compute.release(spare), Ok(()), "release answers");
+            assert_eq!(
+                [ResourceHandle::Job(lost), ResourceHandle::Job(logged_job)].map(probe),
+                [Presence::Gone, Presence::Live],
+                "the lost call's job runs on the instance it named"
+            );
+            for (draw, on, command) in [(25, instance, &b""[..]), (26, ending, &b"\x01ended"[..])] {
+                let id = job(draw);
+                sandbox.lose_next_submit_response();
+                check(on, id, command, unknown, "a lost response hides a refusal");
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "the refused call whose response was lost accepted nothing"
+                );
+                check(instance, id, b"\x01retry", accepted, "the id stays free");
+            }
+            sandbox.lose_next_submit_response();
+            check(
+                instance,
+                logged_job,
+                b"\x01log",
+                unknown,
+                "a lost response hides a Duplicate",
+            );
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "the repeat whose response was lost changes no job"
+            );
+            check(
+                instance,
+                logged_job,
+                b"\x01log",
+                repeated,
+                "the next call is unarmed",
+            );
+
+            sandbox.fail_next_submit(PortErrorKind::Unavailable);
+            let rule = "a reached armed failure fires before Duplicate";
+            check(instance, logged_job, b"\x01log", unavailable, rule);
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 16),
+                logged(b"abcd", 4),
+                "the failed repeat changes no job"
+            );
+            check(
+                instance,
+                logged_job,
+                b"\x01log",
+                repeated,
+                "the next call is unarmed",
+            );
+            for (draw, on, command) in [(27, instance, &b""[..]), (28, ending, &b"\x01ended"[..])] {
+                let id = job(draw);
+                sandbox.fail_next_submit(PortErrorKind::Unavailable);
+                let rule = "a reached armed failure fires before a refusal";
+                check(on, id, command, unavailable, rule);
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "it accepts nothing"
+                );
+                check(
+                    instance,
+                    id,
+                    b"\x01retry",
+                    accepted,
+                    "the next call is unarmed",
+                );
+            }
+
+            let replaced_by_loss = job(34);
+            sandbox.fail_next_submit(PortErrorKind::Refused);
+            sandbox.lose_next_submit_response();
+            check(
+                instance,
+                replaced_by_loss,
+                b"\x01armed",
+                unknown,
+                "the later arm replaces the earlier",
+            );
+            assert_eq!(probe(ResourceHandle::Job(replaced_by_loss)), Presence::Live);
+            check(
+                instance,
+                replaced_by_loss,
+                b"\x01armed",
+                repeated,
+                "one arm stands at a time",
+            );
+            let replaced_by_failure = job(35);
+            sandbox.lose_next_submit_response();
+            sandbox.fail_next_submit(PortErrorKind::Refused);
+            check(
+                instance,
+                replaced_by_failure,
+                b"\x01armed",
+                refused,
+                "the later arm replaces the earlier",
+            );
+            assert_eq!(
+                probe(ResourceHandle::Job(replaced_by_failure)),
+                Presence::Gone
+            );
+            check(
+                instance,
+                replaced_by_failure,
+                b"\x01armed",
+                accepted,
+                "one arm stands at a time",
+            );
+
+            sandbox.fail_next_submit(PortErrorKind::Refused);
+            sandbox.sever();
+            sandbox.restore();
+            let kept = job(22);
+            let rule = "a sever and a restore with no submit between them leave the armed fault";
+            check(instance, kept, b"\x01armed", refused, rule);
+            assert_eq!(probe(ResourceHandle::Job(kept)), Presence::Gone);
+            sandbox.lose_next_submit_response();
+            sandbox.sever();
+            sandbox.restore();
+            let kept_lost = job(24);
+            let rule =
+                "a sever and a restore with no submit between them leave the armed lost response";
+            check(instance, kept_lost, b"\x01armed", unknown, rule);
+            assert_eq!(probe(ResourceHandle::Job(kept_lost)), Presence::Live);
+            for (draw, lose) in [(21, false), (23, true)] {
+                let id = job(draw);
+                if lose {
+                    sandbox.lose_next_submit_response();
+                } else {
+                    sandbox.fail_next_submit(PortErrorKind::Refused);
+                }
+                sandbox.sever();
+                let rule = "a severed call answers Unavailable and consumes the armed fault";
+                check(instance, id, b"\x01severed", unavailable, rule);
+                sandbox.restore();
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Gone,
+                    "the severed call accepted nothing"
+                );
+                check(
+                    instance,
+                    id,
+                    b"\x01severed",
+                    accepted,
+                    "the fault was consumed",
+                );
+            }
+            assert_eq!(
+                sandbox.submitted()[calls_before..],
+                calls[..],
+                "submitted holds each call with its instance, id and answer"
+            );
+
+            let submitted = sandbox.submitted();
+            let live = compute.live();
+            sandbox.sever();
+            assert_eq!(handles.map(probe), [Presence::Unknown; 3], "severed");
+            assert_eq!(
+                sandbox.submitted(),
+                submitted,
+                "submitted lists every call while the authority is severed"
+            );
+            assert_eq!(
+                never_handles.map(probe),
+                [Presence::Unknown; 2],
+                "a never-issued workspace and cache read unknown while severed"
+            );
+            assert_eq!(
+                kind_of(sandbox.log(logged_job, 0, 16)),
+                Err(PortErrorKind::Unavailable),
+                "severed"
+            );
+            sandbox.sever();
+            assert_eq!(
+                handles.map(probe),
+                [Presence::Unknown; 3],
+                "a second sever leaves the authority out of reach"
+            );
+            sandbox.append(free, b"!");
+            sandbox.restore();
+            sandbox.restore();
+            assert_eq!(
+                handles.map(probe),
+                [Presence::Live; 3],
+                "a second restore leaves the authority reached"
+            );
+            assert_eq!(
+                read(&sandbox, free, 19, 4),
+                logged(b"\0!", 21),
+                "append extends the log while the authority is severed"
+            );
+            assert_eq!(
+                never_handles.map(probe),
+                [Presence::Gone; 2],
+                "once reached they read gone again"
+            );
+            assert_eq!(
+                sandbox.submitted(),
+                submitted,
+                "a severed authority changes no job"
+            );
+            assert_eq!(
+                compute.live(),
+                live,
+                "a severed authority changes no instance"
+            );
+            assert_eq!(read(&sandbox, logged_job, 0, 16), logged(b"abcd", 4));
+
+            let finished: [(CorrelationId, &[u8], &[u8], &str); 2] = [
+                (
+                    job(30),
+                    b"\x01one",
+                    b"result one",
+                    "0000000000070000000000000000001e",
+                ),
+                (
+                    job((0xabcd << 64) | 30),
+                    b"\x01two",
+                    b"result\0\xff two",
+                    "000000000007abcd000000000000001e",
+                ),
+            ];
+            let versioned = job(50);
+            for version in (0..=u8::MAX).filter(|&version| version != 1) {
+                assert_eq!(
+                    submit(versioned, &[version, 1]),
+                    Err(PortErrorKind::Refused),
+                    "a command whose byte 0 is {version} is refused"
+                );
+            }
+            assert_eq!(
+                probe(ResourceHandle::Job(versioned)),
+                Presence::Gone,
+                "a refused version accepts nothing"
+            );
+            for (id, command, _, _) in finished {
+                assert_eq!(submit(id, command), Ok(Submitted::New));
+                sandbox.append(id, command);
+            }
+            for (id, command, result, key) in finished {
+                let expected = Arrival::new(
+                    DeliveryKey::new(key).expect("a valid key"),
+                    EventKind::new("tool-result").expect("a valid label"),
+                    vec![],
+                    result.to_vec(),
+                )
+                .with_correlation_id(id);
+                assert_eq!(sandbox.finish(id, result), expected, "the result's arrival");
+                assert_eq!(
+                    probe(ResourceHandle::Job(id)),
+                    Presence::Live,
+                    "the first finish leaves the job live"
+                );
+                assert_eq!(
+                    read(&sandbox, id, 0, 64),
+                    logged(command, 4),
+                    "the first finish leaves the log"
+                );
+                sandbox.sever();
+                let severed = sandbox.finish(id, result);
+                sandbox.restore();
+                assert_eq!(
+                    severed, expected,
+                    "finish returns the arrival while the authority is severed"
+                );
+                assert_eq!(probe(ResourceHandle::Job(id)), Presence::Live);
+                assert_eq!(
+                    read(&sandbox, id, 0, 64),
+                    logged(command, 4),
+                    "finish leaves the log, and each job of one instance keeps its own log"
+                );
+            }
+            assert_eq!(
+                read(&sandbox, logged_job, 0, 64),
+                logged(b"abcd", 4),
+                "another job's appends leave this job's log"
+            );
+            for draw in 1_000..1_300 {
+                assert_eq!(submit(job(draw), b"\x01more"), Ok(Submitted::New));
+            }
+            assert_eq!(
+                submit(logged_job, b"\x01log"),
+                Ok(Submitted::Duplicate),
+                "an accepted id answers Duplicate behind 300 later jobs"
+            );
+            assert_eq!(probe(ResourceHandle::Job(logged_job)), Presence::Live);
+            assert_eq!(read(&sandbox, logged_job, 0, 64), logged(b"abcd", 4));
+            assert_eq!(
+                ResourceKind::ALL.map(|kind| sandbox.recovery(kind)),
+                [Recovery::Reattach, Recovery::Rebuild, Recovery::Recompute],
+                "each kind declares its recovery behind every job of the case"
+            );
+            assert_eq!(
+                format!("{sandbox:?}"),
+                "InMemorySandbox { .. }",
+                "Debug formats no field"
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox does not hold job")]
+        fn append_to_a_job_never_submitted_panics() {
+            InMemorySandbox::new(Arc::new(InMemoryCompute::default())).append(job(1), b"a");
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox does not hold job")]
+        fn append_to_a_job_of_an_ended_instance_panics() {
+            ended_job().append(job(1), b"a");
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox does not hold job")]
+        fn finish_of_a_job_never_submitted_panics() {
+            let _arrival =
+                InMemorySandbox::new(Arc::new(InMemoryCompute::default())).finish(job(1), b"r");
+        }
+
+        #[test]
+        #[should_panic(expected = "the sandbox does not hold job")]
+        fn finish_of_a_job_of_an_ended_instance_panics() {
+            let _arrival = ended_job().finish(job(1), b"r");
         }
     }
 
