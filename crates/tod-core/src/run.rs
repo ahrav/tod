@@ -138,7 +138,7 @@ mod tests {
         CancelRule, CompartmentId, ContentHash, CorrelationId, DestinationId, EffectKind, EventId,
         FormError, GoalVersion, Key, MAX_BODY_LEN, Note, NoteId, Operation, OperationId,
         OperationState, SchemaVersion, ScopeId, Serves, SourceId, Statement, SubjectId, Task,
-        TaskId, Timestamp, Trigger, Wait, WaitState, encode,
+        TaskId, Timestamp, Trigger, Wait, WaitState, decode, encode,
     };
     use crate::verbs::{
         EffectRequest, Question, Step, StepEnd, ToolRequest, WaitRequest, WakeContext,
@@ -476,6 +476,9 @@ mod tests {
         );
         let longer = SourceId::new(&longer).expect("a text within its bound");
         note.sources.push(Key::SourceCursor(longer));
+        let body = postcard::to_allocvec(&(SchemaVersion::INITIAL.get(), &note))
+            .expect("the tag and the note's fields encode");
+        assert_eq!(body.len(), MAX_BODY_LEN + 1);
         let record = Record::Note(note);
         assert_eq!(
             encode(&record),
@@ -488,7 +491,12 @@ mod tests {
             "the reply's serialization fails before a frame holds a byte"
         );
 
-        let forged = record_reply_bytes(RecordKind::Note.code(), &vec![0; MAX_BODY_LEN + 1]);
+        assert_eq!(
+            decode(RecordKind::Note, &body),
+            Err(FormError::TooLarge),
+            "the stored form's decode refuses the body for its length"
+        );
+        let forged = record_reply_bytes(RecordKind::Note.code(), &body);
         assert_eq!(forged.len(), MAX_FRAME_BODY_LEN + 1);
         assert!(!fits_a_frame(&forged), "the frame's check refuses it");
         assert_eq!(
