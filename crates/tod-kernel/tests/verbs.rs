@@ -2030,6 +2030,45 @@ fn an_operation_of_another_compartment_at_the_derived_id_is_refused_in_every_sta
     assert_eq!(rig.task(lease.task).0.state, TaskState::Running);
 }
 
+/// The `after_get` hook lets a peer claim the expired lease at the foreign operation lookup. `request_effect` and
+/// a continuing step then answer `LeaseLost` for each state of that operation, and the store after the call
+/// equals the store after the claim.
+#[test]
+fn a_lease_lost_before_the_read_of_an_operation_of_another_compartment_answers_lease_lost() {
+    for (state, label) in FOREIGN_STATES {
+        for by_step in [false, true] {
+            let rig = Rig::new();
+            let lease = rig.leased_task("start");
+            let kind = EffectKind::new(label).unwrap();
+            let id = plant_foreign_operation(&rig, &lease, &kind, state);
+            let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
+            rig.ports.record_store().set(past);
+            let store = Hooked::over(rig.worker_store());
+            let kernel = kernel_of(&rig, store.clone(), rig.destination.clone());
+            let (peer, task, token) = (rig.other_worker(), lease.task, lease.token);
+            let handoff = Handoff::new();
+            let (hand, watch) = (handoff.clone(), rig.worker_store());
+            store.after_get(Key::Operation(id), move || {
+                assert!(peer.claim(task).is_ok_and(|taken| taken.token > token));
+                hand.hand(&watch);
+            });
+            let request = EffectRequest::new(kind, tracker(), b"a request".to_vec());
+            let call = || match by_step {
+                false => kernel.request_effect(&lease, request).map(drop),
+                true => {
+                    let step = Step::new(vec![], vec![], vec![request], StepEnd::Continue);
+                    kernel.commit_step(&lease, step)
+                }
+            };
+            let (observer, records, scripted) =
+                (rig.observer(), store.records(), &*rig.destination);
+            let lost = KernelError::LeaseLost;
+            assert_refused_after_hook(observer, records, scripted, &handoff, lost, call);
+            assert_eq!(store.ran().after_get, 1, "{state:?}, by step: {by_step}");
+        }
+    }
+}
+
 #[test]
 fn a_finish_between_the_read_and_the_commit_refuses_a_new_wait_and_a_new_intent() {
     for intent in [false, true] {

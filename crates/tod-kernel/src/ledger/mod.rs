@@ -72,7 +72,7 @@ impl Kernel {
         self.attempt(|| {
             let (task, version) = self.leased(lease)?;
             let id = operation_id(&task, &request);
-            let current = self.stored_operation(&task, id)?;
+            let current = self.stored_operation(lease, &task, id)?;
             let open =
                 |(operation, _): &(Operation, Expect)| operation.state == OperationState::Intended;
             if current.as_ref().is_some_and(|stored| !open(stored)) {
@@ -97,9 +97,10 @@ impl Kernel {
 
     /// A put to `Key::Operation(id)` uses the returned `Expect::Version` to detect a conflicting write.
     /// `stored_operation` returns `WrongTask` when `operation.compartment != task.compartment`, whatever the
-    /// operation's state.
+    /// operation's state. On that mismatch, a lease error takes precedence over `KernelError::WrongTask`.
     pub(crate) fn stored_operation(
         &self,
+        lease: &Lease,
         task: &Task,
         id: OperationId,
     ) -> Result<Option<(Operation, Expect)>, KernelError> {
@@ -107,7 +108,7 @@ impl Kernel {
         if let Some((operation, _)) = &stored
             && operation.compartment != task.compartment
         {
-            return Err(KernelError::WrongTask);
+            return self.leased(lease).and(Err(KernelError::WrongTask));
         }
         Ok(stored.map(|(operation, version)| (operation, Expect::Version(version))))
     }

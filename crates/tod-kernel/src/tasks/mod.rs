@@ -88,7 +88,7 @@ impl Kernel {
             let mut requests = BTreeMap::new();
             for request in &step.effects {
                 let id = operation_id(&task, request);
-                requests.insert(id, (request, self.stored_operation(&task, id)?));
+                requests.insert(id, (request, self.stored_operation(lease, &task, id)?));
             }
             let to = match step.then {
                 StepEnd::Continue => TaskState::Running,
