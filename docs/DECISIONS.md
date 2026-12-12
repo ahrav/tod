@@ -4715,6 +4715,356 @@ lower-is-better one, and no entry moves a budget the other way. The reason is th
 each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
 measurement above a budget goes to the campaign's lead.
 
+### The event mix, version 1
+
+The module `mix` of the library target of the package `tod` defines the fixed event mix once, in wrapping
+64-bit integer arithmetic, shifts, xor and remainder, so every host computes the same mix for a seed. It is the
+load that `bytes_per_event` and `hot_bytes` take in. Its parameters and the evidence for each:
+
+| Parameter | Value | Evidence |
+|---|---|---|
+| Events | 100,000, one payload each | Large enough that the stores' fixed costs (headers, the first pages of each file) fall below 1 percent of the reading |
+| Repeats | exactly 25,000, each of an earlier payload of its own compartment | An estimate of the repeat share, recorded as OQ3 of the package 1 specification (issue #19); the first deployment's measurement replaces it |
+| Distinct payloads | 75,000, summing to 307,200,000 bytes for every seed | The build plan's budget of 4,096 bytes for each event; 250 sizes, each the length of 300 payloads, with a mean of 4,096 and a long tail to 88,383 |
+| Compartments, sources | 4 compartments, 8 sources (two for each) | The smallest set that exercises the compartment in the blob store's key and more than one source cursor per compartment |
+| Tasks, subjects, kinds | 500 tasks (task `t` in compartment `t % 4`), 2,000 subjects, 8 kind labels | Spread enough that no record field repeats in every row |
+| Correlation | one event in eight, by draw | Fills the correlation index column for a part of the pending events |
+| Payload text | an index line, then lines of one of 255 topics over 511 shapes and 4,095 words | Text with the skew of real reports; nothing is compressed in this increment, so the stored payload bytes depend on the lengths alone; the allocated bytes also hold the blob store's hash index, whose page layout follows the payloads' hashes |
+
+The streams, the event list, the attributes and the payload text follow decision 10 of the package 1
+specification (issue #19) word for word. A test of `tests/mix.rs` pins a BLAKE3 digest of `events(0)` and its first 256 payloads, which a
+reference generator written apart from this code gave, beside the vectors of each layer. A change of the mix
+moves every later reading, so it is a new entry here that names this one, with the new digest.
+
+### The mix's record values
+
+The footprint turns each event of the mix into records with these values, fixed before any full reading
+existed:
+
+- The clock starts at 1,800,000,000,000 milliseconds and advances one millisecond for each event: event `i` is
+  built at the start plus `i`, which is also its `created_at`. The footprint steps the record store's host clock
+  to that time and reads the store's clock, as intake will, and the reading is the event's time and the time of
+  its mints; so each commit raises the store's clock mark to its last event's time.
+- The `SourceId` of source `s` is `mix-source-<s>`; the kind label of kind `k` is `mix.kind.<k>`; the delivery
+  key is the 36-character key of the attribute stream.
+- The `n`th mint draws twice from `Stream(0, 0x6964, n)`, the first draw the high 64 bits. Mints 0 to 3 are the
+  four scopes, one bounding each compartment, whose `CompartmentId` is derived from it; 4 to 503 the tasks; 504
+  to 2,503 the subjects; all at the start time. Event `i` mints its `EventId` at `n = 2,504 + 2 i` and, where it
+  carries one, its `CorrelationId` at `n = 2,505 + 2 i`, at its own time. An id that cannot be minted is an
+  error of the footprint.
+- An event holds its compartment's scope and compartment, its one subject, its kind label, its delivery id
+  (the source's text and the key), the hash its put returned, the status `Pending`, `task` set to its task's id,
+  and its correlation id where it carries one.
+- Each source has one cursor, with its compartment's scope and compartment, the start position, a staleness
+  bound of 60,000 milliseconds, and as `created_at` the time of the first event of the chunk that first puts
+  it. The first chunk whose first event names a source puts its cursor under `Absent`; each later such chunk
+  puts the same cursor under its stored version.
+
+### The footprint takes the mix in as intake will, and its counting rule
+
+The module `footprint` makes its two stores itself, in `records` and `blobs` under the directory it is given:
+the record store through `SqliteStore::create` with a stepped host clock, and the blob store through
+`FsBlobStore::create` with `Durability::NoSync`. It takes the events in at seed 0 in mix order, in chunks of 30,
+the intake commit bound of issue #1, which a compile-time check ties to `COMMIT_BOUND` of the core: for each event one `put` of its payload, then one commit for each chunk
+that holds its events, each under `Expect::Absent`, and the cursor of the chunk's first event's source. A
+payload's put returns before the commit that names its hash. It writes events and source cursors alone and
+runs only the adapters' own statements, so no statement of its own rewrites or compacts a store; `rusqlite`
+stands under the package's `[dev-dependencies]` alone. One stepped clock drives the minted ids and the record
+store's host clock, and the draws are seeded, so two runs write the same rows. A refused clock read, put or
+commit is an error. Before any write, the routine refuses with `NotPrivate` a directory that is absent, a link,
+not a directory or writable by its group or others, and with `Occupied` a directory that already holds `records`
+or `blobs`, a dangling link among the cases; it then makes neither store beside another's data in the directory
+as the call found it. The caller keeps the directory and its ancestors in place, and lets no other process write
+under it, until the call returns: the checks are by name and the walk resolves the two store names again after
+both stores are dropped.
+
+The counts it returns are its own tallies: the events it committed; the puts whose pair of compartment and
+returned hash the run had not seen before; the summed length of those payloads. They show that the whole mix
+went in. That the store keeps a repeat once is shown by the blob store's acceptance case and by the row count
+of the 2,000-event case of `tests/mix.rs`.
+
+The counting rule: after the mix is taken in and both stores are dropped, the footprint is the sum, over every
+regular file under the two store directories, of the bytes the filesystem allocates to the file, its block
+count times 512. Directories are left out of the sum, and the routine fails where a name ending in `-wal` or
+`-shm` remains. `hot_bytes` is that sum; `bytes_per_event` is that sum divided by 100,000, printed exactly.
+Both are read on a local filesystem with 4 KiB blocks that stores bytes as written. The block count holds what
+the filesystem charges to the file, its blocks of extent maps and any preallocation among them, so two readings
+compare on the same terms only on the same kind of filesystem. The case `two_footprints_of_the_same_events_are_equal`
+takes the same events into two trees on one filesystem and requires their allocated bytes to agree within 2
+percent of the first tree's, the noise bound by which the measure gate compares a head's reading with its base's;
+the bound holds a preallocation that differs between the trees, and a second tree that allocates twice the bytes
+fails it.
+
+One pure function of the library, `measure_line`, returns a measure's line from the routine's result. It
+returns the line only for 100,000 events, 75,000 writing puts, a distinct sum of at least 307,200,000 and a byte
+sum at least the distinct sum, and `None` for any other result, so a bench main that passes its own run's
+result prints no reading of a store that did not take the whole mix in. `measure_line` judges the tallies it is
+given, and `Footprint`'s fields are public, so a value built by hand with the whole mix's counts passes it. The
+lead's ruling on that hole keeps both public, since `tests/mix.rs` pins the line function from outside the
+library, and holds the rule that a bench main builds no result value and holds no number by two checks: the unit
+test `each_measured_bench_main_is_one_call_of_the_bench` of `src/lib.rs`, which reads the two bench files' text,
+binds them to their targets through the manifest test and finds there the one expected call, no `Footprint`, no
+`measure_line` and no digit; and the read of the judged files before landing, where a reader who built none of
+the code checks that each of the two mains is the one call. The text test reads the files' text alone, so a main
+that reached the same end through another public item is for the read to find. Each of the two bench mains is one call of `footprint::bench` with its own target
+name and the target's scratch directory, `CARGO_TARGET_TMPDIR`, which the compiler fills in. `bench` refuses a
+name outside `MEASURED` before any filesystem call. It takes the mix in once under a new directory of its run,
+which "The package `tod`'s scratch directories are new and removed by name" gives, and prints what the line
+function returns. Every failure, a removal that leaves the run's directory among them, writes its cause to
+standard error, prints nothing to standard output and exits with a failure. The cases drive the refusals before the take-in by exit status; no case observes standard
+output in a child process, and the path where a whole take-in meets a refusal of the line function runs on a
+host that breaks the counting rule's filesystem precondition alone. A bench main holds no number and reads no
+environment variable.
+
+### The package `tod` wires the two stores behind two features
+
+This entry replaces, for the package `tod`, the role of "Four crates, each with its layer" and the start
+with no dependency that the entry states: the package's role is the `tod` binary, the wiring of the two stores,
+the event mix and the bench targets of the six measures. `tod-core` becomes a dependency of the library target. `tod-store-sqlite` and `tod-blob-fs` are
+optional dependencies behind the features `store-sqlite` and `blob-fs`, both on by default. The modules
+`stores` and `footprint`, the benches `bytes_per_event` and `hot_bytes` (by `required-features`) and the tests
+that use them compile only with both features on; the mix, the line function and the budget table need
+neither. The package's `src/` implements no port. The set of packages in the lock file stays the same: the
+three dependencies are workspace crates, and `rusqlite` under `[dev-dependencies]` takes the workspace's one
+declaration, so the package `tod` gains edges to packages the lock file already holds. This entry also replaces
+in part the dependency bullet of "A model request is a trace entry whose payload is a manifest blob": `tod-core`
+moves from the dev-dependencies to the dependencies, unconditional, because the footprint builds the core's
+records and ids and calls its ports; `tod-kernel` stays a dev-dependency, for the acceptance case alone. The new direct dependencies, each with its
+reason and its transitive count from `cargo tree -e normal,build`, the crate itself left out:
+
+- `tod-store-sqlite` (optional, `store-sqlite`): the record store that `stores` wires and the footprint
+  commits through; 28 crates, `tod-core` and `rusqlite` with theirs.
+- `tod-blob-fs` (optional, `blob-fs`): the blob store that `stores` wires and the footprint puts through; 28
+  crates, the same graph.
+- `rusqlite` (dev-dependency): the row count of each compartment's file and the held reader of the
+  engine-log case in `tests/mix.rs`, through the test's own connection; 10 crates, all in the lock file
+  already.
+
+`cargo deny --config` with the campaign's policy reports advisories, bans, licenses and sources ok, and `cargo
+machete` finds no unused dependency.
+
+`stores::create(root)` and `stores::open(root)` each return the two handles or the module's own error, which
+holds an adapter's error or the wiring's refusal. Each resolves `root` to an absolute path once, at entry, and
+derives every later path from it, so a change of the working directory during the call cannot split the pair.
+The record store stands in `records` and the blob store in `blobs` under the root; `create` makes the root with
+mode 0700 where it is absent, syncs the directory that holds the root's entry, opened as `root/..` so a root
+spelled with a final `..` syncs the right one, on every call before either store is made, passes the record store the system clock of its crate and makes the blob
+store with `Full`. A root that holds exactly one of the two names is refused by both functions with
+`OneStore`, and `open` refuses a blob store whose marker is not `Full` with `NotFull`, so the wiring starts no
+store empty beside the other's data in a root as the call found it. Both functions first refuse with
+`NotPrivate` an existing root that is a symbolic link or another entry that is not a directory, or that its group
+or others can write, and only then judge the two names; an existing root's mode is kept as it is. The caller
+provisions the root under its own trusted control, keeps the root and its ancestors in place and writable by
+their owner alone for the call and the life of both handles, and lets processes of this binary alone create or
+replace `records`, `blobs` and the entries inside them, as each adapter asks of its own directory. The checks
+judge the root and the two names by name before the adapters act, so an outside write between a check and an
+adapter's call can redirect a lookup or publish a store beside the other; the wiring reserves neither name.
+
+`open` creates neither store, nor the root, nor a marker; the record store's engine opens its log and index
+beside an existing store file, and the record store's `open` runs any pending layout step. `open` opens and
+judges the blob store first, so a `NotFull` refusal comes before the record store's `open` could run a layout
+step on a pair the wiring refuses, and then syncs the blob store's directory, so the marker's entry is behind a
+completed sync before a record handle exists. That sync repairs no marker whose own sync failed inside
+`create`: a directory sync that succeeds after a reported writeback error leaves unknown whether the marker's
+entry reached the disk. A pair whose `create` reported an error is therefore created again in a fresh root and
+never opened; `stores::create`'s documentation and the module's state this duty. A refusal of such a pair at
+`open` would need a durable record that `create` finished every sync, which layout 1 of the blob store does
+not hold, so the duty stays the caller's (C4 of the review panel's last round, a decline the decision panel
+held). Behind the record store's `open` and ahead of the returned pair,
+`open` syncs the record store's directory and answers `Root` with the failure's kind, dropping the record handle:
+after a clean close the engine removes its log, makes it again at the first read of that `open`, and discards
+the result of its own sync of that directory, so the wiring's checked sync puts the new log's entry behind a
+completed sync before the record handle can acknowledge a commit through that log. A record store handle whose rollback left its transaction open answers
+`Unavailable` to its record calls and `now`, and its `fault()` keeps the first fault; an ordinary quarantined
+handle still reads. The caller drops both handles and calls `stores::open` again, whose `SqliteStore::open` runs
+its own path checks, opens a connection of its own with no authorizer, and then runs the store validation that
+`from_connection` also runs on a connection it admits.
+
+### `bytes_per_event` and `hot_bytes` are measured
+
+This entry replaces in part "Bench targets print budgets, and a budget only tightens" and "No entry loosens a
+budget". The budget table `BUDGETS` holds four rows: `burst_intake`, `recovery_throughput`,
+`oldest_pending_age` and `cost_per_accepted_report`, whose bench targets still print their budgets. The
+constant `MEASURED` names `bytes_per_event` and `hot_bytes`, whose bench targets print a measurement through
+the footprint and `measure_line`. The unit test over the manifest compares its bench targets with the four
+rows and the two measured names. Every other line of the two replaced entries stands: a budget only tightens.
+The first readings below are historical observations; the measure gate compares each pull request's reading
+with its base's, measured on the bench host.
+
+| Measure | Budget it replaces | First reading |
+|---|---|---|
+| `bytes_per_event` | 4,096 | 3740.75392 |
+| `hot_bytes` | 409,600,000 | 374,075,392 |
+
+The first readings come from `cargo bench -p tod --bench bytes_per_event` and `--bench hot_bytes` on the
+aarch64 host, each run twice with equal values. After the footprint began to read the record store's clock for
+each event, both commands gave the same values again, twice each, with the scratch directory on a local xfs
+filesystem with 4,096-byte blocks; the first readings' filesystem was not recorded. Both are at or under their budgets, and `bytes_per_event` is
+above 3,072, the floor below which a reading would show compression that this increment does not have.
+
+### The package `tod`'s scratch directories are new and removed by name
+
+By the lead's ruling, this entry replaces the sentence of "The footprint takes the mix in as intake will, and its
+counting rule" by which `bench` "resolves `tmp/<measure>` to an absolute path once, removes that directory before
+and after", and it answers the review panel's C2 and C28 of the first round and C1 and C50 of the second. A
+scratch directory is new: a call that fails where the name exists makes it, so nothing is removed before use, and
+what the run or the case made is removed by name at its end, with no walk and no recursive removal.
+
+`bench` makes `tmp/<measure>-<process id>-<nanoseconds since the epoch>` with mode 0700, resolved to an absolute
+path once, with a time of 0 where the clock stands before the epoch, and fails the run with a message where the
+name exists. `tmp` must exist; the bench mains pass
+`CARGO_TARGET_TMPDIR`, which Cargo makes. After the take-in it unlinks, with `remove_file`, the files it knows the
+two stores hold: in `records` the record store's file, and in `blobs` the blob store's marker `LAYOUT` and the file
+of each of the mix's four compartments, each database file with its `-wal`, `-shm` and `-journal` names, where an
+absent name passes. It then removes `records`, `blobs` and its own directory with `remove_dir`, which removes an
+empty directory alone. Before it unlinks a name, its own directory must keep the device and inode it had when the
+run made it, and each store directory must read through `symlink_metadata` as a directory. The first entry it
+cannot remove, a directory that holds an entry the run did not make among them, ends the run with a failure that
+names the path, and the directory stays. The check and each removal are separate calls, so the guarantee covers
+each directory as it stood at its check. The bench holds the blob store's file names as the blob store's layout 1
+writes them; a name a later layout adds stays, and the run fails with its directory's path.
+
+The tests of the package `tod` take the blob store's helper, `crates/tod-blob-fs/tests/support/scratch.rs`, through
+a `#[path]` module in each test binary and in the unit tests of `footprint.rs`, so the workspace holds the one
+design of "The tests remove what they made, by name" for both packages; a case's directory name starts with the
+name of the package whose binary includes the helper. The helper's own tests stay in `tod-blob-fs`. Each case of
+`tests/mix.rs`, `tests/relative_root.rs` and `prompt_rebuilt_exactly::on_disk` takes a new directory through
+`Scratch::new` under `CARGO_TARGET_TMPDIR`, the on-disk case with its seed in the name, records each store's
+directory, its file or marker, each compartment's file and the engine's files beside each database file, its
+own fixtures and the directories it makes, and ends with `Scratch::finish`. A case that reopens a store keeps
+the same directory for both opens. This replaces, for those cases, the ticket's words "removed before use and
+after success".
+
+### The package `tod`'s cases hold what a planted defect would change
+
+This entry adds to "The event mix, version 1", "The footprint takes the mix in as intake will, and its counting
+rule", "The package `tod` wires the two stores behind two features" and "The package `tod`'s scratch
+directories are new and removed by name", and it replaces one sentence of the second: "no case observes
+standard output in a child process, and the path where a whole take-in meets a refusal of the line function
+runs on a host that breaks the counting rule's filesystem precondition alone". A probe planted 343 defects in
+the package's `src/`, its manifest and bench mains, the two adapters and the kernel's trace methods, one at a
+time, and ran `cargo nextest run -p tod` at seed 0 against each. The cases caught 290 at the head before this
+entry and catch 324 with it. The cases below are the ones a faulty build passed without.
+
+- **Digests of five more seeds.** `tests/mix.rs` pins the digest's input length and BLAKE3 hash for seeds 1, 2,
+  3, 4,294,967,296 and 18,446,744,073,709,551,615. A second generator, written from decision 10 apart from this
+  code, gave them; it gives the pinned digest of seed 0. At seed 0 `mix64(0)` is 0 and the last event makes a
+  distinct payload, so a plain stream that starts at `mix64(seed)` and a decision draw taken after all distinct
+  payloads are made both pass the digest of seed 0. Seeds 1 and 4,294,967,296 end with a repeat that takes no
+  decision draw, and the case asserts that they do.
+- **A refused put and a refused clock read end the take.** A unit case plants a file that is no store file at
+  the first event's compartment name, and another removes the record store's `meta` row through the test's own
+  connection; each asserts the error's variant and that nothing is counted. The refused-commit case now reads
+  back every payload of the refused chunk, which shows that each put precedes the commit that names its hash,
+  and finds the next new payload absent.
+- **The walk counts allocated blocks of regular files alone.** A unit case walks a directory that holds a
+  file whose length lies past its written bytes, a file whose name starts with a dot, a link to a file outside
+  and a directory large enough to hold blocks of its own, and compares the sum with the two files' block
+  counts; a directory that is gone fails the walk. On the hosts' filesystem a small directory holds no block and
+  a store file's length rounds up to its blocks, so the 2,000-event case alone passes a walk that counts
+  directories or rounded lengths. The case needs a filesystem under the workspace's `target/tmp` that charges a
+  directory its blocks.
+- **The bench's body runs in a child process.** `bench(measure, tmp)` is one call of the private
+  `run(measure, tmp, count)` with `mix::EVENTS`; this adds three production lines. A unit case starts itself
+  again in a child process that runs `run` over 600 events and reads the child's two streams: the line function
+  refuses the footprint, so the run fails, names the refusal on standard error and writes no `tod-measure` line
+  and no cause to standard output, and it removes its own directory beside an entry at the measure's bare
+  name. A second case runs the child under a umask of 200, where the record store cannot be made: the failed
+  take-in still removes the run's directory. A third plants an entry in the run's directory while the child
+  takes the events in: the run fails with the directory's path as its cause and leaves the entry.
+- **The removal.** The run directory's mode is 0700; the removal unlinks the `-wal`, `-shm` and `-journal` name
+  of each database file, removes a run that made no store or the record store alone, and leaves a run directory
+  that holds a stray entry beside the two stores.
+- **A refused bench name touches nothing.** The bench's refusal case compares the modification and change times
+  of the three directories a run could stand in. With the by-name removal a bench that lost its name guard
+  takes the mix in, fails at the line function and removes its directory, which the byte-for-byte snapshot
+  alone passes.
+- **The wiring.** `take_in` refuses an absent directory and makes none. `stores::create` makes an absent root
+  0700 under a umask of 177, in a child process.
+- **The manifest and the mains.** No dependency table other than `[dev-dependencies]` names `rusqlite`, and each
+  of the four budget mains is the one call of `print_budget_line` with its own target's name.
+- **The whole mix reads back** in the ignored `mix::footprint_split`: the reopened record store reads the last
+  event's time from its clock mark, holds 100,000 events, one at each millisecond from the start, and one
+  cursor for each source, whose versions sum to the count of commits.
+- **A held-out round.** A mutation tool then wrote 247 further defects in the package's `src/`: replaced
+  function bodies, operators and match guards. Of the 228 that built, the cases before this entry caught 211, two
+  of them by a case that never ends. From the rest came four cases: the run directory's refusal is compared as
+  a whole text, and a name below a regular file fails with another text; a store file that cannot be unlinked
+  ends the removal with that file's path; a root below a directory that its owner cannot search is a lookup
+  error from `create`, `open` and `take_in`, and no absent root; and `each_refusal_names_its_reason` pins the
+  text of each refusal of the wiring and of the footprint.
+
+Limits that stand. The line a bench prints on success, its count of lines, its exit status and the count of
+events it passes to the take-in are judged by the bench commands alone, since no default case takes the whole
+mix in; the same holds for the four budget targets' standard output. The record values are judged on the first
+2,000 events: a defect that first shows behind them is judged by the bench commands and `footprint_split` where
+it stops a commit or moves the clock mark, the events' times or the cursors' versions, and is unjudged where it
+changes another field of a late event. No case observes whether a repeated payload is put again, or the order
+of the records inside one commit: the stores hold the same bytes either way. No case races a second caller with
+`create`, and no case observes a sync that `open` makes.
+
+### The footprint keeps directory handles through cleanup
+
+This replaces the directory type checks in "The package `tod`'s scratch directories are new and removed by
+name". A directory at the expected path can belong to a different run. The bench keeps the run directory open,
+opens the record directory after successful record-store creation, and creates and opens the empty blob directory
+before the blob adapter writes its marker. It reapplies mode 0700 after creating a directory because the umask
+can clear owner permissions. The public `take_in` still leaves both stores with its caller.
+
+Before removing any files, cleanup compares each named directory's device and inode with the open handle. If a
+store name exists without a matching handle, cleanup stops and reports its path. This includes a record directory
+left by a failed create before the adapter returned a handle. Cleanup unlinks known files relative to the held
+store directory, including the blob marker's temporary name `.new-LAYOUT`. It checks identity again before each
+directory removal. The caller controls the parent namespace through the final removal. The bench host must expose
+open directories through `/proc/self/fd` on Linux or a traversable `/dev/fd` on other Unix systems.
+
+This also replaces three fixture assumptions in "The package `tod`'s cases hold what a planted defect would
+change". The allocation test compares regular-file blocks regardless of how the filesystem accounts for directory
+blocks. The short-run child applies its selected fixture after the directory is claimed and before intake. Its
+umask clears the owner's write bit; the child checks mode 0700 before it plants a stray file or explicitly makes
+the directory read-only. Neither refusal depends on scheduling the parent during intake.
+
+### The wiring's `open` holds the record store's directory across the record store's `open`
+
+This replaces, in "The package `tod` wires the two stores behind two features", the sentences from "Behind the
+record store's `open` and ahead of the returned pair" to "acknowledge a commit through that log", and, in "The
+package `tod`'s cases hold what a planted defect would change", the words "and no case observes a sync that
+`open` makes". It answers C10 of the review panel's sixth round, which the decision panel held.
+
+`stores::open` opens a handle on `records` before `SqliteStore::open` runs and syncs that same handle after it
+returns. After a clean close the engine removes its log and makes it again at that `open`'s first read, and it
+discards the result of its own sync of the directory; a sync on a descriptor opened after the log exists can
+miss a writeback error that the engine's descriptor collected first, since Linux reports such an error to each
+descriptor that was open when it occurred. The held handle was open before the log existed, so its sync reports
+an error of the directory's write from that point on. An error that another descriptor reported before the
+handle opened, such as a peer's or an earlier failed call's, stays outside what this sync can report.
+
+The handle opens only where `symlink_metadata` reads a directory at `records`, so a FIFO there cannot block the
+call; any other entry goes to the record store's `open`, which refuses it as `NotRegularFile`. The record
+store's refusals come first: an error of the handle's open waits until `SqliteStore::open` returns, and then the
+handle's open error or its sync's error answers `Root` with the kind, and the record handle is dropped. The
+wiring's syncs of the root's parent in `create` and of the blob store's directory in `open` stand as before.
+
+The seam is a private function, `open_with`, that takes the handle's open and its sync as two closures; `open`
+passes the type-checked open and `File::sync_all`. It adds no public item. Two unit cases of `stores.rs`
+observe it: the handle opens on the record store's directory while the log of a cleanly closed store is absent,
+and the sync runs on that handle; and an error returned by that sync makes `open` answer `Root` with its kind.
+Of the two, the case that observes the log absent at the moment of the hold fails where the hold moves
+behind `SqliteStore::open`; the case that injects a sync error observes that the error is not dropped and
+passes under either order. The two unit cases make
+their directory new under the workspace's `target/tmp` and remove the pair's files and directories by name, as
+the scratch rule asks, without the scratch helper: the library's unit-test binary takes the helper once, through
+`footprint.rs`, and Clippy's `duplicate_mod` refuses a second `#[path]` module of the same file. A case of
+`tests/mix.rs` puts a FIFO at `records` and requires `NotRegularFile` within 20 seconds.
+
+The record store's own `create`, `open` and `from_connection` (C1, and C10's second site) are the work of a
+defect ticket over both crates, by the lead's ruling, and this change leaves `crates/tod-store-sqlite` as it is.
+
+`open`'s documentation now states the caller's duty that `create`'s states: `open` is for a pair whose
+`create` returned both handles, and after a `create` error the caller creates the pair again in a fresh root.
+This answers C9 of the sixth round, which one seat of the decision panel held; the duty stays the caller's, as
+the wiring's entry records, since layout 1 of the blob store holds no record that `create` finished.
+
 ## Formal evidence
 
 The entries of the first formal enrollment, which covers invariants 2, 3 and 6 with bounded proofs and a model.
@@ -5356,6 +5706,388 @@ all 16 negated witnesses and all 16 owed mutant runs produced the expected invar
 wrong-write control stored `Failed` on the dropped send with w2 dead: the history then contained `Failed`
 and `unknownIfUnestablished` was false. The model with its header holds 387 lines and the tests hold 150.
 
+## Simulation rig
+
+`tod-sim` is the deterministic simulation rig of milestone M1. A slot is one simulated worker: its own `Kernel`
+handle over its own `Ports` value. The entries under this heading are the rig's own decisions; the sub-headings
+below hold each later work unit's.
+
+### The rig interposes at the six called ports
+
+Each slot gets a `Ports` value whose six fields are wrappers around the in-memory adapters of one
+`InMemoryPorts` value. Every fallible port method of a live slot first asks the engine, through one trait, what
+happens, and the engine answers with a grant: the call proceeds, fails before its effect, applies and reports
+failure, or the slot crashes. A dead slot's calls take the path of the next entry. The legal grants follow the
+port contracts:
+
+| Method | Fail before the effect | Apply and report failure |
+|---|---|---|
+| store `now`, `get`, `scan` and the four indexed reads; intake `read`, `ack` | yes | no |
+| store `commit` | yes | yes: an applied commit returns `Unavailable` |
+| `deliver` | only as a dropped request | only as a lost answer |
+| `lookup`, blob `put` and `get` | no | no |
+
+A crash grant is legal on every row. `Clock::now` and `Entropy::next_u128` pass through, since they touch no
+shared state. A live slot's `deliver` under a proceed, fail-before or apply-and-fail grant reaches the adapter,
+so a dropped request and a lost answer both stand in `sends`; a crash grant or a dead slot's `deliver` reaches
+no adapter and adds no send. A `Kernel`
+handle holds nothing between calls, so every effect on shared state passes a wrapper and the kernel runs
+unchanged. `Method::allows` holds this table once: the wrapper asserts each grant against it and panics with a
+text that starts with the public constant `ILLEGAL_GRANT` on a grant the table rules out, since such a grant is
+a defect of the rig, and the fault plan can draw its grants through the same function.
+
+The engine trait has four methods, all `&self` on a `Send + Sync` value: `before` returns the grant; `after`
+receives the status of the adapter's own result, `Done` for a commit that applied under an apply-and-fail
+grant, for each fallible call whose adapter returns, a dropped delivery included, and for no call stopped before
+the adapter, no adapter panic and no clock or entropy call; `start` marks a verb's start with the verb value and
+its lease where the
+verb takes one; `end` marks a verb's end with the verb, and for `intake_health` the answer and whether the probe
+is judged. A role step nests inside `before` only: `after` and the marks run no role step and call no wrapper.
+The engine runs on the rig's one thread and keeps decision 2 of the specification for every slot with a frame
+on the call stack: a nested step enters no such slot, and the engine crashes none between verbs and refills
+none. The wrappers check the dead flag once, before `before`, so the engine, the unit that schedules slots,
+keeps that rule. `Gate` holds the engine as an `Arc`. A cycle forms if the engine retains a strong path back to
+the gate through a slot's `Ports`, a `Kernel` over those ports, the `Arc<Gate>` from `slot_ports`, or a queued
+step or callback that captures one of them. The engine drops those references when a run ends, on its
+normal return and after a caught panic alike. The scripted engine's `release` drops its queued steps and its
+watch for the same reason.
+The verb value carries the arguments that name records (the source, the task, the event id, the correlation id
+or the operation id; for `settle_wait` the core's `Settlement`, a completion's event id or a timeout; for
+`commit_step` the handled event ids, the waits' correlation ids and the intents'
+destinations). The call descriptor carries the method, from which the port follows, and the call's keys: the
+operation's id and destination for `deliver` and `lookup`, the keys of the puts for `commit`, the source for an
+intake call. The keys enter no trace record.
+
+One wrapper call runs in this order. A dead slot's fallible call counts toward the bound of 64 and returns the
+port's unavailable error with no call on the engine or the adapter; the call that received the crash grant
+stands outside the count, and `Clock::now` and `Entropy::next_u128` neither fail nor count. The 65th dead call
+panics with the public constant `DEAD_SLOT_PANIC` as its payload, a `&'static str`. Otherwise the wrapper calls
+`before` and asserts the grant against `Method::allows`, panicking with a `String` that starts with
+`ILLEGAL_GRANT` on a grant the table rules out. On a crash grant it sets the slot's dead flag
+and returns unavailable; on a legal fail-before grant of any method but `deliver` it returns unavailable; neither
+calls the adapter or `after`. Otherwise it calls the adapter, then `after` once with the adapter's true result,
+then returns that result, except that a commit that applied under an apply-and-fail grant returns
+`Unavailable`. A commit the store refused under that grant returns its true result.
+
+For `deliver`, a dropped request arms `drop_next_request` and a lost answer arms `lose_next_response` after
+`before` has returned and just before the adapter call, so a nested step inside `before` cannot use up the
+armed control. The controls are reached through the slot's `InMemoryPorts` value, which `slot_ports` takes.
+`slot_ports` builds the `Ports` value field by field, so a port that later joins `Ports` fails to compile until
+it has a wrapper.
+
+### A crash is fail-stop at the port layer
+
+A crash grant sets the slot's dead flag. From then on each fallible port call of that slot returns the port's
+unavailable error with no call on the adapter or the engine, the verb returns, its result is discarded, and the
+slot ends. Its `Clock::now` still answers. The bound of 64 such calls turns a verb that retries without end into
+a named failure, `dead-slot-bound`. A refill is a fresh `worker()` value, a fresh worker id and a fresh `Kernel`
+over a fresh set of wrappers. The rig never calls `kill_after`, which refuses commits only and would let a dead
+worker acknowledge and deliver.
+
+### The wrapper applies every fault, and the adapters gain nothing
+
+The in-memory adapters gain no control, and no existing control changes meaning. A failed source read is the
+wrapper's own grant; the rig never arms `fail_next_reads`. A commit that the store refused under an
+apply-and-fail grant returns its true result, and the fault counts as one that changed nothing. A late or
+repeated answer of the destination is a role action, `record_receipt` after a cancel or a takeover, or a second
+time.
+
+### A run is named by commit, case and seed, and its digest covers every decision
+
+A case's name is its full libtest path. The trace holds one fixed-width record for each decision of a run: 16
+bytes, four integer fields in little-endian order (`kind` as `u16`, `slot` as `u16`, `call` as `u32`, `value` as
+`u64`), with no `usize`, so a debug and a release build and any host give one encoding. `slot` is the number of
+the slot the decision belongs to, or `Decision::NO_SLOT` (`u16::MAX`) for a decision of the whole run; `call` is
+the count of that slot's port calls that reached `before` ahead of the decision, 0 before its first, and for
+`NO_SLOT` the count over every slot of the run. A nested slot's calls count on that slot. The digest is the
+core's content hash of the records' bytes in order. Addresses, wall-clock time, minted ids and `Debug` text stay
+out of the trace.
+
+The units that push decisions stand side by side, so each keeps to a range of `kind` of its own and defines its
+constants in the files it fills, whatever their module: U4, the seed expansion and the fault plan, `0x0100` to
+`0x01ff`; U6, the world, the slots and the role core with the pump step, `0x0200` to `0x02ff`; U7, the engine,
+its phases and liveness, `0x0300` to `0x03ff`; U8, the probe step and the `burst` scenario, `0x0400` to
+`0x04ff`; U9, the host and run steps, the task plan and the `tasks` scenario, `0x0500` to `0x05ff`. A choice
+among candidates records the number of candidates in the high 32 bits of `value` and the chosen candidate's plan
+ordinal in the low 32 bits, so a run whose count of candidates or whose chosen ordinal changes gives another
+digest. A change among the unchosen candidates that keeps their count leaves the record as it is; a unit that
+needs the digest to see such a change records the candidates in a decision of its own. `run_case` and `sweep`
+check that each report carries its case's name and seed, so the replay commands name the case and the seed that
+ran, and both refuse a list that holds two cases of one name. `slot_ports` refuses `NO_SLOT` as a slot number,
+so the mark of a decision of the whole run names no slot.
+
+`run_case` and the binary print one report line for each run on a writer their caller passes in: the graded
+tests pass standard error and print there any text that `run_case` returns, and the binary writes its report
+lines to standard output. `sweep` prints nothing and returns its findings. The
+line holds the case, the seed, the digest, the words
+whose fault changed an event in the order `crash`, `duplicate`, `reorder`, `delay`, `skew`, the verdict with its
+failure id, the counts of witnesses, premises and accepted states by name, and each phase's count of port
+calls. The line holds no elapsed time. The failure ids form a closed list: a clause id, an end condition's name
+with its clauses, `liveness-bound`, `dead-slot-bound`, `unclassified-error` and `panic`. A clause is text in the
+rig, since the clause functions of the core arrive in a unit of their own.
+
+The failure text of a failed run prints the case, the seed, the failure id with its detail, the words, the
+digest, the last 16 decisions of the trace, oldest first, and two replay commands:
+`TOD_SEED=<seed> cargo test -p tod-sim -- <case> --exact` and
+`cargo run --release --locked --bin tod-sim -- --seed <seed> --case <case>`. Sixteen decisions cover the last
+few port calls and the fault draws around them and keep the text short enough to read on a failing test's
+output; the replay gives the rest.
+
+### The case type and the two functions the graded test files share
+
+A case is a name, which is its full libtest path, the invariant it gives evidence for, and a function from a
+seed and an oracle switch to a report. The oracle reads a run and never steers it, so a case whose run meets no
+oracle violation gives one trace digest and one set of witness counters with the oracle off and on. A violation
+fails the run with the oracle on, which can then stop short of the other run, so its digest and counters can
+differ; the sweep still reports each difference beside the failure. A run with the oracle off still fails on a
+bound or a panic. Which checks the switch turns off is the engine's entry. Two functions of `tod_sim::report`
+stand once for both graded test files.
+`run_case` runs the case that a list holds under a given name with the whole oracle on. It takes the seed as
+the value its caller read, or the caller's parse error as text, so no other unit imports a type to report a
+failed parse. It writes the report line to the caller's writer and returns the report. It returns a text in
+place of the report, before it writes anything, where the list holds two cases of one name or none of the given
+name, the seed did not parse, or the report names another case or seed; after the line, the failure text where
+the case failed; and where the writer fails, for a passing case too, the writer's error with any failure text
+behind it. `sweep` runs a list of cases for
+seeds 0 to 63 with the oracle off against a list of required witness counters, each with the case prefix it
+must occur in, or none for any case of the list. For one seed of each case, which its caller passes, it also
+compares the oracle-off and oracle-on runs: the oracle-off run is the loop's own where the seed lies in 0 to 63,
+and a run of its own otherwise, whose witnesses count toward no requirement. It compares the digests and the
+witness counters of the two runs, and
+checks each required premise count on the oracle-on run, which must be one at least in every case under its
+prefix. It returns one entry for each requirement that is missing or unequal, one for each failed run, and one
+for each report of another case or seed, whose run it leaves out of every comparison. The entry of a failed run
+names the case, the seed and the oracle mode; for the oracle-on comparison run, which both replay commands
+reproduce, the failure text follows on the next lines. The entry of a report of another identity names the
+requested case and seed, the oracle mode, the returned case and seed and any failure id the report carries, and
+prints no replay command. A list that holds two cases of one name returns that one line, and no case runs.
+
+### Sweep failures retain the evidence from the run that failed
+
+This replaces the oracle-off failure format in the preceding entry. Either mode includes the failure detail,
+fault words, digest and trace tail: a failure with the oracle off can pass when rerun with it on. Only
+oracle-on failures include the two replay commands, since both commands enable the oracle.
+
+### The crate's rules
+
+- `tod-sim` depends on `tod-core` and, from the world and slot unit on, on `tod-kernel`, and on nothing else.
+  The library sets `doctest = false` and carries `#![forbid(unsafe_code)]`.
+- The library lays down its whole module list at once, every module `pub`, one file for each, so units that
+  stand side by side edit no common source file. A module that a later unit fills holds its inner doc comment
+  alone until then. The library has no module named `sim`, `acceptance` or `bench`, the prefixes the grader
+  filters graded cases by.
+- One lock helper, `ports::hold`, takes every lock of the rig with `try_lock`, recovers a poisoned lock and
+  panics with the lock's name where the lock is held: on the rig's one thread a held lock is a defect of the
+  rig. No `.lock()` call stands in `crates/tod-sim/src`. No lock is held across `before`; the slot's dead flag
+  and dead-call count are atomics.
+- The rig has no `Drop` impl and sets no panic hook; only the binary's `main` ends the process. The one
+  `impl Drop` in `crates/tod-sim/src` is `OnDrop`, a capture type of the wrappers' unit tests in the `cfg(test)`
+  module of `ports.rs`: the scripted engine is `pub(crate)` under `cfg(test)`, so an integration test under
+  `tests/` cannot reach it, and the rule concerns the rig's library code.
+- The rig's source holds none of `HashMap`, `HashSet`, `thread_local`, `static mut`, `Instant`, `SystemTime`,
+  `std::thread` and `set_hook`, so a run iterates ordered collections, starts no thread, keeps no mutable
+  process-wide state and reads no host clock.
+- Every item, field and type that another module or a later unit reads is `pub` in the unit that adds it. The
+  scripted engine of the wrappers' tests stands under `cfg(test)` as `pub(crate)`, so the unit tests of later
+  units inside the crate use it and write no second one; the integration tests under `tests/` reach the library
+  alone.
+- A draw below a bound, `seed::below`, is the remainder of a stream's next value, where a stream is one value of
+  the core's seeded generator type. It takes one value of the stream on every call, for a bound of 1 too, so a
+  stream's position after a decision is the same however many candidates stood.
+
+### The store wrapper forwards the four indexed reads
+
+The record store port gained four indexed reads on the base this change merges: `event_by_delivery`,
+`pending_event_summary`, `pending_events_by_correlation` and `open_waits_of_task`. The store wrapper forwards
+each through the slot's gate as a store read of its own `Method`, with no keys in its call descriptor, so the
+grant table treats it as it treats `get` and `scan`: a fail-before grant is legal and an apply-and-fail grant is
+not. Of the two units that grew the port and wrapped it, the second to land forwards the new methods, and this
+change is the second.
+
+### What the wrappers' and the report's unit tests pin
+
+A probe planted small defects in the wrappers, the report and the draw, one at a time, and the unit tests were
+strengthened until they saw each defect that lies inside this unit's claims. Five readings came out of it:
+
+- The unit tests arm `kill_after` and `fail_next_reads` on the in-memory adapters as tripwires: an armed kill
+  shows that a commit reaches the store once, and an armed read failure shows that a source read stopped at the
+  wrapper. The rig's own code calls neither.
+- The same checks apply to failed and passing reports of the requested case and seed. Only oracle-off runs at
+  seeds 0 to 63 earn witness credit. At the selected comparison seed, even outside that range, the sweep compares
+  both modes' digests and witness counters and checks the oracle-on premises.
+- `slot_ports` takes no worker of the adapters' family and draws nothing from its entropy, so building a slot's
+  ports shifts no later worker's stream.
+- `seed::below` panics at a bound of 0: a decision with no candidate is a defect of the rig.
+- The tests judge that a wrapper returns an adapter's error where the in-memory adapter can produce one: a
+  source read, a `deliver` and a commit. The in-memory store reads, blob calls, `ack` and `lookup` return no
+  error, so no test shows a wrapper forwarding one from them.
+
+### The scripted engine drops what a test supplied outside its registry locks and under `active`
+
+The scripted engine of the wrappers' tests drops a step, a watch or a closure that a test supplied at five
+points, and a script whose one capture's `Drop` calls a wrapper or the engine's own registration methods is
+safe at each. The engine isolates each script it drops: one step, one watcher handle, one refused closure. Two
+captures of one closure that both panic at their drop abort the test process, since the second panics during
+the first one's unwind, so a test keeps one such capture to a closure:
+
+- `nest`, `grant` and `watch` drop a refused script after the guard of its map is released, then panic. From a
+  watcher they run under `active`, so a capture's wrapper call panics once, before the refusal's own panic.
+- `before` runs a step with every engine lock released, so the step's captures drop as a nested call does.
+- `release` takes both guards, releases both, then drops each step and the watch in an unwind boundary of its
+  own and resumes the first panic after the last drop. Under `active`, two captures in separate steps whose
+  wrapper calls panic give one catchable panic.
+- `after` runs the watcher in an unwind boundary and drops its handle while `active` is still held, then resumes
+  the watcher's panic. A watcher that released itself leaves that handle as the last one, so its captures drop
+  under the guard, and a wrapper call from them panics before it takes an ordinal, a step or a grant.
+- `release` and `after` keep the first payload their boundaries catch and leak each later one, so a later
+  payload whose own `Drop` panics starts no unwind outside a boundary, and every remaining step and the watch
+  still drop in their own boundaries. The first payload drops wherever the caller of the resumed panic drops
+  it. A callback that aborts the process, or a single destructor that panics inside its own unwind, ends the
+  process as it does anywhere.
+- The engine's own fields drop when its last handle goes, and a capture that reaches the engine through a slot's
+  `Ports` holds a handle, so no capture of a dropping engine reaches it. Dropping the engine's last handle
+  without `release` runs ordinary field destruction, with no boundary between scripts.
+
+`unused` and `seen` copy what they read and drop no value a test supplied.
+
+### Seeds and the fault plan
+
+The seed expansion into streams, `TOD_SEED`, and the fault plan as a pure value.
+
+### World, slots and roles
+
+The world, the slot context, the role core and the two call rules.
+
+### Engine
+
+The engine's loop, its nested steps, the oracle after each change, both phases and the verdict.
+
+### Burst scenario, binary and seed list
+
+The `burst` scenario, the command line, the binary and `sim/seeds.txt`.
+
+### Tasks scenario
+
+The `tasks` scenario and its cases.
+
+## Tasks, ledger and gate
+
+### Two general indexed reads and eight index entries
+
+The record store answers the lookups of the task, ledger and gate verbs with two general reads, and no kernel verb
+scans a record kind on a serving path. `RecordStore` gains two required methods with no default body, after the
+four landed reads: `records_with(entry, after, limit)` returns, in key order, the records of `entry.kind()` whose
+`index_entries` hold `entry` and whose key is past `after`; `records_due(index, through, after, limit)` returns the
+records of `index.kind()` whose time under the index is at or before `through`, ordered by the pair of that time
+and the key, past the pair `after`. The caller passes `through`, the kernel's reading of `RecordStore::now`, and
+an adapter reads no clock inside the read, so the suite tests the boundary. A `records_with` cursor of another kind
+follows `Key`'s order: an earlier kind starts at the first match and a later kind returns nothing. A `records_due`
+cursor is the pair of the last record's `time_of` and its key, and the key's kind breaks ties only at the cursor's
+time: after a key of an earlier kind the page starts at the first row at that time, and after a key of a later
+kind it starts at the first row of the next time. `records_with` answers
+all twelve entries, and for a time entry it returns the records at exactly that time. A record whose time moves
+during a walk of `records_due` may be returned twice or not at all; a stopped handle answers both reads as a live
+one does.
+
+`IndexEntry` keeps its four variants first and gains eight, and `index_entries` stays the one definition for both
+adapters: `OperationTask` (every operation, by its task), `OwnerLinkTo` (a link whose origin is `Owner`, by its
+`to`), `ResultOf` (a `Verified` or `Disputed` claim, by its subject), `ChildOf` (a task with a parent),
+`PendingEventTask` (a `Pending` event bound to a task), `WaitTask` (every wait, by its task), `ClaimableFrom` (a
+`Pending` or `Running` task, at its `created_at` with no stored expiry, else one millisecond past the expiry, and
+none at the largest expiry) and `OpenWaitDeadline` (an `Open` wait, at its deadline). `DueIndex` names the two
+time-ordered entries, with `kind()` and `time_of(&Record)`, which reads the time out of `index_entries`. Both
+enums stay exhaustive, so an adapter that misses a variant fails to build. The second suite function keeps its
+parameters and runs the new rules through one rule function it calls, with one builder for the six equality
+entries over the landed paged-read rules and a fixture of its own for the two time-ordered entries.
+
+The SQLite adapter gains its second layout step: eight nullable columns, a time as 8 big-endian bytes so byte
+order is time order, each with a partial index, written at every put. `open` refuses a store that stands below
+layout 2 and holds a record, with the named reason `PopulatedOlderLayout`, before any statement that writes; an
+empty older store moves, and a test-only later step still moves a populated store. No store is deployed, and a
+read that silently misses the rows of an older store is the failure the refusal excludes. The kernel's six scans
+take indexed reads: the dedupe of `intake` reads `event_by_delivery` for each arrival beside its in-batch set,
+`intake_health` reads `pending_event_summary`, the matching of a completion to a wait is one helper over
+`pending_events_by_correlation`, the park's witness and `cancel_task` read `open_waits_of_task`, and a finish
+reads the task's operations through `records_with` over `OperationTask`. `scan` stays on the port for tests and
+tools.
+
+On the bundled engine the SQLite reads take three shapes the query plans showed. The two time columns take
+partial indexes on `(column, key)`, so `(column, key) > (?, ?)` seeks to the cursor with no sort of a time group;
+the six equality columns take single-column partial indexes. `records_with` compares the
+cursor's kind as `?kind <= entry kind AND key > ?key`, binding a zero-length key for a cursor of an earlier kind,
+since the row-value form `(kind, key) > (?, ?)` walks the entry's rows from the start on every page. `records_due`
+maps a cursor of another kind in Rust: an earlier kind starts at the cursor's time with a zero-length key, a later
+kind one millisecond past it, and a later kind at the largest time returns an empty page with no statement. The
+landed entry of a source's pending events is answered by `records_with` through the landed index on
+`(pending_source, pending_since)`, so each page sorts that source's pending events; the verbs read that entry
+through `pending_event_summary` alone. A `records_due` cursor of a later kind at the largest time answers an empty page after the
+handle's checks, so a closed handle answers `Unavailable` as every other read does.
+
+The second layout step changes `record` and runs only on a store that holds no record, since a populated older
+store is refused, so its cost stays independent of history; the measurement against the busy timeout that
+"Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step
+that changes `record` on a store whose record table holds rows.
+
+The tests of this entry stand on three further choices. The kernel's base fixture runs its kernel over the
+wrapper whose `scan` panics, so every verb case fails a verb that scans, beside the one case that drives the six
+verbs of the moved scans. The hooked store of the kernel's test support answers a queued failure on an indexed
+read, runs a hook after one, and repeats a first page on request, each with a count of its runs, so a verb case
+shows that a failed or repeated read ends its verb with `Unavailable` and no write. The bounded-restart case's
+history grows every kind a later entry reads: every fifth history commit also holds an operation, an owner link,
+a verified claim, a finished child and a settled wait under a task and a subject of the commit's own, 35 records
+in that commit where "The kill harness and the facts it measured" states 30 for each, and the case reads the
+child's waits to the entry's end beside its first page of the current task's waits. With those records in every
+commit the acceptance binary took 3.95 to 4.04 seconds on the aarch64 host against 3.34 to 3.49 before them
+(five and six runs, taken in turn); with every fifth commit it takes 3.53 to 3.58 seconds over six runs, and a
+read that walks its kind still costs several hundred engine operations more on the larger store, against the
+bound of 64. A suite walk reads its first page before any
+other call on the reading handle and sizes its page budget from the store's rows only once it has read four
+times the page bound plus one page, so a handle that serves an indexed read from a view that only a `scan`
+refreshes fails its rule.
+
+This entry extends four earlier ones: "The record store has four indexed reads", "One table for all kinds, with
+index columns", "Layout steps under `user_version`" and "Index columns from `index_entries`". In the first of
+them it replaces the sentence that a deferred read waits for the ticket of the verb that needs it: `records_due`
+and every new entry but `OperationTask` land here ahead of the verbs that call them, so that the units that
+follow build on one port and one layout step; a finish reads `OperationTask` now. It also replaces, in "The
+reference kernel's verb bodies", the sentence on `intake`'s one scan for each chunk and the word "scan" in the
+`intake_health` bullet: each plan of a chunk makes one `event_by_delivery` read for each distinct arrival key of
+the chunk, and health reads `pending_event_summary`. The SQLite adapter answers that read by an index seek, and
+the in-memory adapter filters the event kind, so a measure of intake names its adapter and still states the
+stored event count beside its rate. The health consistency checks and the finish refusal rules stay as
+recorded. It extends, in the same entry, the sentence on a row of another record variant: the kernel's two paged
+walks, the pager over `records_with` and the matching helper, check that each row's key sorts past the key
+before it, within a page and across pages, and a row that does not ends the verb with `Unavailable` before any
+commit, so a store that repeats a page cannot hold a verb in its loop. It replaces three
+published sentences of the record store's specification: one method and one layout step for each read (two
+general methods arrive in one step); the bounded backfill for a later projection (a populated older store is
+refused, and a backfill waits for the first deployed store); and "an index holds the working set" (five entries,
+`OperationTask`, `OwnerLinkTo`, `ResultOf`, `ChildOf` and `WaitTask`, are bounded by one task's or one finding's
+records and by no working set). It was weighed against one method for each lookup, which puts eight methods on a
+trait that every adapter and every test store implements, and against a default body over `scan`, which lets an adapter that forgets a
+read scan in silence.
+
+### Indexed intake, wait registration and refused opens
+
+This entry revises "Two general indexed reads and eight index entries". Intake completes every delivery lookup
+for a chunk before putting its first payload. A failed lookup therefore leaves no blob from that attempt. The
+in-memory store keeps an ordered set of `(delivery ID, event ID)` pairs alongside its rows. An accepted event
+put updates both under the same lock, including when the delivery ID changes. A delivery lookup seeks to the
+first event ID for that delivery and reads that row's current version. This avoids a history walk for each new
+arrival at the cost of one index entry per event.
+
+Wait registration accepts a first-page match immediately. For a match on a later page it starts again and
+requires the same ID and version, since a single peer commit can insert events on both sides of the previous
+cursor. While the wait is absent, a matching completion cannot be bound away or handled. The confirmed event
+was therefore the first eligible one at the start of the confirming walk. A competing registration still
+conflicts on the absent wait. The retry limit also bounds the number of walks.
+
+For the SQLite adapter this replaces the empty-log exception in "A refusal before `FULL` reads back keeps the
+close checkpoint off, and a link at the name is refused". A refused connection leaves its close checkpoint off:
+the log can gain committed frames between a length check and close. Empty-log cleanup requires an exclusive
+main-file lock and a fresh check of the log while that lock is held. If a peer holds the lock or has written
+frames, cleanup leaves the files for SQLite.
+
 ## Benchmarks
 
 ### LIMBO runs twelve fault modes over one keyed destination (decision 17)
@@ -5440,3 +6172,14 @@ writes alone.
 **Not reproduced without a model.** What an agent decides and reports after a fault: an arm that reads back or
 verifies before it retries, a wait for a known bound on in-flight time, and an agent's own account of success.
 The counts are those of two fixed policies and do not compare with the paper's rates.
+
+### `tod-sim` holds the rig and the benchmark harness, and runs the harness's doc tests
+
+`tod-sim` holds the simulation rig of the entries under "Simulation rig" and the LIMBO benchmark harness of
+the entry above, with its modules `limbo` and `score` in the rig's one module list. This entry replaces the
+sentence "The library sets `doctest = false`" of the entry "The crate's rules": the library runs its doc
+tests, because the two `compile_fail` blocks of `limbo` are checks that a caller edits neither a `Run`'s
+private modes nor an arm's send count, and a check runs in every `cargo test` of the crate as it does in the
+landing gate's `cargo test --doc --workspace`. The rest of that entry stands. The crate's dev-dependency
+`serde_json` stands outside that entry's rule on dependencies, as dev-dependencies stand outside the layer
+check: the rule names what the library depends on.

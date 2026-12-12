@@ -1452,6 +1452,7 @@ mod acceptance {
                     .mode(0o755)
                     .create(&given)
                     .expect("make an empty directory");
+                dir.made_dir(&given);
                 let given_dir = fs::symlink_metadata(&given).expect("read the new directory");
                 assert!(
                     given_dir.is_dir() && given_dir.mode() & 0o700 == 0o700,
@@ -1463,7 +1464,6 @@ mod acceptance {
                     "the new directory holds a group or other bit for create to narrow"
                 );
                 drop(FsBlobStore::create(&given, Durability::NoSync).expect("create in it"));
-                dir.made_dir(&given);
                 let mode = fs::metadata(&given)
                     .expect("stat the root")
                     .permissions()
