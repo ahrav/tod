@@ -1,6 +1,7 @@
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,8 +86,13 @@ fn other(dir: &Path, wait: Duration) -> Connection {
 
 /// A handle over a connection the test opened with a busy timeout of 20 ms.
 fn short(dir: &Path) -> IntakeSpool {
-    IntakeSpool::adopt(other(dir, Duration::from_millis(20)), None, None)
-        .expect("adopt the connection")
+    IntakeSpool::adopt(
+        other(dir, Duration::from_millis(20)),
+        None,
+        None,
+        &File::sync_all,
+    )
+    .expect("adopt the connection")
 }
 
 fn spool(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
@@ -844,7 +850,7 @@ fn adopt_raises_a_lowered_synchronous_to_full() {
     lowered
         .execute_batch("PRAGMA synchronous = OFF")
         .expect("lower the level");
-    let handle = IntakeSpool::adopt(lowered, None, None).expect("adopt");
+    let handle = IntakeSpool::adopt(lowered, None, None, &File::sync_all).expect("adopt");
     let level: i64 = handle
         .lock()
         .as_ref()
@@ -877,7 +883,7 @@ fn a_refusal_whose_rollback_fails_closes_the_handle() {
             _ => Authorization::Allow,
         }))
         .expect("install the authorizer");
-    let handle = IntakeSpool::adopt(connection, None, None).expect("adopt");
+    let handle = IntakeSpool::adopt(connection, None, None, &File::sync_all).expect("adopt");
     let refused = handle.append(&name, &arrival("b")).expect_err("refused");
     assert_eq!(
         refused.kind(),
@@ -1047,7 +1053,7 @@ fn hooked(
             Authorization::Allow
         }))
         .expect("install the authorizer");
-    IntakeSpool::adopt(connection, None, None).expect("adopt the connection")
+    IntakeSpool::adopt(connection, None, None, &File::sync_all).expect("adopt the connection")
 }
 
 #[test]
@@ -1933,7 +1939,7 @@ fn header_refusal_precedes_schema_settings_or_writing_statements() {
             }))
             .unwrap();
         assert_eq!(
-            IntakeSpool::adopt(connection, None, None).unwrap_err(),
+            IntakeSpool::adopt(connection, None, None, &File::sync_all).unwrap_err(),
             reason
         );
         assert!(!denied.load(Ordering::Relaxed));
@@ -2484,7 +2490,10 @@ const SETPRIV: [&str; 4] = [
 fn unprivileged(test: &str) -> Option<std::process::Output> {
     const CAPS: &str = "-dac_override,-dac_read_search";
     let exe = std::env::current_exe().expect("the test binary's path");
-    let setpriv = SETPRIV.into_iter().map(Path::new).find(|path| path.is_file())?;
+    let setpriv = SETPRIV
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.is_file())?;
     let output = std::process::Command::new(setpriv)
         .arg(format!("--inh-caps={CAPS}"))
         .arg(format!("--bounding-set={CAPS}"))
@@ -2929,7 +2938,9 @@ fn open_refuses_a_file_replaced_between_its_check_and_its_kept_connection() {
             }
             super::connect(at)
         };
-        let refused = IntakeSpool::enter(&dir, replace).map(drop);
+        let refused =
+            IntakeSpool::enter(&dir, replace, |dir: &Path| File::open(dir), &File::sync_all)
+                .map(drop);
         assert_eq!(
             refused,
             Err(OpenError::Failed {
@@ -3444,7 +3455,9 @@ fn the_kept_connection_refuses_an_empty_or_wrapped_file_before_its_first_read() 
             set_len(&path, if wrapped { (1 << 32) * 512 } else { 0 });
             super::connect(at)
         };
-        let refused = IntakeSpool::enter(&dir, replace).map(drop);
+        let refused =
+            IntakeSpool::enter(&dir, replace, |dir: &Path| File::open(dir), &File::sync_all)
+                .map(drop);
         assert_eq!(
             refused,
             Err(expected),
@@ -3457,5 +3470,106 @@ fn the_kept_connection_refuses_an_empty_or_wrapped_file_before_its_first_read() 
         );
         drop(live);
     }
+    case.remove();
+}
+
+/// A clean close removes the log. `open` opens its directory handle while the log is absent, and syncs that same
+/// handle after the kept connection's first read has made the log again; a joining open syncs its own handle.
+#[test]
+fn open_syncs_the_directory_handle_it_held_before_the_log_was_made_again() {
+    use std::cell::Cell;
+    use std::os::fd::AsRawFd;
+    let mut case = case("held-directory");
+    let (dir, created) = spool(&mut case);
+    created
+        .append(&source("producer"), &arrival("a"))
+        .expect("append");
+    drop(created);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    assert!(super::absent(&log), "a clean close removes the log");
+    let opened: Vec<IntakeSpool> = (0..2)
+        .map(|_| {
+            let (held, synced) = (Cell::new(None), Cell::new(None));
+            let hold = |at: &Path| {
+                let handle = File::open(at)?;
+                held.set(Some((handle.as_raw_fd(), super::absent(&log))));
+                Ok(handle)
+            };
+            let sync = |handle: &File| {
+                synced.set(Some((handle.as_raw_fd(), super::absent(&log))));
+                handle.sync_all()
+            };
+            let first = super::absent(&log);
+            let opened = IntakeSpool::enter(&dir, connect, hold, &sync).expect("open");
+            let (fd, absent) = held.get().expect("open opens a directory handle");
+            assert_eq!(
+                absent, first,
+                "the handle opens before the log is made again"
+            );
+            assert_eq!(
+                synced.get(),
+                Some((fd, false)),
+                "open syncs that same handle once the log stands"
+            );
+            opened
+        })
+        .collect();
+    assert!(!super::absent(&log), "the handles keep the log");
+    drop(opened);
+    case.remove();
+}
+
+/// An error of the directory handle's sync refuses `open`, first handle or joiner, and leaves no handle that
+/// holds the directory's lock; an error of the handle's own open refuses it too.
+#[test]
+fn a_failed_sync_of_the_directory_handle_refuses_open() {
+    let mut case = case("held-sync-error");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    let failed = |_: &File| Err(std::io::Error::from_raw_os_error(5));
+    let sync_error = Err(OpenError::Failed {
+        step: super::DIR_SYNC,
+        code: 5,
+    });
+    let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failed);
+    assert_eq!(
+        refused.map(drop),
+        sync_error,
+        "a first open refuses a failed sync"
+    );
+    let probe = File::open(&dir).expect("open the directory");
+    probe
+        .try_lock()
+        .expect("the refused open holds no lock on the directory");
+    drop(probe);
+    let live = IntakeSpool::open(&dir).expect("open");
+    let joined = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failed);
+    assert_eq!(
+        joined.map(drop),
+        sync_error,
+        "a joining open refuses a failed sync"
+    );
+    let unopened = IntakeSpool::enter(
+        &dir,
+        connect,
+        |_: &Path| Err(std::io::Error::from_raw_os_error(24)),
+        &File::sync_all,
+    );
+    assert_eq!(
+        unopened.map(drop),
+        Err(OpenError::Failed {
+            step: "open the spool directory",
+            code: 24
+        }),
+        "a failed open of the directory handle refuses open"
+    );
+    assert_eq!(
+        live.last(&name),
+        Ok(at(BASE + 1)),
+        "the live handle goes on"
+    );
+    drop(live);
     case.remove();
 }

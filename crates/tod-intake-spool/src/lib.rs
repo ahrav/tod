@@ -229,7 +229,7 @@ impl IntakeSpool {
         if let Some(live) = &live {
             share(live, std::time::Instant::now())?;
         }
-        Self::adopt(connection, live, Some(base))
+        Self::adopt(connection, live, Some(base), &|_| Ok(()))
     }
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
@@ -241,6 +241,8 @@ impl IntakeSpool {
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
+    /// The kept connection's first read in WAL mode creates the log if absent, so the subsequent directory sync
+    /// covers the log's name.
     ///
     /// # Errors
     ///
@@ -249,12 +251,16 @@ impl IntakeSpool {
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
     pub fn open(dir: &Path) -> Result<Self, OpenError> {
-        Self::enter(dir, connect)
+        Self::enter(dir, connect, |dir: &Path| File::open(dir), &File::sync_all)
     }
 
+    /// `enter` runs `open` with the functions that open the kept connection, open the directory's handle and
+    /// sync that handle as arguments, so the unit tests reach each step.
     fn enter(
         dir: &Path,
         connect: impl Fn(&Path) -> Result<Connection, OpenError>,
+        hold: impl FnOnce(&Path) -> std::io::Result<File>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => OpenError::NoSpoolFile,
@@ -270,7 +276,7 @@ impl IntakeSpool {
             return Err(OpenError::ModeBits);
         }
         sound(&path)?;
-        let live = File::open(dir).map_err(OpenError::io("open the spool directory"))?;
+        let live = hold(dir).map_err(OpenError::io("open the spool directory"))?;
         let started = std::time::Instant::now();
         let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
         loop {
@@ -288,13 +294,13 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) => {
                         share(&live, started)?;
-                        return Self::adopt(kept(&connect, &path)?, Some(live), Some(base));
+                        return Self::adopt(kept(&connect, &path)?, Some(live), Some(base), sync);
                     }
                     // An engine connection holds the file: beside live handles it is theirs.
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive && code & 0xff == 5 =>
                     {
-                        return Self::adopt(kept(&connect, &path)?, Some(live), None);
+                        return Self::adopt(kept(&connect, &path)?, Some(live), None, sync);
                     }
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive || code & 0xff == 5 =>
@@ -312,10 +318,13 @@ impl IntakeSpool {
         }
     }
 
+    /// `adopt` ends `create` and `open`. With the close checkpoint held, it checks the file on `connection`
+    /// again, registers the size check, sets `synchronous=FULL` and syncs `live` through `sync`.
     fn adopt(
         connection: Connection,
         live: Option<File>,
         expected: Option<i64>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         connection
@@ -352,6 +361,11 @@ impl IntakeSpool {
             )
             .map_err(OpenError::engine("register delivery size check"))?;
         full(&connection)?;
+        // `live` opened before the engine's first connection, so its sync reports an error that the engine's own
+        // sync of the directory met and discarded when it made the log again.
+        if let Some(live) = &live {
+            sync(live).map_err(OpenError::io(DIR_SYNC))?;
+        }
         connection
             .set_db_config(HOLD, false)
             .map_err(OpenError::engine(HOLD_STEP))?;
