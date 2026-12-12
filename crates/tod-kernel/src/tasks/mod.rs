@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use tod_core::machines;
-use tod_core::ports::record_store::{Expect, IndexEntry, PageLimit, Record, Transaction};
+use tod_core::ports::record_store::{
+    Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
+};
 use tod_core::records::{
     CorrelationId, Event, EventStatus, Key, Task, TaskId, TaskState, Wait, WaitState,
 };
@@ -236,11 +238,15 @@ impl Kernel {
         for request in &step.effects {
             requests.insert(operation_id(&task, request), request);
         }
+        let mut scope_rows = Vec::new();
         if to == TaskState::Done {
             let Some(guards) = self.judge_finish(&task, requests.keys())? else {
                 return Ok(Plan::Retry);
             };
             for (key, expect) in guards {
+                if matches!(key, Key::Scope(_)) {
+                    scope_rows.push((key.clone(), Some(expect)));
+                }
                 transaction = transaction.check(key, Expect::Version(expect));
             }
         } else {
@@ -257,6 +263,10 @@ impl Kernel {
         }
         task.state = next;
         let transaction = transaction.put(Record::Task(task), Expect::Version(version));
+        // A finish transaction that exceeds `TRANSACTION_BOUND` can yield `TooLarge`.
+        if transaction.len() > TRANSACTION_BOUND && !self.unchanged(&scope_rows)? {
+            return Ok(Plan::Retry);
+        }
         Ok(Plan::Commit(transaction, opened))
     }
 

@@ -1256,12 +1256,7 @@ mod acceptance {
             assert_eq!(probe.reads_of(&result_of), 2, "the finish planned again");
         }
 
-        /// At first only the child scope holds the grant for the compartment of an owner `judges` link with no
-        /// result. After the finish reads the child, one peer commit swaps the two scopes' grants, so only the
-        /// parent holds it. Each committed state leaves the link uncounted and passes; the chain the finish read
-        /// across the peer's commit counts it. `commit_step` plans again over the committed chain and sets the
-        /// task to `Done`.
-        fn scopes_swap(n: u64) {
+        fn scopes_swap(n: u64, links: usize, verified: bool) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
             let [child, parent] =
@@ -1273,8 +1268,13 @@ mod acceptance {
             let mut upper = fx.rig.scope_record(parent, None, &[fx.rig.scope]);
             fx.rig.put(Record::Scope(lower.clone()));
             fx.rig.put(Record::Scope(upper.clone()));
-            let copy = fx.bytes("a copy one scope of the chain reads");
-            fx.link(finding, Origin::Owner, &copy, CompartmentId::of(verifier));
+            for index in 0..links {
+                let copy = fx.bytes(&format!("copy {index} that one scope of the chain reads"));
+                fx.link(finding, Origin::Owner, &copy, CompartmentId::of(verifier));
+                if verified {
+                    fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+                }
+            }
             let id = TaskId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
             let task = Task::new(id, Serves::Finding(finding), child, fx.home(), fx.rig.at());
             fx.rig.put(Record::Task(task));
@@ -1295,7 +1295,11 @@ mod acceptance {
                 *seen.lock().unwrap() = Some((reader.reads(&keys.0), reader.reads(&keys.1)));
             });
             let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
-            assert_eq!(committed, Ok(()), "each committed state passes");
+            assert_eq!(
+                committed,
+                Ok(()),
+                "{links} links: each committed state passes"
+            );
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
             assert_eq!(hooked.ran().after_get, 1, "the peer's commit ran");
             let witness = *witness.lock().unwrap();
@@ -1420,7 +1424,9 @@ mod acceptance {
             for both_pass in [true, false] {
                 refusal_rechecks(n, both_pass);
             }
-            scopes_swap(n);
+            for (links, verified) in [(1, false), (31, true)] {
+                scopes_swap(n, links, verified);
+            }
             moved_result(n);
             // A chain of one scope spends 3 of the bound of 64 and each link 2, so 31 links pass it.
             let links = stream.between(31, 40) as usize;
