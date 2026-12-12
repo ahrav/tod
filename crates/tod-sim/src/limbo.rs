@@ -216,8 +216,7 @@ impl Faulty {
 
     /// One thread drives the harness, so the state is never held at a second call.
     fn faults(&self) -> MutexGuard<'_, Faults> {
-        let held = self.state.try_lock();
-        held.expect("one thread drives the harness")
+        crate::ports::hold(&self.state, "the LIMBO wrapper's faults")
     }
 
     /// Takes the store time `now`: each request in flight whose landing time is at or before it lands.
