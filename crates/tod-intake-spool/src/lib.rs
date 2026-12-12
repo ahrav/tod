@@ -223,7 +223,7 @@ impl IntakeSpool {
         if let Some(live) = &live {
             share(live, std::time::Instant::now())?;
         }
-        Self::adopt(connection, live)
+        Self::adopt(connection, live, Some(base))
     }
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
@@ -241,6 +241,13 @@ impl IntakeSpool {
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
     pub fn open(dir: &Path) -> Result<Self, OpenError> {
+        Self::enter(dir, connect)
+    }
+
+    fn enter(
+        dir: &Path,
+        connect: impl Fn(&Path) -> Result<Connection, OpenError>,
+    ) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => OpenError::NoSpoolFile,
             _ => OpenError::io(RESOLVE)(error),
@@ -279,13 +286,13 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) => {
                         share(&live, started)?;
-                        return Self::admitted(connect(&path)?, base, Some(live));
+                        return Self::adopt(connect(&path)?, Some(live), Some(base));
                     }
                     // An engine connection holds the file: beside live handles it is theirs.
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive && code & 0xff == 5 =>
                     {
-                        return Self::adopt(connect(&path)?, Some(live));
+                        return Self::adopt(connect(&path)?, Some(live), None);
                     }
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive || code & 0xff == 5 =>
@@ -303,16 +310,22 @@ impl IntakeSpool {
         }
     }
 
-    fn adopt(connection: Connection, live: Option<File>) -> Result<Self, OpenError> {
+    fn adopt(
+        connection: Connection,
+        live: Option<File>,
+        expected: Option<i64>,
+    ) -> Result<Self, OpenError> {
+        use rusqlite::functions::FunctionFlags;
         connection
             .set_db_config(HOLD, true)
             .map_err(OpenError::engine(HOLD_STEP))?;
         let base = check(&connection)?;
-        Self::admitted(connection, base, live)
-    }
-
-    fn admitted(connection: Connection, base: i64, live: Option<File>) -> Result<Self, OpenError> {
-        use rusqlite::functions::FunctionFlags;
+        if expected.is_some_and(|expected| expected != base) {
+            return Err(OpenError::Failed {
+                step: CHECK,
+                code: 0,
+            });
+        }
         connection
             .create_scalar_function(
                 "spool_check_size",

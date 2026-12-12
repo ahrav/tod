@@ -85,7 +85,8 @@ fn other(dir: &Path, wait: Duration) -> Connection {
 
 /// A handle over a connection the test opened with a busy timeout of 20 ms.
 fn short(dir: &Path) -> IntakeSpool {
-    IntakeSpool::adopt(other(dir, Duration::from_millis(20)), None).expect("adopt the connection")
+    IntakeSpool::adopt(other(dir, Duration::from_millis(20)), None, None)
+        .expect("adopt the connection")
 }
 
 fn spool(case: &mut Scratch) -> (PathBuf, IntakeSpool) {
@@ -843,7 +844,7 @@ fn adopt_raises_a_lowered_synchronous_to_full() {
     lowered
         .execute_batch("PRAGMA synchronous = OFF")
         .expect("lower the level");
-    let handle = IntakeSpool::adopt(lowered, None).expect("adopt");
+    let handle = IntakeSpool::adopt(lowered, None, None).expect("adopt");
     let level: i64 = handle
         .lock()
         .as_ref()
@@ -876,7 +877,7 @@ fn a_refusal_whose_rollback_fails_closes_the_handle() {
             _ => Authorization::Allow,
         }))
         .expect("install the authorizer");
-    let handle = IntakeSpool::adopt(connection, None).expect("adopt");
+    let handle = IntakeSpool::adopt(connection, None, None).expect("adopt");
     let refused = handle.append(&name, &arrival("b")).expect_err("refused");
     assert_eq!(
         refused.kind(),
@@ -1046,7 +1047,7 @@ fn hooked(
             Authorization::Allow
         }))
         .expect("install the authorizer");
-    IntakeSpool::adopt(connection, None).expect("adopt the connection")
+    IntakeSpool::adopt(connection, None, None).expect("adopt the connection")
 }
 
 #[test]
@@ -1931,7 +1932,10 @@ fn header_refusal_precedes_schema_settings_or_writing_statements() {
                 }
             }))
             .unwrap();
-        assert_eq!(IntakeSpool::adopt(connection, None).unwrap_err(), reason);
+        assert_eq!(
+            IntakeSpool::adopt(connection, None, None).unwrap_err(),
+            reason
+        );
         assert!(!denied.load(Ordering::Relaxed));
     }
     case.remove();
@@ -2869,5 +2873,68 @@ fn beside_a_shared_holder_a_failed_check_reads_again_until_the_busy_timeout() {
     mend.join().expect("the mending thread ends");
     assert_eq!(handle.last(&source("idle")), Ok(at(BASE)));
     drop((handle, held));
+    case.remove();
+}
+
+/// A first open and a join whose log is empty check `spool.db`, and `connect` then moves a later spool's file,
+/// log and index over it before the kept connection opens.
+#[test]
+fn open_refuses_a_file_replaced_between_its_check_and_its_kept_connection() {
+    let mut case = case("replaced-file");
+    let name = source("producer");
+    for (label, joining) in [("first", false), ("joined", true)] {
+        let dir = case.spool(label);
+        let created = IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create");
+        if joining {
+            let kept = created.lock();
+            let connection = kept.as_ref().expect("a live connection");
+            connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .expect("empty the live handle's log");
+        }
+        let live = joining.then_some(created);
+        let later = case.spool(&format!("{label}-later"));
+        let replacement =
+            IntakeSpool::create(&later, Timestamp::from_millis(NOW + 1)).expect("create");
+        replacement
+            .lock()
+            .as_ref()
+            .expect("a live connection")
+            .set_db_config(super::HOLD, true)
+            .expect("keep the log at close");
+        replacement
+            .append(&name, &arrival("later"))
+            .expect("append");
+        drop(replacement);
+        let path = dir.join(FILE_NAME);
+        let log = super::sidecar(&path, "-wal");
+        let frames = std::fs::metadata(super::sidecar(&later.join(FILE_NAME), "-wal"))
+            .expect("the later spool's log")
+            .len();
+        let replace = |at: &Path| {
+            for suffix in ["", "-wal", "-shm"] {
+                let from = super::sidecar(&later.join(FILE_NAME), suffix);
+                std::fs::rename(from, super::sidecar(&path, suffix)).expect("move the file");
+            }
+            super::connect(at)
+        };
+        let refused = IntakeSpool::enter(&dir, replace).map(drop);
+        assert_eq!(
+            refused,
+            Err(OpenError::Failed {
+                step: super::CHECK,
+                code: 0
+            }),
+            "a {label} open refuses a base other than the one it checked"
+        );
+        let kept = std::fs::metadata(&log).expect("the log stands").len();
+        assert_eq!(
+            kept, frames,
+            "the {label} refusal folds no frame of the log"
+        );
+        drop(live);
+    }
     case.remove();
 }
