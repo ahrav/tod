@@ -12,6 +12,10 @@
 //! destination's refusal or unknown outcome and returns the stored state; `intake` stores a failed read,
 //! unless the cursor holds newer evidence, and returns `SourceUnreadable`; an error of that storing commit
 //! takes its place.
+//!
+//! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
+
+#![forbid(unsafe_code)]
 
 use std::fmt;
 
@@ -30,6 +34,7 @@ mod gate;
 mod intake;
 mod leases;
 mod ledger;
+mod queue;
 mod router;
 mod tasks;
 mod trace;
@@ -273,6 +278,50 @@ impl Kernel {
         mut visit: impl FnMut(T, u64),
     ) -> Result<(), KernelError> {
         debug_assert_eq!(entry.kind(), T::KIND, "an entry names records of its type");
+        self.visit_rows(entry, |row| {
+            let (record, version) = unpack(row)?;
+            visit(record, version);
+            Ok(())
+        })
+    }
+
+    /// `project` of each record that `visit_holding` visits under `entry`, in the order of the visit.
+    pub(crate) fn holding_as<T: Stored, U>(
+        &self,
+        entry: &IndexEntry,
+        mut project: impl FnMut((T, u64)) -> U,
+    ) -> Result<Vec<U>, KernelError> {
+        let mut rows = Vec::new();
+        self.visit_holding(entry, |record, version| {
+            rows.push(project((record, version)))
+        })?;
+        Ok(rows)
+    }
+
+    /// Each value that `select` keeps from the rows under `entry`, in key order. `select_indexed` pages through
+    /// `visit_rows`, the loop under `visit_holding`, and the first error of `select` ends the read.
+    fn select_indexed<T>(
+        &self,
+        entry: &IndexEntry,
+        mut select: impl FnMut(Versioned) -> Result<Option<T>, KernelError>,
+    ) -> Result<Vec<T>, KernelError> {
+        let mut rows = Vec::new();
+        self.visit_rows(entry, |row| {
+            rows.extend(select(row)?);
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// The kernel's one paging loop over an index entry: hands each row under `entry` to `visit` in key order, as
+    /// the page that holds it is read through `records_with`, until a page comes back shorter than
+    /// `PageLimit::MAX`. The first error of `visit` ends the loop. `visit_rows` returns `Unavailable` if a key
+    /// sorts at or before the preceding key.
+    fn visit_rows(
+        &self,
+        entry: &IndexEntry,
+        mut visit: impl FnMut(Versioned) -> Result<(), KernelError>,
+    ) -> Result<(), KernelError> {
         let mut after = None::<Key>;
         loop {
             let page = self
@@ -285,8 +334,7 @@ impl Kernel {
                 let key = row.record().key();
                 advances(after.as_ref(), &key)?;
                 after = Some(key);
-                let (record, version) = unpack(row)?;
-                visit(record, version);
+                visit(row)?;
             }
             if last {
                 return Ok(());

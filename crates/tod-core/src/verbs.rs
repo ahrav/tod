@@ -2,8 +2,9 @@
 //! Lease expiry and wait deadlines use the record store's clock.
 
 use crate::records::{
-    CancelRule, CorrelationId, DestinationId, EffectKind, EventId, FencingToken, IntakeFailure,
-    Key, Position, Statement, TaskId, Timestamp, Trigger, WaitState,
+    CancelRule, CorrelationId, DestinationId, EffectKind, EventId, FencingToken, GoalVersion,
+    IntakeFailure, Key, Operation, Position, Statement, Task, TaskId, Timestamp, Trigger, Wait,
+    WaitState,
 };
 
 /// The length of a lease, in milliseconds of the record store's clock.
@@ -27,6 +28,63 @@ impl Lease {
             task,
             token,
             expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    pub claimable: Vec<TaskId>,
+    pub due: Vec<DueWait>,
+}
+
+impl Work {
+    #[must_use]
+    pub fn new(claimable: Vec<TaskId>, due: Vec<DueWait>) -> Self {
+        Self { claimable, due }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueWait {
+    pub correlation_id: CorrelationId,
+    pub offer: Settlement,
+}
+
+impl DueWait {
+    #[must_use]
+    pub fn new(correlation_id: CorrelationId, offer: Settlement) -> Self {
+        Self {
+            correlation_id,
+            offer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeContext {
+    pub task: Task,
+    pub goal_versions: Vec<GoalVersion>,
+    pub operations: Vec<Operation>,
+    pub waits: Vec<Wait>,
+    pub pending_events: Vec<EventId>,
+}
+
+impl WakeContext {
+    #[must_use]
+    pub fn new(
+        task: Task,
+        goal_versions: Vec<GoalVersion>,
+        operations: Vec<Operation>,
+        waits: Vec<Wait>,
+        pending_events: Vec<EventId>,
+    ) -> Self {
+        Self {
+            task,
+            goal_versions,
+            operations,
+            waits,
+            pending_events,
         }
     }
 }

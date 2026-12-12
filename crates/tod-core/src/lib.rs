@@ -7,6 +7,10 @@
 pub mod machines;
 pub mod port_error;
 pub mod ports;
+pub mod predicates;
 pub mod records;
 pub mod trace;
 pub mod verbs;
+
+#[cfg(kani)]
+mod proofs;

@@ -45,12 +45,22 @@ pub struct Hooked {
     after_read: Mutex<Vec<Hook>>,
     read_faults: Mutex<Vec<PortErrorKind>>,
     repeating: Mutex<bool>,
+    misorder: Mutex<Option<Misorder>>,
     wait_limits: Mutex<Vec<usize>>,
     record: Mutex<Option<CommitRecord>>,
     ran: Mutex<Ran>,
 }
 
 const REPEATS: usize = 4;
+
+/// How a hooked store breaks the key order of each `pending_events_by_correlation` page it answers.
+#[derive(Clone, Copy, Debug)]
+pub enum Misorder {
+    /// The page comes back in descending key order.
+    Reverse,
+    /// The page's last row is a copy of its first.
+    RepeatHead,
+}
 
 impl Hooked {
     pub fn over(records: InMemoryRecordStore) -> Arc<Self> {
@@ -65,6 +75,7 @@ impl Hooked {
             after_read: Mutex::new(vec![]),
             read_faults: Mutex::new(vec![]),
             repeating: Mutex::new(false),
+            misorder: Mutex::new(None),
             wait_limits: Mutex::new(vec![]),
             record: Mutex::new(None),
             ran: Mutex::new(Ran::default()),
@@ -97,6 +108,11 @@ impl Hooked {
 
     pub fn repeat_pages(&self) {
         *locked(&self.repeating) = true;
+    }
+
+    /// From now on, each `pending_events_by_correlation` page of two or more rows breaks key order by `how`.
+    pub fn misorder_pages(&self, how: Misorder) {
+        *locked(&self.misorder) = Some(how);
     }
 
     pub fn before_get(&self, key: Key, hook: impl FnOnce() + Send + 'static) {
@@ -170,6 +186,20 @@ impl Hooked {
         );
         None
     }
+
+    fn misordered(&self, mut rows: Vec<Versioned>) -> Vec<Versioned> {
+        match *locked(&self.misorder) {
+            Some(Misorder::Reverse) => rows.reverse(),
+            Some(Misorder::RepeatHead) if rows.len() > 1 => {
+                let head = rows[0].clone();
+                if let Some(last) = rows.last_mut() {
+                    *last = head;
+                }
+            }
+            Some(Misorder::RepeatHead) | None => {}
+        }
+        rows
+    }
 }
 
 /// Takes the first hook queued for `key`.
@@ -220,10 +250,10 @@ impl RecordStore for Hooked {
     ) -> Result<Vec<Versioned>, PortError> {
         self.read_hook()?;
         let after = self.cursor(after);
-        self.read_done(
-            self.inner
-                .pending_events_by_correlation(correlation, after, limit),
-        )
+        let page = self
+            .inner
+            .pending_events_by_correlation(correlation, after, limit);
+        self.read_done(page.map(|rows| self.misordered(rows)))
     }
 
     fn open_waits_of_task(

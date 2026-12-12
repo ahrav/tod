@@ -20,4 +20,4 @@ pub use rig::{
     tracker, wait_on,
 };
 pub use seed::{Stream, parse_seed, tod_seed};
-pub use store::{Hooked, NoScan, Ran};
+pub use store::{Hooked, Misorder, NoScan, Ran};
