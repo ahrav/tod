@@ -261,23 +261,12 @@ impl Kernel {
         Ok(true)
     }
 
-    /// Every record that holds `entry`, in key order with its store version, read page by page through
-    /// `records_with` until a page comes back shorter than `PageLimit::MAX`. `entry` holds records of `T::KIND`.
-    /// Each page reflects the store's committed state at the time of its own read. A record that enters `entry`
-    /// at or behind the cursor falls outside later pages, and a record that leaves `entry` after its page was
-    /// read stays in the result. `records_holding` returns `Unavailable` if a key sorts at or before the
-    /// preceding key.
-    pub(crate) fn records_holding<T: Stored>(
-        &self,
-        entry: &IndexEntry,
-    ) -> Result<Vec<(T, u64)>, KernelError> {
-        let mut rows = Vec::new();
-        self.visit_holding(entry, |record: T, version| rows.push((record, version)))?;
-        Ok(rows)
-    }
-
-    /// `visit_holding` reads the records of `records_holding` by the same pages and hands each to `visit` in key
-    /// order with its store version, as the page that holds it is read.
+    /// `visit_holding` hands every record that holds `entry` to `visit` in key order with its store version, as
+    /// the page that holds it is read through `records_with`, until a page comes back shorter than
+    /// `PageLimit::MAX`. `entry` holds records of `T::KIND`. Each page reflects the store's committed state at the
+    /// time of its own read. A record that enters `entry` at or behind the cursor falls outside later pages, and a
+    /// record that leaves `entry` after its page was read is still visited. `visit_holding` returns `Unavailable`
+    /// if a key sorts at or before the preceding key.
     pub(crate) fn visit_holding<T: Stored>(
         &self,
         entry: &IndexEntry,

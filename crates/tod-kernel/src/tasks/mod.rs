@@ -670,12 +670,10 @@ mod tests {
         let kernel = Kernel::new(ports.ports(), WorkerId::mint(at, 4).expect("a worker id"));
         let entry = IndexEntry::OperationTask(task);
         let ids = |kernel: &Kernel| {
-            let rows = kernel.records_holding::<Operation>(&entry);
-            rows.map(|rows| {
-                rows.into_iter()
-                    .map(|(held, _)| held.id)
-                    .collect::<Vec<_>>()
-            })
+            let mut rows = Vec::new();
+            kernel
+                .visit_holding(&entry, |held: Operation, _| rows.push(held.id))
+                .map(|()| rows)
         };
         let mut want: Vec<OperationId> = own.iter().map(|held| held.id).collect();
         assert_eq!(

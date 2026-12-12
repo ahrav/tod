@@ -50,8 +50,14 @@ impl Kernel {
         requested: impl Iterator<Item = &'a OperationId>,
     ) -> Result<bool, KernelError> {
         let confirmed = |operation: &Operation| operation.state == OperationState::Confirmed;
-        let held = self.records_holding::<Operation>(&IndexEntry::OperationTask(task))?;
-        if !held.iter().all(|(operation, _)| confirmed(operation)) {
+        let mut unconfirmed = false;
+        self.visit_holding(
+            &IndexEntry::OperationTask(task),
+            |operation: Operation, _| {
+                unconfirmed |= !confirmed(&operation);
+            },
+        )?;
+        if unconfirmed {
             return Ok(true);
         }
         for &id in requested {
