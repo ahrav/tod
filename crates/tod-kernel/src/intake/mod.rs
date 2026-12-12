@@ -66,13 +66,20 @@ impl Kernel {
             }
         };
         let checked_at = self.now()?;
-        // The read finds deliveries stored before this chunk; the set finds a repeat inside the chunk, whose
-        // first arrival is still uncommitted.
+        // `seen` catches repeated delivery keys within the chunk even when the first arrival is still pending.
+        // `witness` calls `event_by_delivery` once per distinct delivery key in the chunk. The commit checks each
+        // event found at the version its lookup read, so a found event that a peer changed since the lookup makes
+        // the commit a `Conflict`.
         let mut seen = BTreeSet::new();
+        let mut witnesses = Vec::new();
         let mut pending = Vec::new();
         for arrival in batch.arrivals() {
-            if seen.insert(arrival.key()) && !self.delivered(source, arrival.key())? {
-                pending.push(arrival);
+            if !seen.insert(arrival.key()) {
+                continue;
+            }
+            match self.witness(source, arrival.key())? {
+                Some(witness) => witnesses.push(witness),
+                None => pending.push(arrival),
             }
         }
         let duplicates = batch.arrivals().len() - pending.len();
@@ -87,6 +94,9 @@ impl Kernel {
         }
         let now = self.now()?;
         let mut transaction = Transaction::new();
+        for (key, version) in witnesses {
+            transaction = transaction.check(key, Expect::Version(version));
+        }
         let mut stored = Vec::new();
         for (id, payload, arrival) in new {
             let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
@@ -107,11 +117,16 @@ impl Kernel {
         Ok(Plan::Commit(transaction, Ok(taken)))
     }
 
-    /// `true` when the store holds an event of `source` under `key`.
-    fn delivered(&self, source: &SourceId, key: &DeliveryKey) -> Result<bool, KernelError> {
+    /// When several events match `source` and `key`, `witness` returns the least record key and its store version.
+    fn witness(
+        &self,
+        source: &SourceId,
+        key: &DeliveryKey,
+    ) -> Result<Option<(Key, u64)>, KernelError> {
         let delivery = DeliveryId::new(source.clone(), key.clone());
         let stored = self.ports.record_store.event_by_delivery(&delivery);
-        Ok(stored.map_err(unavailable)?.is_some())
+        let row = stored.map_err(unavailable)?;
+        Ok(row.map(|row| (row.record().key(), row.version())))
     }
 
     /// Stores `failure` on the cursor, which keeps its position, so a retry after a conflict reads the source

@@ -3778,6 +3778,54 @@ fn a_duplicate_arrival_stores_no_event_and_puts_no_blob() {
     assert_eq!(held(b"handled later"), Ok(false));
 }
 
+/// A peer moves the first key's event to the second key between delivery lookups. The chunk's first commit ends in
+/// a conflict, and the retry stores a new event for the first key.
+#[test]
+fn a_witness_moved_between_the_lookups_and_the_commit_refuses_the_chunk() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let source = rig.source.clone();
+    let found = rig.take_in(arrival("first"));
+    let moved = DeliveryId::new(source.clone(), DeliveryKey::new("second").unwrap());
+    let peer = rig.worker_store();
+    let target = moved.clone();
+    store.after_read(move || {
+        let row = peer.get(&Key::Event(found)).unwrap().unwrap();
+        let Record::Event(mut event) = row.record().clone() else {
+            panic!("an event row");
+        };
+        event.delivery_id = target;
+        let put = Transaction::new().put(Record::Event(event), Expect::Version(row.version()));
+        assert_eq!(peer.commit(put), Ok(()));
+    });
+    let before = store.commit_attempts().len();
+    for key in ["first", "second"] {
+        rig.ports.intake().push(&source, arrival(key));
+    }
+
+    let outcome = rig.kernel.intake(&source, 2).unwrap();
+    assert_eq!(store.ran().after_read, 1, "the peer's move ran");
+    let attempts = store.commit_attempts()[before..].to_vec();
+    assert!(
+        matches!(attempts[..], [Err(CommitError::Conflict(_)), Ok(())]),
+        "the chunk's first commit is refused: {attempts:?}"
+    );
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (1, 1));
+    let [stored] = outcome.stored[..] else {
+        panic!("one stored event");
+    };
+    assert_ne!(stored, found, "a new event backs the first key");
+    let first = DeliveryId::new(source.clone(), DeliveryKey::new("first").unwrap());
+    assert_eq!(rig.event(stored).delivery_id, first);
+    assert_eq!(rig.event(found).delivery_id, moved);
+    let backing = |delivery: &DeliveryId| {
+        let row = rig.observer().event_by_delivery(delivery).unwrap();
+        row.map(|row| row.record().key())
+    };
+    assert_eq!(backing(&first), Some(Key::Event(stored)));
+    assert_eq!(backing(&moved), Some(Key::Event(found)));
+    assert_eq!(rig.ports.intake().acked(&source), outcome.position);
+}
+
 #[test]
 fn a_failed_second_delivery_lookup_leaves_the_chunk_unstored() {
     let (rig, store) = Rig::over(Hooked::over);
