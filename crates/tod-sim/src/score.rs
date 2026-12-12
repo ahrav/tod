@@ -165,7 +165,7 @@ impl Fixture {
         bound.expect("an event with no correlation id binds to a new task")
     }
 
-    /// The event that `kernel` stores for `arrival` from the fixture's source, unbound.
+    /// The fixture pushes `arrival` to its source and returns the event `kernel` stores for `arrival`.
     pub(crate) fn arrive(&self, kernel: &Kernel, arrival: Arrival) -> EventId {
         self.ports.intake().push(&self.source, arrival);
         let taken = kernel

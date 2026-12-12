@@ -417,8 +417,9 @@ impl ModeRun {
 ///
 /// ```no_run
 /// let run = tod_sim::limbo::run(0);
-/// let ledger = &run.modes()[0].episodes[0].ledger;
-/// assert_eq!(ledger.sends(), ledger.deliveries.len() as u64);
+/// let mut arm = run.modes()[0].episodes[0].ledger.clone();
+/// let _ = &mut arm;
+/// assert_eq!(arm.sends(), arm.deliveries.len() as u64);
 /// ```
 ///
 /// ```compile_fail,E0616

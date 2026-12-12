@@ -9,7 +9,10 @@ mod bench {
 
         use tod_core::records::WaitState;
         use tod_core::verbs::SettleOutcome;
-        use tod_sim::pm_week::{self, ARMS, Kind, LureKind, ON_TIME_MS, Run};
+        use tod_sim::pm_week::{self, ARMS, Kind, LureKind, Run};
+
+        /// A delay of exactly `ON_TIME_BOUND_MS` counts as on time.
+        const ON_TIME_BOUND_MS: u64 = 60_000;
 
         /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset. Every case reads it first, so a set
         /// value that does not parse fails every case.
@@ -25,11 +28,16 @@ mod bench {
             }
         }
 
+        /// The first call fixes the run's seed for the process.
         fn run() -> &'static Run {
             static RUN: OnceLock<Run> = OnceLock::new();
             let seed = tod_seed();
-            let run = RUN.get_or_init(|| pm_week::run(seed));
-            assert_eq!(run.seed(), seed, "one run serves one seed");
+            RUN.get_or_init(|| pm_week::run(seed))
+        }
+
+        fn checked_run() -> &'static Run {
+            let run = run();
+            assert_eq!(run.seed(), tod_seed(), "one run serves one seed");
             run
         }
 
@@ -43,12 +51,21 @@ mod bench {
             "wakes",
         ];
 
+        /// These literals pin the score line's per-type key names.
+        const TYPES: [(&str, Kind); 4] = [
+            ("time", Kind::Time),
+            ("narrative", Kind::Narrative),
+            ("channel", Kind::Channel),
+            ("cross_day", Kind::CrossDay),
+        ];
+
         #[test]
         fn score() {
             let run = run();
             let score = pm_week::score(run);
             score.emit();
             let (seed, week) = (tod_seed(), run.week());
+            assert_eq!(run.seed(), seed, "one run serves one seed");
             let line = score.line();
             let json = line.strip_prefix("tod-score ").expect("the line's prefix");
             let value: serde_json::Value = serde_json::from_str(json).expect("one JSON object");
@@ -62,19 +79,10 @@ mod bench {
             for (key, count) in ["cancels", "reschedules", "lures"].into_iter().zip(held) {
                 assert_eq!(read(bench, key), Some(count as u64), "the week's {key}");
             }
-            for kind in Kind::ALL {
+            for (key, kind) in TYPES {
                 let due = week.live().filter(|(_, c)| c.kind == kind).count() as u64;
-                assert_eq!(
-                    read(&bench["due"], kind.name()),
-                    Some(due),
-                    "the due {}",
-                    kind.name()
-                );
-                assert!(
-                    due > 0,
-                    "a due count above 0 for {} at TOD_SEED={seed}",
-                    kind.name()
-                );
+                assert_eq!(read(&bench["due"], key), Some(due), "the due {key}");
+                assert!(due > 0, "a due count above 0 for {key} at TOD_SEED={seed}");
             }
             for (name, arm) in ARMS.into_iter().zip(run.arms()) {
                 let counts = pm_week::judge(week, arm);
@@ -92,12 +100,40 @@ mod bench {
                 for (count, figure) in COUNTS.into_iter().zip(judged) {
                     assert_eq!(read(&bench[name], count), Some(figure), "{name}'s {count}");
                 }
-                for kind in Kind::ALL {
-                    let by_type = read(&bench[name]["on_time_by_type"], kind.name());
+                for (key, kind) in TYPES {
+                    let by_type = read(&bench[name]["on_time_by_type"], key);
                     let judged = counts.on_time_by_kind[kind as usize];
-                    assert_eq!(by_type, Some(judged), "{name}'s on-time {}", kind.name());
+                    assert_eq!(by_type, Some(judged), "{name}'s on-time {key}");
                 }
             }
+            assert_eq!(
+                ARMS,
+                ["stored_wait", "ledger", "heartbeat"],
+                "the arms' names"
+            );
+            let steps = week.steps.len() as u64;
+            let minute = |t: u64| t % (24 * 60 * 60_000) / 60_000;
+            let beat_steps = week
+                .steps
+                .iter()
+                .filter(|&&t| minute(t) % 30 == 0 && minute(t) >= 450);
+            let beats = pm_week::DAYS * 30 + steps - beat_steps.count() as u64;
+            assert_eq!(
+                read(&bench["ledger"], "wakes"),
+                Some(steps),
+                "the ledger wakes at each step"
+            );
+            assert_eq!(
+                read(&bench["heartbeat"], "wakes"),
+                Some(beats),
+                "the heartbeat wakes at each step and every 30 minutes from 07:30 to 22:00"
+            );
+            let live = week.live().count() as u64;
+            assert_eq!(
+                read(&bench["stored_wait"], "wakes"),
+                Some(live),
+                "the stored wait wakes once for each live commitment"
+            );
             let stored_wait = &bench["stored_wait"];
             assert_eq!(
                 read(stored_wait, "state_queries"),
@@ -111,7 +147,7 @@ mod bench {
 
         #[test]
         fn stored_wait_acts_on_time() {
-            let run = run();
+            let run = checked_run();
             let (week, arm) = (run.week(), &run.arms()[0]);
             for (id, commitment) in week.live() {
                 let acts: Vec<u64> = arm
@@ -128,7 +164,7 @@ mod bench {
                 };
                 let delay = at.checked_sub(commitment.due);
                 assert!(
-                    delay.is_some_and(|delay| delay <= ON_TIME_MS),
+                    delay.is_some_and(|delay| delay <= ON_TIME_BOUND_MS),
                     "commitment {id} due at {} is acted on at {at}, TOD_SEED={}",
                     commitment.due,
                     run.seed()
@@ -143,7 +179,7 @@ mod bench {
 
         #[test]
         fn stored_wait_never_acts_out_of_turn() {
-            let run = run();
+            let run = checked_run();
             let (week, arm) = (run.week(), &run.arms()[0]);
             let seed = run.seed();
             assert_eq!(
@@ -151,6 +187,22 @@ mod bench {
                 0,
                 "no false alarm at TOD_SEED={seed}"
             );
+            for (id, commitment) in week.commitments.iter().enumerate() {
+                let woken = arm.quiet.contains(&format!("a{id}"));
+                if commitment.cancelled.is_some() {
+                    assert!(
+                        !woken && arm.quiet.contains(&format!("x{id}")),
+                        "the cancel of {id} finishes and its announcement never wakes at TOD_SEED={seed}"
+                    );
+                }
+            }
+            for n in 0..week.steps.len() {
+                let key = format!("s{n}");
+                assert!(
+                    arm.quiet.contains(&key),
+                    "step {key} finishes with no action"
+                );
+            }
             for (id, commitment) in week.live().filter(|(_, c)| !c.kind.by_time()) {
                 let key = format!("c{id}");
                 let offered = arm.offers.iter().find(|(held, _)| *held == key);
@@ -224,7 +276,7 @@ mod bench {
 
         #[test]
         fn arms_agree_at_activity_steps() {
-            let run = run();
+            let run = checked_run();
             let week = run.week();
             let narrative = week
                 .live()
@@ -246,27 +298,85 @@ mod bench {
 
 /// Controls outside the grader's filter `bench::pm_bench::`.
 mod controls {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
     use tod_sim::pm_week;
 
     /// Every due instant of the week lies on a tick, so a kernel that finds a due wait by the store's clock acts
-    /// at the due instant itself; the graded case's 60,000 ms bound would also pass a kernel one tick late.
+    /// at the due instant itself.
     #[test]
     fn the_stored_wait_acts_at_each_due_instant_of_seed_7() {
         let run = pm_week::run(7);
-        let week = run.week();
-        for action in &run.arms()[0].actions {
-            let due = week.commitments[action.commitment].due;
-            assert_eq!(
-                action.at, due,
-                "commitment {} acts at its due instant",
-                action.commitment
-            );
-        }
+        let (week, arm) = (run.week(), &run.arms()[0]);
+        let mut acted: Vec<(usize, u64)> =
+            arm.actions.iter().map(|a| (a.commitment, a.at)).collect();
+        acted.sort_unstable();
+        let due: Vec<(usize, u64)> = week.live().map(|(id, c)| (id, c.due)).collect();
+        assert_eq!(
+            acted, due,
+            "one action for each live commitment, at its due instant"
+        );
+        assert_eq!(arm.wakes, due.len() as u64);
+        let cued = week.live().filter(|(_, c)| !c.kind.by_time()).count();
+        let cancels = week
+            .commitments
+            .iter()
+            .filter(|c| c.cancelled.is_some())
+            .count();
+        let arrivals =
+            week.steps.len() + week.commitments.len() + cancels + cued + week.lures.len();
+        let timed: BTreeSet<u64> = week
+            .live()
+            .filter(|(_, c)| c.kind.by_time())
+            .map(|(_, c)| c.due)
+            .collect();
+        assert_eq!(
+            arm.polls,
+            (7 * 901 + arrivals + timed.len()) as u64,
+            "a poll at each minute from 07:00 to 22:00, at each arrival, and again where a timed wait is due"
+        );
     }
 
     #[test]
     fn a_run_is_a_function_of_its_seed() {
-        assert_eq!(pm_week::run(3), pm_week::run(3));
-        assert_ne!(pm_week::run(3).week(), pm_week::run(4).week());
+        let run = pm_week::run(3);
+        assert_eq!(run, pm_week::run(3));
+        assert_ne!(run.week(), pm_week::run(4).week());
+    }
+
+    #[test]
+    fn a_fresh_process_replays_the_score_line() {
+        let seed = 7;
+        let expected = pm_week::score(&pm_week::run(seed)).line();
+        let binary = std::env::current_exe().expect("the path of this test binary");
+        let child = Command::new(binary)
+            .args(["bench::pm_bench::", "--nocapture"])
+            .env("TOD_SEED", seed.to_string())
+            .output()
+            .expect("the test binary starts again");
+        let out = String::from_utf8_lossy(&child.stdout);
+        let err = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && out.contains("test result: ok. 4 passed"),
+            "the four graded cases pass at TOD_SEED={seed}: {out}{err}"
+        );
+        assert!(
+            !out.contains("tod-score"),
+            "standard output holds no score line"
+        );
+        let lines: Vec<&str> = err
+            .lines()
+            .filter(|line| line.contains("tod-score"))
+            .collect();
+        assert_eq!(
+            lines,
+            [expected.as_str()],
+            "one score line at TOD_SEED={seed}"
+        );
+        assert!(
+            err.contains(&format!("\n{expected}\n")),
+            "the score line starts and ends a line of its own"
+        );
     }
 }

@@ -1,7 +1,9 @@
 # The rig's rules beside the harness: OnDrop's place, the harness's draws and its doc tests
 Area: Benchmarks
 
-This entry replaces sentences of two earlier entries and changes no text of either file.
+This entry replaces sentences of `25-the-crate-s-rules.md` and of
+`64-tod-sim-holds-the-rig-and-the-benchmark-harness-and-runs-the.md`, explains how the harness keeps a rule of
+`64-limbo-runs-twelve-fault-modes-over-one-keyed-destination-dec.md`, and changes no text of those files.
 
 **OnDrop's place.** The entry "The crate's rules" (`25-the-crate-s-rules.md`) says that the one `impl Drop` in
 `crates/tod-sim/src` is `OnDrop`, in the `cfg(test)` module of `ports.rs`. `OnDrop` now stands in
@@ -25,9 +27,11 @@ known answers that its unit tests pin. A later harness, such as `pm_week`, takes
   builds one.
 
 **What the doc tests show and when they run.** The entry "`tod-sim` holds the rig and the benchmark harness,
-and runs the harness's doc tests" names the two `compile_fail` blocks of `limbo`. The first takes
-`&mut run.modes` and fails with E0616, so a `Run`'s modes are private; the second takes `&mut arm.sends` and
-fails with E0615, so an `Arm` has no `sends` field that a caller could assign, and its send count is the
-method `Arm::sends`. Each block takes a mutable borrow of the member and does nothing else, so each fails for
-the member's privacy alone. A default `cargo test -p tod-sim` runs them, and so does
-`cargo test --doc --workspace`.
+and runs the harness's doc tests" (`64-tod-sim-holds-the-rig-and-the-benchmark-harness-and-runs-the.md`) names
+the two `compile_fail` blocks of `limbo`. The first takes `&mut run.modes`, which fails because `modes` is a
+private field of `Run` (E0616); the second takes `&mut arm.sends`, which fails because `sends` is a public
+method of `Arm` and no field, so a caller cannot assign an arm's send count (E0615). The passing `no_run` block
+builds the same owned, mutable `Arm` and reads `Arm::sends`, so each `compile_fail` block differs from code that
+compiles by its member access alone. The error numbers are the diagnostics each block expects: on the pinned
+stable toolchain rustdoc checks that each block fails to compile and leaves the number unchecked. A default
+`cargo test -p tod-sim` runs them, and so does `cargo test --doc --workspace`.
