@@ -2469,14 +2469,23 @@ const UNPRIVILEGED: &str = "TOD_SPOOL_UNPRIVILEGED_RUN";
 const REFUSED: &str = "the parent refused a listing";
 /// The rerun prints this line first, which tells a started rerun from a `setpriv` that could not start it.
 const STARTED: &str = "the unprivileged run started";
+/// The probe invokes `setpriv` by the first listed absolute path that resolves to a regular file.
+const SETPRIV: [&str; 4] = [
+    "/usr/bin/setpriv",
+    "/bin/setpriv",
+    "/usr/sbin/setpriv",
+    "/sbin/setpriv",
+];
 
 /// `unprivileged` reruns the one unit test `test` through `setpriv`, which drops `dac_override` and
-/// `dac_read_search`, so the directory mode bits govern listing and search in the rerun. It answers `None`
-/// where `setpriv` cannot start the test binary.
+/// `dac_read_search`, so the directory mode bits govern listing and search in the rerun. It selects the first
+/// path in `SETPRIV` that resolves to a regular file and returns `None` if none qualifies or if the rerun
+/// prints no `STARTED` line.
 fn unprivileged(test: &str) -> Option<std::process::Output> {
     const CAPS: &str = "-dac_override,-dac_read_search";
     let exe = std::env::current_exe().expect("the test binary's path");
-    let output = std::process::Command::new("setpriv")
+    let setpriv = SETPRIV.into_iter().map(Path::new).find(|path| path.is_file())?;
+    let output = std::process::Command::new(setpriv)
         .arg(format!("--inh-caps={CAPS}"))
         .arg(format!("--bounding-set={CAPS}"))
         .arg("--")
