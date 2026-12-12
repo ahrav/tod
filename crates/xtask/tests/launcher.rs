@@ -1,0 +1,493 @@
+//! The judge launcher `verification/judges/formal.sh`, run under `sh` with a stand-in for `cargo` on `PATH`.
+//!
+//! Each test lays out two checkouts in a new directory under Cargo's target directory: `a`, which holds a copy
+//! of the launcher, and `b`, whose `verification` is a directory link into `a`. The stand-in records the
+//! physical directory it starts in and its arguments, prints the line it is given and ends with the status it
+//! is given. The cases hold the launcher's answers that the decision panel's rounds on its text named.
+#![cfg(unix)]
+
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const STAND_IN: &str = "#!/bin/sh\npwd -P > \"$STAND_DIR/cwd\"\nprintf '%s\\n' \"$#\" \"$@\" > \"$STAND_DIR/args\"\n\
+[ -z \"$STAND_LINE\" ] || printf '%s\\n' \"$STAND_LINE\"\nprintf '%s' \"$STAND_ERR\" >&2\n\
+exit \"$STAND_STATUS\"\n";
+
+const PASS: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
+kani 0.68.0 cbmc 6.11.0: pass";
+const FAIL: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
+kani 0.68.0 cbmc 6.11.0: FAIL \"i3: settled wait refuses every move\"";
+const UNRUN: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] \
+kani 0.68.0 cbmc 6.11.0: UNRUN kani absent";
+
+/// The directories of a layout, parents first, each with the plain names the layout makes inside it: the
+/// launcher's copy, the link `b/verification`, the stand-in and the two files the stand-in writes when it runs.
+/// `c` mirrors `a`'s directories, so a case sees whether a caller's `CDPATH` moves the runner's start to `c`.
+const TREE: [(&[&str], &[&str]); 9] = [
+    (&[], &[]),
+    (&["a"], &[]),
+    (&["a", "verification"], &[]),
+    (&["a", "verification", "judges"], &["formal.sh"]),
+    (&["b"], &["verification"]),
+    (&["c"], &[]),
+    (&["c", "verification"], &[]),
+    (&["c", "verification", "judges"], &[]),
+    (&["stand"], &["cargo", "cwd", "args"]),
+];
+
+/// Makes `dir` new: the case fails with a line that names the path where the name already stands.
+fn new_dir(dir: &Path) {
+    if let Err(error) = fs::create_dir(dir) {
+        panic!("a new directory {}: {error}", dir.display());
+    }
+}
+
+/// Removes each listed name in `dir` as a name, a link unfollowed, then `dir` itself, which fails where an
+/// unlisted name stands in it. A listed name that the case never wrote is passed over.
+fn remove_by_name(dir: &Path, names: &[&str]) {
+    for name in names {
+        assert!(!name.contains('/'), "{name} is a plain name");
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => panic!("removing {}: {error}", path.display()),
+        }
+    }
+    if let Err(error) = fs::remove_dir(dir) {
+        panic!("removing {}: {error}", dir.display());
+    }
+}
+
+/// The two checkouts and the stand-in's directory. A case that passes removes each of them by name when it
+/// ends; a case that fails leaves them for inspection.
+struct Layout {
+    dir: PathBuf,
+}
+
+impl Layout {
+    fn new(name: &str) -> Layout {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("launcher-{name}-{}-{nanos}", std::process::id()));
+        new_dir(&dir);
+        let layout = Layout { dir };
+        for (parts, _) in &TREE[1..] {
+            new_dir(&layout.path(parts));
+        }
+        let dir = &layout.dir;
+        let launcher =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/judges/formal.sh");
+        fs::copy(launcher, dir.join("a/verification/judges/formal.sh")).unwrap();
+        symlink(dir.join("a/verification"), dir.join("b/verification")).unwrap();
+        let stand_in = dir.join("stand/cargo");
+        fs::write(&stand_in, STAND_IN).unwrap();
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+        layout
+    }
+
+    /// The directory of the layout that `parts` names, one plain name a level.
+    fn path(&self, parts: &[&str]) -> PathBuf {
+        parts
+            .iter()
+            .fold(self.dir.clone(), |path, part| path.join(part))
+    }
+
+    /// `sh <shell_flags> <script> <args>` in `cwd` with the stand-in ahead on `PATH`.
+    fn command(
+        &self,
+        shell: &[&str],
+        cwd: &Path,
+        script: &str,
+        args: &[&str],
+        line: &str,
+        status: i32,
+    ) -> Command {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("stand").display(),
+            std::env::var("PATH").unwrap()
+        );
+        let _ = fs::remove_file(self.dir.join("stand/cwd"));
+        let _ = fs::remove_file(self.dir.join("stand/args"));
+        let mut command = Command::new("sh");
+        command
+            .args(shell)
+            .arg(script)
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", path)
+            .env("PWD", cwd)
+            .env_remove("CDPATH")
+            .env("STAND_DIR", self.dir.join("stand"))
+            .env("STAND_LINE", line)
+            .env("STAND_STATUS", status.to_string())
+            .env("STAND_ERR", "");
+        command
+    }
+
+    fn run(
+        &self,
+        shell: &[&str],
+        cwd: &Path,
+        script: &str,
+        args: &[&str],
+        line: &str,
+        status: i32,
+    ) -> Output {
+        let mut command = self.command(shell, cwd, script, args, line, status);
+        command.output().expect("sh starts")
+    }
+
+    fn stand_in_cwd(&self) -> Option<PathBuf> {
+        let text = fs::read_to_string(self.dir.join("stand/cwd")).ok()?;
+        Some(PathBuf::from(text.trim_end()))
+    }
+
+    /// The stand-in's argument count and arguments, one a line.
+    fn stand_in_args(&self) -> Option<String> {
+        fs::read_to_string(self.dir.join("stand/args")).ok()
+    }
+}
+
+impl Drop for Layout {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        for (parts, names) in TREE.iter().rev() {
+            remove_by_name(&self.path(parts), names);
+        }
+    }
+}
+
+#[test]
+fn a_call_through_a_directory_link_starts_the_runner_in_the_launchers_own_checkout() {
+    let layout = Layout::new("link");
+    let a = fs::canonicalize(layout.dir.join("a")).unwrap();
+    let absolute = layout.dir.join("b/verification/judges/formal.sh");
+    let run = layout.run(
+        &[],
+        &layout.dir,
+        absolute.to_str().unwrap(),
+        &["i3-wait-settles-once"],
+        PASS,
+        0,
+    );
+    let args = "4\nxtask\nformal\n--row\ni3-wait-settles-once\n";
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(layout.stand_in_cwd(), Some(a.clone()));
+    assert_eq!(layout.stand_in_args().as_deref(), Some(args));
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), format!("{PASS}\n"));
+
+    let judges = layout.dir.join("b/verification/judges");
+    let run = layout.run(
+        &[],
+        &judges,
+        "./formal.sh",
+        &["i3-wait-settles-once"],
+        PASS,
+        0,
+    );
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(layout.stand_in_cwd(), Some(a.clone()));
+    assert_eq!(
+        layout.stand_in_args().as_deref(),
+        Some(args),
+        "a relative call"
+    );
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), format!("{PASS}\n"));
+
+    let mut command = layout.command(
+        &[],
+        &layout.dir.join("a"),
+        "verification/judges/formal.sh",
+        &["i3-wait-settles-once"],
+        PASS,
+        0,
+    );
+    let run = command.env("CDPATH", layout.dir.join("c")).output();
+    let run = run.expect("sh starts");
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(layout.stand_in_cwd(), Some(a), "a caller's CDPATH");
+    assert_eq!(
+        layout.stand_in_args().as_deref(),
+        Some(args),
+        "a caller's CDPATH"
+    );
+    assert_eq!(String::from_utf8(run.stdout).unwrap(), format!("{PASS}\n"));
+}
+
+#[test]
+fn the_launcher_answers_0_1_or_2_for_every_status_of_the_runner() {
+    let layout = Layout::new("status");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let cases = [
+        (0, PASS, 0),
+        (1, FAIL, 1),
+        (1, "", 2),
+        (2, UNRUN, 2),
+        (101, "", 2),
+        (127, "", 2),
+        (143, "", 2),
+    ];
+    for shell in [&[][..], &["-e"][..]] {
+        for (status, line, expected) in cases {
+            let run = layout.run(
+                shell,
+                &layout.dir,
+                script.to_str().unwrap(),
+                &["i3-wait-settles-once"],
+                line,
+                status,
+            );
+            assert_eq!(
+                run.status.code(),
+                Some(expected),
+                "sh {shell:?}, runner status {status}, line {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_launcher_answers_2_for_a_pass_line_at_status_1_and_a_fail_line_at_status_0() {
+    let layout = Layout::new("crossed");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    for (status, line) in [(1, PASS), (0, FAIL), (0, "")] {
+        let run = layout.run(
+            &[],
+            &layout.dir,
+            script.to_str().unwrap(),
+            &["i3-wait-settles-once"],
+            line,
+            status,
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(2),
+            "runner status {status}, line {line:?}"
+        );
+    }
+}
+
+#[test]
+fn the_launcher_refuses_a_bad_call_without_starting_the_runner() {
+    let layout = Layout::new("refused");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    for args in [
+        &["--help"][..],
+        &["-x"][..],
+        &[""][..],
+        &[][..],
+        &["i3-wait-settles-once", "extra"][..],
+    ] {
+        let run = layout.run(&[], &layout.dir, script.to_str().unwrap(), args, PASS, 0);
+        assert_eq!(run.status.code(), Some(2), "arguments {args:?}");
+        assert_eq!(layout.stand_in_cwd(), None, "arguments {args:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_launcher_answers_2_where_its_line_cannot_reach_standard_output() {
+    let layout = Layout::new("full");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let row = ["i3-wait-settles-once"];
+    let mut command = layout.command(
+        &["-e"],
+        &layout.dir,
+        script.to_str().unwrap(),
+        &row,
+        PASS,
+        0,
+    );
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let status = command.stdout(full).status().expect("sh starts");
+    assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn the_launcher_answers_1_or_0_only_for_the_one_line_of_the_requested_rows_lane() {
+    let layout = Layout::new("lane");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    let run = |row: &str, line: &str, status: i32| {
+        layout
+            .run(&[], &layout.dir, script, &[row], line, status)
+            .status
+            .code()
+    };
+    let other_lane = FAIL.replace("kani-i3", "kani-i6");
+    assert_eq!(run("i3-wait-settles-once", &other_lane, 1), Some(2));
+    let i2_fail = FAIL.replace("kani-i3", "kani-i2");
+    assert_eq!(run("i2-operation-state", &i2_fail, 1), Some(1));
+    assert_eq!(run("i2-operation-identity", &i2_fail, 1), Some(1));
+    let check_pass = PASS.replace(": pass", ": FAIL check: pass");
+    assert_eq!(run("i3-wait-settles-once", &check_pass, 0), Some(2));
+    assert_eq!(run("i3-wait-settles-once", &check_pass, 1), Some(1));
+    assert_eq!(
+        run("i3-wait-settles-once", &format!("{PASS}\n"), 0),
+        Some(2)
+    );
+    assert_eq!(run("model-code-link", "formal:  x [y] z: pass", 0), Some(2));
+    assert!(
+        layout.stand_in_cwd().is_some(),
+        "the runner started for model-code-link"
+    );
+    let model = "formal: model x [y] z: pass";
+    for row in ["model-i2", "model-i3", "model-i6"] {
+        assert_eq!(run(row, model, 0), Some(0), "{row}");
+        assert_eq!(run(row, PASS, 0), Some(2), "{row}");
+    }
+    assert_eq!(run("model-code-link", model, 0), Some(2));
+}
+
+#[test]
+fn the_launcher_keeps_the_runners_standard_error_apart_from_its_line() {
+    let layout = Layout::new("replay");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let replay = "Failed Checks: \"i3: settled wait refuses every move\"\nVERIFICATION:- FAILED\n";
+    for shell in [&[][..], &["-e"][..]] {
+        for (line, status, expected) in [(FAIL, 1, 1), (PASS, 0, 0)] {
+            let mut command = layout.command(
+                shell,
+                &layout.dir,
+                script.to_str().unwrap(),
+                &["i3-wait-settles-once"],
+                line,
+                status,
+            );
+            let run = command
+                .env("STAND_ERR", replay)
+                .output()
+                .expect("sh starts");
+            assert_eq!(run.status.code(), Some(expected), "sh {shell:?}, {line:?}");
+            assert_eq!(String::from_utf8(run.stdout).unwrap(), format!("{line}\n"));
+            assert_eq!(String::from_utf8(run.stderr).unwrap(), replay);
+        }
+    }
+}
+
+#[test]
+fn the_launcher_answers_2_for_a_second_line_and_names_kani_i6_for_its_row() {
+    let layout = Layout::new("lines");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    let run = |row: &str, line: &str, status: i32| {
+        layout
+            .run(&[], &layout.dir, script, &[row], line, status)
+            .status
+            .code()
+    };
+    assert_eq!(run("i3-wait-settles-once", FAIL, 1), Some(1));
+    let second = format!("{FAIL}\nformal: kani-i3 kani x [y] z: FAIL other");
+    assert_eq!(run("i3-wait-settles-once", &second, 1), Some(2));
+    let i6_fail = FAIL.replace("kani-i3", "kani-i6");
+    assert_eq!(run("i6-fencing", &i6_fail, 1), Some(1));
+    assert_eq!(
+        run("i6-fencing", &PASS.replace("kani-i3", "kani-i6"), 0),
+        Some(0)
+    );
+    assert_eq!(run("i6-fencing", FAIL, 1), Some(2));
+    let row = ["i3-wait-settles-once"];
+    let blank = format!("{FAIL}\n");
+    let ended = layout.run(&["-e"], &layout.dir, script, &row, &blank, 1);
+    assert_eq!(ended.status.code(), Some(2), "an empty second line, sh -e");
+}
+
+#[test]
+fn the_launcher_answers_0_for_a_pass_alone_and_1_for_a_fail_alone_of_its_rows_lane_in_the_runners_form()
+ {
+    let layout = Layout::new("form");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    let i3 = "i3-wait-settles-once";
+    for shell in [&[][..], &["-e"][..]] {
+        let run = |row: &str, line: &str, status: i32| {
+            let run = layout.run(shell, &layout.dir, script, &[row], line, status);
+            let shown = format!("sh {shell:?}, {row}, runner status {status}, line {line:?}");
+            assert_eq!(layout.stand_in_cwd(), Some(layout.dir.join("a")), "{shown}");
+            (run.status.code(), shown)
+        };
+        for (row, line) in [
+            (i3, PASS.replace("kani-i3", "kani-i6")),
+            (i3, PASS.replace("kani-i3", "kani-i2")),
+            ("i6-fencing", PASS.to_string()),
+            ("i2-operation-state", PASS.to_string()),
+            ("i2-operation-identity", PASS.replace("kani-i3", "kani-i6")),
+        ] {
+            let (code, shown) = run(row, &line, 0);
+            assert_eq!(code, Some(2), "another lane's pass: {shown}");
+        }
+        for line in [
+            "formal: kani-i3 pass",
+            "formal: kani-i3 [y] z: pass",
+            "formal: kani-i3 kani [y]: pass",
+            "formal: kani-i3 kani [y] : pass",
+            "formal: kani-i3  [y] z: pass",
+            "formal: kani-i3 kani [all 16 pairs] : pass",
+            "formal: kani-i3x kani [y] z: pass",
+            "formal:kani-i3 kani [y] z: pass",
+        ] {
+            let (code, shown) = run(i3, line, 0);
+            assert_eq!(code, Some(2), "a line out of form: {shown}");
+        }
+        for status in [2, 3, 101, 127, 143] {
+            let (code, shown) = run(i3, PASS, status);
+            assert_eq!(code, Some(2), "a pass beside another status: {shown}");
+        }
+        let bare = PASS.replace(": pass", ": FAIL");
+        for (line, status, expected) in [
+            (bare.clone(), 1, 1),
+            (format!("{bare} "), 1, 1),
+            (format!("{bare} \"a\"; \"b\""), 1, 1),
+            (PASS.replace(": pass", ": FAILED x"), 1, 2),
+            (PASS.replace(": pass", ": fail x"), 1, 2),
+            (bare.clone(), 0, 2),
+            (bare.clone(), 2, 2),
+            (PASS.replace(": pass", ": passed"), 0, 2),
+            (PASS.replace(": pass", ": pass "), 0, 2),
+        ] {
+            let (code, shown) = run(i3, &line, status);
+            assert_eq!(code, Some(expected), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn the_launcher_prints_the_runners_unrun_line_and_passes_its_refusal_through() {
+    let layout = Layout::new("unrun");
+    let script = layout.dir.join("a/verification/judges/formal.sh");
+    let script = script.to_str().unwrap();
+    for shell in [&[][..], &["-e"][..]] {
+        let row = ["i3-wait-settles-once"];
+        let run = layout.run(shell, &layout.dir, script, &row, UNRUN, 2);
+        assert_eq!(run.status.code(), Some(2), "sh {shell:?}");
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), format!("{UNRUN}\n"));
+        assert!(run.stderr.is_empty(), "sh {shell:?}");
+        for row in ["model-code-link", "i3-wait-settles-once"] {
+            let refusal = format!("formal: no lane judges the row {row}\n");
+            let mut command = layout.command(shell, &layout.dir, script, &[row], "", 2);
+            let run = command
+                .env("STAND_ERR", &refusal)
+                .output()
+                .expect("sh starts");
+            assert_eq!(run.status.code(), Some(2), "sh {shell:?}, {row}");
+            assert!(run.stdout.is_empty(), "sh {shell:?}, {row}");
+            assert_eq!(String::from_utf8(run.stderr).unwrap(), refusal);
+            let args = format!("4\nxtask\nformal\n--row\n{row}\n");
+            assert_eq!(layout.stand_in_args(), Some(args), "sh {shell:?}, {row}");
+        }
+    }
+}
