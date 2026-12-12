@@ -298,6 +298,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tod-intake-spool"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "tod-core",
+]
+
+[[package]]
 name = "tod-kernel"
 version = "0.1.0"
 dependencies = [

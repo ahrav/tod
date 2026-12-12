@@ -147,7 +147,7 @@ impl FencingToken {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 /// A place in a source's sequence of deliveries. The source's adapter gives it meaning and numbers its
-/// deliveries from 1; the kernel only orders and stores it.
+/// deliveries upward from a start of its own choosing above 0; the kernel only orders and stores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position(u64);
 

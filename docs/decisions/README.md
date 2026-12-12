@@ -20,6 +20,7 @@ with one line end. Each line of this file that opens with `- ` is an area:
 - Tasks, ledger and gate
 - Invariant tests
 - Local blob store
+- Intake spool
 - SQLite record store
 - Measures
 - Formal evidence
