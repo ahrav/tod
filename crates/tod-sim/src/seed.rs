@@ -30,16 +30,17 @@ pub fn below(stream: &InMemoryEntropy, bound: u64) -> u64 {
     u64::try_from(draw).expect("a remainder by a 64-bit bound fits in 64 bits")
 }
 
-/// An absent value is seed 0. A present value parses as a decimal `u64`, or gives the standard library's text
-/// of why it does not.
+/// An absent value is seed 0. A present value is ASCII decimal digits alone and parses as a `u64`, or gives
+/// the standard library's text of why it does not; a leading `+` gives the text of an invalid digit.
 ///
 /// # Errors
 ///
 /// The text of `u64`'s parse error where `value` is present and does not parse.
 pub fn parse_seed(value: Option<&str>) -> Result<u64, String> {
     value.map_or(Ok(0), |text| {
-        let unsigned = text.strip_prefix('+').map_or(text, |_| "+");
-        unsigned.parse::<u64>().map_err(|error| error.to_string())
+        // `u64` reads a leading `+` as a sign. A bare `+` gives the standard library's invalid-digit text.
+        let digits = if text.starts_with('+') { "+" } else { text };
+        digits.parse::<u64>().map_err(|error| error.to_string())
     })
 }
 
@@ -47,7 +48,8 @@ pub fn parse_seed(value: Option<&str>) -> Result<u64, String> {
 ///
 /// # Errors
 ///
-/// The standard library's text where the variable holds text that is not Unicode or not a decimal `u64`.
+/// The standard library's text where the variable holds text that is not Unicode, or text that `parse_seed`
+/// refuses.
 pub fn read_seed() -> Result<u64, String> {
     seed_of(env::var("TOD_SEED"))
 }

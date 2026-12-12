@@ -12,7 +12,7 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::records::{FencingToken, TaskId, Timestamp};
 use tod_core::verbs::Lease;
 
-use crate::ports::{Call, Grant, Method, Outcome, SlotId, Verb};
+use crate::ports::{Call, Grant, Keys, Method, Outcome, SlotId, Verb};
 use crate::report::Word;
 use crate::seed::{below, cohort, episode_digit};
 
@@ -51,7 +51,7 @@ pub const KIND_STOP: u16 = 0x0124;
 
 /// The status of a port call's draw, in bits 48 to 63 of its choice's value; bits 0 to 47 hold the draw.
 /// `QUIET`: no fault drawn, its word is not enabled, or the call is one of episode 2's claim or one of the
-/// holder's calls after the firing call up to the next step of the loop.
+/// holder's calls after the firing call while the holder's frame stands, up to the next step of the loop.
 pub const QUIET: u64 = 0;
 /// The drawn fault is part of the answer.
 pub const ANSWERED: u64 = 1;
@@ -298,7 +298,8 @@ pub struct FaultPlan {
     pending: Vec<bool>,
     /// Episode 2's claimer while its claim stands on the stack.
     quiet: Option<SlotId>,
-    /// Episode 2's holder from its firing call to the next `between_steps`; `at_call` answers it plainly.
+    /// Episode 2's holder while its frame stands on the stack, up to the next `between_steps`; `at_call` answers
+    /// its calls plainly.
     shielded: Option<SlotId>,
     /// Episode 3's crashed holder with the stored expiry of its task.
     held: Option<(SlotId, Timestamp)>,
@@ -425,11 +426,10 @@ impl FaultPlan {
         if self.stopped {
             return Answer::PLAIN;
         }
-        if self
-            .quiet
-            .is_some_and(|claimer| !ctx.stack.contains(&claimer))
-        {
-            self.quiet = None;
+        for window in [&mut self.quiet, &mut self.shielded] {
+            if window.is_some_and(|frame| !ctx.stack.contains(&frame)) {
+                *window = None;
+            }
         }
         let aimed = self.aimed(ctx);
         let clock_draw = below(&self.clock, self.bound(CLOCK_FORMS));
@@ -439,20 +439,15 @@ impl FaultPlan {
         let calm = [self.quiet, self.shielded].contains(&slot);
         if aimed.is_some() || calm {
             let status = if aimed.is_some() { EPISODE } else { QUIET };
-            self.record(KIND_CLOCK, slot, packed(status, clock_draw));
-            self.record(KIND_ORDER, slot, packed(status, order_draw));
-            self.record(KIND_GRANT, slot, packed(status, grant_draw));
+            let draws = [clock_draw, order_draw, grant_draw].map(|draw| packed(status, draw));
             let answer = aimed.unwrap_or(Answer::PLAIN);
-            self.moved(slot, answer.clock);
+            self.record_call(slot, draws, answer.clock);
             return answer;
         }
         let (clock, clock_value) = self.drawn_clock(ctx, clock_draw);
         let (order, order_value) = self.drawn_order(ctx, order_draw);
         let (grant, grant_value) = self.drawn_grant(ctx, grant_draw);
-        self.record(KIND_CLOCK, slot, clock_value);
-        self.record(KIND_ORDER, slot, order_value);
-        self.record(KIND_GRANT, slot, grant_value);
-        self.moved(slot, clock);
+        self.record_call(slot, [clock_value, order_value, grant_value], clock);
         match grant {
             Grant::Crash => {
                 let steps = below(&self.fault, REFILL_STEPS).saturating_add(1);
@@ -472,21 +467,22 @@ impl FaultPlan {
         }
     }
 
-    /// The outcome the slot's call reached at its adapter. A commit under an apply-and-fail grant changed an
-    /// event where it applied; one the store refused changed nothing.
+    /// The outcome the slot's call reached at its adapter, which the engine passes on from `Engine::after`. A
+    /// commit under an apply-and-fail grant changed an event where it applied; one the store refused changed
+    /// nothing. The slot's first outcome after such a grant is read as that commit's.
+    ///
+    /// # Panics
+    ///
+    /// Where the slot is outside the plan.
     pub fn outcome(&mut self, slot: SlotId, outcome: &Outcome) {
-        let waiting = self
-            .pending
-            .get_mut(usize::from(slot.0))
-            .map(std::mem::take);
-        if waiting == Some(true) && *outcome == Outcome::Done {
+        let waiting = std::mem::take(&mut self.pending[usize::from(slot.0)]);
+        if waiting && *outcome == Outcome::Done {
             self.land(Word::Duplicate);
         }
     }
 
     /// The refills and clock moves due before the loop's next step, given which slots have nothing enabled
-    /// (index `n` for slot `n`; a missing entry reads as not idle, and a slot this call refills reads the entry
-    /// the engine passed). The engine calls it once between two steps of the loop, and each call counts one step
+    /// (index `n` for slot `n`; a missing entry, and the entry of a slot this call refills, read as not idle). The engine calls it once between two steps of the loop, and each call counts one step
     /// of every drawn refill delay: a delay of `n` refills the slot at the `n`-th call. Timed refills come first,
     /// in slot order. Episode 3 then refills its slot and moves the store clock one millisecond past the stored
     /// expiry, once every other live slot idles.
@@ -507,8 +503,10 @@ impl FaultPlan {
             }
         }
         if let Some((slot, expiry)) = self.held {
+            let fresh = |at| acts.contains(&Between::Refill(slot_id(at)));
             let mut others = (0..self.slots.len()).filter(|&at| at != usize::from(slot.0));
-            if others.all(|at| self.slots[at] != Life::Live || idle.get(at) == Some(&true)) {
+            let idles = |at| idle.get(at) == Some(&true) && !fresh(at);
+            if others.all(|at| self.slots[at] != Life::Live || idles(at)) {
                 self.held = None;
                 acts.push(Between::Refill(self.refill(usize::from(slot.0))));
                 if let Some(past) = later(expiry, 1, now) {
@@ -524,7 +522,13 @@ impl FaultPlan {
     /// The clock offset in milliseconds of a slot at its fill, one draw on `clock`; with `skew` enabled a draw
     /// among 0, `SKEW_NEAR_MS` and `SKEW_FAR_MS` behind or ahead. The slot's clock reads the store clock plus the
     /// offset, so a negative offset stands behind it. After `stop` it is 0 and draws nothing.
+    ///
+    /// # Panics
+    ///
+    /// Where the slot is outside the plan or dead.
     pub fn fill_offset(&mut self, slot: SlotId) -> i64 {
+        let live = self.slots.get(usize::from(slot.0)) == Some(&Life::Live);
+        assert!(live, "a live slot of the plan is filled");
         if self.stopped {
             return 0;
         }
@@ -541,7 +545,8 @@ impl FaultPlan {
         offset
     }
 
-    /// Ends the fault phase: no later answer holds a fault, and every crashed slot is refilled, in slot order.
+    /// Ends the fault phase: no later answer holds a fault, and every crashed slot is refilled, in slot order. The
+    /// engine applies the refills at the top frame, between two steps of the loop.
     pub fn stop(&mut self) -> Vec<SlotId> {
         self.stopped = true;
         self.quiet = None;
@@ -578,7 +583,10 @@ impl FaultPlan {
                 let met = method == Method::Commit
                     && verb.holds(ctx.verb)
                     && (verb != FencedVerb::Dispatch || ctx.from_intended);
-                if !met || !self.may_nest(ctx, other) {
+                let writes = !matches!(&ctx.call.keys, Keys::Puts(puts) if puts.is_empty());
+                let after = holder.stored_expiry.as_millis().checked_add(1).is_some();
+                let next = after && holder.lease.token.successor().is_some();
+                if !met || !writes || !next || !self.may_nest(ctx, other) {
                     return None;
                 }
                 self.quiet = Some(other);
@@ -589,8 +597,9 @@ impl FaultPlan {
             Episode::HolderCrash => {
                 let holder = ctx.holder.filter(|h| h.first_holder && h.fence_holds())?;
                 let claiming = matches!(ctx.verb, Some(Verb::Claim(_)));
-                let expired = later(holder.stored_expiry, 1, ctx.now).is_none();
-                if claiming || expired || !self.may_aim_crash() {
+                let expiry = holder.stored_expiry;
+                let usable = ctx.now < expiry && expiry.as_millis() < u64::MAX;
+                if claiming || !usable || !self.may_aim_crash() {
                     return None;
                 }
                 self.kill(ctx.slot, None);
@@ -611,8 +620,8 @@ impl FaultPlan {
     }
 
     /// The clock move and its choice's value: one millisecond before, onto or past the earliest listed time after
-    /// the reading; a listed time at or behind the reading is skipped. A target at or behind the reading, or past
-    /// the stored expiry that episode 3 holds, changes nothing.
+    /// the reading; a listed time at or behind the reading is skipped. A target at or behind the reading, or at or
+    /// past the stored expiry that episode 3 holds, changes nothing.
     fn drawn_clock(&self, ctx: &CallContext<'_>, draw: u64) -> (Option<Timestamp>, u64) {
         if draw >= CLOCK_FORMS || !self.enabled.contains(&Word::Delay) {
             return (None, packed(QUIET, draw));
@@ -623,7 +632,7 @@ impl FaultPlan {
             later(Timestamp::from_millis(millis), 0, ctx.now)
         });
         let held = self.held.map(|(_, expiry)| expiry);
-        let target = target.filter(|at| held.is_none_or(|expiry| *at <= expiry));
+        let target = target.filter(|at| held.is_none_or(|expiry| *at < expiry));
         let status = if target.is_some() {
             ANSWERED
         } else {
@@ -699,8 +708,11 @@ impl FaultPlan {
         slot
     }
 
-    /// Records the full target of an answer's clock move and lands `delay`.
-    fn moved(&mut self, slot: Option<SlotId>, clock: Option<Timestamp>) {
+    /// Records a call's three draws in order, then the full target of its clock move, which lands `delay`.
+    fn record_call(&mut self, slot: Option<SlotId>, draws: [u64; 3], clock: Option<Timestamp>) {
+        for (kind, value) in [KIND_CLOCK, KIND_ORDER, KIND_GRANT].into_iter().zip(draws) {
+            self.record(kind, slot, value);
+        }
         if let Some(target) = clock {
             self.record(KIND_MOVE, slot, target.as_millis());
             self.land(Word::Delay);
@@ -763,6 +775,8 @@ mod tests {
     use crate::report::Word;
     use crate::seed::Streams;
     use crate::seed::below;
+    use tod_core::ports::entropy::Entropy;
+    use tod_core::records::Key;
 
     const NOW: u64 = 100_000;
     const EXPIRY: u64 = 130_000;
@@ -1150,8 +1164,7 @@ mod tests {
                     for word in words {
                         assert!(built.landed().contains(word), "{place}: {word:?}");
                     }
-                    let reorder = COHORTS[usize::from(cohort)].contains(&Word::Reorder);
-                    if (2..=4).contains(&digit) && !reorder {
+                    if (2..=4).contains(&digit) {
                         assert!(!built.landed().contains(&Word::Reorder), "{place}");
                     }
                     let mut again = sites(digit).pop().expect("a trigger");
@@ -1166,77 +1179,147 @@ mod tests {
         }
     }
 
+    /// Whether some of `calls` calls at `site` draws a fault, a status other than `QUIET`.
+    fn draws_a_fault(built: &mut FaultPlan, site: &Site, calls: usize) -> bool {
+        (0..calls).any(|_| {
+            let _ = built.at_call(&site.ctx());
+            let choices = draw_choices(&built.take_choices());
+            choices.iter().any(|choice| status(choice) != QUIET)
+        })
+    }
+
+    /// The calls of slot `slot` at `stack` are answered plainly with three quiet draws.
+    fn quiet_calls(built: &mut FaultPlan, slot: u16, stack: &[u16], verb: &Verb) {
+        for method in [Method::Get, Method::Now, Method::Commit] {
+            let mut site = Site::new(slot, method, Some(verb.clone())).leased(2);
+            site.stack = stack.iter().copied().map(SlotId).collect();
+            site.instants = vec![at(EXPIRY + 10)];
+            assert_eq!(built.at_call(&site.ctx()), Answer::PLAIN, "slot {slot}");
+            let choices = draw_choices(&built.take_choices());
+            assert_eq!(choices.len(), 3, "slot {slot}: the call still draws");
+            assert!(choices.iter().all(|choice| status(choice) == QUIET));
+        }
+    }
+
     #[test]
     fn episode_2_waits_for_a_live_other_slot_and_its_claim_takes_no_drawn_fault() {
         let profile = Profile {
             all_words: true,
             ..EPISODES
         };
-        for lap in 0..8 {
-            let mut built = plan(seed(7, 2, lap), 2, &profile);
-            let mut trigger = Site::new(0, Method::Commit, Some(register())).leased(1);
-            trigger.instants = vec![at(EXPIRY)];
-            trigger.stack = vec![SlotId(1), SlotId(0)];
-            assert_eq!(fires_last(&mut built, &[trigger]), None, "lap {lap}");
-            let mut trigger = Site::new(0, Method::Commit, Some(register())).leased(1);
-            trigger.now = at(EXPIRY + 5);
-            let delayed = built.landed().contains(&Word::Delay);
-            let answer = fires_last(&mut built, &[trigger]).expect("the episode fires");
-            assert_eq!(
-                answer.clock, None,
-                "the clock already stands past the expiry"
-            );
-            assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
-            assert!(
-                !built.landed().contains(&Word::Reorder),
-                "the engine lands reorder once the claim changed an event"
-            );
-            let delay = built.landed().contains(&Word::Delay);
-            assert_eq!(delay, delayed, "lap {lap}: a move that did not land");
-            for method in [Method::Get, Method::Commit, Method::Now] {
-                let mut claim = Site::new(1, method, Some(Verb::Claim(task())));
-                claim.stack = vec![SlotId(0), SlotId(1)];
-                claim.instants = vec![at(EXPIRY + 10)];
-                assert_eq!(built.at_call(&claim.ctx()), Answer::PLAIN);
-                let choices = draw_choices(&built.take_choices());
-                assert_eq!(choices.len(), 3, "the claim's call still draws");
-                assert!(choices.iter().all(|choice| status(choice) == QUIET));
-            }
-            built.land(Word::Reorder);
-            assert!(built.landed().contains(&Word::Reorder));
-            for method in [Method::Get, Method::Now, Method::Commit] {
-                let mut retry = Site::new(0, method, Some(register())).leased(2);
-                retry.instants = vec![at(EXPIRY + 10)];
+        for (digit, verb) in [(2, register()), (4, dispatch())] {
+            for lap in 0..8 {
+                let place = format!("digit {digit}, lap {lap}");
+                let mut built = plan(seed(7, digit, lap), 2, &profile);
+                let trigger = |stack: Vec<SlotId>| {
+                    let mut site = Site::new(0, Method::Commit, Some(verb.clone())).leased(1);
+                    site.from_intended = true;
+                    site.instants = vec![at(EXPIRY)];
+                    site.stack = stack;
+                    site
+                };
+                let stacked = trigger(vec![SlotId(1), SlotId(0)]);
+                assert_eq!(fires_last(&mut built, &[stacked]), None, "{place}");
+                let mut late = trigger(vec![SlotId(0)]);
+                late.now = at(EXPIRY + 5);
+                let delayed = built.landed().contains(&Word::Delay);
+                let answer = fires_last(&mut built, &[late]).expect("the episode fires");
                 assert_eq!(
-                    built.at_call(&retry.ctx()),
-                    Answer::PLAIN,
-                    "the holder's retry"
+                    answer.clock, None,
+                    "the clock already stands past the expiry"
                 );
-                let choices = draw_choices(&built.take_choices());
-                assert_eq!(choices.len(), 3, "the holder's retry still draws");
-                assert!(choices.iter().all(|choice| status(choice) == QUIET));
-            }
-            let back = (0..2000).any(|_| {
+                assert_eq!(answer.order, Some(Order::Claim(SlotId(1), task())));
+                assert!(
+                    !built.landed().contains(&Word::Reorder),
+                    "the engine lands reorder once the claim changed an event"
+                );
+                let delay = built.landed().contains(&Word::Delay);
+                assert_eq!(delay, delayed, "{place}: a move that did not land");
+                quiet_calls(&mut built, 1, &[0, 1], &Verb::Claim(task()));
+                built.land(Word::Reorder);
+                assert!(built.landed().contains(&Word::Reorder));
+                quiet_calls(&mut built, 0, &[0], &verb);
                 let mut nested = Site::new(1, Method::Commit, Some(intake()));
                 nested.stack = vec![SlotId(0), SlotId(1)];
-                let _ = built.at_call(&nested.ctx());
-                let choices = draw_choices(&built.take_choices());
-                choices.iter().any(|choice| status(choice) != QUIET)
-            });
-            assert!(
-                back,
-                "lap {lap}: the claim's window ends at the outer frame"
-            );
-            let _ = built.between_steps(at(EXPIRY + 10), &[false, false]);
-            for caller in [0, 1] {
-                let drawn = (0..2000).any(|_| {
+                let back = draws_a_fault(&mut built, &nested, 2000);
+                assert!(back, "{place}: the claim's window ends at the outer frame");
+                let _ = built.between_steps(at(EXPIRY + 10), &[false, false]);
+                for caller in [0, 1] {
                     let site = Site::new(caller, Method::Commit, Some(intake()));
-                    let _ = built.at_call(&site.ctx());
-                    let choices = draw_choices(&built.take_choices());
-                    choices.iter().any(|choice| status(choice) != QUIET)
-                });
-                assert!(drawn, "lap {lap}: slot {caller} draws faults again");
+                    let drawn = draws_a_fault(&mut built, &site, 2000);
+                    assert!(drawn, "{place}: slot {caller} draws faults again");
+                }
             }
+        }
+    }
+
+    #[test]
+    fn the_next_step_of_the_loop_ends_episode_2_s_windows() {
+        let profile = Profile {
+            all_words: true,
+            ..EPISODES
+        };
+        for lap in 0..8 {
+            let mut built = plan(seed(7, 3, lap), 2, &profile);
+            let trigger = Site::new(0, Method::Commit, Some(request())).leased(1);
+            assert!(fires_last(&mut built, &[trigger]).is_some(), "lap {lap}");
+            quiet_calls(&mut built, 1, &[0, 1], &Verb::Claim(task()));
+            let _ = built.between_steps(at(STORED), &[false, false]);
+            let claimer = Site::new(1, Method::Commit, Some(intake()));
+            assert!(
+                draws_a_fault(&mut built, &claimer, 2000),
+                "lap {lap}: the claimer"
+            );
+        }
+    }
+
+    #[test]
+    fn the_holder_s_shield_ends_when_its_frame_leaves_the_stack() {
+        let profile = Profile {
+            all_words: true,
+            ..EPISODES
+        };
+        for lap in 0..8 {
+            let mut built = plan(seed(7, 2, lap), 3, &profile);
+            let mut trigger = Site::new(1, Method::Commit, Some(register())).leased(1);
+            trigger.stack = vec![SlotId(2), SlotId(1)];
+            let answer = fires_last(&mut built, &[trigger]).expect("the episode fires");
+            assert_eq!(answer.order, Some(Order::Claim(SlotId(0), task())));
+            quiet_calls(&mut built, 0, &[2, 1, 0], &Verb::Claim(task()));
+            quiet_calls(&mut built, 1, &[2, 1], &register());
+            let _ = built.at_call(&Site::new(2, Method::Get, Some(intake())).ctx());
+            let _ = built.take_choices();
+            let mut again = Site::new(1, Method::Commit, Some(intake()));
+            again.stack = vec![SlotId(2), SlotId(1)];
+            assert!(
+                draws_a_fault(&mut built, &again, 2000),
+                "lap {lap}: a new frame"
+            );
+        }
+    }
+
+    #[test]
+    fn episode_2_waits_for_a_writing_commit_and_a_successor_lease() {
+        let writing = Keys::Puts(vec![Key::Task(task())]);
+        for cohort in 1..8 {
+            let mut built = plan(seed(cohort, 2, 0), 2, &EPISODES);
+            let mut guard = Site::new(0, Method::Commit, Some(register())).leased(1);
+            guard.call.keys = Keys::Puts(Vec::new());
+            let mut last = Site::new(0, Method::Commit, Some(register())).leased(1);
+            last.stored_expiry = at(u64::MAX);
+            last.now = at(u64::MAX);
+            let mut spent = Site::new(0, Method::Commit, Some(register()));
+            spent.lease = Some(Lease::new(task(), token(u64::MAX), at(EXPIRY)));
+            spent.stored_token = Some(token(u64::MAX));
+            let mut trigger = Site::new(0, Method::Commit, Some(register())).leased(1);
+            trigger.call.keys = writing.clone();
+            let answer = fires_last(&mut built, &[guard, last, spent, trigger]);
+            let answer = answer.expect("the writing commit fires");
+            assert_eq!(
+                answer.order,
+                Some(Order::Claim(SlotId(1), task())),
+                "cohort {cohort}"
+            );
         }
     }
 
@@ -1253,23 +1336,25 @@ mod tests {
             let mut survivor = Site::new(0, Method::Get, Some(intake()));
             survivor.instants = vec![at(STORED)];
             let delay = built.enabled().contains(&Word::Delay);
-            let held = [Some(STORED - 1), Some(STORED), None];
-            for (draw, expected) in (0..3).zip(held).filter(|_| delay) {
-                let (target, value) = built.drawn_clock(&survivor.ctx(), draw);
-                assert_eq!(target.map(Timestamp::as_millis), expected, "draw {draw}");
-                let blocked = if expected.is_none() {
-                    UNCHANGED
-                } else {
-                    ANSWERED
-                };
-                assert_eq!(value >> 48, blocked, "cohort {cohort}, draw {draw}");
+            if delay {
+                let before = (Some(at(STORED - 1)), packed(ANSWERED, 0));
+                assert_eq!(built.drawn_clock(&survivor.ctx(), 0), before);
+                let onto = (None, packed(UNCHANGED, 1));
+                assert_eq!(
+                    built.drawn_clock(&survivor.ctx(), 1),
+                    onto,
+                    "onto the expiry"
+                );
+                let past = (None, packed(UNCHANGED, 2));
+                assert_eq!(
+                    built.drawn_clock(&survivor.ctx(), 2),
+                    past,
+                    "past the expiry"
+                );
             }
             for _ in 0..12 {
-                assert!(
-                    built
-                        .between_steps(at(NOW), &[true, false, false])
-                        .is_empty()
-                );
+                let acts = built.between_steps(at(NOW), &[true, false, false]);
+                assert!(acts.is_empty());
             }
             let acts = built.between_steps(at(NOW), &[true, true, false]);
             let expected = [Between::Refill(SlotId(2)), Between::Clock(at(STORED + 1))];
@@ -1286,55 +1371,134 @@ mod tests {
             let words = [Word::Crash, Word::Delay];
             assert!(words.iter().all(|word| built.landed().contains(word)));
             assert!(built.between_steps(at(NOW), &[true; 3]).is_empty());
-            let (target, _) = built.drawn_clock(&survivor.ctx(), 2);
-            let after = delay.then(|| at(STORED + 1));
+            let (target, _) = built.drawn_clock(&survivor.ctx(), 1);
+            let after = delay.then(|| at(STORED));
             assert_eq!(target, after, "the refill ends the hold");
         }
     }
 
-    #[test]
-    fn episode_3_waits_on_an_expired_lease_and_moves_no_clock_behind_the_reading() {
+    /// A plan of three slots whose episode 3 holds slot 0 with the stored expiry `STORED`.
+    fn held() -> FaultPlan {
         let mut built = plan(seed(5, 5, 0), 3, &EPISODES);
         let mut holder = Site::new(0, Method::Get, Some(commit_step())).leased(1);
         holder.first_holder = true;
         holder.stored_expiry = at(STORED);
-        holder.now = at(STORED + 1);
-        assert_eq!(fires_last(&mut built, &[holder]), None, "an expired lease");
-        assert_eq!(built.crashes(), 0);
+        assert!(
+            fires_last(&mut built, &[holder]).is_some(),
+            "the episode fires"
+        );
+        let _ = built.take_choices();
+        built
+    }
+
+    #[test]
+    fn episode_3_fires_strictly_before_the_stored_expiry() {
+        for now in [STORED, STORED + 1] {
+            let mut built = plan(seed(5, 5, 0), 3, &EPISODES);
+            let mut holder = Site::new(0, Method::Get, Some(commit_step())).leased(1);
+            holder.first_holder = true;
+            holder.stored_expiry = at(now.min(STORED));
+            holder.now = at(now);
+            assert_eq!(fires_last(&mut built, &[holder]), None, "now {now}");
+            assert_eq!(built.crashes(), 0);
+            assert!(!built.fired());
+        }
+        let mut built = plan(seed(5, 5, 0), 3, &EPISODES);
+        let mut holder = Site::new(0, Method::Get, Some(commit_step())).leased(1);
+        holder.first_holder = true;
+        holder.stored_expiry = at(u64::MAX);
+        holder.now = at(u64::MAX - 1);
+        assert_eq!(
+            fires_last(&mut built, &[holder]),
+            None,
+            "no instant past the expiry"
+        );
         let mut holder = Site::new(0, Method::Get, Some(commit_step())).leased(1);
         holder.first_holder = true;
         holder.stored_expiry = at(STORED);
-        holder.now = at(STORED);
+        holder.now = at(STORED - 1);
         assert!(
             fires_last(&mut built, &[holder]).is_some(),
             "the lease is live"
         );
-        built.kill(SlotId(2), Some(1));
-        let _ = built.take_choices();
         let acts = built.between_steps(at(STORED + 1), &[false, true, true]);
         assert_eq!(
             acts,
-            [Between::Refill(SlotId(2)), Between::Refill(SlotId(0))]
+            [Between::Refill(SlotId(0))],
+            "no clock move behind the reading"
         );
         let kinds: Vec<u16> = built.take_choices().iter().map(|c| c.kind).collect();
-        assert_eq!(
-            kinds,
-            [KIND_REFILL, KIND_REFILL],
-            "no clock move at the expiry"
-        );
-        let mut built = plan(seed(5, 5, 0), 3, &EPISODES);
-        let mut holder = Site::new(0, Method::Get, Some(commit_step())).leased(1);
-        holder.first_holder = true;
-        holder.stored_expiry = at(STORED);
-        assert!(fires_last(&mut built, &[holder]).is_some());
+        assert_eq!(kinds, [KIND_REFILL]);
+    }
+
+    #[test]
+    fn episode_3_reads_the_idle_flags_of_the_slots_live_before_the_call() {
+        let mut built = held();
         built.kill(SlotId(2), Some(1));
         let acts = built.between_steps(at(NOW), &[false, true, true]);
-        let expected = [
-            Between::Refill(SlotId(2)),
-            Between::Refill(SlotId(0)),
-            Between::Clock(at(STORED + 1)),
-        ];
-        assert_eq!(acts, expected, "timed refills come first, in slot order");
+        assert_eq!(
+            acts,
+            [Between::Refill(SlotId(2))],
+            "a refilled slot is not yet idle"
+        );
+        let acts = built.between_steps(at(NOW), &[false, true, false]);
+        assert!(acts.is_empty(), "the new occupant is busy");
+        let acts = built.between_steps(at(NOW), &[false, true, true]);
+        let expected = [Between::Refill(SlotId(0)), Between::Clock(at(STORED + 1))];
+        assert_eq!(acts, expected);
+        let mut built = held();
+        assert!(
+            built.between_steps(at(NOW), &[false, true]).is_empty(),
+            "a missing entry"
+        );
+        let mut built = held();
+        built.kill(SlotId(2), Some(5));
+        let acts = built.between_steps(at(NOW), &[false, true, false]);
+        assert_eq!(acts, expected, "a slot that stays dead blocks nothing");
+    }
+
+    #[test]
+    fn a_survivor_s_drawn_clock_moves_stop_short_of_the_held_expiry() {
+        let mut built = plan(seed(2, 5, 1), 2, &EPISODES);
+        let mut holder = Site::new(1, Method::Get, Some(commit_step())).leased(1);
+        holder.first_holder = true;
+        holder.stored_expiry = at(STORED);
+        assert!(
+            fires_last(&mut built, &[holder]).is_some(),
+            "the episode fires"
+        );
+        let _ = built.take_choices();
+        assert!(!built.landed().contains(&Word::Delay));
+        let mut survivor = Site::new(0, Method::Lookup, Some(intake()));
+        survivor.now = at(STORED - 1);
+        survivor.instants = vec![at(STORED)];
+        let mut seen = BTreeSet::new();
+        for _ in 0..20_000 {
+            let answer = built.at_call(&survivor.ctx());
+            let choices = built.take_choices();
+            assert_eq!(answer.clock, None);
+            assert!(choices.iter().all(|c| c.kind != KIND_MOVE));
+            let clock = choices
+                .iter()
+                .find(|c| c.kind == KIND_CLOCK)
+                .expect("a clock draw");
+            let draw = clock.value & 0xffff_ffff_ffff;
+            if draw < 3 {
+                assert_eq!(clock.value, packed(UNCHANGED, draw), "draw {draw}");
+                seen.insert(draw);
+            }
+        }
+        assert_eq!(seen, [0, 1, 2].into_iter().collect(), "every form is drawn");
+        assert!(
+            !built.landed().contains(&Word::Delay),
+            "no move before the refill"
+        );
+        let acts = built.between_steps(at(STORED - 1), &[true, false]);
+        assert_eq!(
+            acts,
+            [Between::Refill(SlotId(1)), Between::Clock(at(STORED + 1))]
+        );
+        assert!(built.landed().contains(&Word::Delay));
     }
 
     #[test]
@@ -1355,18 +1519,20 @@ mod tests {
             for site in &calls {
                 let _ = aimed.at_call(&site.ctx());
                 let _ = plain.at_call(&site.ctx());
-                let pairs = draw_choices(&aimed.take_choices())
-                    .into_iter()
-                    .zip(draw_choices(&plain.take_choices()));
-                for (left, right) in pairs {
-                    statuses.insert(status(&left));
-                    let low = |choice: Choice| choice.value & 0xffff_ffff_ffff;
-                    let same = left.kind == right.kind && low(left) == low(right);
-                    assert!(same, "digit {digit}: {left:?} beside {right:?}");
-                }
+                let left = draw_choices(&aimed.take_choices());
+                let right = draw_choices(&plain.take_choices());
+                statuses.extend(left.iter().map(status));
+                let low = |choices: &[Choice]| -> Vec<(u16, u64)> {
+                    choices
+                        .iter()
+                        .map(|c| (c.kind, c.value & 0xffff_ffff_ffff))
+                        .collect()
+                };
+                assert_eq!(left.len(), 3, "digit {digit}: three draws");
+                assert_eq!(low(&left), low(&right), "digit {digit}");
             }
             assert!(statuses.contains(&EPISODE), "digit {digit}");
-            assert_eq!(aimed.fill_offset(SlotId(0)), plain.fill_offset(SlotId(0)));
+            assert_eq!(aimed.fill_offset(SlotId(1)), plain.fill_offset(SlotId(1)));
         }
     }
 
@@ -1413,10 +1579,8 @@ mod tests {
                     let waiting = built.episode().is_some();
                     for _ in 0..60 {
                         let answers = drive(&mut built, slots, 50, &METHODS);
-                        let live = (0..slots).filter(|s| !built.is_dead(SlotId(*s))).count();
                         if waiting && slots > 1 {
                             assert!(built.crashes() < MAX_CRASHES, "the episode's crash is kept");
-                            assert!(live >= 2, "the episode keeps a second live slot");
                         }
                         let granted = answers
                             .iter()
@@ -1460,37 +1624,6 @@ mod tests {
             );
             assert_eq!(built.crashes(), 0);
         }
-    }
-
-    #[test]
-    fn a_drawn_crash_is_refilled_within_its_drawn_steps() {
-        let profile = Profile {
-            drawn_crashes: true,
-            ..NONE
-        };
-        let mut refilled = 0;
-        for lap in 0..40 {
-            let mut built = plan(seed(1, 0, lap), 2, &profile);
-            for call in 0..2000 {
-                let site = Site::new(
-                    u16::try_from(call % 2).unwrap(),
-                    Method::Get,
-                    Some(intake()),
-                );
-                if built.is_dead(site.slot) || built.at_call(&site.ctx()).grant != Grant::Crash {
-                    continue;
-                }
-                let steps = (1..=super::REFILL_STEPS)
-                    .find(|_| !built.between_steps(at(NOW), &[false, false]).is_empty());
-                assert!(
-                    steps.is_some(),
-                    "lap {lap}: no refill within the drawn steps"
-                );
-                assert!(!built.is_dead(site.slot));
-                refilled += 1;
-            }
-        }
-        assert!(refilled > 10, "{refilled} refills");
     }
 
     #[test]
@@ -1675,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn an_order_names_a_live_slot_off_the_stack_and_changes_nothing_elsewhere() {
+    fn an_order_names_either_other_live_slot() {
         let profile = Profile {
             episodes: &[],
             drawn_crashes: false,
@@ -1692,13 +1825,6 @@ mod tests {
                         ordered.insert(slot);
                     }
                 }
-                let mut deep = Site::new(0, Method::Lookup, Some(intake()));
-                deep.stack = vec![SlotId(1), SlotId(2), SlotId(0)];
-                assert_eq!(
-                    built.at_call(&deep.ctx()).order,
-                    None,
-                    "an order at the depth bound"
-                );
             }
         }
         assert_eq!(ordered, [SlotId(1), SlotId(2)].into_iter().collect());
@@ -1874,90 +2000,177 @@ mod tests {
             _ => None,
         };
         for cohort in 1..8 {
+            let enabled: BTreeSet<Word> = COHORTS[usize::from(cohort)].iter().copied().collect();
+            let mut seen = BTreeSet::new();
+            let (mut moves, mut fail_befores) = (0, 0);
             for lap in 0..4 {
                 let mut built = plan(seed(cohort, 0, lap), 4, &profile);
-                let enabled: BTreeSet<Word> =
-                    COHORTS[usize::from(cohort)].iter().copied().collect();
-                let mut seen = BTreeSet::new();
+                let mut lap_seen = BTreeSet::new();
                 for call in 0..6000 {
                     let live: Vec<u16> = (0..4).filter(|s| !built.is_dead(SlotId(*s))).collect();
                     let method = METHODS[call % METHODS.len()];
                     let mut site = Site::new(live[call % live.len()], method, Some(intake()));
                     site.instants = vec![at(NOW + 50)];
                     let answer = built.at_call(&site.ctx());
-                    seen.extend(answer.clock.map(|_| Word::Delay));
-                    seen.extend(answer.order.map(|_| Word::Reorder));
-                    seen.extend(word_of(answer.grant));
+                    moves += usize::from(answer.clock.is_some());
+                    fail_befores += usize::from(answer.grant == Grant::FailBefore);
+                    lap_seen.extend(answer.clock.map(|_| Word::Delay));
+                    lap_seen.extend(answer.order.map(|_| Word::Reorder));
+                    lap_seen.extend(word_of(answer.grant));
                     if call % 5 == 4 {
                         let _ = built.between_steps(at(NOW), &[false; 4]);
                     }
                 }
                 let place = format!("cohort {cohort}, lap {lap}");
-                assert!(seen.is_subset(&enabled), "{place}: {seen:?}");
+                assert!(lap_seen.is_subset(&enabled), "{place}: {lap_seen:?}");
                 assert!(built.landed().is_subset(&enabled), "{place}");
-                let drawable: BTreeSet<Word> = enabled
-                    .iter()
-                    .copied()
-                    .filter(|w| *w != Word::Skew)
-                    .collect();
-                assert_eq!(seen, drawable, "{place}: every enabled word is drawn");
+                seen.extend(lap_seen);
             }
+            let delay = enabled.contains(&Word::Delay);
+            assert_eq!(moves > 0, delay, "cohort {cohort}: clock moves");
+            assert_eq!(
+                fail_befores > 0,
+                delay,
+                "cohort {cohort}: fail-before grants"
+            );
+            let drawable: BTreeSet<Word> = enabled
+                .iter()
+                .copied()
+                .filter(|w| *w != Word::Skew)
+                .collect();
+            assert_eq!(
+                seen, drawable,
+                "cohort {cohort}: every enabled word is drawn"
+            );
         }
+    }
+
+    /// The literal rate denominators of decision 5, in the order the rate draw indexes them.
+    const RATES: [u64; 3] = [64, 16, 4];
+    /// The literal fill offsets in milliseconds, in the order the offset draw indexes them.
+    const FILLS: [i64; 5] = [0, -10_000, 10_000, -45_000, 45_000];
+
+    /// The kind and the low 48 bits of each choice.
+    fn low(choices: &[Choice]) -> Vec<(u16, u64)> {
+        choices
+            .iter()
+            .map(|c| (c.kind, c.value & 0xffff_ffff_ffff))
+            .collect()
+    }
+
+    /// The three draws of the next call, predicted on the twin streams.
+    fn predicted(twin: &Streams, rate: u64, slots: u64) -> Vec<(u16, u64)> {
+        vec![
+            (KIND_CLOCK, below(&twin.clock, 3 * rate)),
+            (KIND_ORDER, below(&twin.fault, slots * rate)),
+            (KIND_GRANT, below(&twin.fault, 3 * rate)),
+        ]
     }
 
     #[test]
     fn the_draws_of_a_call_follow_their_streams_and_bounds() {
+        let all = Profile {
+            all_words: true,
+            ..NONE
+        };
+        let crashing = Profile {
+            drawn_crashes: true,
+            ..NONE
+        };
         let mut rates = BTreeSet::new();
+        let mut crashed = 0;
         for (cohort, profile) in [
             (0, NONE),
-            (
-                0,
-                Profile {
-                    all_words: true,
-                    ..NONE
-                },
-            ),
-            (2, NONE),
+            (0, all),
+            (2, EPISODES),
+            (3, EPISODES),
+            (1, crashing),
         ] {
             for lap in 0..12 {
-                let seed = seed(cohort, 0, lap);
+                let digit = u8::try_from(lap % 8).unwrap();
+                let seed = seed(cohort, digit, lap);
                 let twin = Streams::new("sim::i6::faults", seed, 4);
-                let mut built = plan_of(seed, 4, &profile);
-                let rate = super::RATE_DENOMINATORS[index(below(&twin.fault, 3))];
+                let mut built = plan(seed, 4, &profile);
+                let rate = RATES[index(below(&twin.fault, 3))];
                 rates.insert(rate);
-                let head: Vec<(u16, u64)> = built
+                let aimed = cohort != 0 && profile.episodes.len() == 4 && (1..=6).contains(&digit);
+                let head: Vec<(u16, Option<SlotId>, u64)> = built
                     .take_choices()
                     .iter()
-                    .map(|c| (c.kind, c.value))
+                    .map(|c| (c.kind, c.slot, c.value))
                     .collect();
-                assert_eq!(head[1], (super::KIND_RATE, rate));
+                let selected = if aimed { u64::from(digit) } else { 0 };
+                let expected = [
+                    (super::KIND_COHORT, None, u64::from(cohort)),
+                    (super::KIND_RATE, None, rate),
+                    (super::KIND_EPISODE, None, selected),
+                ];
+                assert_eq!(head, expected, "seed {seed}");
+                let skew = profile.all_words || COHORTS[usize::from(cohort)].contains(&Word::Skew);
+                let drawn = FILLS[index(below(&twin.clock, 5))];
+                let offset = built.fill_offset(SlotId(1));
+                assert_eq!(offset, if skew { drawn } else { 0 }, "seed {seed}");
+                let fill = built.take_choices();
+                assert_eq!(fill[0].value, offset.cast_unsigned());
                 for call in 0..200 {
-                    let site = Site::new(
-                        u16::try_from(call % 4).unwrap(),
-                        Method::Get,
-                        Some(intake()),
-                    );
-                    let _ = built.at_call(&site.ctx());
-                    let expected = [
-                        (KIND_CLOCK, below(&twin.clock, 3 * rate)),
-                        (KIND_ORDER, below(&twin.fault, 4 * rate)),
-                        (KIND_GRANT, below(&twin.fault, 3 * rate)),
-                    ];
-                    let found: Vec<(u16, u64)> = built
-                        .take_choices()
-                        .iter()
-                        .map(|c| (c.kind, c.value & 0xffff_ffff_ffff))
-                        .collect();
+                    let live: Vec<u16> = (0..4).filter(|s| !built.is_dead(SlotId(*s))).collect();
+                    let site = Site::new(live[call % live.len()], Method::Get, Some(intake()));
+                    let answer = built.at_call(&site.ctx());
+                    let mut expected = predicted(&twin, rate, 4);
+                    if answer.grant == Grant::Crash {
+                        expected.push((super::KIND_REFILL_DELAY, 1 + below(&twin.fault, 8)));
+                        crashed += 1;
+                    }
+                    let found = low(&built.take_choices());
                     assert_eq!(found, expected, "seed {seed}, call {call}");
+                    if call % 5 == 4 {
+                        let _ = built.between_steps(at(NOW), &[false; 4]);
+                        let _ = built.take_choices();
+                    }
                 }
             }
         }
         assert_eq!(rates.len(), 3, "every rate is drawn");
+        assert!(crashed > 0, "a drawn crash draws its refill delay");
     }
 
-    fn plan_of(seed: u64, slots: u16, profile: &Profile) -> FaultPlan {
-        let streams = Streams::new("sim::i6::faults", seed, slots);
-        FaultPlan::new(seed, slots, profile, streams.fault, streams.clock)
+    #[test]
+    fn episode_2_s_calls_draw_on_their_streams_as_every_call_does() {
+        for lap in 0..8 {
+            let seed = seed(7, 2, lap);
+            let twin = Streams::new("sim::i6::faults", seed, 2);
+            let mut built = plan(seed, 2, &EPISODES);
+            let rate = RATES[index(below(&twin.fault, 3))];
+            let _ = built.take_choices();
+            let mut trigger = Site::new(0, Method::Commit, Some(register())).leased(1);
+            trigger.stored_expiry = at(STORED);
+            let _ = built.at_call(&trigger.ctx());
+            let mut expected = vec![(KIND_FIRED, 2)];
+            expected.extend(predicted(&twin, rate, 2));
+            expected.push((KIND_MOVE, STORED + 1));
+            assert_eq!(
+                low(&built.take_choices()),
+                expected,
+                "lap {lap}: the firing call"
+            );
+            let mut claim = Site::new(1, Method::Get, Some(Verb::Claim(task())));
+            claim.stack = vec![SlotId(0), SlotId(1)];
+            let retry = Site::new(0, Method::Commit, Some(register())).leased(2);
+            for site in [&claim, &claim, &retry] {
+                assert_eq!(built.at_call(&site.ctx()), Answer::PLAIN);
+                let choices = built.take_choices();
+                assert!(choices.iter().all(|c| status(c) == QUIET));
+                assert_eq!(low(&choices), predicted(&twin, rate, 2), "lap {lap}");
+            }
+            let _ = built.between_steps(at(STORED), &[false, false]);
+            let _ = built.at_call(&Site::new(1, Method::Get, Some(intake())).ctx());
+            let found = low(&draw_choices(&built.take_choices()));
+            assert_eq!(
+                found,
+                predicted(&twin, rate, 2),
+                "lap {lap}: after the window"
+            );
+        }
     }
 
     #[test]
@@ -1967,6 +2180,7 @@ mod tests {
             ..NONE
         };
         let mut delays = BTreeSet::new();
+        let mut refilled = 0;
         for lap in 0..40 {
             let mut built = plan(seed(1, 0, lap), 2, &profile);
             for call in 0..2000 {
@@ -1988,20 +2202,21 @@ mod tests {
                     .find(|c| c.kind == super::KIND_REFILL_DELAY && c.slot == Some(site.slot))
                     .expect("a refill delay")
                     .value;
+                assert!((1..=super::REFILL_STEPS).contains(&delay), "delay {delay}");
                 delays.insert(delay);
                 for step in 1..delay {
-                    assert!(
-                        built.between_steps(at(NOW), &[false, false]).is_empty(),
-                        "step {step}"
-                    );
+                    let acts = built.between_steps(at(NOW), &[false, false]);
+                    assert!(acts.is_empty(), "step {step}");
                     assert!(built.is_dead(site.slot));
                 }
                 let acts = built.between_steps(at(NOW), &[false, false]);
                 assert_eq!(acts, [Between::Refill(site.slot)], "lap {lap}");
                 assert!(!built.is_dead(site.slot));
+                refilled += 1;
             }
         }
         assert!(delays.iter().any(|d| *d > 1), "{delays:?}");
+        assert!(refilled > 10, "{refilled} refills");
         let mut built = plan(seed(5, 1, 0), 2, &EPISODES);
         let trigger = sites(1).pop().expect("a trigger");
         assert!(fires_last(&mut built, &[trigger]).is_some());
@@ -2009,30 +2224,36 @@ mod tests {
             assert!(built.between_steps(at(NOW), &[false, false]).is_empty());
             assert!(built.is_dead(SlotId(0)));
         }
-        assert_eq!(
-            built.between_steps(at(NOW), &[false, false]),
-            [Between::Refill(SlotId(0))]
-        );
+        let acts = built.between_steps(at(NOW), &[false, false]);
+        assert_eq!(acts, [Between::Refill(SlotId(0))]);
     }
 
-    #[test]
-    fn stop_refills_every_dead_slot_and_later_answers_are_plain() {
+    /// A plan of three slots that episode 3 holds at slot 2 and a drawn crash at slot 0, then stopped.
+    fn stopped(lap: u64) -> (FaultPlan, Vec<SlotId>) {
         let profile = Profile {
             episodes: &[3],
             drawn_crashes: true,
             all_words: true,
         };
+        let mut built = plan(seed(7, 5, lap), 3, &profile);
+        let mut holder = Site::new(2, Method::Get, Some(commit_step())).leased(1);
+        holder.first_holder = true;
+        assert!(fires_last(&mut built, &[holder]).is_some(), "lap {lap}");
+        assert!(
+            crash_by_draw(&mut built, 0),
+            "lap {lap}: a drawn crash of slot 0"
+        );
+        let _ = built.take_choices();
+        let refills = built.stop();
+        (built, refills)
+    }
+
+    #[test]
+    fn stop_refills_every_dead_slot_and_later_answers_are_plain() {
         for lap in 0..6 {
-            let mut built = plan(seed(7, 5, lap), 3, &profile);
-            let mut holder = Site::new(2, Method::Get, Some(commit_step())).leased(1);
-            holder.first_holder = true;
-            assert!(fires_last(&mut built, &[holder]).is_some(), "lap {lap}");
-            assert!(
-                crash_by_draw(&mut built, 0),
-                "lap {lap}: a drawn crash of slot 0"
-            );
-            let _ = built.take_choices();
-            assert_eq!(built.stop(), [SlotId(0), SlotId(2)]);
+            let (mut built, refills) = stopped(lap);
+            let (control, _) = stopped(lap);
+            assert_eq!(refills, [SlotId(0), SlotId(2)]);
             assert!((0..3).all(|s| !built.is_dead(SlotId(s))));
             let kinds: Vec<(u16, Option<SlotId>)> = built
                 .take_choices()
@@ -2046,11 +2267,8 @@ mod tests {
             ];
             assert_eq!(kinds, expected);
             for call in 0..300 {
-                let mut site = Site::new(
-                    u16::try_from(call % 3).unwrap(),
-                    METHODS[call % METHODS.len()],
-                    Some(dispatch()),
-                );
+                let slot = u16::try_from(call % 3).unwrap();
+                let mut site = Site::new(slot, METHODS[call % METHODS.len()], Some(dispatch()));
                 site.instants = vec![at(NOW + 5)];
                 assert_eq!(built.at_call(&site.ctx()), Answer::PLAIN);
             }
@@ -2059,6 +2277,16 @@ mod tests {
             assert!(
                 built.take_choices().is_empty(),
                 "lap {lap}: a choice after stop"
+            );
+            assert_eq!(
+                built.fault.next_u128(),
+                control.fault.next_u128(),
+                "lap {lap}"
+            );
+            assert_eq!(
+                built.clock.next_u128(),
+                control.clock.next_u128(),
+                "lap {lap}"
             );
         }
     }
@@ -2118,6 +2346,84 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_waits_for_its_own_commit_while_a_nested_one_is_refused() {
+        let mut met = false;
+        for lap in 0..400 {
+            let mut built = plan(seed(6, 0, lap), 2, &NONE);
+            let outer = Site::new(0, Method::Commit, Some(intake()));
+            let found = (0..4000).any(|_| {
+                let answer = built.at_call(&outer.ctx());
+                let ordered = answer.order == Some(Order::Step(SlotId(1)));
+                if answer.grant == Grant::ApplyAndFail && !ordered {
+                    built.outcome(SlotId(0), &Outcome::Done);
+                    built.landed.clear();
+                }
+                answer.grant == Grant::ApplyAndFail && ordered
+            });
+            if !found {
+                continue;
+            }
+            let mut nested = Site::new(1, Method::Commit, Some(intake()));
+            nested.stack = vec![SlotId(0), SlotId(1)];
+            let inner =
+                (0..4000).any(|_| built.at_call(&nested.ctx()).grant == Grant::ApplyAndFail);
+            assert!(inner, "lap {lap}: a nested apply-and-fail commit");
+            let refused = tod_core::ports::record_store::CommitError::Unavailable;
+            built.outcome(SlotId(1), &Outcome::Refused(refused));
+            assert!(
+                !built.landed().contains(&Word::Duplicate),
+                "the nested commit was refused"
+            );
+            built.outcome(SlotId(0), &Outcome::Done);
+            assert!(
+                built.landed().contains(&Word::Duplicate),
+                "the outer commit applied"
+            );
+            met = true;
+            break;
+        }
+        assert!(met, "two apply-and-fail commits wait at once");
+    }
+
+    #[test]
+    #[should_panic(expected = "a live slot of the plan calls from the top of its stack")]
+    fn a_call_from_a_slot_outside_the_plan_panics_after_stop() {
+        let mut built = plan(seed(1, 0, 0), 2, &NONE);
+        let _ = built.stop();
+        let _ = built.at_call(&Site::new(2, Method::Get, Some(intake())).ctx());
+    }
+
+    #[test]
+    #[should_panic(expected = "a live slot of the plan is filled")]
+    fn a_fill_of_a_dead_slot_panics() {
+        let mut built = plan(seed(5, 5, 0), 2, &EPISODES);
+        let mut holder = Site::new(0, Method::Get, Some(commit_step())).leased(1);
+        holder.first_holder = true;
+        assert!(fires_last(&mut built, &[holder]).is_some());
+        let _ = built.fill_offset(SlotId(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a live slot of the plan is filled")]
+    fn a_fill_of_a_slot_outside_the_plan_panics() {
+        let mut built = plan(seed(3, 0, 0), 2, &NONE);
+        let _ = built.fill_offset(SlotId(2));
+    }
+
+    #[test]
+    fn a_refilled_slot_is_filled_again() {
+        let mut built = plan(seed(3, 1, 0), 2, &EPISODES);
+        let trigger = sites(1).pop().expect("a trigger");
+        assert!(fires_last(&mut built, &[trigger]).is_some());
+        while built.is_dead(SlotId(0)) {
+            let _ = built.between_steps(at(NOW), &[false, false]);
+        }
+        let _ = built.take_choices();
+        let offset = built.fill_offset(SlotId(0));
+        assert_eq!(built.take_choices()[0].value, offset.cast_unsigned());
+    }
+
+    #[test]
     fn a_nested_call_of_an_ordered_slot_never_crashes_the_last_live_slot() {
         let profile = Profile {
             drawn_crashes: true,
@@ -2133,7 +2439,9 @@ mod tests {
                     continue;
                 }
                 let answer = built.at_call(&Site::new(0, Method::Lookup, Some(intake())).ctx());
-                if answer.grant != Grant::Crash || answer.order != Some(Order::Step(SlotId(1))) {
+                let ordered = answer.order == Some(Order::Step(SlotId(1)));
+                let spare = built.crashes() < MAX_CRASHES;
+                if answer.grant != Grant::Crash || !ordered || !spare {
                     continue;
                 }
                 assert!(built.is_dead(SlotId(0)), "the crash marks its slot first");

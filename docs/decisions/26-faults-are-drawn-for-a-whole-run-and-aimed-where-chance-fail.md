@@ -16,9 +16,11 @@ selected trigger that a run does not reach is counted and fails nothing.
 
 1. A crash before `deliver` inside `dispatch`, on a task the workload plan does not cancel. Words: `crash`.
 2. At the commit of a fenced verb, the store clock passes the holder's expiry and the other slot claims the task
-   before the commit proceeds; the holder's retry runs with no drawn fault up to the next step of the loop.
-   `commit_step` is left out, since its one commit holds the task and the version guard refuses it whatever the
-   fence does. Words: `reorder` and `delay`.
+   before the commit proceeds; the holder's retry runs with no drawn fault while its frame stands, up to the next
+   step of the loop. `commit_step` is left out, as decision 5 rules, since its one commit holds the task and the
+   version guard refuses it whatever the fence does. On the reference kernel the task-version guard also refuses
+   the stale write of the three aimed verbs; `26-how-each-episode-meets-its-trigger.md` says what the episode
+   shows. Words: `reorder` and `delay`.
 3. A crash of a task's first holder after its claim applied, then a refill and the store clock past the stored
    expiry. Words: `crash` and `delay`.
 4. A lost answer on the first `deliver` of a task the workload plan cancels. Words: `duplicate`.
