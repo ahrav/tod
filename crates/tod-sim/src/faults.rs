@@ -1304,6 +1304,8 @@ mod tests {
                         _ => {}
                     }
                     assert_eq!(records, written, "{place}: the firing call's records");
+                    let aimed = Episode::of_digit(digit);
+                    assert_eq!(built.episode(), aimed, "{place}: after the firing");
                     assert!(built.fired(), "{place}");
                     let word = match digit {
                         1 | 5 => Word::Crash,
