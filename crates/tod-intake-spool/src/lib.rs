@@ -38,7 +38,11 @@ pub const MAX_SUBJECTS: usize = 65_280;
 /// The detail of the `Refused` that `append` answers for a source whose position range is full. It is a state
 /// of the spool, not of the arrival: the producer keeps the arrival and appends it to the replacement spool.
 pub const EXHAUSTED: &str = "the source has exhausted its position range";
-/// `room` returns `Refused` with detail `LOG_FULL` when the write exceeds the log's remaining capacity.
+/// The detail of the `Unavailable` that `append` and an advancing `ack` answer where the log, with the file's
+/// page count and the write's reserve, would pass the count of frames that `open` admits. The call writes
+/// nothing and the handle goes on; the producer keeps the arrival and appends it again under the same key. The
+/// answer lasts until the last handle's close folds the log into the file and removes it; where the page count
+/// alone leaves an append no room, it lasts for appends, and the producer appends to the replacement spool.
 pub const LOG_FULL: &str = "the spool's log has no room for another write";
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -71,9 +75,9 @@ const GROWTH: u64 = 8_192;
 const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
-/// A handle on one spool file. After an engine error other than a busy lock, after damage and after an error of commentlint: allow(JUDGE)
-/// a commit, every call answers `Unavailable`, and the caller opens a new handle; after a busy lock the same commentlint: allow(JUDGE)
-/// handle goes on. Calls on one handle run one at a time: the busy timeout bounds each call's wait for the commentlint: allow(JUDGE)
+/// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read commentlint: allow(JUDGE)
+/// of the log's metadata or header and after an error of a commit, every call answers `Unavailable`, and the commentlint: allow(JUDGE)
+/// caller opens a new handle; after a busy lock or [`LOG_FULL`] the same handle goes on. Calls on one handle run one at a time: the busy timeout bounds each call's wait for the commentlint: allow(JUDGE)
 /// engine's lock and leaves out its wait for the handle, so each producer thread takes a handle of its own. commentlint: allow(JUDGE)
 pub struct IntakeSpool {
     connection: Mutex<Option<LiveConnection>>,
@@ -113,6 +117,7 @@ impl std::fmt::Debug for IntakeSpool {
 
 enum Fault {
     Refused(&'static str),
+    Full,
     Engine(&'static str, rusqlite::Error),
     Commit(rusqlite::Error),
     Open(OpenError),
@@ -124,10 +129,12 @@ impl Fault {
         move |error| Self::Engine(step, error)
     }
 
-    /// `Fault::Refused` and busy `Fault::Engine` errors preserve the connection; every other fault closes it.
+    /// `Fault::Refused`, `Fault::Full` and busy `Fault::Engine` errors preserve the connection; every other
+    /// fault closes it.
     fn settle(self, connection: &mut Option<LiveConnection>) -> PortError {
         let answer = match self {
             Self::Refused(detail) => return PortError::new(PortErrorKind::Refused, detail),
+            Self::Full => return PortError::new(PortErrorKind::Unavailable, LOG_FULL),
             Self::Engine(step, error) if busy(&error) => {
                 return port(PortErrorKind::Unavailable, step, code(&error));
             }
@@ -459,11 +466,12 @@ impl IntakeSpool {
     /// `append` returns `Refused` if the payload exceeds 1,048,576 bytes, the arrival names more than 65,280
     /// subjects, or the source has reached its last position, the lesser of B + 2^20 and 2^63 - 1; that last
     /// refusal carries the detail [`EXHAUSTED`], and the producer keeps the arrival for the replacement spool.
-    /// `room` returns `Refused` with detail [`LOG_FULL`] when the write exceeds the log's remaining capacity.
     /// The bound leaves every later millisecond's delivery positions free; a stored row above it is damage.
     /// Refusal leaves storage unchanged.
-    /// `Unavailable` for a write lock that stays held past the busy timeout, which leaves the handle usable,
-    /// for another engine error before the commit, and on a failed handle. `OutcomeUnknown` for an error of the
+    /// `Unavailable` with the detail [`LOG_FULL`] where the log has no room for the write, and for a write lock
+    /// that stays held past the busy timeout; both leave the handle usable and the spool unchanged.
+    /// `Unavailable` also for another engine error before the commit, for a failed read of the log's metadata
+    /// or header, and on a failed handle. `OutcomeUnknown` for an error of the
     /// commit itself, after which the handle has failed.
     pub fn append(&self, source: &SourceId, arrival: &Arrival) -> Result<Position, PortError> {
         const RAISE: &str = "raise the source's last position";
@@ -578,7 +586,7 @@ impl IntakeSpool {
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
             return Ok(());
         }
-        Err(Fault::Refused(LOG_FULL))
+        Err(Fault::Full)
     }
 
     /// The source's `(last, acked)`, `(B, B)` for a source with no row. A stored row keeps
@@ -678,8 +686,8 @@ impl Intake for IntakeSpool {
     /// `ack` reads the acknowledged position without a transaction and returns at once where `through` stands
     /// at or below it, so a repeat takes no write lock. Otherwise one write transaction reads the positions
     /// again, refuses a `through` past the last position, and sets the acknowledged position and deletes the
-    /// deliveries at or below it. `room` returns `Refused` with detail [`LOG_FULL`] when the write exceeds the
-    /// log's remaining capacity.
+    /// deliveries at or below it. Where the log has no room for the write, it answers `Unavailable` with the
+    /// detail [`LOG_FULL`], writes nothing and keeps the handle.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";

@@ -3479,7 +3479,7 @@ fn log_room(dir: &Path, log: &Path) {
         super::MAX_FRAMES - u64::try_from(pages).expect("a count") - growth
     };
     let name = source("producer");
-    let full = tod_core::port_error::PortError::new(PortErrorKind::Refused, super::LOG_FULL);
+    let full = tod_core::port_error::PortError::new(PortErrorKind::Unavailable, super::LOG_FULL);
     for (frames, what) in [
         (super::MAX_FRAMES, "at the bound"),
         (
@@ -3537,6 +3537,29 @@ fn log_room(dir: &Path, log: &Path) {
         [arrival("b")],
         "the taken writes are read"
     );
+    set_len(log, length(super::MAX_FRAMES));
+    assert_eq!(
+        handle.append(&name, &arrival("c")),
+        Err(full.clone()),
+        "append at the bound once more"
+    );
+    drop(handle);
+    assert!(super::absent(log), "the last close removes the log");
+    let handle = IntakeSpool::open(dir).expect("open after the last close");
+    assert_eq!(
+        handle.append(&name, &arrival("c")),
+        Ok(at(BASE + 3)),
+        "the same append takes the next position"
+    );
+    handle
+        .ack(&name, at(BASE + 2))
+        .expect("the ack goes through");
+    let batch = handle.read(&name, Position::START, 4).expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("c")],
+        "the appended delivery is read"
+    );
     drop(handle);
 }
 
@@ -3574,7 +3597,7 @@ fn an_append_at_the_bound_leaves_room_to_acknowledge_it() {
     assert_eq!(
         handle.append(&name, &arrival("b")),
         Err(tod_core::port_error::PortError::new(
-            PortErrorKind::Refused,
+            PortErrorKind::Unavailable,
             super::LOG_FULL
         )),
         "the next append crosses the bound"
