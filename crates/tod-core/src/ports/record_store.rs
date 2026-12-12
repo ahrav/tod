@@ -6058,6 +6058,40 @@ mod tests {
         }
     }
 
+    /// `time_of` reads the time of the entry of the index it is asked of, against the hand-written entries of
+    /// the fixture: a claimable task holds its `ClaimableFrom` time and no deadline, an open wait its deadline
+    /// and no `ClaimableFrom` time, and every other record neither.
+    #[test]
+    fn time_of_reads_the_entry_of_its_own_index() {
+        let mut mint = Mint::new(Timestamp::from_millis(1), 1);
+        let (mut tasks, mut waits) = (0, 0);
+        for (record, entries) in index_fixture(&mut mint) {
+            let claimable = entries.iter().find_map(|entry| match entry {
+                IndexEntry::ClaimableFrom(at) => Some(*at),
+                _ => None,
+            });
+            let deadline = entries.iter().find_map(|entry| match entry {
+                IndexEntry::OpenWaitDeadline(at) => Some(*at),
+                _ => None,
+            });
+            let rule = format!("the due times of a {:?} with {entries:?}", record.kind());
+            assert_eq!(
+                DueIndex::ClaimableFrom.time_of(&record),
+                claimable,
+                "{rule}"
+            );
+            assert_eq!(
+                DueIndex::OpenWaitDeadline.time_of(&record),
+                deadline,
+                "{rule}"
+            );
+            tasks += usize::from(claimable.is_some());
+            waits += usize::from(deadline.is_some());
+        }
+        assert!(tasks > 0, "the fixture holds a claimable task");
+        assert!(waits > 0, "the fixture holds an open wait");
+    }
+
     fn run_indexed(store: &InMemoryRecordStore, run: u64) {
         let (other, stopped) = (store.worker(), store.worker());
         stopped.kill_after(0);
