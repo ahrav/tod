@@ -816,6 +816,9 @@ fn both_reads_cost_alike_after_ten_times_the_history() {
     );
     assert_eq!(short.0, expected, "store A answers the current state");
     assert_eq!(long.0, expected, "store B answers the current state");
+    assert_eq!(expected.len(), 13, "nine indexed pages and four due pages");
+    assert_eq!(short.1.len(), expected.len(), "store A costs each read");
+    assert_eq!(long.1.len(), expected.len(), "store B costs each read");
     for (read, (a, b)) in short.1.iter().zip(&long.1).enumerate() {
         assert!(
             *a > 0 && *b > 0,
@@ -966,6 +969,7 @@ fn a_page_costs_alike_after_ten_times_the_matching_rows() {
             answers, expected,
             "store {name} answers as the in-memory store"
         );
+        assert_eq!(costs.len(), expected.len(), "store {name} costs each read");
         measured.push(costs);
     }
     for (read, (a, b)) in measured[0].iter().zip(&measured[1]).enumerate() {

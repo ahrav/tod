@@ -193,8 +193,8 @@ impl Kernel {
 
     /// The first pending event, in key order, that carries the wait's correlation id and is unbound or bound
     /// to the wait's task, found within `reach` of that id's pending events. `wait` is stored or planned.
-    /// A store that answers an event id at or before the id read before it, inside a page or on the next
-    /// page, breaks its paging contract, and the read ends with `Unavailable`.
+    /// Event IDs must strictly increase within each page, including after its first match, and across
+    /// pages; otherwise the read ends with `Unavailable`.
     ///
     /// Until a wait registers, correlated events keep their binding and stay pending: binding an unbound
     /// completion or handling a pending one requires its wait. A walk with no match therefore witnesses
@@ -216,18 +216,22 @@ impl Kernel {
                     .pending_events_by_correlation(wait.correlation_id, after, PageLimit::MAX)
                     .map_err(unavailable)?;
                 let last = matches!(reach, Reach::OnePage) || page.len() < PageLimit::MAX.get();
+                let mut found = None;
                 for row in page {
                     let (event, version) = unpack::<Event>(row)?;
                     advances(after.as_ref(), &event.id)?;
-                    if event.task.is_none_or(|bound| bound == wait.task) {
-                        let witness = Some((event.id, version));
-                        if first_page || candidate == witness {
-                            return Ok(Plan::Done(Some((event, version))));
-                        }
-                        candidate = witness;
-                        return Ok(Plan::Retry);
-                    }
                     after = Some(event.id);
+                    if found.is_none() && event.task.is_none_or(|bound| bound == wait.task) {
+                        found = Some((event, version));
+                    }
+                }
+                if let Some((event, version)) = found {
+                    let witness = Some((event.id, version));
+                    if first_page || candidate == witness {
+                        return Ok(Plan::Done(Some((event, version))));
+                    }
+                    candidate = witness;
+                    return Ok(Plan::Retry);
                 }
                 if last {
                     return Ok(Plan::Done(None));

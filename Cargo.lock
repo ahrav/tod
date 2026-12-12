@@ -274,8 +274,19 @@ dependencies = [
 name = "tod"
 version = "0.1.0"
 dependencies = [
+ "rusqlite",
+ "tod-blob-fs",
  "tod-core",
  "tod-kernel",
+ "tod-store-sqlite",
+]
+
+[[package]]
+name = "tod-blob-fs"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "tod-core",
 ]
 
 [[package]]
@@ -299,6 +310,9 @@ dependencies = [
 [[package]]
 name = "tod-sim"
 version = "0.1.0"
+dependencies = [
+ "tod-core",
+]
 
 [[package]]
 name = "tod-store-sqlite"
