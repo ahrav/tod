@@ -20,15 +20,7 @@ mod bench {
         /// `TOD_SEED` as a decimal unsigned 64-bit value, 0 when unset. Every case reads it first, so a set
         /// value that does not parse fails every case.
         fn tod_seed() -> u64 {
-            let Some(text) = std::env::var_os("TOD_SEED") else {
-                return 0;
-            };
-            let text = text.to_string_lossy();
-            let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-            match text.parse::<u64>() {
-                Ok(seed) if digits => seed,
-                _ => panic!("TOD_SEED={text:?} is not a decimal unsigned 64-bit value"),
-            }
+            tod_sim::seed::read_seed().expect("TOD_SEED must be a decimal unsigned 64-bit value")
         }
 
         /// The first call fixes the run's seed for the process.

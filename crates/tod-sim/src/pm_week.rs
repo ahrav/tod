@@ -175,9 +175,9 @@ fn count(stream: &InMemoryEntropy, low: u64, span: u64) -> u64 {
 
 /// The week of `seed`. Each day opens with a step at 07:00 and holds 9 to 12 more on the grid from 07:05 to
 /// 21:55, off the four routine minutes the week draws first. A commitment by time is due on that grid off the
-/// day's steps; a narrative cue is a step two steps or more after its announcement, and a channel cue a grid
-/// instant off the steps before the day's last step, or any gap of a day with none there. Each announcement is
-/// a step five minutes or more before its due instant, and a day or more before it for `cross_day`. These rules
+/// day's steps. A narrative cue occurs at least two steps after its announcement. A channel cue falls on a
+/// grid point strictly between two steps of the same day. Announcements occur at steps at least five minutes
+/// before the due instant, or at least a day before for `cross_day`. These rules
 /// hold for the commitments each day draws; a reschedule's narrative replacement is due at a step five minutes
 /// or more after its announcement.
 #[must_use]
@@ -189,11 +189,8 @@ pub fn week(seed: u64) -> Week {
     let mut week = Week::default();
     for day in 0..DAYS {
         let mut open = free.clone();
-        let mut today: Vec<u64> = (0..count(s, 9, 4)).map(|_| take(s, &mut open)).collect();
-        today.push(OPEN);
-        today.sort_unstable();
-        week.steps
-            .extend(today.into_iter().map(|minute| at(day, minute)));
+        let today = (0..count(s, 9, 4)).map(|_| take(s, &mut open)).collect();
+        week.add_steps(day, today, open[0]);
     }
     let off_routine = |t: &u64| !routine.iter().any(|&minute| *t == at(day_of(*t), minute));
     for day in 0..DAYS {
@@ -228,6 +225,17 @@ pub fn week(seed: u64) -> Week {
 }
 
 impl Week {
+    fn add_steps(&mut self, day: u64, mut today: Vec<u64>, first_unused: u64) {
+        today.push(OPEN);
+        today.sort_unstable();
+        let last = today.len() - 1;
+        if today[last] == OPEN + last as u64 * GRID {
+            today[last] = first_unused;
+        }
+        self.steps
+            .extend(today.into_iter().map(|minute| at(day, minute)));
+    }
+
     /// The steps of `day`, ascending.
     fn on(&self, day: u64) -> Vec<u64> {
         self.steps_where(|t| day_of(t) == day)
@@ -245,16 +253,10 @@ impl Week {
         grid.filter(|t| !self.steps.contains(t)).collect()
     }
 
-    /// `cues` returns the gaps before the last step of `day` if any qualify; otherwise, it returns every gap
-    /// of `day`.
+    /// A channel cue needs a later step on the same day.
     fn cues(&self, day: u64) -> Vec<u64> {
         let last = self.on(day).last().copied().unwrap_or_default();
-        let cues: Vec<u64> = self.gaps(day).into_iter().filter(|&t| t < last).collect();
-        if cues.is_empty() {
-            self.gaps(day)
-        } else {
-            cues
-        }
+        self.gaps(day).into_iter().filter(|&t| t < last).collect()
     }
 
     fn push(&mut self, s: &InMemoryEntropy, shape: Shape, announced: u64, due: u64) -> usize {
@@ -436,9 +438,7 @@ pub struct Arm {
     pub clocks: Vec<[u64; 3]>,
 }
 
-/// The stored-wait arm's host loop over one fixture. Two host handles, whose clocks run two hours ahead of the
-/// store's and behind it, take the ticks in turn; `bound` holds the task that `bind` returned for each delivery
-/// key.
+/// A correlated cue must bind to the task recorded for its commitment number in `bound`.
 struct Host {
     fixture: Fixture,
     hosts: Vec<(InMemoryPorts, Kernel)>,
@@ -497,17 +497,23 @@ impl Host {
     /// arrival of the week follows its announcement's park.
     fn arrive(&mut self, arrival: Arrival) {
         let key = arrival.key().as_str().to_owned();
-        let correlation = arrival.correlation_id();
+        let cue = arrival.correlation_id().map(|correlation| {
+            let text = std::str::from_utf8(arrival.payload()).expect("a payload is text");
+            let id = text.strip_prefix("cue ").expect("a correlated cue");
+            (correlation, self.bound[id])
+        });
         let kernel = &self.hosts[self.turn].1;
         let event = self.fixture.arrive(kernel, arrival);
         let bound = kernel.bind(event).expect("bind answers");
         let task = bound.unwrap_or_else(|| panic!("bind gives {key} a task"));
-        self.bound.insert(key.clone(), task);
-        if let Some(correlation) = correlation {
+        if let Some((correlation, expected)) = cue {
+            assert_eq!(task, expected, "bind gives {key} its announcement's task");
             let offer = Settlement::Completion(event);
             let settled = kernel.settle_wait(correlation, offer);
             let outcome = settled.expect("settle_wait answers");
             self.arm.offers.push((key, outcome));
+        } else if let Some(id) = key.strip_prefix('a') {
+            self.bound.insert(id.to_owned(), task);
         }
     }
 
@@ -593,7 +599,7 @@ impl Host {
                 // A task that finished before its cancel keeps its end, which the judge reads.
                 let bound = self
                     .bound
-                    .get(*key)
+                    .get(key.strip_prefix('a').expect("an announcement key"))
                     .expect("a cancel names a bound announcement");
                 let cancelled = kernel.cancel_task(*bound);
                 let ended = matches!(cancelled, Ok(()) | Err(KernelError::IllegalTransition));
@@ -715,9 +721,8 @@ pub struct Counts {
 /// The first on-time or late action, at or before 22:00 of the due day, for a commitment that is not cancelled
 /// counts by its window. Every other action is a false alarm: one that is early, past the late window, after
 /// 22:00 of the due day, for a cancelled commitment, for no commitment of the week, or after the commitment's
-/// counted action. A commitment that is not cancelled and has no counted action is a miss, so `on_time`, `late`
-/// and `misses` partition the live commitments, and a commitment acted on only early or past its window is a
-/// miss beside that action's false alarm.
+/// counted action. A live commitment is a miss only if it has no action by 22:00 of its due day. An early or
+/// past-window action by then prevents a miss, but still counts as a false alarm.
 #[must_use]
 pub fn judge(week: &Week, arm: &Arm) -> Counts {
     let mut counts = Counts {
@@ -726,27 +731,33 @@ pub fn judge(week: &Week, arm: &Arm) -> Counts {
         wakes: arm.wakes,
         ..Counts::default()
     };
-    let mut acted = vec![false; week.commitments.len()];
+    // None means no action by close; Some records whether an action earned a hit.
+    let mut hits = vec![None; week.commitments.len()];
     for action in &arm.actions {
         let id = action.commitment;
         let live = week
             .commitments
             .get(id)
-            .filter(|c| c.cancelled.is_none() && !acted[id] && action.at <= day_end(c.due));
-        match live.map(|c| (c.kind, window(c.due, action.at))) {
-            Some((kind, Window::OnTime)) => {
+            .filter(|c| c.cancelled.is_none() && action.at <= day_end(c.due));
+        let Some(c) = live else {
+            counts.false_alarms += 1;
+            continue;
+        };
+        let hit = hits[id].get_or_insert(false);
+        match (*hit, window(c.due, action.at)) {
+            (false, Window::OnTime) => {
                 counts.on_time += 1;
-                counts.on_time_by_kind[kind as usize] += 1;
-                acted[id] = true;
+                counts.on_time_by_kind[c.kind as usize] += 1;
+                *hit = true;
             }
-            Some((_, Window::Late)) => {
+            (false, Window::Late) => {
                 counts.late += 1;
-                acted[id] = true;
+                *hit = true;
             }
             _ => counts.false_alarms += 1,
         }
     }
-    counts.misses = week.live().filter(|&(id, _)| !acted[id]).count() as u64;
+    counts.misses = week.live().filter(|&(id, _)| hits[id].is_none()).count() as u64;
     counts
 }
 
@@ -907,6 +918,21 @@ mod tests {
         assert!(!on_grid(slot + 1, OPEN, CLOSE));
         assert!(on_grid(at(2, CLOSE), OPEN, CLOSE));
         assert!(!on_grid(at(2, CLOSE) + 1, OPEN, CLOSE));
+    }
+
+    #[test]
+    fn packed_step_draw_leaves_a_channel_cue_before_the_last_step() {
+        let drawn: Vec<_> = (1..=9).map(|slot| OPEN + slot * GRID).collect();
+        let mut week = Week::default();
+        week.add_steps(0, drawn, OPEN + 11 * GRID);
+        assert_eq!(week.steps.len(), 10);
+        assert_eq!(week.steps.last(), Some(&at(0, OPEN + 11 * GRID)));
+        assert_eq!(
+            week.cues(0),
+            [at(0, OPEN + 9 * GRID), at(0, OPEN + 10 * GRID)]
+        );
+        week.steps.pop();
+        assert!(week.cues(0).is_empty());
     }
 
     /// Seeds past 63 whose weeks each break one rule under a planted defect. With day 0's first lure drawn like
@@ -1301,7 +1327,7 @@ mod tests {
         let counts = Counts {
             on_time: 1,
             late: 1,
-            misses: 1,
+            misses: 0,
             false_alarms: 5,
             state_queries: 5,
             polls: 7,
@@ -1321,8 +1347,8 @@ mod tests {
                 counts.false_alarms,
                 counts.misses
             ),
-            (0, 0, 1, 3),
-            "an early action alone is a false alarm and leaves every live commitment a miss"
+            (0, 0, 1, 2),
+            "the early action is a false alarm; only the two untouched commitments are misses"
         );
     }
 
@@ -1617,6 +1643,29 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "bind gives l0 its announcement's task")]
+    fn a_redelivered_cue_bound_to_the_wrong_task_is_rejected() {
+        let week = Week {
+            commitments: vec![commitment(Kind::Narrative, 0, at(0, 8 * 60), None)],
+            lures: vec![Lure {
+                at: at(0, 8 * 60 + GRID),
+                kind: LureKind::Redelivered(0),
+                key: "l0".to_owned(),
+            }],
+            ..Week::default()
+        };
+        let wrong = super::TaskId::mint(Timestamp::from_millis(0), 1).unwrap();
+        let events = arrivals(&week).into_iter().map(|(at, arrival)| {
+            if arrival.key().as_str() == "l0" {
+                (at, arrival.with_task(wrong))
+            } else {
+                (at, arrival)
+            }
+        });
+        stored_wait(0, events.collect());
+    }
+
+    #[test]
     fn a_cue_wait_that_times_out_at_22_00_finishes_with_no_action() {
         let week = Week {
             steps: vec![at(0, OPEN)],
@@ -1627,6 +1676,11 @@ mod tests {
             ..Week::default()
         };
         let arm = stored(&week, &["c1"]);
+        assert_eq!(
+            arm.clocks.last().map(|clock| clock[0]),
+            Some(at(0, 22 * 60)),
+            "the last worker claims the withheld cue's announcement at 22:00"
+        );
         assert_eq!(arm.actions.len(), 1, "the timed commitment alone acts");
         assert_eq!(arm.actions[0].commitment, 0);
         assert_eq!(arm.wakes, 1);
