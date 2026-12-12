@@ -451,6 +451,7 @@ fn the_poll_suite_panics_at_its_idle_bound() {
 struct Script {
     script: SuiteScript,
     replies: u32,
+    first: Option<CorrelationId>,
 }
 
 impl ScriptedPeer for Script {
@@ -460,12 +461,15 @@ impl ScriptedPeer for Script {
         };
         self.replies += 1;
         match (self.script, reply) {
-            (SuiteScript::Echo { asks }, RunReply::Correlation(id)) if self.replies < asks => {
+            (SuiteScript::Echo { asks }, RunReply::Correlation(id)) => {
+                let first = *self.first.get_or_insert(*id);
+                if self.replies == asks && *id == first {
+                    return PeerMove::Exit;
+                }
                 let digest = ContentHash::of(&id.to_bytes());
                 PeerMove::Ask(RunRequest::ModelCall(digest.as_bytes().to_vec()))
             }
-            (SuiteScript::Echo { .. }, _) => PeerMove::Exit,
-            (SuiteScript::AskThenHang, _) => PeerMove::Hang,
+            (SuiteScript::Echo { .. } | SuiteScript::AskThenHang, _) => PeerMove::Hang,
         }
     }
 }
@@ -491,6 +495,8 @@ enum Fault {
     AnswersNumberZero,
     /// A call under an id with no accepted work fails with `Unavailable`.
     NoRunIsUnavailable,
+    ThirdReplyIsAnotherId,
+    ThirdReplyIsStepped,
 }
 
 /// The in-memory runner with the rule `fault` broken; with `None` it passes every call through.
@@ -584,6 +590,11 @@ impl Runner for Wrong {
         if self.fault == Some(Fault::AnswersNumberZero) && seq == 0 {
             return Ok(());
         }
+        let reply = match self.fault {
+            Some(Fault::ThirdReplyIsAnotherId) if seq == 3 => RunReply::Correlation(id(9, 99)),
+            Some(Fault::ThirdReplyIsStepped) if seq == 3 => RunReply::Stepped,
+            _ => reply,
+        };
         let result = self.inner.answer(self.target(run, false), seq, reply);
         let mut seen = self.seen();
         let answered = seen.answered.contains(&(run, seq));
@@ -629,9 +640,13 @@ fn polls_over(fault: Option<Fault>) {
         seen: Mutex::default(),
     };
     let arm = |script| {
-        wrong
-            .inner
-            .on_submit(Box::new(move |_| Box::new(Script { script, replies: 0 })));
+        wrong.inner.on_submit(Box::new(move |_| {
+            Box::new(Script {
+                script,
+                replies: 0,
+                first: None,
+            })
+        }));
     };
     conformance_polls(&wrong, &arm, &|| {}, 1, task(), 1);
 }
@@ -699,6 +714,22 @@ fn the_poll_suite_fails_an_answer_or_an_error_kind_out_of_rule() {
     the_poll_suite_fails(
         Fault::NoRunIsUnavailable,
         "a poll under an id with no run is Refused: Err(",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_last_reply_that_reaches_the_peer_as_another_id() {
+    the_poll_suite_fails(
+        Fault::ThirdReplyIsAnotherId,
+        "the peer exits after its last reply",
+    );
+}
+
+#[test]
+fn the_poll_suite_fails_a_last_reply_that_reaches_the_peer_as_another_variant() {
+    the_poll_suite_fails(
+        Fault::ThirdReplyIsStepped,
+        "1 idle polls passed while the suite waited for a request or an end",
     );
 }
 

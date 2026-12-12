@@ -1853,10 +1853,11 @@ mod conformance {
         use tod_core::records::{ContentHash, CorrelationId, TaskId, Timestamp};
         use tod_core::run::{RunReply, RunRequest};
 
-        /// `SuiteScript::Echo`'s peer: it exits after reply number `asks`.
+        /// `SuiteScript::Echo`'s peer.
         struct Echo {
             asks: u32,
             replies: u32,
+            first: Option<CorrelationId>,
         }
 
         impl ScriptedPeer for Echo {
@@ -1865,15 +1866,15 @@ mod conformance {
                     return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
                 };
                 self.replies += 1;
-                if self.replies >= self.asks {
+                let RunReply::Correlation(id) = reply else {
+                    return PeerMove::Hang;
+                };
+                let first = *self.first.get_or_insert(*id);
+                if self.replies == self.asks && *id == first {
                     return PeerMove::Exit;
                 }
-                if let RunReply::Correlation(id) = reply {
-                    let digest = ContentHash::of(&id.to_bytes());
-                    PeerMove::Ask(RunRequest::ModelCall(digest.as_bytes().to_vec()))
-                } else {
-                    PeerMove::Hang
-                }
+                let digest = ContentHash::of(&id.to_bytes());
+                PeerMove::Ask(RunRequest::ModelCall(digest.as_bytes().to_vec()))
             }
         }
 
@@ -1931,9 +1932,13 @@ mod conformance {
 
             fn arm(runner: &InMemoryRunner, script: SuiteScript) {
                 runner.on_submit(match script {
-                    SuiteScript::Echo { asks } => {
-                        Box::new(move |_| Box::new(Echo { asks, replies: 0 }))
-                    }
+                    SuiteScript::Echo { asks } => Box::new(move |_| {
+                        Box::new(Echo {
+                            asks,
+                            replies: 0,
+                            first: None,
+                        })
+                    }),
                     SuiteScript::AskThenHang => Box::new(|_| Box::new(AskThenHang)),
                 });
             }

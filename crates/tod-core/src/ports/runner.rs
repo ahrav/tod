@@ -98,9 +98,10 @@ pub enum PeerMove {
 
 /// The two scripts that `conformance_polls` arms a run with, which the caller's peer plays.
 ///
-/// - `Echo`: request 1 is `RunRequest::ModelCall` with no bytes. After each reply `RunReply::Correlation(id)`
-///   the next request is `ModelCall` with the 32 bytes of `ContentHash::of(&id.to_bytes())`. After reply
-///   number `asks` the peer exits.
+/// - `Echo`: request 1 is `RunRequest::ModelCall` with no bytes. The peer exits after reply number `asks` where
+///   that reply is `RunReply::Correlation` with the id of reply 1. After every other reply `Correlation(id)`
+///   the next request is `ModelCall` with the 32 bytes of `ContentHash::of(&id.to_bytes())`. After a reply of
+///   another variant the peer stays live and idle.
 /// - `AskThenHang`: request 1 is `Echo`'s request 1. After its reply the peer stays live and asks nothing more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuiteScript {
@@ -438,8 +439,8 @@ pub fn conformance(runner: &dyn Runner, tasks: [TaskId; 2], run: u64) {
 /// script; every repeated `submit` goes unarmed. Where it waits for a request or an end, it calls `pace` after
 /// each idle poll below the bound and panics at the `idle_bound`-th idle poll of one wait, so it names no clock. It
 /// submits for `task` under ids it mints at time 0 from `run` and the draws `0x4000` to `0x4003`, and it
-/// answers with ids of the draws `0x4004` to `0x4008`; the caller passes a `run` that it gave neither suite
-/// function before on this adapter value.
+/// answers with ids of the draws `0x4004` to `0x4007`, where reply 3 repeats the id of reply 1; the caller
+/// passes a `run` that is new to both suite functions on this adapter value.
 ///
 /// It checks, in order: an `Echo { asks: 3 }` run hands over request 1 at every poll; `answer` under a number no
 /// poll handed over is `Refused`, and a repeat of an answered number is `Ok` and delivers nothing; requests 2 and
@@ -466,7 +467,7 @@ pub fn conformance_polls(
             .expect("time 0 lies inside the id range")
     };
     let [echo, hang, stopped, fresh] = [0x4000, 0x4001, 0x4002, 0x4003].map(id);
-    let [r1, other, r2, other2, r3] = [0x4004, 0x4005, 0x4006, 0x4007, 0x4008].map(id);
+    let [r1, other, r2, other2] = [0x4004, 0x4005, 0x4006, 0x4007].map(id);
     let reply = RunReply::Correlation;
     let wait_for = |run| awaited(runner, run, pace, idle_bound);
     let first = RunPoll::Asked {
@@ -566,9 +567,9 @@ pub fn conformance_polls(
 
     // Step 4: the end is final.
     assert_eq!(
-        runner.answer(echo, 3, reply(r3)),
+        runner.answer(echo, 3, reply(r1)),
         Ok(()),
-        "answer 3 is accepted"
+        "answer 3, which carries the id of reply 1, is accepted"
     );
     let exited = RunPoll::Ended(RunEnd::Exited);
     assert_eq!(
