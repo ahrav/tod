@@ -4982,6 +4982,361 @@ lower-is-better one, and no entry moves a budget the other way. The reason is th
 each pull request's reading with its base's and holds a worse one, so a loosened budget could not land. A first
 measurement above a budget goes to the campaign's lead.
 
+### The event mix, version 1
+
+The module `mix` of the library target of the package `tod` defines the fixed event mix once, in wrapping
+64-bit integer arithmetic, shifts, xor and remainder, so every host computes the same mix for a seed. It is the
+load that `bytes_per_event` and `hot_bytes` take in. Its parameters and the evidence for each:
+
+| Parameter | Value | Evidence |
+|---|---|---|
+| Events | 100,000, one payload each | Large enough that the stores' fixed costs (headers, the first pages of each file) fall below 1 percent of the reading |
+| Repeats | exactly 25,000, each of an earlier payload of its own compartment | An estimate of the repeat share, recorded as OQ3 of the package 1 specification (issue #19); the first deployment's measurement replaces it |
+| Distinct payloads | 75,000, summing to 307,200,000 bytes for every seed | The build plan's budget of 4,096 bytes for each event; 250 sizes, each the length of 300 payloads, with a mean of 4,096 and a long tail to 88,383 |
+| Compartments, sources | 4 compartments, 8 sources (two for each) | The smallest set that exercises the compartment in the blob store's key and more than one source cursor per compartment |
+| Tasks, subjects, kinds | 500 tasks (task `t` in compartment `t % 4`), 2,000 subjects, 8 kind labels | Spread enough that no record field repeats in every row |
+| Correlation | one event in eight, by draw | Fills the correlation index column for a part of the pending events |
+| Payload text | an index line, then lines of one of 255 topics over 511 shapes and 4,095 words | Text with the skew of real reports; nothing is compressed in this increment, so the stored payload bytes depend on the lengths alone; the allocated bytes also hold the blob store's hash index, whose page layout follows the payloads' hashes |
+
+The streams, the event list, the attributes and the payload text follow decision 10 of the package 1
+specification (issue #19) word for word. A test of `tests/mix.rs` pins a BLAKE3 digest of `events(0)` and its first 256 payloads, which a
+reference generator written apart from this code gave, beside the vectors of each layer. A change of the mix
+moves every later reading, so it is a new entry here that names this one, with the new digest.
+
+### The mix's record values
+
+The footprint turns each event of the mix into records with these values, fixed before any full reading
+existed:
+
+- The clock starts at 1,800,000,000,000 milliseconds and advances one millisecond for each event: event `i` is
+  built at the start plus `i`, which is also its `created_at`. The footprint steps the record store's host clock
+  to that time and reads the store's clock, as intake will, and the reading is the event's time and the time of
+  its mints; so each commit raises the store's clock mark to its last event's time.
+- The `SourceId` of source `s` is `mix-source-<s>`; the kind label of kind `k` is `mix.kind.<k>`; the delivery
+  key is the 36-character key of the attribute stream.
+- The `n`th mint draws twice from `Stream(0, 0x6964, n)`, the first draw the high 64 bits. Mints 0 to 3 are the
+  four scopes, one bounding each compartment, whose `CompartmentId` is derived from it; 4 to 503 the tasks; 504
+  to 2,503 the subjects; all at the start time. Event `i` mints its `EventId` at `n = 2,504 + 2 i` and, where it
+  carries one, its `CorrelationId` at `n = 2,505 + 2 i`, at its own time. An id that cannot be minted is an
+  error of the footprint.
+- An event holds its compartment's scope and compartment, its one subject, its kind label, its delivery id
+  (the source's text and the key), the hash its put returned, the status `Pending`, `task` set to its task's id,
+  and its correlation id where it carries one.
+- Each source has one cursor, with its compartment's scope and compartment, the start position, a staleness
+  bound of 60,000 milliseconds, and as `created_at` the time of the first event of the chunk that first puts
+  it. The first chunk whose first event names a source puts its cursor under `Absent`; each later such chunk
+  puts the same cursor under its stored version.
+
+### The footprint takes the mix in as intake will, and its counting rule
+
+The module `footprint` makes its two stores itself, in `records` and `blobs` under the directory it is given:
+the record store through `SqliteStore::create` with a stepped host clock, and the blob store through
+`FsBlobStore::create` with `Durability::NoSync`. It takes the events in at seed 0 in mix order, in chunks of 30,
+the intake commit bound of issue #1, which a compile-time check ties to `COMMIT_BOUND` of the core: for each event one `put` of its payload, then one commit for each chunk
+that holds its events, each under `Expect::Absent`, and the cursor of the chunk's first event's source. A
+payload's put returns before the commit that names its hash. It writes events and source cursors alone and
+runs only the adapters' own statements, so no statement of its own rewrites or compacts a store; `rusqlite`
+stands under the package's `[dev-dependencies]` alone. One stepped clock drives the minted ids and the record
+store's host clock, and the draws are seeded, so two runs write the same rows. A refused clock read, put or
+commit is an error. Before any write, the routine refuses with `NotPrivate` a directory that is absent, a link,
+not a directory or writable by its group or others, and with `Occupied` a directory that already holds `records`
+or `blobs`, a dangling link among the cases; it then makes neither store beside another's data in the directory
+as the call found it. The caller keeps the directory and its ancestors in place, and lets no other process write
+under it, until the call returns: the checks are by name and the walk resolves the two store names again after
+both stores are dropped.
+
+The counts it returns are its own tallies: the events it committed; the puts whose pair of compartment and
+returned hash the run had not seen before; the summed length of those payloads. They show that the whole mix
+went in. That the store keeps a repeat once is shown by the blob store's acceptance case and by the row count
+of the 2,000-event case of `tests/mix.rs`.
+
+The counting rule: after the mix is taken in and both stores are dropped, the footprint is the sum, over every
+regular file under the two store directories, of the bytes the filesystem allocates to the file, its block
+count times 512. Directories are left out of the sum, and the routine fails where a name ending in `-wal` or
+`-shm` remains. `hot_bytes` is that sum; `bytes_per_event` is that sum divided by 100,000, printed exactly.
+Both are read on a local filesystem with 4 KiB blocks that stores bytes as written. The block count holds what
+the filesystem charges to the file, its blocks of extent maps and any preallocation among them, so two readings
+compare on the same terms only on the same kind of filesystem. The case `two_footprints_of_the_same_events_are_equal`
+takes the same events into two trees on one filesystem and requires their allocated bytes to agree within 2
+percent of the first tree's, the noise bound by which the measure gate compares a head's reading with its base's;
+the bound holds a preallocation that differs between the trees, and a second tree that allocates twice the bytes
+fails it.
+
+One pure function of the library, `measure_line`, returns a measure's line from the routine's result. It
+returns the line only for 100,000 events, 75,000 writing puts, a distinct sum of at least 307,200,000 and a byte
+sum at least the distinct sum, and `None` for any other result, so a bench main that passes its own run's
+result prints no reading of a store that did not take the whole mix in. `measure_line` judges the tallies it is
+given, and `Footprint`'s fields are public, so a value built by hand with the whole mix's counts passes it. The
+lead's ruling on that hole keeps both public, since `tests/mix.rs` pins the line function from outside the
+library, and holds the rule that a bench main builds no result value and holds no number by two checks: the unit
+test `each_measured_bench_main_is_one_call_of_the_bench` of `src/lib.rs`, which reads the two bench files' text,
+binds them to their targets through the manifest test and finds there the one expected call, no `Footprint`, no
+`measure_line` and no digit; and the read of the judged files before landing, where a reader who built none of
+the code checks that each of the two mains is the one call. The text test reads the files' text alone, so a main
+that reached the same end through another public item is for the read to find. Each of the two bench mains is one call of `footprint::bench` with its own target
+name and the target's scratch directory, `CARGO_TARGET_TMPDIR`, which the compiler fills in. `bench` refuses a
+name outside `MEASURED` before any filesystem call. It takes the mix in once under a new directory of its run,
+which "The package `tod`'s scratch directories are new and removed by name" gives, and prints what the line
+function returns. Every failure, a removal that leaves the run's directory among them, writes its cause to
+standard error, prints nothing to standard output and exits with a failure. The cases drive the refusals before the take-in by exit status; no case observes standard
+output in a child process, and the path where a whole take-in meets a refusal of the line function runs on a
+host that breaks the counting rule's filesystem precondition alone. A bench main holds no number and reads no
+environment variable.
+
+### The package `tod` wires the two stores behind two features
+
+This entry replaces, for the package `tod`, the role of "Four crates, each with its layer" and the start
+with no dependency that the entry states: the package's role is the `tod` binary, the wiring of the two stores,
+the event mix and the bench targets of the six measures. `tod-core` becomes a dependency of the library target. `tod-store-sqlite` and `tod-blob-fs` are
+optional dependencies behind the features `store-sqlite` and `blob-fs`, both on by default. The modules
+`stores` and `footprint`, the benches `bytes_per_event` and `hot_bytes` (by `required-features`) and the tests
+that use them compile only with both features on; the mix, the line function and the budget table need
+neither. The package's `src/` implements no port. The set of packages in the lock file stays the same: the
+three dependencies are workspace crates, and `rusqlite` under `[dev-dependencies]` takes the workspace's one
+declaration, so the package `tod` gains edges to packages the lock file already holds. This entry also replaces
+in part the dependency bullet of "A model request is a trace entry whose payload is a manifest blob": `tod-core`
+moves from the dev-dependencies to the dependencies, unconditional, because the footprint builds the core's
+records and ids and calls its ports; `tod-kernel` stays a dev-dependency, for the acceptance case alone. The new direct dependencies, each with its
+reason and its transitive count from `cargo tree -e normal,build`, the crate itself left out:
+
+- `tod-store-sqlite` (optional, `store-sqlite`): the record store that `stores` wires and the footprint
+  commits through; 28 crates, `tod-core` and `rusqlite` with theirs.
+- `tod-blob-fs` (optional, `blob-fs`): the blob store that `stores` wires and the footprint puts through; 28
+  crates, the same graph.
+- `rusqlite` (dev-dependency): the row count of each compartment's file and the held reader of the
+  engine-log case in `tests/mix.rs`, through the test's own connection; 10 crates, all in the lock file
+  already.
+
+`cargo deny --config` with the campaign's policy reports advisories, bans, licenses and sources ok, and `cargo
+machete` finds no unused dependency.
+
+`stores::create(root)` and `stores::open(root)` each return the two handles or the module's own error, which
+holds an adapter's error or the wiring's refusal. Each resolves `root` to an absolute path once, at entry, and
+derives every later path from it, so a change of the working directory during the call cannot split the pair.
+The record store stands in `records` and the blob store in `blobs` under the root; `create` makes the root with
+mode 0700 where it is absent, syncs the directory that holds the root's entry, opened as `root/..` so a root
+spelled with a final `..` syncs the right one, on every call before either store is made, passes the record store the system clock of its crate and makes the blob
+store with `Full`. A root that holds exactly one of the two names is refused by both functions with
+`OneStore`, and `open` refuses a blob store whose marker is not `Full` with `NotFull`, so the wiring starts no
+store empty beside the other's data in a root as the call found it. Both functions first refuse with
+`NotPrivate` an existing root that is a symbolic link or another entry that is not a directory, or that its group
+or others can write, and only then judge the two names; an existing root's mode is kept as it is. The caller
+provisions the root under its own trusted control, keeps the root and its ancestors in place and writable by
+their owner alone for the call and the life of both handles, and lets processes of this binary alone create or
+replace `records`, `blobs` and the entries inside them, as each adapter asks of its own directory. The checks
+judge the root and the two names by name before the adapters act, so an outside write between a check and an
+adapter's call can redirect a lookup or publish a store beside the other; the wiring reserves neither name.
+
+`open` creates neither store, nor the root, nor a marker; the record store's engine opens its log and index
+beside an existing store file, and the record store's `open` runs any pending layout step. `open` opens and
+judges the blob store first, so a `NotFull` refusal comes before the record store's `open` could run a layout
+step on a pair the wiring refuses, and then syncs the blob store's directory, so the marker's entry is behind a
+completed sync before a record handle exists. That sync repairs no marker whose own sync failed inside
+`create`: a directory sync that succeeds after a reported writeback error leaves unknown whether the marker's
+entry reached the disk. A pair whose `create` reported an error is therefore created again in a fresh root and
+never opened; `stores::create`'s documentation and the module's state this duty. A refusal of such a pair at
+`open` would need a durable record that `create` finished every sync, which layout 1 of the blob store does
+not hold, so the duty stays the caller's (C4 of the review panel's last round, a decline the decision panel
+held). Behind the record store's `open` and ahead of the returned pair,
+`open` syncs the record store's directory and answers `Root` with the failure's kind, dropping the record handle:
+after a clean close the engine removes its log, makes it again at the first read of that `open`, and discards
+the result of its own sync of that directory, so the wiring's checked sync puts the new log's entry behind a
+completed sync before the record handle can acknowledge a commit through that log. A record store handle whose rollback left its transaction open answers
+`Unavailable` to its record calls and `now`, and its `fault()` keeps the first fault; an ordinary quarantined
+handle still reads. The caller drops both handles and calls `stores::open` again, whose `SqliteStore::open` runs
+its own path checks, opens a connection of its own with no authorizer, and then runs the store validation that
+`from_connection` also runs on a connection it admits.
+
+### `bytes_per_event` and `hot_bytes` are measured
+
+This entry replaces in part "Bench targets print budgets, and a budget only tightens" and "No entry loosens a
+budget". The budget table `BUDGETS` holds four rows: `burst_intake`, `recovery_throughput`,
+`oldest_pending_age` and `cost_per_accepted_report`, whose bench targets still print their budgets. The
+constant `MEASURED` names `bytes_per_event` and `hot_bytes`, whose bench targets print a measurement through
+the footprint and `measure_line`. The unit test over the manifest compares its bench targets with the four
+rows and the two measured names. Every other line of the two replaced entries stands: a budget only tightens.
+The first readings below are historical observations; the measure gate compares each pull request's reading
+with its base's, measured on the bench host.
+
+| Measure | Budget it replaces | First reading |
+|---|---|---|
+| `bytes_per_event` | 4,096 | 3740.75392 |
+| `hot_bytes` | 409,600,000 | 374,075,392 |
+
+The first readings come from `cargo bench -p tod --bench bytes_per_event` and `--bench hot_bytes` on the
+aarch64 host, each run twice with equal values. After the footprint began to read the record store's clock for
+each event, both commands gave the same values again, twice each, with the scratch directory on a local xfs
+filesystem with 4,096-byte blocks; the first readings' filesystem was not recorded. Both are at or under their budgets, and `bytes_per_event` is
+above 3,072, the floor below which a reading would show compression that this increment does not have.
+
+### The package `tod`'s scratch directories are new and removed by name
+
+By the lead's ruling, this entry replaces the sentence of "The footprint takes the mix in as intake will, and its
+counting rule" by which `bench` "resolves `tmp/<measure>` to an absolute path once, removes that directory before
+and after", and it answers the review panel's C2 and C28 of the first round and C1 and C50 of the second. A
+scratch directory is new: a call that fails where the name exists makes it, so nothing is removed before use, and
+what the run or the case made is removed by name at its end, with no walk and no recursive removal.
+
+`bench` makes `tmp/<measure>-<process id>-<nanoseconds since the epoch>` with mode 0700, resolved to an absolute
+path once, with a time of 0 where the clock stands before the epoch, and fails the run with a message where the
+name exists. `tmp` must exist; the bench mains pass
+`CARGO_TARGET_TMPDIR`, which Cargo makes. After the take-in it unlinks, with `remove_file`, the files it knows the
+two stores hold: in `records` the record store's file, and in `blobs` the blob store's marker `LAYOUT` and the file
+of each of the mix's four compartments, each database file with its `-wal`, `-shm` and `-journal` names, where an
+absent name passes. It then removes `records`, `blobs` and its own directory with `remove_dir`, which removes an
+empty directory alone. Before it unlinks a name, its own directory must keep the device and inode it had when the
+run made it, and each store directory must read through `symlink_metadata` as a directory. The first entry it
+cannot remove, a directory that holds an entry the run did not make among them, ends the run with a failure that
+names the path, and the directory stays. The check and each removal are separate calls, so the guarantee covers
+each directory as it stood at its check. The bench holds the blob store's file names as the blob store's layout 1
+writes them; a name a later layout adds stays, and the run fails with its directory's path.
+
+The tests of the package `tod` take the blob store's helper, `crates/tod-blob-fs/tests/support/scratch.rs`, through
+a `#[path]` module in each test binary and in the unit tests of `footprint.rs`, so the workspace holds the one
+design of "The tests remove what they made, by name" for both packages; a case's directory name starts with the
+name of the package whose binary includes the helper. The helper's own tests stay in `tod-blob-fs`. Each case of
+`tests/mix.rs`, `tests/relative_root.rs` and `prompt_rebuilt_exactly::on_disk` takes a new directory through
+`Scratch::new` under `CARGO_TARGET_TMPDIR`, the on-disk case with its seed in the name, records each store's
+directory, its file or marker, each compartment's file and the engine's files beside each database file, its
+own fixtures and the directories it makes, and ends with `Scratch::finish`. A case that reopens a store keeps
+the same directory for both opens. This replaces, for those cases, the ticket's words "removed before use and
+after success".
+
+### The package `tod`'s cases hold what a planted defect would change
+
+This entry adds to "The event mix, version 1", "The footprint takes the mix in as intake will, and its counting
+rule", "The package `tod` wires the two stores behind two features" and "The package `tod`'s scratch
+directories are new and removed by name", and it replaces one sentence of the second: "no case observes
+standard output in a child process, and the path where a whole take-in meets a refusal of the line function
+runs on a host that breaks the counting rule's filesystem precondition alone". A probe planted 343 defects in
+the package's `src/`, its manifest and bench mains, the two adapters and the kernel's trace methods, one at a
+time, and ran `cargo nextest run -p tod` at seed 0 against each. The cases caught 290 at the head before this
+entry and catch 324 with it. The cases below are the ones a faulty build passed without.
+
+- **Digests of five more seeds.** `tests/mix.rs` pins the digest's input length and BLAKE3 hash for seeds 1, 2,
+  3, 4,294,967,296 and 18,446,744,073,709,551,615. A second generator, written from decision 10 apart from this
+  code, gave them; it gives the pinned digest of seed 0. At seed 0 `mix64(0)` is 0 and the last event makes a
+  distinct payload, so a plain stream that starts at `mix64(seed)` and a decision draw taken after all distinct
+  payloads are made both pass the digest of seed 0. Seeds 1 and 4,294,967,296 end with a repeat that takes no
+  decision draw, and the case asserts that they do.
+- **A refused put and a refused clock read end the take.** A unit case plants a file that is no store file at
+  the first event's compartment name, and another removes the record store's `meta` row through the test's own
+  connection; each asserts the error's variant and that nothing is counted. The refused-commit case now reads
+  back every payload of the refused chunk, which shows that each put precedes the commit that names its hash,
+  and finds the next new payload absent.
+- **The walk counts allocated blocks of regular files alone.** A unit case walks a directory that holds a
+  file whose length lies past its written bytes, a file whose name starts with a dot, a link to a file outside
+  and a directory large enough to hold blocks of its own, and compares the sum with the two files' block
+  counts; a directory that is gone fails the walk. On the hosts' filesystem a small directory holds no block and
+  a store file's length rounds up to its blocks, so the 2,000-event case alone passes a walk that counts
+  directories or rounded lengths. The case needs a filesystem under the workspace's `target/tmp` that charges a
+  directory its blocks.
+- **The bench's body runs in a child process.** `bench(measure, tmp)` is one call of the private
+  `run(measure, tmp, count)` with `mix::EVENTS`; this adds three production lines. A unit case starts itself
+  again in a child process that runs `run` over 600 events and reads the child's two streams: the line function
+  refuses the footprint, so the run fails, names the refusal on standard error and writes no `tod-measure` line
+  and no cause to standard output, and it removes its own directory beside an entry at the measure's bare
+  name. A second case runs the child under a umask of 200, where the record store cannot be made: the failed
+  take-in still removes the run's directory. A third plants an entry in the run's directory while the child
+  takes the events in: the run fails with the directory's path as its cause and leaves the entry.
+- **The removal.** The run directory's mode is 0700; the removal unlinks the `-wal`, `-shm` and `-journal` name
+  of each database file, removes a run that made no store or the record store alone, and leaves a run directory
+  that holds a stray entry beside the two stores.
+- **A refused bench name touches nothing.** The bench's refusal case compares the modification and change times
+  of the three directories a run could stand in. With the by-name removal a bench that lost its name guard
+  takes the mix in, fails at the line function and removes its directory, which the byte-for-byte snapshot
+  alone passes.
+- **The wiring.** `take_in` refuses an absent directory and makes none. `stores::create` makes an absent root
+  0700 under a umask of 177, in a child process.
+- **The manifest and the mains.** No dependency table other than `[dev-dependencies]` names `rusqlite`, and each
+  of the four budget mains is the one call of `print_budget_line` with its own target's name.
+- **The whole mix reads back** in the ignored `mix::footprint_split`: the reopened record store reads the last
+  event's time from its clock mark, holds 100,000 events, one at each millisecond from the start, and one
+  cursor for each source, whose versions sum to the count of commits.
+- **A held-out round.** A mutation tool then wrote 247 further defects in the package's `src/`: replaced
+  function bodies, operators and match guards. Of the 228 that built, the cases before this entry caught 211, two
+  of them by a case that never ends. From the rest came four cases: the run directory's refusal is compared as
+  a whole text, and a name below a regular file fails with another text; a store file that cannot be unlinked
+  ends the removal with that file's path; a root below a directory that its owner cannot search is a lookup
+  error from `create`, `open` and `take_in`, and no absent root; and `each_refusal_names_its_reason` pins the
+  text of each refusal of the wiring and of the footprint.
+
+Limits that stand. The line a bench prints on success, its count of lines, its exit status and the count of
+events it passes to the take-in are judged by the bench commands alone, since no default case takes the whole
+mix in; the same holds for the four budget targets' standard output. The record values are judged on the first
+2,000 events: a defect that first shows behind them is judged by the bench commands and `footprint_split` where
+it stops a commit or moves the clock mark, the events' times or the cursors' versions, and is unjudged where it
+changes another field of a late event. No case observes whether a repeated payload is put again, or the order
+of the records inside one commit: the stores hold the same bytes either way. No case races a second caller with
+`create`, and no case observes a sync that `open` makes.
+
+### The footprint keeps directory handles through cleanup
+
+This replaces the directory type checks in "The package `tod`'s scratch directories are new and removed by
+name". A directory at the expected path can belong to a different run. The bench keeps the run directory open,
+opens the record directory after successful record-store creation, and creates and opens the empty blob directory
+before the blob adapter writes its marker. It reapplies mode 0700 after creating a directory because the umask
+can clear owner permissions. The public `take_in` still leaves both stores with its caller.
+
+Before removing any files, cleanup compares each named directory's device and inode with the open handle. If a
+store name exists without a matching handle, cleanup stops and reports its path. This includes a record directory
+left by a failed create before the adapter returned a handle. Cleanup unlinks known files relative to the held
+store directory, including the blob marker's temporary name `.new-LAYOUT`. It checks identity again before each
+directory removal. The caller controls the parent namespace through the final removal. The bench host must expose
+open directories through `/proc/self/fd` on Linux or a traversable `/dev/fd` on other Unix systems.
+
+This also replaces three fixture assumptions in "The package `tod`'s cases hold what a planted defect would
+change". The allocation test compares regular-file blocks regardless of how the filesystem accounts for directory
+blocks. The short-run child applies its selected fixture after the directory is claimed and before intake. Its
+umask clears the owner's write bit; the child checks mode 0700 before it plants a stray file or explicitly makes
+the directory read-only. Neither refusal depends on scheduling the parent during intake.
+
+### The wiring's `open` holds the record store's directory across the record store's `open`
+
+This replaces, in "The package `tod` wires the two stores behind two features", the sentences from "Behind the
+record store's `open` and ahead of the returned pair" to "acknowledge a commit through that log", and, in "The
+package `tod`'s cases hold what a planted defect would change", the words "and no case observes a sync that
+`open` makes". It answers C10 of the review panel's sixth round, which the decision panel held.
+
+`stores::open` opens a handle on `records` before `SqliteStore::open` runs and syncs that same handle after it
+returns. After a clean close the engine removes its log and makes it again at that `open`'s first read, and it
+discards the result of its own sync of the directory; a sync on a descriptor opened after the log exists can
+miss a writeback error that the engine's descriptor collected first, since Linux reports such an error to each
+descriptor that was open when it occurred. The held handle was open before the log existed, so its sync reports
+an error of the directory's write from that point on. An error that another descriptor reported before the
+handle opened, such as a peer's or an earlier failed call's, stays outside what this sync can report.
+
+The handle opens only where `symlink_metadata` reads a directory at `records`, so a FIFO there cannot block the
+call; any other entry goes to the record store's `open`, which refuses it as `NotRegularFile`. The record
+store's refusals come first: an error of the handle's open waits until `SqliteStore::open` returns, and then the
+handle's open error or its sync's error answers `Root` with the kind, and the record handle is dropped. The
+wiring's syncs of the root's parent in `create` and of the blob store's directory in `open` stand as before.
+
+The seam is a private function, `open_with`, that takes the handle's open and its sync as two closures; `open`
+passes the type-checked open and `File::sync_all`. It adds no public item. Two unit cases of `stores.rs`
+observe it: the handle opens on the record store's directory while the log of a cleanly closed store is absent,
+and the sync runs on that handle; and an error returned by that sync makes `open` answer `Root` with its kind.
+Of the two, the case that observes the log absent at the moment of the hold fails where the hold moves
+behind `SqliteStore::open`; the case that injects a sync error observes that the error is not dropped and
+passes under either order. The two unit cases make
+their directory new under the workspace's `target/tmp` and remove the pair's files and directories by name, as
+the scratch rule asks, without the scratch helper: the library's unit-test binary takes the helper once, through
+`footprint.rs`, and Clippy's `duplicate_mod` refuses a second `#[path]` module of the same file. A case of
+`tests/mix.rs` puts a FIFO at `records` and requires `NotRegularFile` within 20 seconds.
+
+The record store's own `create`, `open` and `from_connection` (C1, and C10's second site) are the work of a
+defect ticket over both crates, by the lead's ruling, and this change leaves `crates/tod-store-sqlite` as it is.
+
+After `open` answers `Root` from the held handle's open or sync, the caller closes every handle on the pair, in
+every process, and confirms that the log is gone before any worker opens the pair again, and the defect ticket
+over the three stores holds a memory of the failed sync or an enforcement of this duty, with the fault seam that
+tests it.
+
+`open`'s documentation now states the caller's duty that `create`'s states: `open` is for a pair whose
+`create` returned both handles, and after a `create` error the caller creates the pair again in a fresh root.
+This answers C9 of the sixth round, which one seat of the decision panel held; the duty stays the caller's, as
+the wiring's entry records, since layout 1 of the blob store holds no record that `create` finished.
+
 ## Formal evidence
 
 The entries of the first formal enrollment, which covers invariants 2, 3 and 6 with bounded proofs and a model.
