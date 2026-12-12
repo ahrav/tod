@@ -10,9 +10,12 @@ with no wake for the completion the commit took, since only `settle_wait` wakes 
 waits stored `Open`.
 
 - The step is refused, and the kernel adds no second commit that wakes the task: the refusal stores nothing, so
-  the task stays `Running`, the completion stays `Pending` and unbound, and the run continues at once with the
-  completion in view. A wake in a second commit could fail after the first and leave the task `Waiting` with no
-  `Open` wait for the host's poll to settle.
+  the task stays `Running` and the completion stays `Pending` and unbound. The run's next call is
+  `register_wait` on the born wait, with the correlation id the refused step named: its registering commit
+  stores the wait `Completed`, binds the completion to the task and marks it `Handled`, so the run needs no event
+  id it cannot see, and a park that names that wait beside another open wait then commits. A wake in a second
+  commit could fail after the first and leave the task `Waiting` with no `Open` wait for the host's poll to
+  settle.
 - The refusal stands after the continuation rule and before the park's witness and any payload put, as the
   park's other refusals do. A park with no other open wait meets the same answer from `machines::task`.
 - A park that lists the completion as handled commits: the run has acted on it in that step, and the task waits
