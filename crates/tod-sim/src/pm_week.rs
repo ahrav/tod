@@ -15,11 +15,12 @@ use tod_core::ports::destination::InMemoryDestination;
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
+use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     CancelRule, CorrelationId, DeliveryKey, EventKind, Key, TaskId, Timestamp, Trigger, WaitState,
 };
 use tod_core::verbs::{SettleOutcome, Settlement, Step, StepEnd, WaitRequest, Work};
-use tod_kernel::Kernel;
+use tod_kernel::{Kernel, KernelError};
 
 use crate::score::{Fixture, Score};
 use crate::seed::below;
@@ -424,33 +425,54 @@ pub struct Arm {
     pub quiet: Vec<String>,
 }
 
-/// The stored-wait arm's host loop over one fixture, and the delivery keys of the arrivals it bound.
+/// The stored-wait arm's host loop over one fixture. Two host handles, whose clocks run two hours ahead of the
+/// store's and behind it, take the ticks in turn; `bound` holds the task that `bind` returned for each delivery
+/// key.
 struct Host {
     fixture: Fixture,
-    kernel: Kernel,
+    hosts: Vec<(InMemoryPorts, Kernel)>,
+    turn: usize,
     bound: BTreeMap<String, TaskId>,
     claims: u64,
     arm: Arm,
 }
 
+const fn skewed(now: u64, ahead: bool) -> Timestamp {
+    Timestamp::from_millis(if ahead { now + SKEW_MS } else { now - SKEW_MS })
+}
+
+/// A kernel over a further worker of `fixture`, minted from that worker's own stream.
+fn handle(fixture: &Fixture) -> (InMemoryPorts, Kernel) {
+    let worker = fixture.ports.worker();
+    let draw = worker.ports().entropy.next_u128();
+    let kernel = Fixture::kernel(&worker, Arc::new(InMemoryDestination::new()), draw);
+    (worker, kernel)
+}
+
 fn stored_wait(seed: u64, week: &Week) -> Arm {
     let fixture = Fixture::new(seed, &[]);
-    let draw = fixture.ports.ports().entropy.next_u128();
-    let kernel = Fixture::kernel(&fixture.ports, Arc::new(InMemoryDestination::new()), draw);
+    let hosts = vec![handle(&fixture), handle(&fixture)];
+    let (bound, arm) = (BTreeMap::new(), Arm::default());
     let mut host = Host {
         fixture,
-        kernel,
-        bound: BTreeMap::new(),
+        hosts,
+        turn: 0,
+        bound,
         claims: 0,
-        arm: Arm::default(),
+        arm,
     };
     let events = arrivals(week);
     let mut next = events.into_iter().peekable();
     for day in 0..DAYS {
         for now in (at(day, OPEN)..=at(day, CLOSE)).step_by(TICK_MS as usize) {
-            let instant = Timestamp::from_millis(now);
-            host.fixture.ports.record_store().set(instant);
-            host.fixture.ports.clock().set(instant);
+            host.fixture
+                .ports
+                .record_store()
+                .set(Timestamp::from_millis(now));
+            for (n, (ports, _)) in host.hosts.iter().enumerate() {
+                ports.clock().set(skewed(now, n == 0));
+            }
+            host.turn = 1 - host.turn;
             while let Some((_, arrival)) = next.next_if(|&(arrives, _)| arrives == now) {
                 host.arrive(arrival);
                 host.poll(now);
@@ -467,13 +489,14 @@ impl Host {
     fn arrive(&mut self, arrival: Arrival) {
         let key = arrival.key().as_str().to_owned();
         let correlation = arrival.correlation_id();
-        let event = self.fixture.arrive(&self.kernel, arrival);
-        if let Some(task) = self.kernel.bind(event).expect("bind answers") {
+        let kernel = &self.hosts[self.turn].1;
+        let event = self.fixture.arrive(kernel, arrival);
+        if let Some(task) = kernel.bind(event).expect("bind answers") {
             self.bound.insert(key.clone(), task);
         }
         if let Some(correlation) = correlation {
             let offer = Settlement::Completion(event);
-            let settled = self.kernel.settle_wait(correlation, offer);
+            let settled = kernel.settle_wait(correlation, offer);
             let outcome = settled.expect("settle_wait answers");
             self.arm.offers.push((key, outcome));
         }
@@ -484,7 +507,9 @@ impl Host {
         let mut work = self.next_work();
         if !work.due.is_empty() {
             for due in work.due {
-                let settled = self.kernel.settle_wait(due.correlation_id, due.offer);
+                let settled = self.hosts[self.turn]
+                    .1
+                    .settle_wait(due.correlation_id, due.offer);
                 settled.expect("settle_wait answers");
             }
             work = self.next_work();
@@ -496,7 +521,7 @@ impl Host {
 
     fn next_work(&mut self) -> Work {
         self.arm.polls += 1;
-        let work = self.kernel.next_work(PageLimit::MAX);
+        let work = self.hosts[self.turn].1.next_work(PageLimit::MAX);
         work.expect("next_work answers")
     }
 }
@@ -508,13 +533,11 @@ impl Host {
     /// a commitment by time. Every other event finishes its task handled, a cancel after `cancel_task` on the
     /// task that `bind` returned for the announcement it names.
     fn work(&mut self, task: TaskId, now: u64) {
-        let worker = self.fixture.ports.worker();
-        let ahead = self.claims.is_multiple_of(2);
-        let skewed = if ahead { now + SKEW_MS } else { now - SKEW_MS };
+        let (worker, kernel) = handle(&self.fixture);
+        worker
+            .clock()
+            .set(skewed(now, self.claims.is_multiple_of(2)));
         self.claims += 1;
-        worker.clock().set(Timestamp::from_millis(skewed));
-        let draw = worker.ports().entropy.next_u128();
-        let kernel = Fixture::kernel(&worker, Arc::new(InMemoryDestination::new()), draw);
         let lease = kernel.claim(task).expect("a listed task is claimable");
         let context = kernel.wake_context(task).expect("the wake context reads");
         let pending = context.pending_events.first();
@@ -549,8 +572,10 @@ impl Host {
                 }
             }
             ("cancel", _) => {
+                // A task that finished before its cancel keeps its end, which the judge reads.
                 let cancelled = kernel.cancel_task(self.bound[words[1]]);
-                cancelled.expect("cancel_task answers");
+                let ended = matches!(cancelled, Ok(()) | Err(KernelError::IllegalTransition));
+                assert!(ended, "cancel_task answers: {cancelled:?}");
             }
             _ => {}
         }

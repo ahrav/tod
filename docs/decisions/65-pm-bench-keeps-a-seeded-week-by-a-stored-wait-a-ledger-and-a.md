@@ -53,7 +53,11 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
   with no action. A cancel is `cancel_task` on the task that `bind` returned for the announcement, which the
   cancel's payload names by its delivery key. A step, a cancel and a lure with no correlation id each finish
   their own task handled with no action. The action's instant is the store's time at the finishing commit.
-  Workers' clocks run two hours ahead of the store's and behind it in turn. The steps keep the rules of #52 on
+  Every clock of the arm runs two hours off the store's: the host loop runs through two kernel handles, one
+  ahead and one behind, which take the ticks in turn, and the fresh workers' clocks run ahead and behind in
+  turn. A clock feeds only the ids a handle mints, so a kernel that judged a due wait by it would act two hours
+  early or late. A cancel that finds its task finished leaves the task as it is, so an action before the
+  cancel stands for the judge to count. The steps keep the rules of #52 on
   any base: no finish over an open wait, no bare `Continue` mark, no completion listed beside its open wait.
   This form keeps every commitment on time over seeds 0 to 63 with no change to the kernel, which settles the
   implementation-time decision on the arm's form.
