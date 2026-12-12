@@ -86,13 +86,6 @@ pub enum OpenError {
         /// The form level this binary reads and writes, `SchemaVersion::INITIAL`.
         known: i64,
     },
-    /// The store stands below the least layout at which a store that holds a record opens, and holds a record.
-    PopulatedOlderLayout {
-        /// The layout number the file holds.
-        found: i64,
-        /// The least layout at which a store that holds a record opens.
-        least: i64,
-    },
     /// `from_connection` received a connection inside a transaction or with an active statement. commentlint: allow(JUDGE)
     InTransaction,
     /// Any other engine or filesystem error, at a named step.
@@ -171,10 +164,6 @@ impl fmt::Display for OpenError {
             Self::NewerFormLevel { found, known } => write!(
                 f,
                 "the store file's form level {found} is newer than this binary's form level {known}"
-            ),
-            Self::PopulatedOlderLayout { found, least } => write!(
-                f,
-                "the store file's layout {found} is below layout {least} and the store holds records"
             ),
             Self::InTransaction => f.write_str("the connection has a transaction or an active statement"),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),

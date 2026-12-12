@@ -4,24 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 autobenches = false
-description = "Tod's binary, which wires adapters to ports once they exist, the wiring of the two stores, the fixed event mix, and the bench targets of the six measures."
+description = "Tod's binary, which wires adapters to ports once they exist, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"
-
-[features]
-default = ["store-sqlite", "blob-fs"]
-store-sqlite = ["dep:tod-store-sqlite"]
-blob-fs = ["dep:tod-blob-fs"]
-
-[dependencies]
-tod-blob-fs = { path = "../tod-blob-fs", optional = true }
-tod-core = { path = "../tod-core" }
-tod-store-sqlite = { path = "../tod-store-sqlite", optional = true }
-
-[dev-dependencies]
-rusqlite.workspace = true
-tod-kernel = { path = "../tod-kernel" }
 
 [[bench]]
 name = "burst_intake"
@@ -38,13 +24,15 @@ harness = false
 [[bench]]
 name = "bytes_per_event"
 harness = false
-required-features = ["store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "hot_bytes"
 harness = false
-required-features = ["store-sqlite", "blob-fs"]
 
 [[bench]]
 name = "cost_per_accepted_report"
 harness = false
+
+[dev-dependencies]
+tod-core = { path = "../tod-core" }
+tod-kernel = { path = "../tod-kernel" }

@@ -11,23 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::hooks::{AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags};
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::RecordKind;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, OpenError, SqliteStore, system_clock};
 
-/// The record table as the first layout step writes it.
-const RECORD_1: &str = "CREATE TABLE record (
-  kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1), body BLOB NOT NULL,
-  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
-  PRIMARY KEY (kind, key),
-  CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
-  CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
-) STRICT, WITHOUT ROWID";
-/// The record table's stored text at layout 2, copied from a store the adapter created: the engine appends each
-/// added column to the column list.
 const RECORD: &str = "CREATE TABLE record (
   kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1), body BLOB NOT NULL,
-  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB, operation_task BLOB, owner_link_to BLOB, result_of BLOB, child_of BLOB, pending_event_task BLOB, wait_task BLOB, claimable_from BLOB, open_wait_deadline BLOB,
+  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
   PRIMARY KEY (kind, key),
   CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
   CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
@@ -35,71 +24,30 @@ const RECORD: &str = "CREATE TABLE record (
 const META: &str = "CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), layout INTEGER NOT NULL CHECK (layout >= 1),
   form_level INTEGER NOT NULL CHECK (form_level >= 1), clock_mark INTEGER NOT NULL CHECK (clock_mark >= 0)) STRICT";
 
-/// The four indexes of the first layout step.
-const INDEXES_1: [&str; 4] = [
-    "CREATE INDEX record_delivery ON record (delivery) WHERE delivery IS NOT NULL",
-    "CREATE INDEX record_open_wait_task ON record (open_wait_task) WHERE open_wait_task IS NOT NULL",
-    "CREATE INDEX record_pending_correlation ON record (pending_correlation) WHERE pending_correlation IS NOT NULL",
-    "CREATE INDEX record_pending_source ON record (pending_source, pending_since) WHERE pending_source IS NOT NULL",
-];
-
-const CREATED_SCHEMA: [(&str, &str, &str, &str); 14] = [
+const CREATED_SCHEMA: [(&str, &str, &str, &str); 6] = [
     (
         "index",
-        "record_child_of",
+        "record_delivery",
         "record",
-        "CREATE INDEX record_child_of ON record (child_of) WHERE child_of IS NOT NULL",
+        "CREATE INDEX record_delivery ON record (delivery) WHERE delivery IS NOT NULL",
     ),
     (
         "index",
-        "record_claimable_from",
+        "record_open_wait_task",
         "record",
-        "CREATE INDEX record_claimable_from ON record (claimable_from, key) WHERE claimable_from IS NOT NULL",
-    ),
-    ("index", "record_delivery", "record", INDEXES_1[0]),
-    (
-        "index",
-        "record_open_wait_deadline",
-        "record",
-        "CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE open_wait_deadline IS NOT NULL",
-    ),
-    ("index", "record_open_wait_task", "record", INDEXES_1[1]),
-    (
-        "index",
-        "record_operation_task",
-        "record",
-        "CREATE INDEX record_operation_task ON record (operation_task) WHERE operation_task IS NOT NULL",
-    ),
-    (
-        "index",
-        "record_owner_link_to",
-        "record",
-        "CREATE INDEX record_owner_link_to ON record (owner_link_to) WHERE owner_link_to IS NOT NULL",
+        "CREATE INDEX record_open_wait_task ON record (open_wait_task) WHERE open_wait_task IS NOT NULL",
     ),
     (
         "index",
         "record_pending_correlation",
         "record",
-        INDEXES_1[2],
+        "CREATE INDEX record_pending_correlation ON record (pending_correlation) WHERE pending_correlation IS NOT NULL",
     ),
     (
         "index",
-        "record_pending_event_task",
+        "record_pending_source",
         "record",
-        "CREATE INDEX record_pending_event_task ON record (pending_event_task) WHERE pending_event_task IS NOT NULL",
-    ),
-    ("index", "record_pending_source", "record", INDEXES_1[3]),
-    (
-        "index",
-        "record_result_of",
-        "record",
-        "CREATE INDEX record_result_of ON record (result_of) WHERE result_of IS NOT NULL",
-    ),
-    (
-        "index",
-        "record_wait_task",
-        "record",
-        "CREATE INDEX record_wait_task ON record (wait_task) WHERE wait_task IS NOT NULL",
+        "CREATE INDEX record_pending_source ON record (pending_source, pending_since) WHERE pending_source IS NOT NULL",
     ),
     ("table", "meta", "meta", META),
     ("table", "record", "record", RECORD),
@@ -219,7 +167,7 @@ fn created_schema_equals_the_pinned_rows() {
             })
             .expect("meta"),
     );
-    assert_eq!(header, (0x546F_6452, 2, "wal".to_owned(), (1, 2, 1, 0)));
+    assert_eq!(header, (0x546F_6452, 1, "wal".to_owned(), (1, 1, 1, 0)));
     drop(store);
     drop(statement);
     drop(connection);
@@ -486,18 +434,18 @@ fn refusal_reason_follows_the_cut_length() {
         .and_then(|connection| {
             connection.query_row(
                 "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
-                 FROM sqlite_schema WHERE name = 'record_open_wait_deadline'",
+                 FROM sqlite_schema WHERE name = 'meta'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
         })
-        .expect("read the last index's root page");
+        .expect("read the meta table's root page");
     let page = usize::try_from(page).expect("a page size");
     let size = base.len();
     assert_eq!(
         usize::try_from(root).expect("a page number") * page,
         size,
-        "the store's last page is the root of the second step's last index"
+        "the store's last page is the meta table's root"
     );
     let mut lengths: Vec<usize> = (0..=64).collect();
     lengths.extend([99, 100, 101, 1024, 4095, 4096]);
@@ -555,7 +503,7 @@ fn the_earlier_reason_wins_when_two_hold() {
         (
             "newer_and_delete",
             "PRAGMA user_version = 5; PRAGMA journal_mode = DELETE;",
-            OpenError::NewerLayout { found: 5, known: 2 },
+            OpenError::NewerLayout { found: 5, known: 1 },
         ),
         (
             "delete_and_analyzed",
@@ -954,90 +902,38 @@ fn from_connection_refuses_a_store_file_of_0_or_1_byte() {
     remove(&parent);
 }
 
-/// Writes at `path`, a new file, the store that the first layout step makes, in `encoding`, with an empty record
-/// table.
-fn layout_1(path: &Path, encoding: &str) {
-    let connection = Connection::open(path).expect("open a new database");
-    connection
-        .execute_batch(&format!(
-            "PRAGMA encoding = '{encoding}'; PRAGMA journal_mode = WAL;
-             PRAGMA application_id = 1416586322; {RECORD_1};"
-        ))
-        .expect("start the layout");
-    for sql in INDEXES_1 {
-        connection.execute_batch(sql).expect("make an index");
-    }
-    connection
-        .execute_batch(&format!(
-            "{META}; INSERT INTO meta VALUES (1, 1, 1, 0); PRAGMA user_version = 1;"
-        ))
-        .expect("finish the layout");
-    connection
-        .close()
-        .map_err(|(_, error)| error)
-        .expect("close");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("set 0600");
-}
-
-/// The schema rows, `user_version` and `meta` row of a store file.
-type Layout = (
-    Vec<(String, String, String, String)>,
-    i64,
-    (i64, i64, i64, i64),
-);
-
-/// The layout of the store file at `path`.
-fn layout_of(path: &Path) -> Layout {
-    let connection = Connection::open(path).expect("open a reader");
-    let mut statement = connection
-        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")
-        .expect("prepare");
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .expect("query")
-        .collect::<Result<_, _>>()
-        .expect("read the schema rows");
-    let version = connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("version");
-    let meta = connection
-        .query_row("SELECT * FROM meta", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .expect("meta");
-    (rows, version, meta)
-}
-
-fn pinned_schema() -> Vec<(String, String, String, String)> {
-    CREATED_SCHEMA
-        .iter()
-        .map(|&(kind, name, table, sql)| (kind.into(), name.into(), table.into(), sql.into()))
-        .collect()
-}
-
-/// A hand-built empty store of layout 1 opens and moves to layout 2, in either UTF-16 encoding.
 #[test]
 fn a_store_in_utf16_opens() {
-    let mut case =
-        scratch::Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "store-file-utf16");
+    let parent = fresh("utf16");
     for encoding in ["UTF-16le", "UTF-16be"] {
-        let dir = case.store(encoding);
+        let dir = parent.join(encoding);
         fs::create_dir(&dir).expect("make the store directory");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
         let path = dir.join(FILE_NAME);
-        layout_1(&path, encoding);
+        let connection = Connection::open(&path).expect("open a new database");
+        connection
+            .execute_batch(&format!(
+                "PRAGMA encoding = '{encoding}'; PRAGMA journal_mode = WAL;
+                 PRAGMA application_id = 1416586322; {RECORD};"
+            ))
+            .expect("start the layout");
+        for (_, _, _, sql) in &CREATED_SCHEMA[..4] {
+            connection.execute_batch(sql).expect("make an index");
+        }
+        connection
+            .execute_batch(&format!(
+                "{META}; INSERT INTO meta VALUES (1, 1, 1, 0); PRAGMA user_version = 1;"
+            ))
+            .expect("finish the layout");
+        connection
+            .close()
+            .map_err(|(_, error)| error)
+            .expect("close");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set 0600");
         let store = SqliteStore::open(&dir, clock()).expect(encoding);
         store.now().expect("read the clock");
-        drop(store);
-        assert_eq!(
-            layout_of(&path),
-            (pinned_schema(), 2, (1, 2, 1, 0)),
-            "{encoding}: the empty store moves to layout 2"
-        );
     }
-    case.remove();
+    remove(&parent);
 }
 
 fn edit_meta_text(path: &Path, sql: &str) {
@@ -1161,6 +1057,7 @@ fn writes(actions: &[String]) -> Vec<&String> {
         "\"journal_mode\"",
         "\"locking_mode\"",
         "\"query_only\"",
+        "\"schema_version\"",
         "\"page_size\"",
         "\"page_count\"",
         "\"count_changes\"",
@@ -1208,7 +1105,7 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
         "newer_layout",
         "rollback_mode",
         "analyzed",
-        "meta_layout_3",
+        "meta_layout_2",
         "damaged",
         "good",
     ] {
@@ -1227,8 +1124,8 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
         ("no_layout", "PRAGMA user_version = 0", OpenError::NoLayout),
         (
             "newer_layout",
-            "PRAGMA user_version = 3",
-            OpenError::NewerLayout { found: 3, known: 2 },
+            "PRAGMA user_version = 2",
+            OpenError::NewerLayout { found: 2, known: 1 },
         ),
         (
             "rollback_mode",
@@ -1237,8 +1134,8 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
         ),
         ("analyzed", "ANALYZE", OpenError::Schema),
         (
-            "meta_layout_3",
-            "UPDATE meta SET layout = 3",
+            "meta_layout_2",
+            "UPDATE meta SET layout = 2",
             OpenError::Meta,
         ),
     ] {
@@ -1798,7 +1695,7 @@ fn a_damaged_schema_table_is_damaged_before_a_header_reason() {
     let tables: i64 = connection
         .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
         .expect("load the schema");
-    assert_eq!(tables, 14);
+    assert_eq!(tables, 6);
     Connection::open(reread.join(FILE_NAME))
         .and_then(|other| {
             other.execute_batch(
@@ -2124,7 +2021,7 @@ fn from_connection_refuses_schema_repair_mode() {
         .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
         .expect("load the schema in repair mode");
     assert_eq!(
-        objects, 14,
+        objects, 6,
         "repair mode loads the schema with its error suppressed"
     );
     assert!(
@@ -2196,65 +2093,6 @@ fn a_query_only_refusal_of_a_warm_connection_leaves_the_directory_unchanged() {
     );
     assert_eq!(listing(&dir), before);
     remove(&parent);
-}
-
-#[test]
-fn refusal_preserves_an_empty_wal_for_a_reader_or_a_retention_policy() {
-    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
-
-    let mut case = scratch::Scratch::new(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "store-file-empty-wal-retention",
-    );
-    for (name, reader, keep, persist) in [
-        ("default", false, false, false),
-        ("reader", true, false, false),
-        ("checkpoint-disabled", false, true, false),
-        ("persistent-wal", false, false, true),
-    ] {
-        let dir = case.store(name);
-        drop(SqliteStore::create(&dir, clock()).unwrap());
-        let path = dir.join(FILE_NAME);
-        let before = listing(&dir);
-        let bytes = fs::read(&path).unwrap();
-        let peer = reader.then(|| {
-            let db = Connection::open(&path).unwrap();
-            db.execute_batch("BEGIN; SELECT clock_mark FROM meta")
-                .unwrap();
-            db
-        });
-        let db = Connection::open(&path).unwrap();
-        db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep)
-            .unwrap();
-        if persist {
-            db.file_control(
-                Some(rusqlite::MAIN_DB),
-                rusqlite::FileControl::PersistWal(&mut 1),
-            )
-            .unwrap();
-        }
-        db.execute_batch("SELECT clock_mark FROM meta; PRAGMA query_only = ON")
-            .unwrap();
-        assert_eq!(
-            SqliteStore::from_connection(db, clock()).unwrap_err(),
-            failed("check that the connection writes")
-        );
-        if reader || keep || persist {
-            assert_held_empty_log(&dir, &bytes, name);
-        } else {
-            assert_eq!(listing(&dir), before);
-        }
-        if let Some(peer) = peer {
-            assert_eq!(
-                peer.query_row("SELECT clock_mark FROM meta", [], |row| row
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                0
-            );
-            peer.execute_batch("COMMIT").unwrap();
-        }
-    }
-    case.remove();
 }
 
 /// When adoption fails before `FULL` verification, the empty log and its index remain beside the main file.
@@ -2727,8 +2565,8 @@ fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
         case(
             "newer_layout",
             Some(&edited(&parent, "newer", &base, "PRAGMA user_version = 5")),
-            OpenError::NewerLayout { found: 5, known: 2 },
-            Some(OpenError::NewerLayout { found: 5, known: 2 }),
+            OpenError::NewerLayout { found: 5, known: 1 },
+            Some(OpenError::NewerLayout { found: 5, known: 1 }),
         ),
         case(
             "schema",
@@ -3071,195 +2909,4 @@ fn from_connection_refuses_a_connection_whose_file_no_longer_stands_at_the_name(
         .expect("read the record that the log rewrote");
     assert_eq!(changed, [1], "the log's commit stands");
     remove(&parent);
-}
-
-/// The columns the second layout step adds, in their order in the record table.
-const COLUMNS_2: [&str; 8] = [
-    "operation_task",
-    "owner_link_to",
-    "result_of",
-    "child_of",
-    "pending_event_task",
-    "wait_task",
-    "claimable_from",
-    "open_wait_deadline",
-];
-
-#[test]
-fn the_second_step_adds_eight_nullable_blob_columns_on_a_fresh_store() {
-    let mut case = scratch::Scratch::new(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "store-file-second-step",
-    );
-    let dir = case.store("store");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
-    let path = dir.join(FILE_NAME);
-    assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 1, 0)));
-    let connection = Connection::open(&path).expect("open a reader");
-    let mut statement = connection
-        .prepare(
-            "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('record')
-             WHERE cid >= 9 ORDER BY cid",
-        )
-        .expect("prepare");
-    let columns: Vec<(String, String, i64, Option<String>, i64)> = statement
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })
-        .expect("query")
-        .collect::<Result<_, _>>()
-        .expect("read the columns");
-    let expected: Vec<_> = COLUMNS_2
-        .iter()
-        .map(|name| ((*name).to_owned(), "BLOB".to_owned(), 0, None, 0))
-        .collect();
-    assert_eq!(columns, expected, "nullable, with no default and no key");
-    drop(statement);
-    drop(connection);
-    case.remove();
-}
-
-/// A store of layout 1 that holds a record is refused by `open` and by `from_connection` after every landed
-/// reason, and the refusal leaves the store file and its log as they were and attempts no write. The same store
-/// with its record deleted moves to layout 2.
-#[test]
-fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
-    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
-
-    let mut case = scratch::Scratch::new(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "store-file-populated-older",
-    );
-    let (dir, newer) = (case.store("store"), case.store("newer_form_level"));
-    for at in [&dir, &newer] {
-        fs::create_dir(at).expect("make the store directory");
-        fs::set_permissions(at, fs::Permissions::from_mode(0o700)).expect("set 0700");
-        layout_1(&at.join(FILE_NAME), "UTF-8");
-    }
-    let path = dir.join(FILE_NAME);
-    let writer = Connection::open(&path).expect("open a writer");
-    writer
-        .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-        .expect("keep the log at close");
-    writer
-        .execute_batch("INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, x'aa')")
-        .expect("write a record at layout 1");
-    drop(writer);
-    let before = store_and_log(&dir);
-    assert!(
-        before.1.as_ref().is_some_and(|log| !log.is_empty()),
-        "the record stands in the log"
-    );
-    let refused = OpenError::PopulatedOlderLayout { found: 1, least: 2 };
-    let opened = SqliteStore::open(&dir, clock());
-    assert_refusal_keeps_the_files(&dir, &before, opened, &refused, "open");
-    let mut connection = Connection::open(&path).expect("open the store");
-    let seen = recorder(&mut connection);
-    let adopted = SqliteStore::from_connection(connection, clock());
-    assert_refusal_keeps_the_files(&dir, &before, adopted, &refused, "from_connection");
-    let actions = seen.lock().expect("lock the record").clone();
-    assert!(writes(&actions).is_empty(), "{:?}", writes(&actions));
-    let begin = last_position(&actions, "Transaction", "Begin");
-    let check = position(&actions, "Read", "table_name: \"record\"");
-    let rollback = last_position(&actions, "Transaction", "Rollback");
-    assert!(
-        matches!((begin, check, rollback), (Some(a), Some(b), Some(c)) if a < b && b < c),
-        "the first read of the record table stands inside the migration's transaction: {actions:?}"
-    );
-
-    Connection::open(&path)
-        .expect("open the populated store")
-        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .expect("empty the log");
-    let bytes = fs::read(&path).expect("read the checkpointed store");
-    let mut connection = Connection::open(&path).expect("open for adoption");
-    let committed = Arc::new(Mutex::new(None));
-    let saved = Arc::clone(&committed);
-    let wal = dir.join(format!("{FILE_NAME}-wal"));
-    let peer_path = path.clone();
-    connection
-        .trace_v2(
-            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_CLOSE,
-            Some(move |_: rusqlite::trace::TraceEvent<'_>| {
-                assert!(fs::read(&wal).expect("read the empty log").is_empty());
-                let peer = Connection::open(&peer_path).expect("open a peer at close");
-                peer.execute_batch("UPDATE record SET version = version + 1")
-                    .expect("commit at close");
-                drop(peer);
-                *saved.lock().unwrap() = Some(fs::read(&wal).expect("read the peer's log"));
-            }),
-        )
-        .expect("install the close hook");
-    let adopted = SqliteStore::from_connection(connection, clock());
-    let frames = committed
-        .lock()
-        .unwrap()
-        .take()
-        .expect("peer committed at close");
-    assert_eq!(commit_frames(&frames), 1);
-    assert_refusal_keeps_the_files(
-        &dir,
-        &(Some(bytes), Some(frames)),
-        adopted,
-        &refused,
-        "peer commit during close",
-    );
-
-    Connection::open(newer.join(FILE_NAME))
-        .and_then(|connection| {
-            connection.execute_batch(
-                "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, x'aa');
-                 UPDATE meta SET form_level = 2;",
-            )
-        })
-        .expect("write a record and a newer form level");
-    assert_eq!(
-        SqliteStore::open(&newer, clock()).expect_err("two reasons"),
-        OpenError::NewerFormLevel { found: 2, known: 1 },
-        "a landed reason comes first"
-    );
-
-    Connection::open(&path)
-        .and_then(|connection| connection.execute_batch("DELETE FROM record"))
-        .expect("delete the record");
-    drop(SqliteStore::open(&dir, clock()).expect("the empty store moves"));
-    assert_eq!(layout_of(&path), (pinned_schema(), 2, (1, 2, 1, 0)));
-    case.remove();
-}
-
-/// A store of layout 1 that holds one record is refused by `open` with its files as they were, for a record of
-/// each kind.
-#[test]
-fn a_store_of_layout_1_with_one_record_of_any_kind_is_refused() {
-    let mut case = scratch::Scratch::new(
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
-        "store-file-populated-kinds",
-    );
-    let refused = OpenError::PopulatedOlderLayout { found: 1, least: 2 };
-    for kind in RecordKind::ALL {
-        let dir = case.store(&format!("kind_{}", kind.code()));
-        fs::create_dir(&dir).expect("make the store directory");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("set 0700");
-        let path = dir.join(FILE_NAME);
-        layout_1(&path, "UTF-8");
-        Connection::open(&path)
-            .and_then(|connection| {
-                connection.execute(
-                    "INSERT INTO record (kind, key, version, body) VALUES (?1, x'01', 1, x'aa')",
-                    [kind.code()],
-                )
-            })
-            .expect("write a record at layout 1");
-        let before = store_and_log(&dir);
-        let opened = SqliteStore::open(&dir, clock());
-        let name = format!("a store that holds one {kind:?}");
-        assert_refusal_keeps_the_files(&dir, &before, opened, &refused, &name);
-    }
-    case.remove();
 }

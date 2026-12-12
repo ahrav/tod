@@ -407,25 +407,6 @@ mod tests {
             self.inner.open_waits_of_task(task, after, limit)
         }
 
-        fn records_with(
-            &self,
-            entry: &tod_core::ports::record_store::IndexEntry,
-            after: Option<&Key>,
-            limit: tod_core::ports::record_store::PageLimit,
-        ) -> Result<Vec<Versioned>, PortError> {
-            self.inner.records_with(entry, after, limit)
-        }
-
-        fn records_due(
-            &self,
-            index: tod_core::ports::record_store::DueIndex,
-            through: Timestamp,
-            after: Option<&(Timestamp, Key)>,
-            limit: tod_core::ports::record_store::PageLimit,
-        ) -> Result<Vec<Versioned>, PortError> {
-            self.inner.records_due(index, through, after, limit)
-        }
-
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
             *locked(&self.attempts) += 1;
             self.inner.commit(transaction)?;
