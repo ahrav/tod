@@ -792,20 +792,8 @@ fn submits_overlapping<R: Copy + Send + Sync>(
     correlation: CorrelationId,
     request: R,
 ) {
-    let barrier = Barrier::new(8);
-    let answers: Vec<_> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                scope.spawn(|| {
-                    barrier.wait();
-                    submit(correlation, request)
-                })
-            })
-            .collect();
-        threads
-            .into_iter()
-            .map(|thread| thread.join().expect("a submitting thread returns"))
-            .collect()
+    let answers = released_together(8, &|_| std::thread::Builder::new(), &|| {
+        submit(correlation, request)
     });
     let count = |answer| answers.iter().filter(|given| **given == Ok(answer)).count();
     let (new, duplicate) = (count(Submitted::New), count(Submitted::Duplicate));
@@ -813,6 +801,44 @@ fn submits_overlapping<R: Copy + Send + Sync>(
         new == 1 && duplicate == 7,
         "{OVERLAP_RULE}; {new} answered New and {duplicate} Duplicate"
     );
+}
+
+/// Workers enter `work` only after all `threads` workers reach the barrier. When a worker fails to start, the
+/// started workers return without calling `work`, and the function panics.
+fn released_together<T: Send>(
+    threads: usize,
+    builder: &dyn Fn(usize) -> std::thread::Builder,
+    work: &(dyn Fn() -> T + Sync),
+) -> Vec<T> {
+    let barrier = Barrier::new(threads);
+    let all_started = Mutex::new(false);
+    std::thread::scope(|scope| {
+        // This guard holds each started worker at the flag until every start has returned.
+        let mut started = all_started.lock().unwrap_or_else(PoisonError::into_inner);
+        let spawned: std::io::Result<Vec<_>> = (0..threads)
+            .map(|index| {
+                builder(index).spawn_scoped(scope, || {
+                    let go = *all_started.lock().unwrap_or_else(PoisonError::into_inner);
+                    go.then(|| {
+                        barrier.wait();
+                        work()
+                    })
+                })
+            })
+            .collect();
+        *started = spawned.is_ok();
+        drop(started);
+        spawned
+            .expect("each thread of the overlap rule starts")
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .expect("a submitting thread returns")
+                    .expect("every thread passed the barrier")
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]

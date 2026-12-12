@@ -6,11 +6,13 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::time::Duration;
 
 use super::{
     FIRST_RULE, InMemoryRunner, OVERLAP_RULE, PeerMove, RunEnd, RunEvent, RunPoll, Runner,
-    ScriptedPeer, Submitted, SuiteScript, conformance_polls, submits_once, submits_overlapping,
+    ScriptedPeer, Submitted, SuiteScript, conformance_polls, released_together, submits_once,
+    submits_overlapping,
 };
 use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{ContentHash, CorrelationId, TaskId, Timestamp};
@@ -777,6 +779,46 @@ fn the_poll_suite_fails_an_answer_that_reaches_every_asking_run() {
     the_poll_suite_fails(
         Fault::AnswersEveryAsker,
         "an answer to one run leaves another run's request outstanding",
+    );
+}
+
+#[test]
+fn the_overlap_rule_ends_when_one_of_its_threads_fails_to_start() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&calls);
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        let message = panic_message(|| {
+            released_together(
+                8,
+                &|index| {
+                    let builder = std::thread::Builder::new();
+                    if index == 7 {
+                        // The test requests an oversized stack to trigger a start failure for the eighth
+                        // thread.
+                        builder.stack_size(1 << (usize::BITS - 2))
+                    } else {
+                        builder
+                    }
+                },
+                &|| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        });
+        let _ = done.send(message);
+    });
+    let message = ended
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the rule ends once a thread fails to start");
+    assert!(
+        message.starts_with("each thread of the overlap rule starts"),
+        "the rule panics with the start failure: {message}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the seven started threads return before the barrier"
     );
 }
 
