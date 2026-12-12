@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 const ROLE: &str = "TOD_KILL_ROLE";
 const DIR: &str = "TOD_KILL_DIR";
+/// `Child::start` sets this to its own process id, and a child acts on its role only under that parent.
+const PARENT: &str = "TOD_KILL_PARENT";
 /// Every protocol line opens with this token, since the test harness prints other text on the same pipe.
 const TOKEN: &str = "@tod-kill ";
 /// Each wait of the parent ends by this deadline, for every seed.
@@ -66,9 +68,16 @@ impl Draws {
     }
 }
 
-/// The role the parent gave this process, `None` in the parent.
+/// `role()` returns `None` when `TOD_KILL_ROLE` is unset or contains invalid Unicode. For a role, it requires
+/// `TOD_KILL_PARENT` to match the parent's process id, and panics before returning the role otherwise.
 pub fn role() -> Option<String> {
-    std::env::var(ROLE).ok()
+    let role = std::env::var(ROLE).ok()?;
+    let parent = std::os::unix::process::parent_id().to_string();
+    assert!(
+        std::env::var(PARENT).is_ok_and(|marker| marker == parent),
+        "the role {role} is inherited: TOD_KILL_PARENT names another process than the parent {parent}"
+    );
+    Some(role)
 }
 
 /// The directory the parent gave this child.
@@ -114,6 +123,7 @@ impl Child {
         let mut command = Command::new("sh");
         command
             .arg("-c")
+            // `exec` keeps the shell's process id, so the child's parent stays this process.
             .arg(format!("umask {mask:03o} && exec \"$0\" \"$@\""))
             .arg(exe)
             .args([test, "--exact", "--nocapture", "--test-threads=1"]);
@@ -124,6 +134,7 @@ impl Child {
         let mut process = command
             .env(ROLE, role)
             .env(DIR, dir)
+            .env(PARENT, std::process::id().to_string())
             .env("TOD_SEED", seed.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

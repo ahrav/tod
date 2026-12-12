@@ -3287,6 +3287,9 @@ and opens a spool by the one-name relative path `file:spool` from a child that s
 directory, since a test process shares its working directory among its threads. `tests/harness.rs` holds the
 harness's own rules: a `TOD_SEED` that does not parse fails a case, the draws of a seed are pinned to
 SplitMix64's published values so a recorded seed replays its plan, and a draw reaches both ends of its range.
+A child acts on its kill role only where `TOD_KILL_PARENT` holds its parent's process id, which
+`Child::start` sets, so a test process that inherits the role and directory fails its case instead of
+exiting 0 at the end of its standard input; `tests/harness.rs` pins that rule.
 Both files stand apart from the graded filters.
 
 Each scratch case owns its tree under a stable parent. When recording a name and again before removing it,

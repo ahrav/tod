@@ -144,6 +144,42 @@ fn a_draw_covers_its_range_with_both_ends() {
     }
 }
 
+const INHERITED: &str = "an_inherited_role_fails_the_case";
+
+/// A process acts on the kill harness's role only where `TOD_KILL_PARENT` names its parent process, which
+/// `Child::start` sets.
+#[test]
+fn an_inherited_role_fails_the_case() {
+    if kill::role().is_some() {
+        kill::report("started");
+        kill::block();
+    }
+    let case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "inherited-role");
+    for marker in [None, Some("1")] {
+        let mut command = Command::new(std::env::current_exe().expect("the test binary's path"));
+        command
+            .args([INHERITED, "--exact", "--nocapture", "--test-threads=1"])
+            .env("TOD_KILL_ROLE", "child")
+            .env("TOD_KILL_DIR", case.path())
+            .env_remove("TOD_KILL_PARENT")
+            .stdin(Stdio::null());
+        if let Some(marker) = marker {
+            command.env("TOD_KILL_PARENT", marker);
+        }
+        let output = command.output().expect("run the child");
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && !printed.contains("@tod-kill started")
+                && format!("{printed}{errors}").contains("TOD_KILL_PARENT names another process"),
+            "an inherited role with the marker {marker:?} fails before its work: {} {printed} {errors}",
+            output.status
+        );
+    }
+    case.remove();
+}
+
 #[test]
 fn a_tally_fails_unless_every_planned_site_is_reached_killed_and_checked() {
     let tally = |planned, reached, killed, checked| Tally {
