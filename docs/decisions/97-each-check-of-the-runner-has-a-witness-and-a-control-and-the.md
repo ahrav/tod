@@ -25,5 +25,8 @@ above the enrolled function, and the attribute inside a block comment above it. 
 a proof function elsewhere in the crate whose name contains the harness's name stands outside it, and the
 filter selects that function too.
 
-These checks bind the lane to the recorded statement within its bounds and assumptions. Counting covers does not compare their
+The source test fixes the statement blocks of the three harnesses and does not exclude other code in the
+file, such as a local macro named like an assertion or an alias of an assumption. A change of
+`crates/tod-core/src/proofs.rs` is a file the formal stage selects, so the three harnesses run at such a head,
+and a reader who built none of it reads the change before it lands. Counting covers does not compare their
 conditions; changing a condition while keeping it satisfiable can preserve the count.
