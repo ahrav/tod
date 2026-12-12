@@ -83,7 +83,7 @@ pub struct IntakeSpool {
 struct LiveConnection {
     db: Connection,
     // Drop the SQLite connection before releasing its directory's live-handle lock.
-    _live: Option<File>,
+    live: Option<File>,
 }
 
 impl std::ops::Deref for LiveConnection {
@@ -232,9 +232,6 @@ impl IntakeSpool {
         sync(dir.parent().unwrap_or(dir), PARENT_SYNC)?;
         write_layout(&connection, base).map_err(OpenError::engine(LAYOUT))?;
         sync(dir, DIR_SYNC)?;
-        if let Some(live) = &live {
-            share(live, std::time::Instant::now())?;
-        }
         Self::adopt(connection, &dir.join(FILE_NAME), live, Some(base), &|_| {
             Ok(())
         })
@@ -301,7 +298,6 @@ impl IntakeSpool {
             if let Some(exclusive) = exclusive {
                 match check_quiescent(&path) {
                     Ok(base) => {
-                        share(&live, started)?;
                         let kept = kept(&connect, &path)?;
                         return Self::adopt(kept, &path, Some(live), Some(base), sync);
                     }
@@ -327,8 +323,8 @@ impl IntakeSpool {
         }
     }
 
-    /// `adopt` ends `create` and `open`. With the close checkpoint held, it checks the file on `connection`
-    /// again, registers the size check, sets `synchronous=FULL` and syncs `live` through `sync`. `path`
+    /// `adopt` rechecks the file on `connection` while it holds the close checkpoint. A first open keeps `live`'s
+    /// lock exclusive until `sync` has passed, and the connection closes before `live` releases the lock. `path`
     /// identifies the main database file.
     fn adopt(
         connection: Connection,
@@ -338,6 +334,10 @@ impl IntakeSpool {
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
+        let connection = LiveConnection {
+            db: connection,
+            live,
+        };
         connection
             .set_db_config(HOLD, true)
             .map_err(OpenError::engine(HOLD_STEP))?;
@@ -372,25 +372,23 @@ impl IntakeSpool {
             )
             .map_err(OpenError::engine("register delivery size check"))?;
         full(&connection)?;
-        if let Some(live) = &live
-            && let Err(error) = sync(live)
-        {
-            if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
-                connection
-                    .set_db_config(HOLD, false)
-                    .map_err(OpenError::engine(HOLD_STEP))?;
+        if let Some(live) = &connection.live {
+            if let Err(error) = sync(live) {
+                if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
+                    connection
+                        .set_db_config(HOLD, false)
+                        .map_err(OpenError::engine(HOLD_STEP))?;
+                }
+                return Err(OpenError::io(DIR_SYNC)(error));
             }
-            return Err(OpenError::io(DIR_SYNC)(error));
+            share(live, std::time::Instant::now())?;
         }
         connection
             .set_db_config(HOLD, false)
             .map_err(OpenError::engine(HOLD_STEP))?;
         Ok(Self {
             base,
-            connection: Mutex::new(Some(LiveConnection {
-                db: connection,
-                _live: live,
-            })),
+            connection: Mutex::new(Some(connection)),
         })
     }
 

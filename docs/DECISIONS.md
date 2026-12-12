@@ -5250,6 +5250,19 @@ power loss. `adopt` finds the log by the native path of `spool.db` that `open` a
 engine's text name of the file is none where a component of the path is no UTF-8; the case's row beneath a
 directory whose name holds the byte 0xff failed while the log was found through the engine's name.
 
+A first open keeps the directory's lock exclusive from its check through the kept connection's first read, which
+makes the log, and through the checked sync, and `adopt` turns the lock shared only once that sync has passed;
+`create` turns it shared at the same point. On a failed sync the connection closes before the directory handle
+drops and releases the lock. An opener that meets the lock retries until the busy timeout, and after the release
+it finds no log from the refused open: it cannot join the log of a first open whose sync failed, keep it, and
+take an append into it. The case `a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails`
+opens a second handle from inside the first open's failing sync; on the parent that handle took an append at
+B + 2 into that log, and with the change it answers `Failed` at the lock after the busy timeout and the log is
+gone once the first open returns. A join beside a live handle syncs its own handle under the shared lock as
+before, and a refused join still releases the close checkpoint for a log that one sample finds empty, so a peer
+that commits and closes between that sample and the refused connection's close has its frames folded into the
+file by that close, which then removes the log.
+
 ### The spool's writes keep the log within the frame bound
 
 This adds to "The frame guard counts a long log by its header's page size" and to the sentence of "The spool takes

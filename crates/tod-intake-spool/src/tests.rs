@@ -3901,6 +3901,54 @@ fn a_failed_sync_on_a_first_open_takes_the_log_it_made_away() {
     case.remove();
 }
 
+/// The first opener holds the exclusive lock through its directory sync and, on its failure, through the
+/// connection's close, so the log is gone before another opener can take a handle on it.
+#[test]
+fn a_second_opener_gets_no_handle_on_the_log_of_a_first_open_whose_sync_fails() {
+    use std::cell::RefCell;
+    let mut case = case("held-sync-second-opener");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    assert!(super::absent(&log), "a clean close removes the log");
+    let second = RefCell::new(None);
+    let failed = |_: &File| {
+        let made = !super::absent(&log);
+        let joined = IntakeSpool::open(&dir).map(|handle| handle.append(&name, &arrival("b")));
+        *second.borrow_mut() = Some((made, joined));
+        Err(std::io::Error::from_raw_os_error(5))
+    };
+    let refused = IntakeSpool::enter(&dir, connect, |at: &Path| File::open(at), &failed);
+    let (made, joined) = second.take().expect("the first open syncs its handle");
+    assert!(made, "the first open's log stands while its sync runs");
+    assert_eq!(
+        joined,
+        Err(OpenError::Failed {
+            step: super::LIVE,
+            code: 0
+        }),
+        "the second opener meets the exclusive lock until the busy timeout: no handle, no append"
+    );
+    assert_eq!(
+        refused.map(drop),
+        Err(OpenError::Failed {
+            step: super::DIR_SYNC,
+            code: 5
+        }),
+        "the first open refuses"
+    );
+    assert!(
+        super::absent(&log),
+        "the refused connection closes before the lock's release and takes the log away"
+    );
+    let opened = IntakeSpool::open(&dir).expect("the next open");
+    assert_eq!(opened.last(&name), Ok(at(BASE + 1)), "the delivery stands");
+    drop(opened);
+    case.remove();
+}
+
 /// Three or more openers of a refused file with no live handle each refuse it, and `spool.db` keeps its bytes,
 /// whatever order their locks and checks take. One opener's operational connection can create or rebuild the
 /// log's index, the race that the entry "The spool directory's own lock admits a handle" of `docs/DECISIONS.md`
