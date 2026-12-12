@@ -1681,6 +1681,41 @@ fn a_failed_sync_stops_create_and_open_takes_the_spool_only_after_the_layout_com
     }
 }
 
+/// The socket makes the kept handle's sync return EINVAL after `sync_dir` succeeds on `dir`.
+#[test]
+fn create_syncs_its_kept_directory_handle_before_the_layout_commits() {
+    let mut case = case("kept-handle-sync");
+    let dir = unlaid(&mut case);
+    let connection = connect(&dir.join(FILE_NAME)).expect("connect");
+    let steps = std::sync::Mutex::new(Vec::new());
+    let sync = |path: &Path, step: &'static str| {
+        steps.lock().expect("the steps").push(step);
+        super::sync_dir(path, step)
+    };
+    let (kept, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+    let kept = File::from(std::os::fd::OwnedFd::from(kept));
+    let base = i64::try_from(BASE).expect("fits");
+    let failed = IntakeSpool::lay(connection, &dir, base, sync, Some(kept)).map(drop);
+    assert_eq!(
+        (failed, steps.into_inner().expect("the steps")),
+        (
+            Err(OpenError::Failed {
+                step: super::DIR_SYNC,
+                code: 22
+            }),
+            vec![super::DIR_SYNC]
+        ),
+        "create stops at the kept handle's sync, after the directory's sync by path and before its parent's"
+    );
+    assert_eq!(header(&dir), (0, 0, 0), "the file holds no layout");
+    assert_eq!(
+        IntakeSpool::open(&dir).map(drop),
+        Err(OpenError::ApplicationId { found: 0 }),
+        "open refuses what create left"
+    );
+    case.remove();
+}
+
 #[test]
 fn one_byte_file_with_sidecars_is_refused_intact() {
     let mut case = case("one-byte-sidecars");

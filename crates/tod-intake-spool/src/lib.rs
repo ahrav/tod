@@ -145,8 +145,9 @@ impl IntakeSpool {
     /// of 0 or of 2^43 milliseconds or more before it touches a path, then a path that exists. It makes `dir`
     /// with mode 0700 and `spool.db` empty with mode 0600, whatever the umask, and syncs the file. On the
     /// engine's connection it sets and reads back `synchronous=FULL`, switches to the write-ahead log and reads
-    /// once, which makes the log and its index, then syncs `dir` and its parent so the directory entries for
-    /// `spool.db`, its log and `dir` are durable before the layout transaction commits. One transaction writes
+    /// once, which makes the log and its index, then syncs `dir` by path, the handle on `dir` it opened before
+    /// `spool.db` existed, and `dir`'s parent, before the layout transaction commits. The handle's sync reports a
+    /// writeback error of `dir` recorded since that open. One transaction writes
     /// the application id, the layout step's tables, the base row and the layout number, and a last sync of `dir`
     /// follows it. `create` holds `dir`'s advisory lock exclusively from its first entry to that last sync.
     ///
@@ -202,7 +203,8 @@ impl IntakeSpool {
     }
 
     /// `lay` runs `create`'s steps on the engine's connection to the empty file: `synchronous=FULL`, the switch
-    /// to the write-ahead log, a sync of `dir` and of its parent through `sync`, the layout transaction, a last
+    /// to the write-ahead log, a call to `sync` for `dir`, a sync of the directory handle when `live` is `Some`, a
+    /// call to `sync` for `dir`'s parent, the layout transaction, a last
     /// sync of `dir`, and `adopt`. It keeps the connection's hooks and takes `sync` as an argument, so the unit
     /// tests reach a refused commit of the switch and the order of the syncs around the layout's commit.
     fn lay(
@@ -229,6 +231,10 @@ impl IntakeSpool {
             .map_err(OpenError::engine(WAL))?;
         // The directory's sync also covers the engine's unlink of the journal that the switch to the log used.
         sync(dir, DIR_SYNC)?;
+        // `create` propagates any sync error from `live` before committing the layout.
+        if let Some(live) = &live {
+            live.sync_all().map_err(OpenError::io(DIR_SYNC))?;
+        }
         sync(dir.parent().unwrap_or(dir), PARENT_SYNC)?;
         write_layout(&connection, base).map_err(OpenError::engine(LAYOUT))?;
         sync(dir, DIR_SYNC)?;
