@@ -1,8 +1,8 @@
 use tod_core::machines;
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::records::{
-    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Task, TaskState,
+    CorrelationId, Key, Operation, OperationId, OperationState, Receipt, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{EffectRequest, Lease, Question};
 
@@ -43,8 +43,6 @@ pub(crate) fn operation_id(task: &Task, request: &EffectRequest) -> OperationId 
     )
 }
 
-/// A destination error of kind `Unavailable` took no effect, so the operation stays `Dispatched`; `Refused` is
-/// the destination's definite refusal; every other kind leaves the outcome unknown.
 fn delivery_outcome(
     delivered: Result<Receipt, PortError>,
 ) -> Result<(OperationState, Option<Receipt>), KernelError> {
@@ -290,7 +288,7 @@ impl Kernel {
     }
 
     /// Writes the receipt under the operation's version with no fence, so a receipt lands after a cancel or a
-    /// takeover. A repeated receipt changes nothing.
+    /// takeover. The caller must supply a receipt the destination issued for `operation`.
     pub fn record_receipt(
         &self,
         operation: OperationId,
@@ -320,6 +318,36 @@ impl Kernel {
             }
             None => Ok(stored.state),
         }
+    }
+
+    /// Reconciles each `Dispatched` or `Unknown` operation of the task, in ascending id order, after paging the
+    /// `OperationTask` index to its end. `reconcile_task` uses destination lookups and can run on an unleased
+    /// task. Each confirmation is a commit of its own, and `reconcile` reads each row again, so a row another
+    /// handle settled first keeps its stored state. A row whose write is absent stays as stored. If the index
+    /// holds no operation of the task, `reconcile_task` returns `Ok(())` regardless of whether the task row
+    /// exists.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` for a failed index read, row read or lookup, and `Contended` for an outcome commit that
+    /// conflicts through every attempt. The first error ends the call with earlier confirmations stored and the
+    /// later rows as they stand.
+    pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
+        let open = self.select_indexed(&IndexEntry::OperationTask(task), |row| {
+            let Record::Operation(operation) = row.record() else {
+                return Err(KernelError::Unavailable);
+            };
+            Ok(match operation.state {
+                OperationState::Dispatched | OperationState::Unknown => Some(operation.id),
+                OperationState::Intended | OperationState::Confirmed | OperationState::Failed => {
+                    None
+                }
+            })
+        })?;
+        for id in open {
+            self.reconcile(id)?;
+        }
+        Ok(())
     }
 }
 
