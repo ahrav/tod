@@ -1359,13 +1359,15 @@ mod acceptance {
             let served = put_quiet(&rig, Quiet::Subject, rig.scope, home);
             let unseen = ScopeId::mint(rig.at(), rig.draw()).unwrap();
             let denied = put_quiet(&rig, Quiet::Subject, unseen, CompartmentId::of(unseen));
+            let (served_row, denied_row) = (rig.row(&served), rig.row(&denied));
             let assert_proposer_access = |when: &str| {
                 let call = || kernel.dispatch(&lease, mailed);
                 assert_refused(observer, caller, scripted, PUBLISH, call);
                 let call = || kernel.read(task, &denied);
                 assert_refused(observer, caller, scripted, READ, call);
                 let read = kernel.read(task, &served);
-                assert_eq!(read, Ok(rig.row(&served).into_record()), "{run}: {when}");
+                assert_eq!(read, Ok(served_row.clone().into_record()), "{run}: {when}");
+                assert_eq!(rig.row(&served), served_row, "{run}: {when}");
             };
             assert_eq!(
                 facts(&rig, task),
@@ -1427,13 +1429,22 @@ mod acceptance {
             assert_proposer_access("after the proposals");
             let mut root = scope_reading(&rig, rig.scope, None, &[]);
             root.authority = root.authority.with_publish(mail);
-            rig.put(Record::Scope(root));
+            rig.put(Record::Scope(root.clone()));
             let granted = kernel.dispatch(&lease, mailed);
             assert_eq!(
                 granted,
                 Ok(OperationState::Confirmed),
                 "{run}: the owner's grant lifts the block"
             );
+            root.authority = root.authority.with_read(CompartmentId::of(unseen));
+            rig.put(Record::Scope(root));
+            let read = kernel.read(task, &denied);
+            assert_eq!(
+                read,
+                Ok(denied_row.clone().into_record()),
+                "{run}: a grant of its compartment serves the denied subject"
+            );
+            assert_eq!(rig.row(&denied), denied_row, "{run}");
 
             let proposal = || ChangeRequest::new(Key::Scope(rig.scope), b"widen".to_vec());
             let renewed = kernel.claim(task).unwrap();
