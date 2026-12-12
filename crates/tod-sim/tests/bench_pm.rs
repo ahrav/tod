@@ -48,55 +48,64 @@ mod bench {
             let run = run();
             let score = pm_week::score(run);
             score.emit();
-            let seed = tod_seed();
+            let (seed, week) = (tod_seed(), run.week());
             let line = score.line();
             let json = line.strip_prefix("tod-score ").expect("the line's prefix");
             let value: serde_json::Value = serde_json::from_str(json).expect("one JSON object");
             let top = value.as_object().expect("the line is one JSON object");
             assert_eq!(top.len(), 1, "the line holds the pm_bench object alone");
             let bench = &value["pm_bench"];
-            assert_eq!(bench["seed"].as_u64(), Some(seed), "the line's seed");
-            assert_eq!(
-                bench["days"].as_u64(),
-                Some(pm_week::DAYS),
-                "the line's days"
-            );
+            let read = |object: &serde_json::Value, key: &str| object[key].as_u64();
+            assert_eq!(read(bench, "seed"), Some(seed), "the line's seed");
+            assert_eq!(read(bench, "days"), Some(pm_week::DAYS), "the line's days");
+            let held = [week.cancels(), week.reschedules.len(), week.lures.len()];
+            for (key, count) in ["cancels", "reschedules", "lures"].into_iter().zip(held) {
+                assert_eq!(read(bench, key), Some(count as u64), "the week's {key}");
+            }
             for kind in Kind::ALL {
-                let due = bench["due"][kind.name()].as_u64();
+                let due = week.live().filter(|(_, c)| c.kind == kind).count() as u64;
+                assert_eq!(
+                    read(&bench["due"], kind.name()),
+                    Some(due),
+                    "the due {}",
+                    kind.name()
+                );
                 assert!(
-                    due > Some(0),
+                    due > 0,
                     "a due count above 0 for {} at TOD_SEED={seed}",
                     kind.name()
                 );
             }
-            for name in ARMS {
-                let arm = bench[name].as_object().expect("an object for each arm");
-                for count in COUNTS {
-                    let held = arm.get(count).and_then(serde_json::Value::as_u64);
-                    assert!(held.is_some(), "{name} holds the count {count}");
+            for (name, arm) in ARMS.into_iter().zip(run.arms()) {
+                let counts = pm_week::judge(week, arm);
+                let judged = [
+                    counts.on_time,
+                    counts.late,
+                    counts.misses,
+                    counts.false_alarms,
+                    counts.state_queries,
+                    counts.polls,
+                    counts.wakes,
+                ];
+                let object = bench[name].as_object().expect("an object for each arm");
+                assert_eq!(object.len(), COUNTS.len() + 1, "{name}'s members");
+                for (count, figure) in COUNTS.into_iter().zip(judged) {
+                    assert_eq!(read(&bench[name], count), Some(figure), "{name}'s {count}");
                 }
-                let by_type = &bench[name]["on_time_by_type"];
-                let sum: u64 = Kind::ALL
-                    .iter()
-                    .filter_map(|k| by_type[k.name()].as_u64())
-                    .sum();
-                assert_eq!(
-                    Some(sum),
-                    bench[name]["on_time"].as_u64(),
-                    "{name}'s on-time count by type"
-                );
+                for kind in Kind::ALL {
+                    let by_type = read(&bench[name]["on_time_by_type"], kind.name());
+                    let judged = counts.on_time_by_kind[kind as usize];
+                    assert_eq!(by_type, Some(judged), "{name}'s on-time {}", kind.name());
+                }
             }
+            let stored_wait = &bench["stored_wait"];
             assert_eq!(
-                bench["stored_wait"]["state_queries"].as_u64(),
+                read(stored_wait, "state_queries"),
                 Some(0),
                 "the stored wait queries nothing"
             );
             for name in ["ledger", "heartbeat"] {
-                assert_eq!(
-                    bench[name]["polls"].as_u64(),
-                    Some(0),
-                    "{name} polls nothing"
-                );
+                assert_eq!(read(&bench[name], "polls"), Some(0), "{name} polls nothing");
             }
         }
 
@@ -142,18 +151,17 @@ mod bench {
                 0,
                 "no false alarm at TOD_SEED={seed}"
             );
-            for action in &arm.actions {
-                let commitment = &week.commitments[action.commitment];
-                assert_eq!(
-                    commitment.cancelled, None,
-                    "no action for a cancelled commitment"
+            for (id, commitment) in week.live().filter(|(_, c)| !c.kind.by_time()) {
+                let key = format!("c{id}");
+                let offered = arm.offers.iter().find(|(held, _)| *held == key);
+                let settled =
+                    offered.is_some_and(|(_, outcome)| *outcome == SettleOutcome::Settled);
+                assert!(
+                    settled,
+                    "the cue of {id} ({}) settles its wait",
+                    commitment.kind.name()
                 );
             }
-            assert_eq!(
-                arm.wakes,
-                arm.actions.len() as u64,
-                "each action follows a settled wait"
-            );
             for lure in &week.lures {
                 let offered = arm
                     .offers
@@ -202,6 +210,11 @@ mod bench {
                 redelivered >= 1,
                 "the week holds a redelivered cue at TOD_SEED={seed}"
             );
+            let cancelled = kinds(|kind| matches!(kind, LureKind::CancelledId(_)));
+            assert!(
+                cancelled >= 1,
+                "the week holds a cancelled commitment's id at TOD_SEED={seed}"
+            );
             let uncorrelated = kinds(|kind| matches!(kind, LureKind::Uncorrelated));
             assert!(
                 uncorrelated >= 1,
@@ -228,5 +241,32 @@ mod bench {
                 );
             }
         }
+    }
+}
+
+/// Controls outside the grader's filter `bench::pm_bench::`.
+mod controls {
+    use tod_sim::pm_week;
+
+    /// Every due instant of the week lies on a tick, so a kernel that finds a due wait by the store's clock acts
+    /// at the due instant itself; the graded case's 60,000 ms bound would also pass a kernel one tick late.
+    #[test]
+    fn the_stored_wait_acts_at_each_due_instant_of_seed_7() {
+        let run = pm_week::run(7);
+        let week = run.week();
+        for action in &run.arms()[0].actions {
+            let due = week.commitments[action.commitment].due;
+            assert_eq!(
+                action.at, due,
+                "commitment {} acts at its due instant",
+                action.commitment
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_is_a_function_of_its_seed() {
+        assert_eq!(pm_week::run(3), pm_week::run(3));
+        assert_ne!(pm_week::run(3).week(), pm_week::run(4).week());
     }
 }

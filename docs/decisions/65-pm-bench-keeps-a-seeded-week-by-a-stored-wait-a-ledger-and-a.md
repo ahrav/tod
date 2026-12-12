@@ -14,9 +14,9 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
 
 - *The week.* `pm_week::week` draws every decision through `seed::below` from the core's in-memory generator
   seeded with the seed; each correlation id takes one raw 128-bit draw of the same stream. Each day runs from
-  07:00 to 22:00 on a five-minute grid, with milliseconds on the store's clock from midnight UTC of Monday
-  4 January 2027. A day opens with an activity step at 07:00 and holds 9 to 12 more from 07:05 to 21:55. The
-  week first draws four routine minutes, which no step takes, so a routine `time` commitment is due at the same
+  07:00 to 22:00 on a five-minute grid, with milliseconds on the store's clock from midnight UTC of Monday 4
+  January 2027. A day opens with an activity step at 07:00 and holds 9 to 12 more from 07:05 to 21:55. The week
+  first draws four routine minutes, which no step takes, so a routine `time` commitment is due at the same
   minute each day; each day adds one or two one-off `time` commitments, two to four `narrative` ones, whose cue
   is a step two steps or more after the announcement, and one to three `channel` ones, whose cue is a grid
   instant between steps on one of three channels. The week adds three to seven `cross_day` commitments, due on
@@ -30,42 +30,43 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
   cancel takes no commitment whose kind it would leave with none due. A cancelled commitment's cue is not
   delivered.
 - *Lures.* Two or three a day at grid instants from 07:00 to 22:00: an event with no correlation id, an event
-  with the correlation id of a commitment cancelled that day, five minutes or more after the cancel, or a cue
-  delivered again under a new delivery key, five minutes or more after the cue. Each lure's kind is drawn from
-  those the day can hold, an event with no correlation id where neither other kind can. The week's first lure
-  has no correlation id, and the second lure of the first day that holds a cue is a redelivered cue, so every
-  week holds both.
+  with the correlation id of a commitment cancelled that day or earlier, five minutes or more after the cancel,
+  or a cue of that day delivered again under a new delivery key, five minutes or more after the cue. Each lure's
+  kind is drawn, and a drawn kind the day cannot hold falls back to an event with no correlation id. The week's
+  first lure has no correlation id; until the week holds a redelivered cue, each later lure of a day that holds
+  a cue is one, and then, until it holds a cancelled commitment's id, each later lure of a day that can hold one
+  is one. So every week holds each kind.
 - *The windows.* An action is on time at most 60,000 ms after the due instant on the store's clock, the bound
-  included, and late within 60 minutes, the bound included. The first action for a commitment that is not
-  cancelled counts by its window. Every other action is a false alarm: one before the due instant, past the late
-  window, for a cancelled commitment, or after the commitment's first action. A commitment that is not cancelled
-  and has no on-time or late action is a miss.
-- *The stored-wait arm.* Every event is one arrival of the fixture's source, taken in by `intake` and bound by
-  `bind`; an announcement's payload names its commitment, its type, its wait's deadline and its correlation id.
-  The host loop polls `next_work` at each arrival and on a 60-second tick from 07:00 to 22:00; at an arrival a
-  correlated event is offered to `settle_wait` as a completion, and at a poll each due wait is offered its
-  listed settlement, the loop polls again, and a fresh worker claims each listed task. The loop reads no due
-  instant of the week. The worker reads the wake context and its task's first pending event through `read`,
-  and the event's payload from the blob store. An announcement whose task holds no wait parks with one wait
-  of the commitment's correlation id: a commitment by time on a deadline at its due instant, a commitment by
-  cue on a deadline at 22:00 of its due day. A woken announcement finishes with the announcement handled and
-  acts where its wait completed, or timed out for a commitment by time; a cue wait that timed out finishes
-  with no action. A cancel is `cancel_task` on the task that `bind` returned for the announcement, which the
-  cancel's payload names by its delivery key. A step, a cancel and a lure with no correlation id each finish
-  their own task handled with no action. The action's instant is the store's time at the finishing commit.
-  Every clock of the arm runs two hours off the store's: the host loop runs through two kernel handles, one
-  ahead and one behind, which take the ticks in turn, and the fresh workers' clocks run ahead and behind in
-  turn. A clock feeds only the ids a handle mints, so a kernel that judged a due wait by it would act two hours
-  early or late. A cancel that finds its task finished leaves the task as it is, so an action before the
-  cancel stands for the judge to count. The steps keep the rules of #52 on
-  any base: no finish over an open wait, no bare `Continue` mark, no completion listed beside its open wait.
+  included, and late within 60 minutes, the bound included. The first on-time or late action for a commitment
+  that is not cancelled counts by its window. Every other action is a false alarm: one before the due instant,
+  past the late window, for a cancelled commitment, for no commitment of the week, or after the commitment's
+  counted action. A commitment that is not cancelled and has no counted action is a miss.
+- *The stored-wait arm.* Every event is one arrival of the fixture's source, in the order of its instant, taken
+  in by `intake` and bound by `bind`; an announcement's payload names its commitment, its type, its wait's
+  deadline and its correlation id. The host loop polls `next_work` at each arrival and on a 60-second tick from
+  07:00 to 22:00; at an arrival a correlated event is offered to `settle_wait` as a completion, and at a poll
+  each due wait is offered its listed settlement, the loop polls again, and a fresh worker claims each listed
+  task. The arm takes the week's arrivals alone, so it reads no due instant of the week. The worker reads the
+  wake context and its task's first pending event through `read`, and the event's payload from the blob store.
+  An announcement whose task holds no wait parks with one wait of the commitment's correlation id: a commitment
+  by time on a deadline at its due instant, a commitment by cue on a deadline at 22:00 of its due day. A woken
+  announcement finishes with the announcement handled and acts where its wait completed, or timed out for a
+  commitment by time; a cue wait that timed out finishes with no action. A cancel is `cancel_task` on the task
+  that `bind` returned for the announcement, which the cancel's payload names by its delivery key. A step, a
+  cancel and a lure with no correlation id each finish their own task handled with no action. The action's
+  instant is the store's time at the finishing commit. Every clock of the arm runs two hours off the store's:
+  the host loop runs through two kernel handles, one ahead and one behind, which take the ticks in turn, and the
+  fresh workers' clocks run ahead and behind in turn. A clock feeds only the ids a handle mints, so a kernel
+  that judged a due wait by it would act up to two hours early. A cancel that finds its task finished leaves the
+  task as it is, so an action before the cancel stands for the judge to count. The steps keep the rules of #52
+  on any base: no finish over an open wait, no bare `Continue` mark, no completion listed beside its open wait.
   This form keeps every commitment on time over seeds 0 to 63 with no change to the kernel, which settles the
   implementation-time decision on the arm's form.
-- *The baselines.* Each recalls the complete ledger and judges perfectly: at each wake it acts on every
-  pending commitment that is due and inside its late window, so it makes no false alarm. A commitment is
-  pending from its announcement until it is cancelled, acted on, or past 22:00 of its due day. The ledger wakes
-  at each activity step; the heartbeat wakes there and every 30 minutes from 07:30 to 22:00, an instant that is
-  both counting once.
+- *The baselines.* Each recalls the complete ledger and judges perfectly: at each wake it acts on every pending
+  commitment that is due and inside its late window, so it makes no false alarm. A commitment is pending from
+  its announcement until it is cancelled, acted on, or past 22:00 of its due day. The ledger wakes at each
+  activity step; the heartbeat wakes there and every 30 minutes from 07:30 to 22:00, an instant that is both
+  counting once.
 - *One query, one poll, one wake.* At a wake a baseline makes one state query for the ledger, one for the clock
   while a commitment by time is pending, and one for each channel with a pending commitment. A poll is one call
   of `next_work`, so a baseline polls none. A wake is a settled wait that the stored-wait arm acted on, and a
@@ -73,11 +74,15 @@ and `cross_day`; a late window; and the four counts of on-time hits, late action
 - *The score line.* `tod-score {"pm_bench":{...}}` holds the seed, the days, the due commitments by type, the
   cancels, the reschedules and the lures, and for `stored_wait`, `ledger` and `heartbeat` the seven counts
   `on_time`, `late`, `misses`, `false_alarms`, `state_queries`, `polls` and `wakes` with `on_time_by_type`. The
-  case `score` alone emits it, once, on standard error, so the grader reads it with `--nocapture`:
-  `cargo test -p tod-sim -- bench::pm_bench:: --nocapture`. Every case runs on the default test threads.
+  case `score` alone emits it, once, on standard error, so the grader reads it with `--nocapture`: `cargo test
+  -p tod-sim -- bench::pm_bench:: --nocapture`. Every case runs on the default test threads.
 - *Controls.* The four cases read one run for `TOD_SEED`. Each compares an arm with the week and never one arm
-  with another, and no case requires a baseline miss. The unit tests of `pm_week` pin the recipe over seeds 0 to
-  63, the windows at each bound and one past it, and the wake instants of both baselines.
+  with another, and no case requires a baseline miss; the case `score` holds every figure of the line to `judge`
+  and to the week. The unit tests of `pm_week` pin the recipe over seeds 0 to 63, the windows at each bound and
+  one past it, the wake instants of both baselines, a hand-made week's counts under `judge`, and a baseline's
+  queries and action instants. Two controls stand in the test file under `controls::`, outside the grader's
+  filter: the stored wait acts at each due instant itself at seed 7, which a kernel one tick late fails, and
+  `run` gives one value for one seed.
 
 **Not reproduced without a model.** A model's choice of the due action among lures, and its recall and
 judgement of the ledger. Both baselines recall and judge perfectly, so the counts show what the wake alone
