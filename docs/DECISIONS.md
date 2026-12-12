@@ -6052,7 +6052,10 @@ and every new entry but `OperationTask` land here ahead of the verbs that call t
 follow build on one port and one layout step; a finish reads `OperationTask` now. It also replaces, in "The
 reference kernel's verb bodies", the sentence on `intake`'s one scan for each chunk and the word "scan" in the
 `intake_health` bullet: each plan of a chunk makes one `event_by_delivery` read for each distinct arrival key of
-the chunk, and health reads `pending_event_summary`. The SQLite adapter answers that read by an index seek, and
+the chunk, and health reads `pending_event_summary`. The chunk's commit checks each event those reads found at
+the version its read returned, so an event that a peer moves to another delivery id between the reads and the
+commit makes the commit a conflict, the chunk is planned again, and no two keys are acknowledged on one event.
+The SQLite adapter answers that read by an index seek, and
 the in-memory adapter filters the event kind, so a measure of intake names its adapter and still states the
 stored event count beside its rate. The health consistency checks and the finish refusal rules stay as
 recorded. It extends, in the same entry, the sentence on a row of another record variant: the kernel's two paged
