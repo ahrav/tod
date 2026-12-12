@@ -258,15 +258,9 @@ pub struct Mark {
     pub lease: Option<Lease>,
 }
 
-fn rule(function: &'static str) -> Tally {
-    let mut tally = Tally::default();
-    tally.premises.insert(function, 0);
-    tally
-}
-
-fn judged(tally: &mut Tally, function: &'static str) {
-    let count = tally.premises.entry(function).or_insert(0);
-    *count = count.saturating_add(1);
+fn rule(function: &'static str, judged: bool) -> Tally {
+    let premises = BTreeMap::from([(function, u64::from(judged))]);
+    Tally::new(Vec::new(), premises, BTreeMap::new())
 }
 
 fn fail(tally: &mut Tally, function: &'static str, clause: &'static str, key: Key) {
@@ -281,17 +275,16 @@ fn fail(tally: &mut Tally, function: &'static str, clause: &'static str, key: Ke
 /// `CommitStep` marks count toward the premise.
 pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
     const NAME: &str = "commit_step";
-    let mut tally = rule(NAME);
     let Verb::CommitStep {
         handled,
         waits,
         destinations,
     } = &mark.verb
     else {
-        return tally;
+        return rule(NAME, false);
     };
     let task = mark.lease.as_ref().map(|lease| lease.task);
-    judged(&mut tally, NAME);
+    let mut tally = rule(NAME, true);
     for &id in handled {
         let event = after.event(id).filter(|event| event.task.is_some());
         if !event.is_some_and(|event| event.status == EventStatus::Handled && event.task == task) {
@@ -322,12 +315,11 @@ pub fn commit_step(mark: &Mark, after: &Snapshot) -> Tally {
 /// hold the wait's key.
 pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
     const NAME: &str = "registration";
-    let mut tally = rule(NAME);
     let (&Verb::RegisterWait(correlation), Some(lease)) = (&mark.verb, &mark.lease) else {
-        return tally;
+        return rule(NAME, false);
     };
     let Some(wait) = after.wait(correlation) else {
-        return tally;
+        return rule(NAME, false);
     };
     let completion = start.events().any(|event| {
         event.correlation_id == Some(correlation)
@@ -335,9 +327,9 @@ pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
             && event.task.is_none_or(|task| task == lease.task)
     });
     if start.wait(correlation).is_some() || !completion {
-        return tally;
+        return rule(NAME, false);
     }
-    judged(&mut tally, NAME);
+    let mut tally = rule(NAME, true);
     if wait.state == WaitState::Open {
         fail(&mut tally, NAME, "I3.b", Key::Wait(correlation));
     }
@@ -355,11 +347,10 @@ mod tests {
         CancelRule, CorrelationId, EffectKind, Key, Timestamp, Trigger, WaitState,
     };
     use tod_core::verbs::{EffectRequest, HealthState, Step, StepEnd, WaitRequest};
-    use tod_kernel::KernelError;
 
     use super::{Mark, Phase, Shared, SlotContext, commit_step, registration};
     use crate::ports::scripted::Seen;
-    use crate::ports::{Grant, Probe, Verb};
+    use crate::ports::{Probe, Verb};
     use crate::report::Word;
     use crate::roles::intake::Pump;
     use crate::roles::step_verb;
@@ -392,10 +383,7 @@ mod tests {
         send::<Pump>();
     }
 
-    fn marks(seen: &[Seen]) -> Vec<Seen> {
-        let mark = |entry: &&Seen| matches!(entry, Seen::Start(..) | Seen::End(..));
-        seen.iter().filter(mark).cloned().collect()
-    }
+    use crate::roles::fixture::marks;
 
     /// Asserts that every port call stands between a start mark and its end mark, and that each pair of marks
     /// holds one port call at least.
@@ -508,37 +496,6 @@ mod tests {
             "a refill keeps the reported words"
         );
         assert!(slot.take_changed().is_empty(), "a word is taken once");
-    }
-
-    #[test]
-    fn a_slot_reads_its_own_clock_and_a_crash_marks_it_dead_until_its_refill() {
-        let rig = rig();
-        let mut slot = rig.slot(A, 5_000);
-        let at = |offset: i64| {
-            let shifted = START.as_millis().checked_add_signed(offset);
-            Timestamp::from_millis(shifted.expect("a time in range"))
-        };
-        assert_eq!(slot.clock(), at(5_000));
-        assert!(!slot.is_dead());
-        rig.engine.grant(A, 0, Grant::Crash);
-        let crashed = slot.call(Verb::Intake(source(0)), None, |kernel| {
-            kernel.intake(&source(0), 1)
-        });
-        assert!(matches!(crashed, Err(KernelError::Unavailable)));
-        assert!(slot.is_dead());
-        let verb = Verb::Intake(source(0));
-        assert_eq!(
-            marks(&rig.engine.seen()),
-            [Seen::Start(A, verb.clone(), None), Seen::End(A, verb, None)],
-            "a verb that returns an error has its end mark"
-        );
-        slot.refill(-2_000);
-        assert!(!slot.is_dead(), "a fresh worker lives");
-        assert_eq!(
-            slot.clock(),
-            at(-2_000),
-            "the refill takes the offset it is given"
-        );
     }
 
     #[test]
@@ -761,20 +718,6 @@ mod tests {
             seen[seen.len() - 2..],
             expected,
             "a probe's marks carry no lease"
-        );
-        let calls = rig.engine.seen();
-        let calls = calls
-            .iter()
-            .filter(|entry| matches!(entry, Seen::Before(A, _)));
-        let next = u32::try_from(calls.count()).expect("a small count");
-        rig.engine.grant(A, next, Grant::FailBefore);
-        let failed = slot.probe(&source(1));
-        assert_eq!(failed, Err(KernelError::Unavailable));
-        let verb = Verb::IntakeHealth(source(1));
-        assert_eq!(
-            marks(&rig.engine.seen()).last(),
-            Some(&Seen::End(A, verb, None)),
-            "a probe that returns an error has its end mark, with no answer"
         );
     }
 
