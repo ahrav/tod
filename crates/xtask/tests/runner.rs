@@ -1,10 +1,16 @@
 //! The tests invoke the built `xtask` binary and intercept its `cargo` calls through `PATH`.
 //!
 //! The stand-in answers `cargo kani --version` and `cargo kani --harness <name>` with the output and status a
-//! case supplies, prints `STAND_BANNER` ahead of a harness call's standard output, and appends one line per
-//! call to a log: its argument count and arguments, its physical
-//! directory, and the values of `PWD`, `CLICOLOR_FORCE`, `CARGO_PKG_NAME`, `CARGO_MANIFEST_DIR`,
-//! `RUSTUP_TOOLCHAIN`, `CARGO`, `RUST_RECURSION_COUNT` and `CARGO_HOME`.
+//! case supplies, the harness's output chosen by its name, prints `STAND_BANNER` ahead of a harness call's
+//! standard output, and appends one line per call to a log: its argument count and arguments, its physical
+//! directory, the `PWD` its process received, and the values of `CLICOLOR_FORCE`, `CARGO_PKG_NAME`,
+//! `CARGO_MANIFEST_DIR`, `RUSTUP_TOOLCHAIN`, `CARGO`, `RUST_RECURSION_COUNT` and `CARGO_HOME`.
+//!
+//! A shell sets its own `PWD` from its directory where the variable it received is absent or names another
+//! directory, so the shell's `$PWD` shows nothing of what the runner passed. The stand-in reads the received
+//! value from `/proc/$$/environ`, the environment of its process at its start, and logs `=<value>`, an empty
+//! field where the runner passed no `PWD`, or `unread` on a system without that file, where the log shows
+//! nothing of the received `PWD`.
 #![cfg(unix)]
 
 use std::fs;
@@ -15,12 +21,17 @@ use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const STAND_IN: &str = "#!/bin/sh\n\
-printf '%s:%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$#\" \"$*\" \"$(pwd -P)\" \"$PWD\" \
+if [ -r /proc/$$/environ ]; then received=$(tr '\\0' '\\n' < /proc/$$/environ | sed -n 's/^PWD=/=/p'); \
+else received=unread; fi\n\
+printf '%s:%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$#\" \"$*\" \"$(pwd -P)\" \"$received\" \
 \"${CLICOLOR_FORCE-unset}\" \"${CARGO_PKG_NAME-unset}\" \"${CARGO_MANIFEST_DIR-unset}\" \
 \"${RUSTUP_TOOLCHAIN-unset}\" \"${CARGO-unset}\" \"${RUST_RECURSION_COUNT-unset}\" \
 \"${CARGO_HOME-unset}\" >> \"$STAND_DIR/calls\"\n\
-case \"$2\" in --version) printf '%s' \"$STAND_PROBE\"; exit \"$STAND_PROBE_STATUS\" ;; esac\n\
-printf '%s%s' \"$STAND_BANNER\" \"$STAND_OUT\"; printf '%s' \"$STAND_ERR\" >&2; exit \"$STAND_STATUS\"\n";
+case \"$2\" in --version) printf '%s' \"$STAND_PROBE\"; printf '%s' \"$STAND_PROBE_ERR\" >&2; \
+exit \"$STAND_PROBE_STATUS\" ;; esac\n\
+case \"$3\" in kani_i2_operation_identity) out=$STAND_OUT_I2 ;; kani_i6_fencing) out=$STAND_OUT_I6 ;; \
+*) out=$STAND_OUT ;; esac\n\
+printf '%s%s' \"$STAND_BANNER\" \"$out\"; printf '%s' \"$STAND_ERR\" >&2; exit \"$STAND_STATUS\"\n";
 
 const PROBE: &str = "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0\n";
 const PASS: &str = " ** 7 of 7 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n\
@@ -31,6 +42,17 @@ const PREFIX: &str = "formal: kani-i3 kani exhaustive-within-bounds [all 16 pair
 covers] kani 0.68.0 cbmc 6.11.0: ";
 const PROBE_CALL: &str = "2:kani --version";
 const HARNESS_CALL: &str = "3:kani --harness kani_i3_wait_settles_once";
+const I2_PASS: &str = " ** 8 of 8 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n\
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
+const I2_PREFIX: &str = "formal: kani-i2 kani exhaustive-within-bounds [identity, every id, both tags, texts of 0 to \
+4 bytes, unwind 75, 2 assumptions; state, all 15 pairs; 8 covers] kani 0.68.0 cbmc 6.11.0: ";
+const I2_CALL: &str = "3:kani --harness kani_i2_operation_identity";
+const I6_PASS: &str = " ** 6 of 6 cover properties satisfied\nVERIFICATION:- SUCCESSFUL\n\
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
+const I6_PREFIX: &str = "formal: kani-i6 kani exhaustive-within-bounds [every pair of 64-bit tokens and row presence, \
+no loop, no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: ";
+const I6_CALL: &str = "3:kani --harness kani_i6_fencing";
+const USAGE_LINE: &str = "usage: cargo xtask formal [--row <ledger row id>]\n";
 
 fn root() -> PathBuf {
     fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
@@ -87,12 +109,11 @@ impl Stand {
     }
 
     /// The caller's `PWD` names the root through a link while its directory is the script crate's, so a
-    /// child that inherits `PWD` logs the link.
-    fn command(&self, probe: (&str, i32), run: (&str, &str, i32)) -> Command {
+    /// child that inherits `PWD` logs the link. The command carries no argument.
+    fn bare(&self, probe: (&str, i32), run: (&str, &str, i32)) -> Command {
         let path = format!("{}:{}", self.dir.display(), std::env::var("PATH").unwrap());
         let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
         command
-            .args(["formal", "--row", "i3-wait-settles-once"])
             .current_dir(root().join("crates/xtask"))
             .env("PWD", self.dir.join("root-link"))
             .env("PATH", path)
@@ -106,10 +127,20 @@ impl Stand {
             .env("STAND_DIR", &self.dir)
             .env("STAND_PROBE", probe.0)
             .env("STAND_PROBE_STATUS", probe.1.to_string())
+            .env("STAND_PROBE_ERR", "")
             .env("STAND_BANNER", PROBE)
             .env("STAND_OUT", run.0)
+            .env("STAND_OUT_I2", I2_PASS)
+            .env("STAND_OUT_I6", I6_PASS)
             .env("STAND_ERR", run.1)
             .env("STAND_STATUS", run.2.to_string());
+        command
+    }
+
+    /// The bare command with the arguments `formal --row i3-wait-settles-once`.
+    fn command(&self, probe: (&str, i32), run: (&str, &str, i32)) -> Command {
+        let mut command = self.bare(probe, run);
+        command.args(["formal", "--row", "i3-wait-settles-once"]);
         command
     }
 
@@ -148,15 +179,28 @@ fn a_pass_runs_the_probe_and_the_command_at_the_root_with_the_childs_environment
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(stand.calls(), [PROBE_CALL, HARNESS_CALL]);
+    assert_each_call_ran_at_the_root_with_the_childs_environment(&stand);
+}
+
+/// Each logged call started at the root with `PWD` naming the root as its process received it, the variables
+/// of a `cargo run` removed and `CARGO_HOME` kept.
+fn assert_each_call_ran_at_the_root_with_the_childs_environment(stand: &Stand) {
     let root = root().display().to_string();
+    let received = if Path::new("/proc/self/environ").exists() {
+        format!("={root}")
+    } else {
+        "unread".to_string()
+    };
     let unset = "unset";
-    for line in stand.log().lines() {
+    let log = stand.log();
+    assert!(!log.is_empty(), "a call was logged");
+    for line in log.lines() {
         let fields: Vec<&str> = line.split('|').collect();
         assert_eq!(
             fields[1..],
             [
                 &*root,
-                &*root,
+                &*received,
                 unset,
                 unset,
                 unset,
@@ -233,6 +277,14 @@ fn a_probe_that_ends_nonzero_or_off_its_pin_is_unrun_and_starts_no_command() {
         assert_eq!(output.status.code(), Some(2), "{name}");
         assert_eq!(stand.calls(), [PROBE_CALL], "{name}");
     }
+    let stand = Stand::new("probe-on-stderr");
+    let mut command = stand.command(("", 0), (PASS, "", 0));
+    let output = command.env("STAND_PROBE_ERR", PROBE).output().unwrap();
+    let line = format!("{PREFIX}UNRUN kani absent\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), line);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stand.calls(), [PROBE_CALL]);
 }
 
 #[test]
@@ -246,37 +298,49 @@ fn a_run_off_its_pin_behind_a_probe_on_it_is_unrun_and_replays_its_run() {
         (
             "kani-off",
             format!("{kani}\nCBMC 6.11.0\n"),
-            (PASS, 0),
+            (PASS, "", 0),
             off_kani,
         ),
         (
             "cbmc-off",
             format!("{}\n{cbmc}\n", PROBE.lines().next().unwrap()),
-            (FAILED, 1),
+            (FAILED, "", 1),
             off_cbmc,
         ),
         (
             "no-banner",
             String::new(),
-            (PASS, 0),
+            (PASS, "", 0),
+            "kani absent".to_string(),
+        ),
+        (
+            "banner-on-stderr",
+            String::new(),
+            (PASS, PROBE, 0),
+            "kani absent".to_string(),
+        ),
+        (
+            "failed-banner-on-stderr",
+            String::new(),
+            (FAILED, PROBE, 1),
             "kani absent".to_string(),
         ),
         (
             "incomplete",
             String::new(),
-            (build, 1),
+            (build, "", 1),
             "no complete run, exit 1".to_string(),
         ),
     ] {
         let stand = Stand::new(name);
         let output = stand
-            .command((PROBE, 0), (run.0, "", run.1))
+            .command((PROBE, 0), run)
             .env("STAND_BANNER", &banner)
             .output()
             .unwrap();
         let line = format!("{PREFIX}UNRUN {cause}\n");
         assert_eq!(String::from_utf8_lossy(&output.stdout), line, "{name}");
-        let replay = format!("{banner}{}", run.0);
+        let replay = format!("{banner}{}{}", run.0, run.1);
         assert_eq!(String::from_utf8_lossy(&output.stderr), replay, "{name}");
         assert_eq!(output.status.code(), Some(2), "{name}");
         assert_eq!(stand.calls(), [PROBE_CALL, HARNESS_CALL], "{name}");
@@ -292,18 +356,19 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
     );
     for args in [
         &["formal", "--row", "i3-wait-settles-once"][..],
+        &["formal"],
         &["formal", "--record"],
     ] {
-        let mut command = stand.command((PROBE, 0), (PASS, "", 0));
+        let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
         let output = command
-            .args(&args[1..])
+            .args(args)
             .env("CARGO_MANIFEST_DIR", "/elsewhere/crates/xtask")
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stderr), refusal, "{args:?}");
-        assert!(output.stdout.is_empty());
-        assert_eq!(output.status.code(), Some(2));
-        assert!(stand.calls().is_empty());
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stand.calls().is_empty(), "{args:?}");
     }
     let mut direct = stand.command(("", 1), (PASS, "", 0));
     let output = direct.env_remove("CARGO_MANIFEST_DIR").output().unwrap();
@@ -311,6 +376,9 @@ fn a_binary_built_in_another_checkout_is_refused_before_any_probe() {
         String::from_utf8_lossy(&output.stdout),
         format!("{PREFIX}UNRUN kani absent\n")
     );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stand.calls(), [PROBE_CALL]);
 }
 
 #[test]
@@ -327,5 +395,123 @@ fn a_refusal_ends_with_status_2_where_standard_error_is_unwritable() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn a_run_of_every_row_probes_ahead_of_each_lanes_own_harness_and_reads_each_lanes_own_run() {
+    let stand = Stand::new("all");
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .arg("formal")
+        .output()
+        .unwrap();
+    let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{I6_PREFIX}pass\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), lines);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.status.code(), Some(0));
+    let calls = [
+        PROBE_CALL,
+        I2_CALL,
+        PROBE_CALL,
+        HARNESS_CALL,
+        PROBE_CALL,
+        I6_CALL,
+    ];
+    assert_eq!(stand.calls(), calls);
+    assert_each_call_ran_at_the_root_with_the_childs_environment(&stand);
+
+    let stand = Stand::new("all-one-fails");
+    let short = I6_PASS.replace("6 of 6", "5 of 6");
+    let output = stand
+        .bare((PROBE, 0), (PASS, "", 0))
+        .arg("formal")
+        .env("STAND_OUT_I6", &short)
+        .output()
+        .unwrap();
+    let fail = format!("{I6_PREFIX}FAIL covers 5 of 6, pinned 6\n");
+    let lines = format!("{I2_PREFIX}pass\n{PREFIX}pass\n{fail}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), lines);
+    let replay = format!("{PROBE}{short}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), replay);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stand.calls(), calls);
+
+    for (row, prefix, call) in [
+        ("i2-operation-identity", I2_PREFIX, I2_CALL),
+        ("i2-operation-state", I2_PREFIX, I2_CALL),
+        ("i6-fencing", I6_PREFIX, I6_CALL),
+    ] {
+        let stand = Stand::new(row);
+        let output = stand
+            .bare((PROBE, 0), (PASS, "", 0))
+            .args(["formal", "--row", row])
+            .output()
+            .unwrap();
+        let line = format!("{prefix}pass\n");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), line, "{row}");
+        assert!(output.stderr.is_empty(), "{row}: {output:?}");
+        assert_eq!(output.status.code(), Some(0), "{row}");
+        assert_eq!(stand.calls(), [PROBE_CALL, call], "{row}");
+        assert_each_call_ran_at_the_root_with_the_childs_environment(&stand);
+    }
+}
+
+/// The stand-in of the second case answers the probe, then names an interpreter that does not exist on its
+/// first line, so the command's `cargo` fails to start. Its one line is read whole before it runs.
+const STARTS_ONCE: &str = "#!/bin/sh\nprintf '%s:%s\\n' \"$#\" \"$*\" >> \"$STAND_DIR/calls\"; \
+printf '%s' \"$STAND_PROBE\"; printf '#!/nonexistent/interpreter\\n' > \"$0\"; exit 0\n";
+
+#[test]
+fn a_cargo_that_fails_to_start_is_unrun_at_the_probe_and_at_the_command() {
+    let stand = Stand::new("no-cargo");
+    fs::remove_file(stand.dir.join("cargo")).unwrap();
+    let output = stand
+        .command((PROBE, 0), (PASS, "", 0))
+        .env("PATH", &stand.dir)
+        .output()
+        .unwrap();
+    let line = format!("{PREFIX}UNRUN kani absent\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), line);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stand.calls().is_empty());
+
+    let stand = Stand::new("cargo-starts-once");
+    fs::write(stand.dir.join("cargo"), STARTS_ONCE).unwrap();
+    let output = stand
+        .command((PROBE, 0), (PASS, "", 0))
+        .env("PATH", &stand.dir)
+        .output()
+        .unwrap();
+    let line = format!("{PREFIX}UNRUN no complete run, exit none\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), line);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stand.calls(), [PROBE_CALL]);
+}
+
+#[test]
+fn a_command_line_out_of_form_is_refused_with_the_usage_line_before_any_probe() {
+    let stand = Stand::new("usage");
+    for (args, refusal) in [
+        (&[][..], USAGE_LINE),
+        (&["formal", "--record"], USAGE_LINE),
+        (&["formal", "--row"], USAGE_LINE),
+        (
+            &["formal", "--row", "i3-wait-settles-once", "x"],
+            USAGE_LINE,
+        ),
+        (
+            &["formal", "--row", "model-i2"],
+            "formal: no lane judges the row model-i2\n",
+        ),
+    ] {
+        let mut command = stand.bare((PROBE, 0), (PASS, "", 0));
+        let output = command.args(args).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stderr), refusal, "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stand.calls().is_empty(), "{args:?}");
     }
 }
