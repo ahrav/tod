@@ -33,8 +33,8 @@ use tod_core::verbs::{
 use tod_kernel::{Kernel, KernelError};
 
 use support::{
-    Hooked, NoScan, Rig, Scripted, Stream, arrival, assert_refused, kernel_of, locked, snapshot,
-    tod_seed, tracker, wait_on,
+    Hooked, NoScan, Rig, Scripted, Stream, arrival, assert_refused, kernel_of, kernel_with, locked,
+    snapshot, tod_seed, tracker, wait_on,
 };
 
 const SETTLES: &str = "acceptance::p3::interrupted_step_settles_once";
@@ -46,7 +46,6 @@ const PAGE: PageLimit = PageLimit::MAX;
 const WAKES: usize = 16;
 const CONTEXTS: usize = 4;
 const RECONCILE_MS: u64 = LEASE_TERM_MS / 2;
-const RECONCILES: usize = 4;
 
 fn board() -> DestinationId {
     DestinationId::new("board").unwrap()
@@ -60,28 +59,54 @@ fn store_now(rig: &Rig) -> u64 {
     rig.observer().now().unwrap().as_millis()
 }
 
-fn claimed_at(lease: &Lease) -> u64 {
-    lease.expires_at.as_millis() - LEASE_TERM_MS
+fn set_clock(rig: &Rig, millis: u64) {
+    let now = store_now(rig);
+    assert!(now <= millis, "the clock reads {now}, past {millis}");
+    rig.observer().set(at(millis));
+    assert_eq!(store_now(rig), millis, "the clock reads {millis}");
+}
+
+/// With `sends` the store alone refuses the commit after `after`, so a send made first lands; without it
+/// the worker also stops before its next destination call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cut {
+    after: u64,
+    sends: bool,
+}
+
+impl fmt::Display for Cut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "after {} commits", self.after)?;
+        let stop = if self.sends {
+            "with a send landing"
+        } else {
+            "before its next destination call"
+        };
+        write!(f, " {stop}")
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Run {
-    case: &'static str,
+    judge: Judge,
     seed: u64,
-    /// `kills` gives the applied commit counts at which the first worker and its successor are killed,
-    /// respectively.
-    kills: [Option<u64>; 2],
+    kills: [Option<Cut>; 2],
+    fault: Option<PortErrorKind>,
 }
 
 impl fmt::Display for Run {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at TOD_SEED={}", self.case, self.seed)?;
+        write!(f, "{} at TOD_SEED={}", self.judge.case(), self.seed)?;
+        if let Some(fault) = self.fault {
+            write!(f, ", the row of a scripted {fault:?}")?;
+        }
         match self.kills {
+            [None, _] if self.fault.is_some() => Ok(()),
             [None, _] => f.write_str(", clean run"),
-            [Some(first), None] => write!(f, ", the first worker killed after {first} commits"),
+            [Some(first), None] => write!(f, ", the first worker killed {first}"),
             [Some(first), Some(second)] => write!(
                 f,
-                ", the first worker killed after {first} commits and its successor after {second}"
+                ", the first worker killed {first} and its successor {second}"
             ),
         }
     }
@@ -91,61 +116,77 @@ impl fmt::Display for Run {
 struct Killable {
     commits: u64,
     killed: bool,
+    stopped: bool,
 }
 
 struct Swept {
     first: Killable,
     second: Option<Killable>,
+    held: bool,
+}
+
+fn cuts(after: u64, mut body: impl FnMut(Cut) -> bool) {
+    if body(Cut {
+        after,
+        sends: false,
+    }) {
+        body(Cut { after, sends: true });
+    }
 }
 
 /// `sweep` covers every first-worker kill point and every successor kill point reachable after that first
-/// kill, and returns the number of runs.
-fn sweep(case: &'static str, seed: u64, judge: Judge) -> usize {
-    let script = script(case, seed);
-    let body = |run| played(&script, judge, run);
-    let clean = Run {
-        case,
-        seed,
-        kills: [None, None],
+/// kill. A kill that stops a destination call runs again as a store kill that lets the call through.
+fn sweep(judge: Judge, seed: u64) {
+    let script = script(judge.case(), seed);
+    let body = |kills| {
+        let run = Run {
+            judge,
+            seed,
+            kills,
+            fault: None,
+        };
+        (run, played(&script, run))
     };
-    let swept = body(clean);
+    let (clean, swept) = body([None, None]);
     assert!(
         !swept.first.killed,
         "{clean}: the clean run refused a commit"
     );
     assert!(swept.second.is_none(), "{clean}: a successor ran");
-    let mut runs = 1;
-    for first in 0..swept.first.commits {
-        let run = Run {
-            kills: [Some(first), None],
-            ..clean
-        };
-        let swept = body(run);
-        runs += 1;
-        assert!(swept.first.killed, "{run}: the kill refused no commit");
-        let Some(second) = swept.second else {
-            panic!("{run}: no successor ran");
-        };
-        assert!(
-            !second.killed,
-            "{run}: the clean successor refused a commit"
-        );
-        for after in 0..second.commits {
-            let run = Run {
-                kills: [Some(first), Some(after)],
-                ..clean
+    let mut held = false;
+    for after in 0..swept.first.commits {
+        cuts(after, |first| {
+            let (run, swept) = body([Some(first), None]);
+            held |= swept.held;
+            assert!(swept.first.killed, "{run}: the kill refused no commit");
+            let Some(second) = swept.second else {
+                panic!("{run}: no successor ran");
             };
-            let swept = body(run);
-            runs += 1;
             assert!(
-                swept.first.killed,
-                "{run}: the first kill refused no commit"
+                !second.killed,
+                "{run}: the clean successor refused a commit"
             );
-            let killed = swept.second.is_some_and(|second| second.killed);
-            assert!(killed, "{run}: the successor's kill refused no commit");
-        }
+            for after in 0..second.commits {
+                cuts(after, |cut| {
+                    let (run, swept) = body([Some(first), Some(cut)]);
+                    assert!(
+                        swept.first.killed,
+                        "{run}: the first kill refused no commit"
+                    );
+                    let Some(second) = swept.second.filter(|second| second.killed) else {
+                        panic!("{run}: the successor's kill refused no commit");
+                    };
+                    second.stopped
+                });
+            }
+            swept.first.stopped
+        });
     }
-    runs
+    let effects = script.iter().any(|planned| planned.shape != Shape::Wait);
+    assert!(
+        held || !effects,
+        "{clean}: no successor starts from a Dispatched operation whose write is held"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +278,16 @@ enum Judge {
     Settles,
     Parks,
     Takes,
+}
+
+impl Judge {
+    fn case(self) -> &'static str {
+        match self {
+            Self::Settles => SETTLES,
+            Self::Parks => PARKS,
+            Self::Takes => TAKES,
+        }
+    }
 }
 
 struct Host {
@@ -475,34 +526,60 @@ impl Realized {
 struct Tally {
     settled: BTreeMap<CorrelationId, usize>,
     refused_offers: usize,
+    contended: usize,
     offers: Vec<DueWait>,
     steps: Vec<(&'static str, EventId)>,
+    claims: Vec<u64>,
+    reconciles: Vec<CorrelationId>,
+    dispatched_at: Option<u64>,
 }
 
-/// `Crash` models a stop before the send: when the commit count reaches `kill`, `deliver` triggers the
-/// store's kill with an empty commit and returns `Unavailable`.
+/// `Crash` stops the worker before a destination call when `cut.sends` is `false`: when the commit count
+/// reaches the cut, the call triggers the store's kill with an empty commit and returns `Unavailable`.
 struct Crash {
     inner: Arc<Scripted>,
     store: Arc<Hooked>,
-    kill: Option<u64>,
+    observer: InMemoryRecordStore,
+    kill: Option<Cut>,
+    stopped: AtomicBool,
+}
+
+impl Crash {
+    fn stops(&self) -> Result<(), PortError> {
+        let records = self.store.records();
+        let cut = self.kill.filter(|cut| !cut.sends);
+        if cut.is_none_or(|cut| cut.after != records.commits()) {
+            return Ok(());
+        }
+        let fired = records.commit(Transaction::new());
+        assert!(
+            fired.is_err() && records.killed(),
+            "the kill refuses the next commit"
+        );
+        self.stopped.store(true, Ordering::SeqCst);
+        let stopped = "the worker stopped before its destination call";
+        Err(PortError::new(PortErrorKind::Unavailable, stopped))
+    }
 }
 
 impl Destination for Crash {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
-        let records = self.store.records();
-        if self.kill == Some(records.commits()) {
-            let fired = records.commit(Transaction::new());
-            assert!(
-                fired.is_err() && records.killed(),
-                "the kill refuses the next commit"
-            );
-            let stopped = "the worker stopped before its send";
-            return Err(PortError::new(PortErrorKind::Unavailable, stopped));
-        }
+        self.stops()?;
+        let row = self.observer.get(&Key::Operation(operation.id)).unwrap();
+        let marked = matches!(
+            row.map(Versioned::into_record),
+            Some(Record::Operation(stored)) if stored.state == OperationState::Dispatched
+        );
+        assert!(
+            marked,
+            "{:?} is stored Dispatched ahead of its send",
+            operation.id
+        );
         self.inner.deliver(operation, payload)
     }
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.stops()?;
         self.inner.lookup(operation)
     }
 }
@@ -510,17 +587,16 @@ impl Destination for Crash {
 struct Fx {
     rig: Rig,
     run: Run,
-    judge: Judge,
     task: TaskId,
+    events: Vec<EventId>,
     steps: Vec<Realized>,
     table: BTreeMap<ContentHash, usize>,
-    reconciles: Vec<CorrelationId>,
     tally: RefCell<Tally>,
     watch: Arc<Watch>,
 }
 
 impl Fx {
-    fn new(script: &[Planned], run: Run, judge: Judge) -> Self {
+    fn new(script: &[Planned], run: Run) -> Self {
         let rig = Rig::new();
         let mut scope = rig.scope_record(rig.scope, None, &[rig.scope]);
         scope.authority = scope.authority.with_publish(board());
@@ -568,7 +644,6 @@ impl Fx {
                 operations,
             });
         }
-        let reconciles = (0..RECONCILES).map(|_| rig.correlation()).collect();
         let named = (steps.iter().zip(&events))
             .map(|(step, &event)| Named {
                 event,
@@ -599,11 +674,10 @@ impl Fx {
         Self {
             rig,
             run,
-            judge,
             task,
+            events,
             steps,
             table,
-            reconciles,
             tally: RefCell::default(),
             watch,
         }
@@ -612,12 +686,12 @@ impl Fx {
     fn worker(
         &self,
         label: &'static str,
-        kill: Option<u64>,
+        kill: Option<Cut>,
         faults: Vec<PortErrorKind>,
     ) -> Worker<'_> {
         let store = Hooked::over(self.rig.worker_store());
-        if let Some(commits) = kill {
-            store.records().kill_after(commits);
+        if let Some(cut) = kill {
+            store.records().kill_after(cut.after);
         }
         let watch = Arc::clone(&self.watch);
         store.record_commits(move |_: &Transaction| watch.boundary());
@@ -625,23 +699,40 @@ impl Fx {
         let crash = Arc::new(Crash {
             inner: destination.clone(),
             store: store.clone(),
+            observer: self.rig.worker_store(),
             kill,
+            stopped: AtomicBool::new(false),
         });
-        let kernel = kernel_of(&self.rig, store.clone(), crash);
+        let kernel = kernel_of(&self.rig, store.clone(), crash.clone());
         Worker {
             fx: self,
             label,
             kernel,
             store,
+            crash,
             destination,
+            claimed: Cell::new(0),
             replaces: Cell::new(None),
         }
     }
 
-    fn successor(&self, label: &'static str, kill: Option<u64>) -> Worker<'_> {
+    fn successor(&self, label: &'static str, kill: Option<Cut>) -> Worker<'_> {
         let held = self.task_row();
         if let Some(expiry) = held.lease_expires_at {
-            self.rig.observer().set(at(expiry.as_millis() + 1));
+            let expiry = expiry.as_millis();
+            let last = self.tally.borrow().claims.last().copied();
+            let Some(last) = last else {
+                panic!(
+                    "{}: the task holds an expiry and no worker claimed it",
+                    self.run
+                );
+            };
+            assert!(
+                expiry <= last + LEASE_TERM_MS,
+                "{}: the stored expiry {expiry} stands within one term of the last claim at {last}",
+                self.run
+            );
+            set_clock(&self.rig, expiry + 1);
         }
         let worker = self.worker(label, kill, vec![]);
         worker
@@ -706,7 +797,7 @@ impl Fx {
                 self.run
             );
         };
-        self.rig.observer().set(at(to));
+        set_clock(&self.rig, to);
     }
 
     fn matches_store(&self, context: &WakeContext, what: &str) {
@@ -750,7 +841,9 @@ struct Worker<'a> {
     label: &'static str,
     kernel: Kernel,
     store: Arc<Hooked>,
+    crash: Arc<Crash>,
     destination: Arc<Scripted>,
+    claimed: Cell<u64>,
     replaces: Cell<Option<(Option<WorkerId>, FencingToken)>>,
 }
 
@@ -764,6 +857,7 @@ impl Worker<'_> {
         Killable {
             commits: records.commits(),
             killed: records.killed(),
+            stopped: self.crash.stopped.load(Ordering::SeqCst),
         }
     }
 
@@ -811,6 +905,7 @@ impl Worker<'_> {
             if got != Err(KernelError::Contended) {
                 break;
             }
+            self.fx.tally.borrow_mut().contended += 1;
             got = self.kernel.wake_context(task);
         }
         let context = self.answered("wake_context", got)?;
@@ -819,14 +914,12 @@ impl Worker<'_> {
         Some(context)
     }
 
-    fn drive(&self, must_list: bool) -> Option<()> {
-        let mut must_list = must_list;
+    fn drive(&self) -> Option<()> {
         for _ in 0..WAKES {
-            match self.wake(must_list)? {
+            match self.wake()? {
                 Woke::Done => return Some(()),
                 Woke::Parked | Woke::Unlisted => self.fx.advance(),
             }
-            must_list = false;
         }
         panic!(
             "{}: the {} worker took {WAKES} wakes",
@@ -834,8 +927,8 @@ impl Worker<'_> {
         );
     }
 
-    fn wake(&self, must_list: bool) -> Option<Woke> {
-        let Some(task) = self.listed(must_list)? else {
+    fn wake(&self) -> Option<Woke> {
+        let Some(task) = self.listed()? else {
             return Some(Woke::Unlisted);
         };
         let lease = self.claimed(task)?;
@@ -846,8 +939,9 @@ impl Worker<'_> {
         self.closed(&lease, &context, stuck)
     }
 
-    fn listed(&self, must_list: bool) -> Option<Option<TaskId>> {
+    fn listed(&self) -> Option<Option<TaskId>> {
         let (run, label) = (self.fx.run, self.label);
+        let must_list = self.replaces.get().is_some();
         let work = self.answered("next_work", self.kernel.next_work(PAGE))?;
         for due in &work.due {
             self.settle(due)?;
@@ -862,9 +956,19 @@ impl Worker<'_> {
 
     fn claimed(&self, task: TaskId) -> Option<Lease> {
         let (run, label) = (self.fx.run, self.label);
+        let now = store_now(&self.fx.rig);
         let lease = self.answered("claim", self.kernel.claim(task))?;
+        let held = self.fx.task_row();
+        let term = Some(at(now + LEASE_TERM_MS));
+        let got = (Some(lease.expires_at), held.lease_expires_at);
+        assert_eq!(
+            got,
+            (term, term),
+            "{run}: the {label} worker's claim at {now} holds the lease one term"
+        );
+        self.claimed.set(now);
+        self.fx.tally.borrow_mut().claims.push(now);
         if let Some((holder, token)) = self.replaces.take() {
-            let held = self.fx.task_row();
             assert_ne!(
                 held.lease_holder, holder,
                 "{run}: the {label} worker's claim takes the lease"
@@ -876,6 +980,34 @@ impl Worker<'_> {
         }
         self.answered("reconcile_task", self.kernel.reconcile_task(task))?;
         Some(lease)
+    }
+
+    fn early(&self, step: &Realized) -> Option<CorrelationId> {
+        let wait = step.wait.filter(|_| step.planned.arrives == Arrives::Early);
+        wait.filter(|&correlation| self.fx.watch.get(&Key::Wait(correlation)).is_none())
+    }
+
+    fn settled_inside(&self, correlation: CorrelationId, what: &str) {
+        let run = self.fx.run;
+        let state = self.fx.rig.wait(correlation).state;
+        let completion = locked(&self.fx.watch.seen)
+            .completions
+            .get(&correlation)
+            .copied();
+        let Some(completion) = completion else {
+            panic!("{run}: the early completion of {correlation:?} never arrived in {what}");
+        };
+        let event = self.fx.rig.event(completion);
+        let got = (state, event.status, event.task);
+        let want = (
+            WaitState::Completed,
+            EventStatus::Handled,
+            Some(self.fx.task),
+        );
+        assert_eq!(
+            got, want,
+            "{run}: {what} settles {correlation:?} by its further look"
+        );
     }
 
     fn stepped(&self, lease: &Lease, context: &WakeContext) -> Option<()> {
@@ -894,28 +1026,58 @@ impl Worker<'_> {
             if step.planned.ahead {
                 self.ahead(lease, step)?;
             }
+            let early = self.early(step);
             let stepped = self
                 .kernel
-                .commit_step(lease, step.step(event, claimed_at(lease)));
+                .commit_step(lease, step.step(event, self.claimed.get()));
             self.answered("commit_step", stepped)?;
+            let marked = self.fx.rig.event(event);
+            assert_eq!(
+                (marked.status, marked.task),
+                (EventStatus::Handled, Some(task)),
+                "{run}: the {label} worker's step marks {event:?}"
+            );
+            if let Some(correlation) = early {
+                self.settled_inside(correlation, "commit_step");
+            }
             self.fx.tally.borrow_mut().steps.push((label, event));
         }
         Some(())
     }
 
     fn ahead(&self, lease: &Lease, step: &Realized) -> Option<()> {
-        if let Some(request) = step.request(claimed_at(lease)) {
+        let run = self.fx.run;
+        if let Some(request) = step.request(self.claimed.get()) {
+            let early = self.early(step);
             let registered = self.kernel.register_wait(lease, request);
-            self.answered("register_wait ahead of its step", registered)?;
+            let state = self.answered("register_wait ahead of its step", registered)?;
+            if let Some(correlation) = early {
+                assert_eq!(
+                    state,
+                    WaitState::Completed,
+                    "{run}: register_wait answers the state of its further look"
+                );
+                self.settled_inside(correlation, "register_wait");
+            }
         } else {
             let requested = self.kernel.request_effect(lease, step.effects[0].clone());
             let id = self.answered("request_effect ahead of its step", requested)?;
-            let run = self.fx.run;
             assert_eq!(
                 id, step.operations[0],
                 "{run}: the operation id is the derived one"
             );
         }
+        let key = step.ahead_key().expect("an ahead step names its first key");
+        let owner = match self.fx.watch.get(&key).map(Versioned::into_record) {
+            Some(Record::Wait(wait)) => Some(wait.task),
+            Some(Record::Operation(operation)) => Some(operation.task),
+            _ => None,
+        };
+        assert_eq!(
+            owner,
+            Some(lease.task),
+            "{run}: the ahead verb stores {key:?} for the lease's task"
+        );
         Some(())
     }
 
@@ -931,25 +1093,18 @@ impl Worker<'_> {
             };
             stuck |= matches!(state, OperationState::Failed | OperationState::Unknown);
         }
+        self.fx.tally.borrow_mut().dispatched_at = Some(self.records().commits());
         Some(stuck)
     }
 
     fn closed(&self, lease: &Lease, context: &WakeContext, stuck: bool) -> Option<Woke> {
         let open = (context.waits.iter()).any(|wait| wait.state == WaitState::Open);
         if stuck && !open {
-            let held: BTreeSet<CorrelationId> = (context.waits.iter())
-                .map(|wait| wait.correlation_id)
-                .collect();
-            let free = self.fx.reconciles.iter().find(|id| !held.contains(id));
-            let Some(&correlation) = free else {
-                panic!(
-                    "{}: no correlation id is left for a reconcile wait",
-                    self.fx.run
-                );
-            };
-            let request = wait_on(correlation, claimed_at(lease) + RECONCILE_MS);
+            let correlation = self.fx.rig.correlation();
+            let request = wait_on(correlation, self.claimed.get() + RECONCILE_MS);
             let registered = self.kernel.register_wait(lease, request);
             self.answered("register_wait behind unsettled work", registered)?;
+            self.fx.tally.borrow_mut().reconciles.push(correlation);
         }
         let then = if open || stuck {
             StepEnd::Park
@@ -967,19 +1122,27 @@ impl Worker<'_> {
 }
 
 impl Fx {
-    fn take_over(&self, label: &'static str, kill: Option<u64>) -> Killable {
+    fn take_over(&self, label: &'static str, kill: Option<Cut>) -> (Killable, bool) {
         let run = self.run;
         let pending = self.pending();
         self.watch
             .check(&format!("at the kill point before the {label} worker"));
+        let to = self.rig.ports.destination();
+        let held = self.operations().iter().any(|operation| {
+            let written = to.writes(&operation.destination);
+            operation.state == OperationState::Dispatched
+                && written
+                    .iter()
+                    .any(|write| write.operation_id() == operation.id)
+        });
         let worker = self.successor(label, kill);
-        let done = worker.drive(true).is_some();
+        let done = worker.drive().is_some();
         let swept = worker.swept();
         assert!(
             done != swept.killed,
             "{run}: the {label} worker finishes unless killed"
         );
-        if self.judge == Judge::Takes {
+        if self.run.judge == Judge::Takes {
             let tally = self.tally.borrow();
             let own = tally.steps.iter().filter(|&&(by, _)| by == label);
             let mut stepped: Vec<EventId> = own.map(|&(_, event)| event).collect();
@@ -1000,10 +1163,10 @@ impl Fx {
                 assert_eq!(stepped, pending, "{run}: the {label} worker {rule}");
             }
         }
-        swept
+        (swept, held)
     }
 
-    fn ended(&self, clean: bool) {
+    fn ended(&self) {
         let run = self.run;
         self.watch.check("at the end");
         assert_eq!(
@@ -1011,12 +1174,21 @@ impl Fx {
             TaskState::Done,
             "{run}: the task ends Done"
         );
+        for (n, &id) in self.events.iter().enumerate() {
+            let event = self.rig.event(id);
+            let got = (event.status, event.task);
+            let want = (EventStatus::Handled, Some(self.task));
+            assert_eq!(got, want, "{run}: event {n} ends Handled on the task");
+        }
         self.settled_as_planned();
-        let refused = self.tally.borrow().refused_offers;
+        let tally = self.tally.borrow();
+        let (refused, contended) = (tally.refused_offers, tally.contended);
+        drop(tally);
         assert_eq!(refused, 0, "{run}: no worker meets a refused offer");
-        match self.judge {
+        assert_eq!(contended, 0, "{run}: no wake context answers Contended");
+        match self.run.judge {
             Judge::Settles => self.settled_once(),
-            Judge::Parks if clean => {
+            Judge::Parks if self.run.kills[0].is_none() => {
                 let seen = locked(&self.watch.seen);
                 let swept = |at: Option<u64>| at.is_some_and(|at| at < seen.boundaries);
                 let rule = "stands among the first worker's kill points";
@@ -1085,18 +1257,26 @@ impl Fx {
             );
         }
         drop(seen);
-        let want: BTreeSet<OperationId> = (self.steps.iter())
-            .flat_map(|step| step.operations.iter().copied())
+        let want: BTreeMap<OperationId, DestinationId> = (self.steps.iter())
+            .flat_map(|step| {
+                let to = step.effects.iter().map(|effect| effect.destination.clone());
+                step.operations.iter().copied().zip(to)
+            })
             .collect();
         let operations = self.operations();
         let held: BTreeSet<OperationId> = operations.iter().map(|operation| operation.id).collect();
+        let named: BTreeSet<OperationId> = want.keys().copied().collect();
         assert_eq!(
-            held, want,
+            held, named,
             "{run}: each operation the script names has one row"
         );
         let to = self.rig.ports.destination();
         for operation in &operations {
-            let (id, destination) = (operation.id, &operation.destination);
+            let (id, destination) = (operation.id, &want[&operation.id]);
+            assert_eq!(
+                &operation.destination, destination,
+                "{run}: {id:?} names its requested destination"
+            );
             let sends = to
                 .sends(destination)
                 .iter()
@@ -1114,18 +1294,15 @@ impl Fx {
                 "{run}: {id:?} {rule}"
             );
         }
-        let later = kernel_of(
-            &self.rig,
-            NoScan::over(self.rig.worker_store()),
-            self.rig.destination.clone(),
-        );
+        let later = kernel_with(&self.rig, self.rig.destination.clone());
         let before = snapshot(self.rig.observer());
         for due in &tally.offers {
+            let state = self.rig.wait(due.correlation_id).state;
             let again = later.settle_wait(due.correlation_id, due.offer);
-            let settled = matches!(again, Ok(SettleOutcome::AlreadySettled(_)));
-            assert!(
-                settled,
-                "{run}: a later worker's repeat of {due:?} returns {again:?}"
+            assert_eq!(
+                again,
+                Ok(SettleOutcome::AlreadySettled(state)),
+                "{run}: a later worker's repeat of {due:?}"
             );
         }
         let rule = "leave every record and its store version as they were";
@@ -1137,30 +1314,32 @@ impl Fx {
     }
 }
 
-fn played(script: &[Planned], judge: Judge, run: Run) -> Swept {
-    let fx = Fx::new(script, run, judge);
+fn played(script: &[Planned], run: Run) -> Swept {
+    let fx = Fx::new(script, run);
     let first = fx.worker("first", run.kills[0], vec![]);
-    let done = first.drive(false).is_some();
+    let done = first.drive().is_some();
     let first = first.swept();
     assert!(
         done != first.killed,
         "{run}: the first worker finishes unless killed"
     );
     if !first.killed {
-        fx.ended(true);
+        fx.ended();
         return Swept {
             first,
             second: None,
+            held: false,
         };
     }
-    let second = fx.take_over("second", run.kills[1]);
+    let (second, held) = fx.take_over("second", run.kills[1]);
     if second.killed {
         fx.take_over("third", None);
     }
-    fx.ended(false);
+    fx.ended();
     Swept {
         first,
         second: Some(second),
+        held,
     }
 }
 
@@ -1214,6 +1393,7 @@ fn refused_then_parked(run: &str, what: &str, setup: impl Fn(&Rig, &Lease, bool)
             TaskState::Waiting,
             "{run}: the park {what} leaves the task Waiting"
         );
+        set_clock(&rig, lease.expires_at.as_millis() + 1);
         let listed = rig
             .kernel
             .next_work(PAGE)
@@ -1247,7 +1427,7 @@ fn refused_parks(run: &str, offset: u64) {
             Ok(SettleOutcome::Settled),
             "{run}: the completion settles"
         );
-        rig.observer().set(at(deadline));
+        set_clock(rig, deadline);
         let settled = rig.kernel.settle_wait(timed, Settlement::Timeout);
         assert_eq!(
             settled,
@@ -1271,29 +1451,66 @@ fn refused_parks(run: &str, offset: u64) {
             bare_park()
         },
     );
-    let born = |listed: bool| {
-        move |rig: &Rig, _: &Lease, cause: bool| {
+    refused_then_parked(
+        run,
+        "that names another task's open wait",
+        |rig, lease, cause| {
+            let other = rig.leased_task("other");
+            let deadline = store_now(rig) + offset;
+            let foreign = open_wait(rig, &other, deadline);
+            if !cause {
+                open_wait(rig, lease, deadline);
+            }
+            let waits = vec![wait_on(foreign, deadline)];
+            Step::new(vec![], waits, vec![], StepEnd::Park)
+        },
+    );
+    refused_then_parked(
+        run,
+        "behind its own wait born Completed",
+        |rig, _, cause| {
             let correlation = rig.correlation();
-            let completion = cause.then(|| completion_of(rig, correlation));
-            let handled = completion.filter(|_| listed).into_iter().collect();
+            let handled = cause.then(|| completion_of(rig, correlation));
+            let request = wait_on(correlation, store_now(rig) + offset);
+            Step::new(
+                handled.into_iter().collect(),
+                vec![request],
+                vec![],
+                StepEnd::Park,
+            )
+        },
+    );
+    refused_then_parked(
+        run,
+        "beside an open wait that leaves its born completion unlisted",
+        |rig, lease, cause| {
+            open_wait(rig, lease, store_now(rig) + offset);
+            let correlation = rig.correlation();
+            let completion = completion_of(rig, correlation);
+            let handled = if cause { vec![] } else { vec![completion] };
             let request = wait_on(correlation, store_now(rig) + offset);
             Step::new(handled, vec![request], vec![], StepEnd::Park)
-        }
-    };
-    refused_then_parked(run, "behind its own wait born Completed", born(true));
-    refused_then_parked(run, "that leaves its born completion unlisted", born(false));
+        },
+    );
 }
 
-fn woken_after_the_term(run: &str, offset: u64, by_completion: bool) {
+#[derive(Clone, Copy, Debug)]
+enum Wakes {
+    ByTimeout,
+    ByCompletion,
+}
+
+fn woken_after_the_term(run: &str, offset: u64, wakes: Wakes) {
     let (rig, _) = Rig::over(NoScan::over);
+    let claimed = store_now(&rig);
     let lease = rig.leased_task("parker");
     let (task, expiry) = (lease.task, lease.expires_at.as_millis());
-    let deadline = claimed_at(&lease) + offset;
+    assert_eq!(expiry, claimed + LEASE_TERM_MS, "{run}: the parker's term");
+    let deadline = claimed + offset;
     let correlation = open_wait(&rig, &lease, deadline);
-    let offer = if by_completion {
-        Settlement::Completion(completion_of(&rig, correlation))
-    } else {
-        Settlement::Timeout
+    let offer = match wakes {
+        Wakes::ByCompletion => Settlement::Completion(completion_of(&rig, correlation)),
+        Wakes::ByTimeout => Settlement::Timeout,
     };
     assert_eq!(
         rig.kernel.commit_step(&lease, bare_park()),
@@ -1303,7 +1520,7 @@ fn woken_after_the_term(run: &str, offset: u64, by_completion: bool) {
     let store = NoScan::over(rig.worker_store());
     let second = kernel_of(&rig, store.clone(), rig.destination.clone());
     let listed = |millis: u64| {
-        rig.observer().set(at(millis));
+        set_clock(&rig, millis);
         second.next_work(PAGE).unwrap()
     };
     let nothing = Work::new(vec![], vec![]);
@@ -1359,12 +1576,15 @@ fn woken_after_the_term(run: &str, offset: u64, by_completion: bool) {
     );
 }
 
-/// The successor inherits one `Failed` or `Unknown` operation with a destination write count of zero.
-fn unsettled_work(seed: u64, fault: PortErrorKind, want: OperationState) {
+/// The successor inherits one `Failed` or `Unknown` operation with a destination write count of zero. With
+/// `cut` the first worker is killed after the commit that stores the outcome, ahead of its reconcile wait.
+/// Returns the first worker's commit count after its dispatch.
+fn unsettled_work(seed: u64, fault: PortErrorKind, want: OperationState, cut: Option<u64>) -> u64 {
     let run = Run {
-        case: TAKES,
+        judge: Judge::Takes,
         seed,
-        kills: [None, None],
+        kills: [cut.map(|after| Cut { after, sends: true }), None],
+        fault: Some(fault),
     };
     let planned = Planned {
         shape: Shape::Effect,
@@ -1372,24 +1592,21 @@ fn unsettled_work(seed: u64, fault: PortErrorKind, want: OperationState) {
         offset: 1,
         arrives: Arrives::Never,
     };
-    let fx = Fx::new(&[planned], run, Judge::Takes);
+    let fx = Fx::new(&[planned], run);
     let to = fx.rig.ports.destination();
-    let first = fx.worker("first", None, vec![fault]);
-    assert_eq!(
-        first.wake(false),
-        Some(Woke::Parked),
-        "{run}: the first worker parks"
-    );
+    let id = fx.steps[0].operations[0];
+    let first = fx.worker("first", run.kills[0], vec![fault]);
+    let woke = first.wake();
     let fired = first.destination.faults_ran();
     assert_eq!(
         fired, 1,
         "{run}: the scripted {fault:?} answers the first send"
     );
-    let [operation] = &fx.operations()[..] else {
-        panic!("{run}: the task holds one operation");
-    };
+    let operations = fx.operations();
+    let ids: Vec<OperationId> = operations.iter().map(|operation| operation.id).collect();
+    assert_eq!(ids, vec![id], "{run}: the task holds the derived operation");
     assert_eq!(
-        operation.state, want,
+        operations[0].state, want,
         "{run}: the fault leaves the operation {want:?}"
     );
     assert_eq!(
@@ -1398,24 +1615,39 @@ fn unsettled_work(seed: u64, fault: PortErrorKind, want: OperationState) {
         "{run}: the destination holds no write"
     );
     let reconcile = |n: usize| {
-        let expiry = fx
-            .task_row()
-            .lease_expires_at
-            .expect("a parked task keeps its expiry");
-        let due = expiry.as_millis() - LEASE_TERM_MS + RECONCILE_MS;
-        vec![(fx.reconciles[n], due)]
+        let tally = fx.tally.borrow();
+        vec![(
+            tally.reconciles[n],
+            tally.claims[tally.claims.len() - 1] + RECONCILE_MS,
+        )]
     };
     let rule = "parks behind one wait due at its next reconcile";
-    assert_eq!(
-        fx.open_waits(),
-        reconcile(0),
-        "{run}: the first worker {rule}"
-    );
-    let stored = fx.rig.row(&Key::Operation(operation.id));
+    if cut.is_some() {
+        let killed = first.swept().killed;
+        assert!(
+            woke.is_none() && killed,
+            "{run}: the first worker is killed"
+        );
+        let state = fx.task_row().state;
+        assert_eq!(state, TaskState::Running, "{run}: the task stays Running");
+        assert_eq!(fx.waits(), vec![], "{run}: the task holds no wait");
+    } else {
+        assert_eq!(woke, Some(Woke::Parked), "{run}: the first worker parks");
+        assert_eq!(
+            fx.open_waits(),
+            reconcile(0),
+            "{run}: the first worker {rule}"
+        );
+    }
+    let dispatched_at = fx.tally.borrow().dispatched_at;
+    let Some(dispatched_at) = dispatched_at else {
+        panic!("{run}: the first worker dispatched nothing");
+    };
+    let stored = fx.rig.row(&Key::Operation(id));
     let sends = to.sends(&tracker());
     let second = fx.successor("second", None);
     assert_eq!(
-        second.wake(true),
+        second.wake(),
         Some(Woke::Parked),
         "{run}: the successor parks"
     );
@@ -1425,20 +1657,45 @@ fn unsettled_work(seed: u64, fault: PortErrorKind, want: OperationState) {
         TaskState::Waiting,
         "{run}: the successor leaves the task Waiting"
     );
-    assert_eq!(fx.open_waits(), reconcile(1), "{run}: the successor {rule}");
-    let calls = second.destination.calls();
-    let sent = calls.iter().any(|&(verb, _, _)| verb == "deliver");
-    assert!(!sent, "{run}: the successor sends nothing: {calls:?}");
+    let last = fx.tally.borrow().reconciles.len() - 1;
+    assert_eq!(
+        last,
+        usize::from(cut.is_none()),
+        "{run}: each park mints a wait"
+    );
+    assert_eq!(
+        fx.open_waits(),
+        reconcile(last),
+        "{run}: the successor {rule}"
+    );
+    let calls: Vec<(&str, OperationId)> = (second.destination.calls().into_iter())
+        .map(|(verb, operation, _)| (verb, operation))
+        .collect();
+    let looked = if want == OperationState::Unknown {
+        vec![("lookup", id)]
+    } else {
+        vec![]
+    };
+    assert_eq!(
+        calls, looked,
+        "{run}: the successor's destination calls, and no send"
+    );
     assert_eq!(
         to.sends(&tracker()),
         sends,
         "{run}: the destination sees no send"
     );
-    let row = fx.rig.row(&Key::Operation(operation.id));
+    let row = fx.rig.row(&Key::Operation(id));
     assert_eq!(
         row, stored,
         "{run}: the operation keeps its record and store version"
     );
+    dispatched_at
+}
+
+fn unsettled_rows(seed: u64, fault: PortErrorKind, want: OperationState) {
+    let dispatched_at = unsettled_work(seed, fault, want, None);
+    unsettled_work(seed, fault, want, Some(dispatched_at));
 }
 
 mod acceptance {
@@ -1447,7 +1704,7 @@ mod acceptance {
 
         #[test]
         fn interrupted_step_settles_once() {
-            sweep(SETTLES, tod_seed(), Judge::Settles);
+            sweep(Judge::Settles, tod_seed());
         }
 
         #[test]
@@ -1456,17 +1713,17 @@ mod acceptance {
             let run = format!("{PARKS} at TOD_SEED={seed}");
             let offset = Stream::new(seed, PARKS).between(1, LEASE_TERM_MS);
             refused_parks(&run, offset);
-            woken_after_the_term(&run, offset, false);
-            woken_after_the_term(&run, offset, true);
-            sweep(PARKS, seed, Judge::Parks);
+            woken_after_the_term(&run, offset, Wakes::ByTimeout);
+            woken_after_the_term(&run, offset, Wakes::ByCompletion);
+            sweep(Judge::Parks, seed);
         }
 
         #[test]
         fn fresh_worker_finishes_from_the_record() {
             let seed = tod_seed();
-            sweep(TAKES, seed, Judge::Takes);
-            unsettled_work(seed, PortErrorKind::Refused, OperationState::Failed);
-            unsettled_work(seed, PortErrorKind::OutcomeUnknown, OperationState::Unknown);
+            sweep(Judge::Takes, seed);
+            unsettled_rows(seed, PortErrorKind::Refused, OperationState::Failed);
+            unsettled_rows(seed, PortErrorKind::OutcomeUnknown, OperationState::Unknown);
         }
     }
 }

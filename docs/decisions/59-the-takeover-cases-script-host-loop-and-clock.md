@@ -8,23 +8,39 @@ points that the tasks, ledger and gate specification (#52) and its unit U4 leave
   to that task through its arrival, so a script of two to four events is one task with two to four pending
   events. Each script holds at least one step that waits, and one wait whose completion comes after the call
   that stored it or never, so that every case's sweep holds a park and a wake. A script of two or more waits
-  holds one that completes and one that times out.
+  holds one that completes and one that times out. The reason: the ticket fixes every wait's deadline inside
+  its registrant's term, and a sweep with no park or no wake would leave W-1's kill points unswept.
 - A completion is a separate correlated arrival, taken in once its wait is stored: either right after the
   worker's commit that stores the wait, inside that call, so that the call's further look settles it, or after
-  the call returns, so that the host loop settles it through the offer `next_work` lists at the wait's
-  deadline. A wait with no completion times out. A wait's one `Settled` answer is counted over both paths.
-- No worker moves the store's clock. Where a wake lists nothing, the test moves the clock to the task's earliest
-  `Open` wait deadline, or to one millisecond past the stored lease expiry, whichever comes first. A successor
-  starts with the clock one millisecond past its predecessor's stored expiry.
-- A kill point after a worker's `k`-th commit stops the worker before any later destination call, so a kill
-  after a dispatch mark leaves the operation `Dispatched` with no write, and the successor's reconcile finds
-  none and sends it once.
+  the call returns, so that the host loop settles it through the offer `next_work` lists at or after the wait's
+  deadline. A wait with no completion times out. A wait's one settlement is counted over the loop's `Settled`
+  answers and the transitions the observer first reads outside the loop's offers. Where a call stores a wait
+  whose completion arrives inside it and returns on a live worker, the case asserts that the wait is already
+  `Completed` and its completion `Handled`, since that call's further look is the path under test.
+- No worker moves the store's clock; the test does. After a wake that parks or lists nothing, the test moves
+  the clock to the earlier of the task's earliest `Open` wait deadline and, for a `Pending` or `Running` task,
+  one millisecond past its stored expiry. A successor starts with the clock one millisecond past its
+  predecessor's stored expiry where one is stored, and at the current store time where the predecessor died
+  before its first claim. Each claim is checked against the store's clock read before it: the returned and
+  the stored expiry are one lease term past that time. A successor's start is therefore one term and one
+  millisecond past the last claim, the first time at which the inclusive expiry rule lets a new claim in.
+- Each kill point is swept in two forms. In the first the worker stops at its `k`-th commit before any later
+  destination call, so a kill after a dispatch mark leaves the operation `Dispatched` with no write: the
+  successor's reconcile finds no write and leaves the row `Dispatched`, and its `dispatch` looks the write up
+  and sends it once. Where that form stopped a destination call, the second form runs at the same count as a
+  store kill alone, so the call goes through: a send lands and the commit of its outcome is refused, and the
+  successor's reconcile finds the held write and confirms it. Every sweep whose script holds an effect
+  starts a successor from such a held write. The reason: the sealed cases kill the store alone, and a crashed
+  worker can stop on either side of its send.
 - Where a wake's record holds a `Failed` operation, or an `Unknown` one whose write the reconcile did not find,
-  and no `Open` wait, the host loop registers a wait due half a lease term after its claim and parks. Its
-  correlation id is the first of a list the fixture mints that the wake context does not hold. The two rows of
-  this rule run one wake of the first worker and one of the successor, outside the sweep.
-- The host loop calls `wake_context` at most four times in a row while it answers `Contended`, and it settles
-  a due wait by timeout where the listed completion is refused. Neither path occurs in these single-threaded
-  runs, and each case asserts that no offer was refused.
-- The base holds no verb that carries a change of a task's goal: `propose_change` answers `NotBuilt`. The case
-  that changes the goal in the middle of a step comes with the package that builds that verb.
+  and no `Open` wait, the host loop registers a wait due half a lease term after its claim and parks. The
+  worker mints that wait's correlation id when it registers it. The rows of this rule run outside the sweep,
+  since the sweep covers the case's script: one wake of the first worker and one of the successor, and a
+  second pair in which the first worker dies after the commit that stores the outcome, ahead of its wait.
+- The host loop makes at most four calls of `wake_context` in a row while it answers `Contended`, as the
+  ruling on ticket 59 asks, and it settles a due wait by timeout where the listed completion is refused, as
+  the ticket's host loop names. In these single-threaded runs neither answer has a cause, so each case counts
+  both and asserts that no worker met either.
+- No case of this file changes a task's goal. The base admits no change request: `propose_change` answers
+  `NotBuilt`. A case that changes the goal in the middle of a step needs a path that admits such a change,
+  which no unit of this increment builds.
