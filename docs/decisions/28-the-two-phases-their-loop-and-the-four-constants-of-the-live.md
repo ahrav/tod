@@ -11,11 +11,18 @@ fault phase, stands in `28-the-fault-phase-ends-at-its-bound-or-when-every-slot-
   whose condition holds (the closing sweep); a push made at any point of the round, before a step, inside a
   `before` or by the closing sweep, read as a move of the world's count of pushes, starts another round. Where
   none was made and a task that is neither `Done` nor `Cancelled` stores a lease expiry, or an `Open` wait a
-  deadline, at or after the store's time, the store clock moves one millisecond past the nearest, or onto it
-  where it is `u64::MAX`, one trace record of kind `0x0302` with the target, and another round starts; else the
-  phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry, and
-  a wait whose deadline is `u64::MAX` times out at that time. The stopped plan answers every call of the phase
-  plainly, so `before` makes the store reads of a call's fault context in the fault phase alone.
+  deadline, at or after the store's time, the store clock moves one millisecond past the nearest that
+  `reachable_past` accepts, one trace record of kind `0x0302` with the target, and another round starts; else the
+  phase ends. An instant equal to the store's time counts, since the kernel holds a lease live at its expiry. An
+  instant that `reachable_past` refuses, `u64::MAX` among them, lies past the reach of the store clock
+  (`28-what-counts-as-liveness-progress.md` gives the reach). Where the phase would end while an `Open` wait's
+  refused deadline lies at or after the store's time, it ends with `not-live` and names the deadline, with the
+  oracle on and off, since the engine reads the deadline from the store without a snapshot (C2 of the liveness
+  draft's first round). A refused lease expiry alone ends the phase as quiet, by the lead's ruling on that
+  finding. The cases `a_wait_whose_deadline_no_clock_can_reach_ends_the_liveness_phase_as_not_live` and
+  `a_lease_expiry_that_no_clock_can_reach_alone_ends_the_liveness_phase_as_quiet` run the two. The stopped plan
+  answers every call of the phase plainly, so `before` makes the store reads of a call's fault context in the
+  fault phase alone.
 - **The bound.** `liveness::bound` is twice the sum of `PER_TASK` (8) port calls for each planned task,
   `PER_WAIT_ROW` (31) for each wait row and `PER_EFFECT_ROW` (20) for each effect row, or of `PER_ARRIVAL` (6) for
   each arrival, with `MIN_ARRIVALS` (2) arrivals at least on each source that receives one, where the expected
