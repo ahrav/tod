@@ -260,6 +260,9 @@ impl Scope {
     /// stops at its id as an unresolved chain before it loads the row. Its writers reserve the key: the operator's
     /// `pause` and `resume` of U8, a later unit, are to be its only writers, and neither `ScopeId::mint` nor the
     /// record's validation enforces it.
+    ///
+    /// The record's `state` is `Active`, its `name` is [`ScopeName::of`] its id, its `aliases` set is empty and
+    /// its `purpose` is `None`.
     #[must_use]
     pub fn store(created_at: Timestamp) -> Self {
         let id = ScopeId::STORE;
