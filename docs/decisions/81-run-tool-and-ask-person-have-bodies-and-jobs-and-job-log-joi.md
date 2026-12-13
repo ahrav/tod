@@ -53,8 +53,10 @@ is refused with no second instance and no new job; behind the reap it provisions
 
 **`ask_person`**, after the lease check: the store's clock once, with `OutOfRange` where `now + QUESTION_TERM_MS`
 or the note's id passes its range; the text's UTF-8 bytes into the blob store of the task's compartment; the
-mint; one commit guarded by a check of the task row at the version read and the fence, putting the `Open` wait,
-a question term ahead, and the question note, both under absent. It puts no task row and sets no fact. It reads
+mint; one commit whose one guard is the fence, putting the task row as the lease check read it under the version
+read, the `Open` wait, a question term ahead, under absent, and the question note under absent. The put changes
+no field of the task row and sets no fact; it moves the row's store version by one, as "A commit that stores an
+`Open` wait puts the task row" below says. It reads
 the store's clock for the wait's creation time and deadline, mints the id from the worker's clock and one entropy
 draw, puts the text in the blob store and commits through the record store; it calls no sandbox, no compute and
 no destination, and it sends nothing to a person. A conflict plans again with the lease check, and each plan
@@ -62,6 +64,23 @@ checks the task's compartment as `run_tool`'s does. A commit that answers `Unava
 question's wait and note may stand: the commit is atomic and its outcome unknown, and asking again is a new
 question. The answer is an intake event that carries
 the id through a source of the task's compartment; the `read` that serves it sets `exposed`.
+
+**A commit that stores an `Open` wait puts the task row.** A finish reads the task's open waits and then puts
+the task row under the version it read. A question whose commit only checked that version left it as it was, so
+it could commit between a finish's plan and the finish's commit and leave a `Done` task beside an `Open` wait.
+`ask_person`'s commit now puts the task row as the lease check read it, under that version and in place of the
+check, as `request_effect` does for a new operation and as `run_tool`'s commit already did. A finish planned
+before that commit conflicts on its own put of the task, plans again, finds the open wait and is refused
+`IllegalTransition`; a question or a tool call planned before a finish's commit conflicts, plans again and is
+refused the same way, since its task no longer runs. This changes the issue's sentence that the task row keeps
+its version across `ask_person`, by the lead's ruling behind the decision panel's answers on the review's
+findings: the row's contents stay, and its store version moves by one. Issue 156 rules the same for
+`register_wait`. The store refuses a transaction that checks a key it puts, so the fence is the commit's one
+guard and is judged before the put: a cancel that lands between the question's plan and its commit fails the
+fence. `ask_person` then answers `TaskCancelled` where a fresh read finds the task cancelled, as `renew` does,
+and `LeaseLost` otherwise, so each answer the check gave stands. By the store's rule for a put under the last
+version, a question on a task row at store version `u64::MAX` conflicts on every plan and answers `Contended`;
+no case runs that row.
 
 **`jobs`**, a host verb, commits nothing and reads no task row: an absent task gives an empty list. It pages the
 task's `Open` waits to the end and reports, for each at whose derived tool-call id a note stands, the correlation

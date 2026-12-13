@@ -217,12 +217,19 @@ impl Kernel {
             };
             let wait = open_wait(&task, correlation, deadline, now);
             let note = call_note(id, &wait, body);
-            let transaction = guarded(lease, version)
+            let transaction = Transaction::new()
+                .fence(lease.task, lease.token)
+                .put(Record::Task(task), Expect::Version(version))
                 .put(Record::Wait(wait), Expect::Absent)
                 .put(Record::Note(note), Expect::Absent);
             Ok(Plan::Commit(transaction, correlation))
         });
-        self.after_contention(lease, asked)
+        match self.after_contention(lease, asked) {
+            Err(KernelError::LeaseLost) if self.cancelled(lease.task) => {
+                Err(KernelError::TaskCancelled)
+            }
+            other => other,
+        }
     }
 
     pub fn jobs(&self, task: TaskId) -> Result<Vec<JobReport>, KernelError> {

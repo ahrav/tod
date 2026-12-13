@@ -904,6 +904,13 @@ fn commit_legs(label: &str) {
 
     let world = World::new(label);
     let lease = world.leased();
+    let request = world.input(8);
+    finish_behind_call(&world, &lease, move |peer, lease| {
+        peer.run_tool(lease, request)
+    });
+
+    let world = World::new(label);
+    let lease = world.leased();
     world.gets.lose_next_commit();
     let request = world.input(8);
     let answer = world.kernel.run_tool(&lease, request.clone());
@@ -1011,6 +1018,42 @@ fn finished_before_commit<T: Debug>(
     );
     assert_eq!(world.rig.task(lease.task).0.state, TaskState::Done);
     assert!(world.submitted().is_empty(), "nothing submits");
+}
+
+/// A peer's call under the same lease stores an `Open` wait between a finish's plan, which read no open wait,
+/// and that finish's commit. The finish answers `IllegalTransition` with the store as the peer's call left it,
+/// and the task stays `Running` beside the wait.
+fn finish_behind_call(
+    world: &World,
+    lease: &Lease,
+    call: impl FnOnce(&Kernel, &Lease) -> Result<CorrelationId, KernelError> + Send + 'static,
+) {
+    let (peer, observer) = (world.rig.other_worker(), world.rig.worker_store());
+    let (handoff, opened) = (Handoff::new(), Arc::new(Mutex::new(None)));
+    let (held, handed, slot) = (lease.clone(), handoff.clone(), opened.clone());
+    world.store.before_commit(move || {
+        *locked(&slot) = Some(call(&peer, &held).expect("the peer's call commits"));
+        handed.hand(&observer);
+    });
+    let finish = Step::new(vec![], vec![], vec![], StepEnd::Finish);
+    let destination = &world.rig.destination;
+    let want = KernelError::IllegalTransition;
+    assert_refused_after_hook(
+        world.observer(),
+        world.caller(),
+        destination,
+        &handoff,
+        want,
+        || world.kernel.commit_step(lease, finish),
+    );
+    let opened = *locked(&opened);
+    let call = opened.expect("the call landed before the finish's commit");
+    assert_eq!(world.rig.wait(call).state, WaitState::Open);
+    assert_eq!(
+        world.rig.task(lease.task).0.state,
+        TaskState::Running,
+        "no finished task beside an open wait"
+    );
 }
 
 /// Row 8 of `run_tool`: an unknown submit that applied and one that was dropped each return the id with the
@@ -1943,7 +1986,7 @@ fn question_case(label: &str) {
         world.refused(want, || kernel.ask_person(&lease, ask(&text)));
     }
     let lease = world.leased();
-    let (_, version) = rig.task(lease.task);
+    let (before, version) = rig.task(lease.task);
     let now = world.now();
     let id = kernel.ask_person(&lease, ask(&text)).unwrap();
     let wait = rig.wait(id);
@@ -1968,10 +2011,11 @@ fn question_case(label: &str) {
         Ok(Some(text.clone().into_bytes()))
     );
     let (task, kept) = rig.task(lease.task);
+    assert_eq!(task, before, "the task row keeps its contents");
     assert_eq!(
         (kept, task.exposed),
-        (version, false),
-        "the task row stays as it was"
+        (version + 1, false),
+        "the question puts the task row once and sets no fact"
     );
     assert!(
         world.submitted().is_empty() && world.live().is_empty(),
@@ -2078,7 +2122,7 @@ fn question_commit_legs(label: &str) {
     let attempts = world.store.commit_attempts();
     assert!(
         matches!(attempts[..], [.., Err(_), Ok(())]),
-        "the task check conflicts and the call plans again: {attempts:?}"
+        "the task put conflicts and the call plans again: {attempts:?}"
     );
     assert_eq!(world.rig.wait(asked).state, WaitState::Open);
     assert_eq!(world.blobs.puts(), puts + 1, "one blob put across the call");
@@ -2116,6 +2160,12 @@ fn question_commit_legs(label: &str) {
     let world = World::new(label);
     let lease = world.leased();
     finished_before_commit(&world, &lease, || world.kernel.ask_person(&lease, ask()));
+
+    let world = World::new(label);
+    let lease = world.leased();
+    finish_behind_call(&world, &lease, move |peer, lease| {
+        peer.ask_person(lease, ask())
+    });
 
     let world = World::new(label);
     let lease = world.leased();

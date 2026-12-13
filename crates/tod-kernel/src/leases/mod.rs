@@ -77,7 +77,7 @@ impl Kernel {
         }
     }
 
-    fn cancelled(&self, task: TaskId) -> bool {
+    pub(crate) fn cancelled(&self, task: TaskId) -> bool {
         self.fetch::<Task>(Key::Task(task))
             .is_ok_and(|(task, _)| task.state == TaskState::Cancelled)
     }
