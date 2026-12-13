@@ -1,0 +1,41 @@
+# The child-process runner's cases hold the grace, the working directory and the process group
+Area: Ports
+
+A run of planted defects against the cases of `tod-runner-child` left defects that no case turned red and one
+that a case met with a hang. Each of them inside the ticket's claims now has a check, and each check was run
+against its defect.
+
+The end sequence's grace. `tests/child.rs` starts a peer under a grace of ten hang guards. The peer holds a
+helper process, `/bin/sh -c 'exec sleep 30 3>&-'`, names the helper's id in request 2, and 100 paced sleeps of
+1 ms behind its input's end kills and collects the helper before it exits. `stop` returns inside the hang guard with the peer's id and the
+helper's id gone from `/proc`. An adapter that leaves the child's input open waits out the grace and fails the
+guard. An adapter that kills inside the grace leaves the helper, which only a living peer ends; the port shows
+no exit status, so the helper is what a kill leaves to observe. That second catch rests on the host's kill
+reaching the peer before the peer's own kill of its helper, which the peer's paced sleeps hold back; the case
+passes without them, since the grace stands far above them. The helper ends by itself after 30 seconds where a
+wrong adapter orphans it.
+
+The child's place. A peer's report gains the link target of its working directory and its process group from
+`/proc`, and the host role of `child_gets_the_allowlist_alone` compares both with its own, since the child keeps
+the host's working directory and process group.
+
+The host role's standard error. The case gives the host role a pipe as standard error and prints what the pipe
+held where the role fails, and the host role requires its own descriptor 2 to be a pipe. Under a test process
+whose standard error was the null device, a child that inherited the host's standard error reported the null
+device on descriptors 1 and 2 and passed.
+
+A request written ahead. In leg 2 of `peer_ignoring_stop_is_killed_and_reaped`, 20 paced calls of `answer`
+under number 2 are `Refused` after answer 1 and before a poll hands request 2 over, and `answer` under number 3
+is `Refused` while reply 2 is unwritten: a number is open only once a poll handed its request over.
+
+Error details. The `Refused` of a reply past the frame bound holds the named reason and nothing else, compared
+whole, and a unit case requires the debug form of a `Launch` to hold its two counts and its grace and no
+program, argument or pair. A second unit case requires a launch to hold the grace it was given, and
+a third requires a run to hold its launch's grace.
+
+A question's text. A unit case of `wire.rs` writes the frame of an `AskPerson` request field by field: a text
+of 1 byte and one of 4,096 bytes decode, and an empty text and one of 4,097 bytes are decode faults, so a value
+that its type refuses is a wire fault at the frame's reader.
+
+The reap's unit case runs the reap of a stalling child on a helper thread under a guard of 20 seconds, so a reap
+that never kills fails the case where it used to hang it.

@@ -255,3 +255,30 @@ impl Run {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tod_core::ports::runner::RunEnd;
+
+    use super::Run;
+    use crate::child::Launch;
+
+    #[test]
+    fn a_run_holds_the_grace_of_its_launch() {
+        let grace = Duration::from_millis(7);
+        let launch = Launch::new("/bin/sh")
+            .arg("-c")
+            .arg("read -r line")
+            .grace(grace);
+        let run = Run::start(&launch).expect("the shell starts");
+        assert_eq!(
+            run.grace(),
+            grace,
+            "the end sequence waits the launch's grace"
+        );
+        run.end(RunEnd::Stopped)
+            .expect("the stop of a child that exits at its input's end");
+    }
+}

@@ -8,7 +8,7 @@ name, `--exact`, `--nocapture` and `--test-threads=1`, and two pairs: the seed a
 descriptor 3 and sends the harness's text to the null device. A case function first calls `peer::play` with
 its file's map from a role's name and the seed to a part: a script behind the core's `ScriptedPeer` with a hook
 behind each reply, the file's own function over the raw helpers, or a host role. A peer's report, its process
-id, environment, arguments and descriptors, travels in the bytes of a `ModelCall` as the `postcard` form of one
+id, environment, arguments, descriptors, working directory and process group, travels in the bytes of a `ModelCall` as the `postcard` form of one
 tuple, decoded to a value that uses every byte. A peer writes only to a descriptor 3 that is a pipe. A scripted
 peer whose reply is missing or fails to decode writes a header of kind 0, so its run ends as `Broken` where the
 script's own exit ends it as `Exited`, and a stalled peer returns once its parent changes. The helper that ends
@@ -17,7 +17,8 @@ a peer with signal 9 ends the process that calls it. The support file names no i
 Every port call of an acceptance case runs on a helper thread under a hang guard of 20 seconds, and a paced
 wait polls at 1 ms up to 20,000 idle polls, the same span; the guard turns a call that a wrong adapter blocks
 into a failed case and holds no time the case asserts, two orders of magnitude above the 200 ms grace of every
-launch. No case makes a file or a directory; every child a case starts is reaped by the end sequence, in a `stop`,
+launch but the one whose grace is ten hang guards, which
+`83-the-child-process-runner-s-cases-hold-the-grace-the-working.md` records. No case makes a file or a directory; every child a case starts is reaped by the end sequence, in a `stop`,
 the poll or `answer` that first observes an end, the `answer` that refuses a reply, or the drop of its adapter
 value, and the conformance case and `tests/child.rs` read `/proc` for the children of the test
 process; `tests/child.rs` also shows that the poll which observes a peer's exit reaps it with no `stop`. The

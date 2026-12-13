@@ -1,12 +1,16 @@
 #[path = "support/peer.rs"]
 mod peer;
 
+use std::process::{Command, Stdio};
+
 use tod_core::port_error::PortErrorKind;
+use tod_core::ports::record_store::Record;
 use tod_core::ports::runner::{PeerMove, RunEnd, RunPoll, ScriptedPeer, Submitted};
+use tod_core::records::{CompartmentId, SchemaVersion, ScopeId, Serves, Task, Timestamp};
 use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 use tod_runner_child::Launch;
 
-use peer::{GRACE, Host, IDLE_BOUND, PACE, Part, Peer, run_id};
+use peer::{GRACE, HANG_GUARD, Host, IDLE_BOUND, PACE, Part, Peer, run_id};
 
 const CASE: &str = "a_failed_start_leaves_the_id_free";
 
@@ -36,8 +40,31 @@ fn roles(role: &str, _seed: u64) -> Part {
             peer.report();
             peer.stall();
         }),
+        "tidy" => own(tidy),
         other => panic!("no role is named {other}"),
     }
+}
+
+/// The peer holds a helper process, names the helper's id in request 2, and 100 paced sleeps behind its input's
+/// end kills and collects the helper before it exits, so a kill sent at the close reaches the peer first. The
+/// helper closes the peer's descriptor 3 and ends by itself after 30 seconds.
+fn tidy(peer: &mut Peer) {
+    peer.report();
+    let mut helper = Command::new("/bin/sh")
+        .args(["-c", "exec sleep 30 3>&-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the peer's helper starts");
+    peer.send(&RunRequest::ModelCall(helper.id().to_le_bytes().to_vec()));
+    let _ = peer.reply();
+    peer.drain();
+    for _ in 0..100 {
+        std::thread::sleep(PACE);
+    }
+    helper.kill().expect("the peer kills its helper");
+    helper.wait().expect("the peer collects its helper");
 }
 
 fn refused<T: std::fmt::Debug>(result: &Result<T, tod_core::port_error::PortError>) -> bool {
@@ -108,6 +135,8 @@ fn a_failed_start_leaves_the_id_free() {
     );
     ends_reap_their_child(&host);
     assert_eq!(peer::children(), Vec::new(), "every end reaps its child");
+    stop_lets_a_peer_exit_at_its_inputs_end(&host);
+    assert_eq!(peer::children(), Vec::new(), "the stop reaps the child");
 }
 
 /// The answer that first observes an end, the answer that refuses a reply and the poll behind a failed write each
@@ -143,16 +172,52 @@ fn ends_reap_their_child(host: &Host) {
         matches!(host.awaited(run), RunPoll::Asked { seq: 2, .. }),
         "the peer's second request is handed over"
     );
-    let unencodable = RunReply::Model(vec![0; MAX_FRAME_BODY_LEN]);
+    let unencodable = host.answer(run, 2, RunReply::Model(vec![0; MAX_FRAME_BODY_LEN]));
     assert!(
-        refused(&host.answer(run, 2, unencodable)),
+        refused(&unencodable),
         "a reply past the frame bound is Refused"
+    );
+    assert!(
+        matches!(&unencodable, Err(error)
+            if error.detail() == "the reply fails to encode or passes the frame bound"),
+        "the refusal's detail is the named reason alone and holds no byte of the reply: {unencodable:?}"
     );
     assert!(
         peer::gone(report.pid),
         "the answer that refuses the reply reaps the child"
     );
     assert_eq!(host.poll(run), Ok(RunPoll::Ended(RunEnd::Broken)));
+
+    let run = run_id(7);
+    let report = host.started(run);
+    assert!(
+        matches!(host.awaited(run), RunPoll::Asked { seq: 2, .. }),
+        "the peer's second request is handed over"
+    );
+    let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("a time inside the id range");
+    let mut later = Task::new(
+        peer::task(),
+        Serves::Goal,
+        scope,
+        CompartmentId::of(scope),
+        Timestamp::from_millis(3),
+    );
+    later.schema_version = SchemaVersion::new(2).expect("a version");
+    let unencodable = host.answer(run, 2, RunReply::Record(Record::Task(later)));
+    assert!(
+        matches!(&unencodable, Err(error) if error.kind() == PortErrorKind::Refused
+            && error.detail() == "the reply fails to encode or passes the frame bound"),
+        "a small reply that fails to encode is Refused with the named reason alone: {unencodable:?}"
+    );
+    assert!(
+        peer::gone(report.pid),
+        "the answer that refuses the reply reaps the child"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Broken)),
+        "a reply that fails to encode ends the run as Broken"
+    );
 
     host.0.set_launch(peer::launch_line(
         "exec \"$0\" \"$@\" 3>&1 1>&2 0</dev/null",
@@ -171,5 +236,46 @@ fn ends_reap_their_child(host: &Host) {
     assert!(
         peer::gone(report.pid),
         "the poll that observes the failed write reaps the child"
+    );
+}
+
+/// The end sequence closes the peer's input and sends no kill while the grace runs: under a grace of ten hang
+/// guards, `stop` returns once the peer exited at its input's end, and the helper that only a living peer ends
+/// is gone.
+fn stop_lets_a_peer_exit_at_its_inputs_end(host: &Host) {
+    host.0
+        .set_launch(peer::launch(CASE, "tidy", 0, HANG_GUARD * 10));
+    let run = run_id(6);
+    let report = host.started(run);
+    let helper = match host.awaited(run) {
+        RunPoll::Asked {
+            seq: 2,
+            request: RunRequest::ModelCall(bytes),
+        } => u32::from_le_bytes(bytes.try_into().expect("request 2 holds four bytes")),
+        other => panic!("request 2 names the peer's helper: {other:?}"),
+    };
+    assert_eq!(
+        host.answer(run, 2, RunReply::Stepped),
+        Ok(()),
+        "answer 2 is accepted"
+    );
+    assert!(
+        matches!(peer::stat(helper), Some((state, parent, _)) if state != 'Z' && parent == report.pid),
+        "the peer's helper runs as the peer's child before the stop"
+    );
+    assert_eq!(
+        host.stop(run),
+        Ok(()),
+        "stop on a peer that exits at its input's end is Ok inside the hang guard, a tenth of the grace"
+    );
+    assert!(peer::gone(report.pid), "the peer's id is gone from /proc");
+    assert!(
+        peer::gone(helper),
+        "the peer ended its helper before it exited: the end sequence sent no kill inside the grace"
+    );
+    assert_eq!(
+        host.poll(run),
+        Ok(RunPoll::Ended(RunEnd::Stopped)),
+        "the run ends as Stopped"
     );
 }

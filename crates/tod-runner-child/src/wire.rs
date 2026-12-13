@@ -132,7 +132,13 @@ mod tests {
 
     use super::{Capped, Fault, HEADER_LEN, read_reply, read_request, reply_frame, request_frame};
     use postcard::ser_flavors::Flavor;
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::{
+        self, CompartmentId, EventId, SchemaVersion, ScopeId, Serves, Statement, Task, TaskId,
+        Timestamp,
+    };
     use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
+    use tod_core::verbs::{Question, WakeContext};
 
     /// `Trickle` exercises `read_request`'s handling of short reads and `Interrupted` retries.
     struct Trickle<'a>(&'a [u8], bool);
@@ -251,5 +257,89 @@ mod tests {
         let reply = [2, 1, 0, 0, 0, 2];
         assert_eq!(reply_frame(&RunReply::Stepped), Ok(reply.to_vec()));
         assert_eq!(read_reply(&mut &reply[..]), Ok(Some(RunReply::Stepped)));
+    }
+
+    /// A task row whose schema version `records::encode` refuses.
+    fn later_task() -> Task {
+        let at = Timestamp::from_millis;
+        let scope = ScopeId::mint(at(1), 1).expect("a time inside the id range");
+        let id = TaskId::mint(at(2), 2).expect("a time inside the id range");
+        let mut task = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at(3));
+        task.schema_version = SchemaVersion::new(2).expect("a version");
+        task
+    }
+
+    #[test]
+    fn a_wake_context_crosses_in_the_derived_form_and_a_record_in_the_stored_form() {
+        let task = later_task();
+        assert!(
+            records::encode(&Record::Task(task.clone())).is_err(),
+            "the stored form refuses a task row of another schema version"
+        );
+        assert_eq!(
+            reply_frame(&RunReply::Record(Record::Task(task.clone()))),
+            Err(Fault::Encode),
+            "a Record reply crosses in the stored form, so the refused row fails the encode"
+        );
+        let context = |events| {
+            RunReply::WakeContext(WakeContext::new(
+                task.clone(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                events,
+            ))
+        };
+        let whole = context(Vec::new());
+        let frame = reply_frame(&whole).expect("a wake context's rows cross in the derived form");
+        assert_eq!(
+            read_reply(&mut &frame[..]),
+            Ok(Some(whole)),
+            "the row that the stored form refuses crosses whole inside a wake context"
+        );
+        let event =
+            EventId::mint(Timestamp::from_millis(4), 4).expect("a time inside the id range");
+        assert_eq!(
+            reply_frame(&context(vec![event; MAX_FRAME_BODY_LEN / 16 + 1])),
+            Err(Fault::Encode),
+            "a wake context whose rows pass the frame bound fails the encode"
+        );
+    }
+
+    /// The frame of an `AskPerson` request with `text`, written field by field: the request kind 6, then the
+    /// text's length and bytes.
+    fn question_frame(text: &str) -> Vec<u8> {
+        let body = postcard::to_allocvec(&(6_u8, text)).expect("a kind and a text encode");
+        let len = u32::try_from(body.len()).expect("a body length fits 32 bits");
+        let mut frame = vec![super::REQUEST];
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    #[test]
+    fn a_question_whose_text_its_type_refuses_is_a_decode_fault() {
+        let longest = "q".repeat(Statement::MAX_LEN);
+        let asked = |text: &str| {
+            RunRequest::AskPerson(Question::new(
+                Statement::new(text).expect("a text in bounds"),
+            ))
+        };
+        for text in ["q", &longest] {
+            assert_eq!(
+                read_request(&mut &question_frame(text)[..]),
+                Ok(Some(asked(text))),
+                "a question of {} bytes decodes",
+                text.len()
+            );
+        }
+        for text in ["", &format!("{longest}q")] {
+            assert_eq!(
+                read_request(&mut &question_frame(text)[..]),
+                Err(Fault::Decode),
+                "a question of {} bytes is a decode fault",
+                text.len()
+            );
+        }
     }
 }

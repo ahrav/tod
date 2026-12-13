@@ -159,6 +159,8 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
 
     use super::{Launch, reap};
@@ -166,6 +168,30 @@ mod tests {
     #[test]
     fn a_launch_with_no_grace_set_has_two_seconds() {
         assert_eq!(Launch::new("/bin/true").grace_of(), Duration::from_secs(2));
+        let set = Launch::new("/bin/true").grace(Duration::from_millis(7));
+        assert_eq!(
+            set.grace_of(),
+            Duration::from_millis(7),
+            "a launch holds the grace it was given"
+        );
+    }
+
+    #[test]
+    fn a_launch_debug_form_holds_counts_and_the_grace_alone() {
+        let launch = Launch::new("/bin/programword")
+            .arg("argword")
+            .env("NAMEWORD", "valueword");
+        let form = format!("{launch:?}");
+        for word in ["programword", "argword", "NAMEWORD", "valueword"] {
+            assert!(
+                !form.contains(word),
+                "the debug form holds no program, argument or pair: {form}"
+            );
+        }
+        assert!(
+            form.contains("args: 1") && form.contains("env: 1") && form.contains("grace: 2s"),
+            "the debug form holds the two counts and the grace: {form}"
+        );
     }
 
     #[test]
@@ -195,7 +221,15 @@ mod tests {
         );
         let mut stalls = shell("read -r line");
         let held = stalls.stdin.take();
-        reap(&mut stalls, Duration::ZERO).expect("the reap of a stalling child");
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let reaped = reap(&mut stalls, Duration::ZERO);
+            let _ = done.send((reaped, stalls));
+        });
+        let (reaped, mut stalls) = result
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the reap of a stalling child returns inside the hang guard");
+        reaped.expect("the reap of a stalling child");
         assert!(collected(&stalls), "reap collects the killed child");
         drop(held);
         let status = stalls.try_wait().expect("the collected status");

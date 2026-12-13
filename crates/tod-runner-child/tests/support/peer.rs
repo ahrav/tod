@@ -175,6 +175,8 @@ impl Peer {
                 .collect(),
             args: std::env::args_os().map(OsString::into_vec).collect(),
             fds: self.fds.clone(),
+            cwd: working_directory(),
+            group: group(),
         };
         RunRequest::ModelCall(report.encode())
     }
@@ -215,13 +217,17 @@ pub fn descriptors() -> Vec<(u32, Vec<u8>)> {
         .collect()
 }
 
-/// `Report` uses the `postcard` tuple order `(pid, env, args, fds)`.
+/// `Report` uses the `postcard` tuple order `(pid, env, args, fds, cwd, group)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub pid: u32,
     pub env: Vec<(Vec<u8>, Vec<u8>)>,
     pub args: Vec<Vec<u8>>,
     pub fds: Vec<(u32, Vec<u8>)>,
+    /// The link target of `/proc/self/cwd`.
+    pub cwd: Vec<u8>,
+    /// The process group id from `/proc/self/stat`.
+    pub group: u32,
 }
 
 type ReportForm = (
@@ -229,16 +235,20 @@ type ReportForm = (
     Vec<(Vec<u8>, Vec<u8>)>,
     Vec<Vec<u8>>,
     Vec<(u32, Vec<u8>)>,
+    Vec<u8>,
+    u32,
 );
 
 impl Report {
     pub fn encode(&self) -> Vec<u8> {
-        postcard::to_allocvec(&(self.pid, &self.env, &self.args, &self.fds))
-            .expect("a report encodes")
+        let form = (
+            self.pid, &self.env, &self.args, &self.fds, &self.cwd, self.group,
+        );
+        postcard::to_allocvec(&form).expect("a report encodes")
     }
 
     pub fn decode(bytes: &[u8]) -> Self {
-        let ((pid, env, args, fds), rest) =
+        let ((pid, env, args, fds, cwd, group), rest) =
             postcard::take_from_bytes::<ReportForm>(bytes).expect("the report decodes");
         assert!(rest.is_empty(), "the report uses every byte");
         Self {
@@ -246,6 +256,8 @@ impl Report {
             env,
             args,
             fds,
+            cwd,
+            group,
         }
     }
 
@@ -300,6 +312,49 @@ pub fn gone(pid: u32) -> bool {
         .expect("the lookup in /proc succeeds")
 }
 
+/// The state letter, the parent and the process group of `pid` from `/proc/<pid>/stat`, or `None` where no
+/// process stands under `pid`.
+pub fn stat(pid: u32) -> Option<(char, u32, u32)> {
+    let stat = match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => return None,
+        Err(error) => panic!("/proc/{pid}/stat reads: {error}"),
+    };
+    let close = stat
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .expect("a stat line names its command in parentheses");
+    let rest = std::str::from_utf8(&stat[close + 1..]).expect("the stat fields are text");
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields
+        .next()
+        .and_then(|field| field.chars().next())
+        .expect("a stat line holds a state");
+    let parent = fields
+        .next()
+        .and_then(|field| field.parse().ok())
+        .expect("a stat line holds a parent");
+    let group = fields
+        .next()
+        .and_then(|field| field.parse().ok())
+        .expect("a stat line holds a process group");
+    Some((state, parent, group))
+}
+
+/// The process group of this process.
+pub fn group() -> u32 {
+    let (_, _, group) = stat(std::process::id()).expect("this process stands in /proc");
+    group
+}
+
+/// The link target of this process's working directory in `/proc`.
+pub fn working_directory() -> Vec<u8> {
+    fs::read_link("/proc/self/cwd")
+        .expect("the working directory's link reads")
+        .into_os_string()
+        .into_vec()
+}
+
 /// The children of this process, each with its state letter from `/proc/<id>/stat`.
 pub fn children() -> Vec<(u32, char)> {
     let me = std::process::id();
@@ -314,26 +369,9 @@ pub fn children() -> Vec<(u32, char)> {
         else {
             continue;
         };
-        let stat = match fs::read(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat,
-            Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => continue,
-            Err(error) => panic!("/proc/{pid}/stat reads: {error}"),
-        };
-        let close = stat
-            .iter()
-            .rposition(|byte| *byte == b')')
-            .expect("a stat line names its command in parentheses");
-        let rest = std::str::from_utf8(&stat[close + 1..]).expect("the stat fields are text");
-        let mut fields = rest.split_ascii_whitespace();
-        let state = fields
-            .next()
-            .and_then(|field| field.chars().next())
-            .expect("a stat line holds a state");
-        let parent: u32 = fields
-            .next()
-            .and_then(|field| field.parse().ok())
-            .expect("a stat line holds a parent");
-        if parent == me {
+        if let Some((state, parent, _)) = stat(pid)
+            && parent == me
+        {
             children.push((pid, state));
         }
     }

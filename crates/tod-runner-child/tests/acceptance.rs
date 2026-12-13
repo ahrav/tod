@@ -197,7 +197,7 @@ mod acceptance {
                 .map(|_| char::from(ALPHABET[draws.within(0, ALPHABET.len() - 1)]))
                 .collect();
             let exe = std::env::current_exe().expect("the test binary's path");
-            let status = Command::new(exe)
+            let host = Command::new(exe)
                 .arg(case(ALLOWLIST))
                 .args(peer::FLAGS)
                 .arg(&canary)
@@ -207,12 +207,15 @@ mod acceptance {
                 .env(format!("TOD_RUNNER_CHILD_NAME_{canary}"), FIXED_WORD)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .status()
+                .stderr(Stdio::piped())
+                .output()
                 .expect("the host role starts");
             assert_eq!(
-                status.code(),
+                host.status.code(),
                 Some(HOST_DONE),
-                "the host role runs its judgement to the end: {status}"
+                "the host role runs its judgement to the end: {}\n{}",
+                host.status,
+                String::from_utf8_lossy(&host.stderr)
             );
         }
 
@@ -240,7 +243,13 @@ mod acceptance {
                 "the host role's arguments hold the canary"
             );
             let own_listing = format!("/proc/{}/fd", std::process::id()).into_bytes();
-            let held: BTreeSet<u32> = peer::descriptors()
+            let own = peer::descriptors();
+            assert!(
+                own.iter()
+                    .any(|(fd, target)| *fd == 2 && target.starts_with(b"pipe:")),
+                "the host role's standard error is a pipe, so a peer that inherits it reports no null device"
+            );
+            let held: BTreeSet<u32> = own
                 .into_iter()
                 .filter(|(_, target)| *target != own_listing)
                 .map(|(fd, _)| fd)
@@ -249,6 +258,16 @@ mod acceptance {
             let run = run_id(1);
             let report = host.started(run);
             judge(&report, seed, raw, &held);
+            assert_eq!(
+                String::from_utf8_lossy(&report.cwd),
+                String::from_utf8_lossy(&peer::working_directory()),
+                "the peer keeps the host role's working directory"
+            );
+            assert_eq!(
+                report.group,
+                peer::group(),
+                "the peer keeps the host role's process group"
+            );
             assert_eq!(host.stop(run), Ok(()), "stop on a live run is Ok");
             assert!(peer::gone(report.pid), "the peer's id is gone from /proc");
             std::process::exit(HOST_DONE);
@@ -400,6 +419,19 @@ mod acceptance {
             }
             let reply = model_reply(first_frame - wire::HEADER_LEN);
             assert_eq!(host.answer(run, 1, reply), Ok(()), "answer 1 is accepted");
+            let unasked = |seq: u64| {
+                matches!(
+                    host.answer(run, seq, RunReply::Stepped),
+                    Err(error) if error.kind() == PortErrorKind::Refused
+                )
+            };
+            for _ in 0..20 {
+                thread::sleep(PACE);
+                assert!(
+                    unasked(2),
+                    "an answer under the number of a request written ahead is Refused until a poll hands it over"
+                );
+            }
             let second = host.awaited(run);
             assert_eq!(
                 second,
@@ -426,6 +458,10 @@ mod acceptance {
                     "request 3 waits while reply 2 is unwritten"
                 );
             }
+            assert!(
+                unasked(3),
+                "an answer under the number of a request that waits behind an unwritten reply is Refused"
+            );
             assert_eq!(
                 host.stop(run),
                 Ok(()),
