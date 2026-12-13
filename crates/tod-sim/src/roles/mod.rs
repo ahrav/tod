@@ -97,12 +97,6 @@ fn event_of<'a>(snapshot: &'a Snapshot, row: &Row) -> Option<&'a Event> {
     (first.correlation_id.is_none() && events.next().is_none()).then_some(first)
 }
 
-/// The stored task that the first row's event of `planned` is bound to.
-pub fn task_of<'a>(snapshot: &'a Snapshot, planned: &PlannedTask) -> Option<&'a Task> {
-    let event = event_of(snapshot, planned.rows.first()?)?;
-    snapshot.task(event.task?)
-}
-
 /// Each row's state for `task`, as `end_work` closes a row: the row's event is `Handled` and bound to the task,
 /// and its wait is stored for the task and not `Open`, or the one operation of the task at the row's
 /// destination is `Confirmed`. Two operations of the task at that destination leave the row open. A passed row
