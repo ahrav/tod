@@ -363,7 +363,18 @@ fn every_verb(world: &World, task: TaskId) -> Vec<Answer> {
         .ok()
         .flatten()
         .expect("bind makes a task of the goal event");
+    let facts = world.facts(made);
     let _ = sweep.run("cancel_task", || kernel.cancel_task(made));
+    assert_eq!(
+        rig.task(made).0.state,
+        TaskState::Cancelled,
+        "the cancel landed"
+    );
+    assert_eq!(
+        world.facts(made),
+        facts,
+        "the cancel keeps both facts of the task it cancels"
+    );
     sweep.answers
 }
 
@@ -375,6 +386,14 @@ fn all_but(
         .filter(|row| row.record().key() != *key)
         .collect()
 }
+
+const PUT_KINDS: [RecordKind; 5] = [
+    RecordKind::Task,
+    RecordKind::Event,
+    RecordKind::Wait,
+    RecordKind::Operation,
+    RecordKind::SourceCursor,
+];
 
 fn compartment_of(record: &Record) -> CompartmentId {
     match record {
@@ -450,14 +469,31 @@ mod acceptance {
 
             let held = world.task_in(rig.scope, world.home(), (true, true));
             let lowered = Arc::new(AtomicBool::new(false));
+            let (kinds, dropped) = (
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Mutex::new(Vec::new())),
+            );
             let (flag, watched) = (lowered.clone(), held);
+            let (put_kinds, drops) = (kinds.clone(), dropped.clone());
+            let mut raised = vec![(held, (true, true))];
             world.store.record_commits(move |transaction| {
                 for put in transaction.puts() {
-                    if let Record::Task(task) = put.record()
-                        && task.id == watched
-                        && !(task.exposed && task.read_private)
-                    {
+                    put_kinds.lock().unwrap().push(put.record().kind());
+                    let Record::Task(task) = put.record() else {
+                        continue;
+                    };
+                    if task.id == watched && !(task.exposed && task.read_private) {
                         flag.store(true, Ordering::SeqCst);
+                    }
+                    let facts = (task.exposed, task.read_private);
+                    match raised.iter_mut().find(|(id, _)| *id == task.id) {
+                        Some((_, prior)) => {
+                            if (prior.0 && !facts.0) || (prior.1 && !facts.1) {
+                                drops.lock().unwrap().push(task.id);
+                            }
+                            *prior = (prior.0 || facts.0, prior.1 || facts.1);
+                        }
+                        None => raised.push((task.id, facts)),
                     }
                 }
             });
@@ -466,6 +502,19 @@ mod acceptance {
                 !lowered.load(Ordering::SeqCst),
                 "no put of the held task lowers a fact"
             );
+            assert_eq!(
+                dropped.lock().unwrap().clone(),
+                Vec::<TaskId>::new(),
+                "no put of the held sweep lowers a fact an earlier put of its task set"
+            );
+            let kinds = kinds.lock().unwrap().clone();
+            assert!(!kinds.is_empty(), "the held sweep puts rows");
+            for kind in &kinds {
+                assert!(
+                    PUT_KINDS.contains(kind),
+                    "a verb of the held sweep puts a {kind:?}"
+                );
+            }
             let dispatches = answers.iter().filter(|answer| answer.verb == "dispatch");
             assert_eq!(dispatches.count(), 4, "the sweep dispatches four times");
             for answer in &answers {
@@ -1712,17 +1761,10 @@ mod acceptance {
                 world.caller().commits(),
                 "the record saw every commit"
             );
-            let allowed = [
-                RecordKind::Task,
-                RecordKind::Event,
-                RecordKind::Wait,
-                RecordKind::Operation,
-                RecordKind::SourceCursor,
-            ];
             let puts = puts.lock().unwrap();
             assert!(!puts.is_empty());
             for kind in puts.iter() {
-                assert!(allowed.contains(kind), "a verb puts a {kind:?}");
+                assert!(PUT_KINDS.contains(kind), "a verb puts a {kind:?}");
             }
         }
 
