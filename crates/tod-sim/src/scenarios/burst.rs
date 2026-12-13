@@ -399,6 +399,11 @@ mod tests {
     fn the_digest_case_draws_its_plan_from_the_seed() {
         let plan = |seed| {
             let run = report(DIGEST, seed);
+            assert!(
+                run.failure.is_none(),
+                "seed {seed}: {:?}",
+                run.failure_text()
+            );
             let records = run.trace.records().iter();
             let planned = records.filter(|record| (0x0410..=0x0415).contains(&record.kind));
             planned
@@ -407,6 +412,7 @@ mod tests {
         };
         let (first, second) = (plan(0), plan(64));
         assert!(!first.is_empty());
+        assert!(!second.is_empty());
         assert_ne!(first, second);
     }
 
