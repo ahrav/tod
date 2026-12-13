@@ -61,17 +61,26 @@ fn a_lost_write_of_a_checkpoint_loses_no_accepted_delivery() {
         seen, 2,
         "the reader's snapshot holds the first two deliveries"
     );
-    for key in ["c", "d", "e"] {
-        append(&spool, arrival(key, MAX_BODY_LEN));
-    }
     let page: i64 = reader
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .expect("read the page size");
     let page = u64::try_from(page).expect("a page size");
-    let log = std::fs::metadata(dir.join(format!("{FILE_NAME}-wal")))
-        .expect("the log stands")
-        .len();
-    let frames = (log - 32) / (page + 24);
+    let frames = || {
+        let log = std::fs::metadata(dir.join(format!("{FILE_NAME}-wal")))
+            .expect("the log stands")
+            .len();
+        (log - 32) / (page + 24)
+    };
+    for key in ["c", "d"] {
+        append(&spool, arrival(key, MAX_BODY_LEN));
+    }
+    let before = frames();
+    assert!(
+        before >= 1_000,
+        "the log holds {before} frames, the threshold's at least, before the last large append"
+    );
+    append(&spool, arrival("e", MAX_BODY_LEN));
+    let frames = frames();
     assert!(frames > 1_000, "the log holds {frames} frames, past 1,000");
     let kept = bytes(&main) == saved;
     // Restoring the saved main file simulates the loss of any checkpoint writes made during the read.

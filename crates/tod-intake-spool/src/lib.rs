@@ -69,7 +69,6 @@ const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
 const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
-const TRUNCATE: &str = "truncate the log";
 const LOCK_FILE: &str = "spool.lock";
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
@@ -390,13 +389,13 @@ impl IntakeSpool {
         if let Some(gate) = &gate {
             until(started, || gate.try_lock())?;
         }
-        let shared = gate.is_some();
+        let gated = gate.is_some();
         let mut answer = OpenError::io(LIVE)(TryLockError::WouldBlock.into());
         loop {
             // Exclusive: no live handle. Shared: other holders, which the check below tells apart.
             let exclusive = match live.try_lock() {
                 Ok(()) => Some(true),
-                Err(TryLockError::WouldBlock) if !shared => None,
+                Err(TryLockError::WouldBlock) if !gated => None,
                 Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
                     Ok(()) => Some(false),
                     Err(TryLockError::WouldBlock) => None,
@@ -408,7 +407,7 @@ impl IntakeSpool {
                 match check_quiescent(&path) {
                     Ok(base) if exclusive => {
                         let kept = kept(&connect, &path)?;
-                        return Self::admit(kept, &path, Some(live), Some(base), sync, shared);
+                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated);
                     }
                     Ok(base) => {
                         if let Some(kept) = joined(&connect, &path)? {
@@ -461,7 +460,7 @@ impl IntakeSpool {
         live: Option<File>,
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
-        shared: bool,
+        share: bool,
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         let connection = LiveConnection {
@@ -478,14 +477,9 @@ impl IntakeSpool {
                 code: 0,
             });
         }
-        const AUTOMATIC: &str = "turn the automatic checkpoint off";
-        let automatic: i64 = connection
-            .query_row("PRAGMA wal_autocheckpoint = 0", [], |row| row.get(0))
-            .map_err(OpenError::engine(AUTOMATIC))?;
-        if automatic != 0 {
-            let (step, code) = (AUTOMATIC, 0);
-            return Err(OpenError::Failed { step, code });
-        }
+        connection
+            .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
+            .map_err(OpenError::engine("turn the automatic checkpoint off"))?;
         connection
             .create_scalar_function(
                 "spool_check_size",
@@ -518,7 +512,7 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            if shared {
+            if share {
                 until(std::time::Instant::now(), || live.try_lock_shared())?;
             }
         }
@@ -638,7 +632,7 @@ impl IntakeSpool {
             answer = match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
                 Ok(Checkpoint::Complete) => body(connection),
                 Ok(Checkpoint::Held) => Err(Fault::Full),
-                Ok(Checkpoint::Failed(error)) => Err(Fault::Engine(TRUNCATE, error)),
+                Ok(Checkpoint::Failed(error)) => Err(Fault::Engine("truncate the log", error)),
                 Err(error) => Err(Fault::Engine(TIMEOUT, error)),
             };
         }
@@ -697,8 +691,7 @@ impl IntakeSpool {
         let log = log.map_or(0, |log| log.len());
         let more = pages.saturating_add(growth);
         if within(&self.path, page, log, more, self.frames).map_err(Fault::Open)? {
-            let frame = page.saturating_add(24);
-            return Ok(log >= self.threshold.saturating_mul(frame).saturating_add(32));
+            return Ok(log.saturating_sub(32) / page.saturating_add(24) >= self.threshold);
         }
         Err(Fault::Full)
     }
@@ -1006,7 +999,7 @@ fn configure(opened: rusqlite::Result<Connection>) -> Result<Connection, OpenErr
     let connection = opened.map_err(OpenError::engine("open the spool file"))?;
     connection
         .busy_timeout(BUSY_TIMEOUT)
-        .map_err(OpenError::engine("set the busy timeout"))?;
+        .map_err(OpenError::engine(TIMEOUT))?;
     connection
         .set_limit(Limit::SQLITE_LIMIT_LENGTH, ROW_LIMIT)
         .map_err(OpenError::engine("set the row length limit"))?;
@@ -1128,7 +1121,7 @@ fn check_quiescent(path: &Path) -> Result<i64, OpenError> {
         let connection = configure(Connection::open_with_flags(path, flags))?;
         connection
             .busy_timeout(Duration::ZERO)
-            .map_err(OpenError::engine("set the busy timeout"))?;
+            .map_err(OpenError::engine(TIMEOUT))?;
         fits(&connection, path, length, log)?;
         if connection
             .is_readonly(rusqlite::MAIN_DB)

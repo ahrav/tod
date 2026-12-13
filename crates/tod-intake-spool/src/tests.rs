@@ -4482,7 +4482,8 @@ fn counted(dir: &Path, wait: Duration) -> (IntakeSpool, Arc<Statements>) {
                     let count = match mode {
                         "NOOP" => &seen.noop,
                         "FULL" => &seen.full,
-                        _ => &seen.truncate,
+                        "TRUNCATE" => &seen.truncate,
+                        other => panic!("a checkpoint in the mode {other}"),
                     };
                     count.fetch_add(1, Ordering::Relaxed);
                     if *seen.denied.lock().expect("the denial's lock") == Some(mode) {
@@ -4768,7 +4769,7 @@ fn the_busy_timeout_stands_after_a_checkpoint() {
     let full = tod_core::port_error::PortError::new(PortErrorKind::Unavailable, super::LOG_FULL);
     assert_eq!(
         handle.ack(&name, at(BASE + 2)),
-        Err(full),
+        Err(full.clone()),
         "a held-back truncation"
     );
     assert_eq!(
@@ -4777,6 +4778,18 @@ fn the_busy_timeout_stands_after_a_checkpoint() {
         "the truncating checkpoint ran"
     );
     stands(&handle, 250, "a held-back truncation");
+    assert_eq!(
+        handle.ack(&name, at(BASE + 2)),
+        Err(full),
+        "a second held-back truncation"
+    );
+    assert_eq!(frames(&dir).1, 0, "the held-back truncations copy nothing");
+    let interrupted = handle
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .is_interrupted();
+    assert!(!interrupted, "no interrupt stands behind the last call");
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
     drop((reader, lock));
     drop(handle);
@@ -4795,6 +4808,14 @@ fn the_threshold_checkpoint_runs_behind_the_next_commit_that_finds_the_threshold
     let (mut handle, statements) = counted(&dir, Duration::from_secs(5));
     let threshold = 12;
     handle.threshold = threshold;
+    let below = i64::try_from(threshold).expect("a count");
+    let page: i64 = handle
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .expect("read the page size");
+    let frame = u64::try_from(page).expect("a page size") + 24;
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
     let length = || std::fs::metadata(&log).map_or(0, |log| log.len());
     let name = source("producer");
@@ -4806,11 +4827,11 @@ fn the_threshold_checkpoint_runs_behind_the_next_commit_that_finds_the_threshold
             .expect("append");
     };
     let mut last = 0;
-    while length().saturating_sub(32) / (4_096 + 24) < threshold {
+    while length().saturating_sub(32) / frame < threshold {
         append(&handle);
         let (frames, copied) = frames(&dir);
         assert!(
-            frames - last < 12,
+            frames - last < below,
             "the threshold stands above one commit's frames"
         );
         assert_eq!(
@@ -4835,7 +4856,7 @@ fn the_threshold_checkpoint_runs_behind_the_next_commit_that_finds_the_threshold
         "the commit after it reads the log alone"
     );
     assert!(
-        copied == 0 && 0 < frames_after && frames_after < 12,
+        copied == 0 && 0 < frames_after && frames_after < below,
         "that commit starts the log again: its own frames, all uncopied and fewer than the threshold"
     );
     let automatic: i64 = handle

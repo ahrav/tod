@@ -94,8 +94,13 @@ the cases on a checkpoint beside a reader, on a failed checkpoint and on the bus
 interrupt is seen, so beside a reader that stays in its snapshot each commit past the threshold pays one. One
 writeback error of the main file fails one checkpoint of every open handle, and its dropped answer at the
 threshold is the only report of it before the log is full. On the pinned engine the commit behind a complete
-checkpoint starts the log again, so its reading shows that commit's own frames, all uncopied and fewer than
-the threshold, and no checkpoint runs behind it.
+checkpoint starts the log again where no other connection holds a snapshot in the log, so its reading shows
+that commit's own frames, all uncopied and fewer than the threshold, and no checkpoint runs behind it; while a
+reader that began before the complete checkpoint stays in its snapshot, the commit appends behind the copied
+frames, and its reading starts a checkpoint that the reader holds back. The tries at the writer lock give a
+write that has just committed an immediate first try while a waiting handle tries on the 100-microsecond step,
+so with four producers on one spool the 99th percentile of `append` rises from about 2 ms to about 200 ms in
+the pull request's figures, while the largest falls from about 5 s and no append answers a busy lock.
 
 This replaces the sentences of `docs/decisions/67-the-spool-takes-six-file-rules.md` on the automatic
 checkpoint, from "The spool sets no `auto_vacuum`" to "before a checkpoint policy is set", and the entry
