@@ -10,10 +10,10 @@ use crate::port_error::{PortError, PortErrorKind};
 use crate::records::{
     Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
     ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, FormError, GoalVersion,
+    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, FormError, GoalVersion, Hold,
     InstructionVersion, IntakeFailure, Key, Link, LinkId, LinkKind, Locator, MAX_BODY_LEN,
     ModelVersion, Note, NoteId, Operation, OperationId, OperationState, Origin, PayloadRef,
-    Position, Receipt, RunId, SchemaVersion, Scope, ScopeId, Serves, SourceCursor, SourceId,
+    Position, Receipt, RunId, SchemaVersion, Scope, ScopeId, Serves, SourceCursor, SourceId, Spend,
     Statement, Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, TextError, Timestamp,
     TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState, WorkerId, encode,
 };
@@ -133,6 +133,7 @@ pub enum Record {
     Claim(Claim),
     SourceCursor(SourceCursor),
     Note(Note),
+    Spend(Spend),
 }
 
 /// The kind of a record, in the order of [`Key`]'s variants.
@@ -149,11 +150,12 @@ pub enum RecordKind {
     Claim,
     SourceCursor,
     Note,
+    Spend,
 }
 
 impl RecordKind {
     /// `ALL` holds every kind in [`Key`] order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Scope,
         Self::Event,
         Self::Task,
@@ -165,6 +167,7 @@ impl RecordKind {
         Self::Claim,
         Self::SourceCursor,
         Self::Note,
+        Self::Spend,
     ];
 }
 
@@ -183,6 +186,7 @@ impl Record {
             Self::Claim(record) => Key::Claim(record.id),
             Self::SourceCursor(record) => Key::SourceCursor(record.source.clone()),
             Self::Note(record) => Key::Note(record.id),
+            Self::Spend(record) => Key::Spend(record.scope),
         }
     }
 
@@ -207,6 +211,7 @@ impl Key {
             Self::Claim(_) => RecordKind::Claim,
             Self::SourceCursor(_) => RecordKind::SourceCursor,
             Self::Note(_) => RecordKind::Note,
+            Self::Spend(_) => RecordKind::Spend,
         }
     }
 }
@@ -609,9 +614,11 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
             ClaimState::Claimed => Vec::new(),
         },
         Record::SourceCursor(_) => vec![IndexEntry::Source],
-        Record::Scope(_) | Record::TraceEntry(_) | Record::Subject(_) | Record::Note(_) => {
-            Vec::new()
-        }
+        Record::Scope(_)
+        | Record::TraceEntry(_)
+        | Record::Subject(_)
+        | Record::Note(_)
+        | Record::Spend(_) => Vec::new(),
     }
 }
 
@@ -1092,6 +1099,7 @@ impl Mint {
                     let authority = Authority::empty().with_read(compartment);
                     record.authority = authority.with_publish(destination);
                     record.budget = Budget::capped_at(largest);
+                    record.paused_at = Some(Timestamp::from_millis(u64::MAX - 2));
                 }
                 Record::Scope(record)
             }
@@ -1261,6 +1269,8 @@ impl Mint {
                     let failed_at = Timestamp::from_millis(u64::MAX - 1);
                     cursor.last_failure = Some(IntakeFailure::new(failed_at, failure));
                     cursor.stale_after_ms = u64::MAX;
+                    cursor.pending_after_ms = u64::MAX - 3;
+                    cursor.pending_alert_at = Some(Timestamp::from_millis(u64::MAX - 4));
                 }
                 Record::SourceCursor(cursor)
             }
@@ -1277,6 +1287,24 @@ impl Mint {
                     note.sources.push(sources[0].clone());
                 }
                 Record::Note(note)
+            }
+            RecordKind::Spend => {
+                let key = ScopeId::mint(ids, self.draw()).expect("an id time inside the id range");
+                let mut spend = Spend::new(key, compartment, at);
+                if full {
+                    let mut correlation = || {
+                        CorrelationId::mint(ids, self.draw())
+                            .expect("an id time inside the id range")
+                    };
+                    let (first, second) = (correlation(), correlation());
+                    let last = Timestamp::from_millis(u64::MAX);
+                    spend.settled = Cost::from_billionths(u64::MAX - 1);
+                    spend.holds = vec![
+                        Hold::new(second, largest, last),
+                        Hold::new(first, Cost::from_billionths(3), at),
+                    ];
+                }
+                Record::Spend(spend)
             }
         }
     }
@@ -1336,6 +1364,7 @@ impl Mint {
                     Record::Link(record) => record.id = LinkId::mint(ids, draw)?,
                     Record::Claim(record) => record.id = ClaimId::mint(ids, draw)?,
                     Record::Note(record) => record.id = NoteId::mint(ids, draw)?,
+                    Record::Spend(record) => record.scope = ScopeId::mint(ids, draw)?,
                     Record::Operation(_) | Record::SourceCursor(_) => return None,
                 }
                 Some(record)
@@ -1359,6 +1388,7 @@ fn touched(record: &Record) -> Record {
         Record::Claim(record) => &mut record.created_at,
         Record::SourceCursor(record) => &mut record.created_at,
         Record::Note(record) => &mut record.created_at,
+        Record::Spend(record) => &mut record.created_at,
     };
     *created_at = Timestamp::from_millis(created_at.as_millis().wrapping_add(1));
     record
@@ -2050,7 +2080,7 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
     }
     for reversed in [false, true] {
         let mut siblings = mint.siblings();
-        assert_eq!(siblings.len(), 9, "nine kinds are keyed by an id");
+        assert_eq!(siblings.len(), 10, "ten kinds are keyed by an id");
         if reversed {
             siblings.reverse();
         }
@@ -2553,6 +2583,7 @@ fn with_schema(record: &Record, version: SchemaVersion) -> Record {
         Record::Claim(record) => &mut record.schema_version,
         Record::SourceCursor(record) => &mut record.schema_version,
         Record::Note(record) => &mut record.schema_version,
+        Record::Spend(record) => &mut record.schema_version,
     };
     *schema_version = version;
     record
@@ -6081,6 +6112,7 @@ mod tests {
             (RecordKind::Subject, Vec::new()),
             (RecordKind::SourceCursor, vec![IndexEntry::Source]),
             (RecordKind::Note, Vec::new()),
+            (RecordKind::Spend, Vec::new()),
         ];
         for (kind, entries) in others {
             for full in [false, true] {
@@ -6439,6 +6471,14 @@ mod tests {
         OversizedAppliesTheRest,
         JudgesGuardsBeforeSize,
         SizesOnlyInserts,
+        TaskKeepsItsFirst(Kept),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Kept {
+        State,
+        Exposed,
+        ReadPrivate,
     }
 
     /// Each `Fault` injects a `RecordStore` contract violation for `conformance` or `conformance_indexed` to detect.
@@ -6933,6 +6973,26 @@ mod tests {
                             && old.lease_expires_at == kept
                         {
                             task.lease_expires_at = kept;
+                        }
+                        put
+                    };
+                    Some(commit(
+                        guards,
+                        &puts.iter().map(keeping).collect::<Vec<_>>(),
+                    ))
+                }
+                Fault::TaskKeepsItsFirst(kept) => {
+                    let keeping = |put: &Put| {
+                        let mut put = put.clone();
+                        let old = held(&put.key()).map(Versioned::into_record);
+                        if let (Record::Task(task), Some(Record::Task(old))) =
+                            (&mut put.record, old)
+                        {
+                            match kept {
+                                Kept::State => task.state = old.state,
+                                Kept::Exposed => task.exposed = old.exposed,
+                                Kept::ReadPrivate => task.read_private = old.read_private,
+                            }
                         }
                         put
                     };
@@ -7848,6 +7908,25 @@ mod tests {
     // Two rules share this panic text. Only the unfenced-put rule replaces a held lease deadline of 0.
     fn the_first_suite_catches_a_kept_deadline_of_zero() {
         run_first_faulty(Fault::KeepsADeadlineOfZero);
+    }
+
+    /// Under `Fault::TaskKeepsItsFirst`, updates to a held task preserve the selected field's first stored value.
+    #[test]
+    #[should_panic(expected = "a Task keeps the state it was put in")]
+    fn the_first_suite_catches_a_task_that_keeps_its_first_state() {
+        run_first_faulty(Fault::TaskKeepsItsFirst(Kept::State));
+    }
+
+    #[test]
+    #[should_panic(expected = "a Task keeps the state it was put in")]
+    fn the_first_suite_catches_a_task_that_keeps_its_first_exposed() {
+        run_first_faulty(Fault::TaskKeepsItsFirst(Kept::Exposed));
+    }
+
+    #[test]
+    #[should_panic(expected = "a Task keeps the state it was put in")]
+    fn the_first_suite_catches_a_task_that_keeps_its_first_read_private() {
+        run_first_faulty(Fault::TaskKeepsItsFirst(Kept::ReadPrivate));
     }
 
     #[test]

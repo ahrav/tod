@@ -1,7 +1,7 @@
 use super::{Alert, AlertKind};
 use crate::records::{
-    Authority, Budget, CompartmentId, ContentHash, Cost, GoalVersion, Key, NoteId,
-    PENDING_AFTER_MS, SchemaVersion, Scope, ScopeId, SourceId, Timestamp,
+    Authority, Budget, CompartmentId, ContentHash, Cost, GoalVersion, Key, NoteId, SchemaVersion,
+    Scope, ScopeId, SourceId, Timestamp,
 };
 
 const ONSET: u64 = 1_700_000_060_000;
@@ -132,23 +132,29 @@ fn no_id_past_the_id_range() {
 }
 
 #[test]
-fn the_three_kinds_keep_their_codes_and_texts() {
+fn the_four_kinds_keep_their_codes_and_texts() {
     let kinds = [
         (AlertKind::StaleIntake, 1, "tod alert v1: stale intake"),
         (AlertKind::OldWork, 2, "tod alert v1: old work"),
         (AlertKind::Pause, 3, "tod alert v1: pause"),
+        (AlertKind::Budget, 4, "tod alert v1: budget"),
     ];
+    let budget = Alert::Budget {
+        scope: ScopeId::mint(at(1), 1).unwrap(),
+        onset: at(ONSET),
+        version: 1,
+    };
     let alerts = [
         stale("ci", ONSET),
         old("ci", ONSET),
         pause(ScopeId::STORE, ONSET, 0),
+        budget,
     ];
     for ((kind, code, text), alert) in kinds.into_iter().zip(alerts) {
         assert_eq!((kind.code(), kind.text()), (code, text));
         assert_eq!((alert.kind(), alert.text()), (kind, text));
         assert_eq!(alert.onset(), at(ONSET));
     }
-    assert_eq!(PENDING_AFTER_MS, 60_000);
 }
 
 #[test]
@@ -194,4 +200,39 @@ fn the_store_s_scope_is_the_last_id_and_holds_nothing() {
     );
     assert_eq!(store.created_at, created);
     assert!(store.is_well_formed());
+}
+
+/// The low 80 bits of the draw that `frame`, written byte by byte, hashes to: bytes 6 to 15 of the digest.
+fn draw_of(frame: &[u8]) -> [u8; 10] {
+    let digest = blake3::hash(frame);
+    let mut tail = [0; 10];
+    tail.copy_from_slice(&digest.as_bytes()[6..16]);
+    tail
+}
+
+/// The digest's input, written from literal bytes: a pause's expected version in little-endian order, and a
+/// cursor subject of 257 bytes, whose length takes a second byte in its prefix.
+#[test]
+fn the_frame_is_the_written_bytes() {
+    let expected: u64 = 0x0102_0304_0506_0708;
+    let mut frame = vec![0x01];
+    frame.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0x03]);
+    frame.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0, 0x01]);
+    frame.extend_from_slice(&[0xff; 16]);
+    frame.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0]);
+    frame.extend_from_slice(&[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
+    let paused = id(&pause(ScopeId::STORE, PAUSED, expected));
+    assert_eq!(paused.to_bytes()[6..], draw_of(&frame), "a pause's frame");
+
+    let name = "s".repeat(256);
+    let mut frame = vec![0x01];
+    frame.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0x01]);
+    frame.extend_from_slice(&[0x01, 0x01, 0, 0, 0, 0, 0, 0, 0x0a]);
+    frame.extend_from_slice(name.as_bytes());
+    let long = id(&stale(&name, ONSET));
+    assert_eq!(
+        long.to_bytes()[6..],
+        draw_of(&frame),
+        "a long source's frame"
+    );
 }

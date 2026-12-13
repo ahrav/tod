@@ -8,9 +8,9 @@ fields. `Task::new` keeps its five parameters and assigns `false` to both, so ev
 default that entry asks of an added field. It answers "The rules that keep stored bytes stable": the stored form is
 positional and stays at level 1, and the two fields stand before the common fields, which that entry allows until
 the first store that outlives a test run. A store written before this change is discarded, since neither the
-stored form nor a store's open tells the two shapes apart: an older task body is refused only where the first two
-bytes of its `scope` id are not each 0 or 1, and otherwise it can decode with its later fields shifted, as a
-different task. The goldens
+stored form nor a store's open tells the two shapes apart. An older task body is refused where either of the first
+two bytes of its `scope` id is neither 0 nor 1, or where its `created_at` is below 16384 ms (one or two varint
+bytes); another older body can decode with its later fields shifted, as a different task. The goldens
 `task_plain` and `task_full` take their new bytes beside this entry, with both fields true in the full one, and the
 pinned field list of `crates/tod-core/tests/records.rs` is the test that tells the two fields apart. The record
 module's text on where an added field stands says the same.
@@ -50,3 +50,10 @@ of its compartment with no fact; that stated limit is the specification's OQ7.
 **Why a fact stands in the row.** The facts stand in the row whose version the dispatch mark checks, so a private
 read committed between a dispatch's admission and its mark fails that mark, and a kernel handle keeps no fact
 between calls. Trace entries were weighed and left, since `read` carries no run id.
+
+**Two rows the gate refuses.** `read` answers `Denied(Read)` for an actor whose task row fails
+`Task::is_well_formed`, one lease field set without the other, before it loads any other row, and the dispatch
+mark answers `WrongTask` for an operation whose `compartment` differs from its leased task's, before any lookup
+or payload read. No kernel verb writes such a row into a store that holds none: `Task::new` sets neither lease
+field, `claim` sets both, `renew` moves the expiry of a row the fence passed, and `plan_effect` alone builds an
+operation, in its task's compartment.

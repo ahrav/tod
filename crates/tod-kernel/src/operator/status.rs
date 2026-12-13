@@ -120,7 +120,7 @@ impl Kernel {
     /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {
         let at = self.now()?;
-        let store = self.store_scope()?;
+        let store = self.load_store_scope()?;
         let paused_at = store.as_ref().and_then(|(scope, _)| scope.paused_at);
         let mut alerts = Vec::new();
         if let (Some(onset), Some((_, version))) = (paused_at, &store) {
