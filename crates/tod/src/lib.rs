@@ -1,14 +1,22 @@
-//! Each bench target reports a budget estimate for its measure.
+//! Four bench targets report a budget estimate for their measure. `bytes_per_event` and `hot_bytes` report the
+//! storage footprint of the fixed event mix.
+
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+pub mod footprint;
+pub mod mix;
+#[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
+pub mod stores;
 
 /// Each bench target shares its measure's name.
-pub const BUDGETS: [(&str, f64); 6] = [
+pub const BUDGETS: [(&str, f64); 4] = [
     ("burst_intake", 32.0),
     ("recovery_throughput", 32.0),
     ("oldest_pending_age", 60.0),
-    ("bytes_per_event", 4096.0),
-    ("hot_bytes", 409_600_000.0),
     ("cost_per_accepted_report", 15.54),
 ];
+
+/// The measures whose bench targets print a measurement through `measured_line`.
+pub const MEASURED: [&str; 2] = ["bytes_per_event", "hot_bytes"];
 
 /// Returns the grader's line `tod-measure {"measure": "<name>", "value": <budget>}` for the row of `BUDGETS`
 /// whose name equals `measure` exactly, and `None` for any other input. The line ends at its closing brace, and
@@ -33,9 +41,47 @@ pub fn print_budget_line(measure: &str) {
     println!("{line}");
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Footprint {
+    pub events: u64,
+    pub writes: u64,
+    pub distinct_bytes: u64,
+    pub bytes: u64,
+}
+
+/// Returns the `tod-measure` line of `measure`, one of `MEASURED`. `measured_line` accepts a footprint when
+/// `events == mix::EVENTS`, `writes == u64::from(mix::DISTINCT)`, and
+/// `bytes >= distinct_bytes >= mix::DISTINCT_BYTES`. Otherwise it returns `None`.
+#[must_use]
+pub fn measured_line(measure: &str, footprint: &Footprint) -> Option<String> {
+    const _: () = assert!(
+        mix::EVENTS == 100_000,
+        "the fraction has five decimal places"
+    );
+    let whole = footprint.events == mix::EVENTS
+        && footprint.writes == u64::from(mix::DISTINCT)
+        && footprint.distinct_bytes >= mix::DISTINCT_BYTES
+        && footprint.bytes >= footprint.distinct_bytes;
+    let value = match measure {
+        "hot_bytes" => footprint.bytes.to_string(),
+        "bytes_per_event" => {
+            let (units, part) = (footprint.bytes / mix::EVENTS, footprint.bytes % mix::EVENTS);
+            let fraction = format!(".{part:05}");
+            format!(
+                "{units}{}",
+                fraction.trim_end_matches('0').trim_end_matches('.')
+            )
+        }
+        _ => return None,
+    };
+    whole.then(|| format!(r#"tod-measure {{"measure": "{measure}", "value": {value}}}"#))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BUDGETS, budget_line};
+    use std::collections::BTreeSet;
+
+    use super::{BUDGETS, MEASURED, budget_line};
 
     #[test]
     fn budget_lines_match_decision_12() {
@@ -46,8 +92,6 @@ mod tests {
                 r#"tod-measure {"measure": "burst_intake", "value": 32}"#,
                 r#"tod-measure {"measure": "recovery_throughput", "value": 32}"#,
                 r#"tod-measure {"measure": "oldest_pending_age", "value": 60}"#,
-                r#"tod-measure {"measure": "bytes_per_event", "value": 4096}"#,
-                r#"tod-measure {"measure": "hot_bytes", "value": 409600000}"#,
                 r#"tod-measure {"measure": "cost_per_accepted_report", "value": 15.54}"#,
             ]
             .map(|line| Some(line.to_owned()))
@@ -59,13 +103,42 @@ mod tests {
             "burst_intakes",
             "Burst_Intake",
             "burst-intake",
+            "bytes_per_event",
+            "hot_bytes",
         ] {
             assert_eq!(budget_line(near_miss), None, "{near_miss:?} matched a row");
         }
     }
 
-    /// The manifest's `[[bench]]` tables name exactly the six measures, each with `harness = false`, and
-    /// `autobenches = false` makes those tables the whole set of bench targets.
+    fn table<'a>(lines: &[&'a str], at: usize) -> Vec<&'a str> {
+        lines[at + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| !line.starts_with('['))
+            .collect()
+    }
+
+    fn value<'a>(table: &[&'a str], key: &str) -> Option<&'a str> {
+        table.iter().find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim().trim_matches('"') == key).then_some(value.trim())
+        })
+    }
+
+    fn list(value: &str) -> BTreeSet<&str> {
+        let inner = value
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("a feature list stands on one line: {value}"));
+        inner
+            .split(',')
+            .map(|feature| feature.trim().trim_matches('"'))
+            .filter(|feature| !feature.is_empty())
+            .collect()
+    }
+
+    /// The manifest's `[[bench]]` tables name exactly the measures in `BUDGETS` and `MEASURED`, each with
+    /// `harness = false`, and `autobenches = false` makes those tables the whole set of bench targets.
     #[test]
     fn each_measure_has_a_bench_target() {
         let manifest = include_str!("../Cargo.toml");
@@ -74,9 +147,19 @@ mod tests {
             .map(|line| line.split('#').next().unwrap_or_default().trim())
             .filter(|line| !line.is_empty())
             .collect();
-        assert!(
-            lines.contains(&"autobenches = false"),
+        let header = |name: &str| lines.iter().position(|line| *line == name);
+        let package = table(&lines, header("[package]").expect("a package table"));
+        assert_eq!(
+            value(&package, "autobenches"),
+            Some("false"),
             "automatic bench discovery is on"
+        );
+        let features = table(&lines, header("[features]").expect("a features table"));
+        let defaults = list(value(&features, "default").expect("the default features"));
+        let both: BTreeSet<&str> = ["store-sqlite", "blob-fs"].into();
+        assert!(
+            defaults.is_superset(&both),
+            "the default features hold both stores: {defaults:?}"
         );
         let mut benches = Vec::new();
         for (at, _) in lines
@@ -84,25 +167,37 @@ mod tests {
             .enumerate()
             .filter(|(_, line)| **line == "[[bench]]")
         {
-            let table: Vec<&str> = lines[at + 1..]
-                .iter()
-                .copied()
-                .take_while(|line| !line.starts_with('['))
-                .collect();
-            assert!(
-                table.contains(&"harness = false"),
+            let table = table(&lines, at);
+            assert_eq!(
+                value(&table, "harness"),
+                Some("false"),
                 "a bench target keeps the default harness: {table:?}"
             );
-            let name = table.iter().find_map(|line| line.strip_prefix("name = "));
-            benches.push(
-                name.expect("each bench target has a name")
-                    .trim_matches('"'),
-            );
+            let name = value(&table, "name")
+                .expect("each bench target has a name")
+                .trim_matches('"');
+            let required = value(&table, "required-features");
+            if MEASURED.contains(&name) {
+                let required = list(required.expect("a measured bench target needs features"));
+                assert_eq!(
+                    required, both,
+                    "a measured bench target needs both store features: {name}"
+                );
+            } else {
+                assert_eq!(
+                    required, None,
+                    "a budget bench target needs no feature: {name}"
+                );
+            }
+            benches.push(name);
         }
+        let mut expected: Vec<&str> = BUDGETS.map(|(name, _)| name).to_vec();
+        expected.extend(MEASURED);
+        benches.sort_unstable();
+        expected.sort_unstable();
         assert_eq!(
-            benches,
-            BUDGETS.map(|(name, _)| name),
-            "the bench targets differ from the budget table"
+            benches, expected,
+            "the bench targets differ from the budget table and the measured names"
         );
     }
 }
