@@ -3613,8 +3613,8 @@ const NO_SCAN: &str = "no_verb_scans_a_record_kind";
 /// Every serving verb answers over a store whose `scan` panics, beside bystander rows of every kind: intake
 /// with a repeat inside one read and a key stored before it, health, an early completion at registration, a
 /// park behind an `Open` wait of its task, a finish with one `Confirmed` operation and no `Open` wait, and a
-/// cancel of another task. One registration runs over a hooked store whose commit record the case reads, and
-/// two refused calls stand inside the refusal helper.
+/// cancel of another task. One registration runs over a hooked store whose commit record the case reads, with
+/// the task's row and the wait as its puts, and two refused calls stand inside the refusal helper.
 #[test]
 fn no_verb_scans_a_record_kind() {
     let seed = tod_seed();
@@ -3696,8 +3696,8 @@ fn no_verb_scans_a_record_kind() {
     let recorded: Vec<Vec<Key>> = locked(&committed).iter().map(keys_of).collect();
     assert_eq!(
         recorded,
-        vec![vec![Key::Wait(open)]],
-        "{run}: the wait's commit"
+        vec![vec![Key::Task(first.task), Key::Wait(open)]],
+        "{run}: the registration's commit puts its task's row and the wait"
     );
     assert_eq!((hooked.ran().recorded, hooked.records().commits()), (1, 1));
 

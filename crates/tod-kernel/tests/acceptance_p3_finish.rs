@@ -1966,8 +1966,9 @@ mod acceptance {
 
         /// After a timeout or a cancel, a late completion ends `Handled` and bound to the wait's task, the call
         /// answers `AlreadySettled`, and the wait keeps its row; intake health reads `Busy` until then and
-        /// `Quiet` after. A second offer writes nothing, and a timeout offered to the cancelled wait before its
-        /// deadline answers `AlreadySettled`.
+        /// `Quiet` after. The park behind the timeout stores the task `Pending`, since the timeout settled a wait
+        /// of the running task. A second offer writes nothing, and a timeout offered to the cancelled wait before
+        /// its deadline answers `AlreadySettled`.
         fn late_completion(n: u64, cancel: bool) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -1990,7 +1991,8 @@ mod acceptance {
                 let park = Step::new(vec![], waits, vec![], StepEnd::Park);
                 assert_eq!(fx.kernel().commit_step(&lease, park), Ok(()));
                 assert_eq!(fx.rig.wait(parked).state, WaitState::Open);
-                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
+                // The timeout settled a wait of the running task, so the park stores the task `Pending`.
+                assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
                 WaitState::TimedOut
             };
             let wait = fx.rig.row(&Key::Wait(correlation));
@@ -2225,69 +2227,116 @@ mod acceptance {
 
         /// A completion taken in between a registration's read and its commit completes the wait in that call,
         /// as does a completion taken in during the step that creates its wait. The same guarantee covers both
-        /// waits of a two-wait step. After a `Park` step, the observer sees the task in `Pending` at the end of
-        /// the commit that completes its wait. Each call drains the pending events for every requested
-        /// correlation ID.
+        /// waits of a two-wait step. Each call drains the pending events for every requested correlation ID.
+        /// The park's row runs first, so the park meets a clear bit: its commit stores the task `Waiting`, and the
+        /// further look's commit puts it `Pending` with the bit clear, a settlement that wakes a `Waiting` task.
+        /// The holder claims the task again, and behind the registration and each continuing step the task is
+        /// `Running` with the bit set, since the look settled a wait of the running task.
         fn further_look(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
             let (kernel, hooked) = fx.hooked();
             let taken = Arc::new(Mutex::new(vec![]));
             let woken = watch_commits(&fx, &hooked, &taken);
-            let check = |calls: usize, requested: &[CorrelationId], woke: TaskState| {
+            let check =
+                |call: usize, hooks: usize, requested: &[CorrelationId], woke: TaskState| {
+                    assert_eq!(
+                        hooked.ran().before_commit,
+                        hooks,
+                        "call {call}: the hooks ran inside the calls"
+                    );
+                    let taken = taken.lock().unwrap();
+                    for &(id, correlation) in taken.iter() {
+                        completed_by(&fx, id, correlation, lease.task);
+                    }
+                    let woken = woken.lock().unwrap();
+                    for &correlation in requested {
+                        let of = |&&(_, of): &&(EventId, CorrelationId)| of == correlation;
+                        let ids = taken.iter().filter(of).count();
+                        assert_eq!(ids, 1, "call {call}: one completion of each requested id");
+                        let wait = fx.rig.wait(correlation).state;
+                        assert_eq!(
+                            wait,
+                            WaitState::Completed,
+                            "call {call}: the requested wait"
+                        );
+                        let found = fx.observer().pending_events_by_correlation(
+                            correlation,
+                            None,
+                            PageLimit::MAX,
+                        );
+                        assert_eq!(
+                            found.unwrap(),
+                            vec![],
+                            "call {call}: the completion is handled"
+                        );
+                        let states: Vec<TaskState> = woken
+                            .iter()
+                            .filter(|&&(woke, _)| woke == correlation)
+                            .map(|&(_, state)| state)
+                            .collect();
+                        assert_eq!(
+                            states,
+                            vec![woke],
+                            "call {call}: the task after the completing commit"
+                        );
+                    }
+                };
+            // The hook queued first runs at the second commit of the park: the look's, after the park's own.
+            let parked_row = Arc::new(Mutex::new(None));
+            let (row, observer, task) = (parked_row.clone(), fx.rig.worker_store(), lease.task);
+            hooked.before_commit(move || {
+                let held = observer.get(&Key::Task(task)).unwrap();
+                *row.lock().unwrap() = held.map(Versioned::into_record);
+            });
+            let parked = fx.rig.correlation();
+            completions_in_between(&fx, &hooked, &[parked], "Park-1", &taken);
+            let park = Step::new(
+                vec![],
+                vec![wait_on(parked, DEADLINE)],
+                vec![],
+                StepEnd::Park,
+            );
+            assert_eq!(kernel.commit_step(&lease, park), Ok(()));
+            check(1, 2, &[parked], TaskState::Pending);
+            let Some(Record::Task(stored)) = parked_row.lock().unwrap().take() else {
+                panic!("the hook ahead of the look's commit read the task row")
+            };
+            assert_eq!(
+                (stored.state, stored.woken),
+                (TaskState::Waiting, false),
+                "the park's commit stored the task `Waiting` beside a clear bit"
+            );
+            let (woke, _) = fx.rig.task(lease.task);
+            assert_eq!(
+                woke,
+                Task {
+                    state: TaskState::Pending,
+                    ..stored
+                },
+                "the look's commit put the task `Pending` with the bit clear"
+            );
+
+            let lease = fx.kernel().claim(lease.task).unwrap();
+            let running = |call: usize| {
+                let (held, _) = fx.rig.task(lease.task);
                 assert_eq!(
-                    hooked.ran().before_commit,
-                    calls,
-                    "the hook ran inside call {calls}"
+                    (held.state, held.woken),
+                    (TaskState::Running, true),
+                    "call {call}: the look settled a wait of the running task"
                 );
-                let taken = taken.lock().unwrap();
-                for &(id, correlation) in taken.iter() {
-                    completed_by(&fx, id, correlation, lease.task);
-                }
-                let woken = woken.lock().unwrap();
-                for &correlation in requested {
-                    let of = |&&(_, of): &&(EventId, CorrelationId)| of == correlation;
-                    let ids = taken.iter().filter(of).count();
-                    assert_eq!(ids, 1, "call {calls}: one completion of each requested id");
-                    let wait = fx.rig.wait(correlation).state;
-                    assert_eq!(
-                        wait,
-                        WaitState::Completed,
-                        "call {calls}: the requested wait"
-                    );
-                    let found = fx.observer().pending_events_by_correlation(
-                        correlation,
-                        None,
-                        PageLimit::MAX,
-                    );
-                    assert_eq!(
-                        found.unwrap(),
-                        vec![],
-                        "call {calls}: the completion is handled"
-                    );
-                    let states: Vec<TaskState> = woken
-                        .iter()
-                        .filter(|&&(woke, _)| woke == correlation)
-                        .map(|&(_, state)| state)
-                        .collect();
-                    assert_eq!(
-                        states,
-                        vec![woke],
-                        "call {calls}: the task after the completing commit"
-                    );
-                }
             };
             let registered = fx.rig.correlation();
             completions_in_between(&fx, &hooked, &[registered], "registered", &taken);
             let got = kernel.register_wait(&lease, wait_on(registered, DEADLINE));
             assert_eq!(got, Ok(WaitState::Completed));
-            check(1, &[registered], TaskState::Running);
+            check(2, 3, &[registered], TaskState::Running);
+            running(2);
             let rows = [
                 (StepEnd::Continue, 1, TaskState::Running),
                 (StepEnd::Continue, 2, TaskState::Running),
-                (StepEnd::Park, 1, TaskState::Pending),
             ];
-            for (calls, (then, count, woke)) in (2..).zip(rows) {
+            for (call, (then, count, woke)) in (3..).zip(rows) {
                 let correlations: Vec<CorrelationId> =
                     (0..count).map(|_| fx.rig.correlation()).collect();
                 let key = format!("{then:?}-{count}");
@@ -2295,7 +2344,8 @@ mod acceptance {
                 let waits = correlations.iter().map(|&c| wait_on(c, DEADLINE)).collect();
                 let step = Step::new(vec![], waits, vec![], then);
                 assert_eq!(kernel.commit_step(&lease, step), Ok(()), "{key}");
-                check(calls, &correlations, woke);
+                check(call, call + 1, &correlations, woke);
+                running(call);
             }
             assert_eq!(
                 taken.lock().unwrap().len(),
@@ -2303,7 +2353,6 @@ mod acceptance {
                 "the hooks took five completions in"
             );
             assert!(hooked.ran().recorded > 0, "the commit observer ran");
-            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
         }
 
         /// A full page of pending events bound to `other.task` shares the completion's correlation id and sorts
@@ -2512,7 +2561,8 @@ mod acceptance {
         }
 
         /// After the first completion settles the wait, a second completion arrives either bound to the wait's
-        /// task or unbound; it ends `Handled` and bound, with the wait's row unchanged.
+        /// task or unbound; it ends `Handled` and bound, with the wait's row unchanged. The park behind the first
+        /// completion stores the task `Pending`.
         fn late_after_completion(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -2533,7 +2583,8 @@ mod acceptance {
             let park = Step::new(vec![], waits, vec![], StepEnd::Park);
             assert_eq!(fx.kernel().commit_step(&lease, park), Ok(()));
             assert_eq!(fx.rig.wait(parked).state, WaitState::Open);
-            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
+            // The first completion settled a wait of the running task, so the park stores the task `Pending`.
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
             for (key, bound) in [("bound", Some(lease.task)), ("unbound", None)] {
                 let late = fx.event(key, bound, Some(correlation));
                 let event = fx.rig.event(late);
@@ -2565,7 +2616,8 @@ mod acceptance {
         /// wait row. A `Continue` step that creates a wait `Completed` from an earlier completion handles a
         /// later completion with the same correlation id. A `Continue` step that names a new correlation id
         /// twice and lists the unbound completion that its wait takes stores the wait `Completed` once and the
-        /// completion `Handled` and bound. A `Park` step handles a pending completion for a timed-out wait.
+        /// completion `Handled` and bound. A `Park` step handles a pending completion for a timed-out wait and
+        /// stores the task `Pending`, since waits of the running task settled before it.
         fn steps_beside_settled(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -2620,7 +2672,8 @@ mod acceptance {
             assert_eq!(fx.rig.event_status(pending), EventStatus::Handled);
             assert_eq!(fx.rig.wait(timed).state, WaitState::TimedOut);
             assert_eq!(fx.rig.wait(witness).state, WaitState::Open);
-            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Waiting);
+            // The settlements of `stored` and `timed` landed while the task ran, so the park stores it `Pending`.
+            assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Pending);
         }
 
         /// Repeat registration of an `Open` wait is read-only even when a completion is pending, and a step that

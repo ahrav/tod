@@ -1393,11 +1393,35 @@ impl Worker<'_> {
         };
         let closing = Step::new(vec![], vec![], vec![], then);
         self.answered("the closing step", self.kernel.commit_step(lease, closing))?;
-        Some(if then == StepEnd::Finish {
-            Woke::Done
-        } else {
-            Woke::Parked
-        })
+        if then == StepEnd::Finish {
+            return Some(Woke::Done);
+        }
+        if self.fx.task_row().state == TaskState::Pending {
+            self.parked_again(lease.task)?;
+        }
+        Some(Woke::Parked)
+    }
+
+    /// A park that stored the task `Pending` answered a settlement that landed while the task ran. The holder
+    /// claims the task again at once through the loop's claim step, reads its waits and parks beside the open
+    /// wait; that park meets a clear bit and stores `Waiting`, so the open wait's settlement is the wake.
+    fn parked_again(&self, task: TaskId) -> Option<()> {
+        let (run, label) = (self.fx.run, self.label);
+        let lease = self.claimed(task)?;
+        let context = self.context(task)?;
+        let open = (context.waits.iter()).any(|wait| wait.state == WaitState::Open);
+        assert!(
+            open,
+            "{run}: the {label} worker's second park stands beside an Open wait"
+        );
+        let park = self.kernel.commit_step(&lease, bare_park());
+        self.answered("the second park", park)?;
+        assert_eq!(
+            self.fx.task_row().state,
+            TaskState::Waiting,
+            "{run}: the {label} worker's second park meets a clear bit"
+        );
+        Some(())
     }
 }
 
@@ -1719,8 +1743,15 @@ fn open_wait(rig: &Rig, lease: &Lease, deadline: u64) -> CorrelationId {
     correlation
 }
 
-/// `cause` decides whether `setup` leaves the condition that refuses the park in place.
-fn refused_then_parked(run: &str, what: &str, setup: impl Fn(&Rig, &Lease, bool) -> Step) {
+/// `cause` decides whether `setup` leaves the condition that refuses the park in place, and `parked` is the
+/// state the park stores without it: `Pending` where a wait of the task settled while it ran, else `Waiting`.
+/// One millisecond past the parker's expiry, `next_work` lists a `Pending` task and leaves a `Waiting` one out.
+fn refused_then_parked(
+    run: &str,
+    what: &str,
+    parked: TaskState,
+    setup: impl Fn(&Rig, &Lease, bool) -> Step,
+) {
     for cause in [true, false] {
         let (rig, store) = Rig::over(NoScan::over);
         let lease = rig.leased_task("parker");
@@ -1744,9 +1775,8 @@ fn refused_then_parked(run: &str, what: &str, setup: impl Fn(&Rig, &Lease, bool)
         );
         let state = rig.task(lease.task).0.state;
         assert_eq!(
-            state,
-            TaskState::Waiting,
-            "{run}: the park {what} leaves the task Waiting"
+            state, parked,
+            "{run}: the park {what} leaves the task {parked:?}"
         );
         set_clock(&rig, lease.expires_at.as_millis() + 1);
         let listed = rig
@@ -1755,48 +1785,60 @@ fn refused_then_parked(run: &str, what: &str, setup: impl Fn(&Rig, &Lease, bool)
             .unwrap()
             .claimable
             .contains(&lease.task);
-        assert!(
-            !listed,
-            "{run}: next_work lists the task the park {what} left Waiting"
+        assert_eq!(
+            listed,
+            parked == TaskState::Pending,
+            "{run}: next_work one millisecond past the expiry, beside the task the park {what} left {parked:?}"
         );
     }
 }
 
 fn refused_parks(run: &str, offset: u64) {
-    refused_then_parked(run, "with no wait", |rig, lease, cause| {
-        if !cause {
-            open_wait(rig, lease, store_now(rig) + offset);
-        }
-        bare_park()
-    });
-    refused_then_parked(run, "with only settled waits", |rig, lease, cause| {
-        let deadline = store_now(rig) + offset;
-        let (timed, completed) = (
-            open_wait(rig, lease, deadline),
-            open_wait(rig, lease, deadline),
-        );
-        let completion = Settlement::Completion(completion_of(rig, completed));
-        let settled = rig.kernel.settle_wait(completed, completion);
-        assert_eq!(
-            settled,
-            Ok(SettleOutcome::Settled),
-            "{run}: the completion settles"
-        );
-        set_clock(rig, deadline);
-        let settled = rig.kernel.settle_wait(timed, Settlement::Timeout);
-        assert_eq!(
-            settled,
-            Ok(SettleOutcome::Settled),
-            "{run}: the timeout settles"
-        );
-        if !cause {
-            open_wait(rig, lease, deadline + offset);
-        }
-        bare_park()
-    });
+    refused_then_parked(
+        run,
+        "with no wait",
+        TaskState::Waiting,
+        |rig, lease, cause| {
+            if !cause {
+                open_wait(rig, lease, store_now(rig) + offset);
+            }
+            bare_park()
+        },
+    );
+    refused_then_parked(
+        run,
+        "with only settled waits",
+        TaskState::Pending,
+        |rig, lease, cause| {
+            let deadline = store_now(rig) + offset;
+            let (timed, completed) = (
+                open_wait(rig, lease, deadline),
+                open_wait(rig, lease, deadline),
+            );
+            let completion = Settlement::Completion(completion_of(rig, completed));
+            let settled = rig.kernel.settle_wait(completed, completion);
+            assert_eq!(
+                settled,
+                Ok(SettleOutcome::Settled),
+                "{run}: the completion settles"
+            );
+            set_clock(rig, deadline);
+            let settled = rig.kernel.settle_wait(timed, Settlement::Timeout);
+            assert_eq!(
+                settled,
+                Ok(SettleOutcome::Settled),
+                "{run}: the timeout settles"
+            );
+            if !cause {
+                open_wait(rig, lease, deadline + offset);
+            }
+            bare_park()
+        },
+    );
     refused_then_parked(
         run,
         "beside another task's open wait",
+        TaskState::Waiting,
         |rig, lease, cause| {
             let other = rig.leased_task("other");
             open_wait(rig, &other, store_now(rig) + offset);
@@ -1809,6 +1851,7 @@ fn refused_parks(run: &str, offset: u64) {
     refused_then_parked(
         run,
         "that names another task's open wait",
+        TaskState::Waiting,
         |rig, lease, cause| {
             let other = rig.leased_task("other");
             let deadline = store_now(rig) + offset;
@@ -1823,6 +1866,7 @@ fn refused_parks(run: &str, offset: u64) {
     refused_then_parked(
         run,
         "behind its own wait born Completed",
+        TaskState::Waiting,
         |rig, _, cause| {
             let correlation = rig.correlation();
             let handled = cause.then(|| completion_of(rig, correlation));
@@ -1838,6 +1882,7 @@ fn refused_parks(run: &str, offset: u64) {
     refused_then_parked(
         run,
         "beside an open wait that leaves its born completion unlisted",
+        TaskState::Waiting,
         |rig, lease, cause| {
             open_wait(rig, lease, store_now(rig) + offset);
             let correlation = rig.correlation();
