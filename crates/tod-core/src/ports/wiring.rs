@@ -381,6 +381,25 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(
+        expected = "a family of in-memory ports makes at most 2^32 - 1 calls of worker()"
+    )]
+    fn the_call_after_ordinal_u32_max_panics() {
+        let first = InMemoryPorts::new(7);
+        first
+            .workers
+            .store(u64::from(u32::MAX) - 1, Ordering::Relaxed);
+        let _last = first.worker();
+        let _past = first.worker();
+    }
+
+    #[test]
+    fn the_debug_output_of_ports_names_the_type_alone() {
+        let ports = InMemoryPorts::new(3).ports();
+        assert_eq!(format!("{ports:?}"), "Ports { .. }");
+    }
+
+    #[test]
     fn workers_share_records_intake_blobs_and_destination() {
         let first = InMemoryPorts::new(3);
         let worker = first.worker();
