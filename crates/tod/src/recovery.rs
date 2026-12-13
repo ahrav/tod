@@ -47,6 +47,11 @@ const CONTEXT_TRIES: usize = 8;
 /// through the run.
 const WAIT_MS: u64 = 86_400_000;
 const STALE_AFTER_MS: u64 = 60_000;
+/// The record store port sets a key's version to the count of its puts, and the kernel puts an event three
+/// times: `intake` stores it, `bind` assigns it to its task, and one parking step handles it.
+const STORED_VERSION: u64 = 1;
+const BOUND_VERSION: u64 = 2;
+const HANDLED_VERSION: u64 = 3;
 
 /// During the timed drain, `polls` counts `next_work` pages and `contexts` counts answered `wake_context`
 /// calls; `elapsed` is the drain's host time.
@@ -159,18 +164,22 @@ pub fn drain_after_stop(
         let holder = if n < PARKED { stop.first } else { successor_id };
         (TaskState::Waiting, EventStatus::Handled, Some(holder), 1)
     })?;
-    // The parking transaction puts the named event with its wait. Each event that the first worker handled
-    // keeps its version across the drain, and each other event steps by one version.
-    for (n, (before, after)) in stop.event_versions.iter().zip(versions).enumerate() {
-        let step = u64::from(n >= PARKED);
-        if before.checked_add(step) != Some(after) {
-            return Err(format!(
-                "task {n} moved its event version from {before} to {after} across the drain"
-            ));
-        }
-        drained.items += step;
+    // The stop held each event the first worker handled at `HANDLED_VERSION` and each other event one put
+    // below it, so `items` counts the events that the drain put, each once in its parking step.
+    for (n, (at_stop, found)) in stop.event_versions.iter().zip(versions).enumerate() {
+        put_count(n, found, HANDLED_VERSION, "after the drain")?;
+        drained.items += found - at_stop;
     }
     Ok(drained)
+}
+
+fn put_count(n: usize, found: u64, puts: u64, when: &str) -> Result<(), String> {
+    if found == puts {
+        return Ok(());
+    }
+    Err(format!(
+        "task {n} holds event version {found} {when}, where the kernel's puts give {puts}"
+    ))
 }
 
 /// `Stopped` preserves task bind order and maps each task to its bound event for successor checks. `tokens`
@@ -264,13 +273,21 @@ fn stop_first(
         first,
     };
     for &event in &taken.stored {
-        let Record::Event(stored) = load(&ports, Key::Event(event))?.into_record() else {
+        let row = load(&ports, Key::Event(event))?;
+        let version = row.version();
+        let Record::Event(stored) = row.into_record() else {
             return Err(format!("{event:?} holds another record after intake"));
         };
         if !pushed.remove(&stored.delivery_id) {
             return Err(format!(
                 "intake stored {:?}, a delivery the driver did not push",
                 stored.delivery_id
+            ));
+        }
+        if (version, stored.status, stored.task) != (STORED_VERSION, EventStatus::Pending, None) {
+            return Err(format!(
+                "{event:?} stands {:?} under {:?} at version {version} after intake",
+                stored.status, stored.task
             ));
         }
         let task = kernel.bind(event).map_err(failed("bind"))?;
@@ -281,7 +298,6 @@ fn stop_first(
         stop.tasks.push(task);
     }
     let mut grants = Vec::with_capacity(CLAIMED);
-    let mut read = Vec::with_capacity(PARKED);
     for (n, &task) in (0..).zip(&stop.tasks[..CLAIMED]) {
         let lease = kernel
             .claim(task)
@@ -298,9 +314,7 @@ fn stop_first(
             continue;
         }
         let event = stop.event_of[&task];
-        let row = load(&ports, Key::Event(event))?;
-        read.push(row.version());
-        let Record::Event(stored) = row.into_record() else {
+        let Record::Event(stored) = load(&ports, Key::Event(event))?.into_record() else {
             return Err(format!(
                 "the event of task {n} holds another record before its park"
             ));
@@ -323,14 +337,13 @@ fn stop_first(
         n if n < CLAIMED => (TaskState::Running, EventStatus::Pending, Some(first), 0),
         _ => (TaskState::Pending, EventStatus::Pending, None, 0),
     })?;
-    // `read` holds each parked event's version just before its park, in bind order. The parking step puts
-    // its event once.
-    for (n, (before, after)) in read.iter().zip(&stop.event_versions).enumerate() {
-        if before.checked_add(1) != Some(*after) {
-            return Err(format!(
-                "task {n} moved its event version from {before} to {after} across its park"
-            ));
-        }
+    for (n, &found) in stop.event_versions.iter().enumerate() {
+        let puts = if n < PARKED {
+            HANDLED_VERSION
+        } else {
+            BOUND_VERSION
+        };
+        put_count(n, found, puts, "after the stop")?;
     }
     let (step, target) = takeover_point(&ports, &stop, &grants)?;
     drop((kernel, ports));

@@ -366,6 +366,25 @@ mod recovery {
         );
     }
 
+    #[test]
+    fn an_arrival_that_names_a_task_is_refused_after_intake() {
+        fn named() -> TaskId {
+            TaskId::mint(Timestamp::from_millis(1), 1).expect("mint a task id")
+        }
+        let error = pushed(|ordinal, arrival| {
+            Some(if ordinal == 8 {
+                arrival.with_task(named())
+            } else {
+                arrival
+            })
+        });
+        let bound = format!(
+            " stands Pending under {:?} at version 1 after intake",
+            Some(named())
+        );
+        assert!(error.ends_with(&bound), "{error}");
+    }
+
     /// A refusal must preserve the post-`setup` intake and clock state, keep the `recovery` acknowledgement at
     /// `Position::START`, and leave the scope count at zero.
     fn refused_before_the_run(setup: fn(&InMemoryPorts, &SourceId)) -> (InMemoryPorts, String) {
@@ -744,20 +763,26 @@ mod recovery {
         let stood = stood.lock().expect("lock the note");
         let stood = stood.expect("the fault put a handled event again");
         let error = drained.expect_err("the driver refuses the run");
-        let task = error
-            .strip_prefix("task ")
-            .and_then(|rest| rest.split_once(' '));
-        let task: usize = task
-            .and_then(|(task, _)| task.parse().ok())
-            .unwrap_or_else(|| panic!("{error}"));
+        let task = task_named(&error);
         assert!(task < PARKED, "a task the successor parked: {error}");
         assert_eq!(
             error,
             format!(
-                "task {task} moved its event version from {stood} to {} across the drain",
+                "task {task} holds event version {} after the drain, where the kernel's puts give {stood}",
                 stood + 1
-            )
+            ),
+            "the first worker's event stood at version {stood} before the fault put it again"
         );
+    }
+
+    /// The bind-order index that opens an error of the form `task <index> ...`.
+    fn task_named(error: &str) -> usize {
+        let index = error
+            .strip_prefix("task ")
+            .and_then(|rest| rest.split_once(' '));
+        index
+            .and_then(|(index, _)| index.parse().ok())
+            .unwrap_or_else(|| panic!("{error}"))
     }
 
     #[test]
@@ -1195,19 +1220,25 @@ mod recovery {
         );
     }
 
-    /// The fault calls `act` once, with the task of the first worker's last claim, after that claim applied.
-    fn after_the_last_claim(act: fn(&InMemoryRecordStore, TaskId)) -> Fault {
+    /// The fault calls `act` once, with the task of the first worker's claim number `ordinal`, counted from 1,
+    /// after that claim applied.
+    fn after_the_claim(ordinal: usize, act: fn(&InMemoryRecordStore, TaskId)) -> Fault {
         let claims = AtomicUsize::new(0);
         Box::new(move |call, store, _| {
             let Some(task) = claimed(call) else {
                 return false;
             };
-            let last = claims.fetch_add(1, Ordering::Relaxed) + 1 == CLAIMED;
-            if last {
+            let chosen = claims.fetch_add(1, Ordering::Relaxed) + 1 == ordinal;
+            if chosen {
                 act(store, task);
             }
-            last
+            chosen
         })
+    }
+
+    /// The fault calls `act` once, with the task of the first worker's last claim, after that claim applied.
+    fn after_the_last_claim(act: fn(&InMemoryRecordStore, TaskId)) -> Fault {
+        after_the_claim(CLAIMED, act)
     }
 
     /// The driver refuses a bad lease at the stop before it calls `advance`.
@@ -1219,6 +1250,75 @@ mod recovery {
             "the driver moved the clock by {moves:?} ahead of its refusal: {drained:?}"
         );
         drained.expect_err("the driver refuses the run")
+    }
+
+    /// Intake's first commit is the first worker's first applied commit that puts an event. The fault puts
+    /// that commit's first event again, unchanged, so the event stands at version 2 before its bind.
+    #[test]
+    fn an_event_put_again_before_its_bind_is_refused_after_intake() {
+        let put = Arc::new(Mutex::new(None));
+        let noted = Arc::clone(&put);
+        let fault: Fault = Box::new(move |call, store, _| {
+            let Call::Committed(transaction) = call else {
+                return false;
+            };
+            let mut noted = noted.lock().expect("lock the note");
+            let stored = transaction
+                .puts()
+                .iter()
+                .find_map(|put| match put.record() {
+                    Record::Event(event) => Some(event.id),
+                    _ => None,
+                });
+            let (Some(event), None) = (stored, *noted) else {
+                return false;
+            };
+            let row = store.get(&Key::Event(event)).expect("read the event");
+            let row = row.expect("intake stored the event");
+            let again =
+                Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+            store.commit(again).expect("put the event again");
+            *noted = Some(event);
+            true
+        });
+        let (drained, ran, moves) = faulty(1, fault);
+        assert_eq!(ran, 1, "one put, behind intake's first commit");
+        assert!(moves.is_empty(), "the driver moved the clock by {moves:?}");
+        let event = put.lock().expect("lock the note");
+        let event = event.expect("the fault put an event again");
+        assert_eq!(
+            drained.expect_err("the driver refuses the run"),
+            format!("{event:?} stands Pending under None at version 2 after intake")
+        );
+    }
+
+    /// The first worker's first read of an event is the driver's read after intake. The driver sees `Handled`
+    /// at version 1 while the stored event remains `Pending`.
+    #[test]
+    fn an_event_read_handled_before_its_bind_is_refused_after_intake() {
+        let answered = AtomicBool::new(false);
+        let fault: Fault = Box::new(move |call, _, rows| {
+            let (Call::Get(Key::Event(_)), Some(row)) = (call, rows.first()) else {
+                return false;
+            };
+            let Record::Event(mut event) = row.record().clone() else {
+                return false;
+            };
+            if answered.swap(true, Ordering::Relaxed) {
+                return false;
+            }
+            event.status = EventStatus::Handled;
+            rows[0] = Versioned::new(Record::Event(event), row.version());
+            true
+        });
+        let (drained, ran, moves) = faulty(1, fault);
+        assert_eq!(ran, 1, "one answered read");
+        assert!(moves.is_empty(), "the driver moved the clock by {moves:?}");
+        let error = drained.expect_err("the driver refuses the run");
+        assert!(
+            error.ends_with(" stands Handled under None at version 1 after intake"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1274,11 +1374,83 @@ mod recovery {
         assert_eq!(
             error,
             format!(
-                "task 0 moved its event version from {} to {} across its park",
-                parked - 1,
+                "task 0 holds event version {} after the stop, where the kernel's puts give {parked}",
                 parked + 1
             ),
             "the first park's event stood at version {parked} behind its park"
+        );
+    }
+
+    /// The event bound to `task` passes through `Handled` and returns to `Pending` with the same binding and a
+    /// version two higher.
+    fn handled_and_put_back(store: &InMemoryRecordStore, task: TaskId) {
+        let bound = one(
+            store,
+            RecordKind::Event,
+            |record| matches!(record, Record::Event(event) if event.task == Some(task)),
+        );
+        let Record::Event(mut event) = bound.record().clone() else {
+            unreachable!("`one` returned an event");
+        };
+        assert_eq!(
+            event.status,
+            EventStatus::Pending,
+            "the task's event stands pending ahead of the fault's puts"
+        );
+        event.status = EventStatus::Handled;
+        let version = bound.version();
+        let handled = Transaction::new().put(Record::Event(event), Expect::Version(version));
+        store.commit(handled).expect("put the event to Handled");
+        let back = Transaction::new().put(bound.record().clone(), Expect::Version(version + 1));
+        store.commit(back).expect("put the event back to Pending");
+    }
+
+    #[test]
+    fn a_parked_event_handled_and_put_back_after_its_claim_is_refused_at_the_stop() {
+        let error = refused_at_the_stop(after_the_claim(1, handled_and_put_back));
+        assert_eq!(
+            error, "task 0 holds event version 5 after the stop, where the kernel's puts give 3",
+            "intake, bind, the two puts of the fault and the park"
+        );
+    }
+
+    #[test]
+    fn a_running_event_handled_and_put_back_after_its_claim_is_refused_at_the_stop() {
+        let error = refused_at_the_stop(after_the_last_claim(handled_and_put_back));
+        assert_eq!(
+            error,
+            format!(
+                "task {} holds event version 4 after the stop, where the kernel's puts give 2",
+                CLAIMED - 1
+            ),
+            "intake, bind and the two puts of the fault"
+        );
+    }
+
+    #[test]
+    fn a_never_claimed_event_handled_and_put_back_is_refused_at_the_stop() {
+        let error = refused_at_the_stop(after_the_last_claim(|store, _| {
+            let unclaimed = one(
+                store,
+                RecordKind::Task,
+                |record| matches!(record, Record::Task(task) if task.state == TaskState::Pending),
+            );
+            let Record::Task(task) = unclaimed.record() else {
+                unreachable!("`one` returned a task");
+            };
+            handled_and_put_back(store, task.id);
+        }));
+        let task = task_named(&error);
+        assert!(
+            (CLAIMED..TASKS).contains(&task),
+            "a task the first worker claimed: {error}"
+        );
+        assert_eq!(
+            error,
+            format!(
+                "task {task} holds event version 4 after the stop, where the kernel's puts give 2"
+            ),
+            "intake, bind and the two puts of the fault"
         );
     }
 

@@ -28,9 +28,18 @@ The bench target `recovery_throughput` now runs the recovery driver, the public 
    `Running` under the first worker's lease with their events pending and no wait, and 256 `Pending` with no
    lease holder, no expiry, the initial fencing token and no wait. Each event stays bound to its task, each
    claimed task's stored expiry and fencing token equal the grant its claim returned, and each wait matches the
-   correlation id and deadline its step asked for. Each of the 128 handled events stands exactly one version
-   above the driver's read just before its parking step, so a parked event that the first worker put a second
-   time ends the run at the stop.
+   correlation id and deadline its step asked for. The driver compares each event's own store version at three
+   points of the run, each outside the timed span and on a read it already makes. At its read after intake,
+   each of the 512 events stands at version 1, `Pending` and bound to no task. At the stop, each of the 128
+   handled events stands at version 3 and each of the 384 pending events at version 2. After the drain, each
+   of the 512 events stands at version 3 and `Handled`. The record store port sets a key's version to the
+   count of its puts, and the kernel puts an event three times, in `intake`, in `bind` and in its parking
+   step, so a version counts every put of the event from the empty store on and no put stands ahead of a
+   comparison. An event put to `Handled` and back to `Pending` behind a claim ends the run at the stop, with
+   no clock move, whether its task is then parked, left `Running` or never claimed. The driver names the
+   kernel's count of puts for an event: a kernel change that adds a put of an event turns the bench red
+   until the three figures are restated here and in the driver. The check trusts the store's versions, which
+   the port's conformance suite holds for the in-memory store and the SQLite store.
 5. The driver drops the first worker and its ports, then moves the store clock to one millisecond past the
    greatest stored expiry of the 128 `Running` tasks. A lease already expired at the stop or a deadline or
    takeover point past the clock's range is an error. On entry to the timed drain, the successor reads its
@@ -56,9 +65,9 @@ over the elapsed host time of the drain. The timed span starts at the successor'
 after its last parking step, so the lease term of 30 seconds of store time and the first worker's work stand
 outside it. A wait's correlation id is minted from the item's ordinal, and each worker takes its own ports from
 one family of in-memory ports with the record store replaced by a handle of its own, so the two workers mint
-different ids. The driver reads each successor event before and after the drain. It credits the item only if the
-event changes from `Pending` to `Handled` in one version increment and the requested wait is present. Each event
-the first worker handled keeps its version across the drain. An in-memory
+different ids. The driver reads each event at the stop and after the drain. It credits an item for an event
+that stood `Pending` at version 2 at the stop and stands `Handled` at version 3 after the drain with the
+requested wait present. Each event the first worker handled stands at version 3 at both reads. An in-memory
 test checks all 384 applied successor parking transactions: each writes the handled event, the new open wait
 and the waiting task together. The store's clock stands still through the timed drain, so
 the successor's first commit raises the store's clock mark and the later ones leave it as it stands; a store on a
@@ -135,8 +144,12 @@ task listed twice, each behind a valid prefix, and a page of 65 distinct eligibl
 claim committed behind the refused page, a due wait, a context with two events, with another task's event, with a wait and with an operation, an event unbound
 before its park, a `bind` that answers an earlier task, a stored expiry apart from its grant, a lease expired
 before the stop and a parked event put again unchanged before the stop, each of these three with no call of
-`advance`, and a takeover that keeps the token. A first-worker event put again unchanged at the successor's
-first applied commit ends the run at the version check after the drain. A `wake_context` that
+`advance`, and a takeover that keeps the token. An event put to `Handled` and back to `Pending` behind a claim
+ends the run at the stop's version comparison with no call of `advance`, in one case each for a task then
+parked, a task left `Running` and a task never claimed. An event put again before its bind, an event read
+`Handled` before its bind and an arrival that names a task each end the run at the read after intake. A
+first-worker event put again unchanged at the successor's first applied commit ends the run at the version
+comparison after the drain. A `wake_context` that
 answers `Contended` seven times for one item still drains 384 items and counts 384 contexts, and eight such answers end the run. One case brackets
 the driver's elapsed time between readings of its own: it is no shorter than the time from the successor's call
 for its ports to its last commit, and no longer than the time from the clock move to the first read after the
