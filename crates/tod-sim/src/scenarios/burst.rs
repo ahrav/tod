@@ -457,10 +457,11 @@ mod tests {
     #[test]
     fn liveness_revisits_stopped_pumps_after_the_probe_slot_observes_the_failure() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
 
         use crate::engine::{Hooks, execute};
         use crate::faults::KIND_STOP;
-        use crate::ports::{Grant, Method};
+        use crate::ports::{Grant, Method, hold};
         use crate::roles::{Did, Role};
         use crate::slot::{Phase, SlotContext};
 
@@ -475,6 +476,18 @@ mod tests {
             }
         }
 
+        type Steps = Arc<Mutex<Vec<(usize, Did)>>>;
+        struct Logged(usize, Box<dyn Role>, Steps);
+        impl Role for Logged {
+            fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, crate::report::Failure> {
+                let did = self.1.step(ctx)?;
+                if ctx.phase() == Phase::Liveness {
+                    hold(&self.2, "the liveness steps").push((self.0, did));
+                }
+                Ok(did)
+            }
+        }
+
         let mut plan = burst(&stream(I5, 0, Stream::Params), Shape::Stopped, false);
         for arrival in &mut plan.arrivals {
             arrival.hold = crate::plan::Hold::Free;
@@ -482,6 +495,12 @@ mod tests {
         let mut scenario = super::scenario(plan, I5_PROFILE);
         let probe = scenario.slots[2].pop().expect("the probe role");
         scenario.slots[2].push(Box::new(LivenessProbe(probe)));
+        let steps = Steps::default();
+        for (slot, roles) in scenario.slots.iter_mut().enumerate() {
+            let role = roles.pop().expect("the slot's one role");
+            assert!(roles.is_empty(), "slot {slot} holds one role");
+            roles.push(Box::new(Logged(slot, role, Arc::clone(&steps))));
+        }
         let failed = AtomicBool::new(false);
         let mut hooks = Hooks::default();
         hooks.forced = Some(Box::new(move |_, call| {
@@ -496,6 +515,25 @@ mod tests {
             "the released pumps get another turn"
         );
         assert!(run.failure.is_none(), "{:?}", run.failure_text());
+        assert!(
+            first(live, PROBE) < first(live, PUMP),
+            "the probe slot picks the failed source ahead of a pump's pick in the liveness phase"
+        );
+        let steps = hold(&steps, "the liveness steps").clone();
+        let probed = steps.iter().position(|step| *step == (2, Did::Acted));
+        let probed = probed.expect("the probe slot acts in the liveness phase");
+        assert_eq!(
+            steps[..probed],
+            [(0, Did::Idle), (1, Did::Idle)],
+            "each pump is stepped and rests ahead of the probe slot's first read"
+        );
+        let released = steps[probed..].iter().position(|(slot, _)| *slot < 2);
+        let released = released.expect("a pump is stepped behind the probe slot's reads");
+        assert_eq!(
+            steps[probed + released].1,
+            Did::Acted,
+            "the first pump stepped behind the probe slot's reads takes the failed source up"
+        );
     }
 
     /// Case I5's scenario at the eight seeds of cohort 0, which injects no fault, with the first source read
