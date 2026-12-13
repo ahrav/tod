@@ -504,10 +504,15 @@ fn kind_of(stream: &mut Stream, tag: &str) -> EffectKind {
     EffectKind::new(&format!("{tag}-{}", stream.draw() % 1000)).unwrap()
 }
 
-fn amend_scope(rig: &Rig, id: ScopeId, change: impl FnOnce(&mut Scope)) {
-    let Record::Scope(mut scope) = rig.row(&Key::Scope(id)).into_record() else {
+fn scope_row(rig: &Rig, id: ScopeId) -> Scope {
+    let Record::Scope(scope) = rig.row(&Key::Scope(id)).into_record() else {
         panic!("a record other than a scope under {id:?}");
     };
+    scope
+}
+
+fn amend_scope(rig: &Rig, id: ScopeId, change: impl FnOnce(&mut Scope)) {
+    let mut scope = scope_row(rig, id);
     change(&mut scope);
     rig.put(Record::Scope(scope));
 }
@@ -1365,6 +1370,13 @@ mod acceptance {
             assert_eq!(rig.kernel.commit_step(&child_lease, step), Ok(()), "{rule}");
             let child_id = derived_for(&child_task, &stepped, &owner());
             let child_intent = rig.operation(child_id);
+            let rule = "the blob store holds the run's own bytes under no hash (F1)";
+            let blobs = rig.ports.ports().blob_store;
+            for task in [&root_task, &child_task] {
+                let raw = ContentHash::of(body.as_bytes());
+                let raw = blobs.get(task.compartment, &raw).unwrap();
+                assert_eq!(raw, None, "{rule}: after the intent of {:?}", task.id);
+            }
             let sent = [
                 (&root_task, &root_lease, &root_name, root_id, root_intent),
                 (
@@ -1472,7 +1484,7 @@ mod acceptance {
                 task.id,
                 rig.scope,
                 earlier.as_str().as_bytes(),
-                b"one \xff byte",
+                b"one \xff byte, \x1b[0m and a joiner\xe2\x80\x8d",
             );
             let denied = KernelError::Denied(DenialKind::Publish);
             let mut planted_kinds = 0;
@@ -1628,10 +1640,31 @@ mod acceptance {
             };
             let notice = kind_of(&mut stream, "notice");
             let to_owner = intent_of(&rig, &task, &lease, notice, owner(), b"build green");
+            let beside = |row: &str, near: [&str; 2], id: OperationId| {
+                let bare = [child, rig.scope].map(|scope| scope_row(&rig, scope));
+                for near in near {
+                    let near = DestinationId::new(near).unwrap();
+                    grant(&rig, &[child, rig.scope], &near);
+                }
+                refuse(row, id);
+                for scope in bare {
+                    rig.put(Record::Scope(scope));
+                }
+            };
+            let root_alone = |row: &str, to: &DestinationId, id: OperationId| {
+                let granted = scope_row(&rig, child);
+                let fresh = rig.scope_record(child, Some(rig.scope), &[child]);
+                amend_scope(&rig, child, |scope| scope.authority = fresh.authority);
+                grant(&rig, &[rig.scope], to);
+                refuse(row, id);
+                rig.put(Record::Scope(granted));
+            };
             refuse("owner under a chain that grants tracker alone", to_owner);
+            let row = "owner under a chain that grants tracker, own and owners";
+            beside(row, ["own", "owners"], to_owner);
             grant(&rig, &[child], &owner());
             refuse("owner granted in the task's own scope alone", to_owner);
-            grant(&rig, &[rig.scope], &owner());
+            root_alone("owner granted in the root alone", &owner(), to_owner);
             let rule = "a message to owner sends once owner is granted in every scope";
             marked_dispatch(&rig, &lease, to_owner, rule);
             let want = by_hand(task.id, child, name.as_str().as_bytes(), b"build green");
@@ -1640,9 +1673,11 @@ mod acceptance {
             let letter = kind_of(&mut stream, "letter");
             let to_mail = intent_of(&rig, &task, &lease, letter, mail(), &body);
             refuse("mail under a chain that grants tracker and owner", to_mail);
+            let row = "mail under a chain that grants tracker, owner, mai and mails";
+            beside(row, ["mai", "mails"], to_mail);
             grant(&rig, &[child], &mail());
             refuse("mail granted in the task's own scope alone", to_mail);
-            grant(&rig, &[rig.scope], &mail());
+            root_alone("mail granted in the root alone", &mail(), to_mail);
             let rule =
                 "a message to another party carries the run's bytes, with no header or strip";
             marked_dispatch(&rig, &lease, to_mail, rule);
@@ -2072,6 +2107,11 @@ mod oracle_controls {
 }
 
 mod owner_controls {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::records::WorkerId;
+
     use super::*;
 
     /// The seeds 7504030407013116579 (`owner_message_carries_scope_label_and_task`), 12475456954671237885
@@ -2281,7 +2321,7 @@ mod owner_controls {
         let control = by_hand(task.id, task.scope, label, b"deploy finished");
         for state in [OperationState::Intended, OperationState::Dispatched] {
             for present in [true, false] {
-                let kind = kind_of(&mut stream, "foreign");
+                let kind = kind_of(&mut stream, &format!("foreign{}{present}", state as u8));
                 let id = plant(&rig, &task, &kind, rig.scope, state, &control);
                 let hash = if present {
                     blobs.put(foreign, &control).unwrap()
@@ -2317,5 +2357,382 @@ mod owner_controls {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_neighbour_of_owner_keeps_the_run_s_bytes_and_needs_no_header() {
+        let mut stream = Stream::new(tod_seed(), "a_neighbour_of_owner");
+        let (rig, store) = Rig::over(Hooked::over);
+        let (task, lease) = planted(&rig, &mut stream, rig.scope);
+        let scope_reads = || store.reads(&Key::Scope(rig.scope));
+        for near in ["Owner", "owner ", "owners"] {
+            let to = DestinationId::new(near).unwrap();
+            grant(&rig, &[rig.scope], &to);
+            let kind = kind_of(&mut stream, "near");
+            let mut body = body_of(&mut stream, "near");
+            body.extend(b" \x1b[1mbold\xe2\x80\x8d");
+            let reads = scope_reads();
+            let id = intent_of(&rig, &task, &lease, kind, to.clone(), &body);
+            let rule = "an id other than the bytes of owner is another destination (FD-OWNER)";
+            assert_eq!(scope_reads(), reads, "{rule}: scope reads, {to:?}");
+            let hash = rig.operation(id).payload_hash;
+            assert_eq!(hash, ContentHash::of(&body), "{rule}: the hash, {to:?}");
+            let said = format!("{rule}: the mark asks no header of {to:?}");
+            marked_dispatch(&rig, &lease, id, &said);
+            assert_eq!(held_writes(&rig, &to, id), [body], "{rule}: {to:?}");
+        }
+    }
+
+    /// The task's scope id names no stored row.
+    #[test]
+    fn an_intent_to_owner_under_an_absent_scope_row_is_refused() {
+        let mut stream = Stream::new(tod_seed(), "an_intent_to_owner_under_an_absent_scope_row");
+        let (rig, store) = Rig::over(Hooked::over);
+        let absent = seeded_scope(&rig, stream.draw());
+        let (task, lease) = planted(&rig, &mut stream, absent);
+        let blobs = rig.ports.ports().blob_store;
+        let kind = kind_of(&mut stream, "notice");
+        let body = body_of(&mut stream, "body");
+        let request = || EffectRequest::new(kind.clone(), owner(), body.clone());
+        eprintln!(
+            "rule: an intent to owner whose task's scope row is absent stores nothing (F1); \
+             row: {absent:?}"
+        );
+        let not_found = KernelError::NotFound(Key::Scope(absent));
+        let ask = || rig.kernel.request_effect(&lease, request());
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            not_found.clone(),
+            ask,
+        );
+        let step = || stepped(&rig, &lease, request());
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            not_found,
+            step,
+        );
+        let rule = "a refused intent puts no payload";
+        let raw = blobs
+            .get(task.compartment, &ContentHash::of(&body))
+            .unwrap();
+        assert_eq!(raw, None, "{rule}: the run's bytes");
+        let rule = "an intent to another destination reads no scope row (C3)";
+        let comment = kind_of(&mut stream, "comment");
+        let tracked = intent_of(&rig, &task, &lease, comment, tracker(), &body);
+        let hash = rig.operation(tracked).payload_hash;
+        assert_eq!(hash, ContentHash::of(&body), "{rule}: {tracked:?}");
+        let name = name_of(&mut stream, "late");
+        let mut scope = rig.scope_record(absent, None, &[absent]);
+        scope.name = name.clone();
+        rig.put(Record::Scope(scope));
+        let rule = "the same request under a stored scope row stores its envelope";
+        let id = intent_of(&rig, &task, &lease, kind.clone(), owner(), &body);
+        let want = by_hand(task.id, absent, name.as_str().as_bytes(), &body);
+        let hash = rig.operation(id).payload_hash;
+        assert_eq!(hash, ContentHash::of(&want), "{rule}: {id:?}");
+    }
+
+    /// A peer replaces the operation's payload between the pass's read of its row and its header check.
+    #[test]
+    fn a_header_denial_stands_only_over_rows_that_held_their_versions() {
+        let mut stream = Stream::new(tod_seed(), "a_header_denial_stands_only_over_rows");
+        let (rig, store) = Rig::over(Hooked::over);
+        let name = name_of(&mut stream, "ops");
+        amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
+        grant(&rig, &[rig.scope], &owner());
+        let (task, lease) = planted(&rig, &mut stream, rig.scope);
+        let label = name.as_str().as_bytes();
+        let other = TaskId::mint(rig.at(), u128::from(stream.draw())).unwrap();
+        let wrong = by_hand(other, rig.scope, label, b"deploy finished");
+        let right = by_hand(task.id, rig.scope, label, b"deploy finished");
+        let kind = kind_of(&mut stream, "raced");
+        let state = OperationState::Intended;
+        let id = plant(&rig, &task, &kind, rig.scope, state, &wrong);
+        eprintln!(
+            "rule: an operation to owner passes no mark without a header of the leased task and \
+             its scope (FD-MARK); row: another task's envelope and no peer, {id:?}"
+        );
+        let dispatch = || rig.kernel.dispatch(&lease, id);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::Denied(DenialKind::Publish),
+            dispatch,
+        );
+        let blobs = rig.ports.ports().blob_store;
+        let mut replaced = rig.operation(id);
+        replaced.payload_hash = blobs.put(task.compartment, &right).unwrap();
+        let ran = store.ran().after_get;
+        let peer = peer_put(&rig, Record::Operation(replaced));
+        store.after_get(Key::Scope(rig.scope), peer);
+        let rule = "a header denial over a row that changed runs the pass again (FD-MARK)";
+        let sent = rig.kernel.dispatch(&lease, id);
+        assert_eq!(sent, CONFIRMED, "{rule}: {id:?}");
+        assert_eq!(store.ran().after_get, ran + 1, "{rule}: the peer's put ran");
+        assert_eq!(held_writes(&rig, &owner(), id), [right], "{rule}: {id:?}");
+    }
+
+    /// Each operation's payload hash names no blob while its call is refused.
+    #[test]
+    fn an_absent_payload_at_the_mark_answers_by_its_destination() {
+        let mut stream = Stream::new(tod_seed(), "an_absent_payload_at_the_mark");
+        let (rig, store) = Rig::over(NoScan::over);
+        let name = name_of(&mut stream, "ops");
+        amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
+        grant(&rig, &[rig.scope], &owner());
+        let (task, lease) = planted(&rig, &mut stream, rig.scope);
+        let control = by_hand(
+            task.id,
+            rig.scope,
+            name.as_str().as_bytes(),
+            b"deploy finished",
+        );
+        let stored = ContentHash::of(&control);
+        let destination = rig.ports.destination();
+        let rows = [
+            ("Intended", OperationState::Intended, false),
+            (
+                "Dispatched, no write held",
+                OperationState::Dispatched,
+                false,
+            ),
+            (
+                "Dispatched, its write held",
+                OperationState::Dispatched,
+                true,
+            ),
+        ];
+        for (row, state, held) in rows {
+            let kind = kind_of(&mut stream, &format!("lost{}{held}", state as u8));
+            let id = plant(&rig, &task, &kind, rig.scope, state, &control);
+            if held {
+                destination.deliver(&rig.operation(id), &control).unwrap();
+            }
+            let absent = ContentHash::of(&body_of(&mut stream, "absent"));
+            amend_operation(&rig, id, |operation| operation.payload_hash = absent);
+            eprintln!(
+                "rule: an operation to owner whose payload is absent answers PayloadMissing before any \
+                 lookup, mark or send (F1); row: {row}, {id:?}"
+            );
+            let dispatch = || rig.kernel.dispatch(&lease, id);
+            assert_refused(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                KernelError::PayloadMissing,
+                dispatch,
+            );
+            amend_operation(&rig, id, |operation| operation.payload_hash = stored);
+            let rule = "the operation over its stored payload confirms";
+            let logged = rig.destination.calls().len();
+            let sent = rig.kernel.dispatch(&lease, id);
+            assert_eq!(sent, CONFIRMED, "{rule}: {row}, {id:?}");
+            let calls = rig.destination.calls().split_off(logged);
+            let deliver = ("deliver", id, control.clone());
+            let want = match (state, held) {
+                (OperationState::Intended, _) => vec![deliver],
+                (_, false) => [lookups(&[id]), vec![deliver]].concat(),
+                (_, true) => lookups(&[id]),
+            };
+            assert_eq!(calls, want, "{rule}: the destination's calls, {row}");
+        }
+        let rule = "a held write to another destination confirms by its lookup alone, its payload absent (C3)";
+        let comment = kind_of(&mut stream, "comment");
+        let body = body_of(&mut stream, "comment");
+        let id = intent_of(&rig, &task, &lease, comment, tracker(), &body);
+        amend_operation(&rig, id, |operation| {
+            operation.state = OperationState::Dispatched
+        });
+        let receipt = destination.deliver(&rig.operation(id), &body).unwrap();
+        let absent = ContentHash::of(&body_of(&mut stream, "absent"));
+        amend_operation(&rig, id, |operation| operation.payload_hash = absent);
+        let logged = rig.destination.calls().len();
+        assert_eq!(rig.kernel.dispatch(&lease, id), CONFIRMED, "{rule}: {id:?}");
+        let calls = rig.destination.calls().split_off(logged);
+        assert_eq!(calls, lookups(&[id]), "{rule}: the destination's calls");
+        assert_eq!(rig.operation(id).receipt, Some(receipt), "{rule}: {id:?}");
+    }
+
+    /// A blob store that counts the `get` calls it forwards.
+    struct Counted {
+        inner: Arc<dyn BlobStore>,
+        gets: AtomicUsize,
+    }
+
+    impl BlobStore for Counted {
+        fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            self.inner.put(compartment, bytes)
+        }
+
+        fn get(
+            &self,
+            compartment: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, PortError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(compartment, hash)
+        }
+    }
+
+    #[test]
+    fn the_mark_loads_a_payload_once_and_none_ahead_of_its_refusals() {
+        let mut stream = Stream::new(tod_seed(), "the_mark_loads_a_payload_once");
+        let rig = Rig::new();
+        let (mut ports, store) = rig.worker_ports();
+        let blobs = Arc::new(Counted {
+            inner: ports.blob_store.clone(),
+            gets: AtomicUsize::new(0),
+        });
+        ports.blob_store = blobs.clone();
+        ports.destination = rig.destination.clone();
+        let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+        let gets = || blobs.gets.load(Ordering::SeqCst);
+        let name = name_of(&mut stream, "ops");
+        amend_scope(&rig, rig.scope, |scope| scope.name = name.clone());
+        let (task, lease) = planted(&rig, &mut stream, rig.scope);
+        let refuse = |row: &str, want: KernelError, id: OperationId| {
+            let rule = "a refusal ahead of the header check loads no payload (A9)";
+            eprintln!("rule: {rule}; row: {row}, {id:?}");
+            let loaded = gets();
+            let dispatch = || kernel.dispatch(&lease, id);
+            assert_refused(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                want,
+                dispatch,
+            );
+            assert_eq!(gets(), loaded, "{rule}: {row}, {id:?}");
+        };
+        let sends = |row: &str, id: OperationId| {
+            let rule = "a send loads its payload once";
+            let loaded = gets();
+            let sent = kernel.dispatch(&lease, id);
+            assert_eq!(sent, CONFIRMED, "{rule}: {row}, {id:?}");
+            assert_eq!(gets(), loaded + 1, "{rule}: {row}, {id:?}");
+        };
+        let notice = kind_of(&mut stream, "notice");
+        let body = body_of(&mut stream, "body");
+        let to_owner = intent_of(&rig, &task, &lease, notice, owner(), &body);
+        let denied = KernelError::Denied(DenialKind::Publish);
+        refuse(
+            "owner under a chain that grants tracker alone",
+            denied,
+            to_owner,
+        );
+        grant(&rig, &[rig.scope], &owner());
+        let foreign = CompartmentId::of(seeded_scope(&rig, stream.draw()));
+        amend_operation(&rig, to_owner, |operation| operation.compartment = foreign);
+        let row = "an owner row of another compartment than its task's";
+        refuse(row, KernelError::Unavailable, to_owner);
+        amend_operation(&rig, to_owner, |operation| {
+            operation.compartment = task.compartment
+        });
+        sends("a first send to owner", to_owner);
+        let control = by_hand(task.id, rig.scope, name.as_str().as_bytes(), &body);
+        let again = kind_of(&mut stream, "again");
+        let state = OperationState::Dispatched;
+        let again = plant(&rig, &task, &again, rig.scope, state, &control);
+        sends("a send again to owner, no write held", again);
+        let comment = kind_of(&mut stream, "comment");
+        let tracked = intent_of(&rig, &task, &lease, comment, tracker(), &body);
+        sends("a first send to tracker", tracked);
+    }
+
+    /// The task's scope row grants no `owner` and is not well formed: its `scope` names another scope.
+    #[test]
+    fn an_intent_to_owner_takes_the_label_of_the_row_as_stored() {
+        let mut stream = Stream::new(tod_seed(), "an_intent_to_owner_takes_the_label");
+        let (rig, store) = Rig::over(NoScan::over);
+        let id = seeded_scope(&rig, stream.draw());
+        let name = name_of(&mut stream, "odd");
+        let mut scope = rig.scope_record(id, None, &[id]);
+        (scope.name, scope.scope) = (name.clone(), rig.scope);
+        let odd = !scope.is_well_formed() && !scope.authority.can_publish(&owner());
+        assert!(odd, "the fixture's row is ill-formed and grants no owner");
+        rig.put(Record::Scope(scope));
+        let (task, lease) = planted(&rig, &mut stream, id);
+        let blobs = rig.ports.ports().blob_store;
+        let rule = "an intent to owner judges neither the grant nor the form of its scope row (F1)";
+        let mut formed = vec![];
+        for (row, body) in [("a body", &b"deploy finished"[..]), ("an empty body", b"")] {
+            let kind = kind_of(&mut stream, &format!("notice{}", body.len()));
+            let sent = intent_of(&rig, &task, &lease, kind, owner(), body);
+            let want = by_hand(task.id, id, name.as_str().as_bytes(), body);
+            let hash = rig.operation(sent).payload_hash;
+            assert_eq!(hash, ContentHash::of(&want), "{rule}: {row}, {sent:?}");
+            let stored = blobs.get(task.compartment, &hash).unwrap();
+            assert_eq!(
+                stored.as_ref(),
+                Some(&want),
+                "{rule}: the stored bytes, {row}"
+            );
+            eprintln!(
+                "rule: a send passes only where every scope of the chain is well formed and grants \
+                 its destination (FD-PARTY); row: {row}, {sent:?}"
+            );
+            let dispatch = || rig.kernel.dispatch(&lease, sent);
+            assert_refused(
+                rig.observer(),
+                store.records(),
+                &rig.destination,
+                KernelError::Denied(DenialKind::Publish),
+                dispatch,
+            );
+            formed.push((row, sent, want));
+        }
+        amend_scope(&rig, id, |scope| scope.scope = id);
+        grant(&rig, &[id], &owner());
+        let rule = "the message formed under the odd row sends once the row is well formed and grants owner";
+        for (row, sent, want) in formed {
+            marked_dispatch(&rig, &lease, sent, &format!("{rule}: {row}"));
+            assert_eq!(held_writes(&rig, &owner(), sent), [want], "{rule}: {row}");
+        }
+    }
+
+    /// A host write moves the task to a child scope between two requests of one effect.
+    #[test]
+    fn a_replacement_builds_the_envelope_again_from_the_requesting_task() {
+        let mut stream = Stream::new(tod_seed(), "a_replacement_builds_the_envelope_again");
+        let (rig, store) = Rig::over(NoScan::over);
+        let (root_name, child_name) = (name_of(&mut stream, "ops"), name_of(&mut stream, "build"));
+        amend_scope(&rig, rig.scope, |scope| scope.name = root_name.clone());
+        let child = child_scope(&rig, &mut stream, rig.scope, &child_name);
+        grant(&rig, &[rig.scope, child], &owner());
+        let (task, lease) = planted(&rig, &mut stream, rig.scope);
+        let kind = kind_of(&mut stream, "notice");
+        let first = body_of(&mut stream, "first");
+        let id = intent_of(&rig, &task, &lease, kind.clone(), owner(), &first);
+        let (mut moved, _) = rig.task(task.id);
+        moved.scope = child;
+        rig.put(Record::Task(moved));
+        eprintln!(
+            "rule: a message formed under the scope its task has left passes no mark (FD-MARK); \
+             row: {id:?}, formed under {:?}, its task now in {child:?}",
+            rig.scope
+        );
+        let dispatch = || rig.kernel.dispatch(&lease, id);
+        assert_refused(
+            rig.observer(),
+            store.records(),
+            &rig.destination,
+            KernelError::Denied(DenialKind::Publish),
+            dispatch,
+        );
+        let body = body_of(&mut stream, "body");
+        let request = EffectRequest::new(kind, owner(), body.clone());
+        let rule = "a replacement builds the envelope again from the requesting task's scope (F1)";
+        let replaced = rig.kernel.request_effect(&lease, request);
+        assert_eq!(replaced, Ok(id), "{rule}: {id:?}");
+        let want = by_hand(task.id, child, child_name.as_str().as_bytes(), &body);
+        let hash = rig.operation(id).payload_hash;
+        assert_eq!(hash, ContentHash::of(&want), "{rule}: {id:?}");
+        marked_dispatch(&rig, &lease, id, &format!("{rule}: {id:?}"));
+        assert_eq!(held_writes(&rig, &owner(), id), [want], "{rule}: {id:?}");
     }
 }

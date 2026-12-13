@@ -129,6 +129,10 @@ mod tests {
         let (task, scope) = ids();
         let written = envelope(task, scope, &ScopeName::new("ops").unwrap(), b"hi");
         assert_eq!(written, LITERAL, "format 1 of the fixed message");
+        let longest = "a".repeat(ScopeName::MAX_LEN);
+        let written = envelope(task, scope, &ScopeName::new(&longest).unwrap(), b"");
+        let rule = "format 1 under a label of 64 bytes, no body";
+        assert_eq!(written, header(longest.as_bytes()), "{rule}");
     }
 
     #[test]
